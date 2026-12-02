@@ -233,7 +233,7 @@ pub fn rerank_query_candidates(
         return "structural".to_string();
     }
 
-    let mut state = format!("Task: {}\nCandidates:\n", truncate_chars(task, 280));
+    let mut state = format!("Task: {}\nCandidates:\n", truncate_chars(task, 180));
     let mut questions: Vec<(String, String)> = Vec::new();
 
     for (pos, &idx) in chosen_indices.iter().enumerate() {
@@ -242,7 +242,7 @@ pub fn rerank_query_candidates(
         let doc_snippet = if c.symbol.doc.is_empty() {
             String::new()
         } else {
-            format!(" // {}", truncate_chars(&c.symbol.doc, 60))
+            format!(" // {}", truncate_chars(&c.symbol.doc, 40))
         };
         state.push_str(&format!(
             "[{}] {}:L{} {} {}{}\n",
@@ -250,15 +250,12 @@ pub fn rerank_query_candidates(
             c.symbol.file_path,
             c.symbol.start_line,
             c.symbol.qualified_name,
-            truncate_chars(&c.symbol.signature, 85),
+            truncate_chars(&c.symbol.signature, 65),
             doc_snippet,
         ));
         questions.push((
             key.clone(),
-            format!(
-                "Is [{}] ({} in {}) directly relevant to answering the task?",
-                key, c.symbol.qualified_name, c.symbol.file_path
-            ),
+            format!("Is [{}] ({}) relevant?", key, c.symbol.qualified_name),
         ));
     }
 
