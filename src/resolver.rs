@@ -1069,59 +1069,65 @@ pub fn resolve_all_edges(
                     .or_else(|| caller_qname.rsplit_once('.'))
                     .map(|(o, _)| o.to_string());
 
-                let inferred_type: Option<String> = fn_local_binds
+                let resolve_fn_ret = |fname: &str| -> Option<String> {
+                    let cands = fn_return_types_by_name.get(fname)?;
+                    let mut uniq_types: HashSet<&str> = HashSet::new();
+                    let mut scoped_types: HashSet<&str> = HashSet::new();
+                    for (fid, rty) in cands {
+                        uniq_types.insert(rty.as_str());
+                        if *fid == *file_id
+                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                        {
+                            scoped_types.insert(rty.as_str());
+                        }
+                    }
+                    if scoped_types.len() == 1 {
+                        return scoped_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    if uniq_types.len() == 1 {
+                        return uniq_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    None
+                };
+                let resolve_field_ty = |fname: &str| -> Option<String> {
+                    if let Some(o) = caller_owner.as_ref() {
+                        if let Some(t) = field_type_by_owner.get(&(o.clone(), fname.to_string())) {
+                            return Some(t.clone());
+                        }
+                    }
+                    let cands = field_types_by_name.get(fname)?;
+                    let mut uniq_types: HashSet<&str> = HashSet::new();
+                    let mut scoped_types: HashSet<&str> = HashSet::new();
+                    for (fid, fty) in cands {
+                        uniq_types.insert(fty.as_str());
+                        if *fid == *file_id
+                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                        {
+                            scoped_types.insert(fty.as_str());
+                        }
+                    }
+                    if scoped_types.len() == 1 {
+                        return scoped_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    if uniq_types.len() == 1 {
+                        return uniq_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    None
+                };
+
+                let raw_local_bind = fn_local_binds
                     .and_then(|m| m.get(recv_tail).cloned())
-                    .or_else(|| mod_local_binds.and_then(|m| m.get(recv_tail).cloned()))
-                    .or_else(|| {
-                        // Enclosing struct field (`self.store.publish()`)
-                        caller_owner
-                            .as_ref()
-                            .and_then(|o| field_type_by_owner.get(&(o.clone(), recv_tail.to_string())).cloned())
-                    })
-                    .or_else(|| {
-                        // Cross-struct field (`request.payload.fields()`): prefer types defined in same/imported files,
-                        // or a unique field-type consensus across the repo
-                        let cands = field_types_by_name.get(recv_tail)?;
-                        let mut uniq_types: HashSet<&str> = HashSet::new();
-                        let mut scoped_types: HashSet<&str> = HashSet::new();
-                        for (fid, fty) in cands {
-                            uniq_types.insert(fty.as_str());
-                            if *fid == *file_id
-                                || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                            {
-                                scoped_types.insert(fty.as_str());
-                            }
-                        }
-                        if scoped_types.len() == 1 {
-                            return scoped_types.into_iter().next().map(|s| s.to_string());
-                        }
-                        if uniq_types.len() == 1 {
-                            return uniq_types.into_iter().next().map(|s| s.to_string());
-                        }
-                        None
-                    })
-                    .or_else(|| {
-                        // Chained getter return type (`self.record().fields()`, `local_record().fields()`):
-                        // resolve return type of `recv_tail` from same/imported files or unique repo consensus
-                        let cands = fn_return_types_by_name.get(recv_tail)?;
-                        let mut uniq_types: HashSet<&str> = HashSet::new();
-                        let mut scoped_types: HashSet<&str> = HashSet::new();
-                        for (fid, rty) in cands {
-                            uniq_types.insert(rty.as_str());
-                            if *fid == *file_id
-                                || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                            {
-                                scoped_types.insert(rty.as_str());
-                            }
-                        }
-                        if scoped_types.len() == 1 {
-                            return scoped_types.into_iter().next().map(|s| s.to_string());
-                        }
-                        if uniq_types.len() == 1 {
-                            return uniq_types.into_iter().next().map(|s| s.to_string());
-                        }
-                        None
-                    })
+                    .or_else(|| mod_local_binds.and_then(|m| m.get(recv_tail).cloned()));
+
+                let resolved_local_bind: Option<String> = match raw_local_bind {
+                    Some(ref s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
+                    Some(ref s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
+                    other => other,
+                };
+
+                let inferred_type: Option<String> = resolved_local_bind
+                    .or_else(|| resolve_field_ty(recv_tail))
+                    .or_else(|| resolve_fn_ret(recv_tail))
                     .or_else(|| {
                         if recv_tail
                             .chars()

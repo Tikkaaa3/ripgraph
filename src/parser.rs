@@ -1509,6 +1509,25 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                         let t = clean_type_name(prefix);
                         if t.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
                             ctx.bind_local(var, t);
+                            return;
+                        }
+                    }
+                    // Deferred return-type / field-type binding for `let r = self.record()?;` or `let r = &req.payload;`
+                    let has_call = vtxt.contains('(');
+                    let cleaned = clean_receiver(vtxt);
+                    let tail = cleaned
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&cleaned)
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&cleaned)
+                        .trim();
+                    if is_ident(tail) && tail != "self" {
+                        if has_call {
+                            ctx.bind_local(var, format!("@ret:{}", tail));
+                        } else {
+                            ctx.bind_local(var, format!("@field:{}", tail));
                         }
                     }
                 }
