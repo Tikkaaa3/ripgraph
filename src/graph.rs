@@ -335,6 +335,11 @@ impl CodeGraph {
             || task_lower.contains("error")
             || task_lower.contains("variant");
 
+        // Track the best production symbol per rare query token so a single huge file matching
+        // generic terms never hides sibling subsystems (e.g. DB repository / correlation / errors).
+        let mut best_sym_for_token: HashMap<&str, (i64, f64)> = HashMap::new();
+        let mut file_top_scores: HashMap<i64, Vec<f64>> = HashMap::new();
+
         for s in self.symbols.values() {
             let name_l = s.name.to_ascii_lowercase();
             let qname_l = s.qualified_name.to_ascii_lowercase();
@@ -346,6 +351,7 @@ impl CodeGraph {
             let mut score = 0.0;
             let mut matched_terms = 0usize;
             let mut exact_hit = false;
+            let mut matched_toks: Vec<&str> = Vec::new();
 
             let qname_dot_l = qname_l.replace("::", ".");
             // Exact code-identifier match (supports camelCase <-> snake_case and Class.method <-> Class::method)
@@ -406,6 +412,7 @@ impl CodeGraph {
                 }
                 if hit_this_tok {
                     matched_terms += 1;
+                    matched_toks.push(tok.as_str());
                 }
             }
 
@@ -425,23 +432,40 @@ impl CodeGraph {
                 if matches!(s.kind, SymbolKind::Constant) && !asks_consts_or_errors && fts_val < 0.65 {
                     score *= 0.65;
                 }
-                // Dampen generic base error/exception classes (`RuntimeException`, `Exception`, `Error`)
-                // when the query has >= 3 domain terms so PageRank doesn't push base classes ahead of
-                // specific subclasses like `CircularDependencyException` / `UnknownDependenciesException`.
-                if matches!(
+                // Dampen generic base error/exception classes and tiny generic utility helpers/constructors
+                // when the query has >= 3 domain terms so PageRank/body matches don't push `RuntimeException`,
+                // `isNil`, or `Failure::new` ahead of specific domain symbols.
+                if (matches!(
                     s.name.as_str(),
-                    "RuntimeException" | "Exception" | "Error" | "BaseException" | "HttpException"
-                ) && tokens.len() >= 3
+                    "RuntimeException"
+                        | "Exception"
+                        | "Error"
+                        | "BaseException"
+                        | "HttpException"
+                        | "new"
+                        | "default"
+                        | "from"
+                        | "into"
+                        | "isNil"
+                        | "isUndefined"
+                        | "isString"
+                        | "isObject"
+                        | "isFunction"
+                        | "isEmpty"
+                        | "isSymbol"
+                )) && tokens.len() >= 3
                     && !exact_hit
                 {
-                    score *= 0.45;
+                    score *= 0.30;
                 }
                 let is_test = s.is_test
                     || self
                         .files
                         .get(&s.file_id)
                         .map(|f| f.is_test)
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                    || path_l.starts_with("testing/")
+                    || path_l.contains("/testing/");
                 if is_test && !mentions_test {
                     score *= 0.08;
                 }
@@ -450,6 +474,18 @@ impl CodeGraph {
                 }
                 if exact_hit && s.kind != SymbolKind::Heading && !is_test {
                     has_exact_symbol_hit = true;
+                }
+                if (!is_test || mentions_test) && s.kind != SymbolKind::Heading {
+                    for &mt in &matched_toks {
+                        best_sym_for_token
+                            .entry(mt)
+                            .and_modify(|prev| {
+                                if score > prev.1 {
+                                    *prev = (s.id, score);
+                                }
+                            })
+                            .or_insert((s.id, score));
+                    }
                 }
                 sym_scores.insert(s.id, score);
                 sym_reasons.insert(
@@ -464,8 +500,16 @@ impl CodeGraph {
                         "lexical_match".to_string()
                     },
                 );
-                *file_seeds.entry(s.file_id).or_insert(0.0) += score;
+                file_top_scores.entry(s.file_id).or_default().push(score);
             }
+        }
+
+        // Prevent a single large file with 15+ matching helpers from dominating PageRank teleportation:
+        // aggregate only each file's top-2 symbol scores (`best + 0.35 * second_best`).
+        for (fid, mut scs) in file_top_scores {
+            scs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            let agg = scs[0] + scs.get(1).copied().unwrap_or(0.0) * 0.35;
+            file_seeds.insert(fid, agg);
         }
 
         // 2. Personalized PageRank as a MULTIPLICATIVE tie-breaker (never lets unrelated hubs like
@@ -496,12 +540,105 @@ impl CodeGraph {
                     *sc *= 1.0 + 0.22 * pr_val;
                 }
             }
+            // Multi-hit file coherence boost: when two files define the same exact symbol name
+            // (e.g. `fields/related.py:resolve_relation` vs `migrations/utils.py:resolve_relation`),
+            // prefer the file that also matched other query symbols (`lazy_related_operation`).
+            let mut strong_hits_per_file: HashMap<i64, usize> = HashMap::new();
+            for (&sid, &sc) in &sym_scores {
+                if sc >= 10.0 {
+                    if let Some(s) = self.symbols.get(&sid) {
+                        *strong_hits_per_file.entry(s.file_id).or_insert(0) += 1;
+                    }
+                }
+            }
+            for (&sid, sc) in sym_scores.iter_mut() {
+                let is_exact = sym_reasons
+                    .get(&sid)
+                    .map(|r| r == "exact_symbol")
+                    .unwrap_or(false);
+                if is_exact {
+                    if let Some(s) = self.symbols.get(&sid) {
+                        if *strong_hits_per_file.get(&s.file_id).unwrap_or(&0) >= 2 {
+                            *sc *= 1.18;
+                        }
+                    }
+                }
+            }
         }
 
-        // 3. Graph Neighborhood Expansion (1..=depth hops from top seed symbols)
-        let mut seed_list: Vec<(i64, f64)> = sym_scores.iter().map(|(&k, &v)| (k, v)).collect();
-        seed_list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        seed_list.truncate(10);
+        let is_ppr_noise = |sym: &Symbol| -> bool {
+            matches!(
+                sym.name.as_str(),
+                "RuntimeException"
+                    | "Exception"
+                    | "Error"
+                    | "BaseException"
+                    | "HttpException"
+                    | "new"
+                    | "default"
+                    | "from"
+                    | "into"
+                    | "clone"
+                    | "fmt"
+                    | "drop"
+                    | "isNil"
+                    | "isUndefined"
+                    | "isString"
+                    | "isObject"
+                    | "isFunction"
+                    | "isEmpty"
+                    | "isSymbol"
+            )
+        };
+
+        // 3. Graph Neighborhood Expansion (1..=depth hops from file-diversified seed symbols + rare-token coverage)
+        let mut all_seeds: Vec<(i64, f64)> = sym_scores.iter().map(|(&k, &v)| (k, v)).collect();
+        all_seeds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut seed_list: Vec<(i64, f64)> = Vec::new();
+        let mut seed_seen: HashSet<i64> = HashSet::new();
+        let mut seed_per_file: HashMap<i64, usize> = HashMap::new();
+        for (sid, sc) in &all_seeds {
+            if seed_list.len() >= 10 {
+                break;
+            }
+            if let Some(sym) = self.symbols.get(sid) {
+                let cnt = seed_per_file.entry(sym.file_id).or_insert(0);
+                if *cnt >= 2 {
+                    continue;
+                }
+                *cnt += 1;
+                seed_seen.insert(*sid);
+                seed_list.push((*sid, *sc));
+            }
+        }
+        // For multi-subsystem conceptual queries (>= 4 tokens), promote the top production hit of each
+        // rare query token into the seed set and apply a gentle coverage floor so distinct subsystems
+        // (e.g. DB repository, correlation, error enums) are never drowned out by one large file.
+        let mut rare_coverage_sids: HashSet<i64> = HashSet::new();
+        if tokens.len() >= 4 && !all_seeds.is_empty() {
+            let top_raw = all_seeds[0].1;
+            let mut sorted_toks: Vec<(&str, f64)> = idf_map.iter().map(|(&t, &v)| (t, v)).collect();
+            sorted_toks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            for (tok, idf) in sorted_toks.into_iter().take(6) {
+                if tok.len() < 5 || idf < 2.2 {
+                    continue;
+                }
+                if let Some(&(sid, raw_sc)) = best_sym_for_token.get(tok) {
+                    let sym_opt = self.symbols.get(&sid);
+                    let is_noise = sym_opt.map(|s| is_ppr_noise(s)).unwrap_or(true);
+                    let in_name = sym_opt
+                        .map(|s| s.name.to_ascii_lowercase().contains(tok))
+                        .unwrap_or(false);
+                    let min_ratio = if in_name { 0.14 } else { 0.25 };
+                    if !is_noise && raw_sc >= top_raw * min_ratio {
+                        rare_coverage_sids.insert(sid);
+                        if seed_seen.insert(sid) && seed_list.len() < 14 {
+                            seed_list.push((sid, raw_sc.max(top_raw * 0.55)));
+                        }
+                    }
+                }
+            }
+        }
 
         let mut call_paths: Vec<String> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
@@ -531,16 +668,31 @@ impl CodeGraph {
                         }
                         if let Some(dst_sid) = e.dst_symbol_id {
                             if let Some(dst_sym) = self.symbols.get(&dst_sid) {
+                                let dst_fp_l = dst_sym.file_path.to_ascii_lowercase();
                                 let dst_is_test = dst_sym.is_test
                                     || self
                                         .files
                                         .get(&dst_sym.file_id)
                                         .map(|f| f.is_test)
-                                        .unwrap_or(false);
+                                        .unwrap_or(false)
+                                    || dst_fp_l.starts_with("testing/")
+                                    || dst_fp_l.contains("/testing/");
                                 if dst_is_test && !mentions_test {
                                     continue;
                                 }
-                                let contrib = seed_score * decay * e.weight * 0.65;
+                                // Never let PPR bounce generic constructors (`Failure::new`) or base
+                                // exceptions (`Inherits -> RuntimeException`) back into top results!
+                                if is_ppr_noise(dst_sym)
+                                    && sym_reasons.get(&dst_sid).map(|r| r.as_str()) != Some("exact_symbol")
+                                {
+                                    continue;
+                                }
+                                let cross_factor = if dst_sym.file_id != src_sym.file_id {
+                                    0.72
+                                } else {
+                                    0.38
+                                };
+                                let contrib = seed_score * decay * e.weight * cross_factor;
                                 *next_frontier.entry(dst_sid).or_insert(0.0) += contrib;
                                 *sym_scores.entry(dst_sid).or_insert(0.0) += contrib;
                                 sym_reasons.entry(dst_sid).or_insert_with(|| {
@@ -585,7 +737,12 @@ impl CodeGraph {
                                     if is_test && !mentions_test {
                                         continue;
                                     }
-                                    let contrib = seed_score * decay * e.weight * 0.65;
+                                    let cross_factor = if caller_sym.file_id != src_sym.file_id {
+                                        0.72
+                                    } else {
+                                        0.38
+                                    };
+                                    let contrib = seed_score * decay * e.weight * cross_factor;
                                     *next_frontier.entry(caller_sid).or_insert(0.0) += contrib;
                                     *sym_scores.entry(caller_sid).or_insert(0.0) += contrib;
                                     sym_reasons.entry(caller_sid).or_insert_with(|| {
@@ -662,10 +819,71 @@ impl CodeGraph {
 
             let mut nf_vec: Vec<(i64, f64)> = next_frontier.into_iter().collect();
             nf_vec.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            nf_vec.truncate(12);
-            frontier = nf_vec;
+            // Diversify PPR frontier (<= 2 nodes per file) so expansion crosses crate/file boundaries
+            let mut nf_diverse: Vec<(i64, f64)> = Vec::new();
+            let mut nf_per_file: HashMap<i64, usize> = HashMap::new();
+            for (sid, sc) in nf_vec {
+                if nf_diverse.len() >= 12 {
+                    break;
+                }
+                if let Some(sym) = self.symbols.get(&sid) {
+                    let cnt = nf_per_file.entry(sym.file_id).or_insert(0);
+                    if *cnt >= 2 {
+                        continue;
+                    }
+                    *cnt += 1;
+                    nf_diverse.push((sid, sc));
+                }
+            }
+            frontier = nf_diverse;
             if frontier.is_empty() {
                 break;
+            }
+        }
+
+        // Apply gentle rare-token coverage floor (0.56 * max_raw) to distinct-subsystem rare-token winners
+        // BEFORE per-file decay so every major concept in a multi-subsystem query surfaces in top results.
+        let pre_max = sym_scores
+            .values()
+            .copied()
+            .fold(0.0_f64, f64::max)
+            .max(1e-9);
+        for sid in &rare_coverage_sids {
+            if let Some(sc) = sym_scores.get_mut(sid) {
+                let floor = pre_max * 0.56;
+                if *sc < floor {
+                    *sc = floor;
+                }
+            }
+        }
+
+        // Diminish repeated non-exact hits within the same file (1st: 1.00, 2nd: 0.90, 3rd: 0.60, 4th+: 0.40)
+        // so one huge file never monopolizes slots #1-#6 and hides sibling subsystems.
+        let mut by_file_order: Vec<(i64, f64)> = sym_scores.iter().map(|(&k, &v)| (k, v)).collect();
+        by_file_order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut seen_in_file: HashMap<i64, usize> = HashMap::new();
+        for (sid, _) in by_file_order {
+            if let Some(sym) = self.symbols.get(&sid) {
+                let is_exact = sym_reasons
+                    .get(&sid)
+                    .map(|r| r == "exact_symbol")
+                    .unwrap_or(false);
+                if is_exact {
+                    continue;
+                }
+                let rank_in_file = *seen_in_file.entry(sym.file_id).or_insert(0);
+                *seen_in_file.get_mut(&sym.file_id).unwrap() += 1;
+                let decay = match rank_in_file {
+                    0 => 1.0,
+                    1 => 0.90,
+                    2 => 0.60,
+                    _ => 0.40,
+                };
+                if decay < 1.0 {
+                    if let Some(sc) = sym_scores.get_mut(&sid) {
+                        *sc *= decay;
+                    }
+                }
             }
         }
 
@@ -693,25 +911,22 @@ impl CodeGraph {
             .collect();
 
         // When the query does not ask about tests and production matches exist, exclude test symbols
-        // completely so `tests/*` fixtures never crowd out production code in `<symbol>` or `<related_symbols>`.
+        // completely so `tests/*` and `testing/*` fixtures never crowd out production code in `<symbol>` or `<related_symbols>`.
         if !mentions_test {
-            let has_prod = ranked.iter().any(|r| {
-                !r.symbol.is_test
-                    && !self
+            let is_test_or_testing = |r: &RankedSymbol| {
+                let fp_l = r.symbol.file_path.to_ascii_lowercase();
+                r.symbol.is_test
+                    || self
                         .files
                         .get(&r.symbol.file_id)
                         .map(|f| f.is_test)
                         .unwrap_or(false)
-            });
+                    || fp_l.starts_with("testing/")
+                    || fp_l.contains("/testing/")
+            };
+            let has_prod = ranked.iter().any(|r| !is_test_or_testing(r));
             if has_prod {
-                ranked.retain(|r| {
-                    !r.symbol.is_test
-                        && !self
-                            .files
-                            .get(&r.symbol.file_id)
-                            .map(|f| f.is_test)
-                            .unwrap_or(false)
-                });
+                ranked.retain(|r| !is_test_or_testing(r));
             }
         }
 
@@ -749,7 +964,7 @@ impl CodeGraph {
         let sym_query_norm = sym_query.replace("::", ".");
         let sym_query_canon = canonical_ident(&sym_query_norm);
 
-        let mut scored: Vec<(i32, usize, &Symbol)> = Vec::new();
+        let mut scored: Vec<(i32, usize, usize, usize, &Symbol)> = Vec::new();
         for s in self.symbols.values() {
             if let Some(ref pf) = path_filter {
                 if !s.file_path.to_ascii_lowercase().contains(pf) {
@@ -795,18 +1010,72 @@ impl CodeGraph {
             if sym_is_test {
                 rank -= 25;
             }
-            let in_deg = self.sym_in.get(&s.id).map(|v| v.len()).unwrap_or(0);
-            scored.push((rank, in_deg, s));
+            // Penalize static frontend assets (`/static/`, `/assets/`, `/vendor/`, `.min.js`) so backend
+            // core methods (`django/apps/registry.py:Apps::populate`) always beat bundled JS (`prepopulate.js`).
+            let fp_lower = s.file_path.to_ascii_lowercase();
+            if fp_lower.contains("/static/")
+                || fp_lower.starts_with("static/")
+                || fp_lower.contains("/assets/")
+                || fp_lower.contains("/vendor/")
+                || fp_lower.ends_with(".min.js")
+                || fp_lower.ends_with(".bundle.js")
+            {
+                rank -= 22;
+            }
+            let mut prod_in_deg = 0usize;
+            let mut total_in_deg = 0usize;
+            if let Some(in_edges) = self.sym_in.get(&s.id) {
+                total_in_deg = in_edges.len();
+                for &eidx in in_edges {
+                    let e = &self.edges[eidx];
+                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                        continue;
+                    }
+                    let src_is_test = e
+                        .src_symbol_id
+                        .and_then(|sid| self.symbols.get(&sid))
+                        .map(|sym| sym.is_test)
+                        .unwrap_or(false)
+                        || self
+                            .files
+                            .get(&e.src_file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false);
+                    if !src_is_test {
+                        prod_in_deg += 1;
+                    }
+                }
+            }
+            let prod_file_in = self
+                .file_in
+                .get(&s.file_id)
+                .map(|v| {
+                    v.iter()
+                        .filter(|&&eidx| {
+                            let e = &self.edges[eidx];
+                            matches!(e.kind, EdgeKind::Imports | EdgeKind::Calls | EdgeKind::Inherits)
+                                && !self
+                                    .files
+                                    .get(&e.src_file_id)
+                                    .map(|f| f.is_test)
+                                    .unwrap_or(false)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            scored.push((rank, prod_in_deg, prod_file_in, total_in_deg, s));
         }
 
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.name.len().cmp(&b.2.name.len()))
-                .then_with(|| a.2.file_path.cmp(&b.2.file_path))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
+                .then_with(|| a.4.file_path.cmp(&b.4.file_path))
         });
 
-        scored.into_iter().map(|(_, _, s)| s.clone()).collect()
+        scored.into_iter().map(|(_, _, _, _, s)| s.clone()).collect()
     }
 
     /// Extract local Enum/Struct/Trait/Interface definitions referenced in a symbol's signature
@@ -1437,7 +1706,9 @@ impl CodeGraph {
         });
         hop3_callers.truncate(16);
 
-        // 4. Deeper frontier count (Hop 4+ when max_depth>=3, or Hop 3+ when max_depth==2)
+        // 4. Deeper production frontier (Hop 4+ when max_depth>=3, or Hop 3+ when max_depth==2).
+        // When max_depth >= 3 and the production Hop-4 frontier is compact (1..=10), preserve
+        // up to 8 compact entry-point paths so upstream entrypoints at Hop 4 are never hidden behind a bare count.
         let frontier_for_deeper: Vec<i64> = if max_depth >= 3 {
             hop3_sym_ids.iter().copied().collect()
         } else if max_depth >= 2 {
@@ -1446,7 +1717,12 @@ impl CodeGraph {
             hop1_sym_ids.iter().copied().collect()
         };
         let mut deeper_syms: HashSet<i64> = HashSet::new();
+        let mut deeper_candidates: Vec<(f64, String, usize, String)> = Vec::new();
+        let mut deeper_seen_pair: HashSet<(i64, i64)> = HashSet::new();
         for sid in frontier_for_deeper {
+            let Some(dst_sym) = self.symbols.get(&sid) else {
+                continue;
+            };
             if let Some(in_edges) = self.sym_in.get(&sid) {
                 for &eidx in in_edges {
                     let e = &self.edges[eidx];
@@ -1457,13 +1733,60 @@ impl CodeGraph {
                                 && !hop2_sym_ids.contains(&src_sid)
                                 && !hop3_sym_ids.contains(&src_sid)
                             {
+                                let Some(src_sym) = self.symbols.get(&src_sid) else {
+                                    continue;
+                                };
+                                let src_is_test = src_sym.is_test
+                                    || self
+                                        .files
+                                        .get(&src_sym.file_id)
+                                        .map(|f| f.is_test)
+                                        .unwrap_or(false);
+                                if src_is_test {
+                                    continue;
+                                }
                                 deeper_syms.insert(src_sid);
+                                if max_depth >= 3 && deeper_seen_pair.insert((src_sid, sid)) {
+                                    let line = e.line.unwrap_or(src_sym.start_line);
+                                    let call_path = format!(
+                                        "{}:{} (L{}-{}):L{} -> {}:{}",
+                                        src_sym.file_path,
+                                        src_sym.qualified_name,
+                                        src_sym.start_line,
+                                        src_sym.end_line,
+                                        line,
+                                        dst_sym.file_path,
+                                        dst_sym.qualified_name
+                                    );
+                                    deeper_candidates.push((
+                                        e.weight,
+                                        src_sym.file_path.clone(),
+                                        line,
+                                        call_path,
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        let deeper_entry_points: Vec<String> =
+            if max_depth >= 3 && hop3_callers.len() <= 6 && !deeper_syms.is_empty() && deeper_syms.len() <= 8 {
+            deeper_candidates.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            deeper_candidates
+                .into_iter()
+                .take(8)
+                .map(|(_, _, _, p)| p)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // 5. Forward dependencies (direct Calls / Inherits from target)
         let mut forward_deps: Vec<Symbol> = Vec::new();
@@ -1601,6 +1924,7 @@ impl CodeGraph {
             hop2_truncated: 0,
             hop3_callers,
             deeper_count: deeper_syms.len(),
+            deeper_entry_points,
             forward_deps,
             forward_chains,
             tests,

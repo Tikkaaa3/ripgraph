@@ -322,6 +322,8 @@ pub struct ImpactReport {
     pub hop2_truncated: usize,
     pub hop3_callers: Vec<ImpactCaller>,
     pub deeper_count: usize,
+    /// Compact 1-line Hop-4 production entry-point paths when the Hop-4 frontier is small (`1..=10`).
+    pub deeper_entry_points: Vec<String>,
     pub forward_deps: Vec<Symbol>,
     /// Multi-hop production forward call chains (Hop 1..depth via `sym_out`) for `--direction callees|both`.
     pub forward_chains: Vec<String>,
