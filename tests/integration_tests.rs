@@ -1,5 +1,5 @@
 use ripgraph::graph::{apply_impact_caps, CodeGraph};
-use ripgraph::model::EdgeKind;
+use ripgraph::model::{EdgeKind, ImpactDirection};
 use ripgraph::packer::{estimate_tokens, OutputFormat};
 use ripgraph::reranker::ClassifierBackend;
 use ripgraph::store::GraphStore;
@@ -868,5 +868,435 @@ fn v050_fts5_body_search_porter_stemming_and_file_diversity() {
         "Per-file diversity cap must emit <=2 full blocks from scanner.ts, got {}:\n{}",
         scanner_full_blocks,
         q
+    );
+}
+
+#[test]
+fn v060_python_inheritance_barrels_submodules_singletons_and_test_isolation() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(
+        &tmp,
+        "myfw/handlers/base.py",
+        r#"class BaseHandler:
+    def load_middleware(self):
+        return []
+
+    def setup(self):
+        return True
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "myfw/handlers/wsgi.py",
+        r#"from myfw.handlers.base import BaseHandler
+
+class UnrelatedSibling:
+    def load_middleware(self):
+        return "wrong"
+
+class WSGIHandler(BaseHandler):
+    def __init__(self):
+        super().setup()
+        self.load_middleware()
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "myfw/db/__init__.py",
+        r#"from myfw.db.utils import CustomDbError
+from myfw.db.registry import apps
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "myfw/db/utils.py",
+        r#"class CustomDbError(Exception):
+    pass
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "myfw/db/registry.py",
+        r#"class Apps:
+    def get_model(self, name):
+        return name
+
+apps = Apps()
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "myfw/db/transaction.py",
+        r#"def atomic(using=None):
+    return using
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "myfw/views.py",
+        r#"from myfw.db import transaction, CustomDbError, apps
+
+def run_view(buf):
+    buf.seek(0)
+    apps.get_model("User")
+    return transaction.atomic("default")
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "tests/test_buf.py",
+        r#"class MockFile:
+    def seek(self, pos):
+        return pos
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let edges = store.all_edges().unwrap();
+
+    let sym_id = |path: &str, qname: &str| {
+        symbols
+            .iter()
+            .find(|s| s.file_path == path && s.qualified_name == qname)
+            .unwrap_or_else(|| panic!("missing symbol {}::{}", path, qname))
+            .id
+    };
+
+    let wsgi_init = sym_id("myfw/handlers/wsgi.py", "WSGIHandler::__init__");
+    let base_lm = sym_id("myfw/handlers/base.py", "BaseHandler::load_middleware");
+    let base_setup = sym_id("myfw/handlers/base.py", "BaseHandler::setup");
+    let sibling_lm = sym_id("myfw/handlers/wsgi.py", "UnrelatedSibling::load_middleware");
+    let run_view = sym_id("myfw/views.py", "run_view");
+    let apps_get_model = sym_id("myfw/db/registry.py", "Apps::get_model");
+    let tx_atomic = sym_id("myfw/db/transaction.py", "atomic");
+    let custom_err = sym_id("myfw/db/utils.py", "CustomDbError");
+    let mock_seek = sym_id("tests/test_buf.py", "MockFile::seek");
+
+    // 1. Inherited self.load_middleware() and super().setup() resolve to BaseHandler, NOT UnrelatedSibling!
+    assert!(
+        edges.iter().any(|e| e.kind == EdgeKind::Calls && e.src_symbol_id == Some(wsgi_init) && e.dst_symbol_id == Some(base_lm)),
+        "WSGIHandler::__init__ self.load_middleware() must resolve to BaseHandler::load_middleware"
+    );
+    assert!(
+        edges.iter().any(|e| e.kind == EdgeKind::Calls && e.src_symbol_id == Some(wsgi_init) && e.dst_symbol_id == Some(base_setup)),
+        "WSGIHandler::__init__ super().setup() must resolve to BaseHandler::setup"
+    );
+    assert!(
+        !edges.iter().any(|e| e.kind == EdgeKind::Calls && e.src_symbol_id == Some(wsgi_init) && e.dst_symbol_id == Some(sibling_lm)),
+        "WSGIHandler::__init__ must NOT cross-wire to UnrelatedSibling::load_middleware"
+    );
+
+    // 2. Python submodule import `from myfw.db import transaction` -> `transaction.atomic()`
+    assert!(
+        edges.iter().any(|e| e.kind == EdgeKind::Calls && e.src_symbol_id == Some(run_view) && e.dst_symbol_id == Some(tx_atomic)),
+        "from myfw.db import transaction; transaction.atomic() must resolve to myfw/db/transaction.py:atomic"
+    );
+
+    // 3. Python __init__.py barrel re-export `from myfw.db import CustomDbError`
+    assert!(
+        edges.iter().any(|e| e.kind == EdgeKind::Imports && e.dst_symbol_id == Some(custom_err)),
+        "from myfw.db import CustomDbError must link through __init__.py barrel to myfw/db/utils.py:CustomDbError"
+    );
+
+    // 4. Python module-level singleton `apps = Apps()` -> `apps.get_model()`
+    assert!(
+        edges.iter().any(|e| e.kind == EdgeKind::Calls && e.src_symbol_id == Some(run_view) && e.dst_symbol_id == Some(apps_get_model)),
+        "from myfw.db import apps; apps.get_model() must resolve to Apps::get_model"
+    );
+
+    // 5. Production code must NEVER fall back to test fixture MockFile::seek via unique_global
+    assert!(
+        !edges.iter().any(|e| e.kind == EdgeKind::Calls && e.src_symbol_id == Some(run_view) && e.dst_symbol_id == Some(mock_seek)),
+        "Production run_view must NOT link to test fixture MockFile::seek"
+    );
+}
+
+#[test]
+fn v060_exact_case_targets_py_skeletons_dot_query_and_hub_compaction() {
+    let tmp = TempDir::new().unwrap();
+
+    // Companion function `atomic` + large Python class `Atomic` (>55 lines)
+    let mut big_class = String::from(
+        "class Atomic:\n    \"\"\"Transaction context manager.\"\"\"\n    def __init__(self, using=None, savepoint=True, durable=False):\n        self.using = using\n        self.savepoint = savepoint\n        self.durable = durable\n",
+    );
+    for i in 0..25 {
+        big_class.push_str(&format!("    def step_{}(self):\n        return {}\n", i, i));
+    }
+    big_class.push_str("\ndef atomic(using=None, savepoint=True, durable=False):\n    return Atomic(using, savepoint, durable)\n");
+    write_test_file(&tmp, "myfw/transaction.py", &big_class);
+
+    write_test_file(
+        &tmp,
+        "myfw/service_a.py",
+        "from myfw.transaction import atomic\ndef save_a():\n    return atomic('default')\n",
+    );
+    write_test_file(
+        &tmp,
+        "myfw/service_b.py",
+        "from myfw.transaction import atomic\ndef save_b():\n    return atomic('default')\n",
+    );
+    for i in 0..9 {
+        write_test_file(
+            &tmp,
+            &format!("tests/test_tx_{}.py", i),
+            &format!(
+                "from myfw.transaction import atomic\ndef test_case_{}():\n    atomic()\n    atomic()\n",
+                i
+            ),
+        );
+    }
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // 1. Multi-impact `atomic Atomic` must resolve BOTH `def atomic` AND `class Atomic` (exact-case preference!)
+    let multi = ripgraph::run_multi_impact(
+        tmp.path(),
+        &["atomic".to_string(), "Atomic".to_string()],
+        None,
+        2,
+        10,
+        3500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+        false,
+        ImpactDirection::Callers,
+    )
+    .unwrap();
+    assert!(
+        multi.contains("target=\"myfw/transaction.py:atomic\"")
+            && multi.contains("target=\"myfw/transaction.py:Atomic\""),
+        "impact atomic Atomic must resolve both def atomic and class Atomic:\n{}",
+        multi
+    );
+
+    // 2. Python class skeleton for large `class Atomic` must include `def __init__` and `def step_0` (NOT empty!)
+    assert!(
+        multi.contains("def __init__") && multi.contains("def step_0"),
+        "Large Python class skeleton must list def methods:\n{}",
+        multi
+    );
+
+    // 3. Hub with 9 test files compacts [test] files and STILL includes `<hop1_callers>` prod snippets!
+    assert!(
+        multi.contains("<hop1_callers") && multi.contains("save_a") && multi.contains("--include-tests"),
+        "Hub impact must compact >6 test files and preserve <hop1_callers> prod snippets:\n{}",
+        multi
+    );
+
+    // 4. Dot-qualified query `Atomic.step_0` must hit exact symbol AND exclude tests/ from <call_paths>
+    let q = ripgraph::run_query(
+        tmp.path(),
+        "Atomic.step_0",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q.contains("Atomic::step_0"),
+        "Dot-qualified query Atomic.step_0 must surface Atomic::step_0:\n{}",
+        q
+    );
+    if let Some(cp_start) = q.find("<call_paths>") {
+        let cp_end = q[cp_start..].find("</call_paths>").unwrap_or(0) + cp_start;
+        let cp = &q[cp_start..cp_end];
+        assert!(
+            !cp.contains("tests/"),
+            "Non-test query <call_paths> must not leak tests/ edges:\n{}",
+            cp
+        );
+    }
+}
+
+#[test]
+fn v061_prod_hop2_ignores_test_fanin_and_task_preranks_hub_callers() {
+    let tmp = TempDir::new().unwrap();
+
+    // Target `get_resolver` -> Hop-1 `resolve` -> Hop-2 `is_valid_path` -> Hop-3 `CommonMiddleware::process`
+    // Plus 45 test callers of `resolve` that previously pushed `sym_in.len() > 40` and dropped Hop 2 & Hop 3!
+    write_test_file(&tmp, "myfw/resolvers.py", "def get_resolver():\n    return None\n");
+    write_test_file(
+        &tmp,
+        "myfw/base.py",
+        "from myfw.resolvers import get_resolver\ndef resolve(path):\n    return get_resolver()\ndef is_valid_path(path):\n    return resolve(path)\n",
+    );
+    write_test_file(
+        &tmp,
+        "myfw/middleware.py",
+        "from myfw.base import is_valid_path\nclass CommonMiddleware:\n    def process(self, path):\n        return is_valid_path(path)\n",
+    );
+    let mut big_test = String::from("from myfw.base import resolve\n");
+    for i in 0..45 {
+        big_test.push_str(&format!("def test_resolve_{}():\n    resolve('/p{}')\n", i, i));
+    }
+    write_test_file(&tmp, "tests/test_resolve_many.py", &big_test);
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    let imp = ripgraph::run_impact(
+        tmp.path(),
+        "get_resolver",
+        None,
+        3,
+        10,
+        3500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp.contains("is_valid_path") && imp.contains("CommonMiddleware::process"),
+        "Heavy test fan-in on Hop-1 `resolve` must NOT drop prod Hop-2 (`is_valid_path`) or Hop-3 (`CommonMiddleware::process`):\n{}",
+        imp
+    );
+}
+
+#[test]
+fn v070_zero_test_query_diversity_forward_chains_and_file_outlines() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(
+        &tmp,
+        "myfw/handlers/base.py",
+        r#"class BaseHandler:
+    def _get_response(self, req):
+        cb = self.resolve_request(req)
+        return cb(req)
+    def resolve_request(self, req):
+        return get_resolver()
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "myfw/handlers/wsgi.py",
+        r#"from myfw.handlers.base import BaseHandler
+class WSGIHandler(BaseHandler):
+    def __call__(self, environ):
+        return self._get_response(environ)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "myfw/resolvers.py",
+        "def get_resolver():\n    return None\n",
+    );
+    // 8 sibling classes all defining `references_model` in one directory
+    for i in 0..8 {
+        write_test_file(
+            &tmp,
+            &format!("myfw/migrations/op_{}.py", i),
+            &format!("class Op{}:\n    def references_model(self, m):\n        return m\n", i),
+        );
+    }
+    write_test_file(
+        &tmp,
+        "myfw/registry.py",
+        "class Apps:\n    def populate(self):\n        return self.lazy_model_operation()\n    def lazy_model_operation(self):\n        return True\n",
+    );
+    write_test_file(
+        &tmp,
+        "tests/test_handlers.py",
+        r#"from myfw.handlers.wsgi import WSGIHandler
+def test_wsgi_a():
+    WSGIHandler()
+def test_wsgi_b():
+    WSGIHandler()
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // 1. Non-test query must NOT include tests/test_handlers.py in <related_symbols>
+    let q_handlers = ripgraph::run_query(
+        tmp.path(),
+        "WSGIHandler BaseHandler _get_response",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !q_handlers.contains("tests/test_handlers.py"),
+        "Non-test query must not leak tests/test_handlers.py:\n{}",
+        q_handlers
+    );
+
+    // 2. Sibling-method diversity prevents `references_model` from flooding full slices
+    let q_mig = ripgraph::run_query(
+        tmp.path(),
+        "lazy model references populate app registry",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let ref_full_count = q_mig.matches("::references_model\" rel=").count();
+    assert!(
+        ref_full_count <= 1,
+        "Per-name diversity cap must allow <=1 full slice of references_model, got {}:\n{}",
+        ref_full_count,
+        q_mig
+    );
+
+    // 3. `impact --direction callees` traces multi-hop forward call chains (WSGIHandler::__call__ -> _get_response -> resolve_request)
+    let fwd = ripgraph::run_multi_impact(
+        tmp.path(),
+        &["WSGIHandler::__call__".to_string()],
+        None,
+        3,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+        false,
+        ImpactDirection::Callees,
+    )
+    .unwrap();
+    assert!(
+        fwd.contains("<forward_call_chains")
+            && fwd.contains("BaseHandler::_get_response")
+            && fwd.contains("BaseHandler::resolve_request"),
+        "--direction callees must trace multi-hop forward pipeline:\n{}",
+        fwd
+    );
+
+    // 4. `slice --outline` returns compact AST outlines for multiple files in one call
+    let out = ripgraph::run_outline(
+        tmp.path(),
+        &[
+            "myfw/handlers/base.py".to_string(),
+            "myfw/handlers/wsgi.py".to_string(),
+        ],
+        2000,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        out.contains("<outline_pack")
+            && out.contains("myfw/handlers/base.py")
+            && out.contains("def _get_response")
+            && out.contains("class WSGIHandler"),
+        "run_outline must pack compact AST outlines for multiple files:\n{}",
+        out
     );
 }
