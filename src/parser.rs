@@ -434,6 +434,12 @@ fn walk_node(node: Node, ctx: &mut ExtractCtx) {
         if is_callable {
             ctx.active_fn_stack.push(qname);
             pushed_fn = true;
+            // Bind Go method receiver variable (`func (s *Server) Handle()` -> `s -> Server`)
+            if ctx.language == Language::Go && kind == "method_declaration" {
+                if let Some((Some(recv_var), recv_ty)) = extract_go_receiver(node, ctx) {
+                    ctx.bind_local(&recv_var, recv_ty);
+                }
+            }
         }
     } else if ctx.language == Language::Rust && kind == "impl_item" {
         if let Some(ty) = node.child_by_field_name("type") {
@@ -788,25 +794,47 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
             "method_declaration" => {
                 let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                 let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
-                Some((
-                    make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
-                    false,
-                    true,
-                ))
+                let mut sym = make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx);
+                if let Some((_, recv_ty)) = extract_go_receiver(node, ctx) {
+                    sym.qualified_name = format!("{}::{}", recv_ty, name);
+                }
+                Some((sym, false, true))
             }
             "type_spec" => {
                 let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                 let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
-                let ty_kind = node
-                    .child_by_field_name("type")
+                let ty_node = node.child_by_field_name("type");
+                let ty_kind = ty_node
                     .map(|t| match t.kind() {
                         "struct_type" => SymbolKind::Struct,
                         "interface_type" => SymbolKind::Interface,
                         _ => SymbolKind::TypeAlias,
                     })
                     .unwrap_or(SymbolKind::TypeAlias);
+                let supertypes = if let Some(tn) = ty_node {
+                    if tn.kind() == "struct_type" {
+                        extract_go_embedded_types(tn, ctx)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let enters_scope = ty_kind == SymbolKind::Struct;
                 Some((
-                    make_sym(name, ty_kind, start_line, end_line, exported, Vec::new(), node, ctx),
+                    make_sym(name, ty_kind, start_line, end_line, exported, supertypes, node, ctx),
+                    enters_scope,
+                    false,
+                ))
+            }
+            "const_spec" | "var_spec" if ctx.active_fn_stack.is_empty() && ctx.scope_stack.is_empty() => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                if !is_ident(name) || name == "_" {
+                    return None;
+                }
+                let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                Some((
+                    make_sym(name, SymbolKind::Constant, start_line, end_line, exported, Vec::new(), node, ctx),
                     false,
                     false,
                 ))
@@ -1214,13 +1242,146 @@ fn extract_go_import(node: Node, ctx: &mut ExtractCtx) {
     let raw_module = ctx.text(path_node).trim_matches('"').to_string();
     let alias = node
         .child_by_field_name("name")
-        .map(|n| ctx.text(n).to_string());
+        .map(|n| ctx.text(n).trim().to_string())
+        .filter(|s| !s.is_empty() && s != "_");
     ctx.imports.push(ParsedImport {
         raw_module,
         imported_name: None,
         alias,
         line,
     });
+}
+
+fn is_go_builtin_type(t: &str) -> bool {
+    matches!(
+        t,
+        "any"
+            | "bool"
+            | "byte"
+            | "comparable"
+            | "complex64"
+            | "complex128"
+            | "error"
+            | "float32"
+            | "float64"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "rune"
+            | "string"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+    )
+}
+
+fn clean_go_type_name(raw: &str) -> String {
+    let s = raw
+        .trim()
+        .trim_start_matches('*')
+        .trim_start_matches("[]")
+        .trim_start_matches("...")
+        .trim();
+    // Skip composite type syntax like `map[...]...`, `chan ...`, `func(...)`, `interface{...}`, `struct{...}`
+    if s.starts_with("map[")
+        || s.starts_with("chan ")
+        || s.starts_with("<-chan")
+        || s.starts_with("func(")
+        || s.starts_with("interface{")
+        || s.starts_with("struct{")
+    {
+        return String::new();
+    }
+    let no_gen = s.split('[').next().unwrap_or(s).trim();
+    let leaf = no_gen.rsplit('.').next().unwrap_or(no_gen).trim();
+    if leaf.len() >= 2
+        && !is_go_builtin_type(leaf)
+        && leaf
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+        && leaf.chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
+        leaf.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn extract_go_receiver(node: Node, ctx: &ExtractCtx) -> Option<(Option<String>, String)> {
+    let recv = node.child_by_field_name("receiver")?;
+    let mut cursor = recv.walk();
+    for ch in recv.named_children(&mut cursor) {
+        if ch.kind() == "parameter_declaration" {
+            let ty_node = ch.child_by_field_name("type")?;
+            let ty = clean_go_type_name(ctx.text(ty_node));
+            if ty.is_empty() {
+                return None;
+            }
+            let var = ch
+                .child_by_field_name("name")
+                .map(|n| ctx.text(n).trim().to_string())
+                .filter(|v| is_ident(v) && v != "_");
+            return Some((var, ty));
+        }
+    }
+    None
+}
+
+fn extract_go_embedded_types(struct_node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = struct_node.walk();
+    for ch in struct_node.named_children(&mut cursor) {
+        if ch.kind() == "field_declaration_list" {
+            let mut fc = ch.walk();
+            for field in ch.named_children(&mut fc) {
+                if field.kind() == "field_declaration" && field.child_by_field_name("name").is_none() {
+                    if let Some(tn) = field.child_by_field_name("type") {
+                        let ty = clean_go_type_name(ctx.text(tn));
+                        if !ty.is_empty() && !out.contains(&ty) {
+                            out.push(ty);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_go_rhs_hint(val: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut cur = val;
+    if cur.kind() == "unary_expression" {
+        if let Some(op) = cur.child_by_field_name("operand") {
+            cur = op;
+        }
+    }
+    if cur.kind() == "composite_literal" {
+        if let Some(tn) = cur.child_by_field_name("type") {
+            let ty = clean_go_type_name(ctx.text(tn));
+            if !ty.is_empty() {
+                return Some(ty);
+            }
+        }
+        return None;
+    }
+    let vtxt = ctx.text(val).trim();
+    let has_call = vtxt.contains('(');
+    let cleaned = clean_receiver(vtxt);
+    let tail = cleaned.rsplit('.').next().unwrap_or(&cleaned).trim();
+    if is_ident(tail) {
+        if has_call {
+            return Some(format!("@ret:{}", tail));
+        }
+        return Some(format!("@field:{}", tail));
+    }
+    None
 }
 
 fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
@@ -1242,6 +1403,21 @@ fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
                 let fty = clean_type_name(ctx.text(t));
                 if is_ident(fname) && !fty.is_empty() {
                     ctx.field_types.push((owner, fname.to_string(), fty));
+                }
+            }
+        }
+        // Go struct field: `store *Store` or `a, b *Handler`
+        (Language::Go, "field_declaration") => {
+            if let Some(t) = node.child_by_field_name("type") {
+                let fty = clean_go_type_name(ctx.text(t));
+                if !fty.is_empty() {
+                    let mut cursor = node.walk();
+                    for ch in node.children_by_field_name("name", &mut cursor) {
+                        let fname = ctx.text(ch).trim();
+                        if is_ident(fname) {
+                            ctx.field_types.push((owner.clone(), fname.to_string(), fty.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -1533,6 +1709,64 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                 }
             }
         }
+        // Go function/method parameters (`r *http.Request, store *Store`)
+        (Language::Go, "parameter_declaration") => {
+            if ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            if let Some(t) = node.child_by_field_name("type") {
+                let fty = clean_go_type_name(ctx.text(t));
+                if !fty.is_empty() {
+                    let mut cursor = node.walk();
+                    for ch in node.children_by_field_name("name", &mut cursor) {
+                        let var = ctx.text(ch).trim();
+                        if is_ident(var) {
+                            ctx.bind_local(var, fty.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Go `var srv *Server` or `var srv = NewServer()`
+        (Language::Go, "var_spec") => {
+            if let Some(n) = node.child_by_field_name("name") {
+                let var = ctx.text(n).trim();
+                if !is_ident(var) || var == "_" {
+                    return;
+                }
+                if let Some(t) = node.child_by_field_name("type") {
+                    let fty = clean_go_type_name(ctx.text(t));
+                    if !fty.is_empty() {
+                        ctx.bind_local(var, fty);
+                        return;
+                    }
+                }
+                if let Some(val) = node.child_by_field_name("value") {
+                    if let Some(hint) = extract_go_rhs_hint(val, ctx) {
+                        ctx.bind_local(var, hint);
+                    }
+                }
+            }
+        }
+        // Go short var declaration: `srv := NewServer()`, `cfg := &Config{}`, `db, err := Open()`
+        (Language::Go, "short_var_declaration") => {
+            if let (Some(lhs), Some(rhs)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) {
+                let first_var = lhs
+                    .named_child(0)
+                    .map(|n| ctx.text(n).trim())
+                    .unwrap_or("");
+                if !is_ident(first_var) || first_var == "_" {
+                    return;
+                }
+                let first_rhs = rhs.named_child(0).unwrap_or(rhs);
+                if let Some(hint) = extract_go_rhs_hint(first_rhs, ctx) {
+                    ctx.bind_local(first_var, hint);
+                }
+            }
+        }
         // C# / Java `AuthService svc = new AuthService();`
         (Language::CSharp | Language::Java, "variable_declaration" | "local_variable_declaration") => {
             let txt = ctx.text(node).trim();
@@ -1591,8 +1825,8 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
         (None, raw)
     };
 
-    // Strip generic turbofish or type args from callee (`foo::<T>` -> `foo`)
-    let callee = callee.split('<').next().unwrap_or(callee).trim();
+    // Strip generic turbofish or type args from callee (`foo::<T>` / Go `foo[T]` -> `foo`)
+    let callee = callee.split(['<', '[']).next().unwrap_or(callee).trim();
     if callee.is_empty() || !is_ident(callee) || is_noise_call(callee) {
         return;
     }
