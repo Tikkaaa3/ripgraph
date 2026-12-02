@@ -4,12 +4,12 @@ Fast, local-first Rust codebase knowledge graph, SQLite FTS5 hybrid retriever, a
 
 ## Why `ripgraph`?
 
-- **Zero-LSP Tree-sitter AST + 3-Layer Scoped Resolver**: Extracts symbols, exported constants, signatures, docstrings, body snippets, imports (`tsconfig.json` aliases, monorepo `packages/*/package.json` workspaces, and transitive TS/JS barrel `export *` re-exports), per-function local bindings, Rust struct fields & TypeScript constructor parameter properties, supertypes, Jest/Vitest/Mocha & Rust `#[cfg(test)]` test links, and cross-stack route/IPC links across **Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C#, Java, and Markdown**.
-- **Incremental SQLite WAL + FTS5 BM25 Store (`.ripgraph/index.db`)**: BLAKE3 content-hashed store with millisecond single-file `sync` and built-in **SQLite FTS5 (`porter unicode61`)** weighted `bm25()` search over camelCase/snake_case-split symbol names, paths, signatures, docs, and body snippets.
+- **Zero-LSP Tree-sitter AST + 3-Layer Scoped Resolver**: Extracts symbols, exported constants & Python module singletons, signatures, docstrings, body snippets, imports (`tsconfig.json` aliases, monorepo `packages/*/package.json` workspaces, TS/JS `export *` barrels, Python `__init__.py` barrels & `from pkg import submod` submodule imports), per-function local bindings, Rust struct fields, TS constructor parameter properties, Python `self.attr` field types, inheritance-aware `self.*`/`cls.*`/`super().*` resolution, Jest/Vitest/Mocha & Rust `#[cfg(test)]` test links, and cross-stack route/IPC links across **Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C#, Java, and Markdown**.
+- **Incremental SQLite WAL + FTS5 BM25 Store (`.ripgraph/index.db`)**: BLAKE3 content-hashed store with `git status` fast-path sync and built-in **SQLite FTS5 (`porter unicode61`)** weighted `bm25()` search over camelCase/snake_case-split symbol names, paths, signatures, docs, and body snippets.
 - **Git Co-Change Coupling**: Mines `git log` for files that change together to surface hidden coupling across tests, schemas, and configs.
-- **Adaptive Hop 0 / Hop 1 / Hop 2 / Hop 3+ Impact Analysis**: Emits target code (or a compact OOP class skeleton for large classes), signature-referenced types/enums, exhaustive `<all_caller_files coverage="exact|partial">` grouped by enclosing function/method + line range, explicit `<unresolved_same_name>` diagnostics, production-first snippets, Hop 2/3 call chains, tests, and co-change files.
-- **Adaptive Local System-1 Reranking (`--classifier auto`)**: Automatically invokes local **Laya 421M (CPU `:8081`)** or **Clef-Flash 9B (GPU `:8082`)** `/v1/systemone` only when needed (conceptual/fuzzy queries and large production hubs), while skipping it on exact symbol lookups for sub-second latency. Gracefully falls back to pure FTS5 + structural PageRank scoring if offline.
-- **Hard Token-Budget Context Packing & Batch `slice`**: Emits fresh, line-numbered XML / Markdown / JSON strictly capped to `--budget` tokens, with per-file diversity caps (`≤ 2` full slices/file in `query`) and one-call multi-target `ripgraph slice`.
+- **Bidirectional Adaptive Hop 0 / Hop 1 / Hop 2 / Hop 3+ Impact Analysis**: Emits target code (or a compact OOP class skeleton for large TS/Python/Java/Rust classes), signature-referenced types/enums, exhaustive `<all_caller_files coverage="exact|partial">` grouped by enclosing function/method + line range (with automatic hub test-file compaction and `--include-tests` opt-in), explicit `<unresolved_same_name>` diagnostics, task-aware production-first snippets, Hop 2/3 callers, and multi-hop `<forward_call_chains>` (`--direction callers|callees|both`).
+- **Adaptive Local System-1 Reranking (`--classifier auto`)**: Automatically invokes local **Laya 421M (CPU `:8081`)** or **Clef-Flash 9B (GPU `:8082`)** `/v1/systemone` only when needed (gentle `0.35` semantic tie-breaker on conceptual/fuzzy queries and task-aware pre-ranked production hubs), while skipping it on exact symbol lookups (`Type::method` and `Class.method`) for sub-second latency. Gracefully falls back to pure FTS5 + structural PageRank scoring if offline.
+- **Pointer-First Context Packing, Batch `slice` & Multi-File `--outline`**: Emits fresh, line-numbered XML / Markdown / JSON strictly capped to `--budget` tokens, with zero test leakage in non-test queries, file/name/directory diversity caps, explicit-range `ripgraph slice`, and compact multi-file `ripgraph slice --outline`.
 
 ## CLI Usage
 
@@ -24,11 +24,13 @@ ripgraph sync src/auth/service.ts
 # Hybrid FTS5 BM25 + graph + adaptive Laya query with hard token budget
 ripgraph query "how does call resolution handle overloaded methods" --budget 2500
 
-# Blast-radius impact analysis (supports 1 or more symbols in a single call)
+# Blast-radius impact analysis (callers, forward callees, or both)
 ripgraph impact AuthService::save --task "add tenantId parameter" --depth 3 --budget 3500
+ripgraph impact ASGIHandler::handle --direction callees --depth 3 --budget 2500
 
-# Batch-read multiple symbols, path:line (auto-expanding to enclosing fn), or path:start-end
+# Batch-read multiple symbols, path:line (auto-expanding to enclosing fn), path:start-end, or file outlines
 ripgraph slice AuthService::save src/auth/controller.ts:42 src/types.ts:10-45 --budget 3000
+ripgraph slice --outline src/handlers/base.py src/handlers/asgi.py --budget 2000
 
 # Compact PageRank AST skeleton map of the codebase
 ripgraph map --budget 2500
