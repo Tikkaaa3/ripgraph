@@ -1,5 +1,5 @@
 use crate::graph::ResolvedSlice;
-use crate::model::{EdgeKind, FileRecord, ImpactReport, RankedSymbol, Symbol, SymbolKind};
+use crate::model::{EdgeKind, FileRecord, ImpactDirection, ImpactReport, RankedSymbol, Symbol, SymbolKind};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -103,13 +103,18 @@ fn extract_symbol_slice(
     let s = sym.start_line.max(1).min(lines.len());
     let e = sym.end_line.max(s).min(lines.len());
 
+    let is_python = sym.file_path.ends_with(".py");
+    let class_indent = lines[s - 1].len() - lines[s - 1].trim_start().len();
+
     let mut picked: Vec<usize> = Vec::new();
-    // Always include opening header + top fields (up to 10 lines or until first method/constructor)
-    let header_cap = (s + 9).min(e);
+    // Always include opening header + top fields/docstring (up to 10 lines or until first method/constructor)
+    let header_cap = (s + if is_python { 6 } else { 9 }).min(e);
     for idx in s..=header_cap {
         let trimmed = lines[idx - 1].trim();
         if idx > s
             && (trimmed.starts_with("constructor(")
+                || trimmed.starts_with("def ")
+                || trimmed.starts_with("async def ")
                 || trimmed.starts_with("public ")
                 || trimmed.starts_with("protected ")
                 || trimmed.starts_with("async ")
@@ -125,10 +130,53 @@ fn extract_symbol_slice(
     // Scan remaining class lines for fields & member/method/constructor signatures
     let scan_start = picked.last().copied().unwrap_or(s) + 1;
     let mut skipped_members = 0usize;
+    let mut in_py_init = false;
+    let mut py_init_indent = 0usize;
+    let mut py_init_attrs = 0usize;
     for idx in scan_start..=e {
         let raw = lines[idx - 1];
         let indent = raw.len() - raw.trim_start().len();
         let trimmed = raw.trim();
+        if is_python {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let rel_indent = indent.saturating_sub(class_indent);
+            let is_member_indent = (1..=8).contains(&rel_indent);
+            if is_member_indent
+                && (trimmed.starts_with("def ")
+                    || trimmed.starts_with("async def ")
+                    || trimmed.starts_with("class ")
+                    || trimmed.starts_with("@property")
+                    || trimmed.starts_with("@classmethod")
+                    || trimmed.starts_with("@staticmethod")
+                    || trimmed.starts_with("@cached_property"))
+            {
+                in_py_init = trimmed.starts_with("def __init__(");
+                py_init_indent = indent;
+                if picked.len() < skeleton_max_lines {
+                    picked.push(idx);
+                } else {
+                    skipped_members += 1;
+                }
+                continue;
+            }
+            if in_py_init {
+                if indent <= py_init_indent {
+                    in_py_init = false;
+                } else if trimmed.starts_with("self.")
+                    && trimmed.contains('=')
+                    && !trimmed.contains("==")
+                    && py_init_attrs < 6
+                    && picked.len() < skeleton_max_lines
+                {
+                    picked.push(idx);
+                    py_init_attrs += 1;
+                }
+            }
+            continue;
+        }
+
         // Class-level members in TS/Java/C#/Rust sit at shallow indentation (1..=6 spaces or 1 tab)
         let is_shallow = (1..=6).contains(&indent) || raw.starts_with('\t');
         if !is_shallow || trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('*') {
@@ -196,8 +244,8 @@ pub fn build_file_skeleton(symbols: &[&Symbol], max_symbols: usize) -> String {
     let mut out = String::new();
     for s in sorted.iter().take(max_symbols) {
         let exp = if s.exported { "" } else { "[internal] " };
-        let sig = if s.signature.len() > 130 {
-            format!("{}...", &s.signature[..127])
+        let sig = if s.signature.len() > 95 {
+            format!("{}...", &s.signature[..92])
         } else {
             s.signature.clone()
         };
@@ -304,13 +352,17 @@ pub fn pack_query_result(
         }
     }
 
-    // 2. Full code slices (or compact skeletons for huge OOP classes) for top hits,
-    //    diversified to <=2 full slices per file so one file never hogs the pack, reserving >=28% for <related_symbols>.
-    let max_full = if budget >= 3500 { 6 } else { 5 };
-    let max_lines = if budget >= 3500 { 55 } else { 42 };
-    let full_budget_cap = (hard_limit * 72) / 100;
+    // 2. Pointer-first code slices: emit up to 3 COMPLETE, un-truncated top slices (or compact OOP class
+    //    skeletons) rather than 7 half-truncated 28-line snippets that force double-reads and bloat context,
+    //    diversified by file (<=2), symbol name (<=1), and non-exact directory (<=2).
+    let max_full = if budget >= 3500 { 4 } else { 3 };
+    let max_lines = if budget >= 3500 { 65 } else { 55 };
+    let skel_max_lines = 22usize;
+    let full_budget_cap = (hard_limit * 58) / 100;
     let mut shown_sym_ids: HashSet<i64> = HashSet::new();
     let mut per_file_full: HashMap<&str, usize> = HashMap::new();
+    let mut per_name_full: HashMap<&str, usize> = HashMap::new();
+    let mut per_dir_nonexact: HashMap<&str, usize> = HashMap::new();
 
     for r in ranked.iter() {
         if shown_sym_ids.len() >= max_full {
@@ -319,7 +371,21 @@ pub fn pack_query_result(
         if *per_file_full.get(r.symbol.file_path.as_str()).unwrap_or(&0) >= 2 {
             continue;
         }
-        let slice = extract_symbol_slice(repo_root, &r.symbol, max_lines, 45, 24);
+        // Prevent sibling subclasses defining the same method name (`references_model`) from taking multiple full slots
+        if *per_name_full.get(r.symbol.name.as_str()).unwrap_or(&0) >= 1 {
+            continue;
+        }
+        let dir = r
+            .symbol
+            .file_path
+            .rsplit_once('/')
+            .map(|(d, _)| d)
+            .unwrap_or("");
+        let is_exact = r.reason == "exact_symbol";
+        if !is_exact && *per_dir_nonexact.get(dir).unwrap_or(&0) >= 2 {
+            continue;
+        }
+        let slice = extract_symbol_slice(repo_root, &r.symbol, max_lines, 40, skel_max_lines);
         let block = if format == OutputFormat::Xml {
             format!(
                 "<symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" rel=\"{:.2}\">\n{}</symbol>\n\n",
@@ -352,6 +418,10 @@ pub fn pack_query_result(
             used += toks;
             shown_sym_ids.insert(r.symbol.id);
             *per_file_full.entry(r.symbol.file_path.as_str()).or_insert(0) += 1;
+            *per_name_full.entry(r.symbol.name.as_str()).or_insert(0) += 1;
+            if !is_exact {
+                *per_dir_nonexact.entry(dir).or_insert(0) += 1;
+            }
         } else if used == 0 {
             let allowed_chars = (hard_limit as f64 * 3.3) as usize;
             let trimmed: String = block.chars().take(allowed_chars).collect();
@@ -364,16 +434,41 @@ pub fn pack_query_result(
             *per_file_full.entry(r.symbol.file_path.as_str()).or_insert(0) += 1;
             break;
         } else {
-            break;
+            // Try a smaller next symbol instead of aborting early if this symbol was huge
+            continue;
         }
     }
 
-    // 3. Compact 1-line signatures ONLY for remaining relevant symbols (NO whole-file irrelevant bloat!)
-    let remaining: Vec<&RankedSymbol> = ranked
-        .iter()
-        .filter(|r| !shown_sym_ids.contains(&r.symbol.id))
-        .take(20)
-        .collect();
+    // 3. Compact 1-line signatures ONLY for remaining relevant symbols (diversified by name & dir)
+    let mut per_name_rel: HashMap<&str, usize> = HashMap::new();
+    let mut per_dir_rel_nonexact: HashMap<&str, usize> = HashMap::new();
+    let mut remaining: Vec<&RankedSymbol> = Vec::new();
+    for r in ranked.iter() {
+        if shown_sym_ids.contains(&r.symbol.id) {
+            continue;
+        }
+        let is_exact = r.reason == "exact_symbol";
+        if !is_exact && *per_name_rel.get(r.symbol.name.as_str()).unwrap_or(&0) >= 2 {
+            continue;
+        }
+        let dir = r
+            .symbol
+            .file_path
+            .rsplit_once('/')
+            .map(|(d, _)| d)
+            .unwrap_or("");
+        if !is_exact && *per_dir_rel_nonexact.get(dir).unwrap_or(&0) >= 4 {
+            continue;
+        }
+        *per_name_rel.entry(r.symbol.name.as_str()).or_insert(0) += 1;
+        if !is_exact {
+            *per_dir_rel_nonexact.entry(dir).or_insert(0) += 1;
+        }
+        remaining.push(r);
+        if remaining.len() >= 20 {
+            break;
+        }
+    }
     if !remaining.is_empty() {
         let mut sec = if format == OutputFormat::Xml {
             "<related_symbols>\n".to_string()
@@ -440,6 +535,8 @@ pub fn pack_impact_result(
     classifier_used: &str,
     budget_tokens: usize,
     format: OutputFormat,
+    include_tests: bool,
+    direction: ImpactDirection,
 ) -> String {
     let budget = budget_tokens.max(400);
     if format == OutputFormat::Json {
@@ -570,35 +667,96 @@ pub fn pack_impact_result(
         }
     }
 
-    // 1c. Exhaustive `<all_caller_files>` grouped by enclosing function + definition line range
-    if !report.all_hop1_files.is_empty() {
+    let show_callers = direction != ImpactDirection::Callees;
+    let show_forward_chains = direction != ImpactDirection::Callers;
+
+    // 1c. Exhaustive `<all_caller_files>` grouped by enclosing function + definition line range.
+    //     Always list ALL production files first; on large hubs (>6 test files), compact `[test]`
+    //     files into 1-line summaries (capped at 8 files unless `include_tests` is true) and cap
+    //     section budget so `<hop1_callers>` production snippets always fit on Turn 1!
+    if show_callers && !report.all_hop1_files.is_empty() {
         let total_sites: usize = report
             .all_hop1_files
             .iter()
             .flat_map(|f| f.groups.iter())
             .map(|g| g.call_lines.len())
             .sum();
+        let prod_file_count = report.all_hop1_files.iter().filter(|f| !f.is_test).count();
+        let test_file_count = report.all_hop1_files.len().saturating_sub(prod_file_count);
+        let compact_tests = !include_tests && prod_file_count > 0 && test_file_count > 6;
+        let max_compact_test_files = 8usize;
+
         let mut sec = if format == OutputFormat::Xml {
             format!(
-                "<all_caller_files total_files=\"{}\" total_sites=\"{}\" coverage=\"{}\">\n",
+                "<all_caller_files total_files=\"{}\" prod_files=\"{}\" test_files=\"{}\" total_sites=\"{}\" coverage=\"{}\">\n",
                 report.all_hop1_files.len(),
+                prod_file_count,
+                test_file_count,
                 total_sites,
                 xml_escape_attr(&report.coverage)
             )
         } else {
             format!(
-                "### All Resolved Direct Caller Files ({} files, {} call sites · coverage: {})\n",
+                "### All Resolved Direct Caller Files ({} files: {} prod, {} test, {} call sites · coverage: {})\n",
                 report.all_hop1_files.len(),
+                prod_file_count,
+                test_file_count,
                 total_sites,
                 report.coverage
             )
         };
-        let mut listed_files = 0usize;
+        // Reserve room for <hop1_callers> snippets & Hop 2/3 when there are many files,
+        // while still guaranteeing production files fit up to 62% of remaining budget.
+        let prod_sec_cap = (hard_limit.saturating_sub(used)) * 62 / 100;
+        let total_sec_cap = if include_tests {
+            hard_limit.saturating_sub(used)
+        } else {
+            (hard_limit.saturating_sub(used)) * 52 / 100
+        };
+        let mut listed_prod = 0usize;
+        let mut listed_test = 0usize;
+        let mut omitted_test_sites = 0usize;
         let max_import_only_files = 28usize;
         let mut import_only_shown = 0usize;
+
         for f in &report.all_hop1_files {
             let tag = if f.is_test { " [test]" } else { "" };
             let is_import_only = f.groups.len() == 1 && f.groups[0].caller_qname == "<import>";
+            let sec_cap = if !f.is_test { prod_sec_cap } else { total_sec_cap };
+
+            if f.is_test && compact_tests {
+                let file_sites: usize = f.groups.iter().map(|g| g.call_lines.len()).sum();
+                if listed_test >= max_compact_test_files {
+                    omitted_test_sites += file_sites;
+                    continue;
+                }
+                let mut sample_lines: Vec<String> = f
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.call_lines.iter())
+                    .take(5)
+                    .map(|l| format!("L{}", l))
+                    .collect();
+                if file_sites > 5 {
+                    sample_lines.push(format!("+{}", file_sites - 5));
+                }
+                let compact = format!(
+                    "  {} [test] ({} sites: {})\n",
+                    f.file_path,
+                    file_sites,
+                    sample_lines.join(", ")
+                );
+                if estimate_tokens(&sec) + estimate_tokens(&compact) + 25 > sec_cap
+                    || used + estimate_tokens(&sec) + estimate_tokens(&compact) + 25 > hard_limit
+                {
+                    omitted_test_sites += file_sites;
+                    continue;
+                }
+                sec.push_str(&compact);
+                listed_test += 1;
+                continue;
+            }
+
             if is_import_only {
                 if import_only_shown >= max_import_only_files {
                     continue;
@@ -609,20 +767,41 @@ pub fn pack_impact_result(
                     .map(|l| format!("L{}", l))
                     .collect();
                 let compact = format!("  {}{} (import {})\n", f.file_path, tag, lines.join(", "));
-                if used + estimate_tokens(&sec) + estimate_tokens(&compact) + 25 > hard_limit {
+                if estimate_tokens(&sec) + estimate_tokens(&compact) + 25 > sec_cap
+                    || used + estimate_tokens(&sec) + estimate_tokens(&compact) + 25 > hard_limit
+                {
+                    if f.is_test {
+                        omitted_test_sites += f.groups[0].call_lines.len();
+                        continue;
+                    }
                     break;
                 }
                 sec.push_str(&compact);
                 import_only_shown += 1;
-                listed_files += 1;
+                if f.is_test {
+                    listed_test += 1;
+                } else {
+                    listed_prod += 1;
+                }
                 continue;
             }
+
             let header = format!("  {}{}\n", f.file_path, tag);
-            if used + estimate_tokens(&sec) + estimate_tokens(&header) + 25 > hard_limit {
+            if estimate_tokens(&sec) + estimate_tokens(&header) + 25 > sec_cap
+                || used + estimate_tokens(&sec) + estimate_tokens(&header) + 25 > hard_limit
+            {
+                if f.is_test {
+                    omitted_test_sites += f.groups.iter().map(|g| g.call_lines.len()).sum::<usize>();
+                    continue;
+                }
                 break;
             }
             sec.push_str(&header);
-            listed_files += 1;
+            if f.is_test {
+                listed_test += 1;
+            } else {
+                listed_prod += 1;
+            }
             for g in &f.groups {
                 let def_str = match g.def_lines {
                     Some((s, e)) => format!(" (L{}-{})", s, e),
@@ -630,16 +809,23 @@ pub fn pack_impact_result(
                 };
                 let lines: Vec<String> = g.call_lines.iter().map(|l| format!("L{}", l)).collect();
                 let row = format!("    {}{}: {}\n", g.caller_qname, def_str, lines.join(", "));
-                if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
+                if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > sec_cap
+                    || used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit
+                {
                     break;
                 }
                 sec.push_str(&row);
             }
         }
-        if listed_files < report.all_hop1_files.len() {
+        let omitted_prod = prod_file_count.saturating_sub(listed_prod);
+        let omitted_test = test_file_count.saturating_sub(listed_test);
+        if omitted_prod > 0 {
+            sec.push_str(&format!("  ... (+{} more prod files)\n", omitted_prod));
+        }
+        if omitted_test > 0 {
             sec.push_str(&format!(
-                "  ... (+{} more files)\n",
-                report.all_hop1_files.len() - listed_files
+                "  ... (+{} more test files, {} sites; pass --include-tests for full test listing)\n",
+                omitted_test, omitted_test_sites
             ));
         }
         if format == OutputFormat::Xml {
@@ -656,7 +842,7 @@ pub fn pack_impact_result(
 
     // 1d. Honest deterministic diagnostic: if any raw AST calls to `target.name` could not be
     // statically typed, list them explicitly so the agent has zero blind spots.
-    if !report.unresolved_same_name.is_empty() {
+    if show_callers && !report.unresolved_same_name.is_empty() {
         let total_unres: usize = report
             .unresolved_same_name
             .iter()
@@ -695,7 +881,7 @@ pub fn pack_impact_result(
     }
 
     // 2. Hop 1: Direct caller call-site slices (production FIRST; cap test snippets to <=2 when prod exists)
-    if !report.hop1_callers.is_empty() || report.hop1_truncated > 0 {
+    if show_callers && (!report.hop1_callers.is_empty() || report.hop1_truncated > 0) {
         let test_paths: HashSet<&str> = report
             .all_hop1_files
             .iter()
@@ -729,6 +915,7 @@ pub fn pack_impact_result(
             .iter()
             .any(|c| c.edge_kind != EdgeKind::Imports);
         let mut import_snippets_shown = 0usize;
+        let mut snippets_per_file: HashMap<&str, Vec<usize>> = HashMap::new();
 
         for c in &report.hop1_callers {
             let is_test = c.symbol.as_ref().map(|s| s.is_test).unwrap_or(false)
@@ -744,6 +931,15 @@ pub fn pack_impact_result(
                     continue;
                 }
                 import_snippets_shown += 1;
+            }
+            // Diversify Hop-1 snippets: skip overlapping lines within 4 lines of an already shown
+            // snippet in the same file, and cap to <=2 snippets per file when other files exist!
+            let prev_lines = snippets_per_file.entry(c.file_path.as_str()).or_default();
+            if prev_lines.iter().any(|&pl| pl.abs_diff(c.line) <= 4) {
+                continue;
+            }
+            if report.all_hop1_files.len() >= 4 && prev_lines.len() >= 2 {
+                continue;
             }
             let sym_name = c
                 .symbol
@@ -774,6 +970,7 @@ pub fn pack_impact_result(
                 sec.push_str(&full_item);
                 sec_used += item_toks;
                 added_any = true;
+                prev_lines.push(c.line);
                 if is_test {
                     test_snippets_shown += 1;
                 }
@@ -793,7 +990,7 @@ pub fn pack_impact_result(
     }
 
     // 3. Hop 2: Transitive callers (signatures + call paths)
-    if !report.hop2_callers.is_empty() || report.hop2_truncated > 0 {
+    if show_callers && (!report.hop2_callers.is_empty() || report.hop2_truncated > 0) {
         let mut sec = if format == OutputFormat::Xml {
             format!(
                 "<hop2_callers shown=\"{}\" truncated=\"{}\">\n",
@@ -843,7 +1040,7 @@ pub fn pack_impact_result(
     }
 
     // 4. Hop 3: Entry-point callers (compact 1-line paths)
-    if !report.hop3_callers.is_empty() || report.deeper_count > 0 {
+    if show_callers && (!report.hop3_callers.is_empty() || report.deeper_count > 0) {
         let mut sec = if format == OutputFormat::Xml {
             format!(
                 "<hop3_entry_points shown=\"{}\" deeper_hop4_plus=\"{}\">\n",
@@ -876,7 +1073,38 @@ pub fn pack_impact_result(
         }
     }
 
-    // 5. Forward dependencies (AST signatures)
+    // 5. Multi-hop forward call chains (when `--direction callees|both`) + direct forward dependencies
+    if show_forward_chains && !report.forward_chains.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<forward_call_chains count=\"{}\">\n",
+                report.forward_chains.len()
+            )
+        } else {
+            format!(
+                "### Multi-Hop Forward Call Chains ({})\n",
+                report.forward_chains.len()
+            )
+        };
+        for ch in &report.forward_chains {
+            let line = format!("  {}\n", ch);
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 18 > hard_limit {
+                break;
+            }
+            sec.push_str(&line);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</forward_call_chains>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
     if !report.forward_deps.is_empty() {
         let mut sec = if format == OutputFormat::Xml {
             "<forward_deps>\n".to_string()
@@ -998,9 +1226,21 @@ pub fn pack_slices(
     let mut body = String::new();
     let mut used = 0usize;
     let mut shown = 0usize;
-    let per_slice_max = if slices.len() <= 2 { 110 } else { 70 };
+    let default_per_slice_max = if slices.len() <= 2 { 140 } else { 90 };
 
     for sl in slices {
+        // Respect explicit `path:start-end` ranges (bounded only by `--budget`) so agents don't
+        // fall back to `cat | sed` when reading a 200-line range!
+        let is_explicit_range = sl
+            .label
+            .rsplit_once(':')
+            .map(|(_, rhs)| rhs.contains('-'))
+            .unwrap_or(false);
+        let per_slice_max = if is_explicit_range {
+            500
+        } else {
+            default_per_slice_max
+        };
         let code = extract_code_slice(
             repo_root,
             &sl.file_path,
@@ -1061,6 +1301,103 @@ pub fn pack_slices(
         format!(
             "## ripgraph Batch Slice ({}/{} shown · {}/{} tok)\n\n{}",
             shown, slices.len(), final_used, budget, body
+        )
+    }
+}
+
+/// Pack compact AST outlines (`Lstart-Lend: signature`) for multiple files (`ripgraph slice --outline`).
+pub fn pack_file_outlines(
+    outlines: &[(&FileRecord, Vec<&Symbol>)],
+    budget_tokens: usize,
+    format: OutputFormat,
+) -> String {
+    let budget = budget_tokens.max(300);
+    if format == OutputFormat::Json {
+        let items: Vec<_> = outlines
+            .iter()
+            .map(|(f, syms)| {
+                let sym_rows: Vec<_> = syms
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "name": s.qualified_name,
+                            "kind": s.kind.as_str(),
+                            "lines": format!("{}-{}", s.start_line, s.end_line),
+                            "signature": s.signature,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "path": f.path,
+                    "lines": f.line_count,
+                    "symbols": sym_rows,
+                })
+            })
+            .collect();
+        return serde_json::to_string_pretty(&json!({
+            "budget_tokens": budget,
+            "files": items,
+        }))
+        .unwrap_or_default();
+    }
+
+    let hard_limit = budget.saturating_sub(45);
+    let mut body = String::new();
+    let mut used = 0usize;
+    let mut shown = 0usize;
+    let max_syms_per_file = if outlines.len() <= 3 { 80 } else { 45 };
+
+    for (f, syms) in outlines {
+        let skel = build_file_skeleton(syms, max_syms_per_file);
+        let block = if format == OutputFormat::Xml {
+            format!(
+                "<file_outline path=\"{}\" lines=\"{}\" symbols=\"{}\">\n{}</file_outline>\n\n",
+                xml_escape_attr(&f.path),
+                f.line_count,
+                syms.len(),
+                skel
+            )
+        } else {
+            format!(
+                "### `{}` ({} lines · {} symbols)\n```\n{}```\n\n",
+                f.path,
+                f.line_count,
+                syms.len(),
+                skel
+            )
+        };
+        let t = estimate_tokens(&block);
+        if used + t <= hard_limit || shown == 0 {
+            body.push_str(&block);
+            used += t;
+            shown += 1;
+        } else {
+            break;
+        }
+    }
+
+    if body.is_empty() {
+        body.push_str("<!-- No matching files resolved for outline specs. -->\n");
+    }
+
+    let final_used = estimate_tokens(&body) + 35;
+    if format == OutputFormat::Xml {
+        format!(
+            "<outline_pack shown=\"{}\" requested=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</outline_pack>\n",
+            shown,
+            outlines.len(),
+            budget,
+            final_used,
+            body
+        )
+    } else {
+        format!(
+            "## ripgraph File Outlines ({}/{} files · {}/{} tok)\n\n{}",
+            shown,
+            outlines.len(),
+            final_used,
+            budget,
+            body
         )
     }
 }
