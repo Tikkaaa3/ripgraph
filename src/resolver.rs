@@ -596,11 +596,14 @@ pub fn resolve_all_edges(
     }
 
     let tsconfig = load_tsconfig_paths(repo_root);
+    let go_module_path = load_go_module_path(repo_root);
     let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
 
     let mut file_by_id: HashMap<i64, &FileRecord> = HashMap::new();
     let mut path_to_id: HashMap<String, i64> = HashMap::new();
     let mut stem_to_ids: HashMap<String, Vec<i64>> = HashMap::new();
+    // Go package-directory index: repo-relative dir (`"pkg/server"`, `""` for root) -> non-test `.go` file IDs
+    let mut go_pkg_files_by_dir: HashMap<String, Vec<i64>> = HashMap::new();
     for f in &files {
         file_by_id.insert(f.id, f);
         path_to_id.insert(f.path.clone(), f.id);
@@ -611,6 +614,14 @@ pub fn resolve_all_edges(
             .to_string();
         if !stem.is_empty() {
             stem_to_ids.entry(stem).or_default().push(f.id);
+        }
+        if f.language == Language::Go && !f.is_test {
+            let dir = f
+                .path
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
+            go_pkg_files_by_dir.entry(dir).or_default().push(f.id);
         }
     }
 
@@ -707,11 +718,104 @@ pub fn resolve_all_edges(
     let mut imported_files: HashMap<i64, HashSet<i64>> = HashMap::new();
     // file_id -> local_name_or_alias -> (dst_file_id, original_imported_name_or_none_for_namespace)
     let mut import_bindings: HashMap<i64, HashMap<String, (i64, Option<String>)>> = HashMap::new();
+    // Go package-directory bindings: file_id -> local_pkg_alias -> Vec<dst_file_id> in imported Go package dir
+    let mut go_pkg_import_bindings: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
+
+    // Every Go file implicitly sees all non-test sibling `.go` files in the same package directory
+    for f in &files {
+        if f.language == Language::Go {
+            let dir = f
+                .path
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
+            if let Some(siblings) = go_pkg_files_by_dir.get(&dir) {
+                for &sib_id in siblings {
+                    if sib_id != f.id {
+                        imported_files.entry(f.id).or_default().insert(sib_id);
+                        if f.is_test {
+                            edges.push(GraphEdge {
+                                src_file_id: f.id,
+                                dst_file_id: sib_id,
+                                src_symbol_id: None,
+                                dst_symbol_id: None,
+                                kind: EdgeKind::TestOf,
+                                weight: 0.9,
+                                line: None,
+                                detail: "go_same_pkg_test".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     for (file_id, raw_module, imported_name, alias, line) in &raw_imports {
         let Some(src_file) = file_by_id.get(file_id) else {
             continue;
         };
+
+        // Go package-directory import resolution via `go.mod` module prefix or directory suffix match
+        if src_file.language == Language::Go {
+            if let Some(pkg_fids) = resolve_go_package_dir(
+                raw_module,
+                go_module_path.as_deref(),
+                &go_pkg_files_by_dir,
+            ) {
+                let pkg_key = alias
+                    .as_deref()
+                    .filter(|a| *a != "." && *a != "_")
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| {
+                        raw_module
+                            .trim_end_matches('/')
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(raw_module)
+                            .to_string()
+                    });
+                let is_dot_import = alias.as_deref() == Some(".");
+                let mut valid_fids = Vec::new();
+                for dst_fid in pkg_fids {
+                    if dst_fid == *file_id {
+                        continue;
+                    }
+                    valid_fids.push(dst_fid);
+                    imported_files.entry(*file_id).or_default().insert(dst_fid);
+                    edges.push(GraphEdge {
+                        src_file_id: *file_id,
+                        dst_file_id: dst_fid,
+                        src_symbol_id: None,
+                        dst_symbol_id: None,
+                        kind: EdgeKind::Imports,
+                        weight: 1.0,
+                        line: Some(*line),
+                        detail: raw_module.clone(),
+                    });
+                    if src_file.is_test {
+                        edges.push(GraphEdge {
+                            src_file_id: *file_id,
+                            dst_file_id: dst_fid,
+                            src_symbol_id: None,
+                            dst_symbol_id: None,
+                            kind: EdgeKind::TestOf,
+                            weight: 0.9,
+                            line: Some(*line),
+                            detail: "go_pkg_test_import".to_string(),
+                        });
+                    }
+                }
+                if !is_dot_import && !pkg_key.is_empty() && !valid_fids.is_empty() {
+                    go_pkg_import_bindings
+                        .entry(*file_id)
+                        .or_default()
+                        .insert(pkg_key, valid_fids);
+                }
+                continue;
+            }
+        }
+
         let is_reexport = imported_name
             .as_deref()
             .map(|s| s.starts_with("__reexport__"))
@@ -997,7 +1101,23 @@ pub fn resolve_all_edges(
             }
 
             // 2b: Receiver is an imported module/namespace alias (`store.all_files()`, `transaction.atomic()`),
-            // OR an imported class (`Class.method()`), OR an imported module-level singleton (`apps.get_model()`)
+            // OR an imported Go package (`head.Open()`, `router.New()`), OR an imported class/singleton
+            if resolved.is_empty() && !is_super_recv && src_file.language == Language::Go {
+                if let Some(pkg_fids) = go_pkg_import_bindings
+                    .get(file_id)
+                    .and_then(|m| m.get(recv_tail))
+                {
+                    for &dst_fid in pkg_fids {
+                        if let Some(list) = syms_by_file_name.get(&(dst_fid, callee_name.clone())) {
+                            for dst in list {
+                                if dst.exported {
+                                    resolved.push((*dst, 0.96, "go_imported_pkg_call"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if resolved.is_empty() && !is_super_recv {
                 if let Some(binds) = file_imp_binds {
                     if let Some((dst_fid, orig_name)) = binds.get(recv_tail) {
@@ -1199,6 +1319,20 @@ pub fn resolve_all_edges(
                             }
                         }
                     }
+                    // Also traverse embedded structs / superclasses (`s.BaseMethod()`, `child.inherited()`)
+                    if resolved.is_empty() {
+                        for dst in resolve_in_ancestors(
+                            &clean_type,
+                            callee_name,
+                            *file_id,
+                            file_imports,
+                            &supertypes_by_class,
+                            &syms_by_type_method,
+                            &file_by_id,
+                        ) {
+                            resolved.push((dst, 0.92, "typed_recv_inherited"));
+                        }
+                    }
                 }
             }
 
@@ -1237,12 +1371,33 @@ pub fn resolve_all_edges(
                 }
             }
 
-            // 1b: Same-file symbol
+            // 1b: Same-file symbol (plus Go same-package sibling `.go` files in the same directory)
             if resolved.is_empty() {
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
                     for dst in list {
                         if Some(dst.id) != src_sym_id {
                             resolved.push((*dst, 0.92, "same_file"));
+                        }
+                    }
+                }
+            }
+            if resolved.is_empty() && src_file.language == Language::Go {
+                let src_dir = src_file
+                    .path
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.to_string())
+                    .unwrap_or_default();
+                if let Some(siblings) = go_pkg_files_by_dir.get(&src_dir) {
+                    for &sib_fid in siblings {
+                        if sib_fid == *file_id {
+                            continue;
+                        }
+                        if let Some(list) = syms_by_file_name.get(&(sib_fid, callee_name.clone())) {
+                            for dst in list {
+                                if Some(dst.id) != src_sym_id {
+                                    resolved.push((*dst, 0.92, "go_same_package"));
+                                }
+                            }
                         }
                     }
                 }
@@ -1747,13 +1902,116 @@ fn resolve_in_ancestors<'a>(
     Vec::new()
 }
 
-/// Extract the primary named return type from a Rust/Python/TS function or method signature
+fn load_go_module_path(repo_root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(repo_root.join("go.mod")).ok()?;
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("module ") {
+            let m = rest.split_whitespace().next().unwrap_or("").trim_matches('"');
+            if !m.is_empty() {
+                return Some(m.trim_end_matches('/').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_go_package_dir(
+    raw_module: &str,
+    go_module_path: Option<&str>,
+    go_pkg_files_by_dir: &HashMap<String, Vec<i64>>,
+) -> Option<Vec<i64>> {
+    let raw = raw_module.trim().trim_matches('"').trim_end_matches('/');
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(mod_root) = go_module_path {
+        if raw == mod_root {
+            return go_pkg_files_by_dir.get("").cloned();
+        }
+        if let Some(rel) = raw.strip_prefix(&format!("{}/", mod_root)) {
+            if let Some(v) = go_pkg_files_by_dir.get(rel) {
+                return Some(v.clone());
+            }
+        }
+    }
+    // Suffix fallback for multi-module Go workspaces (match longest repo dir suffix)
+    let mut cur = raw;
+    while let Some((_, tail)) = cur.split_once('/') {
+        if let Some(v) = go_pkg_files_by_dir.get(tail) {
+            return Some(v.clone());
+        }
+        cur = tail;
+    }
+    None
+}
+
+/// Extract the primary named return type from a Rust/Python/TS/Go function or method signature
 /// (e.g. `pub fn record(&self) -> &ItemRecord` -> `Some("ItemRecord")`,
-/// `fn load() -> Result<Option<Arc<ItemRecord>>, Err>` -> `Some("ItemRecord")`,
+/// `func NewServer(cfg *Config) (*Server, error)` -> `Some("Server")`,
 /// `public getRecord(): Promise<ItemRecord>` -> `Some("ItemRecord")`).
 fn extract_signature_return_type(sig: &str) -> Option<String> {
-    let raw_ret = if let Some(paren_end) = sig.rfind(')') {
-        let after = sig[paren_end + 1..].trim();
+    let trimmed_sig = sig.trim();
+    let is_go_sig = trimmed_sig.starts_with("func ");
+    let raw_ret = if let Some(after_func) = trimmed_sig.strip_prefix("func ") {
+        // Go: skip optional receiver `(...)`, then skip parameter list `(...)` to reach return type
+        let mut rest = after_func.trim_start();
+        if rest.starts_with('(') {
+            let mut depth = 0usize;
+            let mut end_idx = None;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest = rest[end_idx? + 1..].trim_start();
+        }
+        let param_open = rest.find('(')?;
+        let mut depth = 0usize;
+        let mut param_close = None;
+        for (i, ch) in rest[param_open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        param_close = Some(param_open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let after_params = rest[param_close? + 1..].trim();
+        let after_params = after_params.split('{').next().unwrap_or(after_params).trim();
+        if after_params.is_empty() {
+            return None;
+        }
+        // Multi-return tuple `(*Server, error)` or named `(srv *Server, err error)` -> take first return type `Server`
+        let unwrapped_tuple = after_params
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(after_params);
+        let first_ret = unwrapped_tuple
+            .split(',')
+            .next()
+            .unwrap_or(unwrapped_tuple)
+            .trim();
+        let ret_ty = first_ret.split_whitespace().last().unwrap_or(first_ret);
+        ret_ty
+            .trim_start_matches('*')
+            .trim_start_matches("[]")
+            .trim()
+    } else if let Some(paren_end) = trimmed_sig.rfind(')') {
+        let after = trimmed_sig[paren_end + 1..].trim();
         if let Some(rest) = after.strip_prefix("->") {
             rest.trim()
         } else if let Some(rest) = after.strip_prefix(':') {
@@ -1844,7 +2102,11 @@ fn extract_signature_return_type(sig: &str) -> Option<String> {
 
     // Handle TS union `ItemRecord | undefined | null`
     let first_union = cur.split('|').next().unwrap_or(cur).trim();
-    let no_generics = first_union.split('<').next().unwrap_or(first_union).trim();
+    let no_generics = first_union
+        .split(['<', '['])
+        .next()
+        .unwrap_or(first_union)
+        .trim();
     let leaf = no_generics
         .rsplit("::")
         .next()
@@ -1854,9 +2116,45 @@ fn extract_signature_return_type(sig: &str) -> Option<String> {
         .unwrap_or(no_generics)
         .trim();
 
+    let valid_first = leaf
+        .chars()
+        .next()
+        .map(|c| {
+            c.is_ascii_uppercase() || (is_go_sig && (c.is_ascii_lowercase() || c == '_'))
+        })
+        .unwrap_or(false);
     if leaf.len() < 2
-        || !leaf.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+        || !valid_first
         || !leaf.chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    if is_go_sig
+        && matches!(
+            leaf,
+            "any"
+                | "bool"
+                | "byte"
+                | "comparable"
+                | "complex64"
+                | "complex128"
+                | "error"
+                | "float32"
+                | "float64"
+                | "int"
+                | "int8"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "rune"
+                | "string"
+                | "uint"
+                | "uint8"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+                | "uintptr"
+        )
     {
         return None;
     }
