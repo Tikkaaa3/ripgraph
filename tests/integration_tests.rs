@@ -1531,3 +1531,590 @@ export class UndefinedForwardRefException extends RuntimeException {
         sl
     );
 }
+
+#[test]
+fn v081_hop4_entry_points_tiebreak_plural_tests_confidence_gate_and_relevance_floor() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. 4-hop Rust chain + plural `*_tests.rs` file (must be tagged [test], never prod!)
+    write_test_file(
+        &tmp,
+        "src/leaf.rs",
+        "pub fn core_op(v: u32) -> u32 { v + 1 }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/h1.rs",
+        "use crate::leaf::core_op;\npub fn hop1_fn(v: u32) -> u32 { core_op(v) }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/h2.rs",
+        "use crate::h1::hop1_fn;\npub fn hop2_fn(v: u32) -> u32 { hop1_fn(v) }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/h3.rs",
+        "use crate::h2::hop2_fn;\npub fn hop3_fn(v: u32) -> u32 { hop2_fn(v) }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/ingress.rs",
+        "use crate::h3::hop3_fn;\npub fn entry_hop4(v: u32) -> u32 { hop3_fn(v) }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/two_node_tests.rs",
+        "use crate::leaf::core_op;\npub fn verify_two_nodes() -> u32 { core_op(42) }\n",
+    );
+
+    // 2. Python exact-name tie-break: alphabetically earlier `a_contrib` vs central `z_core`
+    write_test_file(
+        &tmp,
+        "a_contrib/leaf_handler.py",
+        r#"
+class LeafHandler:
+    async def get_response_async(self, req):
+        return req
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "z_core/base_handler.py",
+        r#"
+class BaseHandler:
+    async def get_response_async(self, req):
+        return await self._dispatch(req)
+
+    async def _dispatch(self, req):
+        return req
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "z_core/server.py",
+        r#"
+from z_core.base_handler import BaseHandler
+
+class AppServer(BaseHandler):
+    async def handle(self, req):
+        return await self.get_response_async(req)
+"#,
+    );
+
+    // 3. Query relevance floor + confidence gate fixture (1 strong match + 6 weak noise symbols)
+    write_test_file(
+        &tmp,
+        "src/timeout_policy.rs",
+        r#"
+pub struct TimeoutCoordinator;
+impl TimeoutCoordinator {
+    pub fn enforce_deadline_timeout(ms: u64) -> u64 {
+        let deadline_timeout = ms;
+        deadline_timeout
+    }
+}
+"#,
+    );
+    for i in 1..=6 {
+        write_test_file(
+            &tmp,
+            &format!("src/noise_{}.rs", i),
+            &format!("pub fn unrelated_helper_{i}(x: u64) -> u64 {{ x + {i} }}\n"),
+        );
+    }
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // Verify Fix 3 (<hop4_entry_points>) + Fix 6 (`*_tests.rs` plural test classification)
+    let imp = ripgraph::run_impact(
+        tmp.path(),
+        "core_op",
+        None,
+        3,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp.contains("<hop4_entry_points count=\"1\">") && imp.contains("src/ingress.rs:entry_hop4"),
+        "Compact Hop-4 frontier must emit <hop4_entry_points> with src/ingress.rs:entry_hop4:\n{}",
+        imp
+    );
+    assert!(
+        imp.contains("src/two_node_tests.rs [test]"),
+        "Plural *_tests.rs file must be tagged [test], not production:\n{}",
+        imp
+    );
+    assert!(
+        imp.contains("prod_files=\"1\""),
+        "Only src/h1.rs should be counted as a production caller of core_op:\n{}",
+        imp
+    );
+
+    // Verify Fix 4 (production caller + file importance tie-breaker beats alphabetical path)
+    let py_imp = ripgraph::run_impact(
+        tmp.path(),
+        "get_response_async",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        py_imp.contains("target path=\"z_core/base_handler.py\"")
+            && py_imp.contains("BaseHandler::get_response_async"),
+        "Exact-name tie-breaker must pick central z_core/base_handler.py over a_contrib/leaf_handler.py:\n{}",
+        py_imp
+    );
+
+    // Verify Fix 1 (confidence gate skips Laya on confident/identifier query in Auto mode)
+    let q = ripgraph::run_query(
+        tmp.path(),
+        "TimeoutCoordinator enforce_deadline_timeout",
+        3000,
+        2,
+        ClassifierBackend::Auto,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q.contains("classifier=\"structural(auto-"),
+        "Auto mode must take fast structural confidence path instead of invoking Laya:\n{}",
+        q
+    );
+
+    // Verify Fix 2 (pack_query_result relevance floor keeps weak <0.35 symbols out of full <symbol> blocks)
+    let dummy_sym = |id: i64, name: &str, rel: f64| ripgraph::model::RankedSymbol {
+        symbol: ripgraph::model::Symbol {
+            id,
+            file_id: id,
+            file_path: format!("src/noise_{}.rs", id),
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            kind: ripgraph::model::SymbolKind::Function,
+            start_line: 1,
+            end_line: 1,
+            signature: format!("pub fn {}(x: u64) -> u64", name),
+            doc: String::new(),
+            exported: true,
+            is_test: false,
+        },
+        structural_score: rel,
+        relevance: rel,
+        reason: "fts".to_string(),
+    };
+    let ranked = vec![
+        dummy_sym(1, "unrelated_helper_1", 1.0),
+        dummy_sym(2, "unrelated_helper_2", 0.65),
+        dummy_sym(3, "unrelated_helper_3", 0.40),
+        dummy_sym(4, "unrelated_helper_4", 0.20),
+    ];
+    let packed = ripgraph::packer::pack_query_result(
+        tmp.path(),
+        "demo",
+        "test query",
+        "structural",
+        &ranked,
+        &[],
+        3000,
+        OutputFormat::Xml,
+    );
+    assert_eq!(
+        packed.matches("<symbol path=").count(),
+        2,
+        "Relevance floor must emit only the 2 symbols >= 0.50 as full slices and demote rel=0.40/0.20:\n{}",
+        packed
+    );
+    assert!(
+        packed.contains("<related_symbols>") && packed.contains("unrelated_helper_3"),
+        "Demoted mid-relevance symbol must remain in <related_symbols>:\n{}",
+        packed
+    );
+
+    // Verify Fix 5 (targeted file-mtime freshness in run_outline picks up live file edits with auto_sync=true)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_test_file(
+        &tmp,
+        "src/leaf.rs",
+        "pub fn core_op(v: u32) -> u32 { v + 1 }\npub fn added_fresh_fn() -> u32 { 7 }\n",
+    );
+    let outline = ripgraph::run_outline(
+        tmp.path(),
+        &["src/leaf.rs".to_string()],
+        2000,
+        OutputFormat::Xml,
+        true,
+    )
+    .unwrap();
+    assert!(
+        outline.contains("added_fresh_fn"),
+        "run_outline targeted mtime sync must detect live edits without full re-index:\n{}",
+        outline
+    );
+}
+
+#[test]
+fn v082_multi_file_query_diversity_rare_token_coverage_and_coherence_gate() {
+    let tmp = TempDir::new().unwrap();
+
+    // One large file with 6 matching functions in `crates/api/src/http.rs`
+    write_test_file(
+        &tmp,
+        "crates/api/src/http.rs",
+        r#"
+pub fn parse_http_mutation(req: &str) -> bool { !req.is_empty() }
+pub fn validate_http_mutation(req: &str) -> bool { parse_http_mutation(req) }
+pub fn check_http_signature(req: &str) -> bool { validate_http_mutation(req) }
+pub fn extract_http_header(req: &str) -> bool { check_http_signature(req) }
+pub fn build_http_signature_base(req: &str) -> bool { extract_http_header(req) }
+pub fn verify_http_payload(req: &str) -> bool { build_http_signature_base(req) }
+"#,
+    );
+    // Sibling file in the SAME directory (`crates/api/src/skew.rs`) covering `freshness`
+    write_test_file(
+        &tmp,
+        "crates/api/src/skew.rs",
+        r#"
+pub const CHALLENGE_FRESHNESS_WINDOW_SECS: u64 = 60;
+pub fn check_freshness_window(age: u64) -> bool { age <= CHALLENGE_FRESHNESS_WINDOW_SECS }
+"#,
+    );
+    // Separate subsystem crate (`apps/server/src/storage.rs`) covering `idempotency` + `replay`
+    write_test_file(
+        &tmp,
+        "apps/server/src/storage.rs",
+        r#"
+pub fn resolve_idempotency_replay(key: &str) -> bool { !key.is_empty() }
+"#,
+    );
+    // Cross-file caller (`apps/server/src/entry.rs`) calling `http.rs`
+    write_test_file(
+        &tmp,
+        "apps/server/src/entry.rs",
+        r#"
+use crate::http::parse_http_mutation;
+pub fn dispatch_incoming(req: &str) -> bool { parse_http_mutation(req) }
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // 1. Multi-subsystem query must surface BOTH sibling file in same dir (`skew.rs`) AND separate
+    //    subsystem (`storage.rs`), instead of letting `http.rs` monopolize all full & related slots!
+    let q = ripgraph::run_query(
+        tmp.path(),
+        "http mutation signature challenge freshness replay idempotency",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q.contains("crates/api/src/http.rs")
+            && q.contains("crates/api/src/skew.rs")
+            && q.contains("apps/server/src/storage.rs"),
+        "Multi-subsystem query must surface http.rs, sibling skew.rs, and storage.rs on Turn 1:\n{}",
+        q
+    );
+    let http_full = q.matches("<symbol path=\"crates/api/src/http.rs\"").count();
+    assert_eq!(
+        http_full, 1,
+        "When >= 3 distinct high-relevance files exist, one file must take at most 1 full <symbol> slot:\n{}",
+        q
+    );
+
+    // 2. Cluster-coherence check in rerank_query_candidates: 5 flat candidates in <= 2 files skips Laya
+    let make_cand = |id: i64, fid: i64, path: &str, name: &str, sc: f64| ripgraph::model::RankedSymbol {
+        symbol: ripgraph::model::Symbol {
+            id,
+            file_id: fid,
+            file_path: path.to_string(),
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            kind: ripgraph::model::SymbolKind::Function,
+            start_line: 1,
+            end_line: 5,
+            signature: format!("fn {}()", name),
+            doc: String::new(),
+            exported: true,
+            is_test: false,
+        },
+        structural_score: sc,
+        relevance: sc,
+        reason: "fts5_bm25".to_string(),
+    };
+    let mut flat_clustered = vec![
+        make_cand(1, 10, "a.ts", "fn_a", 1.00),
+        make_cand(2, 10, "a.ts", "fn_b", 0.96),
+        make_cand(3, 10, "a.ts", "fn_c", 0.92),
+        make_cand(4, 11, "b.ts", "fn_d", 0.89),
+        make_cand(5, 11, "b.ts", "fn_e", 0.86),
+        make_cand(6, 12, "c.ts", "fn_f", 0.80),
+    ];
+    let clf = ripgraph::reranker::rerank_query_candidates(
+        "request scoped transient provider resolution",
+        &mut flat_clustered,
+        false,
+        ClassifierBackend::Auto,
+    );
+    assert_eq!(
+        clf, "structural(auto-confident)",
+        "Top-5 candidates converging on <= 2 files must skip slow CPU Laya in Auto mode"
+    );
+}
+
+#[test]
+fn v083_exact_symbol_multi_per_file_callback_guard_static_penalty_and_getter_chaining() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Multi-exact-symbol Python file + static JS asset collision + callback parameter shadowing
+    write_test_file(
+        &tmp,
+        "app/registry.py",
+        r#"
+class Registry:
+    def populate(self):
+        self.ready = True
+
+    def lazy_operation(self, function, key):
+        return function(key)
+
+    def do_pending(self, model):
+        return model
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "app/static/admin/js/prepopulate.js",
+        r#"
+export function populate(field) { return field; }
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "app/gis/libgdal.py",
+        r#"
+def function(name):
+    return name
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "app/other_a.py",
+        "def related_helper(x): return x\n",
+    );
+    write_test_file(
+        &tmp,
+        "app/other_b.py",
+        "class ConfigError(Exception): pass\n",
+    );
+
+    // 2. Rust chained getter return-type resolution (`self.record().fields()`, `local_record().fields()`)
+    write_test_file(
+        &tmp,
+        "src/item.rs",
+        r#"
+pub struct ItemRecord;
+impl ItemRecord {
+    pub fn fields(&self) -> usize { 1 }
+}
+pub struct Holder {
+    inner: ItemRecord,
+}
+impl Holder {
+    pub fn record(&self) -> &ItemRecord { &self.inner }
+    pub fn inspect(&self) -> usize {
+        self.record().fields()
+    }
+}
+pub fn local_record() -> Result<ItemRecord, String> {
+    Ok(ItemRecord)
+}
+pub fn use_local() -> Result<usize, String> {
+    Ok(local_record()?.fields())
+}
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // Fix #1: Multiple explicitly named exact_symbol hits in the SAME file must ALL pack as full <symbol> blocks
+    let q = ripgraph::run_query(
+        tmp.path(),
+        "Registry.populate lazy_operation do_pending related_helper ConfigError",
+        3000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let reg_full = q.matches("<symbol path=\"app/registry.py\"").count();
+    assert!(
+        reg_full >= 2 && q.contains("Registry::populate") && q.contains("Registry::lazy_operation"),
+        "Explicitly named exact_symbol matches in app/registry.py must not be capped to 1 per file:\n{}",
+        q
+    );
+
+    // Fix #2: Parameter call `function(key)` must NOT create spurious call edge to `app/gis/libgdal.py:function`
+    let gdal_imp = ripgraph::run_impact(
+        tmp.path(),
+        "app/gis/libgdal.py:function",
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !gdal_imp.contains("lazy_operation"),
+        "Generic parameter call `function(key)` must NOT link to unrelated libgdal.py:function:\n{}",
+        gdal_imp
+    );
+
+    // Fix #3: `impact populate` must pick `app/registry.py:Registry::populate` over `/static/.../prepopulate.js:populate`
+    let pop_imp = ripgraph::run_impact(
+        tmp.path(),
+        "populate",
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        pop_imp.contains("target path=\"app/registry.py\""),
+        "impact populate must penalize /static/ JS asset and pick app/registry.py:\n{}",
+        pop_imp
+    );
+
+    // Fix #4: Rust chained getter return types (`self.record().fields()` and `local_record()?.fields()`) resolve with coverage="exact"
+    let rs_imp = ripgraph::run_impact(
+        tmp.path(),
+        "ItemRecord::fields",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        rs_imp.contains("Holder::inspect")
+            && rs_imp.contains("use_local")
+            && rs_imp.contains("coverage=\"exact\""),
+        "Chained getter return types self.record().fields() and local_record()?.fields() must resolve:\n{}",
+        rs_imp
+    );
+}
+
+#[test]
+fn v084_ppr_noise_guard_testing_filter_and_cooccurring_exact_tiebreak() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Exact-name collision: `a_migrations/utils.py:resolve_relation` vs `z_fields/related.py:resolve_relation`
+    //    `z_fields/related.py` ALSO defines `lazy_related_operation` (co-occurring query hit -> must win!)
+    write_test_file(
+        &tmp,
+        "a_migrations/utils.py",
+        "def resolve_relation(model, app_label=None):\n    return (app_label, model)\n",
+    );
+    write_test_file(
+        &tmp,
+        "z_fields/related.py",
+        r#"
+def resolve_relation(scope_model, model):
+    return (scope_model, model)
+
+def lazy_related_operation(fn, model, *related_models):
+    return [resolve_relation(model, m) for m in related_models]
+"#,
+    );
+
+    // 2. TS base exception + `isNil` helper + `packages/testing/` test utility
+    write_test_file(
+        &tmp,
+        "packages/core/runtime.exception.ts",
+        "export class RuntimeException extends Error { constructor(msg = '') { super(msg); } }\n",
+    );
+    write_test_file(
+        &tmp,
+        "packages/core/circular.exception.ts",
+        r#"
+import { RuntimeException } from './runtime.exception';
+export class CircularDependencyException extends RuntimeException {
+  constructor(ctx?: string) { super(`Circular dependency ${ctx}`); }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "packages/common/shared.utils.ts",
+        "export const isNil = (v: unknown): boolean => v === null || v === undefined;\n",
+    );
+    write_test_file(
+        &tmp,
+        "packages/testing/testing-injector.ts",
+        "export class TestingInjector { lookupCircularDependency() { return null; } }\n",
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // Co-occurring exact tie-break: `z_fields/related.py:resolve_relation` beats `a_migrations/utils.py:resolve_relation`
+    let q_py = ripgraph::run_query(
+        tmp.path(),
+        "lazy_related_operation resolve_relation",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q_py.contains("<symbol path=\"z_fields/related.py\" lines=\"2-3\" name=\"resolve_relation\""),
+        "Co-occurring file z_fields/related.py must win exact-name tie-break for resolve_relation:\n{}",
+        q_py
+    );
+
+    // PPR noise guard & `/testing/` exclusion on conceptual TS query
+    let q_ts = ripgraph::run_query(
+        tmp.path(),
+        "circular dependency exception undefined dependency",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !q_ts.contains("packages/testing/testing-injector.ts"),
+        "`/testing/` utility package must be excluded from non-test queries:\n{}",
+        q_ts
+    );
+    assert!(
+        !q_ts.contains("<symbol path=\"packages/common/shared.utils.ts\""),
+        "Tiny generic helper `isNil` must not take a full <symbol> slot:\n{}",
+        q_ts
+    );
+}
