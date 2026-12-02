@@ -92,11 +92,39 @@ const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "enumerate",
     "zip",
     "isinstance",
+    "issubclass",
+    "callable",
     "hasattr",
     "getattr",
     "setattr",
     "super",
     "type",
+    // Common Python stdlib/builtin string, file, logging, regex, json, path methods
+    "upper",
+    "lower",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "startswith",
+    "endswith",
+    "encode",
+    "decode",
+    "seek",
+    "tell",
+    "flush",
+    "items",
+    "setdefault",
+    "warning",
+    "exception",
+    "critical",
+    "match",
+    "search",
+    "compile",
+    "loads",
+    "dumps",
+    "exists",
+    "unlink",
+    "mkdir",
 ];
 
 #[derive(Default)]
@@ -606,37 +634,51 @@ pub fn resolve_all_edges(
     let mut edges: Vec<GraphEdge> = Vec::new();
 
     // =========================================================================
-    // LAYER 1: Imports & Transitive Barrel Re-Exports (index.ts -> export * from ...)
+    // LAYER 1: Imports & Transitive Barrel Re-Exports (TS index.ts & Python __init__.py)
     // =========================================================================
     // Pass 1a: Collect barrel re-export graph so `import { Foo } from '@nestjs/common'`
-    // resolves directly through `packages/common/index.ts` -> defining file + symbol!
+    // and `from django.db import NotSupportedError` resolve directly to defining file + symbol!
     let mut barrel_star: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut barrel_named: HashMap<(i64, String), (i64, String)> = HashMap::new();
     for (file_id, raw_module, imported_name, alias, _line) in &raw_imports {
         let Some(iname) = imported_name.as_deref() else {
             continue;
         };
-        if !iname.starts_with("__reexport__") {
-            continue;
-        }
         let Some(src_file) = file_by_id.get(file_id) else {
             continue;
         };
-        let Some(dst_file_id) =
+        let is_ts_reexport = iname.starts_with("__reexport__");
+        let is_py_init = src_file.language == Language::Python
+            && (src_file.path == "__init__.py" || src_file.path.ends_with("/__init__.py"));
+        if !is_ts_reexport && !is_py_init {
+            continue;
+        }
+        let dst_file_id = if is_py_init && iname != "*" {
+            resolve_py_submodule(src_file, raw_module, iname, &path_to_id).or_else(|| {
+                resolve_module_to_file(src_file, raw_module, &path_to_id, &stem_to_ids, &tsconfig)
+            })
+        } else {
             resolve_module_to_file(src_file, raw_module, &path_to_id, &stem_to_ids, &tsconfig)
-        else {
+        };
+        let Some(dst_file_id) = dst_file_id else {
             continue;
         };
         if dst_file_id == *file_id {
             continue;
         }
-        if iname == "__reexport__*" {
+        if iname == "__reexport__*" || (is_py_init && iname == "*") {
             barrel_star.entry(*file_id).or_default().push(dst_file_id);
         } else if let Some(orig) = iname.strip_prefix("__reexport__:") {
             let exported_as = alias.as_deref().unwrap_or(orig);
             barrel_named.insert(
                 (*file_id, exported_as.to_string()),
                 (dst_file_id, orig.to_string()),
+            );
+        } else if is_py_init {
+            let exported_as = alias.as_deref().unwrap_or(iname);
+            barrel_named.insert(
+                (*file_id, exported_as.to_string()),
+                (dst_file_id, iname.to_string()),
             );
         }
     }
@@ -651,19 +693,32 @@ pub fn resolve_all_edges(
         let Some(src_file) = file_by_id.get(file_id) else {
             continue;
         };
-        let Some(dst_file_id) =
+        let is_reexport = imported_name
+            .as_deref()
+            .map(|s| s.starts_with("__reexport__"))
+            .unwrap_or(false);
+
+        // In Python, `from django.db import transaction` or `from . import checks` may import a
+        // submodule (`django/db/transaction.py` or `django/db/models/__init__.py`) rather than a symbol
+        // inside `django/db/__init__.py`. Check submodule first so `transaction.atomic()` resolves directly!
+        let py_submod_fid = if src_file.language == Language::Python && !is_reexport {
+            imported_name
+                .as_deref()
+                .filter(|s| *s != "*")
+                .and_then(|iname| resolve_py_submodule(src_file, raw_module, iname, &path_to_id))
+        } else {
+            None
+        };
+
+        let Some(dst_file_id) = py_submod_fid.or_else(|| {
             resolve_module_to_file(src_file, raw_module, &path_to_id, &stem_to_ids, &tsconfig)
-        else {
+        }) else {
             continue;
         };
         if dst_file_id == *file_id {
             continue;
         }
 
-        let is_reexport = imported_name
-            .as_deref()
-            .map(|s| s.starts_with("__reexport__"))
-            .unwrap_or(false);
         if is_reexport {
             // Keep barrel-to-target file edge for PageRank without polluting import_bindings
             edges.push(GraphEdge {
@@ -685,16 +740,20 @@ pub fn resolve_all_edges(
             .insert(dst_file_id);
 
         // Determine if this import links to a specific symbol in dst_file_id (or through barrel re-exports)
-        let effective_imported = imported_name.as_deref().or_else(|| {
-            // In Rust `use crate::store::GraphStore;`, the tail segment may be a symbol
-            if src_file.language == Language::Rust {
-                let tail = raw_module.rsplit("::").next()?;
-                if syms_by_file_name.contains_key(&(dst_file_id, tail.to_string())) {
-                    return Some(tail);
-                }
-            }
+        let effective_imported = if py_submod_fid.is_some() {
             None
-        });
+        } else {
+            imported_name.as_deref().or_else(|| {
+                // In Rust `use crate::store::GraphStore;`, the tail segment may be a symbol
+                if src_file.language == Language::Rust {
+                    let tail = raw_module.rsplit("::").next()?;
+                    if syms_by_file_name.contains_key(&(dst_file_id, tail.to_string())) {
+                        return Some(tail);
+                    }
+                }
+                None
+            })
+        };
 
         let (resolved_dst_fid, dst_sym_id) = if let Some(iname) = effective_imported {
             if let Some((real_fid, real_sid)) = resolve_through_barrels(
@@ -746,7 +805,13 @@ pub fn resolve_all_edges(
         // Record local symbol/namespace binding for Layer 2 call resolution
         let local_key: Option<String> = alias
             .clone()
-            .or_else(|| effective_imported.map(|s| s.to_string()))
+            .or_else(|| {
+                if py_submod_fid.is_some() {
+                    imported_name.clone()
+                } else {
+                    effective_imported.map(|s| s.to_string())
+                }
+            })
             .or_else(|| {
                 // Namespace fallback: stem of module path
                 let norm = raw_module.replace("::", "/").replace('.', "/");
@@ -760,6 +825,33 @@ pub fn resolve_all_edges(
                 k,
                 (resolved_dst_fid, effective_imported.map(|s| s.to_string())),
             );
+        }
+    }
+
+    // Build inheritance lookup for ancestor traversal (`self.method()`, `cls.method()`, `super().method()`)
+    let mut supertypes_by_class: HashMap<String, Vec<String>> = HashMap::new();
+    for (_fid, sym_qname, supertype_name) in &raw_supertypes {
+        let child_short = sym_qname
+            .rsplit("::")
+            .next()
+            .unwrap_or(sym_qname)
+            .rsplit('.')
+            .next()
+            .unwrap_or(sym_qname)
+            .to_string();
+        let sup_short = supertype_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(supertype_name)
+            .rsplit('.')
+            .next()
+            .unwrap_or(supertype_name)
+            .to_string();
+        if !child_short.is_empty() && !sup_short.is_empty() && child_short != sup_short {
+            let entry = supertypes_by_class.entry(child_short).or_default();
+            if !entry.contains(&sup_short) {
+                entry.push(sup_short);
+            }
         }
     }
 
@@ -794,12 +886,14 @@ pub fn resolve_all_edges(
                 .next()
                 .unwrap_or(recv);
 
-            // 2a: `self.method()` or `this.method()` -> enclosing class/struct in same file
-            if recv_raw == "self" || recv_raw == "this" || recv_raw == "Self" {
-                if let Some((owner, _)) = caller_qname
+            // 2a: `self.method()`, `this.method()`, `cls.method()`, or `super().method()`
+            let is_super_recv = recv_raw == "super" || recv_raw.starts_with("super(");
+            if recv_raw == "self" || recv_raw == "this" || recv_raw == "Self" || recv_raw == "cls" {
+                let enclosing_owner = caller_qname
                     .rsplit_once("::")
                     .or_else(|| caller_qname.rsplit_once('.'))
-                {
+                    .map(|(o, _)| o);
+                if let Some(owner) = enclosing_owner {
                     let candidate_qname_colon = format!("{}::{}", owner, callee_name);
                     let candidate_qname_dot = format!("{}.{}", owner, callee_name);
                     if let Some(dst) = sym_by_file_qname
@@ -807,21 +901,49 @@ pub fn resolve_all_edges(
                         .or_else(|| sym_by_file_qname.get(&(*file_id, candidate_qname_dot)))
                     {
                         resolved.push((*dst, 0.96, "self_method"));
+                    } else {
+                        for dst in resolve_in_ancestors(
+                            owner,
+                            callee_name,
+                            *file_id,
+                            file_imports,
+                            &supertypes_by_class,
+                            &syms_by_type_method,
+                            &file_by_id,
+                        ) {
+                            resolved.push((dst, 0.94, "inherited_self_method"));
+                        }
+                    }
+                } else if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
+                    // Only fall back to same-file match when caller has NO enclosing class
+                    for dst in list {
+                        if Some(dst.id) != src_sym_id {
+                            resolved.push((*dst, 0.90, "same_file_self"));
+                        }
                     }
                 }
-                if resolved.is_empty() {
-                    if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
-                        for dst in list {
-                            if Some(dst.id) != src_sym_id {
-                                resolved.push((*dst, 0.90, "same_file_self"));
-                            }
-                        }
+            } else if is_super_recv {
+                if let Some((owner, _)) = caller_qname
+                    .rsplit_once("::")
+                    .or_else(|| caller_qname.rsplit_once('.'))
+                {
+                    for dst in resolve_in_ancestors(
+                        owner,
+                        callee_name,
+                        *file_id,
+                        file_imports,
+                        &supertypes_by_class,
+                        &syms_by_type_method,
+                        &file_by_id,
+                    ) {
+                        resolved.push((dst, 0.95, "super_method"));
                     }
                 }
             }
 
-            // 2b: Receiver is an imported module/namespace alias (e.g. `store.all_files()` or `parser::parse_file()`)
-            if resolved.is_empty() {
+            // 2b: Receiver is an imported module/namespace alias (`store.all_files()`, `transaction.atomic()`),
+            // OR an imported class (`Class.method()`), OR an imported module-level singleton (`apps.get_model()`)
+            if resolved.is_empty() && !is_super_recv {
                 if let Some(binds) = file_imp_binds {
                     if let Some((dst_fid, orig_name)) = binds.get(recv_tail) {
                         if let Some(orig) = orig_name {
@@ -831,6 +953,42 @@ pub fn resolve_all_edges(
                             {
                                 for dst in list.iter().filter(|s| s.file_id == *dst_fid) {
                                     resolved.push((*dst, 0.98, "imported_type_method"));
+                                }
+                            }
+                            // Imported module-level singleton (`from django.apps import apps` -> `apps = Apps(...)`)
+                            if resolved.is_empty() {
+                                if let Some(singleton_ty) = raw_bindings
+                                    .get(&(*dst_fid, "<module>".to_string()))
+                                    .and_then(|m| m.get(orig))
+                                {
+                                    if let Some(list) = syms_by_type_method
+                                        .get(&(singleton_ty.clone(), callee_name.clone()))
+                                    {
+                                        let in_dst: Vec<&&Symbol> =
+                                            list.iter().filter(|s| s.file_id == *dst_fid).collect();
+                                        if !in_dst.is_empty() {
+                                            for dst in in_dst {
+                                                resolved.push((*dst, 0.97, "imported_singleton_method"));
+                                            }
+                                        } else if list.len() <= 3 {
+                                            for dst in list {
+                                                resolved.push((*dst, 0.92, "imported_singleton_method"));
+                                            }
+                                        }
+                                    }
+                                    if resolved.is_empty() {
+                                        for dst in resolve_in_ancestors(
+                                            singleton_ty,
+                                            callee_name,
+                                            *dst_fid,
+                                            imported_files.get(dst_fid),
+                                            &supertypes_by_class,
+                                            &syms_by_type_method,
+                                            &file_by_id,
+                                        ) {
+                                            resolved.push((dst, 0.92, "imported_singleton_inherited"));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -962,7 +1120,7 @@ pub fn resolve_all_edges(
             }
 
             // 2d: Receiver is unknown, check if an imported file defines `callee_name`
-            if resolved.is_empty() {
+            if resolved.is_empty() && !is_super_recv {
                 if let Some(imps) = file_imports {
                     let mut imp_hits: Vec<&Symbol> = Vec::new();
                     for dst_fid in imps {
@@ -1076,6 +1234,9 @@ pub fn resolve_all_edges(
                     .collect();
                 let effective_hits = if !prod_hits.is_empty() {
                     prod_hits
+                } else if !src_is_test {
+                    // Production code must NEVER fall back to test fixtures (`tests/...`)
+                    Vec::new()
                 } else {
                     code_hits
                 };
@@ -1393,4 +1554,112 @@ fn resolve_through_barrels(
 
     cache.insert(cache_key, found);
     found
+}
+
+/// Resolve Python `from pkg import submod` / `from . import submod` to an actual submodule file
+/// (`pkg/submod.py` or `pkg/submod/__init__.py`) when one exists in the repo.
+fn resolve_py_submodule(
+    src_file: &FileRecord,
+    raw_module: &str,
+    imported_name: &str,
+    path_to_id: &HashMap<String, i64>,
+) -> Option<i64> {
+    let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
+    if raw.is_empty() || imported_name.is_empty() || imported_name == "*" {
+        return None;
+    }
+    let src_dir = parent_dir(&src_file.path);
+    if raw.starts_with('.') {
+        let dots = raw.chars().take_while(|c| *c == '.').count();
+        let mut dir = src_dir.to_string();
+        for _ in 1..dots {
+            dir = parent_dir(&dir).to_string();
+        }
+        let rest = raw[dots..].replace('.', "/");
+        let joined = match (dir.is_empty(), rest.is_empty()) {
+            (true, true) => imported_name.to_string(),
+            (true, false) => format!("{}/{}", rest, imported_name),
+            (false, true) => format!("{}/{}", dir, imported_name),
+            (false, false) => format!("{}/{}/{}", dir, rest, imported_name),
+        };
+        return try_match_file(&joined, path_to_id);
+    }
+    let base = format!("{}/{}", raw.replace('.', "/"), imported_name);
+    try_match_file(&base, path_to_id)
+        .or_else(|| try_match_file(&format!("src/{}", base), path_to_id))
+}
+
+/// Walk class inheritance ancestors (`supertypes_by_class`) via BFS up to depth 6 to resolve
+/// inherited `self.method()`, `cls.method()`, and `super().method()` calls without sibling cross-wiring.
+fn resolve_in_ancestors<'a>(
+    owner: &str,
+    callee_name: &str,
+    src_file_id: i64,
+    file_imports: Option<&HashSet<i64>>,
+    supertypes_by_class: &HashMap<String, Vec<String>>,
+    syms_by_type_method: &HashMap<(String, String), Vec<&'a Symbol>>,
+    file_by_id: &HashMap<i64, &FileRecord>,
+) -> Vec<&'a Symbol> {
+    let owner_short = owner
+        .rsplit("::")
+        .next()
+        .unwrap_or(owner)
+        .rsplit('.')
+        .next()
+        .unwrap_or(owner);
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    visited.insert(owner_short.to_string());
+    if let Some(parents) = supertypes_by_class.get(owner_short) {
+        for p in parents {
+            if visited.insert(p.clone()) {
+                queue.push_back((p.clone(), 1));
+            }
+        }
+    }
+
+    while let Some((anc, depth)) = queue.pop_front() {
+        if let Some(list) = syms_by_type_method.get(&(anc.clone(), callee_name.to_string())) {
+            let scoped: Vec<&'a Symbol> = list
+                .iter()
+                .copied()
+                .filter(|s| {
+                    s.file_id == src_file_id
+                        || file_imports
+                            .map(|imps| imps.contains(&s.file_id))
+                            .unwrap_or(false)
+                })
+                .collect();
+            if !scoped.is_empty() {
+                return scoped;
+            }
+            let prod: Vec<&'a Symbol> = list
+                .iter()
+                .copied()
+                .filter(|s| {
+                    !s.is_test
+                        && !file_by_id
+                            .get(&s.file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false)
+                })
+                .collect();
+            if !prod.is_empty() && prod.len() <= 3 {
+                return prod;
+            }
+            if list.len() <= 3 {
+                return list.clone();
+            }
+        }
+        if depth < 6 {
+            if let Some(parents) = supertypes_by_class.get(&anc) {
+                for p in parents {
+                    if visited.insert(p.clone()) {
+                        queue.push_back((p.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
 }
