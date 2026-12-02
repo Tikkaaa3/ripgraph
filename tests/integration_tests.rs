@@ -1393,3 +1393,141 @@ def test_a():
         imp
     );
 }
+
+#[test]
+fn v080_slice_continue_outline_all_files_ts_factories_scoped_unresolved_and_query_budget() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. TS static factory + scoped unresolved_same_name (unrelated .create() must NOT pollute!)
+    write_test_file(
+        &tmp,
+        "packages/core/external-context-creator.ts",
+        r#"export class ExternalContextCreator {
+  static fromContainer(container: unknown) {
+    return new ExternalContextCreator();
+  }
+  create(fn: unknown) {
+    return fn;
+  }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "packages/core/consumer.ts",
+        r#"import { ExternalContextCreator } from './external-context-creator';
+export function buildHandler(container: unknown) {
+  const creator = ExternalContextCreator.fromContainer(container);
+  return creator.create(() => 1);
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "packages/unrelated/factory.ts",
+        r#"export class OtherFactory {
+  create() {
+    return {};
+  }
+}
+export function makeObj(proto: any) {
+  return proto.create();
+}
+"#,
+    );
+
+    // 2. Small exception classes vs generic RuntimeException base class
+    write_test_file(
+        &tmp,
+        "packages/core/exceptions.ts",
+        r#"export class RuntimeException extends Error {
+  constructor(msg: string) { super(msg); }
+}
+export class CircularDependencyException extends RuntimeException {
+  constructor(ctx: string) { super(`Circular dependency in ${ctx}`); }
+}
+export class UnknownDependenciesException extends RuntimeException {
+  constructor(ctx: string) { super(`Unknown dependency in ${ctx}`); }
+}
+export class UndefinedDependencyException extends RuntimeException {
+  constructor(ctx: string) { super(`Undefined dependency in ${ctx}`); }
+}
+export class UndefinedForwardRefException extends RuntimeException {
+  constructor(ctx: string) { super(`Undefined forwardRef in ${ctx}`); }
+}
+"#,
+    );
+
+    // 3. Large file to test slice continue (small slice #3 still emitted after large slice #2)
+    let mut big = String::from("export function smallTop() { return 1; }\n");
+    for i in 0..180 {
+        big.push_str(&format!("// padding line {} with lots of extra characters to consume tokens\n", i));
+    }
+    big.push_str("export function smallBottom() { return 2; }\n");
+    write_test_file(&tmp, "packages/core/big.ts", &big);
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // Test A: TS static factory resolves creator.create() AND unrelated proto.create() is NOT in <unresolved_same_name>!
+    let imp = ripgraph::run_impact(
+        tmp.path(),
+        "ExternalContextCreator::create",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp.contains("packages/core/consumer.ts") && imp.contains("buildHandler"),
+        "TS static factory ExternalContextCreator.fromContainer() must resolve creator.create():\n{}",
+        imp
+    );
+    assert!(
+        !imp.contains("packages/unrelated/factory.ts"),
+        "Unrelated proto.create() must be filtered from scoped <unresolved_same_name>:\n{}",
+        imp
+    );
+
+    // Test B: Budget-driven query packs 4+ tiny exception classes and ranks specific ones cleanly!
+    let q = ripgraph::run_query(
+        tmp.path(),
+        "circular dependency unknown undefined forwardRef exception",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let full_count = q.matches("<symbol path=\"packages/core/exceptions.ts\"").count();
+    assert!(
+        q.contains("CircularDependencyException")
+            && q.contains("UnknownDependenciesException")
+            && full_count >= 2,
+        "Budget-driven query must surface specific exception classes:\n{}",
+        q
+    );
+
+    // Test C: `slice` never drops small slice #3 after oversized slice #2 (`continue`, not `break`!)
+    let sl = ripgraph::run_slice(
+        tmp.path(),
+        &[
+            "packages/core/big.ts:1-2".to_string(),
+            "packages/core/big.ts:3-180".to_string(),
+            "packages/core/big.ts:181-183".to_string(),
+        ],
+        800,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        sl.contains("smallTop") && sl.contains("smallBottom"),
+        "pack_slices must not drop small slice #3 after large slice #2:\n{}",
+        sl
+    );
+}
