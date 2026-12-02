@@ -252,16 +252,36 @@ impl CodeGraph {
         // Long natural-language questions containing plain English words like "challenge" or
         // "mutation" remain conceptual queries so the Adaptive `auto` Gate invokes Laya/Clef-Flash!
         let code_shaped_words: HashSet<String> = task
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '.')
+            .map(|w| w.trim_matches('.'))
             .filter(|w| {
                 let has_snake = w.contains('_');
                 let has_colon = w.contains("::");
+                let has_dot_member = w.contains('.')
+                    && !w.ends_with(".py")
+                    && !w.ends_with(".ts")
+                    && !w.ends_with(".rs")
+                    && !w.ends_with(".js")
+                    && !w.ends_with(".go");
                 let has_camel = w.chars().any(|c| c.is_ascii_lowercase())
                     && w.chars().skip(1).any(|c| c.is_ascii_uppercase());
-                has_snake || has_colon || has_camel || (is_short_lookup && w.len() >= 4)
+                has_snake || has_colon || has_dot_member || has_camel || (is_short_lookup && w.len() >= 4)
             })
             .map(canonical_ident)
             .filter(|w| w.len() >= 4)
+            .collect();
+        let dotted_code_words: HashSet<String> = task
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '.')
+            .map(|w| w.trim_matches('.').replace("::", ".").to_ascii_lowercase())
+            .filter(|w| {
+                w.contains('.')
+                    && w.len() >= 5
+                    && !w.ends_with(".py")
+                    && !w.ends_with(".ts")
+                    && !w.ends_with(".rs")
+                    && !w.ends_with(".js")
+                    && !w.ends_with(".go")
+            })
             .collect();
 
         let task_lower = task.to_ascii_lowercase();
@@ -327,20 +347,25 @@ impl CodeGraph {
             let mut matched_terms = 0usize;
             let mut exact_hit = false;
 
-            // Exact code-identifier match (supports camelCase <-> snake_case, e.g. submitItem == submit_item)
-            if name_canon.len() >= 5 && code_shaped_words.contains(&name_canon) {
-                score += 45.0;
-                matched_terms += 3;
+            let qname_dot_l = qname_l.replace("::", ".");
+            // Exact code-identifier match (supports camelCase <-> snake_case and Class.method <-> Class::method)
+            // Use a strong floor (65.0) so single-word named symbols (`Apps.populate`, `WSGIHandler`) stay
+            // competitive alongside multi-word named symbols (`lazy_model_operation`) in multi-symbol queries!
+            if (!dotted_code_words.is_empty() && dotted_code_words.contains(&qname_dot_l))
+                || (name_canon.len() >= 5 && code_shaped_words.contains(&name_canon))
+            {
+                score += 65.0;
+                matched_terms += 2;
                 exact_hit = true;
             } else if qname_l.len() >= 6
                 && (qname_l.contains("::") || qname_l.contains('.') || qname_l.contains('_'))
-                && task_lower.contains(&qname_l)
+                && (task_lower.contains(&qname_l) || task_lower.contains(&qname_dot_l))
             {
-                score += 40.0;
-                matched_terms += 3;
+                score += 58.0;
+                matched_terms += 2;
                 exact_hit = true;
             } else if is_short_lookup && name_l.len() >= 4 && task_lower.contains(&name_l) {
-                score += 32.0;
+                score += 42.0;
                 matched_terms += 2;
                 exact_hit = true;
             }
@@ -407,10 +432,10 @@ impl CodeGraph {
                         .map(|f| f.is_test)
                         .unwrap_or(false);
                 if is_test && !mentions_test {
-                    score *= 0.25;
+                    score *= 0.08;
                 }
                 if matched_terms >= 2 {
-                    score *= 1.0 + (matched_terms.min(6) as f64) * 0.22;
+                    score *= 1.0 + (1.0 + matched_terms.min(8) as f64).ln() * 0.32;
                 }
                 if exact_hit && s.kind != SymbolKind::Heading && !is_test {
                     has_exact_symbol_hit = true;
@@ -480,27 +505,50 @@ impl CodeGraph {
                     continue;
                 };
 
+                let src_is_test = src_sym.is_test
+                    || self
+                        .files
+                        .get(&src_sym.file_id)
+                        .map(|f| f.is_test)
+                        .unwrap_or(false);
+
                 if let Some(eidxs) = self.sym_out.get(&sid) {
                     for &eidx in eidxs {
                         let e = &self.edges[eidx];
+                        if e.kind == EdgeKind::TestOf && !mentions_test {
+                            continue;
+                        }
                         if let Some(dst_sid) = e.dst_symbol_id {
                             if let Some(dst_sym) = self.symbols.get(&dst_sid) {
+                                let dst_is_test = dst_sym.is_test
+                                    || self
+                                        .files
+                                        .get(&dst_sym.file_id)
+                                        .map(|f| f.is_test)
+                                        .unwrap_or(false);
+                                if dst_is_test && !mentions_test {
+                                    continue;
+                                }
                                 let contrib = seed_score * decay * e.weight * 0.65;
                                 *next_frontier.entry(dst_sid).or_insert(0.0) += contrib;
                                 *sym_scores.entry(dst_sid).or_insert(0.0) += contrib;
                                 sym_reasons.entry(dst_sid).or_insert_with(|| {
                                     format!("hop{}_callee_of:{}", hop, src_sym.name)
                                 });
-                                let p = format!(
-                                    "{}:{} -> {}:{} ({})",
-                                    src_sym.file_path,
-                                    src_sym.qualified_name,
-                                    dst_sym.file_path,
-                                    dst_sym.qualified_name,
-                                    e.kind.as_str()
-                                );
-                                if seen_paths.insert(p.clone()) && call_paths.len() < 12 {
-                                    call_paths.push(p);
+                                if e.kind != EdgeKind::TestOf
+                                    && (mentions_test || (!src_is_test && !dst_is_test))
+                                {
+                                    let p = format!(
+                                        "{}:{} -> {}:{} ({})",
+                                        src_sym.file_path,
+                                        src_sym.qualified_name,
+                                        dst_sym.file_path,
+                                        dst_sym.qualified_name,
+                                        e.kind.as_str()
+                                    );
+                                    if seen_paths.insert(p.clone()) && call_paths.len() < 12 {
+                                        call_paths.push(p);
+                                    }
                                 }
                             }
                         }
@@ -511,30 +559,41 @@ impl CodeGraph {
                     if eidxs.len() <= 35 {
                         for &eidx in eidxs {
                             let e = &self.edges[eidx];
+                            if e.kind == EdgeKind::TestOf && !mentions_test {
+                                continue;
+                            }
                             if let Some(caller_sid) = e.src_symbol_id {
                                 if let Some(caller_sym) = self.symbols.get(&caller_sid) {
-                                    let is_test = self
-                                        .files
-                                        .get(&caller_sym.file_id)
-                                        .map(|f| f.is_test)
-                                        .unwrap_or(false);
-                                    let mult = if is_test && !mentions_test { 0.30 } else { 0.65 };
-                                    let contrib = seed_score * decay * e.weight * mult;
+                                    let is_test = caller_sym.is_test
+                                        || self
+                                            .files
+                                            .get(&caller_sym.file_id)
+                                            .map(|f| f.is_test)
+                                            .unwrap_or(false);
+                                    // Never let test callers pollute non-test conceptual/design queries!
+                                    if is_test && !mentions_test {
+                                        continue;
+                                    }
+                                    let contrib = seed_score * decay * e.weight * 0.65;
                                     *next_frontier.entry(caller_sid).or_insert(0.0) += contrib;
                                     *sym_scores.entry(caller_sid).or_insert(0.0) += contrib;
                                     sym_reasons.entry(caller_sid).or_insert_with(|| {
                                         format!("hop{}_caller_of:{}", hop, src_sym.name)
                                     });
-                                    let p = format!(
-                                        "{}:{} -> {}:{} ({})",
-                                        caller_sym.file_path,
-                                        caller_sym.qualified_name,
-                                        src_sym.file_path,
-                                        src_sym.qualified_name,
-                                        e.kind.as_str()
-                                    );
-                                    if seen_paths.insert(p.clone()) && call_paths.len() < 12 {
-                                        call_paths.push(p);
+                                    if e.kind != EdgeKind::TestOf
+                                        && (mentions_test || (!is_test && !src_is_test))
+                                    {
+                                        let p = format!(
+                                            "{}:{} -> {}:{} ({})",
+                                            caller_sym.file_path,
+                                            caller_sym.qualified_name,
+                                            src_sym.file_path,
+                                            src_sym.qualified_name,
+                                            e.kind.as_str()
+                                        );
+                                        if seen_paths.insert(p.clone()) && call_paths.len() < 12 {
+                                            call_paths.push(p);
+                                        }
                                     }
                                 }
                             }
@@ -622,6 +681,29 @@ impl CodeGraph {
             })
             .collect();
 
+        // When the query does not ask about tests and production matches exist, exclude test symbols
+        // completely so `tests/*` fixtures never crowd out production code in `<symbol>` or `<related_symbols>`.
+        if !mentions_test {
+            let has_prod = ranked.iter().any(|r| {
+                !r.symbol.is_test
+                    && !self
+                        .files
+                        .get(&r.symbol.file_id)
+                        .map(|f| f.is_test)
+                        .unwrap_or(false)
+            });
+            if has_prod {
+                ranked.retain(|r| {
+                    !r.symbol.is_test
+                        && !self
+                            .files
+                            .get(&r.symbol.file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false)
+                });
+            }
+        }
+
         ranked.sort_by(|a, b| {
             b.structural_score
                 .partial_cmp(&a.structural_score)
@@ -639,15 +721,20 @@ impl CodeGraph {
         let q = query.trim();
         let q_lower = q.to_ascii_lowercase();
 
-        let (path_filter, sym_query) = if let Some((left, right)) = q.rsplit_once(':') {
+        let (path_filter, orig_sym_query, sym_query) = if let Some((left, right)) = q.rsplit_once(':') {
             if !left.ends_with(':') && (left.contains('/') || left.contains('.')) {
-                (Some(left.to_ascii_lowercase()), right.to_ascii_lowercase())
+                (
+                    Some(left.to_ascii_lowercase()),
+                    right.to_string(),
+                    right.to_ascii_lowercase(),
+                )
             } else {
-                (None, q_lower.clone())
+                (None, q.to_string(), q_lower.clone())
             }
         } else {
-            (None, q_lower.clone())
+            (None, q.to_string(), q_lower.clone())
         };
+        let orig_sym_query_norm = orig_sym_query.replace("::", ".");
         let sym_query_norm = sym_query.replace("::", ".");
         let sym_query_canon = canonical_ident(&sym_query_norm);
 
@@ -661,6 +748,7 @@ impl CodeGraph {
             let name_l = s.name.to_ascii_lowercase();
             let qname_l = s.qualified_name.to_ascii_lowercase();
             let qname_norm = qname_l.replace("::", ".");
+            let qname_orig_norm = s.qualified_name.replace("::", ".");
             let name_canon = canonical_ident(&s.name);
             let mut rank = if qname_norm == sym_query_norm {
                 100
@@ -675,6 +763,11 @@ impl CodeGraph {
             } else {
                 continue;
             };
+
+            // Exact-case preference so `Atomic` resolves to `class Atomic` rather than `def atomic`
+            if s.name == orig_sym_query || qname_orig_norm == orig_sym_query_norm {
+                rank += 15;
+            }
 
             if s.exported {
                 rank += 5;
@@ -1102,35 +1195,60 @@ impl CodeGraph {
                 let Some(in_edges) = self.sym_in.get(&h1_sym.id) else {
                     continue;
                 };
-                if in_edges.len() > 40 {
-                    continue;
-                }
-                for &eidx in in_edges {
+                // Filter to ONLY production Calls/Inherits edges before applying hub threshold,
+                // so heavy test_of / imports edges never cause real prod Hop-2 chains to be dropped!
+                let prod_in_edges: Vec<usize> = in_edges
+                    .iter()
+                    .copied()
+                    .filter(|&eidx| {
+                        let e = &self.edges[eidx];
+                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                            return false;
+                        }
+                        let Some(h2_sid) = e.src_symbol_id else {
+                            return false;
+                        };
+                        if h2_sid == target.id || hop1_sym_ids.contains(&h2_sid) {
+                            return false;
+                        }
+                        let Some(h2_sym) = self.symbols.get(&h2_sid) else {
+                            return false;
+                        };
+                        let is_t = h2_sym.is_test
+                            || self
+                                .files
+                                .get(&h2_sym.file_id)
+                                .map(|f| f.is_test)
+                                .unwrap_or(false);
+                        if is_t {
+                            if test_ids.insert(h2_sid) {
+                                tests.push(h2_sym.clone());
+                            }
+                            return false;
+                        }
+                        true
+                    })
+                    .collect();
+
+                // Diversify Hop-2 across Hop-1 symbols: when a target has multiple distinct Hop-1
+                // prod callers, cap each Hop-1 symbol to at most 4 Hop-2 callers (or 3 for >20 fan-in)
+                // so a single popular helper like `reverse` never crowds out HTTP/exception/middleware chains!
+                let multi_h1 = hop1_sym_ids.len() >= 3;
+                let edge_cap = if prod_in_edges.len() > 20 {
+                    3
+                } else if multi_h1 {
+                    4
+                } else {
+                    prod_in_edges.len()
+                };
+                for &eidx in prod_in_edges.iter().take(edge_cap) {
                     let e = &self.edges[eidx];
-                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
-                        continue;
-                    }
                     let Some(h2_sid) = e.src_symbol_id else {
                         continue;
                     };
-                    if h2_sid == target.id || hop1_sym_ids.contains(&h2_sid) {
-                        continue;
-                    }
                     let Some(h2_sym) = self.symbols.get(&h2_sid) else {
                         continue;
                     };
-                    if h2_sym.is_test
-                        || self
-                            .files
-                            .get(&h2_sym.file_id)
-                            .map(|f| f.is_test)
-                            .unwrap_or(false)
-                    {
-                        if test_ids.insert(h2_sid) {
-                            tests.push(h2_sym.clone());
-                        }
-                        continue;
-                    }
                     let line = e.line.unwrap_or(h2_sym.start_line);
                     if !hop2_seen.insert((Some(h2_sid), h2_sym.file_id, line)) {
                         continue;
@@ -1176,35 +1294,44 @@ impl CodeGraph {
                 let Some(in_edges) = self.sym_in.get(&h2_sym.id) else {
                     continue;
                 };
-                if in_edges.len() > 35 {
-                    continue;
-                }
-                for &eidx in in_edges {
+                let prod_in_edges: Vec<usize> = in_edges
+                    .iter()
+                    .copied()
+                    .filter(|&eidx| {
+                        let e = &self.edges[eidx];
+                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                            return false;
+                        }
+                        let Some(h3_sid) = e.src_symbol_id else {
+                            return false;
+                        };
+                        if h3_sid == target.id
+                            || hop1_sym_ids.contains(&h3_sid)
+                            || hop2_sym_ids.contains(&h3_sid)
+                        {
+                            return false;
+                        }
+                        let Some(h3_sym) = self.symbols.get(&h3_sid) else {
+                            return false;
+                        };
+                        !(h3_sym.is_test
+                            || self
+                                .files
+                                .get(&h3_sym.file_id)
+                                .map(|f| f.is_test)
+                                .unwrap_or(false))
+                    })
+                    .collect();
+
+                let edge_cap = if prod_in_edges.len() > 35 { 3 } else { prod_in_edges.len() };
+                for &eidx in prod_in_edges.iter().take(edge_cap) {
                     let e = &self.edges[eidx];
-                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
-                        continue;
-                    }
                     let Some(h3_sid) = e.src_symbol_id else {
                         continue;
                     };
-                    if h3_sid == target.id
-                        || hop1_sym_ids.contains(&h3_sid)
-                        || hop2_sym_ids.contains(&h3_sid)
-                    {
-                        continue;
-                    }
                     let Some(h3_sym) = self.symbols.get(&h3_sid) else {
                         continue;
                     };
-                    if h3_sym.is_test
-                        || self
-                            .files
-                            .get(&h3_sym.file_id)
-                            .map(|f| f.is_test)
-                            .unwrap_or(false)
-                    {
-                        continue;
-                    }
                     let line = e.line.unwrap_or(h3_sym.start_line);
                     if !hop3_seen.insert((Some(h3_sid), h3_sym.file_id, line)) {
                         continue;
@@ -1297,6 +1424,83 @@ impl CodeGraph {
                 .collect();
         }
 
+        // 5b. Multi-hop production forward call chains (Hop 1..max_depth via `sym_out`) for `--direction callees|both`
+        let mut forward_chains: Vec<String> = Vec::new();
+        {
+            let mut visited_fwd: HashSet<i64> = HashSet::new();
+            visited_fwd.insert(target.id);
+            let mut fwd_frontier: Vec<(i64, String)> = vec![(
+                target.id,
+                format!("{}:{}", target.file_path, target.qualified_name),
+            )];
+            for hop in 1..=max_depth.min(3) {
+                let mut next_frontier: Vec<(i64, String)> = Vec::new();
+                for (cur_sid, cur_chain) in &fwd_frontier {
+                    let Some(out_edges) = self.sym_out.get(cur_sid) else {
+                        continue;
+                    };
+                    let mut cands: Vec<(f64, usize, &Symbol)> = Vec::new();
+                    for &eidx in out_edges {
+                        let e = &self.edges[eidx];
+                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                            continue;
+                        }
+                        let Some(dst_sid) = e.dst_symbol_id else {
+                            continue;
+                        };
+                        if visited_fwd.contains(&dst_sid) {
+                            continue;
+                        }
+                        let Some(dst_sym) = self.symbols.get(&dst_sid) else {
+                            continue;
+                        };
+                        let dst_is_test = dst_sym.is_test
+                            || self
+                                .files
+                                .get(&dst_sym.file_id)
+                                .map(|f| f.is_test)
+                                .unwrap_or(false);
+                        if dst_is_test {
+                            continue;
+                        }
+                        cands.push((e.weight, e.line.unwrap_or(dst_sym.start_line), dst_sym));
+                    }
+                    cands.sort_by(|a, b| {
+                        b.0.partial_cmp(&a.0)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.1.cmp(&b.1))
+                    });
+                    for (_, call_line, dst_sym) in cands.into_iter().take(6) {
+                        if !visited_fwd.insert(dst_sym.id) {
+                            continue;
+                        }
+                        let next_chain = format!(
+                            "{}:L{} -> {}:{} (L{}-{})",
+                            cur_chain,
+                            call_line,
+                            dst_sym.file_path,
+                            dst_sym.qualified_name,
+                            dst_sym.start_line,
+                            dst_sym.end_line
+                        );
+                        if forward_chains.len() < 22 {
+                            forward_chains.push(format!("[hop{}] {}", hop, next_chain));
+                        }
+                        if next_frontier.len() < 12 {
+                            next_frontier.push((
+                                dst_sym.id,
+                                format!("{}:{}", dst_sym.file_path, dst_sym.qualified_name),
+                            ));
+                        }
+                    }
+                }
+                fwd_frontier = next_frontier;
+                if fwd_frontier.is_empty() || forward_chains.len() >= 22 {
+                    break;
+                }
+            }
+        }
+
         // 6. Git co-change files for target's file
         let mut cochange_map: HashMap<String, f64> = HashMap::new();
         if let Some(feidxs) = self.file_out.get(&target.file_id) {
@@ -1331,6 +1535,7 @@ impl CodeGraph {
             hop3_callers,
             deeper_count: deeper_syms.len(),
             forward_deps,
+            forward_chains,
             tests,
             cochange_files,
         })
@@ -1401,6 +1606,46 @@ impl CodeGraph {
                         sym.qualified_name, sym.start_line, sym.end_line
                     )),
                 });
+            }
+        }
+        out
+    }
+
+    /// Resolve a batch of file paths (exact or suffix match) into compact AST outlines (`ripgraph slice --outline`).
+    pub fn resolve_file_outlines(&self, specs: &[String]) -> Vec<(&FileRecord, Vec<&Symbol>)> {
+        let mut out = Vec::new();
+        let mut seen_fids: HashSet<i64> = HashSet::new();
+        for raw in specs {
+            let norm = raw.trim().replace('\\', "/");
+            if norm.is_empty() {
+                continue;
+            }
+            let lower = norm.to_ascii_lowercase();
+            // Exact match first, then suffix match (prefer shortest path)
+            let matched = self
+                .files
+                .values()
+                .find(|f| f.path.to_ascii_lowercase() == lower)
+                .or_else(|| {
+                    self.files
+                        .values()
+                        .filter(|f| {
+                            let fp = f.path.to_ascii_lowercase();
+                            fp.ends_with(&lower) || fp.contains(&lower)
+                        })
+                        .min_by_key(|f| f.path.len())
+                });
+            if let Some(file) = matched {
+                if !seen_fids.insert(file.id) {
+                    continue;
+                }
+                let mut syms: Vec<&Symbol> = self
+                    .symbols_by_file
+                    .get(&file.id)
+                    .map(|ids| ids.iter().filter_map(|id| self.symbols.get(id)).collect())
+                    .unwrap_or_default();
+                syms.sort_by_key(|s| s.start_line);
+                out.push((file, syms));
             }
         }
         out
