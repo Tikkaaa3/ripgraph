@@ -352,23 +352,38 @@ pub fn pack_query_result(
         }
     }
 
-    // 2. Budget-driven pointer-first code slices: emit up to 6 complete slices (within 65% of budget)
-    //    so 4-6 compact functions/exception classes pack together on Turn 1 instead of under-using budget,
-    //    diversified by file (<=2), symbol name (<=1), and non-exact directory (<=2).
-    let max_full = if budget >= 3500 { 7 } else { 6 };
+    // 2. Budget-driven pointer-first code slices: emit up to 5 high-relevance slices (within 65% of budget)
+    //    with a strict relevance floor and file-first diversity: when >= 3 distinct high-relevance files exist,
+    //    cap to 1 full slice per file so sibling subsystems/files in the same crate or directory all appear on Turn 1.
+    let max_full = if budget >= 3500 { 6 } else { 5 };
     let max_lines = if budget >= 3500 { 65 } else { 55 };
     let skel_max_lines = 22usize;
     let full_budget_cap = (hard_limit * 65) / 100;
+    let distinct_hi_files: HashSet<&str> = ranked
+        .iter()
+        .filter(|r| r.relevance >= 0.50)
+        .map(|r| r.symbol.file_path.as_str())
+        .collect();
+    let max_per_file_full = if distinct_hi_files.len() >= 3 { 1 } else { 2 };
     let mut shown_sym_ids: HashSet<i64> = HashSet::new();
     let mut per_file_full: HashMap<&str, usize> = HashMap::new();
     let mut per_name_full: HashMap<&str, usize> = HashMap::new();
     let mut per_dir_nonexact: HashMap<&str, usize> = HashMap::new();
 
     for r in ranked.iter() {
-        if shown_sym_ids.len() >= max_full {
+        let shown_count = shown_sym_ids.len();
+        if shown_count >= max_full {
             break;
         }
-        if *per_file_full.get(r.symbol.file_path.as_str()).unwrap_or(&0) >= 2 {
+        let is_exact = r.reason == "exact_symbol";
+        // Relevance floor: keep full code slices crisp and avoid dumping weak tail hits
+        if !is_exact && ((shown_count >= 2 && r.relevance < 0.50) || (shown_count >= 1 && r.relevance < 0.35)) {
+            continue;
+        }
+        // Exempt explicitly named exact_symbol matches from the 1-per-file cap (allow up to 3)
+        // so multi-symbol queries like `Apps.populate lazy_model_operation do_pending_operations` pack all named methods.
+        let file_cap = if is_exact { 3 } else { max_per_file_full };
+        if *per_file_full.get(r.symbol.file_path.as_str()).unwrap_or(&0) >= file_cap {
             continue;
         }
         // Prevent sibling subclasses defining the same method name (`references_model`) from taking multiple full slots
@@ -381,8 +396,7 @@ pub fn pack_query_result(
             .rsplit_once('/')
             .map(|(d, _)| d)
             .unwrap_or("");
-        let is_exact = r.reason == "exact_symbol";
-        if !is_exact && *per_dir_nonexact.get(dir).unwrap_or(&0) >= 2 {
+        if !is_exact && *per_dir_nonexact.get(dir).unwrap_or(&0) >= 4 {
             continue;
         }
         let slice = extract_symbol_slice(repo_root, &r.symbol, max_lines, 40, skel_max_lines);
@@ -439,7 +453,16 @@ pub fn pack_query_result(
         }
     }
 
-    // 3. Compact 1-line signatures ONLY for remaining relevant symbols (diversified by name & dir)
+    // Track already-shown line ranges per file so nested children (e.g. `Class::constructor` L14-14
+    // inside already-shown `Class` L13-15) never duplicate content or waste `<related_symbols>` slots.
+    let shown_ranges: Vec<(&str, usize, usize)> = ranked
+        .iter()
+        .filter(|r| shown_sym_ids.contains(&r.symbol.id))
+        .map(|r| (r.symbol.file_path.as_str(), r.symbol.start_line, r.symbol.end_line))
+        .collect();
+
+    // 3. Compact 1-line signatures ONLY for remaining relevant symbols (diversified by file, name & dir)
+    let mut per_file_rel: HashMap<&str, usize> = HashMap::new();
     let mut per_name_rel: HashMap<&str, usize> = HashMap::new();
     let mut per_dir_rel_nonexact: HashMap<&str, usize> = HashMap::new();
     let mut remaining: Vec<&RankedSymbol> = Vec::new();
@@ -447,7 +470,20 @@ pub fn pack_query_result(
         if shown_sym_ids.contains(&r.symbol.id) {
             continue;
         }
+        if shown_ranges.iter().any(|&(fp, sl, el)| {
+            fp == r.symbol.file_path.as_str()
+                && r.symbol.start_line >= sl
+                && r.symbol.end_line <= el
+        }) {
+            continue;
+        }
+        if remaining.len() >= 5 && r.relevance < 0.12 {
+            continue;
+        }
         let is_exact = r.reason == "exact_symbol";
+        if !is_exact && *per_file_rel.get(r.symbol.file_path.as_str()).unwrap_or(&0) >= 2 {
+            continue;
+        }
         if !is_exact && *per_name_rel.get(r.symbol.name.as_str()).unwrap_or(&0) >= 2 {
             continue;
         }
@@ -457,9 +493,10 @@ pub fn pack_query_result(
             .rsplit_once('/')
             .map(|(d, _)| d)
             .unwrap_or("");
-        if !is_exact && *per_dir_rel_nonexact.get(dir).unwrap_or(&0) >= 4 {
+        if !is_exact && *per_dir_rel_nonexact.get(dir).unwrap_or(&0) >= 6 {
             continue;
         }
+        *per_file_rel.entry(r.symbol.file_path.as_str()).or_insert(0) += 1;
         *per_name_rel.entry(r.symbol.name.as_str()).or_insert(0) += 1;
         if !is_exact {
             *per_dir_rel_nonexact.entry(dir).or_insert(0) += 1;
@@ -1071,6 +1108,38 @@ pub fn pack_impact_result(
         }
         if format == OutputFormat::Xml {
             sec.push_str("</hop3_entry_points>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
+    // 4b. Compact Hop 4 entry points when the Hop-4 frontier is small (1..=10 production symbols)
+    if show_callers && !report.deeper_entry_points.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<hop4_entry_points count=\"{}\">\n",
+                report.deeper_entry_points.len()
+            )
+        } else {
+            format!(
+                "### Hop 4 Entry Points ({})\n",
+                report.deeper_entry_points.len()
+            )
+        };
+        for p in &report.deeper_entry_points {
+            let line = format!("  {}\n", p);
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 15 > hard_limit {
+                break;
+            }
+            sec.push_str(&line);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</hop4_entry_points>\n\n");
         } else {
             sec.push('\n');
         }
