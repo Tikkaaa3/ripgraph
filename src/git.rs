@@ -1,0 +1,150 @@
+use crate::model::Language;
+use anyhow::Result;
+use ignore::WalkBuilder;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".ripgraph",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "vendor",
+    "coverage",
+    ".turbo",
+    ".cache",
+];
+
+/// Walk the repository respecting `.gitignore` and skipping heavy build/vendor folders.
+/// Returns `(abs_path, normalized_rel_path)` pairs for supported languages.
+pub fn list_repo_files(repo_root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let mut out = Vec::new();
+    let walker = WalkBuilder::new(repo_root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                return !SKIP_DIRS.iter().any(|s| *s == name.as_ref());
+            }
+            true
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let abs = entry.path().to_path_buf();
+        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if Language::from_extension(ext) == Language::Unknown {
+            continue;
+        }
+        if let Ok(rel) = abs.strip_prefix(repo_root) {
+            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+            if !rel_norm.is_empty() {
+                out.push((abs, rel_norm));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(out)
+}
+
+/// Extract file co-change pairs from git history (`git log --name-only`).
+/// Gracefully returns empty Vec if the directory is not a git repo or has no commits.
+pub fn extract_git_cochanges(repo_root: &Path, max_commits: usize) -> Vec<(String, String, f64)> {
+    if !repo_root.join(".git").exists() {
+        return Vec::new();
+    }
+
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("log")
+        .arg("--name-only")
+        .arg("--pretty=format:---COMMIT---")
+        .arg("-n")
+        .arg(max_commits.to_string())
+        .output();
+
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut commits: Vec<Vec<String>> = Vec::new();
+    let mut current: HashSet<String> = HashSet::new();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---COMMIT---" {
+            if !current.is_empty() {
+                commits.push(current.drain().collect());
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = trimmed.replace('\\', "/");
+        current.insert(norm);
+    }
+    if !current.is_empty() {
+        commits.push(current.into_iter().collect());
+    }
+
+    let mut file_freq: HashMap<String, usize> = HashMap::new();
+    let mut pair_freq: HashMap<(String, String), usize> = HashMap::new();
+
+    for files in commits {
+        // Ignore single-file commits or bulk formatting/migration commits (> 30 files)
+        if files.len() < 2 || files.len() > 30 {
+            continue;
+        }
+        let mut sorted = files;
+        sorted.sort();
+        for f in &sorted {
+            *file_freq.entry(f.clone()).or_insert(0) += 1;
+        }
+        for i in 0..sorted.len() {
+            for j in (i + 1)..sorted.len() {
+                *pair_freq
+                    .entry((sorted[i].clone(), sorted[j].clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    for ((a, b), count) in pair_freq {
+        if count < 2 {
+            continue;
+        }
+        let fa = *file_freq.get(&a).unwrap_or(&count) as f64;
+        let fb = *file_freq.get(&b).unwrap_or(&count) as f64;
+        let jaccard = (count as f64) / (fa + fb - (count as f64)).max(1.0);
+        // Scale to [0.35, 0.90]
+        let weight = (0.35 + jaccard * 0.55).clamp(0.35, 0.90);
+        result.push((a, b, weight));
+    }
+
+    result.sort_by(|x, y| y.2.partial_cmp(&x.2).unwrap_or(std::cmp::Ordering::Equal));
+    result.truncate(2000);
+    result
+}
