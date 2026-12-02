@@ -890,24 +890,11 @@ pub fn pack_impact_result(
             .collect();
         let has_prod = report.prod_hop1_count > 0;
 
-        let mut sec = if format == OutputFormat::Xml {
-            format!(
-                "<hop1_callers prod_total=\"{}\" shown=\"{}\" truncated=\"{}\">\n",
-                report.prod_hop1_count,
-                report.hop1_callers.len(),
-                report.hop1_truncated
-            )
-        } else {
-            format!(
-                "### Hop 1 Call-Site Snippets (prod: {}, shown: {}, truncated: {})\n",
-                report.prod_hop1_count,
-                report.hop1_callers.len(),
-                report.hop1_truncated
-            )
-        };
-        let mut added_any = false;
+        let mut items_buf = String::new();
+        let mut emitted_total = 0usize;
+        let mut emitted_prod = 0usize;
         let slice_budget = (hard_limit.saturating_sub(used)) * 50 / 100;
-        let mut sec_used = estimate_tokens(&sec);
+        let mut sec_used = 28usize; // header + closing tag estimate
         let mut test_snippets_shown = 0usize;
 
         let has_non_import = report
@@ -967,25 +954,46 @@ pub fn pack_impact_result(
             };
             let item_toks = estimate_tokens(&full_item);
             if sec_used + item_toks <= slice_budget && used + sec_used + item_toks <= hard_limit {
-                sec.push_str(&full_item);
+                items_buf.push_str(&full_item);
                 sec_used += item_toks;
-                added_any = true;
+                emitted_total += 1;
                 prev_lines.push(c.line);
                 if is_test {
                     test_snippets_shown += 1;
+                } else if matches!(c.edge_kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                    emitted_prod += 1;
                 }
             } else {
                 break;
             }
         }
-        if format == OutputFormat::Xml {
-            sec.push_str("</hop1_callers>\n\n");
-        } else {
-            sec.push('\n');
-        }
-        if added_any && used + estimate_tokens(&sec) <= hard_limit {
-            used += estimate_tokens(&sec);
-            body.push_str(&sec);
+        if emitted_total > 0 {
+            let omitted_prod = report.prod_hop1_count.saturating_sub(emitted_prod);
+            let mut sec = if format == OutputFormat::Xml {
+                format!(
+                    "<hop1_callers prod_total=\"{}\" snippets_shown=\"{}\" omitted_prod_snippets=\"{}\" note=\"all call sites already listed in all_caller_files\">\n",
+                    report.prod_hop1_count,
+                    emitted_total,
+                    omitted_prod
+                )
+            } else {
+                format!(
+                    "### Hop 1 Call-Site Snippets (prod: {}, shown: {}, omitted: {} — all sites listed above)\n",
+                    report.prod_hop1_count,
+                    emitted_total,
+                    omitted_prod
+                )
+            };
+            sec.push_str(&items_buf);
+            if format == OutputFormat::Xml {
+                sec.push_str("</hop1_callers>\n\n");
+            } else {
+                sec.push('\n');
+            }
+            if used + estimate_tokens(&sec) <= hard_limit {
+                used += estimate_tokens(&sec);
+                body.push_str(&sec);
+            }
         }
     }
 
@@ -1111,15 +1119,42 @@ pub fn pack_impact_result(
         } else {
             "### Forward Dependencies\n".to_string()
         };
+        let mut inlined_helpers = 0usize;
         for dep in &report.forward_deps {
-            let line = format!(
-                "  {}:L{}-{} | {}\n",
-                dep.file_path, dep.start_line, dep.end_line, dep.signature
-            );
-            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 15 > hard_limit {
+            let line_span = dep.end_line.saturating_sub(dep.start_line) + 1;
+            let same_file_tiny = dep.file_path == report.target.file_path
+                && line_span <= 10
+                && inlined_helpers < 2;
+            let entry = if same_file_tiny {
+                let code = extract_code_slice(repo_root, &dep.file_path, dep.start_line, dep.end_line, 10);
+                if format == OutputFormat::Xml {
+                    format!(
+                        "  <helper path=\"{}\" name=\"{}\" lines=\"{}-{}\">\n{}  </helper>\n",
+                        xml_escape_attr(&dep.file_path),
+                        xml_escape_attr(&dep.qualified_name),
+                        dep.start_line,
+                        dep.end_line,
+                        code
+                    )
+                } else {
+                    format!(
+                        "- `{}:L{}-{}` (`{}`)\n```\n{}```\n",
+                        dep.file_path, dep.start_line, dep.end_line, dep.qualified_name, code
+                    )
+                }
+            } else {
+                format!(
+                    "  {}:L{}-{} | {}\n",
+                    dep.file_path, dep.start_line, dep.end_line, dep.signature
+                )
+            };
+            if used + estimate_tokens(&sec) + estimate_tokens(&entry) + 15 > hard_limit {
                 break;
             }
-            sec.push_str(&line);
+            if same_file_tiny {
+                inlined_helpers += 1;
+            }
+            sec.push_str(&entry);
         }
         if format == OutputFormat::Xml {
             sec.push_str("</forward_deps>\n\n");
