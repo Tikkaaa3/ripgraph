@@ -388,6 +388,60 @@ fn match_file_ids_for_paths(files: &[model::FileRecord], paths: &[String]) -> Ve
     ids
 }
 
+/// Fast targeted freshness check for file-scoped commands (`slice` on file specs and `slice --outline`):
+/// instead of spawning `git status --porcelain` across thousands of files (~90-130ms), verify ONLY
+/// the requested files' on-disk `mtime` directly against SQLite (`<1ms`) and sync only changed/new files.
+fn ensure_files_fresh(
+    repo_root: &Path,
+    raw_paths: &[String],
+    auto_sync: bool,
+) -> Result<(GraphStore, Vec<crate::model::FileRecord>, Vec<i64>)> {
+    let db_path = repo_root.join(".ripgraph").join("index.db");
+    if !db_path.exists() {
+        let _ = index_repo(repo_root, 400, false)?;
+    }
+    let store = GraphStore::open(repo_root)?;
+    let files = store.all_files()?;
+    let fids = match_file_ids_for_paths(&files, raw_paths);
+
+    if !auto_sync {
+        return Ok((store, files, fids));
+    }
+
+    let file_by_id: HashMap<i64, &crate::model::FileRecord> =
+        files.iter().map(|f| (f.id, f)).collect();
+    let mut dirty_paths: Vec<String> = Vec::new();
+    for &fid in &fids {
+        if let Some(f) = file_by_id.get(&fid) {
+            let abs = repo_root.join(&f.path);
+            let cur_mtime = file_mtime(&abs);
+            if !abs.exists() || cur_mtime != f.mtime {
+                dirty_paths.push(f.path.clone());
+            }
+        }
+    }
+    // Also catch newly created files that were not yet in the SQLite index
+    for raw in raw_paths {
+        let norm = raw.trim().replace('\\', "/").trim_start_matches("./").to_string();
+        if !norm.is_empty()
+            && !files.iter().any(|f| f.path == norm || f.path.ends_with(&format!("/{}", norm)))
+            && repo_root.join(&norm).is_file()
+        {
+            dirty_paths.push(norm);
+        }
+    }
+
+    if dirty_paths.is_empty() {
+        return Ok((store, files, fids));
+    }
+    drop(store);
+    let _ = sync_files(repo_root, &dirty_paths)?;
+    let store = GraphStore::open(repo_root)?;
+    let files = store.all_files()?;
+    let fids = match_file_ids_for_paths(&files, raw_paths);
+    Ok((store, files, fids))
+}
+
 pub fn run_slice(
     repo_root: &Path,
     specs: &[String],
@@ -395,11 +449,8 @@ pub fn run_slice(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
-    let store = ensure_synced(repo_root, auto_sync)?;
-    let files = store.all_files()?;
-
-    // Fast path: when EVERY spec is a file-based `path:start-end` or `path:line`, load ONLY the
-    // symbols for those specific files instead of cold-loading all 46K+ symbols from SQLite!
+    // Fast path: when EVERY spec is a file-based `path:start-end` or `path:line`, verify only
+    // those files' mtimes (<1ms, zero `git` subprocess spawns) and load only their symbols!
     let mut file_paths = Vec::new();
     let mut all_file_specs = !specs.is_empty();
     for raw in specs {
@@ -423,11 +474,15 @@ pub fn run_slice(
         break;
     }
 
-    let symbols = if all_file_specs {
-        let fids = match_file_ids_for_paths(&files, &file_paths);
-        store.symbols_for_file_ids(&fids)?
+    let (files, symbols) = if all_file_specs {
+        let (store, files, fids) = ensure_files_fresh(repo_root, &file_paths, auto_sync)?;
+        let symbols = store.symbols_for_file_ids(&fids)?;
+        (files, symbols)
     } else {
-        store.all_symbols()?
+        let store = ensure_synced(repo_root, auto_sync)?;
+        let files = store.all_files()?;
+        let symbols = store.all_symbols()?;
+        (files, symbols)
     };
 
     let graph = CodeGraph::build(files, symbols, Vec::new());
@@ -442,9 +497,7 @@ pub fn run_outline(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
-    let store = ensure_synced(repo_root, auto_sync)?;
-    let files = store.all_files()?;
-    let fids = match_file_ids_for_paths(&files, specs);
+    let (store, files, fids) = ensure_files_fresh(repo_root, specs, auto_sync)?;
     let symbols = store.symbols_for_file_ids(&fids)?;
 
     let graph = CodeGraph::build(files, symbols, Vec::new());

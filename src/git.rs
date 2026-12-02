@@ -149,10 +149,29 @@ pub fn extract_git_cochanges(repo_root: &Path, max_commits: usize) -> Vec<(Strin
     result
 }
 
-/// Return current `git rev-parse HEAD` hash if `repo_root` is a valid git repository.
+/// Return current git HEAD commit hash without spawning `git` on the common `.git/HEAD` path (<0.2ms),
+/// falling back to `git rev-parse HEAD` for packed-refs or worktree edge cases.
 pub fn git_head(repo_root: &Path) -> Option<String> {
-    if !repo_root.join(".git").exists() {
+    let dot_git = repo_root.join(".git");
+    if !dot_git.exists() {
         return None;
+    }
+    // Fast native read of `.git/HEAD` -> `.git/refs/...`
+    if dot_git.is_dir() {
+        if let Ok(head_raw) = std::fs::read_to_string(dot_git.join("HEAD")) {
+            let head = head_raw.trim();
+            if let Some(ref_rel) = head.strip_prefix("ref: ") {
+                let ref_path = dot_git.join(ref_rel.trim());
+                if let Ok(sha_raw) = std::fs::read_to_string(ref_path) {
+                    let sha = sha_raw.trim();
+                    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Some(sha.to_string());
+                    }
+                }
+            } else if head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(head.to_string());
+            }
+        }
     }
     let out = Command::new("git")
         .arg("-C")
