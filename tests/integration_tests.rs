@@ -1300,3 +1300,96 @@ def test_wsgi_b():
         out
     );
 }
+
+#[test]
+fn v072_python_closures_decorators_helper_inlining_and_hop_diversity() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(
+        &tmp,
+        "myfw/resolvers.py",
+        r#"import functools
+
+def get_resolver(urlconf=None):
+    return _get_cached_resolver(urlconf)
+
+@functools.cache
+def _get_cached_resolver(urlconf=None):
+    return urlconf or "root"
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "myfw/exception.py",
+        r#"from myfw.resolvers import get_resolver
+
+def convert_exception_to_response(get_response):
+    def inner(request):
+        return response_for_exception(request)
+    return inner
+
+def response_for_exception(request):
+    return get_resolver(request)
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "myfw/urls_base.py",
+        r#"from myfw.resolvers import get_resolver
+
+def resolve(path):
+    return get_resolver(path)
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "tests/test_resolvers.py",
+        r#"from myfw.resolvers import get_resolver
+
+def test_a():
+    get_resolver("a")
+    get_resolver("b")
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    let imp = ripgraph::run_impact(
+        tmp.path(),
+        "get_resolver",
+        None,
+        3,
+        10,
+        3500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+
+    // 1. Nested Python closure is qualified as `convert_exception_to_response::inner` in <hop2_callers>!
+    assert!(
+        imp.contains("convert_exception_to_response::inner"),
+        "Nested Python closure must include enclosing fn name:\n{}",
+        imp
+    );
+
+    // 2. Tiny same-file helper `_get_cached_resolver` is inlined WITH its `@functools.cache` decorator!
+    assert!(
+        imp.contains("<helper path=\"myfw/resolvers.py\" name=\"_get_cached_resolver\"")
+            && imp.contains("@functools.cache"),
+        "Same-file tiny helper must be inlined with its decorator:\n{}",
+        imp
+    );
+
+    // 3. Accurate prod-only truncation (all 2 prod sites shown -> hop1_truncated="0", never inflated by tests!)
+    assert!(
+        imp.contains("prod_hop1=\"2\" hop1_truncated=\"0\"")
+            && imp.contains("all call sites already listed in all_caller_files"),
+        "hop1_truncated must reflect prod-only omitted count (0 here), not test callers:\n{}",
+        imp
+    );
+}
