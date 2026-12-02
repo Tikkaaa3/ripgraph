@@ -107,7 +107,7 @@ enum Commands {
         #[arg(required = true)]
         specs: Vec<String>,
         /// Hard token budget for all slices combined
-        #[arg(long, default_value_t = 3000)]
+        #[arg(long, default_value_t = 5000)]
         budget: usize,
         /// Output format: xml, md, json
         #[arg(long, default_value = "xml")]

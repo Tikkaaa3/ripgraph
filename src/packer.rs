@@ -352,13 +352,13 @@ pub fn pack_query_result(
         }
     }
 
-    // 2. Pointer-first code slices: emit up to 3 COMPLETE, un-truncated top slices (or compact OOP class
-    //    skeletons) rather than 7 half-truncated 28-line snippets that force double-reads and bloat context,
+    // 2. Budget-driven pointer-first code slices: emit up to 6 complete slices (within 65% of budget)
+    //    so 4-6 compact functions/exception classes pack together on Turn 1 instead of under-using budget,
     //    diversified by file (<=2), symbol name (<=1), and non-exact directory (<=2).
-    let max_full = if budget >= 3500 { 4 } else { 3 };
+    let max_full = if budget >= 3500 { 7 } else { 6 };
     let max_lines = if budget >= 3500 { 65 } else { 55 };
     let skel_max_lines = 22usize;
-    let full_budget_cap = (hard_limit * 58) / 100;
+    let full_budget_cap = (hard_limit * 65) / 100;
     let mut shown_sym_ids: HashSet<i64> = HashSet::new();
     let mut per_file_full: HashMap<&str, usize> = HashMap::new();
     let mut per_name_full: HashMap<&str, usize> = HashMap::new();
@@ -1261,10 +1261,11 @@ pub fn pack_slices(
     let mut body = String::new();
     let mut used = 0usize;
     let mut shown = 0usize;
+    let mut omitted_specs: Vec<&str> = Vec::new();
     let default_per_slice_max = if slices.len() <= 2 { 140 } else { 90 };
 
     for sl in slices {
-        // Respect explicit `path:start-end` ranges (bounded only by `--budget`) so agents don't
+        // Respect explicit `path:start-end` ranges (bounded by `--budget`) so agents don't
         // fall back to `cat | sed` when reading a 200-line range!
         let is_explicit_range = sl
             .label
@@ -1288,33 +1289,73 @@ pub fn pack_slices(
             .as_deref()
             .map(|e| format!(" enclosing=\"{}\"", xml_escape_attr(e)))
             .unwrap_or_default();
-        let block = if format == OutputFormat::Xml {
-            format!(
-                "<slice spec=\"{}\" path=\"{}\" lines=\"{}-{}\"{}>\n{}</slice>\n\n",
-                xml_escape_attr(&sl.label),
-                xml_escape_attr(&sl.file_path),
-                sl.start_line,
-                sl.end_line,
-                enc_attr,
-                code
-            )
-        } else {
-            format!(
-                "### `{}` L{}-{} ({})\n```\n{}```\n\n",
-                sl.file_path,
-                sl.start_line,
-                sl.end_line,
-                sl.enclosing_symbol.as_deref().unwrap_or(&sl.label),
-                code
-            )
+        let make_block = |snippet: &str| {
+            if format == OutputFormat::Xml {
+                format!(
+                    "<slice spec=\"{}\" path=\"{}\" lines=\"{}-{}\"{}>\n{}</slice>\n\n",
+                    xml_escape_attr(&sl.label),
+                    xml_escape_attr(&sl.file_path),
+                    sl.start_line,
+                    sl.end_line,
+                    enc_attr,
+                    snippet
+                )
+            } else {
+                format!(
+                    "### `{}` L{}-{} ({})\n```\n{}```\n\n",
+                    sl.file_path,
+                    sl.start_line,
+                    sl.end_line,
+                    sl.enclosing_symbol.as_deref().unwrap_or(&sl.label),
+                    snippet
+                )
+            }
         };
+        let block = make_block(&code);
         let t = estimate_tokens(&block);
         if used + t <= hard_limit || shown == 0 {
             body.push_str(&block);
             used += t;
             shown += 1;
         } else {
-            break;
+            // Never `break` early on one large slice: try trimming if >= 180 tokens remain,
+            // or continue so smaller subsequent slices still fit into the remaining budget!
+            let remaining = hard_limit.saturating_sub(used);
+            if is_explicit_range && remaining >= 180 {
+                let fit_lines = (remaining.saturating_sub(45) / 11).clamp(12, per_slice_max);
+                let trimmed_code = extract_code_slice(
+                    repo_root,
+                    &sl.file_path,
+                    sl.start_line,
+                    sl.end_line,
+                    fit_lines,
+                );
+                let trimmed_block = make_block(&trimmed_code);
+                let tt = estimate_tokens(&trimmed_block);
+                if used + tt <= hard_limit {
+                    body.push_str(&trimmed_block);
+                    used += tt;
+                    shown += 1;
+                    continue;
+                }
+            }
+            omitted_specs.push(&sl.label);
+        }
+    }
+
+    if !omitted_specs.is_empty() {
+        if format == OutputFormat::Xml {
+            body.push_str(&format!(
+                "<omitted_slices count=\"{}\" specs=\"{}\" note=\"re-run ripgraph slice with higher --budget for omitted ranges\"/>\n",
+                omitted_specs.len(),
+                xml_escape_attr(&omitted_specs.join(", "))
+            ));
+        } else {
+            body.push_str(&format!(
+                "_Omitted {} slice(s) due to budget: {}_\n",
+                omitted_specs.len(),
+                omitted_specs.join(", ")
+            ));
         }
     }
 
@@ -1377,14 +1418,31 @@ pub fn pack_file_outlines(
     }
 
     let hard_limit = budget.saturating_sub(45);
-    let mut body = String::new();
-    let mut used = 0usize;
-    let mut shown = 0usize;
-    let max_syms_per_file = if outlines.len() <= 3 { 80 } else { 45 };
+    let full_max_syms = if outlines.len() <= 3 { 80 } else { 45 };
 
-    for (f, syms) in outlines {
-        let skel = build_file_skeleton(syms, max_syms_per_file);
-        let block = if format == OutputFormat::Xml {
+    let render_block = |f: &FileRecord, syms: &[&Symbol], cap: usize, public_only: bool| -> String {
+        let filtered: Vec<&Symbol> = if public_only {
+            let pub_syms: Vec<&Symbol> = syms
+                .iter()
+                .copied()
+                .filter(|s| {
+                    s.exported
+                        || matches!(
+                            s.kind,
+                            SymbolKind::Class | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Struct
+                        )
+                })
+                .collect();
+            if pub_syms.is_empty() {
+                syms.to_vec()
+            } else {
+                pub_syms
+            }
+        } else {
+            syms.to_vec()
+        };
+        let skel = build_file_skeleton(&filtered, cap);
+        if format == OutputFormat::Xml {
             format!(
                 "<file_outline path=\"{}\" lines=\"{}\" symbols=\"{}\">\n{}</file_outline>\n\n",
                 xml_escape_attr(&f.path),
@@ -1400,14 +1458,39 @@ pub fn pack_file_outlines(
                 syms.len(),
                 skel
             )
-        };
+        }
+    };
+
+    // Pass 1: try full outlines; if they overflow budget across multiple files, automatically
+    // compact to exported/public symbols + balanced per-file cap so ALL requested files fit in 1 call!
+    let full_blocks: Vec<String> = outlines
+        .iter()
+        .map(|(f, syms)| render_block(f, syms, full_max_syms, false))
+        .collect();
+    let full_total_toks: usize = full_blocks.iter().map(|b| estimate_tokens(b)).sum();
+
+    let chosen_blocks: Vec<String> = if full_total_toks <= hard_limit || outlines.len() <= 1 {
+        full_blocks
+    } else {
+        let approx_total_syms = hard_limit / 14;
+        let per_file_cap = (approx_total_syms / outlines.len().max(1)).clamp(8, 35);
+        outlines
+            .iter()
+            .map(|(f, syms)| render_block(f, syms, per_file_cap, true))
+            .collect()
+    };
+
+    let mut body = String::new();
+    let mut used = 0usize;
+    let mut shown = 0usize;
+    for block in chosen_blocks {
         let t = estimate_tokens(&block);
         if used + t <= hard_limit || shown == 0 {
             body.push_str(&block);
             used += t;
             shown += 1;
         } else {
-            break;
+            continue;
         }
     }
 
