@@ -2118,3 +2118,103 @@ export class CircularDependencyException extends RuntimeException {
         q_ts
     );
 }
+
+#[test]
+fn v085_rust_let_return_binding_compact_outline_and_no_empty_hop3() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Rust `let r = self.record(); r.fields()` + `let r = &req.payload; r.fields()` + depth-2 no empty hop3
+    write_test_file(
+        &tmp,
+        "src/core.rs",
+        r#"
+pub struct ItemRecord;
+impl ItemRecord {
+    pub fn fields(&self) -> usize { 1 }
+}
+pub struct RequestBox {
+    pub payload: ItemRecord,
+}
+pub struct Holder {
+    inner: ItemRecord,
+}
+impl Holder {
+    pub fn record(&self) -> &ItemRecord { &self.inner }
+    pub fn inspect_let_ret(&self) -> usize {
+        let rec = self.record();
+        rec.fields()
+    }
+}
+pub fn inspect_let_field(req: &RequestBox) -> usize {
+    let rec = &req.payload;
+    rec.fields()
+}
+"#,
+    );
+
+    // 2. Three verbose TypeScript files to verify compact `--outline` signature capping
+    for i in 1..=3 {
+        let mut body = format!("export class Service{i} {{\n");
+        for m in 1..=30 {
+            body.push_str(&format!(
+                "  public async handleLongMethodName{m}<TParam extends Record<string, unknown>, TResult>(firstArg: TParam, secondArg: Map<string, TResult>): Promise<TResult> {{ return null as any; }}\n"
+            ));
+        }
+        body.push_str("}\n");
+        write_test_file(&tmp, &format!("src/svc_{i}.ts"), &body);
+    }
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // Verify `let rec = self.record(); rec.fields()` and `let rec = &req.payload; rec.fields()` resolve cleanly
+    // AND `--depth 2` never emits empty `<hop3_entry_points shown="0"`!
+    let imp = ripgraph::run_impact(
+        tmp.path(),
+        "ItemRecord::fields",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp.contains("Holder::inspect_let_ret")
+            && imp.contains("inspect_let_field")
+            && imp.contains("coverage=\"exact\""),
+        "Deferred @ret and @field let-bindings must resolve ItemRecord::fields with coverage=\"exact\":\n{}",
+        imp
+    );
+    assert!(
+        !imp.contains("<hop3_entry_points shown=\"0\""),
+        "Empty <hop3_entry_points shown=\"0\"> must be suppressed on --depth 2:\n{}",
+        imp
+    );
+
+    // Verify 3-file verbose TS outline stays compact (< 2500 tokens) and shows all 3 files
+    let out = ripgraph::run_outline(
+        tmp.path(),
+        &[
+            "src/svc_1.ts".to_string(),
+            "src/svc_2.ts".to_string(),
+            "src/svc_3.ts".to_string(),
+        ],
+        5000,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        out.contains("shown=\"3\" requested=\"3\""),
+        "Compact outline must fit all 3 large TS files:\n{}",
+        out
+    );
+    assert!(
+        out.len() < 9000,
+        "Compact 3-file TS outline must stay lean (<9KB, got {} chars):\n{}",
+        out.len(),
+        &out[..out.len().min(600)]
+    );
+}
