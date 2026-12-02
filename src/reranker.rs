@@ -198,9 +198,10 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// Adaptive System-1 query reranker:
-/// - In `Auto` mode: skips Laya (`<25ms` fast path) when an exact symbol name already matched
-///   or fewer than 6 candidates exist; automatically invokes Laya/Clef-Flash on conceptual/fuzzy
-///   queries where structural BM25 has competing candidates.
+/// - In `Auto` mode: skips Laya (`<25ms` fast path) when an exact symbol name already matched,
+///   fewer than 6 candidates exist, or FTS5+PPR already clearly separates the top production
+///   candidates (or directly matches a CamelCase/snake_case identifier in top-3). Automatically
+///   invokes Laya/Clef-Flash on genuinely flat/ambiguous conceptual queries.
 /// - In explicit `Laya` / `Clef` mode: always runs the selected local classifier.
 pub fn rerank_query_candidates(
     task: &str,
@@ -211,8 +212,55 @@ pub fn rerank_query_candidates(
     if candidates.is_empty() {
         return "structural".to_string();
     }
-    if preferred == ClassifierBackend::Auto && (has_exact_symbol_hit || candidates.len() < 6) {
-        return "structural(auto-exact)".to_string();
+    let task_lower = task.to_ascii_lowercase();
+    let mentions_test = task_lower.contains("test") || task_lower.contains("spec");
+
+    if preferred == ClassifierBackend::Auto {
+        if has_exact_symbol_hit || candidates.len() < 6 {
+            return "structural(auto-exact)".to_string();
+        }
+        // Confidence gate: if FTS5+PPR already has a clear separation across top production
+        // candidates (where Laya's 0.35 weight cannot meaningfully alter top-5) or an explicit
+        // CamelCase/snake_case identifier in the query directly matches a top-3 symbol, skip Laya.
+        let prod_top: Vec<&RankedSymbol> = candidates
+            .iter()
+            .filter(|c| mentions_test || !c.symbol.is_test)
+            .take(8)
+            .collect();
+        if prod_top.len() < 5 {
+            return "structural(auto-confident)".to_string();
+        }
+        let top1 = prod_top[0].structural_score;
+        let top3 = prod_top[2].structural_score;
+        let top5 = prod_top[4].structural_score;
+        let clear_gap = (top1 - top5) >= 0.22 || (top1 - top3) >= 0.22;
+        // Cluster coherence: if top-5 structural candidates already converge on <= 2 distinct files,
+        // FTS5+PPR has pinned down the exact subsystem and slow CPU Laya adds zero discovery value.
+        let top5_files: HashSet<i64> = prod_top.iter().take(5).map(|c| c.symbol.file_id).collect();
+        let high_coherence = top5_files.len() <= 2;
+
+        let ident_tokens: Vec<String> = task
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| {
+                t.len() >= 5
+                    && (t.contains('_')
+                        || (t.chars().any(|c| c.is_ascii_uppercase())
+                            && t.chars().any(|c| c.is_ascii_lowercase())))
+            })
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let has_strong_ident_hit = !ident_tokens.is_empty()
+            && prod_top.iter().take(3).any(|c| {
+                let nl = c.symbol.name.to_ascii_lowercase();
+                let ql = c.symbol.qualified_name.to_ascii_lowercase();
+                ident_tokens
+                    .iter()
+                    .any(|tok| nl == *tok || ql.ends_with(tok))
+            });
+
+        if clear_gap || high_coherence || has_strong_ident_hit {
+            return "structural(auto-confident)".to_string();
+        }
     }
 
     let Some(clf) = detect_classifier(preferred) else {
@@ -220,8 +268,6 @@ pub fn rerank_query_candidates(
     };
 
     // Exclude test symbols from the Laya rerank pool unless the user explicitly asked about tests
-    let task_lower = task.to_ascii_lowercase();
-    let mentions_test = task_lower.contains("test") || task_lower.contains("spec");
     let chosen_indices: Vec<usize> = candidates
         .iter()
         .enumerate()
