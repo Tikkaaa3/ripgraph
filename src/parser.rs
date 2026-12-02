@@ -7,8 +7,10 @@ use tree_sitter::{Node, Parser};
 
 pub fn detect_is_test(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase().replace('\\', "/");
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
     lower.starts_with("test/")
         || lower.starts_with("tests/")
+        || lower.starts_with("testing/")
         || lower.starts_with("__tests__/")
         || lower.starts_with("integration/")
         || lower.starts_with("e2e/")
@@ -21,6 +23,7 @@ pub fn detect_is_test(rel_path: &str) -> bool {
         || lower.starts_with("benchmarks/")
         || lower.contains("/test/")
         || lower.contains("/tests/")
+        || lower.contains("/testing/")
         || lower.contains("/__tests__/")
         || lower.contains("/integration/")
         || lower.contains("/e2e/")
@@ -32,12 +35,18 @@ pub fn detect_is_test(rel_path: &str) -> bool {
         || lower.contains("/__fixtures__/")
         || lower.contains("/benchmarks/")
         || lower.contains(".test.")
+        || lower.contains(".tests.")
         || lower.contains(".spec.")
+        || lower.contains(".specs.")
         || lower.contains(".e2e-spec.")
-        || lower.ends_with("_test.go")
-        || lower.ends_with("_test.rs")
-        || lower.starts_with("test_")
-        || lower.contains("/test_")
+        || lower.contains("_test.")
+        || lower.contains("_tests.")
+        || lower.contains("_spec.")
+        || lower.contains("_specs.")
+        || file_name == "tests.py"
+        || file_name == "test.py"
+        || file_name.starts_with("test_")
+        || file_name.starts_with("tests_")
 }
 
 pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<Option<ParsedFile>> {
