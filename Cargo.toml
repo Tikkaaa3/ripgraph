@@ -1,6 +1,6 @@
 [package]
 name = "ripgraph"
-version = "0.8.4"
+version = "0.8.5"
 edition = "2021"
 description = "Fast local AST + Git co-change + System-1 (Laya/Clef-Flash) reranked code graph and token-budget context packer for AI coding agents."
 license = "MIT"
