@@ -144,6 +144,38 @@ const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "exists",
     "unlink",
     "mkdir",
+    // Common Go stdlib/sync/io/fmt/error interface methods (compared case-insensitively on fallback)
+    "lock",
+    "unlock",
+    "rlock",
+    "runlock",
+    "string",
+    "reset",
+    "wait",
+    "done",
+    "deadline",
+    "value",
+    "equal",
+    "compare",
+    "delete",
+    "index",
+    "duration",
+    "bytes",
+    "cap",
+    "less",
+    "swap",
+    "hasprefix",
+    "hassuffix",
+    "marshaljson",
+    "unmarshaljson",
+    "marshalyaml",
+    "unmarshalyaml",
+    "marshaltext",
+    "unmarshaltext",
+    "sprintf",
+    "printf",
+    "errorf",
+    "fprintf",
 ];
 
 #[derive(Default)]
@@ -720,6 +752,9 @@ pub fn resolve_all_edges(
     let mut import_bindings: HashMap<i64, HashMap<String, (i64, Option<String>)>> = HashMap::new();
     // Go package-directory bindings: file_id -> local_pkg_alias -> Vec<dst_file_id> in imported Go package dir
     let mut go_pkg_import_bindings: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
+    // Go stdlib / third-party package bindings: file_id -> set of local package identifiers
+    // so calls like `errors.Is(...)`, `filepath.Join(...)`, `time.Duration(...)` never falsely resolve to local symbols.
+    let mut go_external_pkg_bindings: HashMap<i64, HashSet<String>> = HashMap::new();
 
     // Every Go file implicitly sees all non-test sibling `.go` files in the same package directory
     for f in &files {
@@ -758,24 +793,24 @@ pub fn resolve_all_edges(
 
         // Go package-directory import resolution via `go.mod` module prefix or directory suffix match
         if src_file.language == Language::Go {
+            let pkg_key = alias
+                .as_deref()
+                .filter(|a| *a != "." && *a != "_")
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| {
+                    raw_module
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(raw_module)
+                        .to_string()
+                });
+            let is_dot_import = alias.as_deref() == Some(".");
             if let Some(pkg_fids) = resolve_go_package_dir(
                 raw_module,
                 go_module_path.as_deref(),
                 &go_pkg_files_by_dir,
             ) {
-                let pkg_key = alias
-                    .as_deref()
-                    .filter(|a| *a != "." && *a != "_")
-                    .map(|a| a.to_string())
-                    .unwrap_or_else(|| {
-                        raw_module
-                            .trim_end_matches('/')
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(raw_module)
-                            .to_string()
-                    });
-                let is_dot_import = alias.as_deref() == Some(".");
                 let mut valid_fids = Vec::new();
                 for dst_fid in pkg_fids {
                     if dst_fid == *file_id {
@@ -812,8 +847,15 @@ pub fn resolve_all_edges(
                         .or_default()
                         .insert(pkg_key, valid_fids);
                 }
-                continue;
+            } else if !is_dot_import && !pkg_key.is_empty() && alias.as_deref() != Some("_") {
+                // External or Go stdlib package (`errors`, `path/filepath`, `sync`, `time`, etc.):
+                // NEVER fall through to generic file-stem matching (which would falsely link `"errors"` -> `storage/errors.go`)
+                go_external_pkg_bindings
+                    .entry(*file_id)
+                    .or_default()
+                    .insert(pkg_key);
             }
+            continue;
         }
 
         let is_reexport = imported_name
@@ -1103,6 +1145,19 @@ pub fn resolve_all_edges(
             // 2b: Receiver is an imported module/namespace alias (`store.all_files()`, `transaction.atomic()`),
             // OR an imported Go package (`head.Open()`, `router.New()`), OR an imported class/singleton
             if resolved.is_empty() && !is_super_recv && src_file.language == Language::Go {
+                // Skip calls on Go stdlib / third-party imported packages (`errors.Is`, `filepath.Join`, `time.Duration`)
+                // when there is no shadowing local variable with the same name.
+                let shadowed_local = fn_local_binds
+                    .and_then(|m| m.get(recv_tail))
+                    .is_some();
+                if !shadowed_local
+                    && go_external_pkg_bindings
+                        .get(file_id)
+                        .map(|s| s.contains(recv_tail))
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 if let Some(pkg_fids) = go_pkg_import_bindings
                     .get(file_id)
                     .and_then(|m| m.get(recv_tail))
@@ -1449,9 +1504,11 @@ pub fn resolve_all_edges(
         // Priority 5: Conservative global name fallback ONLY if unambiguous & not a noisy builtin.
         // For receiver-qualified calls (`x.encode_canonical()`), ONLY allow a unique global match
         // (never ambiguous multi-crate matches that create bogus cross-crate call paths!).
+        let callee_lower = callee_name.to_ascii_lowercase();
         if resolved.is_empty()
             && callee_name.len() >= 4
             && !ignored_calls.contains(callee_name.as_str())
+            && !ignored_calls.contains(callee_lower.as_str())
         {
             if let Some(all_hits) = syms_by_name.get(callee_name) {
                 let code_hits: Vec<&Symbol> = all_hits
