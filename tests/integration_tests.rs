@@ -2218,3 +2218,207 @@ pub fn inspect_let_field(req: &RequestBox) -> usize {
         &out[..out.len().min(600)]
     );
 }
+
+#[test]
+fn v086_go_parity_methods_gomod_packages_same_pkg_embedded_fields_and_sentinels() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(&tmp, "go.mod", "module github.com/acme/demo\n\ngo 1.22\n");
+
+    // Package `store` split across TWO sibling `.go` files + exported sentinel error
+    write_test_file(
+        &tmp,
+        "pkg/store/store.go",
+        r#"package store
+
+import "errors"
+
+var ErrNotFound = errors.New("not found")
+
+type Store struct{}
+
+func NewStore() *Store {
+	return &Store{}
+}
+
+func (s *Store) Save(key string) error {
+	return validateKey(key)
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "pkg/store/validate.go",
+        r#"package store
+
+func validateKey(key string) error {
+	if key == "" {
+		return ErrNotFound
+	}
+	return nil
+}
+"#,
+    );
+
+    // Package `server` importing `github.com/acme/demo/pkg/store`, with embedded Base + struct field + short var decls
+    write_test_file(
+        &tmp,
+        "pkg/server/base.go",
+        r#"package server
+
+type BaseHandler struct{}
+
+func (b *BaseHandler) LogRequest(path string) {}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "pkg/server/server.go",
+        r#"package server
+
+import "github.com/acme/demo/pkg/store"
+
+type Server struct {
+	*BaseHandler
+	db *store.Store
+}
+
+func NewServer() (*Server, error) {
+	st := store.NewStore()
+	return &Server{db: st}, nil
+}
+
+func (s *Server) Handle(key string) error {
+	s.LogRequest(key)
+	return s.db.Save(key)
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "cmd/app/main.go",
+        r#"package main
+
+import "github.com/acme/demo/pkg/server"
+
+func run() error {
+	srv, _ := server.NewServer()
+	return srv.Handle("k1")
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "pkg/server/server_test.go",
+        r#"package server
+
+import "testing"
+
+func TestHandle(t *testing.T) {
+	s := &Server{}
+	_ = s.Handle("test")
+}
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // 1. Go receiver method qualification (`Store::Save`), struct field resolution (`s.db.Save`),
+    //    and cross-package go.mod import + same-package sibling `validateKey`
+    let imp_save = ripgraph::run_impact(
+        tmp.path(),
+        "Store::Save",
+        None,
+        3,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_save.contains("pkg/server/server.go")
+            && imp_save.contains("Server::Handle")
+            && imp_save.contains("cmd/app/main.go")
+            && imp_save.contains("coverage=\"exact\""),
+        "Go Store::Save must trace s.db.Save (Hop 1) -> cmd/app/main.go:run (Hop 2) with coverage=\"exact\":\n{}",
+        imp_save
+    );
+
+    // 2. Go same-package cross-file call (`store.go:Store::Save` -> `validate.go:validateKey`)
+    let imp_val = ripgraph::run_impact(
+        tmp.path(),
+        "validateKey",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_val.contains("pkg/store/store.go") && imp_val.contains("Store::Save"),
+        "Go same-package sibling call Save -> validateKey must resolve:\n{}",
+        imp_val
+    );
+
+    // 3. Go embedded struct method inheritance (`s.LogRequest(key)` -> `BaseHandler::LogRequest`)
+    let imp_base = ripgraph::run_impact(
+        tmp.path(),
+        "BaseHandler::LogRequest",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_base.contains("pkg/server/server.go") && imp_base.contains("Server::Handle"),
+        "Go embedded struct call s.LogRequest must resolve to BaseHandler::LogRequest:\n{}",
+        imp_base
+    );
+
+    // 4. Go `*_test.go` test isolation + `short_var_declaration` return type (`srv, _ := server.NewServer(); srv.Handle(...)`)
+    let imp_handle = ripgraph::run_impact(
+        tmp.path(),
+        "Server::Handle",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_handle.contains("cmd/app/main.go")
+            && imp_handle.contains("pkg/server/server_test.go [test]")
+            && imp_handle.contains("prod_files=\"1\""),
+        "Go Server::Handle must resolve cmd/app/main.go (prod) and tag server_test.go as [test]:\n{}",
+        imp_handle
+    );
+
+    // 5. Go sentinel error `ErrNotFound` indexed and searchable via `query`
+    let q = ripgraph::run_query(
+        tmp.path(),
+        "ErrNotFound sentinel error",
+        2000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q.contains("ErrNotFound") && q.contains("pkg/store/store.go"),
+        "Go top-level sentinel error var ErrNotFound must be indexed and searchable:\n{}",
+        q
+    );
+}
