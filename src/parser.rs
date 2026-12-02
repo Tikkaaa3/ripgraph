@@ -687,11 +687,19 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     SymbolKind::Method
                 };
                 let exported = !name.starts_with('_');
-                Some((
-                    make_sym(name, sym_kind, start_line, end_line, exported, Vec::new(), node, ctx),
-                    false,
-                    true,
-                ))
+                // Include leading `@decorator` lines (`decorated_definition` wrapper) in symbol span
+                let eff_start = node
+                    .parent()
+                    .filter(|p| p.kind() == "decorated_definition")
+                    .map(|p| p.start_position().row + 1)
+                    .unwrap_or(start_line);
+                let mut sym = make_sym(name, sym_kind, eff_start, end_line, exported, Vec::new(), node, ctx);
+                // Qualify nested Python closures (`convert_exception_to_response::inner`) without
+                // polluting `scope_stack` (which tracks class scopes for `self.attr` resolution).
+                if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
+                    sym.qualified_name = format!("{}::{}", enclosing_fn, name);
+                }
+                Some((sym, false, true))
             }
             "class_definition" => {
                 let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
@@ -704,8 +712,13 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                         }
                     }
                 }
+                let eff_start = node
+                    .parent()
+                    .filter(|p| p.kind() == "decorated_definition")
+                    .map(|p| p.start_position().row + 1)
+                    .unwrap_or(start_line);
                 Some((
-                    make_sym(name, SymbolKind::Class, start_line, end_line, !name.starts_with('_'), supertypes, node, ctx),
+                    make_sym(name, SymbolKind::Class, eff_start, end_line, !name.starts_with('_'), supertypes, node, ctx),
                     true,
                     false,
                 ))
