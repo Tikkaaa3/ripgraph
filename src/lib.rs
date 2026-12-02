@@ -8,7 +8,7 @@ pub mod resolver;
 pub mod store;
 
 use crate::graph::{apply_impact_caps, CodeGraph};
-use crate::model::{EdgeKind, ParsedFile};
+use crate::model::{EdgeKind, ImpactDirection, ParsedFile};
 use crate::packer::OutputFormat;
 use crate::reranker::ClassifierBackend;
 use crate::store::GraphStore;
@@ -110,6 +110,10 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         cochange_count = v.parse().unwrap_or(0);
     }
 
+    if let Some(head) = git::git_head(repo_root) {
+        let _ = store.set_meta("git_head", &head);
+    }
+
     let files_total = store.all_files()?.len();
     let symbols_total = store.all_symbols()?.len();
     let edges_total = store.all_edges()?.len();
@@ -196,7 +200,29 @@ pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
 
 fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
     let db_path = repo_root.join(".ripgraph").join("index.db");
-    if !db_path.exists() || auto_sync {
+    if !db_path.exists() {
+        let _ = index_repo(repo_root, 400, false)?;
+        return GraphStore::open(repo_root);
+    }
+    if auto_sync {
+        let store = GraphStore::open(repo_root)?;
+        // Fast path on git repos: if HEAD matches last indexed commit, only sync dirty files (~25ms vs full walk)
+        if let (Some(cur_head), Some(stored_head)) = (
+            git::git_head(repo_root),
+            store.get_meta("git_head").ok().flatten(),
+        ) {
+            if cur_head == stored_head {
+                if let Some(dirty) = git::dirty_supported_files(repo_root) {
+                    if dirty.is_empty() {
+                        return Ok(store);
+                    }
+                    drop(store);
+                    let _ = sync_files(repo_root, &dirty)?;
+                    return GraphStore::open(repo_root);
+                }
+            }
+        }
+        drop(store);
         let _ = index_repo(repo_root, 400, false)?;
     }
     GraphStore::open(repo_root)
@@ -215,13 +241,12 @@ pub fn run_query(
     let files = store.all_files()?;
     let symbols = store.all_symbols()?;
     let edges = store.all_edges()?;
-    let raw_calls = store.raw_calls()?;
 
-    let graph = CodeGraph::build(files, symbols, edges).with_raw_calls(raw_calls);
+    let graph = CodeGraph::build(files, symbols, edges);
     let q_tokens = graph::tokenize_query(task);
     let fts_hits = store.fts_search_symbols(&q_tokens, 160).unwrap_or_default();
     let (mut candidates, call_paths, has_exact) =
-        graph.retrieve_query_candidates_with_fts(task, &fts_hits, depth, 28);
+        graph.retrieve_query_candidates_with_fts(task, &fts_hits, depth, 40);
     let clf_used = reranker::rerank_query_candidates(task, &mut candidates, has_exact, classifier);
 
     Ok(packer::pack_query_result(
@@ -257,6 +282,8 @@ pub fn run_impact(
         classifier,
         format,
         auto_sync,
+        false,
+        ImpactDirection::Callers,
     )
 }
 
@@ -270,6 +297,8 @@ pub fn run_multi_impact(
     classifier: ClassifierBackend,
     format: OutputFormat,
     auto_sync: bool,
+    include_tests: bool,
+    direction: ImpactDirection,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
@@ -282,9 +311,15 @@ pub fn run_multi_impact(
     let per_budget = (budget_tokens / symbol_queries.len().max(1)).max(500);
 
     let mut chunks = Vec::new();
+    let mut seen_target_ids: HashSet<i64> = HashSet::new();
     for q in symbol_queries {
         let mut report = graph.compute_impact(q, depth)?;
-        let clf_used = if let Some(t) = task_hint {
+        if !seen_target_ids.insert(report.target.id) {
+            continue;
+        }
+        let clf_used = if direction == ImpactDirection::Callees {
+            "structural(callees)".to_string()
+        } else if let Some(t) = task_hint {
             reranker::rerank_impact_callers(
                 t,
                 &report.target,
@@ -305,6 +340,8 @@ pub fn run_multi_impact(
             &clf_used,
             per_budget,
             format,
+            include_tests,
+            direction,
         ));
     }
 
@@ -332,12 +369,26 @@ pub fn run_slice(
     let store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
     let symbols = store.all_symbols()?;
-    let edges = store.all_edges()?;
-    let raw_calls = store.raw_calls()?;
 
-    let graph = CodeGraph::build(files, symbols, edges).with_raw_calls(raw_calls);
+    let graph = CodeGraph::build(files, symbols, Vec::new());
     let resolved = graph.resolve_slice_specs(specs);
     Ok(packer::pack_slices(repo_root, &resolved, budget_tokens, format))
+}
+
+pub fn run_outline(
+    repo_root: &Path,
+    specs: &[String],
+    budget_tokens: usize,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+
+    let graph = CodeGraph::build(files, symbols, Vec::new());
+    let outlines = graph.resolve_file_outlines(specs);
+    Ok(packer::pack_file_outlines(&outlines, budget_tokens, format))
 }
 
 pub fn run_map(

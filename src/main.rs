@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use ripgraph::model::ImpactDirection;
 use ripgraph::packer::OutputFormat;
 use ripgraph::reranker::ClassifierBackend;
 use std::path::PathBuf;
@@ -92,11 +93,17 @@ enum Commands {
         /// Skip automatic dirty-file sync before tracing impact
         #[arg(long)]
         no_sync: bool,
+        /// Include full per-method test caller listings on large hubs
+        #[arg(long)]
+        include_tests: bool,
+        /// Traversal direction: callers (default), callees (forward pipeline), or both
+        #[arg(long, default_value = "callers")]
+        direction: String,
     },
 
-    /// Batch-read exact symbols, enclosing functions (`file:line`), or line ranges (`file:10-40`) in one call
+    /// Batch-read exact symbols, enclosing functions (`file:line`), line ranges (`file:10-40`), or compact file outlines (`--outline`) in one call
     Slice {
-        /// Targets to inspect: `path:start-end`, `path:line` (auto-expands to enclosing fn), or `SymbolName`
+        /// Targets to inspect: `path:start-end`, `path:line` (auto-expands to enclosing fn), `SymbolName`, or file paths (with `--outline`)
         #[arg(required = true)]
         specs: Vec<String>,
         /// Hard token budget for all slices combined
@@ -108,6 +115,9 @@ enum Commands {
         /// Skip automatic dirty-file sync
         #[arg(long)]
         no_sync: bool,
+        /// Emit compact AST outlines (`Lstart-Lend: signature`) for each specified file path
+        #[arg(long)]
+        outline: bool,
     },
 
     /// Emit a compact PageRank-ordered AST skeleton map of the repository
@@ -250,6 +260,8 @@ fn main() -> Result<()> {
             classifier,
             format,
             no_sync,
+            include_tests,
+            direction,
         } => {
             let root = resolve_repo_root(cli.repo)?;
             let out = ripgraph::run_multi_impact(
@@ -262,6 +274,8 @@ fn main() -> Result<()> {
                 ClassifierBackend::from_str(&classifier),
                 OutputFormat::from_str(&format),
                 !no_sync,
+                include_tests,
+                ImpactDirection::from_str(&direction),
             )?;
             print!("{}", out);
         }
@@ -270,15 +284,26 @@ fn main() -> Result<()> {
             budget,
             format,
             no_sync,
+            outline,
         } => {
             let root = resolve_repo_root(cli.repo)?;
-            let out = ripgraph::run_slice(
-                &root,
-                &specs,
-                budget,
-                OutputFormat::from_str(&format),
-                !no_sync,
-            )?;
+            let out = if outline {
+                ripgraph::run_outline(
+                    &root,
+                    &specs,
+                    budget,
+                    OutputFormat::from_str(&format),
+                    !no_sync,
+                )?
+            } else {
+                ripgraph::run_slice(
+                    &root,
+                    &specs,
+                    budget,
+                    OutputFormat::from_str(&format),
+                    !no_sync,
+                )?
+            };
             print!("{}", out);
         }
         Commands::Map {
