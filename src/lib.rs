@@ -1,0 +1,405 @@
+pub mod git;
+pub mod graph;
+pub mod model;
+pub mod packer;
+pub mod parser;
+pub mod reranker;
+pub mod resolver;
+pub mod store;
+
+use crate::graph::{apply_impact_caps, CodeGraph};
+use crate::model::{EdgeKind, ParsedFile};
+use crate::packer::OutputFormat;
+use crate::reranker::ClassifierBackend;
+use crate::store::GraphStore;
+use anyhow::Result;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct IndexStats {
+    pub files_total: usize,
+    pub files_parsed: usize,
+    pub files_removed: usize,
+    pub symbols_total: usize,
+    pub edges_total: usize,
+    pub cochange_pairs: usize,
+    pub elapsed_ms: u128,
+}
+
+fn file_mtime(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn repo_display_name(repo_root: &Path) -> String {
+    repo_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo")
+        .to_string()
+}
+
+/// Full or incremental repository index: walks files, parses only changed files in parallel with Rayon,
+/// extracts git co-change history, resolves 3-layer edges, and writes to `.ripgraph/index.db`.
+pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<IndexStats> {
+    let t0 = Instant::now();
+    let mut store = GraphStore::open(repo_root)?;
+    let existing = if force {
+        HashMap::new()
+    } else {
+        store.existing_file_hashes()?
+    };
+
+    let repo_files = git::list_repo_files(repo_root)?;
+    let keep_paths: HashSet<String> = repo_files.iter().map(|(_, rel)| rel.clone()).collect();
+    let files_removed = store.remove_missing_files(&keep_paths)?;
+
+    let to_parse: Vec<(PathBuf, String)> = repo_files
+        .iter()
+        .filter(|(abs, rel)| {
+            if force {
+                return true;
+            }
+            match existing.get(rel) {
+                None => true,
+                Some((_, old_hash, old_mtime)) => {
+                    let cur_mtime = file_mtime(abs);
+                    if cur_mtime == *old_mtime {
+                        return false;
+                    }
+                    match fs::read(abs) {
+                        Ok(bytes) => {
+                            let h = blake3::hash(&bytes).to_hex().to_string();
+                            h != *old_hash
+                        }
+                        Err(_) => true,
+                    }
+                }
+            }
+        })
+        .cloned()
+        .collect();
+
+    let parsed: Vec<ParsedFile> = to_parse
+        .par_iter()
+        .filter_map(|(abs, rel)| parser::parse_file(repo_root, abs, rel).ok().flatten())
+        .collect();
+
+    let files_parsed = parsed.len();
+    if !parsed.is_empty() {
+        store.upsert_parsed_files(&parsed)?;
+    }
+
+    let need_edges = force || files_parsed > 0 || files_removed > 0 || store.all_edges()?.is_empty();
+    let mut cochange_count = 0usize;
+    if need_edges {
+        let cochanges = git::extract_git_cochanges(repo_root, max_commits);
+        cochange_count = cochanges.len();
+        let edges = resolver::resolve_all_edges(repo_root, &store, &cochanges)?;
+        store.replace_edges(&edges)?;
+        store.set_meta("cochange_pairs", &cochange_count.to_string())?;
+    } else if let Some(v) = store.get_meta("cochange_pairs")? {
+        cochange_count = v.parse().unwrap_or(0);
+    }
+
+    let files_total = store.all_files()?.len();
+    let symbols_total = store.all_symbols()?.len();
+    let edges_total = store.all_edges()?.len();
+
+    Ok(IndexStats {
+        files_total,
+        files_parsed,
+        files_removed,
+        symbols_total,
+        edges_total,
+        cochange_pairs: cochange_count,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
+}
+
+/// Fast incremental sync for specific modified file paths (or all dirty files if `paths` is empty).
+pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
+    if paths.is_empty() {
+        return index_repo(repo_root, 300, false);
+    }
+
+    let t0 = Instant::now();
+    let mut store = GraphStore::open(repo_root)?;
+    let existing = store.existing_file_hashes()?;
+
+    let mut parsed_vec = Vec::new();
+    let mut removed = 0usize;
+
+    for raw in paths {
+        let candidate = Path::new(raw);
+        let abs = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            repo_root.join(candidate)
+        };
+        let rel = abs
+            .strip_prefix(repo_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| raw.replace('\\', "/"));
+
+        if !abs.exists() {
+            if existing.contains_key(&rel) {
+                let mut keep: HashSet<String> = existing.keys().cloned().collect();
+                keep.remove(&rel);
+                removed += store.remove_missing_files(&keep)?;
+            }
+            continue;
+        }
+
+        if let Some(pf) = parser::parse_file(repo_root, &abs, &rel)? {
+            let changed = existing
+                .get(&rel)
+                .map(|(_, old_hash, _)| *old_hash != pf.hash)
+                .unwrap_or(true);
+            if changed {
+                parsed_vec.push(pf);
+            }
+        }
+    }
+
+    let files_parsed = parsed_vec.len();
+    if !parsed_vec.is_empty() {
+        store.upsert_parsed_files(&parsed_vec)?;
+    }
+
+    let mut cochange_count = 0usize;
+    if files_parsed > 0 || removed > 0 {
+        let cochanges = git::extract_git_cochanges(repo_root, 300);
+        cochange_count = cochanges.len();
+        let edges = resolver::resolve_all_edges(repo_root, &store, &cochanges)?;
+        store.replace_edges(&edges)?;
+    }
+
+    Ok(IndexStats {
+        files_total: store.all_files()?.len(),
+        files_parsed,
+        files_removed: removed,
+        symbols_total: store.all_symbols()?.len(),
+        edges_total: store.all_edges()?.len(),
+        cochange_pairs: cochange_count,
+        elapsed_ms: t0.elapsed().as_millis(),
+    })
+}
+
+fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
+    let db_path = repo_root.join(".ripgraph").join("index.db");
+    if !db_path.exists() || auto_sync {
+        let _ = index_repo(repo_root, 400, false)?;
+    }
+    GraphStore::open(repo_root)
+}
+
+pub fn run_query(
+    repo_root: &Path,
+    task: &str,
+    budget_tokens: usize,
+    depth: usize,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+    let edges = store.all_edges()?;
+    let raw_calls = store.raw_calls()?;
+
+    let graph = CodeGraph::build(files, symbols, edges).with_raw_calls(raw_calls);
+    let q_tokens = graph::tokenize_query(task);
+    let fts_hits = store.fts_search_symbols(&q_tokens, 160).unwrap_or_default();
+    let (mut candidates, call_paths, has_exact) =
+        graph.retrieve_query_candidates_with_fts(task, &fts_hits, depth, 28);
+    let clf_used = reranker::rerank_query_candidates(task, &mut candidates, has_exact, classifier);
+
+    Ok(packer::pack_query_result(
+        repo_root,
+        &repo_display_name(repo_root),
+        task,
+        &clf_used,
+        &candidates,
+        &call_paths,
+        budget_tokens,
+        format,
+    ))
+}
+
+pub fn run_impact(
+    repo_root: &Path,
+    symbol_query: &str,
+    task_hint: Option<&str>,
+    depth: usize,
+    hub_cap: usize,
+    budget_tokens: usize,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    run_multi_impact(
+        repo_root,
+        &[symbol_query.to_string()],
+        task_hint,
+        depth,
+        hub_cap,
+        budget_tokens,
+        classifier,
+        format,
+        auto_sync,
+    )
+}
+
+pub fn run_multi_impact(
+    repo_root: &Path,
+    symbol_queries: &[String],
+    task_hint: Option<&str>,
+    depth: usize,
+    hub_cap: usize,
+    budget_tokens: usize,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+    let edges = store.all_edges()?;
+    let raw_calls = store.raw_calls()?;
+
+    let graph = CodeGraph::build(files, symbols, edges).with_raw_calls(raw_calls);
+    let test_paths = graph.test_file_paths();
+    let per_budget = (budget_tokens / symbol_queries.len().max(1)).max(500);
+
+    let mut chunks = Vec::new();
+    for q in symbol_queries {
+        let mut report = graph.compute_impact(q, depth)?;
+        let clf_used = if let Some(t) = task_hint {
+            reranker::rerank_impact_callers(
+                t,
+                &report.target,
+                &mut report.hop1_callers,
+                report.prod_hop1_count,
+                hub_cap,
+                &test_paths,
+                classifier,
+            )
+        } else {
+            "structural(auto-fit)".to_string()
+        };
+
+        apply_impact_caps(&mut report, hub_cap, hub_cap + 6);
+        chunks.push(packer::pack_impact_result(
+            repo_root,
+            &report,
+            &clf_used,
+            per_budget,
+            format,
+        ));
+    }
+
+    if chunks.len() == 1 {
+        Ok(chunks.into_iter().next().unwrap())
+    } else if format == OutputFormat::Xml {
+        Ok(format!(
+            "<multi_impact_pack count=\"{}\" total_budget=\"{}\">\n{}</multi_impact_pack>\n",
+            chunks.len(),
+            budget_tokens,
+            chunks.join("\n")
+        ))
+    } else {
+        Ok(chunks.join("\n---\n\n"))
+    }
+}
+
+pub fn run_slice(
+    repo_root: &Path,
+    specs: &[String],
+    budget_tokens: usize,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+    let edges = store.all_edges()?;
+    let raw_calls = store.raw_calls()?;
+
+    let graph = CodeGraph::build(files, symbols, edges).with_raw_calls(raw_calls);
+    let resolved = graph.resolve_slice_specs(specs);
+    Ok(packer::pack_slices(repo_root, &resolved, budget_tokens, format))
+}
+
+pub fn run_map(
+    repo_root: &Path,
+    focus: Option<&str>,
+    budget_tokens: usize,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+    let edges = store.all_edges()?;
+
+    let graph = CodeGraph::build(files.clone(), symbols.clone(), edges);
+    let pr = graph.file_pagerank(None, 0.85, 20);
+
+    Ok(packer::pack_repo_map(
+        &repo_display_name(repo_root),
+        &files,
+        &symbols,
+        &pr,
+        focus,
+        budget_tokens,
+        format,
+    ))
+}
+
+pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
+    let store = ensure_synced(repo_root, false)?;
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+    let edges = store.all_edges()?;
+
+    let mut langs: HashMap<&'static str, usize> = HashMap::new();
+    for f in &files {
+        *langs.entry(f.language.as_str()).or_insert(0) += 1;
+    }
+
+    let mut edge_kinds: HashMap<&'static str, usize> = HashMap::new();
+    for e in &edges {
+        *edge_kinds.entry(e.kind.as_str()).or_insert(0) += 1;
+    }
+
+    let db_bytes = fs::metadata(&store.db_path).map(|m| m.len()).unwrap_or(0);
+
+    let laya_up = reranker::detect_classifier(ClassifierBackend::Laya).is_some();
+    let clef_up = reranker::detect_classifier(ClassifierBackend::Clef).is_some();
+
+    let _ = EdgeKind::Calls;
+    Ok(serde_json::json!({
+        "repo": repo_root.display().to_string(),
+        "db_path": store.db_path.display().to_string(),
+        "db_bytes": db_bytes,
+        "files": files.len(),
+        "symbols": symbols.len(),
+        "edges": edges.len(),
+        "languages": langs,
+        "edge_kinds": edge_kinds,
+        "classifiers": {
+            "laya_8081": laya_up,
+            "clef_flash_8082": clef_up,
+        }
+    }))
+}
