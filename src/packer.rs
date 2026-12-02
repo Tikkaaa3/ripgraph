@@ -1,0 +1,1202 @@
+use crate::graph::ResolvedSlice;
+use crate::model::{EdgeKind, FileRecord, ImpactReport, RankedSymbol, Symbol, SymbolKind};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Xml,
+    Markdown,
+    Json,
+}
+
+impl OutputFormat {
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "md" | "markdown" => OutputFormat::Markdown,
+            "json" => OutputFormat::Json,
+            _ => OutputFormat::Xml,
+        }
+    }
+}
+
+/// Conservative token estimator tuned for code (~3.8 chars/token on Claude/Qwen tokenizers).
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    ((text.len() as f64) / 3.8).ceil() as usize
+}
+
+fn xml_escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Read lines `[start_line..=end_line]` (1-based inclusive) with line numbers prefixed.
+pub fn extract_code_slice(
+    repo_root: &Path,
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+    max_lines: usize,
+) -> String {
+    let abs = repo_root.join(rel_path);
+    let Ok(content) = fs::read_to_string(&abs) else {
+        return format!("// [unavailable: {}]", rel_path);
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let s = start_line.max(1).min(lines.len());
+    let e = end_line.max(s).min(lines.len());
+    let capped_e = e.min(s + max_lines.saturating_sub(1));
+
+    let mut out = String::new();
+    for idx in s..=capped_e {
+        out.push_str(&format!("{}: {}\n", idx, lines[idx - 1]));
+    }
+    if capped_e < e {
+        out.push_str(&format!(
+            "// ... ({} more lines truncated; full range L{}-L{})\n",
+            e - capped_e,
+            s,
+            e
+        ));
+    }
+    out
+}
+
+/// Smart OOP-aware slice extractor: for large Class/Interface/Trait/Struct symbols spanning more than
+/// `skeleton_threshold` lines (common in TS/Java/C# where a class spans 200-1500 lines), emit a compact
+/// class skeleton (class header + field declarations + method/constructor signatures with exact line numbers)
+/// instead of dumping 70 raw lines of boilerplate that starve other relevant symbols out of the token budget.
+fn extract_symbol_slice(
+    repo_root: &Path,
+    sym: &Symbol,
+    max_lines: usize,
+    skeleton_threshold: usize,
+    skeleton_max_lines: usize,
+) -> String {
+    let line_span = sym.end_line.saturating_sub(sym.start_line) + 1;
+    let is_container = matches!(
+        sym.kind,
+        SymbolKind::Class | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Struct
+    );
+    if !is_container || line_span <= skeleton_threshold {
+        return extract_code_slice(repo_root, &sym.file_path, sym.start_line, sym.end_line, max_lines);
+    }
+
+    let abs = repo_root.join(&sym.file_path);
+    let Ok(content) = fs::read_to_string(&abs) else {
+        return format!("// [unavailable: {}]", sym.file_path);
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let s = sym.start_line.max(1).min(lines.len());
+    let e = sym.end_line.max(s).min(lines.len());
+
+    let mut picked: Vec<usize> = Vec::new();
+    // Always include opening header + top fields (up to 10 lines or until first method/constructor)
+    let header_cap = (s + 9).min(e);
+    for idx in s..=header_cap {
+        let trimmed = lines[idx - 1].trim();
+        if idx > s
+            && (trimmed.starts_with("constructor(")
+                || trimmed.starts_with("public ")
+                || trimmed.starts_with("protected ")
+                || trimmed.starts_with("async ")
+                || trimmed.starts_with("get ")
+                || trimmed.starts_with("set "))
+            && trimmed.contains('(')
+        {
+            break;
+        }
+        picked.push(idx);
+    }
+
+    // Scan remaining class lines for fields & member/method/constructor signatures
+    let scan_start = picked.last().copied().unwrap_or(s) + 1;
+    let mut skipped_members = 0usize;
+    for idx in scan_start..=e {
+        let raw = lines[idx - 1];
+        let indent = raw.len() - raw.trim_start().len();
+        let trimmed = raw.trim();
+        // Class-level members in TS/Java/C#/Rust sit at shallow indentation (1..=6 spaces or 1 tab)
+        let is_shallow = (1..=6).contains(&indent) || raw.starts_with('\t');
+        if !is_shallow || trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('*') {
+            continue;
+        }
+        let is_control = trimmed.starts_with("if ")
+            || trimmed.starts_with("if(")
+            || trimmed.starts_with("for ")
+            || trimmed.starts_with("for(")
+            || trimmed.starts_with("while ")
+            || trimmed.starts_with("switch ")
+            || trimmed.starts_with("catch")
+            || trimmed.starts_with("return ")
+            || trimmed.starts_with("throw ")
+            || trimmed.starts_with("const ")
+            || trimmed.starts_with("let ")
+            || trimmed.starts_with("this.")
+            || trimmed.starts_with("await ");
+        if is_control {
+            continue;
+        }
+        let looks_like_member = trimmed.starts_with("public ")
+            || trimmed.starts_with("private ")
+            || trimmed.starts_with("protected ")
+            || trimmed.starts_with("static ")
+            || trimmed.starts_with("readonly ")
+            || trimmed.starts_with("async ")
+            || trimmed.starts_with("abstract ")
+            || trimmed.starts_with("constructor(")
+            || trimmed.starts_with("get ")
+            || trimmed.starts_with("set ")
+            || trimmed.starts_with("pub ")
+            || trimmed.starts_with("fn ");
+        if looks_like_member {
+            if picked.len() < skeleton_max_lines {
+                picked.push(idx);
+            } else {
+                skipped_members += 1;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for idx in picked {
+        out.push_str(&format!("{}: {}\n", idx, lines[idx - 1]));
+    }
+    if skipped_members > 0 {
+        out.push_str(&format!(
+            "// ... (+{} more members; compact skeleton of L{}-L{}, use `ripgraph slice` for specific methods)\n",
+            skipped_members, s, e
+        ));
+    } else {
+        out.push_str(&format!(
+            "// [compact class skeleton of L{}-L{}; use `ripgraph slice` for specific method bodies]\n",
+            s, e
+        ));
+    }
+    out
+}
+
+/// Build an AST-only skeleton (signatures + line numbers, zero implementation bodies) for `ripgraph map`.
+pub fn build_file_skeleton(symbols: &[&Symbol], max_symbols: usize) -> String {
+    let mut sorted: Vec<&Symbol> = symbols.to_vec();
+    sorted.sort_by_key(|s| s.start_line);
+    let mut out = String::new();
+    for s in sorted.iter().take(max_symbols) {
+        let exp = if s.exported { "" } else { "[internal] " };
+        let sig = if s.signature.len() > 130 {
+            format!("{}...", &s.signature[..127])
+        } else {
+            s.signature.clone()
+        };
+        out.push_str(&format!(
+            "L{}-{}: {}{}\n",
+            s.start_line, s.end_line, exp, sig
+        ));
+    }
+    if sorted.len() > max_symbols {
+        out.push_str(&format!(
+            "// ... (+{} more symbols)\n",
+            sorted.len() - max_symbols
+        ));
+    }
+    out
+}
+
+pub fn pack_query_result(
+    repo_root: &Path,
+    repo_name: &str,
+    task: &str,
+    classifier_used: &str,
+    ranked: &[RankedSymbol],
+    call_paths: &[String],
+    budget_tokens: usize,
+    format: OutputFormat,
+) -> String {
+    let budget = budget_tokens.max(300);
+
+    if format == OutputFormat::Json {
+        let mut items = Vec::new();
+        let mut used = 80usize;
+        for (i, r) in ranked.iter().enumerate() {
+            let mode = if i < 4 { "full" } else { "signature" };
+            let content = if mode == "full" {
+                extract_code_slice(
+                    repo_root,
+                    &r.symbol.file_path,
+                    r.symbol.start_line,
+                    r.symbol.end_line,
+                    70,
+                )
+            } else {
+                format!(
+                    "L{}-{}: {}",
+                    r.symbol.start_line, r.symbol.end_line, r.symbol.signature
+                )
+            };
+            let t = estimate_tokens(&content) + 30;
+            if used + t > budget && !items.is_empty() {
+                break;
+            }
+            used += t;
+            items.push(json!({
+                "path": r.symbol.file_path,
+                "symbol": r.symbol.qualified_name,
+                "kind": r.symbol.kind.as_str(),
+                "lines": format!("{}-{}", r.symbol.start_line, r.symbol.end_line),
+                "relevance": (r.relevance * 100.0).round() / 100.0,
+                "mode": mode,
+                "content": content,
+            }));
+        }
+        return serde_json::to_string_pretty(&json!({
+            "repo": repo_name,
+            "query": task,
+            "classifier": classifier_used,
+            "budget_tokens": budget,
+            "used_tokens": used,
+            "call_paths": call_paths.iter().take(10).collect::<Vec<_>>(),
+            "items": items,
+        }))
+        .unwrap_or_default();
+    }
+
+    let reserve = 70usize;
+    let hard_limit = budget.saturating_sub(reserve);
+    let mut body = String::new();
+    let mut used = 0usize;
+
+    // 1. Compact call paths connecting top hits
+    if !call_paths.is_empty() {
+        let mut cp_block = if format == OutputFormat::Xml {
+            "<call_paths>\n".to_string()
+        } else {
+            "### Call Paths\n".to_string()
+        };
+        for p in call_paths.iter().take(8) {
+            if format == OutputFormat::Xml {
+                cp_block.push_str(&format!("  {}\n", p));
+            } else {
+                cp_block.push_str(&format!("- `{}`\n", p));
+            }
+        }
+        if format == OutputFormat::Xml {
+            cp_block.push_str("</call_paths>\n\n");
+        } else {
+            cp_block.push('\n');
+        }
+        let cp_toks = estimate_tokens(&cp_block);
+        if used + cp_toks <= hard_limit / 3 {
+            body.push_str(&cp_block);
+            used += cp_toks;
+        }
+    }
+
+    // 2. Full code slices (or compact skeletons for huge OOP classes) for top hits,
+    //    diversified to <=2 full slices per file so one file never hogs the pack, reserving >=28% for <related_symbols>.
+    let max_full = if budget >= 3500 { 6 } else { 5 };
+    let max_lines = if budget >= 3500 { 55 } else { 42 };
+    let full_budget_cap = (hard_limit * 72) / 100;
+    let mut shown_sym_ids: HashSet<i64> = HashSet::new();
+    let mut per_file_full: HashMap<&str, usize> = HashMap::new();
+
+    for r in ranked.iter() {
+        if shown_sym_ids.len() >= max_full {
+            break;
+        }
+        if *per_file_full.get(r.symbol.file_path.as_str()).unwrap_or(&0) >= 2 {
+            continue;
+        }
+        let slice = extract_symbol_slice(repo_root, &r.symbol, max_lines, 45, 24);
+        let block = if format == OutputFormat::Xml {
+            format!(
+                "<symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" rel=\"{:.2}\">\n{}</symbol>\n\n",
+                xml_escape_attr(&r.symbol.file_path),
+                r.symbol.start_line,
+                r.symbol.end_line,
+                xml_escape_attr(&r.symbol.qualified_name),
+                r.relevance,
+                slice
+            )
+        } else {
+            format!(
+                "### `{}` L{}-{} (`{}` · rel {:.2})\n```\n{}```\n\n",
+                r.symbol.file_path,
+                r.symbol.start_line,
+                r.symbol.end_line,
+                r.symbol.qualified_name,
+                r.relevance,
+                slice
+            )
+        };
+        let toks = estimate_tokens(&block);
+        let fits = if shown_sym_ids.len() < 2 {
+            used + toks <= hard_limit
+        } else {
+            used + toks <= full_budget_cap
+        };
+        if fits {
+            body.push_str(&block);
+            used += toks;
+            shown_sym_ids.insert(r.symbol.id);
+            *per_file_full.entry(r.symbol.file_path.as_str()).or_insert(0) += 1;
+        } else if used == 0 {
+            let allowed_chars = (hard_limit as f64 * 3.3) as usize;
+            let trimmed: String = block.chars().take(allowed_chars).collect();
+            body.push_str(&trimmed);
+            if format == OutputFormat::Xml && !body.ends_with("</symbol>\n") {
+                body.push_str("\n</symbol>\n");
+            }
+            used = estimate_tokens(&body);
+            shown_sym_ids.insert(r.symbol.id);
+            *per_file_full.entry(r.symbol.file_path.as_str()).or_insert(0) += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+
+    // 3. Compact 1-line signatures ONLY for remaining relevant symbols (NO whole-file irrelevant bloat!)
+    let remaining: Vec<&RankedSymbol> = ranked
+        .iter()
+        .filter(|r| !shown_sym_ids.contains(&r.symbol.id))
+        .take(20)
+        .collect();
+    if !remaining.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            "<related_symbols>\n".to_string()
+        } else {
+            "### Related Symbols\n".to_string()
+        };
+        for r in remaining {
+            let sig = if r.symbol.signature.len() > 115 {
+                format!("{}...", &r.symbol.signature[..112])
+            } else {
+                r.symbol.signature.clone()
+            };
+            let line = format!(
+                "  {}:L{}-{} | {} (rel {:.2}) | {}\n",
+                r.symbol.file_path,
+                r.symbol.start_line,
+                r.symbol.end_line,
+                r.symbol.qualified_name,
+                r.relevance,
+                sig
+            );
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 18 > hard_limit {
+                break;
+            }
+            sec.push_str(&line);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</related_symbols>\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            body.push_str(&sec);
+        }
+    }
+
+    if body.is_empty() {
+        body.push_str("<!-- No matching symbols found. Try `ripgraph map` to inspect repo structure. -->\n");
+    }
+
+    let final_used = estimate_tokens(&body) + 38;
+    if format == OutputFormat::Xml {
+        format!(
+            "<context_pack repo=\"{}\" query=\"{}\" classifier=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</context_pack>\n",
+            xml_escape_attr(repo_name),
+            xml_escape_attr(task),
+            xml_escape_attr(classifier_used),
+            budget,
+            final_used,
+            body
+        )
+    } else {
+        format!(
+            "## ripgraph Context Pack (`{}` · classifier: `{}` · {}/{} tok)\nQuery: `{}`\n\n{}",
+            repo_name, classifier_used, final_used, budget, task, body
+        )
+    }
+}
+
+pub fn pack_impact_result(
+    repo_root: &Path,
+    report: &ImpactReport,
+    classifier_used: &str,
+    budget_tokens: usize,
+    format: OutputFormat,
+) -> String {
+    let budget = budget_tokens.max(400);
+    if format == OutputFormat::Json {
+        return serde_json::to_string_pretty(&json!({
+            "classifier": classifier_used,
+            "budget_tokens": budget,
+            "report": report,
+        }))
+        .unwrap_or_default();
+    }
+
+    let reserve = 90usize;
+    let hard_limit = budget.saturating_sub(reserve);
+    let mut body = String::new();
+    let mut used = 0usize;
+
+    // 1. Hop 0: Target code slice (compact class skeleton for large OOP classes > 65 lines)
+    let target_slice = extract_symbol_slice(repo_root, &report.target, 75, 65, 42);
+    let target_block = if format == OutputFormat::Xml {
+        format!(
+            "<target path=\"{}\" symbol=\"{}\" lines=\"{}-{}\">\n{}</target>\n\n",
+            xml_escape_attr(&report.target.file_path),
+            xml_escape_attr(&report.target.qualified_name),
+            report.target.start_line,
+            report.target.end_line,
+            target_slice
+        )
+    } else {
+        format!(
+            "### Hop 0 Target: `{}` (`{}` L{}-{})\n```\n{}```\n\n",
+            report.target.qualified_name,
+            report.target.file_path,
+            report.target.start_line,
+            report.target.end_line,
+            target_slice
+        )
+    };
+    let t_toks = estimate_tokens(&target_block);
+    if t_toks <= hard_limit {
+        body.push_str(&target_block);
+        used += t_toks;
+    } else {
+        let allowed_chars = (hard_limit as f64 * 3.0) as usize;
+        let trimmed: String = target_block.chars().take(allowed_chars).collect();
+        body.push_str(&trimmed);
+        if format == OutputFormat::Xml && !body.ends_with("</target>\n") {
+            body.push_str("\n</target>\n");
+        }
+        used = estimate_tokens(&body);
+    }
+
+    // 1a. Related signature types (e.g. `enum ApiError` variants right on Turn 1!)
+    if !report.related_types.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            "<related_types>\n".to_string()
+        } else {
+            "### Related Signature Types\n".to_string()
+        };
+        let type_budget = (hard_limit.saturating_sub(used)) * 22 / 100;
+        let mut sec_used = estimate_tokens(&sec);
+        let mut added = false;
+
+        for ty in &report.related_types {
+            let line_span = ty.end_line.saturating_sub(ty.start_line) + 1;
+            let item = if line_span <= 42 {
+                let code = extract_code_slice(repo_root, &ty.file_path, ty.start_line, ty.end_line, 42);
+                if format == OutputFormat::Xml {
+                    format!(
+                        "  <type path=\"{}\" name=\"{}\" lines=\"{}-{}\">\n{}  </type>\n",
+                        xml_escape_attr(&ty.file_path),
+                        xml_escape_attr(&ty.qualified_name),
+                        ty.start_line,
+                        ty.end_line,
+                        code
+                    )
+                } else {
+                    format!(
+                        "- `{}` (`{}` L{}-{})\n```\n{}```\n",
+                        ty.qualified_name, ty.file_path, ty.start_line, ty.end_line, code
+                    )
+                }
+            } else {
+                format!(
+                    "  {}:L{}-{} | {} | {}\n",
+                    ty.file_path, ty.start_line, ty.end_line, ty.qualified_name, ty.signature
+                )
+            };
+            let it = estimate_tokens(&item);
+            if sec_used + it <= type_budget && used + sec_used + it + 15 <= hard_limit {
+                sec.push_str(&item);
+                sec_used += it;
+                added = true;
+            }
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</related_types>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        if added && used + estimate_tokens(&sec) <= hard_limit {
+            used += estimate_tokens(&sec);
+            body.push_str(&sec);
+        }
+    }
+
+    // 1b. Other symbols sharing the same name across layers (including camelCase <-> snake_case)
+    if !report.other_matches.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            "<other_matches>\n".to_string()
+        } else {
+            "### Other Same-Name Symbols Across Layers\n".to_string()
+        };
+        for m in &report.other_matches {
+            sec.push_str(&format!(
+                "  {}:L{}-{} | {} | {}\n",
+                m.file_path, m.start_line, m.end_line, m.qualified_name, m.signature
+            ));
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</other_matches>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
+    // 1c. Exhaustive `<all_caller_files>` grouped by enclosing function + definition line range
+    if !report.all_hop1_files.is_empty() {
+        let total_sites: usize = report
+            .all_hop1_files
+            .iter()
+            .flat_map(|f| f.groups.iter())
+            .map(|g| g.call_lines.len())
+            .sum();
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<all_caller_files total_files=\"{}\" total_sites=\"{}\" coverage=\"{}\">\n",
+                report.all_hop1_files.len(),
+                total_sites,
+                xml_escape_attr(&report.coverage)
+            )
+        } else {
+            format!(
+                "### All Resolved Direct Caller Files ({} files, {} call sites · coverage: {})\n",
+                report.all_hop1_files.len(),
+                total_sites,
+                report.coverage
+            )
+        };
+        let mut listed_files = 0usize;
+        let max_import_only_files = 28usize;
+        let mut import_only_shown = 0usize;
+        for f in &report.all_hop1_files {
+            let tag = if f.is_test { " [test]" } else { "" };
+            let is_import_only = f.groups.len() == 1 && f.groups[0].caller_qname == "<import>";
+            if is_import_only {
+                if import_only_shown >= max_import_only_files {
+                    continue;
+                }
+                let lines: Vec<String> = f.groups[0]
+                    .call_lines
+                    .iter()
+                    .map(|l| format!("L{}", l))
+                    .collect();
+                let compact = format!("  {}{} (import {})\n", f.file_path, tag, lines.join(", "));
+                if used + estimate_tokens(&sec) + estimate_tokens(&compact) + 25 > hard_limit {
+                    break;
+                }
+                sec.push_str(&compact);
+                import_only_shown += 1;
+                listed_files += 1;
+                continue;
+            }
+            let header = format!("  {}{}\n", f.file_path, tag);
+            if used + estimate_tokens(&sec) + estimate_tokens(&header) + 25 > hard_limit {
+                break;
+            }
+            sec.push_str(&header);
+            listed_files += 1;
+            for g in &f.groups {
+                let def_str = match g.def_lines {
+                    Some((s, e)) => format!(" (L{}-{})", s, e),
+                    None => String::new(),
+                };
+                let lines: Vec<String> = g.call_lines.iter().map(|l| format!("L{}", l)).collect();
+                let row = format!("    {}{}: {}\n", g.caller_qname, def_str, lines.join(", "));
+                if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
+                    break;
+                }
+                sec.push_str(&row);
+            }
+        }
+        if listed_files < report.all_hop1_files.len() {
+            sec.push_str(&format!(
+                "  ... (+{} more files)\n",
+                report.all_hop1_files.len() - listed_files
+            ));
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</all_caller_files>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
+    // 1d. Honest deterministic diagnostic: if any raw AST calls to `target.name` could not be
+    // statically typed, list them explicitly so the agent has zero blind spots.
+    if !report.unresolved_same_name.is_empty() {
+        let total_unres: usize = report
+            .unresolved_same_name
+            .iter()
+            .map(|(_, ls)| ls.len())
+            .sum();
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<unresolved_same_name count=\"{}\" note=\"calls to '{}' with dynamically/untyped receiver; inspect if relevant\">\n",
+                total_unres,
+                xml_escape_attr(&report.target.name)
+            )
+        } else {
+            format!(
+                "### Unresolved Same-Name Calls (`{}` · {} sites)\n",
+                report.target.name, total_unres
+            )
+        };
+        for (path, lines) in report.unresolved_same_name.iter().take(20) {
+            let ls: Vec<String> = lines.iter().map(|l| format!("L{}", l)).collect();
+            let row = format!("  {}: {}\n", path, ls.join(", "));
+            if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
+                break;
+            }
+            sec.push_str(&row);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</unresolved_same_name>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
+    // 2. Hop 1: Direct caller call-site slices (production FIRST; cap test snippets to <=2 when prod exists)
+    if !report.hop1_callers.is_empty() || report.hop1_truncated > 0 {
+        let test_paths: HashSet<&str> = report
+            .all_hop1_files
+            .iter()
+            .filter(|f| f.is_test)
+            .map(|f| f.file_path.as_str())
+            .collect();
+        let has_prod = report.prod_hop1_count > 0;
+
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<hop1_callers prod_total=\"{}\" shown=\"{}\" truncated=\"{}\">\n",
+                report.prod_hop1_count,
+                report.hop1_callers.len(),
+                report.hop1_truncated
+            )
+        } else {
+            format!(
+                "### Hop 1 Call-Site Snippets (prod: {}, shown: {}, truncated: {})\n",
+                report.prod_hop1_count,
+                report.hop1_callers.len(),
+                report.hop1_truncated
+            )
+        };
+        let mut added_any = false;
+        let slice_budget = (hard_limit.saturating_sub(used)) * 50 / 100;
+        let mut sec_used = estimate_tokens(&sec);
+        let mut test_snippets_shown = 0usize;
+
+        let has_non_import = report
+            .hop1_callers
+            .iter()
+            .any(|c| c.edge_kind != EdgeKind::Imports);
+        let mut import_snippets_shown = 0usize;
+
+        for c in &report.hop1_callers {
+            let is_test = c.symbol.as_ref().map(|s| s.is_test).unwrap_or(false)
+                || test_paths.contains(c.file_path.as_str());
+            if has_prod && is_test && test_snippets_shown >= 2 {
+                // Already exhaustively listed in <all_caller_files>; save budget for Hop 2/3!
+                continue;
+            }
+            if c.edge_kind == EdgeKind::Imports {
+                // Don't waste 7-line code snippets repeating `import { Foo } from '...'` lines
+                // already listed in `<all_caller_files>`.
+                if has_non_import || import_snippets_shown >= 2 {
+                    continue;
+                }
+                import_snippets_shown += 1;
+            }
+            let sym_name = c
+                .symbol
+                .as_ref()
+                .map(|s| s.qualified_name.as_str())
+                .unwrap_or("<module>");
+            let start = c.line.saturating_sub(2).max(1);
+            let end = c.line + 3;
+            let snippet = extract_code_slice(repo_root, &c.file_path, start, end, 7);
+
+            let full_item = if format == OutputFormat::Xml {
+                format!(
+                    "  <caller path=\"{}\" line=\"{}\" symbol=\"{}\" rel=\"{:.2}\">\n{}  </caller>\n",
+                    xml_escape_attr(&c.file_path),
+                    c.line,
+                    xml_escape_attr(sym_name),
+                    c.relevance,
+                    snippet
+                )
+            } else {
+                format!(
+                    "- `{}:L{}` (`{}` · rel {:.2})\n```\n{}```\n",
+                    c.file_path, c.line, sym_name, c.relevance, snippet
+                )
+            };
+            let item_toks = estimate_tokens(&full_item);
+            if sec_used + item_toks <= slice_budget && used + sec_used + item_toks <= hard_limit {
+                sec.push_str(&full_item);
+                sec_used += item_toks;
+                added_any = true;
+                if is_test {
+                    test_snippets_shown += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</hop1_callers>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        if added_any && used + estimate_tokens(&sec) <= hard_limit {
+            used += estimate_tokens(&sec);
+            body.push_str(&sec);
+        }
+    }
+
+    // 3. Hop 2: Transitive callers (signatures + call paths)
+    if !report.hop2_callers.is_empty() || report.hop2_truncated > 0 {
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<hop2_callers shown=\"{}\" truncated=\"{}\">\n",
+                report.hop2_callers.len(),
+                report.hop2_truncated
+            )
+        } else {
+            format!(
+                "### Hop 2 Transitive Callers (shown: {}, truncated: {})\n",
+                report.hop2_callers.len(),
+                report.hop2_truncated
+            )
+        };
+        for c in &report.hop2_callers {
+            let def_span = c
+                .symbol
+                .as_ref()
+                .map(|s| format!("(L{}-{}) ", s.start_line, s.end_line))
+                .unwrap_or_default();
+            let sig = c
+                .symbol
+                .as_ref()
+                .map(|s| {
+                    if s.signature.len() > 110 {
+                        format!("{}...", &s.signature[..107])
+                    } else {
+                        s.signature.clone()
+                    }
+                })
+                .unwrap_or_default();
+            let line = format!("  {}{} | {}\n", def_span, c.call_path, sig);
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 20 > hard_limit {
+                break;
+            }
+            sec.push_str(&line);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</hop2_callers>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
+    // 4. Hop 3: Entry-point callers (compact 1-line paths)
+    if !report.hop3_callers.is_empty() || report.deeper_count > 0 {
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<hop3_entry_points shown=\"{}\" deeper_hop4_plus=\"{}\">\n",
+                report.hop3_callers.len(),
+                report.deeper_count
+            )
+        } else {
+            format!(
+                "### Hop 3 Entry Points (shown: {}, hop 4+: {})\n",
+                report.hop3_callers.len(),
+                report.deeper_count
+            )
+        };
+        for c in &report.hop3_callers {
+            let line = format!("  {}\n", c.call_path);
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 15 > hard_limit {
+                break;
+            }
+            sec.push_str(&line);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</hop3_entry_points>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
+    // 5. Forward dependencies (AST signatures)
+    if !report.forward_deps.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            "<forward_deps>\n".to_string()
+        } else {
+            "### Forward Dependencies\n".to_string()
+        };
+        for dep in &report.forward_deps {
+            let line = format!(
+                "  {}:L{}-{} | {}\n",
+                dep.file_path, dep.start_line, dep.end_line, dep.signature
+            );
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 15 > hard_limit {
+                break;
+            }
+            sec.push_str(&line);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</forward_deps>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
+    // 6. Git co-change files
+    if !report.cochange_files.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            "<cochange_files>\n".to_string()
+        } else {
+            "### Git Co-Change Coupled Files\n".to_string()
+        };
+        for (path, weight) in &report.cochange_files {
+            let line = format!("  {} ({:.2})\n", path, weight);
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 15 > hard_limit {
+                break;
+            }
+            sec.push_str(&line);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</cochange_files>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            body.push_str(&sec);
+        }
+    }
+
+    let final_used = estimate_tokens(&body) + 60;
+    if format == OutputFormat::Xml {
+        format!(
+            "<impact_pack target=\"{}:{}\" coverage=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
+            xml_escape_attr(&report.target.file_path),
+            xml_escape_attr(&report.target.qualified_name),
+            xml_escape_attr(&report.coverage),
+            xml_escape_attr(classifier_used),
+            report.prod_hop1_count,
+            report.hop1_truncated,
+            report.hop2_callers.len(),
+            report.hop3_callers.len(),
+            report.deeper_count,
+            budget,
+            final_used,
+            body
+        )
+    } else {
+        format!(
+            "## ripgraph Impact Pack (`{}:{}` · classifier: `{}` · {}/{} tok)\n\n{}",
+            report.target.file_path,
+            report.target.qualified_name,
+            classifier_used,
+            final_used,
+            budget,
+            body
+        )
+    }
+}
+
+/// Pack a batch of exact line/symbol slices (`ripgraph slice spec1 spec2 ...`) strictly within budget.
+pub fn pack_slices(
+    repo_root: &Path,
+    slices: &[ResolvedSlice],
+    budget_tokens: usize,
+    format: OutputFormat,
+) -> String {
+    let budget = budget_tokens.max(300);
+    if format == OutputFormat::Json {
+        let mut items = Vec::new();
+        let mut used = 40usize;
+        for sl in slices {
+            let content = extract_code_slice(repo_root, &sl.file_path, sl.start_line, sl.end_line, 90);
+            let t = estimate_tokens(&content) + 25;
+            if used + t > budget && !items.is_empty() {
+                break;
+            }
+            used += t;
+            items.push(json!({
+                "spec": sl.label,
+                "path": sl.file_path,
+                "lines": format!("{}-{}", sl.start_line, sl.end_line),
+                "enclosing_symbol": sl.enclosing_symbol,
+                "content": content,
+            }));
+        }
+        return serde_json::to_string_pretty(&json!({
+            "budget_tokens": budget,
+            "used_tokens": used,
+            "slices": items,
+        }))
+        .unwrap_or_default();
+    }
+
+    let hard_limit = budget.saturating_sub(50);
+    let mut body = String::new();
+    let mut used = 0usize;
+    let mut shown = 0usize;
+    let per_slice_max = if slices.len() <= 2 { 110 } else { 70 };
+
+    for sl in slices {
+        let code = extract_code_slice(
+            repo_root,
+            &sl.file_path,
+            sl.start_line,
+            sl.end_line,
+            per_slice_max,
+        );
+        let enc_attr = sl
+            .enclosing_symbol
+            .as_deref()
+            .map(|e| format!(" enclosing=\"{}\"", xml_escape_attr(e)))
+            .unwrap_or_default();
+        let block = if format == OutputFormat::Xml {
+            format!(
+                "<slice spec=\"{}\" path=\"{}\" lines=\"{}-{}\"{}>\n{}</slice>\n\n",
+                xml_escape_attr(&sl.label),
+                xml_escape_attr(&sl.file_path),
+                sl.start_line,
+                sl.end_line,
+                enc_attr,
+                code
+            )
+        } else {
+            format!(
+                "### `{}` L{}-{} ({})\n```\n{}```\n\n",
+                sl.file_path,
+                sl.start_line,
+                sl.end_line,
+                sl.enclosing_symbol.as_deref().unwrap_or(&sl.label),
+                code
+            )
+        };
+        let t = estimate_tokens(&block);
+        if used + t <= hard_limit || shown == 0 {
+            body.push_str(&block);
+            used += t;
+            shown += 1;
+        } else {
+            break;
+        }
+    }
+
+    if body.is_empty() {
+        body.push_str("<!-- No matching files or symbols resolved for slice specs. -->\n");
+    }
+
+    let final_used = estimate_tokens(&body) + 35;
+    if format == OutputFormat::Xml {
+        format!(
+            "<slice_pack shown=\"{}\" requested=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</slice_pack>\n",
+            shown,
+            slices.len(),
+            budget,
+            final_used,
+            body
+        )
+    } else {
+        format!(
+            "## ripgraph Batch Slice ({}/{} shown · {}/{} tok)\n\n{}",
+            shown, slices.len(), final_used, budget, body
+        )
+    }
+}
+
+pub fn pack_repo_map(
+    repo_name: &str,
+    files: &[FileRecord],
+    symbols: &[Symbol],
+    file_pagerank: &HashMap<i64, f64>,
+    focus_prefix: Option<&str>,
+    budget_tokens: usize,
+    format: OutputFormat,
+) -> String {
+    let budget = budget_tokens.max(300);
+
+    let mut syms_by_file: HashMap<i64, Vec<&Symbol>> = HashMap::new();
+    for s in symbols {
+        syms_by_file.entry(s.file_id).or_default().push(s);
+    }
+
+    let mut ranked_files: Vec<(&FileRecord, f64)> = files
+        .iter()
+        .filter(|f| {
+            if let Some(pref) = focus_prefix {
+                let p = pref.trim().replace('\\', "/").to_ascii_lowercase();
+                if !p.is_empty() {
+                    return f.path.to_ascii_lowercase().contains(&p);
+                }
+            }
+            true
+        })
+        .map(|f| {
+            let mut pr = file_pagerank.get(&f.id).copied().unwrap_or(0.0);
+            if f.is_test {
+                pr *= 0.4;
+            }
+            (f, pr)
+        })
+        .collect();
+
+    ranked_files.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.path.cmp(&b.0.path))
+    });
+
+    if format == OutputFormat::Json {
+        let mut entries = Vec::new();
+        let mut used = 60usize;
+        for (f, pr) in &ranked_files {
+            let skel = syms_by_file
+                .get(&f.id)
+                .map(|v| build_file_skeleton(v, 16))
+                .unwrap_or_default();
+            let t = estimate_tokens(&skel) + 25;
+            if used + t > budget && !entries.is_empty() {
+                break;
+            }
+            used += t;
+            entries.push(json!({
+                "path": f.path,
+                "language": f.language.as_str(),
+                "lines": f.line_count,
+                "pagerank": (*pr * 100.0).round() / 100.0,
+                "skeleton": skel,
+            }));
+        }
+        return serde_json::to_string_pretty(&json!({
+            "repo": repo_name,
+            "files_shown": entries.len(),
+            "total_files": ranked_files.len(),
+            "budget_tokens": budget,
+            "used_tokens": used,
+            "files": entries,
+        }))
+        .unwrap_or_default();
+    }
+
+    let hard_limit = budget.saturating_sub(60);
+    let mut body = String::new();
+    let mut used = 0usize;
+    let mut shown = 0usize;
+
+    for (f, pr) in &ranked_files {
+        let skel = syms_by_file
+            .get(&f.id)
+            .map(|v| build_file_skeleton(v, 16))
+            .unwrap_or_else(|| format!("// {} lines (no top-level symbols)\n", f.line_count));
+        let block = if format == OutputFormat::Xml {
+            format!(
+                "<file path=\"{}\" lang=\"{}\" lines=\"{}\" rank=\"{:.2}\">\n{}</file>\n",
+                xml_escape_attr(&f.path),
+                f.language.as_str(),
+                f.line_count,
+                pr,
+                skel
+            )
+        } else {
+            format!(
+                "### `{}` ({} · {} lines · rank {:.2})\n```\n{}```\n\n",
+                f.path,
+                f.language.as_str(),
+                f.line_count,
+                pr,
+                skel
+            )
+        };
+        let toks = estimate_tokens(&block);
+        if used + toks > hard_limit {
+            break;
+        }
+        body.push_str(&block);
+        used += toks;
+        shown += 1;
+    }
+
+    let final_used = estimate_tokens(&body) + 45;
+    if format == OutputFormat::Xml {
+        format!(
+            "<repo_map repo=\"{}\" files_shown=\"{}\" total_files=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</repo_map>\n",
+            xml_escape_attr(repo_name),
+            shown,
+            ranked_files.len(),
+            budget,
+            final_used,
+            body
+        )
+    } else {
+        format!(
+            "## ripgraph Repo Map (`{}` · {}/{} files · {}/{} tok)\n\n{}",
+            repo_name,
+            shown,
+            ranked_files.len(),
+            final_used,
+            budget,
+            body
+        )
+    }
+}
