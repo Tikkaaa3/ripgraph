@@ -279,6 +279,32 @@ pub struct CallerFileSummary {
     pub groups: Vec<CallerFunctionGroup>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpactDirection {
+    Callers,
+    Callees,
+    Both,
+}
+
+impl ImpactDirection {
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "callees" | "forward" | "out" => ImpactDirection::Callees,
+            "both" | "bi" | "bidirectional" => ImpactDirection::Both,
+            _ => ImpactDirection::Callers,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ImpactDirection::Callers => "callers",
+            ImpactDirection::Callees => "callees",
+            ImpactDirection::Both => "both",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactReport {
     pub target: Symbol,
@@ -297,6 +323,8 @@ pub struct ImpactReport {
     pub hop3_callers: Vec<ImpactCaller>,
     pub deeper_count: usize,
     pub forward_deps: Vec<Symbol>,
+    /// Multi-hop production forward call chains (Hop 1..depth via `sym_out`) for `--direction callees|both`.
+    pub forward_chains: Vec<String>,
     pub tests: Vec<Symbol>,
     pub cochange_files: Vec<(String, f64)>,
 }
