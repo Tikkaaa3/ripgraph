@@ -429,6 +429,45 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// Fast file-scoped symbol loader for `slice` and `slice --outline` (avoids loading all 46K+ symbols!).
+    pub fn symbols_for_file_ids(&self, file_ids: &[i64]) -> Result<Vec<Symbol>> {
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; file_ids.len()].join(",");
+        let sql = format!(
+            "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             WHERE s.file_id IN ({})
+             ORDER BY f.path, s.start_line",
+            placeholders
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params_iter = rusqlite::params_from_iter(file_ids.iter());
+        let rows = stmt.query_map(params_iter, |r| {
+            Ok(Symbol {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                file_path: r.get(2)?,
+                name: r.get(3)?,
+                qualified_name: r.get(4)?,
+                kind: SymbolKind::from_str(&r.get::<_, String>(5)?),
+                start_line: r.get::<_, i64>(6)? as usize,
+                end_line: r.get::<_, i64>(7)? as usize,
+                signature: r.get(8)?,
+                doc: r.get(9)?,
+                exported: r.get::<_, i64>(10)? != 0,
+                is_test: r.get::<_, i64>(11)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn all_edges(&self) -> Result<Vec<GraphEdge>> {
         let mut stmt = self.conn.prepare(
             "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail FROM edges",

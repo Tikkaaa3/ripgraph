@@ -359,6 +359,35 @@ pub fn run_multi_impact(
     }
 }
 
+fn match_file_ids_for_paths(files: &[model::FileRecord], paths: &[String]) -> Vec<i64> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in paths {
+        let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        let matched = files
+            .iter()
+            .find(|f| f.path.to_ascii_lowercase() == norm)
+            .or_else(|| {
+                files
+                    .iter()
+                    .filter(|f| {
+                        let fp = f.path.to_ascii_lowercase();
+                        fp.ends_with(&norm) || fp.contains(&norm)
+                    })
+                    .min_by_key(|f| f.path.len())
+            });
+        if let Some(f) = matched {
+            if seen.insert(f.id) {
+                ids.push(f.id);
+            }
+        }
+    }
+    ids
+}
+
 pub fn run_slice(
     repo_root: &Path,
     specs: &[String],
@@ -368,7 +397,38 @@ pub fn run_slice(
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
+
+    // Fast path: when EVERY spec is a file-based `path:start-end` or `path:line`, load ONLY the
+    // symbols for those specific files instead of cold-loading all 46K+ symbols from SQLite!
+    let mut file_paths = Vec::new();
+    let mut all_file_specs = !specs.is_empty();
+    for raw in specs {
+        let s = raw.trim();
+        if let Some((left, right)) = s.rsplit_once(':') {
+            let rc = right.trim_start_matches('L').trim_start_matches('l');
+            let is_range_or_line = rc.parse::<usize>().is_ok()
+                || rc
+                    .split_once('-')
+                    .map(|(a, b)| {
+                        a.parse::<usize>().is_ok()
+                            && b.trim_start_matches('L').trim_start_matches('l').parse::<usize>().is_ok()
+                    })
+                    .unwrap_or(false);
+            if is_range_or_line {
+                file_paths.push(left.to_string());
+                continue;
+            }
+        }
+        all_file_specs = false;
+        break;
+    }
+
+    let symbols = if all_file_specs {
+        let fids = match_file_ids_for_paths(&files, &file_paths);
+        store.symbols_for_file_ids(&fids)?
+    } else {
+        store.all_symbols()?
+    };
 
     let graph = CodeGraph::build(files, symbols, Vec::new());
     let resolved = graph.resolve_slice_specs(specs);
@@ -384,7 +444,8 @@ pub fn run_outline(
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
+    let fids = match_file_ids_for_paths(&files, specs);
+    let symbols = store.symbols_for_file_ids(&fids)?;
 
     let graph = CodeGraph::build(files, symbols, Vec::new());
     let outlines = graph.resolve_file_outlines(specs);
