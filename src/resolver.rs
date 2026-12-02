@@ -1,0 +1,1396 @@
+use crate::model::{EdgeKind, FileRecord, GraphEdge, Language, Symbol, SymbolKind};
+use crate::store::GraphStore;
+use anyhow::Result;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+const IGNORED_FALLBACK_CALLS: &[&str] = &[
+    "new",
+    "default",
+    "clone",
+    "from",
+    "into",
+    "unwrap",
+    "expect",
+    "ok",
+    "err",
+    "some",
+    "none",
+    "len",
+    "is_empty",
+    "push",
+    "pop",
+    "get",
+    "set",
+    "insert",
+    "remove",
+    "contains",
+    "iter",
+    "into_iter",
+    "collect",
+    "map",
+    "filter",
+    "forEach",
+    "reduce",
+    "find",
+    "split",
+    "join",
+    "trim",
+    "replace",
+    "to_string",
+    "toString",
+    "valueOf",
+    "format",
+    "print",
+    "println",
+    "eprintln",
+    "log",
+    "info",
+    "warn",
+    "error",
+    "debug",
+    "trace",
+    "assert",
+    "assert_eq",
+    "panic",
+    "require",
+    "next",
+    "close",
+    "open",
+    "read",
+    "write",
+    "send",
+    "run",
+    "start",
+    "stop",
+    "init",
+    "parse",
+    "keys",
+    "values",
+    "entries",
+    "slice",
+    "concat",
+    "append",
+    "extend",
+    "update",
+    "clear",
+    "copy",
+    "sort",
+    "min",
+    "max",
+    "sum",
+    "abs",
+    "str",
+    "int",
+    "float",
+    "bool",
+    "list",
+    "dict",
+    "tuple",
+    "range",
+    "enumerate",
+    "zip",
+    "isinstance",
+    "hasattr",
+    "getattr",
+    "setattr",
+    "super",
+    "type",
+];
+
+#[derive(Default)]
+struct TsConfigPaths {
+    base_url: Option<String>,
+    /// alias prefix (without trailing `*`) -> list of target prefixes (without trailing `*`)
+    paths: Vec<(String, Vec<String>)>,
+}
+
+fn strip_json_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn load_tsconfig_paths(repo_root: &Path) -> TsConfigPaths {
+    let mut cfg = TsConfigPaths::default();
+    for candidate in ["tsconfig.json", "jsconfig.json"] {
+        let p = repo_root.join(candidate);
+        if !p.exists() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let cleaned = strip_json_comments(&raw);
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+            continue;
+        };
+        if let Some(co) = val.get("compilerOptions") {
+            if let Some(base) = co.get("baseUrl").and_then(|v| v.as_str()) {
+                let norm = base.trim_start_matches("./").trim_end_matches('/').to_string();
+                if !norm.is_empty() && norm != "." {
+                    cfg.base_url = Some(norm);
+                }
+            }
+            if let Some(paths_obj) = co.get("paths").and_then(|v| v.as_object()) {
+                for (k, v) in paths_obj {
+                    let prefix = k.trim_end_matches('*').to_string();
+                    let targets: Vec<String> = v
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .map(|s| s.trim_start_matches("./").trim_end_matches('*').to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !targets.is_empty() {
+                        cfg.paths.push((prefix, targets));
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    // Also discover monorepo workspace packages (`packages/*/package.json`, `libs/*/package.json`, `apps/*/package.json`)
+    let existing_prefixes: HashSet<String> = cfg.paths.iter().map(|(k, _)| k.clone()).collect();
+    for ws_dir in ["packages", "libs", "apps", "modules"] {
+        let dir_path = repo_root.join(ws_dir);
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let pkg_dir = entry.path();
+            if !pkg_dir.is_dir() {
+                continue;
+            }
+            let pkg_json = pkg_dir.join("package.json");
+            let Ok(raw) = fs::read_to_string(&pkg_json) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(pkg_name) = val.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(folder_name) = pkg_dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let rel_base = format!("{}/{}", ws_dir, folder_name);
+            let sub_prefix = format!("{}/", pkg_name);
+            if !existing_prefixes.contains(&sub_prefix) {
+                cfg.paths.push((
+                    sub_prefix,
+                    vec![format!("{}/src/", rel_base), format!("{}/", rel_base)],
+                ));
+            }
+            if !existing_prefixes.contains(pkg_name) {
+                cfg.paths.push((
+                    pkg_name.to_string(),
+                    vec![
+                        format!("{}/src/index", rel_base),
+                        format!("{}/index", rel_base),
+                        format!("{}/src", rel_base),
+                        rel_base,
+                    ],
+                ));
+            }
+        }
+    }
+
+    // Longest prefix first so `@nestjs/common/` matches before `@nestjs/common`
+    cfg.paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    cfg
+}
+
+fn normalize_rel_path(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn parent_dir(rel_path: &str) -> &str {
+    match rel_path.rfind('/') {
+        Some(idx) => &rel_path[..idx],
+        None => "",
+    }
+}
+
+fn file_stem_path(rel_path: &str) -> String {
+    let p = Path::new(rel_path);
+    match (p.parent(), p.file_stem()) {
+        (Some(par), Some(stem)) => {
+            let par_s = par.to_string_lossy().replace('\\', "/");
+            let stem_s = stem.to_string_lossy();
+            if par_s.is_empty() {
+                stem_s.into_owned()
+            } else {
+                format!("{}/{}", par_s, stem_s)
+            }
+        }
+        _ => rel_path.to_string(),
+    }
+}
+
+fn try_match_file(candidate_base: &str, path_to_id: &HashMap<String, i64>) -> Option<i64> {
+    let norm = normalize_rel_path(candidate_base);
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some(&id) = path_to_id.get(&norm) {
+        return Some(id);
+    }
+
+    // Handle ESM TypeScript imports ending in .js/.mjs/.cjs referencing .ts/.tsx
+    let stripped = norm
+        .strip_suffix(".js")
+        .or_else(|| norm.strip_suffix(".mjs"))
+        .or_else(|| norm.strip_suffix(".cjs"))
+        .or_else(|| norm.strip_suffix(".jsx"))
+        .unwrap_or(&norm);
+
+    const EXTS: &[&str] = &[
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".py",
+        ".rs",
+        ".go",
+        ".cs",
+        ".java",
+    ];
+    for ext in EXTS {
+        let cand = format!("{}{}", stripped, ext);
+        if let Some(&id) = path_to_id.get(&cand) {
+            return Some(id);
+        }
+    }
+
+    const INDEX_FILES: &[&str] = &[
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.jsx",
+        "/mod.rs",
+        "/__init__.py",
+    ];
+    for idx in INDEX_FILES {
+        let cand = format!("{}{}", stripped, idx);
+        if let Some(&id) = path_to_id.get(&cand) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn resolve_module_to_file(
+    src_file: &FileRecord,
+    raw_module: &str,
+    path_to_id: &HashMap<String, i64>,
+    stem_to_ids: &HashMap<String, Vec<i64>>,
+    tsconfig: &TsConfigPaths,
+) -> Option<i64> {
+    let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
+    if raw.is_empty() {
+        return None;
+    }
+
+    let src_dir = parent_dir(&src_file.path);
+
+    match src_file.language {
+        Language::TypeScript | Language::Tsx | Language::JavaScript => {
+            if raw.starts_with('.') {
+                let joined = if src_dir.is_empty() {
+                    raw.to_string()
+                } else {
+                    format!("{}/{}", src_dir, raw)
+                };
+                return try_match_file(&joined, path_to_id);
+            }
+            // Check tsconfig path aliases & monorepo workspace packages
+            for (prefix, targets) in &tsconfig.paths {
+                if let Some(rest) = raw.strip_prefix(prefix) {
+                    // For exact prefixes (without trailing `/`), avoid matching `@pkg-other` against `@pkg`
+                    if !prefix.ends_with('/') && !rest.is_empty() && !rest.starts_with('/') {
+                        continue;
+                    }
+                    for target in targets {
+                        let base = match &tsconfig.base_url {
+                            Some(bu) if !target.starts_with(bu) => {
+                                format!("{}/{}{}", bu, target, rest)
+                            }
+                            _ => format!("{}{}", target, rest),
+                        };
+                        if let Some(id) = try_match_file(&base, path_to_id) {
+                            return Some(id);
+                        }
+                        if tsconfig.base_url.is_some() {
+                            let direct = format!("{}{}", target, rest);
+                            if let Some(id) = try_match_file(&direct, path_to_id) {
+                                return Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(bu) = &tsconfig.base_url {
+                let base = format!("{}/{}", bu, raw);
+                if let Some(id) = try_match_file(&base, path_to_id) {
+                    return Some(id);
+                }
+            }
+            // Try direct repo-relative path (e.g. "src/auth/service")
+            try_match_file(raw, path_to_id)
+        }
+        Language::Rust => {
+            // Examples: "crate::store::GraphStore", "crate::model", "super::parser", "self::sub", "mod_name"
+            let cleaned = raw.trim_start_matches("::");
+            let segments: Vec<&str> = cleaned.split("::").filter(|s| !s.is_empty()).collect();
+            if segments.is_empty() {
+                return None;
+            }
+            // Locate crate root ("src" or parent of src_file containing src/)
+            let crate_src = if let Some(idx) = src_file.path.find("/src/") {
+                format!("{}/src", &src_file.path[..idx])
+            } else if src_file.path.starts_with("src/") {
+                "src".to_string()
+            } else {
+                src_dir.to_string()
+            };
+
+            let try_segments = |base: &str, segs: &[&str]| -> Option<i64> {
+                // Try longest prefix first (in case last segment is a symbol, e.g. crate::store::GraphStore)
+                for take in (1..=segs.len()).rev() {
+                    let joined = if base.is_empty() {
+                        segs[..take].join("/")
+                    } else {
+                        format!("{}/{}", base, segs[..take].join("/"))
+                    };
+                    if let Some(id) = try_match_file(&joined, path_to_id) {
+                        return Some(id);
+                    }
+                }
+                None
+            };
+
+            match segments[0] {
+                "crate" => {
+                    if segments.len() > 1 {
+                        return try_segments(&crate_src, &segments[1..]);
+                    }
+                    None
+                }
+                "self" => {
+                    if segments.len() > 1 {
+                        return try_segments(src_dir, &segments[1..]);
+                    }
+                    None
+                }
+                "super" => {
+                    let mut dir = src_dir.to_string();
+                    let mut idx = 0;
+                    while idx < segments.len() && segments[idx] == "super" {
+                        dir = parent_dir(&dir).to_string();
+                        idx += 1;
+                    }
+                    if idx < segments.len() {
+                        return try_segments(&dir, &segments[idx..]);
+                    }
+                    None
+                }
+                _ => {
+                    // Could be sibling `mod foo;` or `use mycrate::foo::Bar;`
+                    if let Some(id) = try_segments(src_dir, &segments) {
+                        return Some(id);
+                    }
+                    if let Some(id) = try_segments(&crate_src, &segments) {
+                        return Some(id);
+                    }
+                    if segments.len() > 1 {
+                        if let Some(id) = try_segments(&crate_src, &segments[1..]) {
+                            return Some(id);
+                        }
+                    }
+                    None
+                }
+            }
+        }
+        Language::Python => {
+            // Relative imports like ".utils", "..models.user"
+            if raw.starts_with('.') {
+                let dots = raw.chars().take_while(|c| *c == '.').count();
+                let mut dir = src_dir.to_string();
+                for _ in 1..dots {
+                    dir = parent_dir(&dir).to_string();
+                }
+                let rest = raw[dots..].replace('.', "/");
+                let joined = if rest.is_empty() {
+                    dir
+                } else if dir.is_empty() {
+                    rest
+                } else {
+                    format!("{}/{}", dir, rest)
+                };
+                return try_match_file(&joined, path_to_id);
+            }
+            let as_path = raw.replace('.', "/");
+            if let Some(id) = try_match_file(&as_path, path_to_id) {
+                return Some(id);
+            }
+            // Try with src/ prefix or suffix matching
+            if let Some(id) = try_match_file(&format!("src/{}", as_path), path_to_id) {
+                return Some(id);
+            }
+            // Try dropping last segment (in case it's a symbol)
+            if let Some(idx) = as_path.rfind('/') {
+                if let Some(id) = try_match_file(&as_path[..idx], path_to_id) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        Language::Go | Language::Java | Language::CSharp => {
+            let as_path = raw.replace('.', "/");
+            if let Some(id) = try_match_file(&as_path, path_to_id) {
+                return Some(id);
+            }
+            // Suffix match on last 1–2 segments against repo file stems
+            let tail = as_path.rsplit('/').next().unwrap_or(&as_path);
+            if let Some(ids) = stem_to_ids.get(tail) {
+                if ids.len() == 1 && ids[0] != src_file.id {
+                    return Some(ids[0]);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub fn resolve_all_edges(
+    repo_root: &Path,
+    store: &GraphStore,
+    cochange_pairs: &[(String, String, f64)],
+) -> Result<Vec<GraphEdge>> {
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+    let raw_imports = store.raw_imports()?;
+    let raw_calls = store.raw_calls()?;
+    let raw_bindings = store.raw_bindings()?;
+    let raw_field_types = store.raw_field_types()?;
+    let raw_literals = store.raw_literals()?;
+    let raw_supertypes = store.raw_supertypes()?;
+
+    // Index struct/class field types: `(owner_type, field_name) -> field_type` and `field_name -> Vec<(file_id, field_type)>`
+    let mut field_type_by_owner: HashMap<(String, String), String> = HashMap::new();
+    let mut field_types_by_name: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for (fid, owner, fname, fty) in &raw_field_types {
+        field_type_by_owner.insert((owner.clone(), fname.clone()), fty.clone());
+        field_types_by_name
+            .entry(fname.clone())
+            .or_default()
+            .push((*fid, fty.clone()));
+    }
+
+    let tsconfig = load_tsconfig_paths(repo_root);
+    let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
+
+    let mut file_by_id: HashMap<i64, &FileRecord> = HashMap::new();
+    let mut path_to_id: HashMap<String, i64> = HashMap::new();
+    let mut stem_to_ids: HashMap<String, Vec<i64>> = HashMap::new();
+    for f in &files {
+        file_by_id.insert(f.id, f);
+        path_to_id.insert(f.path.clone(), f.id);
+        let stem = Path::new(&f.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if !stem.is_empty() {
+            stem_to_ids.entry(stem).or_default().push(f.id);
+        }
+    }
+
+    // Symbol lookup indexes
+    let mut syms_by_file: HashMap<i64, Vec<&Symbol>> = HashMap::new();
+    let mut sym_by_file_qname: HashMap<(i64, String), &Symbol> = HashMap::new();
+    let mut syms_by_file_name: HashMap<(i64, String), Vec<&Symbol>> = HashMap::new();
+    let mut syms_by_name: HashMap<String, Vec<&Symbol>> = HashMap::new();
+    let mut syms_by_type_method: HashMap<(String, String), Vec<&Symbol>> = HashMap::new();
+
+    for s in &symbols {
+        syms_by_file.entry(s.file_id).or_default().push(s);
+        sym_by_file_qname.insert((s.file_id, s.qualified_name.clone()), s);
+        syms_by_file_name
+            .entry((s.file_id, s.name.clone()))
+            .or_default()
+            .push(s);
+        syms_by_name.entry(s.name.clone()).or_default().push(s);
+
+        // Index Type::method or Type.method from qualified_name
+        if let Some((owner, meth)) = s
+            .qualified_name
+            .rsplit_once("::")
+            .or_else(|| s.qualified_name.rsplit_once('.'))
+        {
+            let owner_short = owner
+                .rsplit("::")
+                .next()
+                .unwrap_or(owner)
+                .rsplit('.')
+                .next()
+                .unwrap_or(owner);
+            syms_by_type_method
+                .entry((owner_short.to_string(), meth.to_string()))
+                .or_default()
+                .push(s);
+        }
+    }
+
+    let mut edges: Vec<GraphEdge> = Vec::new();
+
+    // =========================================================================
+    // LAYER 1: Imports & Transitive Barrel Re-Exports (index.ts -> export * from ...)
+    // =========================================================================
+    // Pass 1a: Collect barrel re-export graph so `import { Foo } from '@nestjs/common'`
+    // resolves directly through `packages/common/index.ts` -> defining file + symbol!
+    let mut barrel_star: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut barrel_named: HashMap<(i64, String), (i64, String)> = HashMap::new();
+    for (file_id, raw_module, imported_name, alias, _line) in &raw_imports {
+        let Some(iname) = imported_name.as_deref() else {
+            continue;
+        };
+        if !iname.starts_with("__reexport__") {
+            continue;
+        }
+        let Some(src_file) = file_by_id.get(file_id) else {
+            continue;
+        };
+        let Some(dst_file_id) =
+            resolve_module_to_file(src_file, raw_module, &path_to_id, &stem_to_ids, &tsconfig)
+        else {
+            continue;
+        };
+        if dst_file_id == *file_id {
+            continue;
+        }
+        if iname == "__reexport__*" {
+            barrel_star.entry(*file_id).or_default().push(dst_file_id);
+        } else if let Some(orig) = iname.strip_prefix("__reexport__:") {
+            let exported_as = alias.as_deref().unwrap_or(orig);
+            barrel_named.insert(
+                (*file_id, exported_as.to_string()),
+                (dst_file_id, orig.to_string()),
+            );
+        }
+    }
+    let mut barrel_cache: HashMap<(i64, String), Option<(i64, i64)>> = HashMap::new();
+
+    // file_id -> set of imported dst_file_ids
+    let mut imported_files: HashMap<i64, HashSet<i64>> = HashMap::new();
+    // file_id -> local_name_or_alias -> (dst_file_id, original_imported_name_or_none_for_namespace)
+    let mut import_bindings: HashMap<i64, HashMap<String, (i64, Option<String>)>> = HashMap::new();
+
+    for (file_id, raw_module, imported_name, alias, line) in &raw_imports {
+        let Some(src_file) = file_by_id.get(file_id) else {
+            continue;
+        };
+        let Some(dst_file_id) =
+            resolve_module_to_file(src_file, raw_module, &path_to_id, &stem_to_ids, &tsconfig)
+        else {
+            continue;
+        };
+        if dst_file_id == *file_id {
+            continue;
+        }
+
+        let is_reexport = imported_name
+            .as_deref()
+            .map(|s| s.starts_with("__reexport__"))
+            .unwrap_or(false);
+        if is_reexport {
+            // Keep barrel-to-target file edge for PageRank without polluting import_bindings
+            edges.push(GraphEdge {
+                src_file_id: *file_id,
+                dst_file_id,
+                src_symbol_id: None,
+                dst_symbol_id: None,
+                kind: EdgeKind::Imports,
+                weight: 0.7,
+                line: Some(*line),
+                detail: raw_module.clone(),
+            });
+            continue;
+        }
+
+        imported_files
+            .entry(*file_id)
+            .or_default()
+            .insert(dst_file_id);
+
+        // Determine if this import links to a specific symbol in dst_file_id (or through barrel re-exports)
+        let effective_imported = imported_name.as_deref().or_else(|| {
+            // In Rust `use crate::store::GraphStore;`, the tail segment may be a symbol
+            if src_file.language == Language::Rust {
+                let tail = raw_module.rsplit("::").next()?;
+                if syms_by_file_name.contains_key(&(dst_file_id, tail.to_string())) {
+                    return Some(tail);
+                }
+            }
+            None
+        });
+
+        let (resolved_dst_fid, dst_sym_id) = if let Some(iname) = effective_imported {
+            if let Some((real_fid, real_sid)) = resolve_through_barrels(
+                dst_file_id,
+                iname,
+                &syms_by_file_name,
+                &barrel_star,
+                &barrel_named,
+                &mut barrel_cache,
+            ) {
+                imported_files.entry(*file_id).or_default().insert(real_fid);
+                (real_fid, Some(real_sid))
+            } else {
+                (dst_file_id, None)
+            }
+        } else {
+            (dst_file_id, None)
+        };
+
+        edges.push(GraphEdge {
+            src_file_id: *file_id,
+            dst_file_id: resolved_dst_fid,
+            src_symbol_id: None,
+            dst_symbol_id: dst_sym_id,
+            kind: EdgeKind::Imports,
+            weight: 1.0,
+            line: Some(*line),
+            detail: raw_module.clone(),
+        });
+
+        // If src_file is a test file importing non-test code, also emit TestOf
+        if src_file.is_test {
+            if let Some(dst_file) = file_by_id.get(&resolved_dst_fid) {
+                if !dst_file.is_test {
+                    edges.push(GraphEdge {
+                        src_file_id: *file_id,
+                        dst_file_id: resolved_dst_fid,
+                        src_symbol_id: None,
+                        dst_symbol_id: dst_sym_id,
+                        kind: EdgeKind::TestOf,
+                        weight: 0.9,
+                        line: Some(*line),
+                        detail: "test_import".to_string(),
+                    });
+                }
+            }
+        }
+
+        // Record local symbol/namespace binding for Layer 2 call resolution
+        let local_key: Option<String> = alias
+            .clone()
+            .or_else(|| effective_imported.map(|s| s.to_string()))
+            .or_else(|| {
+                // Namespace fallback: stem of module path
+                let norm = raw_module.replace("::", "/").replace('.', "/");
+                norm.rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            });
+        if let Some(k) = local_key {
+            import_bindings.entry(*file_id).or_default().insert(
+                k,
+                (resolved_dst_fid, effective_imported.map(|s| s.to_string())),
+            );
+        }
+    }
+
+    // =========================================================================
+    // LAYER 2: Scoped Call Resolution
+    // =========================================================================
+    for (file_id, caller_qname, receiver, callee_name, line) in &raw_calls {
+        let Some(src_file) = file_by_id.get(file_id) else {
+            continue;
+        };
+        let src_sym = sym_by_file_qname.get(&(*file_id, caller_qname.clone())).copied();
+        let src_sym_id = src_sym.map(|s| s.id);
+        let src_is_test = src_file.is_test || src_sym.map(|s| s.is_test).unwrap_or(false);
+        let file_imports = imported_files.get(file_id);
+        let file_imp_binds = import_bindings.get(file_id);
+        // Per-function scoped bindings first, falling back to module-level bindings in the same file
+        let fn_local_binds = raw_bindings.get(&(*file_id, caller_qname.clone()));
+        let mod_local_binds = raw_bindings.get(&(*file_id, "<module>".to_string()));
+
+        let mut resolved: Vec<(&Symbol, f64, &'static str)> = Vec::new();
+
+        if let Some(recv_raw) = receiver {
+            let recv = recv_raw
+                .trim()
+                .trim_start_matches("this.")
+                .trim_start_matches("self.");
+            let recv_tail = recv
+                .rsplit('.')
+                .next()
+                .unwrap_or(recv)
+                .rsplit("::")
+                .next()
+                .unwrap_or(recv);
+
+            // 2a: `self.method()` or `this.method()` -> enclosing class/struct in same file
+            if recv_raw == "self" || recv_raw == "this" || recv_raw == "Self" {
+                if let Some((owner, _)) = caller_qname
+                    .rsplit_once("::")
+                    .or_else(|| caller_qname.rsplit_once('.'))
+                {
+                    let candidate_qname_colon = format!("{}::{}", owner, callee_name);
+                    let candidate_qname_dot = format!("{}.{}", owner, callee_name);
+                    if let Some(dst) = sym_by_file_qname
+                        .get(&(*file_id, candidate_qname_colon))
+                        .or_else(|| sym_by_file_qname.get(&(*file_id, candidate_qname_dot)))
+                    {
+                        resolved.push((*dst, 0.96, "self_method"));
+                    }
+                }
+                if resolved.is_empty() {
+                    if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
+                        for dst in list {
+                            if Some(dst.id) != src_sym_id {
+                                resolved.push((*dst, 0.90, "same_file_self"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2b: Receiver is an imported module/namespace alias (e.g. `store.all_files()` or `parser::parse_file()`)
+            if resolved.is_empty() {
+                if let Some(binds) = file_imp_binds {
+                    if let Some((dst_fid, orig_name)) = binds.get(recv_tail) {
+                        if let Some(orig) = orig_name {
+                            // Imported type/class alias -> `Type::callee_name` inside dst_fid
+                            if let Some(list) =
+                                syms_by_type_method.get(&(orig.clone(), callee_name.clone()))
+                            {
+                                for dst in list.iter().filter(|s| s.file_id == *dst_fid) {
+                                    resolved.push((*dst, 0.98, "imported_type_method"));
+                                }
+                            }
+                        }
+                        if resolved.is_empty() {
+                            if let Some(list) =
+                                syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
+                            {
+                                for dst in list {
+                                    resolved.push((*dst, 0.96, "imported_ns_call"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2c: Receiver has a per-function local binding (`record -> RecordPayload`),
+            // OR a module-level binding, OR a struct/class field type (`self.store -> Store`,
+            // `request.item_record -> RecordPayload`), OR looks like an UpperCamelCase Type name
+            if resolved.is_empty() {
+                let caller_owner = caller_qname
+                    .rsplit_once("::")
+                    .or_else(|| caller_qname.rsplit_once('.'))
+                    .map(|(o, _)| o.to_string());
+
+                let inferred_type: Option<String> = fn_local_binds
+                    .and_then(|m| m.get(recv_tail).cloned())
+                    .or_else(|| mod_local_binds.and_then(|m| m.get(recv_tail).cloned()))
+                    .or_else(|| {
+                        // Enclosing struct field (`self.directory.publish_route()`)
+                        caller_owner
+                            .as_ref()
+                            .and_then(|o| field_type_by_owner.get(&(o.clone(), recv_tail.to_string())).cloned())
+                    })
+                    .or_else(|| {
+                        // Cross-struct field (`request.item_record.fields()`): prefer types defined in same/imported files,
+                        // or a unique field-type consensus across the repo
+                        let cands = field_types_by_name.get(recv_tail)?;
+                        let mut uniq_types: HashSet<&str> = HashSet::new();
+                        let mut scoped_types: HashSet<&str> = HashSet::new();
+                        for (fid, fty) in cands {
+                            uniq_types.insert(fty.as_str());
+                            if *fid == *file_id
+                                || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                            {
+                                scoped_types.insert(fty.as_str());
+                            }
+                        }
+                        if scoped_types.len() == 1 {
+                            return scoped_types.into_iter().next().map(|s| s.to_string());
+                        }
+                        if uniq_types.len() == 1 {
+                            return uniq_types.into_iter().next().map(|s| s.to_string());
+                        }
+                        None
+                    })
+                    .or_else(|| {
+                        if recv_tail
+                            .chars()
+                            .next()
+                            .map(|c| c.is_ascii_uppercase())
+                            .unwrap_or(false)
+                        {
+                            Some(recv_tail.to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                if let Some(type_name) = inferred_type {
+                    let clean_type = type_name
+                        .split('<')
+                        .next()
+                        .unwrap_or(&type_name)
+                        .trim_start_matches('&')
+                        .trim_start_matches("mut ")
+                        .trim()
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&type_name)
+                        .to_string();
+
+                    if let Some(list) =
+                        syms_by_type_method.get(&(clean_type.clone(), callee_name.clone()))
+                    {
+                        // Prefer methods in imported files or same file
+                        let scoped: Vec<&&Symbol> = list
+                            .iter()
+                            .filter(|s| {
+                                s.file_id == *file_id
+                                    || file_imports
+                                        .map(|imps| imps.contains(&s.file_id))
+                                        .unwrap_or(false)
+                            })
+                            .collect();
+                        if !scoped.is_empty() {
+                            for dst in scoped {
+                                resolved.push((*dst, 0.96, "typed_recv_scoped"));
+                            }
+                        } else {
+                            // Prefer production definitions over test/sample fixtures
+                            let prod_list: Vec<&&Symbol> = list
+                                .iter()
+                                .filter(|s| {
+                                    !s.is_test
+                                        && !file_by_id
+                                            .get(&s.file_id)
+                                            .map(|f| f.is_test)
+                                            .unwrap_or(false)
+                                })
+                                .collect();
+                            let chosen: &[&&Symbol] = if !prod_list.is_empty() {
+                                &prod_list
+                            } else {
+                                &[]
+                            };
+                            if !chosen.is_empty() && chosen.len() <= 3 {
+                                for dst in chosen {
+                                    resolved.push((**dst, 0.88, "typed_recv_global"));
+                                }
+                            } else if list.len() <= 3 {
+                                for dst in list {
+                                    resolved.push((*dst, 0.88, "typed_recv_global"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2d: Receiver is unknown, check if an imported file defines `callee_name`
+            if resolved.is_empty() {
+                if let Some(imps) = file_imports {
+                    let mut imp_hits: Vec<&Symbol> = Vec::new();
+                    for dst_fid in imps {
+                        if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
+                        {
+                            imp_hits.extend(list.iter().copied());
+                        }
+                    }
+                    if imp_hits.len() == 1 {
+                        resolved.push((imp_hits[0], 0.80, "imported_file_method"));
+                    } else if imp_hits.len() == 2 {
+                        for dst in imp_hits {
+                            resolved.push((dst, 0.65, "imported_file_method_multi"));
+                        }
+                    }
+                }
+            }
+        } else {
+            // Unqualified call `callee_name(...)`
+            // 1a: Explicit imported symbol binding
+            if let Some(binds) = file_imp_binds {
+                if let Some((dst_fid, orig_name)) = binds.get(callee_name) {
+                    let target_name = orig_name.as_deref().unwrap_or(callee_name);
+                    if let Some(list) =
+                        syms_by_file_name.get(&(*dst_fid, target_name.to_string()))
+                    {
+                        for dst in list {
+                            resolved.push((*dst, 1.0, "imported_symbol"));
+                        }
+                    }
+                }
+            }
+
+            // 1b: Same-file symbol
+            if resolved.is_empty() {
+                if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
+                    for dst in list {
+                        if Some(dst.id) != src_sym_id {
+                            resolved.push((*dst, 0.92, "same_file"));
+                        }
+                    }
+                }
+            }
+
+            // 1c: Wildcard/file-level imported symbol
+            if resolved.is_empty() {
+                if let Some(imps) = file_imports {
+                    let mut imp_hits: Vec<&Symbol> = Vec::new();
+                    for dst_fid in imps {
+                        if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
+                        {
+                            imp_hits.extend(list.iter().copied());
+                        }
+                    }
+                    if !imp_hits.is_empty() && imp_hits.len() <= 3 {
+                        for dst in imp_hits {
+                            resolved.push((dst, 0.85, "imported_file"));
+                        }
+                    }
+                }
+            }
+
+            // 1d: Cross-stack Tauri IPC bridge (`invoke("submit_item")` in TS/JS -> `src-tauri/.../lib.rs:submit_item`)
+            if resolved.is_empty()
+                && matches!(
+                    src_file.language,
+                    Language::TypeScript | Language::Tsx | Language::JavaScript
+                )
+            {
+                if let Some(all_hits) = syms_by_name.get(callee_name) {
+                    let tauri_hits: Vec<&Symbol> = all_hits
+                        .iter()
+                        .copied()
+                        .filter(|s| {
+                            s.file_path.contains("src-tauri")
+                                && s.kind == SymbolKind::Function
+                        })
+                        .collect();
+                    if !tauri_hits.is_empty() && tauri_hits.len() <= 2 {
+                        for dst in tauri_hits {
+                            resolved.push((dst, 0.95, "tauri_ipc"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Priority 5: Conservative global name fallback ONLY if unambiguous & not a noisy builtin.
+        // For receiver-qualified calls (`x.encode_canonical()`), ONLY allow a unique global match
+        // (never ambiguous multi-crate matches that create bogus cross-crate call paths!).
+        if resolved.is_empty()
+            && callee_name.len() >= 4
+            && !ignored_calls.contains(callee_name.as_str())
+        {
+            if let Some(all_hits) = syms_by_name.get(callee_name) {
+                let code_hits: Vec<&Symbol> = all_hits
+                    .iter()
+                    .copied()
+                    .filter(|s| s.kind != SymbolKind::Heading && Some(s.id) != src_sym_id)
+                    .collect();
+                let prod_hits: Vec<&Symbol> = code_hits
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        !s.is_test
+                            && !file_by_id
+                                .get(&s.file_id)
+                                .map(|f| f.is_test)
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                let effective_hits = if !prod_hits.is_empty() {
+                    prod_hits
+                } else {
+                    code_hits
+                };
+                if effective_hits.len() == 1 {
+                    resolved.push((effective_hits[0], 0.55, "unique_global"));
+                } else if receiver.is_none() && effective_hits.len() <= 3 {
+                    let exported: Vec<&Symbol> =
+                        effective_hits.iter().copied().filter(|s| s.exported).collect();
+                    let chosen = if !exported.is_empty() {
+                        exported
+                    } else {
+                        effective_hits
+                    };
+                    if chosen.len() <= 2 {
+                        for dst in chosen {
+                            resolved.push((dst, 0.35, "low_conf_global"));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (dst, weight, reason) in resolved {
+            if Some(dst.id) == src_sym_id {
+                continue;
+            }
+            edges.push(GraphEdge {
+                src_file_id: *file_id,
+                dst_file_id: dst.file_id,
+                src_symbol_id: src_sym_id,
+                dst_symbol_id: Some(dst.id),
+                kind: EdgeKind::Calls,
+                weight,
+                line: Some(*line),
+                detail: reason.to_string(),
+            });
+
+            if src_is_test {
+                let dst_is_test = dst.is_test
+                    || file_by_id
+                        .get(&dst.file_id)
+                        .map(|f| f.is_test)
+                        .unwrap_or(false);
+                if !dst_is_test {
+                    edges.push(GraphEdge {
+                        src_file_id: *file_id,
+                        dst_file_id: dst.file_id,
+                        src_symbol_id: src_sym_id,
+                        dst_symbol_id: Some(dst.id),
+                        kind: EdgeKind::TestOf,
+                        weight: 0.92,
+                        line: Some(*line),
+                        detail: "test_call".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // LAYER 3A: Inheritance / Trait Implementations
+    // =========================================================================
+    for (file_id, sym_qname, supertype_name) in &raw_supertypes {
+        let src_sym_id = sym_by_file_qname
+            .get(&(*file_id, sym_qname.clone()))
+            .map(|s| s.id);
+        let short_sup = supertype_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(supertype_name)
+            .rsplit('.')
+            .next()
+            .unwrap_or(supertype_name);
+        if let Some(targets) = syms_by_name.get(short_sup) {
+            let file_imps = imported_files.get(file_id);
+            let preferred: Vec<&Symbol> = targets
+                .iter()
+                .copied()
+                .filter(|s| {
+                    matches!(
+                        s.kind,
+                        SymbolKind::Class
+                            | SymbolKind::Struct
+                            | SymbolKind::Interface
+                            | SymbolKind::Trait
+                    ) && (s.file_id == *file_id
+                        || file_imps.map(|m| m.contains(&s.file_id)).unwrap_or(false))
+                })
+                .collect();
+            let chosen = if !preferred.is_empty() {
+                preferred
+            } else if targets.len() <= 2 {
+                targets.clone()
+            } else {
+                Vec::new()
+            };
+            for dst in chosen {
+                if Some(dst.id) == src_sym_id {
+                    continue;
+                }
+                edges.push(GraphEdge {
+                    src_file_id: *file_id,
+                    dst_file_id: dst.file_id,
+                    src_symbol_id: src_sym_id,
+                    dst_symbol_id: Some(dst.id),
+                    kind: EdgeKind::Inherits,
+                    weight: 0.90,
+                    line: None,
+                    detail: supertype_name.clone(),
+                });
+            }
+        }
+    }
+
+    // =========================================================================
+    // LAYER 3B: Shared API Routes / Event String Literals (Dynamic Coupling)
+    // =========================================================================
+    let mut literal_occ: HashMap<String, Vec<(i64, usize)>> = HashMap::new();
+    for (file_id, val, line) in &raw_literals {
+        // Never emit RouteLink edges involving test/sample/fixture files
+        if file_by_id.get(file_id).map(|f| f.is_test).unwrap_or(true) {
+            continue;
+        }
+        literal_occ
+            .entry(val.clone())
+            .or_default()
+            .push((*file_id, *line));
+    }
+    let mut seen_route_pairs: HashSet<(i64, i64)> = HashSet::new();
+    for (lit, occs) in &literal_occ {
+        // Unique prod files sharing this route/event string
+        let mut by_file: HashMap<i64, usize> = HashMap::new();
+        for &(fid, line) in occs {
+            by_file.entry(fid).or_insert(line);
+        }
+        if by_file.len() < 2 || by_file.len() > 12 {
+            continue;
+        }
+        let pairs: Vec<(i64, usize)> = by_file.into_iter().collect();
+        for i in 0..pairs.len() {
+            for j in (i + 1)..pairs.len() {
+                let (f1, l1) = pairs[i];
+                let (f2, l2) = pairs[j];
+                let pair_key = if f1 < f2 { (f1, f2) } else { (f2, f1) };
+                if !seen_route_pairs.insert(pair_key) {
+                    continue;
+                }
+                edges.push(GraphEdge {
+                    src_file_id: f1,
+                    dst_file_id: f2,
+                    src_symbol_id: None,
+                    dst_symbol_id: None,
+                    kind: EdgeKind::RouteLink,
+                    weight: 0.80,
+                    line: Some(l1),
+                    detail: lit.clone(),
+                });
+                edges.push(GraphEdge {
+                    src_file_id: f2,
+                    dst_file_id: f1,
+                    src_symbol_id: None,
+                    dst_symbol_id: None,
+                    kind: EdgeKind::RouteLink,
+                    weight: 0.80,
+                    line: Some(l2),
+                    detail: lit.clone(),
+                });
+            }
+        }
+    }
+
+    // =========================================================================
+    // LAYER 3C: Markdown Documentation Mentions
+    // =========================================================================
+    // Index unique/exported code symbols with length >= 6
+    let mut notable_syms: HashMap<String, Vec<&Symbol>> = HashMap::new();
+    for s in &symbols {
+        if s.kind != SymbolKind::Heading && s.name.len() >= 6 && s.exported {
+            notable_syms.entry(s.name.clone()).or_default().push(s);
+        }
+    }
+    for s in &symbols {
+        if s.kind != SymbolKind::Heading {
+            continue;
+        }
+        let text = format!("{} {}", s.name, s.doc);
+        let tokens: HashSet<&str> = text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| t.len() >= 6)
+            .collect();
+        for tok in tokens {
+            if let Some(targets) = notable_syms.get(tok) {
+                if targets.len() <= 2 {
+                    for dst in targets {
+                        edges.push(GraphEdge {
+                            src_file_id: s.file_id,
+                            dst_file_id: dst.file_id,
+                            src_symbol_id: Some(s.id),
+                            dst_symbol_id: Some(dst.id),
+                            kind: EdgeKind::DocMentions,
+                            weight: 0.50,
+                            line: Some(s.start_line),
+                            detail: tok.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // LAYER 3D: Git Co-Change Edges
+    // =========================================================================
+    for (p1, p2, weight) in cochange_pairs {
+        if let (Some(&f1), Some(&f2)) = (path_to_id.get(p1), path_to_id.get(p2)) {
+            if f1 == f2 {
+                continue;
+            }
+            edges.push(GraphEdge {
+                src_file_id: f1,
+                dst_file_id: f2,
+                src_symbol_id: None,
+                dst_symbol_id: None,
+                kind: EdgeKind::CoChange,
+                weight: *weight,
+                line: None,
+                detail: "git_cochange".to_string(),
+            });
+            edges.push(GraphEdge {
+                src_file_id: f2,
+                dst_file_id: f1,
+                src_symbol_id: None,
+                dst_symbol_id: None,
+                kind: EdgeKind::CoChange,
+                weight: *weight,
+                line: None,
+                detail: "git_cochange".to_string(),
+            });
+        }
+    }
+
+    // =========================================================================
+    // Deduplicate edges (keep highest weight per key)
+    // =========================================================================
+    let mut best: HashMap<(i64, i64, Option<i64>, Option<i64>, EdgeKind, Option<usize>), GraphEdge> =
+        HashMap::with_capacity(edges.len());
+    for e in edges {
+        let key = (
+            e.src_file_id,
+            e.dst_file_id,
+            e.src_symbol_id,
+            e.dst_symbol_id,
+            e.kind,
+            e.line,
+        );
+        match best.get(&key) {
+            Some(prev) if prev.weight >= e.weight => {}
+            _ => {
+                best.insert(key, e);
+            }
+        }
+    }
+
+    let _ = file_stem_path; // helper available for future module stem indexing
+    Ok(best.into_values().collect())
+}
+
+/// Follow TS/JS barrel re-exports (`export * from './...'`, `export { Foo as Bar } from './...'`)
+/// up to depth 6 using memoized BFS so cross-package imports link straight to defining symbols.
+fn resolve_through_barrels(
+    start_fid: i64,
+    sym_name: &str,
+    syms_by_file_name: &HashMap<(i64, String), Vec<&Symbol>>,
+    barrel_star: &HashMap<i64, Vec<i64>>,
+    barrel_named: &HashMap<(i64, String), (i64, String)>,
+    cache: &mut HashMap<(i64, String), Option<(i64, i64)>>,
+) -> Option<(i64, i64)> {
+    let cache_key = (start_fid, sym_name.to_string());
+    if let Some(&hit) = cache.get(&cache_key) {
+        return hit;
+    }
+
+    let mut visited: HashSet<(i64, String)> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(i64, String, usize)> =
+        std::collections::VecDeque::new();
+    visited.insert(cache_key.clone());
+    queue.push_back((start_fid, sym_name.to_string(), 0));
+
+    let mut found = None;
+    while let Some((fid, name, depth)) = queue.pop_front() {
+        if let Some(list) = syms_by_file_name.get(&(fid, name.clone())) {
+            if let Some(s) = list.first() {
+                found = Some((fid, s.id));
+                break;
+            }
+        }
+        if depth >= 6 {
+            continue;
+        }
+        if let Some((next_fid, orig_name)) = barrel_named.get(&(fid, name.clone())) {
+            let k = (*next_fid, orig_name.clone());
+            if visited.insert(k) {
+                queue.push_back((*next_fid, orig_name.clone(), depth + 1));
+            }
+        }
+        if let Some(star_targets) = barrel_star.get(&fid) {
+            for &next_fid in star_targets {
+                let k = (next_fid, name.clone());
+                if visited.insert(k) {
+                    queue.push_back((next_fid, name.clone(), depth + 1));
+                }
+            }
+        }
+    }
+
+    cache.insert(cache_key, found);
+    found
+}
