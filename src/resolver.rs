@@ -1007,7 +1007,7 @@ pub fn resolve_all_edges(
 
             // 2c: Receiver has a per-function local binding (`record -> RecordPayload`),
             // OR a module-level binding, OR a struct/class field type (`self.store -> Store`,
-            // `request.item_record -> RecordPayload`), OR looks like an UpperCamelCase Type name
+            // `request.payload -> RecordPayload`), OR looks like an UpperCamelCase Type name
             if resolved.is_empty() {
                 let caller_owner = caller_qname
                     .rsplit_once("::")
@@ -1018,13 +1018,13 @@ pub fn resolve_all_edges(
                     .and_then(|m| m.get(recv_tail).cloned())
                     .or_else(|| mod_local_binds.and_then(|m| m.get(recv_tail).cloned()))
                     .or_else(|| {
-                        // Enclosing struct field (`self.directory.publish_route()`)
+                        // Enclosing struct field (`self.store.publish()`)
                         caller_owner
                             .as_ref()
                             .and_then(|o| field_type_by_owner.get(&(o.clone(), recv_tail.to_string())).cloned())
                     })
                     .or_else(|| {
-                        // Cross-struct field (`request.item_record.fields()`): prefer types defined in same/imported files,
+                        // Cross-struct field (`request.payload.fields()`): prefer types defined in same/imported files,
                         // or a unique field-type consensus across the repo
                         let cands = field_types_by_name.get(recv_tail)?;
                         let mut uniq_types: HashSet<&str> = HashSet::new();

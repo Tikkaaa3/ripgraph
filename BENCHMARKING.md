@@ -31,7 +31,7 @@ Every benchmark repository is evaluated across **4 distinct engineering situatio
 2. **`sit2-conceptual` — Conceptual / Architectural Understanding:**
    Natural-language question spanning multiple subsystems (e.g., circular DI / lazy model refs / replay protection) without a single starting symbol. Tests hybrid FTS5 BM25 + PPR + Laya reranking and pointer-first `query` packing.
 3. **`sit3-hub` — High-Fan-In Hub Triage:**
-   Modifying a heavily called core primitive (`transaction.atomic`, `InstanceWrapper.getInstanceByContextId`, `ItemRecord::fields`). Tests hub truncation, production-first filtering, test compaction, and task-aware Laya reranking.
+   Modifying a heavily called core primitive (`transaction.atomic`, `InstanceWrapper.getInstanceByContextId`, or a core Rust struct accessor). Tests hub truncation, production-first filtering, test compaction, and task-aware Laya reranking.
 4. **`sit4-general` — Cross-Cutting Feature Design:**
    Multi-layer architectural implementation plan (e.g., global request/handler timeout across sync + async / HTTP + WS + RPC pipelines). Tests multi-file AST outlines (`slice --outline`), forward call chains (`impact --direction callees|both`), and batched `slice` range reads.
 
@@ -43,7 +43,7 @@ To avoid overfitting to one language or pretraining memorization, we maintain id
 
 - **Python (`django/django`):** Large real-world OOP/dynamic codebase (`2,943` `.py` files, `46K` symbols) — stress-tests inheritance (`self`/`super`), decorators, nested closures, module singletons, and heavy test directories.
 - **TypeScript (`nestjs/nest`):** Multi-package monorepo (`2,434` files, `21K` symbols) — stress-tests DI constructor properties, barrel re-exports, decorators, interfaces, and Jest specs.
-- **Rust + TypeScript (Private Multi-Language Workspace):** Private multi-language workspace (**0% pretraining memorization**) — stress-tests Rust macros, inline `#[cfg(test)]` modules, cross-stack Tauri IPC bridges, and zero-memorization discovery.
+- **Rust + TypeScript (Private Multi-Language Workspace):** Proprietary monorepo (**0% pretraining memorization**) — stress-tests Rust macros, inline `#[cfg(test)]` modules, cross-stack Tauri IPC bridges, and zero-memorization discovery.
 
 ---
 

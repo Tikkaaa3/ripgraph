@@ -1223,7 +1223,7 @@ fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
         return;
     }
     match (ctx.language, node.kind()) {
-        // Rust struct field: `pub item_record: RecordPayload`
+        // Rust struct field: `pub payload: RecordPayload`
         (Language::Rust, "field_declaration") => {
             if let (Some(n), Some(t)) = (
                 node.child_by_field_name("name"),
