@@ -59,3 +59,7 @@ ripgraph stats
 
 - `RIPGRAPH_LAYA_URL` — defaults to `http://127.0.0.1:8081`
 - `RIPGRAPH_CLEF_URL` — defaults to `http://127.0.0.1:8082`
+
+## Benchmarking
+
+See [BENCHMARKING.md](BENCHMARKING.md) for our 3-tier evaluation pyramid (Claude Haiku 4-way parallel inner loop, Inkling-2-Mini 64K local-model stress test, and Claude Opus release gate), 4-situation task taxonomy, and strict fairness/trace-audit guardrails.
