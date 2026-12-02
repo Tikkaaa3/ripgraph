@@ -1284,9 +1284,10 @@ impl CodeGraph {
         // 3. Hop-3 entry-point callers (compact 1-line chains when max_depth >= 3)
         let mut hop3_callers: Vec<ImpactCaller> = Vec::new();
         let mut hop3_sym_ids: HashSet<i64> = HashSet::new();
-        let mut hop3_seen: HashSet<(Option<i64>, i64, usize)> = HashSet::new();
+        let mut hop3_seen_pair: HashSet<(i64, i64)> = HashSet::new();
 
         if max_depth >= 3 {
+            let multi_h2 = hop2_callers.len() >= 3;
             for h2 in hop2_callers.iter().take(16) {
                 let Some(ref h2_sym) = h2.symbol else {
                     continue;
@@ -1323,8 +1324,18 @@ impl CodeGraph {
                     })
                     .collect();
 
-                let edge_cap = if prod_in_edges.len() > 35 { 3 } else { prod_in_edges.len() };
-                for &eidx in prod_in_edges.iter().take(edge_cap) {
+                // Diversify Hop-3 across Hop-2 callers (at most 3 distinct Hop-3 callers per Hop-2
+                // symbol when multiple Hop-2 chains exist) so one popular helper never hogs all slots.
+                let per_h2_cap = if multi_h2 || prod_in_edges.len() > 20 {
+                    3
+                } else {
+                    prod_in_edges.len()
+                };
+                let mut added_for_h2 = 0usize;
+                for &eidx in &prod_in_edges {
+                    if added_for_h2 >= per_h2_cap {
+                        break;
+                    }
                     let e = &self.edges[eidx];
                     let Some(h3_sid) = e.src_symbol_id else {
                         continue;
@@ -1333,9 +1344,10 @@ impl CodeGraph {
                         continue;
                     };
                     let line = e.line.unwrap_or(h3_sym.start_line);
-                    if !hop3_seen.insert((Some(h3_sid), h3_sym.file_id, line)) {
+                    if !hop3_seen_pair.insert((h3_sid, h2_sym.id)) {
                         continue;
                     }
+                    added_for_h2 += 1;
                     hop3_sym_ids.insert(h3_sid);
                     let w = (h2.edge_weight * e.weight * 0.75).clamp(0.1, 1.0);
                     let call_path = format!(
@@ -1666,12 +1678,59 @@ impl CodeGraph {
     }
 }
 
-/// Apply hub caps after optional System-1 reranking so the highest-relevance callers survive.
+/// Apply hub caps after optional System-1 reranking so the highest-relevance callers survive,
+/// with round-robin file diversity first (1 top prod caller per distinct file before repeating)
+/// and accurate production-only truncation counts so agents don't retry when all sites are in `<all_caller_files>`.
 pub fn apply_impact_caps(report: &mut ImpactReport, hop1_cap: usize, hop2_cap: usize) {
-    if report.hop1_callers.len() > hop1_cap {
-        report.hop1_truncated = report.hop1_callers.len() - hop1_cap;
-        report.hop1_callers.truncate(hop1_cap);
+    let test_paths: HashSet<&str> = report
+        .all_hop1_files
+        .iter()
+        .filter(|f| f.is_test)
+        .map(|f| f.file_path.as_str())
+        .collect();
+    let is_test_caller = |c: &ImpactCaller| -> bool {
+        c.symbol.as_ref().map(|s| s.is_test).unwrap_or(false)
+            || test_paths.contains(c.file_path.as_str())
+    };
+
+    // Round-robin production non-import callers by file first so every distinct prod caller file
+    // gets a Hop-1 snippet before any single file takes multiple slots.
+    let mut prod_first_pass = Vec::new();
+    let mut prod_rest = Vec::new();
+    let mut other = Vec::new();
+    let mut seen_prod_files: HashSet<String> = HashSet::new();
+    for c in std::mem::take(&mut report.hop1_callers) {
+        if !is_test_caller(&c) && matches!(c.edge_kind, EdgeKind::Calls | EdgeKind::Inherits) {
+            if seen_prod_files.insert(c.file_path.clone()) {
+                prod_first_pass.push(c);
+            } else {
+                prod_rest.push(c);
+            }
+        } else {
+            other.push(c);
+        }
     }
+    let mut ordered = prod_first_pass;
+    ordered.extend(prod_rest);
+    ordered.extend(other);
+
+    let total_before = ordered.len();
+    if ordered.len() > hop1_cap {
+        ordered.truncate(hop1_cap);
+    }
+    report.hop1_callers = ordered;
+
+    if report.prod_hop1_count > 0 {
+        let kept_prod = report
+            .hop1_callers
+            .iter()
+            .filter(|c| !is_test_caller(c) && matches!(c.edge_kind, EdgeKind::Calls | EdgeKind::Inherits))
+            .count();
+        report.hop1_truncated = report.prod_hop1_count.saturating_sub(kept_prod);
+    } else {
+        report.hop1_truncated = total_before.saturating_sub(report.hop1_callers.len());
+    }
+
     if report.hop2_callers.len() > hop2_cap {
         report.hop2_truncated = report.hop2_callers.len() - hop2_cap;
         report.hop2_callers.truncate(hop2_cap);
