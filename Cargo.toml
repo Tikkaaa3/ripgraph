@@ -1,0 +1,39 @@
+[package]
+name = "ripgraph"
+version = "0.5.0"
+edition = "2021"
+description = "Fast local AST + Git co-change + System-1 (Laya/Clef-Flash) reranked code graph and token-budget context packer for AI coding agents."
+license = "MIT"
+
+[[bin]]
+name = "ripgraph"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+rayon = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+# Tree-sitter core + language grammars (tree-sitter 0.24 / tree-sitter-language 0.1 ABI)
+tree-sitter = "0.24"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-java = "0.23"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
