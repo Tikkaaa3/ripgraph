@@ -710,6 +710,47 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     false,
                 ))
             }
+            "assignment" => {
+                // Capture module-level Python constants (`DEFAULT_DB_ALIAS = "default"`) and
+                // module singletons (`apps = Apps(...)`, `router = ConnectionRouter()`)
+                if !ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty() {
+                    return None;
+                }
+                let lhs = node.child_by_field_name("left")?;
+                if lhs.kind() != "identifier" {
+                    return None;
+                }
+                let name = ctx.text(lhs).trim();
+                if !is_ident(name) {
+                    return None;
+                }
+                let is_all_caps = name.len() >= 2
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    && name.chars().any(|c| c.is_ascii_uppercase());
+                let is_singleton_ctor = node
+                    .child_by_field_name("right")
+                    .and_then(|rhs| extract_py_ctor_type(rhs, ctx))
+                    .is_some();
+                if is_all_caps || is_singleton_ctor {
+                    return Some((
+                        make_sym(
+                            name,
+                            SymbolKind::Constant,
+                            start_line,
+                            end_line,
+                            !name.starts_with('_'),
+                            Vec::new(),
+                            node,
+                            ctx,
+                        ),
+                        false,
+                        false,
+                    ));
+                }
+                None
+            }
             _ => None,
         },
         Language::Go => match kind {
@@ -1220,7 +1261,60 @@ fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
                 ctx.field_types.push((owner, fname, fty));
             }
         }
+        // Python class attribute types (`self.resolver: URLResolver = ...`, `self.router = ConnectionRouter()`,
+        // or class-body typed fields `default_router: ConnectionRouter`)
+        (Language::Python, "assignment") => {
+            let Some(lhs) = node.child_by_field_name("left") else {
+                return;
+            };
+            let inferred_ty = node
+                .child_by_field_name("type")
+                .map(|t| clean_type_name(ctx.text(t)))
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    node.child_by_field_name("right")
+                        .and_then(|rhs| extract_py_ctor_type(rhs, ctx))
+                });
+            let Some(fty) = inferred_ty else {
+                return;
+            };
+            if lhs.kind() == "attribute" {
+                let txt = ctx.text(lhs).trim();
+                if let Some(attr) = txt.strip_prefix("self.") {
+                    if is_ident(attr) {
+                        ctx.field_types.push((owner, attr.to_string(), fty));
+                    }
+                }
+            } else if lhs.kind() == "identifier" && ctx.active_fn_stack.is_empty() {
+                let fname = ctx.text(lhs).trim();
+                if is_ident(fname) {
+                    ctx.field_types.push((owner, fname.to_string(), fty));
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
+    if val.kind() != "call" {
+        return None;
+    }
+    let func = val.child_by_field_name("function")?;
+    let raw = ctx.text(func).trim();
+    let tail = raw.rsplit('.').next().unwrap_or(raw).trim();
+    let clean = clean_type_name(tail);
+    if clean.len() >= 2
+        && clean
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_uppercase())
+            .unwrap_or(false)
+        && clean.chars().any(|c| c.is_ascii_lowercase())
+    {
+        Some(clean)
+    } else {
+        None
     }
 }
 
@@ -1296,8 +1390,8 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                 ctx.bind_local(&var, ty);
             }
         }
-        // Rust / Python / Go / Java / C# typed parameters (`svc: AuthService`)
-        (_, "parameter" | "typed_parameter") => {
+        // Rust / Python / Go / Java / C# typed parameters (`svc: AuthService`, `req: HttpRequest = None`)
+        (_, "parameter" | "typed_parameter" | "typed_default_parameter") => {
             if ctx.active_fn_stack.is_empty() {
                 return;
             }
@@ -1311,6 +1405,31 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                 let ty = clean_type_name(rhs.split('=').next().unwrap_or(rhs));
                 if is_ident(var) && !ty.is_empty() {
                     ctx.bind_local(var, ty);
+                }
+            }
+        }
+        // Python typed assignments & constructor bindings (`apps = Apps(...)`, `x: Foo = ...`, `q = Query(...)`)
+        (Language::Python, "assignment") => {
+            let Some(lhs) = node.child_by_field_name("left") else {
+                return;
+            };
+            if lhs.kind() != "identifier" {
+                return;
+            }
+            let var = ctx.text(lhs).trim();
+            if !is_ident(var) {
+                return;
+            }
+            if let Some(ty) = node.child_by_field_name("type") {
+                let t = clean_type_name(ctx.text(ty));
+                if !t.is_empty() {
+                    ctx.bind_local(var, t);
+                    return;
+                }
+            }
+            if let Some(rhs) = node.child_by_field_name("right") {
+                if let Some(t) = extract_py_ctor_type(rhs, ctx) {
+                    ctx.bind_local(var, t);
                 }
             }
         }
