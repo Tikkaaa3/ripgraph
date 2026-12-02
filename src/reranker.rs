@@ -272,7 +272,8 @@ pub fn rerank_query_candidates(
         if let Some(&prob) = scores.get(&key) {
             any_scored = true;
             let structural = candidates[idx].structural_score;
-            candidates[idx].relevance = (0.70 * prob + 0.30 * structural).clamp(0.0, 1.0);
+            // Gentle semantic tie-breaker on top of SQLite FTS5 body BM25 + PPR
+            candidates[idx].relevance = (0.35 * prob + 0.65 * structural).clamp(0.0, 1.0);
         }
     }
 
@@ -339,8 +340,83 @@ pub fn rerank_impact_callers(
         return "structural(auto-fit)".to_string();
     }
 
-    // Score top 8 production callers in a single batch (~2-4s on Laya CPU)
-    let limit = prod.len().min(8);
+    // Pre-rank ALL production callers lexically against `--task` tokens (path + symbol + signature)
+    // and diversify to <=2 callers per file at the top so alphabetical path ties (e.g. contrib/admin
+    // before db/models or core/handlers) NEVER crowd out task-relevant callers from Laya's candidate pool!
+    let task_tokens: Vec<String> = task
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| w.len() >= 3)
+        .filter(|w| {
+            !matches!(
+                *w,
+                "the" | "and" | "for" | "with" | "from" | "that" | "this" | "into" | "across"
+                    | "add" | "change" | "modify" | "check" | "checks" | "per" | "all"
+            )
+        })
+        .map(|s| s.to_string())
+        .collect();
+
+    if !task_tokens.is_empty() {
+        for c in &mut prod {
+            let path_l = c.file_path.to_ascii_lowercase();
+            let sym_l = c
+                .symbol
+                .as_ref()
+                .map(|s| format!("{} {}", s.qualified_name, s.signature).to_ascii_lowercase())
+                .unwrap_or_default();
+            let mut lex_hits = 0.0f64;
+            for tok in &task_tokens {
+                if path_l.contains(tok.as_str()) {
+                    lex_hits += 1.5;
+                } else if sym_l.contains(tok.as_str()) {
+                    lex_hits += 1.0;
+                }
+            }
+            // Also recognize common domain synonyms (e.g. "orm" -> models/query, "request" -> handlers/router)
+            if task_tokens.iter().any(|t| t == "orm")
+                && (path_l.contains("/models/") || path_l.contains("query"))
+            {
+                lex_hits += 1.5;
+            }
+            if task_tokens.iter().any(|t| t == "request" || t == "http")
+                && (path_l.contains("handler") || path_l.contains("router"))
+            {
+                lex_hits += 1.2;
+            }
+            if lex_hits > 0.0 {
+                c.relevance = (c.edge_weight + (lex_hits * 0.12).min(0.60)).min(1.60);
+            }
+        }
+        prod.sort_by(|a, b| {
+            b.relevance
+                .partial_cmp(&a.relevance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.edge_weight
+                        .partial_cmp(&a.edge_weight)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+    }
+
+    // Pick up to 12 diverse production callers (<=2 per file) to score with Laya in one batch
+    let mut chosen_indices: Vec<usize> = Vec::new();
+    let mut per_file_pick: HashMap<&str, usize> = HashMap::new();
+    for (idx, c) in prod.iter().enumerate() {
+        if chosen_indices.len() >= 12 {
+            break;
+        }
+        let cnt = per_file_pick.entry(c.file_path.as_str()).or_insert(0);
+        if *cnt >= 2 {
+            continue;
+        }
+        *cnt += 1;
+        chosen_indices.push(idx);
+    }
+
     let mut state = format!(
         "Change: {}\nTarget: {} ({}:L{})\nProduction callers:\n",
         truncate_chars(task, 240),
@@ -350,9 +426,9 @@ pub fn rerank_impact_callers(
     );
     let mut questions: Vec<(String, String)> = Vec::new();
 
-    for idx in 0..limit {
+    for (pos, &idx) in chosen_indices.iter().enumerate() {
         let c = &prod[idx];
-        let key = format!("c{}", idx);
+        let key = format!("c{}", pos);
         let sym_info = c
             .symbol
             .as_ref()
@@ -377,12 +453,12 @@ pub fn rerank_impact_callers(
 
     let used_name = if let Some(scores) = call_systemone_batch(&clf, &state, &questions) {
         let mut any = false;
-        for idx in 0..limit {
-            let key = format!("c{}", idx);
+        for (pos, &idx) in chosen_indices.iter().enumerate() {
+            let key = format!("c{}", pos);
             if let Some(&prob) = scores.get(&key) {
                 any = true;
-                let w = prod[idx].edge_weight;
-                prod[idx].relevance = (0.75 * prob + 0.25 * w).clamp(0.0, 1.0);
+                let base_rel = prod[idx].relevance.min(1.0);
+                prod[idx].relevance = (0.65 * prob + 0.35 * base_rel).clamp(0.0, 1.0);
             }
         }
         if any {
@@ -403,6 +479,11 @@ pub fn rerank_impact_callers(
     } else {
         "structural".to_string()
     };
+
+    // Normalize any lexical boost back into [0, 1] for clean display
+    for c in &mut prod {
+        c.relevance = c.relevance.clamp(0.0, 1.0);
+    }
 
     callers.extend(prod);
     callers.extend(tests);
