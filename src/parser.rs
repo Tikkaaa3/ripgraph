@@ -1,0 +1,1896 @@
+use crate::model::{Language, ParsedCall, ParsedFile, ParsedImport, ParsedSymbol, SymbolKind};
+use anyhow::Result;
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+use tree_sitter::{Node, Parser};
+
+pub fn detect_is_test(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase().replace('\\', "/");
+    lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.starts_with("__tests__/")
+        || lower.starts_with("integration/")
+        || lower.starts_with("e2e/")
+        || lower.starts_with("sample/")
+        || lower.starts_with("samples/")
+        || lower.starts_with("example/")
+        || lower.starts_with("examples/")
+        || lower.starts_with("fixtures/")
+        || lower.starts_with("__fixtures__/")
+        || lower.starts_with("benchmarks/")
+        || lower.contains("/test/")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+        || lower.contains("/integration/")
+        || lower.contains("/e2e/")
+        || lower.contains("/sample/")
+        || lower.contains("/samples/")
+        || lower.contains("/example/")
+        || lower.contains("/examples/")
+        || lower.contains("/fixtures/")
+        || lower.contains("/__fixtures__/")
+        || lower.contains("/benchmarks/")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains(".e2e-spec.")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_test.rs")
+        || lower.starts_with("test_")
+        || lower.contains("/test_")
+}
+
+pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<Option<ParsedFile>> {
+    let ext = abs_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let language = Language::from_extension(ext);
+    if language == Language::Unknown {
+        return Ok(None);
+    }
+
+    let bytes = fs::read(abs_path)?;
+    // Skip very large generated/minified files (>1.5 MB)
+    if bytes.len() > 1_500_000 {
+        return Ok(None);
+    }
+    let source = String::from_utf8_lossy(&bytes).into_owned();
+    let hash = blake3::hash(source.as_bytes()).to_hex().to_string();
+    let mtime = fs::metadata(abs_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let line_count = source.lines().count().max(1);
+    let is_test = detect_is_test(rel_path);
+
+    let _ = repo_root; // kept for future per-repo config hooks
+
+    if language == Language::Markdown {
+        return Ok(Some(parse_markdown(
+            rel_path, &source, hash, mtime, line_count, is_test,
+        )));
+    }
+
+    let mut parser = Parser::new();
+    let ts_lang = match language {
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::Go => tree_sitter_go::LANGUAGE.into(),
+        Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+        Language::Java => tree_sitter_java::LANGUAGE.into(),
+        Language::Markdown | Language::Unknown => return Ok(None),
+    };
+    parser.set_language(&ts_lang)?;
+
+    let tree = match parser.parse(&source, None) {
+        Some(t) => t,
+        None => return Ok(None),
+    };
+
+    let mut ctx = ExtractCtx {
+        source: &source,
+        lines: source.lines().collect(),
+        language,
+        file_is_test: is_test,
+        in_test_depth: 0,
+        symbols: Vec::new(),
+        imports: Vec::new(),
+        calls: Vec::new(),
+        local_bindings: Vec::new(),
+        field_types: Vec::new(),
+        literals: Vec::new(),
+        scope_stack: Vec::new(),
+        active_fn_stack: Vec::new(),
+    };
+
+    walk_node(tree.root_node(), &mut ctx);
+
+    Ok(Some(ParsedFile {
+        rel_path: rel_path.to_string(),
+        language,
+        hash,
+        mtime,
+        line_count,
+        is_test,
+        symbols: ctx.symbols,
+        imports: ctx.imports,
+        calls: ctx.calls,
+        local_bindings: ctx.local_bindings,
+        field_types: ctx.field_types,
+        literals: ctx.literals,
+    }))
+}
+
+fn parse_markdown(
+    rel_path: &str,
+    source: &str,
+    hash: String,
+    mtime: i64,
+    line_count: usize,
+    is_test: bool,
+) -> ParsedFile {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut headings: Vec<(usize, String, String)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|c| *c == '#').count();
+            if (1..=4).contains(&level) {
+                let title = trimmed[level..].trim().to_string();
+                if !title.is_empty() {
+                    headings.push((idx + 1, title, trimmed.to_string()));
+                }
+            }
+        }
+    }
+
+    let mut symbols = Vec::new();
+    for i in 0..headings.len() {
+        let (start_line, ref title, ref sig) = headings[i];
+        let end_line = if i + 1 < headings.len() {
+            headings[i + 1].0.saturating_sub(1).max(start_line)
+        } else {
+            line_count
+        };
+        let doc = lines
+            .get(start_line..end_line.min(start_line + 3))
+            .map(|sl| sl.join(" ").trim().to_string())
+            .unwrap_or_default();
+        let body_md = lines
+            .get(start_line..end_line.min(start_line + 25))
+            .map(|sl| sl.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        symbols.push(ParsedSymbol {
+            name: title.clone(),
+            qualified_name: title.clone(),
+            kind: SymbolKind::Heading,
+            start_line,
+            end_line,
+            signature: sig.clone(),
+            doc: truncate_str(&doc, 220),
+            body_snippet: truncate_str(&body_md, 900),
+            exported: true,
+            is_test,
+            supertypes: Vec::new(),
+        });
+    }
+
+    ParsedFile {
+        rel_path: rel_path.to_string(),
+        language: Language::Markdown,
+        hash,
+        mtime,
+        line_count,
+        is_test,
+        symbols,
+        imports: Vec::new(),
+        calls: Vec::new(),
+        local_bindings: Vec::new(),
+        field_types: Vec::new(),
+        literals: Vec::new(),
+    }
+}
+
+struct ExtractCtx<'a> {
+    source: &'a str,
+    lines: Vec<&'a str>,
+    language: Language,
+    file_is_test: bool,
+    in_test_depth: usize,
+    symbols: Vec<ParsedSymbol>,
+    imports: Vec<ParsedImport>,
+    calls: Vec<ParsedCall>,
+    local_bindings: Vec<(String, String, String)>,
+    field_types: Vec<(String, String, String)>,
+    literals: Vec<(String, usize)>,
+    scope_stack: Vec<String>,
+    active_fn_stack: Vec<String>,
+}
+
+impl<'a> ExtractCtx<'a> {
+    fn text(&self, node: Node) -> &'a str {
+        node.utf8_text(self.source.as_bytes()).unwrap_or("")
+    }
+
+    fn current_caller(&self) -> String {
+        self.active_fn_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "<module>".to_string())
+    }
+
+    fn bind_local(&mut self, var: &str, ty: String) {
+        if is_ident(var) && !ty.is_empty() {
+            self.local_bindings
+                .push((self.current_caller(), var.to_string(), ty));
+        }
+    }
+
+    fn qualify(&self, name: &str) -> String {
+        if self.scope_stack.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{}", self.scope_stack.join("::"), name)
+        }
+    }
+
+    fn doc_above(&self, start_line: usize) -> String {
+        if start_line <= 1 {
+            return String::new();
+        }
+        let mut docs = Vec::new();
+        let mut idx = start_line - 2; // 0-based line above start_line
+        for _ in 0..4 {
+            let line = self.lines.get(idx).copied().unwrap_or("").trim();
+            if line.starts_with("///")
+                || line.starts_with("//")
+                || line.starts_with('*')
+                || line.starts_with("/**")
+                || line.starts_with("*/")
+                || line.starts_with('#')
+            {
+                let cleaned = line
+                    .trim_start_matches("///")
+                    .trim_start_matches("//")
+                    .trim_start_matches("/**")
+                    .trim_end_matches("*/")
+                    .trim_start_matches('*')
+                    .trim_start_matches('#')
+                    .trim();
+                if !cleaned.is_empty() {
+                    docs.push(cleaned.to_string());
+                }
+            } else {
+                break;
+            }
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
+        }
+        docs.reverse();
+        truncate_str(&docs.join(" "), 220)
+    }
+
+    fn extract_signature(&self, node: Node) -> String {
+        let raw = self.text(node);
+        // Take everything up to the first opening brace `{` or colon+newline (Python)
+        let mut sig = String::new();
+        for ch in raw.chars() {
+            if ch == '{' {
+                break;
+            }
+            sig.push(ch);
+            if sig.len() > 200 {
+                break;
+            }
+        }
+        if self.language == Language::Python {
+            if let Some(first_line) = raw.lines().next() {
+                sig = first_line.trim_end_matches(':').to_string();
+            }
+        }
+        let collapsed: Vec<&str> = sig.split_whitespace().collect();
+        truncate_str(&collapsed.join(" "), 180)
+    }
+}
+
+fn walk_node(node: Node, ctx: &mut ExtractCtx) {
+    let kind = node.kind();
+
+    // 1. Capture route / event string literals (prod code only, never import/export specifiers)
+    if !ctx.file_is_test
+        && ctx.in_test_depth == 0
+        && matches!(
+            kind,
+            "string" | "string_literal" | "string_fragment" | "interpreted_string_literal"
+        )
+        && !is_inside_import_or_export(node)
+    {
+        let raw = ctx.text(node).trim_matches(|c| c == '"' || c == '\'' || c == '`');
+        if is_interesting_literal(raw) {
+            ctx.literals
+                .push((raw.to_string(), node.start_position().row + 1));
+        }
+    }
+
+    // 2. Capture imports
+    match (ctx.language, kind) {
+        (Language::TypeScript | Language::Tsx | Language::JavaScript, "import_statement" | "export_statement") => {
+            extract_js_import(node, ctx);
+        }
+        (Language::Python, "import_statement" | "import_from_statement") => {
+            extract_py_import(node, ctx);
+        }
+        (Language::Rust, "use_declaration") => {
+            extract_rust_use(node, ctx);
+        }
+        (Language::Rust, "mod_item") => {
+            // `mod foo;` / `pub mod foo;` declares an external module file (`foo.rs` or `foo/mod.rs`)
+            if node.child_by_field_name("body").is_none() {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let mod_name = ctx.text(name_node).trim().to_string();
+                    if !mod_name.is_empty() {
+                        ctx.imports.push(ParsedImport {
+                            raw_module: mod_name.clone(),
+                            imported_name: None,
+                            alias: Some(mod_name),
+                            line: node.start_position().row + 1,
+                        });
+                    }
+                }
+            }
+        }
+        (Language::Go, "import_spec") => {
+            extract_go_import(node, ctx);
+        }
+        (Language::CSharp, "using_directive") => {
+            let txt = ctx.text(node).trim();
+            let module = txt
+                .trim_start_matches("using")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            if !module.is_empty() {
+                ctx.imports.push(ParsedImport {
+                    raw_module: module.to_string(),
+                    imported_name: None,
+                    alias: None,
+                    line: node.start_position().row + 1,
+                });
+            }
+        }
+        (Language::Java, "import_declaration") => {
+            let txt = ctx.text(node).trim();
+            let module = txt
+                .trim_start_matches("import")
+                .trim()
+                .trim_start_matches("static")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            if !module.is_empty() {
+                let short = module.rsplit('.').next().map(|s| s.to_string());
+                ctx.imports.push(ParsedImport {
+                    raw_module: module.to_string(),
+                    imported_name: short,
+                    alias: None,
+                    line: node.start_position().row + 1,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    // 3. Capture local type / constructor bindings & struct/class field types
+    extract_local_binding(node, ctx);
+    extract_field_type(node, ctx);
+
+    // 4. Capture calls (including Rust macro token-tree calls like `assert!(Foo::bar(...))`)
+    extract_call(node, ctx);
+    if ctx.language == Language::Rust && kind == "macro_invocation" {
+        extract_rust_macro_calls(node, ctx);
+    }
+
+    // 5. Track Rust inline `#[cfg(test)] mod tests { ... }` blocks so unit tests inside `src/*.rs`
+    //    are accurately marked `is_test = true` and never pollute production blast-radius metrics.
+    let mut entered_test_mod = false;
+    if ctx.language == Language::Rust
+        && kind == "mod_item"
+        && node.child_by_field_name("body").is_some()
+        && has_rust_cfg_test_attr(node, ctx)
+    {
+        ctx.in_test_depth += 1;
+        entered_test_mod = true;
+    }
+
+    // 6. Capture symbols and manage lexical scopes
+    let mut pushed_scope = false;
+    let mut pushed_fn = false;
+
+    if let Some((sym, enters_scope, is_callable)) = extract_symbol(node, ctx) {
+        let qname = sym.qualified_name.clone();
+        let name = sym.name.clone();
+        ctx.symbols.push(sym);
+        if enters_scope {
+            ctx.scope_stack.push(name);
+            pushed_scope = true;
+        }
+        if is_callable {
+            ctx.active_fn_stack.push(qname);
+            pushed_fn = true;
+        }
+    } else if ctx.language == Language::Rust && kind == "impl_item" {
+        if let Some(ty) = node.child_by_field_name("type") {
+            let ty_name = clean_type_name(ctx.text(ty));
+            if !ty_name.is_empty() {
+                ctx.scope_stack.push(ty_name);
+                pushed_scope = true;
+            }
+        }
+    } else if matches!(
+        ctx.language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript
+    ) && kind == "variable_declarator"
+        && ctx.active_fn_stack.is_empty()
+    {
+        // Push object-literal namespace (`const api = { submitItem: (...) => ... }`)
+        if let (Some(name_node), Some(val_node)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("value"),
+        ) {
+            if val_node.kind() == "object" {
+                let obj_name = ctx.text(name_node).trim();
+                if is_ident(obj_name) {
+                    ctx.scope_stack.push(obj_name.to_string());
+                    pushed_scope = true;
+                }
+            }
+        }
+    } else if ctx.file_is_test
+        && matches!(
+            ctx.language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript
+        )
+        && kind == "call_expression"
+    {
+        // Jest/Vitest/Mocha test blocks (`describe('Suite', () => ...)`, `it('works', () => ...)`)
+        if let Some((is_suite, label, emit_sym)) = extract_js_test_block(node, ctx) {
+            if is_suite {
+                ctx.scope_stack.push(label);
+                pushed_scope = true;
+            } else {
+                let qname = ctx.qualify(&label);
+                if emit_sym {
+                    let start_line = node.start_position().row + 1;
+                    let end_line = node.end_position().row + 1;
+                    ctx.symbols.push(make_sym(
+                        &label,
+                        SymbolKind::Function,
+                        start_line,
+                        end_line,
+                        false,
+                        Vec::new(),
+                        node,
+                        ctx,
+                    ));
+                }
+                ctx.active_fn_stack.push(qname);
+                pushed_fn = true;
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_node(child, ctx);
+    }
+
+    if pushed_fn {
+        ctx.active_fn_stack.pop();
+    }
+    if pushed_scope {
+        ctx.scope_stack.pop();
+    }
+    if entered_test_mod {
+        ctx.in_test_depth = ctx.in_test_depth.saturating_sub(1);
+    }
+}
+
+fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, bool)> {
+    let kind = node.kind();
+    let start_line = node.start_position().row + 1;
+    let end_line = node.end_position().row + 1;
+    let parent_is_export = node
+        .parent()
+        .map(|p| p.kind() == "export_statement")
+        .unwrap_or(false);
+
+    match ctx.language {
+        Language::Rust => {
+            let exported = ctx.text(node).trim_start().starts_with("pub");
+            match kind {
+                "function_item" => {
+                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let sym_kind = if ctx.scope_stack.is_empty() {
+                        SymbolKind::Function
+                    } else {
+                        SymbolKind::Method
+                    };
+                    Some((
+                        make_sym(name, sym_kind, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        true,
+                    ))
+                }
+                "struct_item" => {
+                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    Some((
+                        make_sym(name, SymbolKind::Struct, start_line, end_line, exported, Vec::new(), node, ctx),
+                        true,
+                        false,
+                    ))
+                }
+                "enum_item" => {
+                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    Some((
+                        make_sym(name, SymbolKind::Enum, start_line, end_line, exported, Vec::new(), node, ctx),
+                        true,
+                        false,
+                    ))
+                }
+                "trait_item" => {
+                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    Some((
+                        make_sym(name, SymbolKind::Trait, start_line, end_line, exported, Vec::new(), node, ctx),
+                        true,
+                        false,
+                    ))
+                }
+                "type_item" => {
+                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    Some((
+                        make_sym(name, SymbolKind::TypeAlias, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        false,
+                    ))
+                }
+                "const_item" | "static_item" => {
+                    if !ctx.active_fn_stack.is_empty() {
+                        return None;
+                    }
+                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    Some((
+                        make_sym(name, SymbolKind::Constant, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        false,
+                    ))
+                }
+                _ => None,
+            }
+        }
+        Language::TypeScript | Language::Tsx | Language::JavaScript => match kind {
+            "function_declaration" | "generator_function_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                Some((
+                    make_sym(name, SymbolKind::Function, start_line, end_line, parent_is_export, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            "method_definition" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                Some((
+                    make_sym(name, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            "class_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let supertypes = extract_js_supertypes(node, ctx);
+                Some((
+                    make_sym(name, SymbolKind::Class, start_line, end_line, parent_is_export, supertypes, node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "interface_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                Some((
+                    make_sym(name, SymbolKind::Interface, start_line, end_line, parent_is_export, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "type_alias_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                Some((
+                    make_sym(name, SymbolKind::TypeAlias, start_line, end_line, parent_is_export, Vec::new(), node, ctx),
+                    false,
+                    false,
+                ))
+            }
+            "enum_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                Some((
+                    make_sym(name, SymbolKind::Enum, start_line, end_line, parent_is_export, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "variable_declarator" => {
+                // Capture top-level arrow functions (`export const foo = (...) => ...`)
+                // and exported constants (`export const STATIC_CONTEXT = ...`)
+                if !ctx.active_fn_stack.is_empty() {
+                    return None;
+                }
+                let val = node.child_by_field_name("value")?;
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                if !is_ident(name) {
+                    return None;
+                }
+                let exported = node
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|gp| gp.kind() == "export_statement")
+                    .unwrap_or(false);
+                if matches!(val.kind(), "arrow_function" | "function_expression") {
+                    return Some((
+                        make_sym(name, SymbolKind::Function, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        true,
+                    ));
+                }
+                if exported {
+                    let enters_obj = val.kind() == "object";
+                    return Some((
+                        make_sym(name, SymbolKind::Constant, start_line, end_line, true, Vec::new(), node, ctx),
+                        enters_obj,
+                        false,
+                    ));
+                }
+                None
+            }
+            "pair" => {
+                // Capture object-literal methods/arrows (`api = { submitItem: (idx) => invoke(...) }`)
+                if ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty() {
+                    return None;
+                }
+                let val = node.child_by_field_name("value")?;
+                if matches!(val.kind(), "arrow_function" | "function_expression") {
+                    let key = node.child_by_field_name("key").map(|n| ctx.text(n))?.trim();
+                    if is_ident(key) {
+                        return Some((
+                            make_sym(key, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx),
+                            false,
+                            true,
+                        ));
+                    }
+                }
+                None
+            }
+            _ => None,
+        },
+        Language::Python => match kind {
+            "function_definition" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let sym_kind = if ctx.scope_stack.is_empty() {
+                    SymbolKind::Function
+                } else {
+                    SymbolKind::Method
+                };
+                let exported = !name.starts_with('_');
+                Some((
+                    make_sym(name, sym_kind, start_line, end_line, exported, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            "class_definition" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let mut supertypes = Vec::new();
+                if let Some(sup) = node.child_by_field_name("superclasses") {
+                    for part in ctx.text(sup).trim_matches(|c| c == '(' || c == ')').split(',') {
+                        let c = clean_type_name(part);
+                        if !c.is_empty() {
+                            supertypes.push(c);
+                        }
+                    }
+                }
+                Some((
+                    make_sym(name, SymbolKind::Class, start_line, end_line, !name.starts_with('_'), supertypes, node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            _ => None,
+        },
+        Language::Go => match kind {
+            "function_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                Some((
+                    make_sym(name, SymbolKind::Function, start_line, end_line, exported, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            "method_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                Some((
+                    make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            "type_spec" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                let ty_kind = node
+                    .child_by_field_name("type")
+                    .map(|t| match t.kind() {
+                        "struct_type" => SymbolKind::Struct,
+                        "interface_type" => SymbolKind::Interface,
+                        _ => SymbolKind::TypeAlias,
+                    })
+                    .unwrap_or(SymbolKind::TypeAlias);
+                Some((
+                    make_sym(name, ty_kind, start_line, end_line, exported, Vec::new(), node, ctx),
+                    false,
+                    false,
+                ))
+            }
+            _ => None,
+        },
+        Language::CSharp | Language::Java => match kind {
+            "class_declaration" | "record_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let exported = ctx.text(node).trim_start().contains("public");
+                Some((
+                    make_sym(name, SymbolKind::Class, start_line, end_line, exported, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "struct_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let exported = ctx.text(node).trim_start().contains("public");
+                Some((
+                    make_sym(name, SymbolKind::Struct, start_line, end_line, exported, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "interface_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let exported = ctx.text(node).trim_start().contains("public");
+                Some((
+                    make_sym(name, SymbolKind::Interface, start_line, end_line, exported, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "enum_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let exported = ctx.text(node).trim_start().contains("public");
+                Some((
+                    make_sym(name, SymbolKind::Enum, start_line, end_line, exported, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "method_declaration" | "constructor_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let exported = ctx.text(node).trim_start().contains("public");
+                Some((
+                    make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            _ => None,
+        },
+        Language::Markdown | Language::Unknown => None,
+    }
+}
+
+fn has_rust_cfg_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" {
+            let txt = ctx.text(sib).replace(' ', "");
+            if txt.contains("cfg(test)") {
+                return true;
+            }
+            prev = sib.prev_sibling();
+        } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
+            prev = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn has_rust_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
+    if ctx.language != Language::Rust {
+        return false;
+    }
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" {
+            let txt = ctx.text(sib).replace(' ', "");
+            if txt == "#[test]" || txt.contains("::test]") || txt.contains("rstest") || txt.contains("cfg(test)") {
+                return true;
+            }
+            prev = sib.prev_sibling();
+        } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
+            prev = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn extract_body_snippet(
+    node: Node,
+    kind: SymbolKind,
+    start_line: usize,
+    end_line: usize,
+    is_test: bool,
+    ctx: &ExtractCtx,
+) -> String {
+    let raw = ctx.text(node);
+    if raw.is_empty() {
+        return String::new();
+    }
+    let line_span = end_line.saturating_sub(start_line) + 1;
+    let is_large_container = matches!(
+        kind,
+        SymbolKind::Class | SymbolKind::Interface | SymbolKind::Trait
+    ) && line_span > 45;
+    let max_chars = if is_test {
+        320
+    } else if is_large_container {
+        // Only index class header + field declarations so we don't duplicate method bodies
+        600
+    } else {
+        1800
+    };
+    let collapsed: String = raw
+        .split_whitespace()
+        .take(360)
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_str(&collapsed, max_chars)
+}
+
+fn make_sym(
+    name: &str,
+    kind: SymbolKind,
+    start_line: usize,
+    end_line: usize,
+    exported: bool,
+    supertypes: Vec<String>,
+    node: Node,
+    ctx: &ExtractCtx,
+) -> ParsedSymbol {
+    let sym_is_test = ctx.file_is_test || ctx.in_test_depth > 0 || has_rust_test_attr(node, ctx);
+    let body_snippet = extract_body_snippet(node, kind, start_line, end_line, sym_is_test, ctx);
+    ParsedSymbol {
+        name: name.to_string(),
+        qualified_name: ctx.qualify(name),
+        kind,
+        start_line,
+        end_line,
+        signature: ctx.extract_signature(node),
+        doc: ctx.doc_above(start_line),
+        body_snippet,
+        exported,
+        is_test: sym_is_test,
+        supertypes,
+    }
+}
+
+fn extract_js_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if ch.kind() == "class_heritage" {
+            for word in ctx
+                .text(ch)
+                .replace("extends", " ")
+                .replace("implements", " ")
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+            {
+                if !word.is_empty() && word.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                    out.push(word.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
+    let line = node.start_position().row + 1;
+    let source_node = match node.child_by_field_name("source") {
+        Some(n) => n,
+        None => return,
+    };
+    let raw_module = ctx
+        .text(source_node)
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .to_string();
+    if raw_module.is_empty() {
+        return;
+    }
+
+    let is_reexport = node.kind() == "export_statement";
+    let txt = ctx.text(node);
+    let mut found_specific = false;
+
+    // Parse `{ Foo, Bar as Baz }` specifiers
+    if let (Some(l), Some(r)) = (txt.find('{'), txt.find('}')) {
+        if r > l {
+            for part in txt[l + 1..r].split(',') {
+                let p = part.trim().trim_start_matches("type ").trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let mut split = p.split_whitespace();
+                let orig = split.next().unwrap_or("");
+                let alias = if split.next() == Some("as") {
+                    split.next().map(|s| s.to_string())
+                } else {
+                    None
+                };
+                if !orig.is_empty() {
+                    let imp_name = if is_reexport {
+                        format!("__reexport__:{}", orig)
+                    } else {
+                        orig.to_string()
+                    };
+                    ctx.imports.push(ParsedImport {
+                        raw_module: raw_module.clone(),
+                        imported_name: Some(imp_name),
+                        alias,
+                        line,
+                    });
+                    found_specific = true;
+                }
+            }
+        }
+    }
+
+    // Parse default / namespace / wildcard import or re-export
+    if let Some(from_idx) = txt.find(" from ") {
+        let head = txt[..from_idx]
+            .trim_start_matches("import")
+            .trim_start_matches("export")
+            .trim()
+            .trim_start_matches("type ")
+            .trim();
+        if let Some(as_idx) = head.find("* as ") {
+            let alias = head[as_idx + 5..].trim().trim_end_matches(',').trim();
+            if !alias.is_empty() {
+                ctx.imports.push(ParsedImport {
+                    raw_module: raw_module.clone(),
+                    imported_name: Some(if is_reexport {
+                        "__reexport__*".to_string()
+                    } else {
+                        "*".to_string()
+                    }),
+                    alias: Some(alias.to_string()),
+                    line,
+                });
+                found_specific = true;
+            }
+        } else if is_reexport && head == "*" {
+            ctx.imports.push(ParsedImport {
+                raw_module: raw_module.clone(),
+                imported_name: Some("__reexport__*".to_string()),
+                alias: None,
+                line,
+            });
+            found_specific = true;
+        } else if !head.starts_with('{') && !head.is_empty() {
+            let def_name = head.split(',').next().unwrap_or("").trim();
+            if !def_name.is_empty()
+                && def_name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            {
+                ctx.imports.push(ParsedImport {
+                    raw_module: raw_module.clone(),
+                    imported_name: Some("default".to_string()),
+                    alias: Some(def_name.to_string()),
+                    line,
+                });
+                found_specific = true;
+            }
+        }
+    }
+
+    if !found_specific {
+        ctx.imports.push(ParsedImport {
+            raw_module,
+            imported_name: if is_reexport {
+                Some("__reexport__*".to_string())
+            } else {
+                None
+            },
+            alias: None,
+            line,
+        });
+    }
+}
+
+fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
+    let line = node.start_position().row + 1;
+    let txt = ctx.text(node).trim();
+    if let Some(rest) = txt.strip_prefix("from ") {
+        if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
+            let raw_module = mod_part.trim().to_string();
+            for item in imp_part.trim_matches(|c| c == '(' || c == ')').split(',') {
+                let p = item.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let mut sp = p.split_whitespace();
+                let name = sp.next().unwrap_or("");
+                let alias = if sp.next() == Some("as") {
+                    sp.next().map(|s| s.to_string())
+                } else {
+                    None
+                };
+                if !name.is_empty() {
+                    ctx.imports.push(ParsedImport {
+                        raw_module: raw_module.clone(),
+                        imported_name: Some(name.to_string()),
+                        alias,
+                        line,
+                    });
+                }
+            }
+        }
+    } else if let Some(rest) = txt.strip_prefix("import ") {
+        for item in rest.split(',') {
+            let mut sp = item.trim().split_whitespace();
+            let module = sp.next().unwrap_or("");
+            let alias = if sp.next() == Some("as") {
+                sp.next().map(|s| s.to_string())
+            } else {
+                None
+            };
+            if !module.is_empty() {
+                ctx.imports.push(ParsedImport {
+                    raw_module: module.to_string(),
+                    imported_name: None,
+                    alias,
+                    line,
+                });
+            }
+        }
+    }
+}
+
+fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
+    let line = node.start_position().row + 1;
+    let txt = ctx
+        .text(node)
+        .trim()
+        .trim_start_matches("pub")
+        .trim()
+        .trim_start_matches("use")
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if txt.is_empty() {
+        return;
+    }
+
+    if let (Some(l), Some(r)) = (txt.find('{'), txt.rfind('}')) {
+        let prefix = txt[..l].trim().trim_end_matches("::");
+        for item in txt[l + 1..r].split(',') {
+            let p = item.trim();
+            if p.is_empty() || p == "self" {
+                continue;
+            }
+            let (name, alias) = if let Some((a, b)) = p.split_once(" as ") {
+                (a.trim(), Some(b.trim().to_string()))
+            } else {
+                (p, None)
+            };
+            ctx.imports.push(ParsedImport {
+                raw_module: prefix.to_string(),
+                imported_name: Some(name.to_string()),
+                alias,
+                line,
+            });
+        }
+    } else {
+        let (path_part, alias) = if let Some((a, b)) = txt.split_once(" as ") {
+            (a.trim(), Some(b.trim().to_string()))
+        } else {
+            (txt, None)
+        };
+        if let Some((prefix, last)) = path_part.rsplit_once("::") {
+            ctx.imports.push(ParsedImport {
+                raw_module: prefix.to_string(),
+                imported_name: Some(last.to_string()),
+                alias,
+                line,
+            });
+        } else {
+            ctx.imports.push(ParsedImport {
+                raw_module: path_part.to_string(),
+                imported_name: None,
+                alias,
+                line,
+            });
+        }
+    }
+}
+
+fn extract_go_import(node: Node, ctx: &mut ExtractCtx) {
+    let line = node.start_position().row + 1;
+    let path_node = match node.child_by_field_name("path") {
+        Some(n) => n,
+        None => return,
+    };
+    let raw_module = ctx.text(path_node).trim_matches('"').to_string();
+    let alias = node
+        .child_by_field_name("name")
+        .map(|n| ctx.text(n).to_string());
+    ctx.imports.push(ParsedImport {
+        raw_module,
+        imported_name: None,
+        alias,
+        line,
+    });
+}
+
+fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
+    if ctx.scope_stack.is_empty() {
+        return;
+    }
+    let owner = ctx.scope_stack.last().cloned().unwrap_or_default();
+    if owner.is_empty() {
+        return;
+    }
+    match (ctx.language, node.kind()) {
+        // Rust struct field: `pub item_record: RecordPayload`
+        (Language::Rust, "field_declaration") => {
+            if let (Some(n), Some(t)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("type"),
+            ) {
+                let fname = ctx.text(n).trim();
+                let fty = clean_type_name(ctx.text(t));
+                if is_ident(fname) && !fty.is_empty() {
+                    ctx.field_types.push((owner, fname.to_string(), fty));
+                }
+            }
+        }
+        // TS/JS class/interface field: `authSvc: AuthService`
+        (
+            Language::TypeScript | Language::Tsx | Language::JavaScript,
+            "public_field_definition" | "property_signature",
+        ) => {
+            if let (Some(n), Some(t)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("type"),
+            ) {
+                let fname = ctx.text(n).trim();
+                let fty = clean_type_name(ctx.text(t).trim_start_matches(':'));
+                if is_ident(fname) && !fty.is_empty() {
+                    ctx.field_types.push((owner, fname.to_string(), fty));
+                }
+            }
+        }
+        // TS constructor parameter properties:
+        // `constructor(private readonly guardsConsumer: GuardsConsumer, @Optional() protected host?: HttpAdapterHost)`
+        (
+            Language::TypeScript | Language::Tsx | Language::JavaScript,
+            "required_parameter" | "optional_parameter",
+        ) => {
+            let in_ctor = ctx
+                .active_fn_stack
+                .last()
+                .map(|f| f == "constructor" || f.ends_with("::constructor"))
+                .unwrap_or(false);
+            if !in_ctor {
+                return;
+            }
+            let has_prop_modifier = has_ts_param_property_modifier(node, ctx);
+            if !has_prop_modifier {
+                return;
+            }
+            if let Some((fname, fty)) = extract_ts_param_name_and_type(node, ctx) {
+                ctx.field_types.push((owner, fname, fty));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_ts_param_property_modifier(node: Node, ctx: &ExtractCtx) -> bool {
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if matches!(
+            ch.kind(),
+            "accessibility_modifier" | "readonly" | "override_modifier"
+        ) {
+            return true;
+        }
+        if matches!(
+            ctx.text(ch).trim(),
+            "public" | "private" | "protected" | "readonly" | "override"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_ts_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(String, String)> {
+    let pat = node.child_by_field_name("pattern")?;
+    let ty_node = node.child_by_field_name("type")?;
+    let fname = ctx.text(pat).trim();
+    if !is_ident(fname) {
+        return None;
+    }
+    let fty = clean_type_name(ctx.text(ty_node).trim_start_matches(':'));
+    if fty.is_empty() {
+        return None;
+    }
+    Some((fname.to_string(), fty))
+}
+
+fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
+    let kind = node.kind();
+    match (ctx.language, kind) {
+        // JS/TS: `const svc = new AuthService()` or `const svc: AuthService = ...`
+        (Language::TypeScript | Language::Tsx | Language::JavaScript, "variable_declarator") => {
+            let var_name = match node.child_by_field_name("name") {
+                Some(n) if n.kind() == "identifier" => ctx.text(n),
+                _ => return,
+            };
+            if let Some(ty) = node.child_by_field_name("type") {
+                let t = clean_type_name(ctx.text(ty).trim_start_matches(':'));
+                if !t.is_empty() {
+                    ctx.bind_local(var_name, t);
+                    return;
+                }
+            }
+            if let Some(val) = node.child_by_field_name("value") {
+                if val.kind() == "new_expression" {
+                    if let Some(ctor) = val.child_by_field_name("constructor") {
+                        let t = clean_type_name(ctx.text(ctor));
+                        if !t.is_empty() {
+                            ctx.bind_local(var_name, t);
+                        }
+                    }
+                }
+            }
+        }
+        // TS/JS typed parameters (skip overload/interface signatures outside callable bodies!)
+        (
+            Language::TypeScript | Language::Tsx | Language::JavaScript,
+            "required_parameter" | "optional_parameter",
+        ) => {
+            if ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            if let Some((var, ty)) = extract_ts_param_name_and_type(node, ctx) {
+                ctx.bind_local(&var, ty);
+            }
+        }
+        // Rust / Python / Go / Java / C# typed parameters (`svc: AuthService`)
+        (_, "parameter" | "typed_parameter") => {
+            if ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            let txt = ctx.text(node);
+            if let Some((lhs, rhs)) = txt.split_once(':') {
+                let var = lhs
+                    .trim()
+                    .trim_start_matches("mut ")
+                    .trim_end_matches('?')
+                    .trim();
+                let ty = clean_type_name(rhs.split('=').next().unwrap_or(rhs));
+                if is_ident(var) && !ty.is_empty() {
+                    ctx.bind_local(var, ty);
+                }
+            }
+        }
+        // Rust `let svc: AuthService = ...` or `let svc = AuthService::new()`
+        (Language::Rust, "let_declaration") => {
+            if let Some(pat) = node.child_by_field_name("pattern") {
+                let var = ctx.text(pat).trim().trim_start_matches("mut ").trim();
+                if !is_ident(var) {
+                    return;
+                }
+                if let Some(ty) = node.child_by_field_name("type") {
+                    let t = clean_type_name(ctx.text(ty));
+                    if !t.is_empty() {
+                        ctx.bind_local(var, t);
+                        return;
+                    }
+                }
+                if let Some(val) = node.child_by_field_name("value") {
+                    let vtxt = ctx.text(val).trim();
+                    if let Some((prefix, _)) = vtxt.split_once("::") {
+                        let t = clean_type_name(prefix);
+                        if t.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                            ctx.bind_local(var, t);
+                        }
+                    }
+                }
+            }
+        }
+        // C# / Java `AuthService svc = new AuthService();`
+        (Language::CSharp | Language::Java, "variable_declaration" | "local_variable_declaration") => {
+            let txt = ctx.text(node).trim();
+            let parts: Vec<&str> = txt.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let ty = clean_type_name(parts[0]);
+                let var = parts[1].trim_end_matches(|c| c == ';' || c == '=');
+                if ty != "var" && !ty.is_empty() && is_ident(var) {
+                    ctx.bind_local(var, ty);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_call(node: Node, ctx: &mut ExtractCtx) {
+    let kind = node.kind();
+    let line = node.start_position().row + 1;
+
+    let fn_node = match (ctx.language, kind) {
+        (Language::Rust | Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Go, "call_expression") => {
+            node.child_by_field_name("function")
+        }
+        (Language::Python, "call") => node.child_by_field_name("function"),
+        (Language::CSharp, "invocation_expression") => node.child_by_field_name("function"),
+        (Language::Java, "method_invocation") => {
+            let name = node.child_by_field_name("name").map(|n| ctx.text(n));
+            let obj = node.child_by_field_name("object").map(|n| clean_receiver(ctx.text(n)));
+            if let Some(callee) = name {
+                if !is_noise_call(callee) {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: obj.filter(|s| !s.is_empty()),
+                        callee_name: callee.to_string(),
+                        line,
+                    });
+                }
+            }
+            return;
+        }
+        _ => None,
+    };
+
+    let Some(fn_node) = fn_node else { return };
+    let raw = ctx.text(fn_node).trim();
+    if raw.is_empty() {
+        return;
+    }
+
+    let (receiver, callee) = if let Some((lhs, rhs)) = raw.rsplit_once('.') {
+        (Some(clean_receiver(lhs)), rhs.trim())
+    } else if let Some((lhs, rhs)) = raw.rsplit_once("::") {
+        (Some(clean_receiver(lhs)), rhs.trim())
+    } else {
+        (None, raw)
+    };
+
+    // Strip generic turbofish or type args from callee (`foo::<T>` -> `foo`)
+    let callee = callee.split('<').next().unwrap_or(callee).trim();
+    if callee.is_empty() || !is_ident(callee) || is_noise_call(callee) {
+        return;
+    }
+
+    // Cross-stack IPC bridge: Tauri/Electron `invoke<T>("command_name", ...)` -> link directly to command symbol
+    if matches!(
+        ctx.language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript
+    ) && callee == "invoke"
+    {
+        if let Some(args) = node.child_by_field_name("arguments") {
+            let mut cursor = args.walk();
+            for child in args.children(&mut cursor) {
+                if matches!(child.kind(), "string" | "template_string") {
+                    let cmd = ctx
+                        .text(child)
+                        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                        .trim();
+                    if is_ident(cmd) && !is_noise_call(cmd) {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: None,
+                            callee_name: cmd.to_string(),
+                            line,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    ctx.calls.push(ParsedCall {
+        caller_qualified_name: ctx.current_caller(),
+        receiver: receiver.filter(|s| !s.is_empty()),
+        callee_name: callee.to_string(),
+        line,
+    });
+}
+
+/// Scan Rust macro `token_tree` children (e.g. `assert!(Guard::from_record(...).is_err())`)
+/// because tree-sitter-rust represents macro arguments as opaque token trees rather than `call_expression`.
+fn extract_rust_macro_calls(macro_node: Node, ctx: &mut ExtractCtx) {
+    let mut cursor = macro_node.walk();
+    for child in macro_node.children(&mut cursor) {
+        if child.kind() == "token_tree" {
+            scan_rust_token_tree(child, ctx);
+        }
+    }
+}
+
+fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
+    let mut children: Vec<Node> = Vec::new();
+    let mut cursor = tt.walk();
+    for ch in tt.children(&mut cursor) {
+        children.push(ch);
+    }
+
+    let mut i = 0;
+    while i < children.len() {
+        let ch = children[i];
+        if ch.kind() == "token_tree" {
+            scan_rust_token_tree(ch, ctx);
+            i += 1;
+            continue;
+        }
+        // Check if `children[i]` is an identifier followed by a `token_tree` starting with `(`
+        // (or `::<...>` then `(`)
+        if ch.kind() == "identifier" {
+            let next_tt = children.get(i + 1).copied();
+            if let Some(ntt) = next_tt {
+                if ntt.kind() == "token_tree" && ctx.text(ntt).starts_with('(') {
+                    let callee = ctx.text(ch).trim();
+                    if is_ident(callee) && !is_noise_call(callee) && !is_rust_keyword(callee) {
+                        // Look backward for `Receiver ::` or `receiver .`
+                        let receiver = if i >= 2 {
+                            let sep = ctx.text(children[i - 1]).trim();
+                            let prev = children[i - 2];
+                            if (sep == "::" || sep == ".") && prev.kind() == "identifier" {
+                                Some(ctx.text(prev).trim().to_string())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver,
+                            callee_name: callee.to_string(),
+                            line: ch.start_position().row + 1,
+                        });
+                    }
+                    // Also recurse into the argument list `(...)` for nested calls!
+                    scan_rust_token_tree(ntt, ctx);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_rust_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "if" | "else"
+            | "match"
+            | "while"
+            | "for"
+            | "loop"
+            | "let"
+            | "mut"
+            | "fn"
+            | "pub"
+            | "return"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "vec"
+    )
+}
+
+fn strip_trailing_call_args(mut s: &str) -> &str {
+    loop {
+        let t = s.trim().trim_end_matches('?').trim_end_matches('!').trim();
+        if !t.ends_with(')') {
+            return t;
+        }
+        // Find matching '(' for the trailing ')'
+        let bytes = t.as_bytes();
+        let mut depth = 0i32;
+        let mut open_idx = None;
+        for i in (0..bytes.len()).rev() {
+            match bytes[i] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match open_idx {
+            Some(idx) if idx > 0 => {
+                s = &t[..idx];
+            }
+            _ => return t,
+        }
+    }
+}
+
+fn clean_receiver(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("self.")
+        .trim_start_matches("this.")
+        .trim_start_matches('&')
+        .trim_start_matches('*');
+
+    // Handle `new AuthService(...)` or `(new AuthService(...))`
+    let unwrapped = trimmed.trim_start_matches('(').trim();
+    if let Some(after_new) = unwrapped.strip_prefix("new ") {
+        let ty = after_new
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if !ty.is_empty() {
+            return ty.to_string();
+        }
+    }
+
+    // Handle chained calls like `Account::open(&path)?` or `Account::open(&path).unwrap()`
+    let mut stripped = strip_trailing_call_args(trimmed);
+    loop {
+        let next = stripped
+            .strip_suffix(".unwrap")
+            .or_else(|| stripped.strip_suffix(".expect"))
+            .or_else(|| stripped.strip_suffix(".clone"))
+            .or_else(|| stripped.strip_suffix(".as_ref"))
+            .or_else(|| stripped.strip_suffix(".as_mut"))
+            .or_else(|| stripped.strip_suffix(".await"));
+        match next {
+            Some(rest) => stripped = strip_trailing_call_args(rest),
+            None => break,
+        }
+    }
+    if let Some((ty_part, method_part)) = stripped.rsplit_once("::") {
+        let ty_clean = ty_part
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let meth_clean = method_part.split('<').next().unwrap_or(method_part).trim();
+        let looks_ctor = matches!(
+            meth_clean,
+            "new" | "open" | "create" | "default" | "connect" | "load" | "build" | "parse" | "try_new"
+        ) || meth_clean.starts_with("from_")
+            || meth_clean.starts_with("with_");
+        if looks_ctor
+            && ty_clean
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false)
+        {
+            return ty_clean.to_string();
+        }
+    }
+
+    // Take rightmost identifier of the stripped chain (`this.authService` -> `authService`, `self.control()` -> `control`)
+    stripped
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn clean_type_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches(':').trim();
+    // Reject function types (`(...args: unknown[]) => unknown`), object types (`{ a: number }`),
+    // and tuple/array literal types (`[string, number]`) so they never corrupt bindings/field_types.
+    if trimmed.is_empty()
+        || trimmed.starts_with('(')
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.contains("=>")
+    {
+        return String::new();
+    }
+    let s = trimmed
+        .trim_start_matches('&')
+        .trim_start_matches("mut ")
+        .trim_start_matches("readonly ")
+        .trim_start_matches("Option<")
+        .trim_start_matches("Result<")
+        .trim_start_matches("Arc<")
+        .trim_start_matches("Box<")
+        .trim_start_matches("Vec<")
+        .trim_start_matches("Promise<")
+        .trim_start_matches("Readonly<")
+        .trim_start_matches("Partial<")
+        .trim_start_matches("Required<")
+        .trim_start_matches("Array<")
+        .split('<')
+        .next()
+        .unwrap_or("")
+        .split('|')
+        .next()
+        .unwrap_or("")
+        .split('&')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches("[]")
+        .trim_end_matches(|c| c == '>' || c == '?' || c == ';' || c == ',')
+        .trim();
+    let base = s
+        .rsplit("::")
+        .next()
+        .unwrap_or(s)
+        .rsplit('.')
+        .next()
+        .unwrap_or(s)
+        .trim();
+    if is_ident(base) {
+        base.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .next()
+            .map(|c| c.is_alphabetic() || c == '_' || c == '$')
+            .unwrap_or(false)
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+fn is_noise_call(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "push"
+            | "pop"
+            | "map"
+            | "filter"
+            | "forEach"
+            | "reduce"
+            | "toString"
+            | "to_string"
+            | "clone"
+            | "unwrap"
+            | "expect"
+            | "ok"
+            | "err"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "log"
+            | "info"
+            | "warn"
+            | "error"
+            | "debug"
+            | "print"
+            | "println"
+            | "format"
+            | "join"
+            | "split"
+            | "trim"
+            | "slice"
+            | "get"
+            | "set"
+            | "has"
+            | "keys"
+            | "values"
+            | "entries"
+            | "is_empty"
+            | "contains"
+            | "starts_with"
+            | "ends_with"
+            | "as_str"
+            | "into"
+            | "from"
+            | "iter"
+            | "collect"
+            | "append"
+            | "extend"
+    )
+}
+
+fn is_inside_import_or_export(node: Node) -> bool {
+    let mut cur = node.parent();
+    for _ in 0..4 {
+        let Some(p) = cur else {
+            break;
+        };
+        if matches!(
+            p.kind(),
+            "import_statement"
+                | "export_statement"
+                | "import_spec"
+                | "import_declaration"
+                | "use_declaration"
+        ) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// Extract Jest/Vitest/Mocha test suite or test case labels in JS/TS test files.
+/// Returns `(is_suite, label, emit_symbol)`:
+/// - `describe('Suite', ...)` / `context(...)` -> `(true, "Suite", false)` (pushes scope)
+/// - `it('should work', ...)` / `test(...)` -> `(false, "it(\"should work\")", true)` (emits test symbol + fn scope)
+/// - `beforeEach(...)` / `afterEach(...)` / `beforeAll` / `afterAll` -> `(false, "beforeEach", false)` (fn scope only)
+fn extract_js_test_block(node: Node, ctx: &ExtractCtx) -> Option<(bool, String, bool)> {
+    let func_node = node.child_by_field_name("function")?;
+    let func_txt = ctx.text(func_node).trim();
+    let head = func_txt.split('.').next().unwrap_or(func_txt).trim();
+    let is_suite = matches!(head, "describe" | "context" | "suite");
+    let is_case = matches!(head, "it" | "test");
+    let is_hook = matches!(head, "beforeEach" | "afterEach" | "beforeAll" | "afterAll");
+    if !is_suite && !is_case && !is_hook {
+        return None;
+    }
+
+    let args = node.child_by_field_name("arguments")?;
+    // Confirm a callback function exists among arguments so we don't match plain helper calls
+    let mut has_callback = false;
+    let mut first_str: Option<String> = None;
+    let mut cursor = args.walk();
+    for ch in args.named_children(&mut cursor) {
+        if first_str.is_none()
+            && matches!(ch.kind(), "string" | "template_string")
+        {
+            let raw = ctx
+                .text(ch)
+                .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !raw.is_empty() {
+                first_str = Some(truncate_str(&raw, 48));
+            }
+        }
+        if matches!(ch.kind(), "arrow_function" | "function_expression" | "function") {
+            has_callback = true;
+        }
+    }
+    if !has_callback {
+        return None;
+    }
+
+    if is_hook {
+        return Some((false, head.to_string(), false));
+    }
+    let desc = first_str?;
+    if is_suite {
+        Some((true, desc, false))
+    } else {
+        Some((false, format!("{}(\"{}\")", head, desc), true))
+    }
+}
+
+fn is_interesting_literal(s: &str) -> bool {
+    if s.len() < 5 || s.len() > 80 || s.contains('\n') || s.contains(' ') {
+        return false;
+    }
+    // Reject Node/Bun/NPM/URI schemes and common package/file extensions
+    if s.starts_with("node:")
+        || s.starts_with("npm:")
+        || s.starts_with("bun:")
+        || s.starts_with("jsr:")
+        || s.starts_with("file:")
+        || s.starts_with("data:")
+        || s.starts_with("mailto:")
+    {
+        return false;
+    }
+    // API routes (`/api/...`, `/v1/...`)
+    if s.starts_with('/') && s.matches('/').count() >= 2 && !s.contains("//") {
+        return s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | ':' | '{' | '}' | '.'));
+    }
+    // Dotted or colon-delimited event names (`order.created`, `user:updated`)
+    if s.starts_with('.') || s.ends_with('.') || s.starts_with(':') || s.ends_with(':') {
+        return false;
+    }
+    if s.contains("..") || s.contains("::") || s.contains("http:") || s.contains("https:") {
+        return false;
+    }
+    if (s.contains('.') || s.contains(':'))
+        && !s.contains('/')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '_' | '-'))
+        && !s.ends_with(".ts")
+        && !s.ends_with(".tsx")
+        && !s.ends_with(".js")
+        && !s.ends_with(".jsx")
+        && !s.ends_with(".mjs")
+        && !s.ends_with(".cjs")
+        && !s.ends_with(".py")
+        && !s.ends_with(".rs")
+        && !s.ends_with(".go")
+        && !s.ends_with(".cs")
+        && !s.ends_with(".java")
+        && !s.ends_with(".json")
+        && !s.ends_with(".toml")
+        && !s.ends_with(".yaml")
+        && !s.ends_with(".yml")
+        && !s.ends_with(".md")
+        && !s.ends_with(".db")
+        && !s.ends_with(".io")
+        && !s.ends_with(".graphql")
+        && !s.ends_with(".gql")
+        && !s.ends_with(".css")
+        && !s.ends_with(".scss")
+        && !s.ends_with(".html")
+        && !s.ends_with(".svg")
+        && !s.ends_with(".png")
+        && !s.ends_with(".xml")
+        && !s.ends_with(".txt")
+        && !s.ends_with(".env")
+        && !s.ends_with(".map")
+    {
+        let sep = if s.contains('.') { '.' } else { ':' };
+        let parts: Vec<&str> = s.split(sep).collect();
+        return parts.len() == 2
+            && parts.iter().all(|p| {
+                p.len() >= 2 && p.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+            });
+    }
+    false
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
