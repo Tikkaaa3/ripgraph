@@ -425,6 +425,17 @@ impl CodeGraph {
                 if matches!(s.kind, SymbolKind::Constant) && !asks_consts_or_errors && fts_val < 0.65 {
                     score *= 0.65;
                 }
+                // Dampen generic base error/exception classes (`RuntimeException`, `Exception`, `Error`)
+                // when the query has >= 3 domain terms so PageRank doesn't push base classes ahead of
+                // specific subclasses like `CircularDependencyException` / `UnknownDependenciesException`.
+                if matches!(
+                    s.name.as_str(),
+                    "RuntimeException" | "Exception" | "Error" | "BaseException" | "HttpException"
+                ) && tokens.len() >= 3
+                    && !exact_hit
+                {
+                    score *= 0.45;
+                }
                 let is_test = s.is_test
                     || self
                         .files
@@ -1144,7 +1155,10 @@ impl CodeGraph {
         });
 
         // Deterministic completeness diagnostic: check `raw_calls_by_callee` for any calls matching
-        // `target.name` whose `(file_id, line)` was NOT statically resolved to any symbol!
+        // `target.name` whose `(file_id, line)` was NOT statically resolved to any symbol.
+        // When `target` is a class/struct method (`Class::method`), scope unresolved hits to files that
+        // import `target.file_id`, equal `target.file_id`, or use a receiver mentioning the owning type
+        // so generic method names like `create`/`get`/`run` don't flood `<unresolved_same_name>` with 80+ noise sites!
         let mut resolved_call_sites: HashSet<(i64, usize)> = HashSet::new();
         for e in &self.edges {
             if e.kind == EdgeKind::Calls {
@@ -1153,11 +1167,52 @@ impl CodeGraph {
                 }
             }
         }
+        let owner_type_lower: Option<String> = target
+            .qualified_name
+            .rsplit_once("::")
+            .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner).to_ascii_lowercase())
+            .filter(|o| o.len() >= 3);
+        let importing_files: HashSet<i64> = if owner_type_lower.is_some() {
+            let mut s: HashSet<i64> = self
+                .file_in
+                .get(&target.file_id)
+                .map(|idxs| {
+                    idxs.iter()
+                        .filter_map(|&i| {
+                            let e = &self.edges[i];
+                            if e.kind == EdgeKind::Imports {
+                                Some(e.src_file_id)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            s.insert(target.file_id);
+            s
+        } else {
+            HashSet::new()
+        };
+
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
         if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
-            for (fid, _caller, _recv, line) in raw_list {
+            for (fid, _caller, recv, line) in raw_list {
                 if resolved_call_sites.contains(&(*fid, *line)) {
                     continue;
+                }
+                if let Some(ref owner_l) = owner_type_lower {
+                    let recv_matches = recv
+                        .as_deref()
+                        .map(|r| {
+                            let rl = r.to_ascii_lowercase();
+                            rl.contains(owner_l.as_str())
+                                || (rl.len() >= 5 && owner_l.contains(rl.as_str()))
+                        })
+                        .unwrap_or(false);
+                    if !importing_files.contains(fid) && !recv_matches {
+                        continue;
+                    }
                 }
                 if let Some(f) = self.files.get(fid) {
                     unres_by_file.entry(f.path.clone()).or_default().push(*line);
@@ -1568,15 +1623,15 @@ impl CodeGraph {
                 if let Some((a_s, b_s)) = r_clean.split_once('-') {
                     let b_clean = b_s.trim_start_matches('L').trim_start_matches('l');
                     if let (Ok(a), Ok(b)) = (a_s.parse::<usize>(), b_clean.parse::<usize>()) {
-                        let enc = self.find_enclosing_symbol(&norm_path, a);
+                        let start = a.max(1);
+                        let end = b.max(start);
+                        let enc = self.find_overlapping_symbols_label(&norm_path, start, end);
                         out.push(ResolvedSlice {
                             label: spec.to_string(),
                             file_path: norm_path,
-                            start_line: a.max(1),
-                            end_line: b.max(a.max(1)),
-                            enclosing_symbol: enc.map(|s| {
-                                format!("{} (L{}-{})", s.qualified_name, s.start_line, s.end_line)
-                            }),
+                            start_line: start,
+                            end_line: end,
+                            enclosing_symbol: enc,
                         });
                         continue;
                     }
@@ -1675,6 +1730,31 @@ impl CodeGraph {
             .filter_map(|id| self.symbols.get(id))
             .filter(|s| s.start_line <= line && line <= s.end_line)
             .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+    }
+
+    fn find_overlapping_symbols_label(&self, rel_path: &str, start: usize, end: usize) -> Option<String> {
+        let lower = rel_path.to_ascii_lowercase();
+        let file = self
+            .files
+            .values()
+            .find(|f| f.path.to_ascii_lowercase() == lower || f.path.to_ascii_lowercase().ends_with(&lower))?;
+        let sids = self.symbols_by_file.get(&file.id)?;
+        let mut syms: Vec<&Symbol> = sids
+            .iter()
+            .filter_map(|id| self.symbols.get(id))
+            .filter(|s| s.start_line <= end && s.end_line >= start)
+            .collect();
+        if syms.is_empty() {
+            return None;
+        }
+        // Prefer symbols that start inside [start..=end] over trailing tails of earlier functions
+        syms.sort_by_key(|s| (usize::from(s.start_line < start), s.start_line));
+        let labels: Vec<String> = syms
+            .iter()
+            .take(3)
+            .map(|s| format!("{} (L{}-{})", s.qualified_name, s.start_line, s.end_line))
+            .collect();
+        Some(labels.join(", "))
     }
 }
 
