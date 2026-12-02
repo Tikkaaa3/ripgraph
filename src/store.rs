@@ -1,0 +1,693 @@
+use crate::model::{EdgeKind, FileRecord, GraphEdge, Language, ParsedFile, Symbol, SymbolKind};
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const SCHEMA_VERSION: &str = "6";
+
+pub struct GraphStore {
+    conn: Connection,
+    pub db_path: PathBuf,
+}
+
+impl GraphStore {
+    pub fn open(repo_root: &Path) -> Result<Self> {
+        let dir = repo_root.join(".ripgraph");
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let db_path = dir.join("index.db");
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("opening SQLite db {}", db_path.display()))?;
+
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA temp_store = MEMORY;
+            ",
+        )?;
+
+        let store = Self { conn, db_path };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+
+        let cur_ver = self.get_meta("schema_version")?;
+        if cur_ver.as_deref() != Some(SCHEMA_VERSION) {
+            self.conn.execute_batch(
+                "
+                PRAGMA foreign_keys = OFF;
+                DROP TABLE IF EXISTS edges;
+                DROP TABLE IF EXISTS supertypes;
+                DROP TABLE IF EXISTS literals;
+                DROP TABLE IF EXISTS field_types;
+                DROP TABLE IF EXISTS bindings;
+                DROP TABLE IF EXISTS calls_raw;
+                DROP TABLE IF EXISTS imports;
+                DROP TABLE IF EXISTS symbols_fts;
+                DROP TABLE IF EXISTS symbols;
+                DROP TABLE IF EXISTS files;
+                PRAGMA foreign_keys = ON;
+                ",
+            )?;
+        }
+
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE,
+                language TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                mtime INTEGER NOT NULL,
+                line_count INTEGER NOT NULL,
+                is_test INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS symbols (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                qualified_name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                signature TEXT NOT NULL,
+                doc TEXT NOT NULL DEFAULT '',
+                exported INTEGER NOT NULL DEFAULT 0,
+                is_test INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS imports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                raw_module TEXT NOT NULL,
+                imported_name TEXT,
+                alias TEXT,
+                line INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS calls_raw (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                caller_qname TEXT NOT NULL,
+                receiver TEXT,
+                callee_name TEXT NOT NULL,
+                line INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bindings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                scope_qname TEXT NOT NULL DEFAULT '<module>',
+                var_name TEXT NOT NULL,
+                type_hint TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS field_types (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                owner_type TEXT NOT NULL,
+                field_name TEXT NOT NULL,
+                field_type TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS literals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                value TEXT NOT NULL,
+                line INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS supertypes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                symbol_qname TEXT NOT NULL,
+                supertype_name TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                dst_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                src_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+                dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                weight REAL NOT NULL,
+                line INTEGER,
+                detail TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
+            CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
+            CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+            CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(qualified_name);
+            CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls_raw(callee_name);
+            CREATE INDEX IF NOT EXISTS idx_bindings_file_scope ON bindings(file_id, scope_qname);
+            CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
+            CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
+            CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id);
+            CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id);
+            CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id);
+            CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
+            CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
+                symbol_id UNINDEXED,
+                name_text,
+                path_text,
+                sig_text,
+                doc_text,
+                body_text,
+                tokenize = 'porter unicode61'
+            );
+            ",
+        )?;
+
+        self.set_meta("schema_version", SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    pub fn existing_file_hashes(&self) -> Result<HashMap<String, (i64, String, i64)>> {
+        let mut stmt = self.conn.prepare("SELECT id, path, hash, mtime FROM files")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ),
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn remove_missing_files(
+        &mut self,
+        keep_paths: &std::collections::HashSet<String>,
+    ) -> Result<usize> {
+        let existing = self.existing_file_hashes()?;
+        let mut removed = 0usize;
+        let tx = self.conn.transaction()?;
+        for (path, (id, _, _)) in existing {
+            if !keep_paths.contains(&path) {
+                tx.execute(
+                    "DELETE FROM symbols_fts WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
+                    params![id],
+                )?;
+                tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
+                removed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn upsert_parsed_files(&mut self, parsed_files: &[ParsedFile]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for pf in parsed_files {
+            let old_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM files WHERE path = ?1",
+                    params![pf.rel_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = old_id {
+                tx.execute(
+                    "DELETE FROM symbols_fts WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
+                    params![id],
+                )?;
+                tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
+            }
+
+            tx.execute(
+                "INSERT INTO files (path, language, hash, mtime, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    pf.rel_path,
+                    pf.language.as_str(),
+                    pf.hash,
+                    pf.mtime,
+                    pf.line_count as i64,
+                    if pf.is_test { 1 } else { 0 }
+                ],
+            )?;
+            let file_id = tx.last_insert_rowid();
+
+            {
+                let mut sym_stmt = tx.prepare_cached(
+                    "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )?;
+                let mut fts_stmt = tx.prepare_cached(
+                    "INSERT INTO symbols_fts (symbol_id, name_text, path_text, sig_text, doc_text, body_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                let mut sup_stmt = tx.prepare_cached(
+                    "INSERT INTO supertypes (file_id, symbol_qname, supertype_name) VALUES (?1, ?2, ?3)",
+                )?;
+                let path_tokens = split_code_tokens(&pf.rel_path);
+                for s in &pf.symbols {
+                    sym_stmt.execute(params![
+                        file_id,
+                        s.name,
+                        s.qualified_name,
+                        s.kind.as_str(),
+                        s.start_line as i64,
+                        s.end_line as i64,
+                        s.signature,
+                        s.doc,
+                        if s.exported { 1 } else { 0 },
+                        if s.is_test { 1 } else { 0 }
+                    ])?;
+                    let sym_id = tx.last_insert_rowid();
+                    let name_tokens = split_code_tokens(&format!("{} {}", s.name, s.qualified_name));
+                    let sig_tokens = split_code_tokens(&s.signature);
+                    let body_tokens = split_code_tokens(&s.body_snippet);
+                    fts_stmt.execute(params![
+                        sym_id,
+                        name_tokens,
+                        &path_tokens,
+                        sig_tokens,
+                        &s.doc,
+                        body_tokens
+                    ])?;
+                    for sup in &s.supertypes {
+                        sup_stmt.execute(params![file_id, s.qualified_name, sup])?;
+                    }
+                }
+            }
+
+            {
+                let mut imp_stmt = tx.prepare_cached(
+                    "INSERT INTO imports (file_id, raw_module, imported_name, alias, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for imp in &pf.imports {
+                    imp_stmt.execute(params![
+                        file_id,
+                        imp.raw_module,
+                        imp.imported_name,
+                        imp.alias,
+                        imp.line as i64
+                    ])?;
+                }
+            }
+
+            {
+                let mut call_stmt = tx.prepare_cached(
+                    "INSERT INTO calls_raw (file_id, caller_qname, receiver, callee_name, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for c in &pf.calls {
+                    call_stmt.execute(params![
+                        file_id,
+                        c.caller_qualified_name,
+                        c.receiver,
+                        c.callee_name,
+                        c.line as i64
+                    ])?;
+                }
+            }
+
+            {
+                let mut bind_stmt = tx.prepare_cached(
+                    "INSERT INTO bindings (file_id, scope_qname, var_name, type_hint) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (scope, k, v) in &pf.local_bindings {
+                    bind_stmt.execute(params![file_id, scope, k, v])?;
+                }
+            }
+
+            {
+                let mut ft_stmt = tx.prepare_cached(
+                    "INSERT INTO field_types (file_id, owner_type, field_name, field_type) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (owner, fname, fty) in &pf.field_types {
+                    ft_stmt.execute(params![file_id, owner, fname, fty])?;
+                }
+            }
+
+            {
+                let mut lit_stmt = tx.prepare_cached(
+                    "INSERT INTO literals (file_id, value, line) VALUES (?1, ?2, ?3)",
+                )?;
+                for (val, line) in &pf.literals {
+                    lit_stmt.execute(params![file_id, val, *line as i64])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_edges(&mut self, edges: &[GraphEdge]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM edges", [])?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for e in edges {
+                stmt.execute(params![
+                    e.src_file_id,
+                    e.dst_file_id,
+                    e.src_symbol_id,
+                    e.dst_symbol_id,
+                    e.kind.as_str(),
+                    e.weight,
+                    e.line.map(|l| l as i64),
+                    e.detail
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn all_files(&self) -> Result<Vec<FileRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, language, hash, mtime, line_count, is_test FROM files ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FileRecord {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                language: Language::from_str(&r.get::<_, String>(2)?),
+                hash: r.get(3)?,
+                mtime: r.get(4)?,
+                line_count: r.get::<_, i64>(5)? as usize,
+                is_test: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn all_symbols(&self) -> Result<Vec<Symbol>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             ORDER BY f.path, s.start_line",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Symbol {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                file_path: r.get(2)?,
+                name: r.get(3)?,
+                qualified_name: r.get(4)?,
+                kind: SymbolKind::from_str(&r.get::<_, String>(5)?),
+                start_line: r.get::<_, i64>(6)? as usize,
+                end_line: r.get::<_, i64>(7)? as usize,
+                signature: r.get(8)?,
+                doc: r.get(9)?,
+                exported: r.get::<_, i64>(10)? != 0,
+                is_test: r.get::<_, i64>(11)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn all_edges(&self) -> Result<Vec<GraphEdge>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail FROM edges",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GraphEdge {
+                src_file_id: r.get(0)?,
+                dst_file_id: r.get(1)?,
+                src_symbol_id: r.get(2)?,
+                dst_symbol_id: r.get(3)?,
+                kind: EdgeKind::from_str(&r.get::<_, String>(4)?),
+                weight: r.get(5)?,
+                line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
+                detail: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn raw_imports(&self) -> Result<Vec<(i64, String, Option<String>, Option<String>, usize)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, raw_module, imported_name, alias, line FROM imports")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)? as usize,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn raw_calls(&self) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, caller_qname, receiver, callee_name, line FROM calls_raw")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? as usize,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Per-function scoped bindings: `(file_id, scope_qname) -> var_name -> type_hint`.
+    pub fn raw_bindings(&self) -> Result<HashMap<(i64, String), HashMap<String, String>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, scope_qname, var_name, type_hint FROM bindings")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut map: HashMap<(i64, String), HashMap<String, String>> = HashMap::new();
+        for r in rows {
+            let (fid, scope, k, v) = r?;
+            map.entry((fid, scope)).or_default().insert(k, v);
+        }
+        Ok(map)
+    }
+
+    /// Struct / class / interface field types: `(file_id, owner_type, field_name, field_type)`.
+    pub fn raw_field_types(&self) -> Result<Vec<(i64, String, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, owner_type, field_name, field_type FROM field_types")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn raw_literals(&self) -> Result<Vec<(i64, String, usize)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, value, line FROM literals")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as usize,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn raw_supertypes(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, symbol_qname, supertype_name FROM supertypes")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Run weighted SQLite FTS5 BM25 search across symbol names, file paths, signatures,
+    /// doc comments, and symbol body snippets with built-in Porter stemming.
+    /// Returns `(symbol_id, positive_bm25_score)` sorted highest-relevance first.
+    pub fn fts_search_symbols(&self, tokens: &[String], limit: usize) -> Result<Vec<(i64, f64)>> {
+        let mut clean_terms: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for tok in tokens {
+            let cleaned: String = tok
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if cleaned.len() >= 2 && seen.insert(cleaned.clone()) {
+                clean_terms.push(format!("\"{}\"", cleaned));
+                if clean_terms.len() >= 28 {
+                    break;
+                }
+            }
+        }
+        if clean_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let match_expr = clean_terms.join(" OR ");
+        // Column weights: symbol_id=0, name=10.0, path=3.0, sig=4.5, doc=3.0, body=2.2
+        let mut stmt = self.conn.prepare(
+            "SELECT symbol_id, bm25(symbols_fts, 0.0, 10.0, 3.0, 4.5, 3.0, 2.2) AS rank
+             FROM symbols_fts
+             WHERE symbols_fts MATCH ?1
+             ORDER BY rank ASC
+             LIMIT ?2",
+        )?;
+        let rows = match stmt.query_map(params![match_expr, limit as i64], |r| {
+            let sid: i64 = r.get(0)?;
+            let rank: f64 = r.get(1)?;
+            Ok((sid, (-rank).max(0.01)))
+        }) {
+            Ok(it) => it,
+            Err(_) => return Ok(Vec::new()),
+        };
+
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(pair) = r {
+                out.push(pair);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Expand camelCase, PascalCase, snake_case, and path delimiters into space-separated tokens
+/// while keeping the original identifier so SQLite FTS5 `porter unicode61` matches both exact
+/// code identifiers (`CircularDependencyException`) and stemmed sub-words (`circular dependency`).
+fn split_code_tokens(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len() + raw.len() / 2);
+    for word in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+
+        let chars: Vec<char> = word.chars().collect();
+        let mut cur = String::new();
+        let mut parts: Vec<String> = Vec::new();
+        for i in 0..chars.len() {
+            let c = chars[i];
+            if c == '_' {
+                if cur.len() >= 2 {
+                    parts.push(cur.to_ascii_lowercase());
+                }
+                cur.clear();
+                continue;
+            }
+            if !cur.is_empty() && c.is_ascii_uppercase() {
+                let prev = chars[i - 1];
+                let next_is_lower = chars
+                    .get(i + 1)
+                    .map(|x| x.is_ascii_lowercase())
+                    .unwrap_or(false);
+                if prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_is_lower) {
+                    if cur.len() >= 2 {
+                        parts.push(cur.to_ascii_lowercase());
+                    }
+                    cur.clear();
+                }
+            }
+            cur.push(c);
+        }
+        if cur.len() >= 2 {
+            parts.push(cur.to_ascii_lowercase());
+        }
+        if parts.len() > 1 {
+            for p in parts {
+                out.push(' ');
+                out.push_str(&p);
+            }
+        }
+    }
+    out
+}
