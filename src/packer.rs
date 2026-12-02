@@ -1084,8 +1084,8 @@ pub fn pack_impact_result(
         }
     }
 
-    // 4. Hop 3: Entry-point callers (compact 1-line paths)
-    if show_callers && (!report.hop3_callers.is_empty() || report.deeper_count > 0) {
+    // 4. Hop 3: Entry-point callers (compact 1-line paths; suppress empty tag on --depth <= 2)
+    if show_callers && !report.hop3_callers.is_empty() {
         let mut sec = if format == OutputFormat::Xml {
             format!(
                 "<hop3_entry_points shown=\"{}\" deeper_hop4_plus=\"{}\">\n",
@@ -1450,6 +1450,38 @@ pub fn pack_slices(
     }
 }
 
+/// Compact signature formatter for multi-file `--outline`: trims verbose generic/param lists to <= 72-85 chars
+/// so outlining 4+ large TypeScript/Rust files stays lean (~5-6 KB instead of 13+ KB).
+fn build_compact_outline(symbols: &[&Symbol], max_symbols: usize, max_sig_chars: usize) -> String {
+    let mut sorted: Vec<&Symbol> = symbols.to_vec();
+    sorted.sort_by_key(|s| s.start_line);
+    let mut out = String::new();
+    for s in sorted.iter().take(max_symbols) {
+        let exp = if s.exported { "" } else { "- " };
+        let sig = if s.signature.chars().count() > max_sig_chars {
+            let cut: String = s
+                .signature
+                .chars()
+                .take(max_sig_chars.saturating_sub(3))
+                .collect();
+            format!("{}...", cut.trim_end())
+        } else {
+            s.signature.clone()
+        };
+        out.push_str(&format!(
+            "L{}-{}: {}{}\n",
+            s.start_line, s.end_line, exp, sig
+        ));
+    }
+    if sorted.len() > max_symbols {
+        out.push_str(&format!(
+            "// ... (+{} more symbols)\n",
+            sorted.len() - max_symbols
+        ));
+    }
+    out
+}
+
 /// Pack compact AST outlines (`Lstart-Lend: signature`) for multiple files (`ripgraph slice --outline`).
 pub fn pack_file_outlines(
     outlines: &[(&FileRecord, Vec<&Symbol>)],
@@ -1487,7 +1519,8 @@ pub fn pack_file_outlines(
     }
 
     let hard_limit = budget.saturating_sub(45);
-    let full_max_syms = if outlines.len() <= 3 { 80 } else { 45 };
+    let full_max_syms = if outlines.len() <= 2 { 75 } else { 36 };
+    let sig_cap = if outlines.len() <= 2 { 85 } else { 72 };
 
     let render_block = |f: &FileRecord, syms: &[&Symbol], cap: usize, public_only: bool| -> String {
         let filtered: Vec<&Symbol> = if public_only {
@@ -1510,7 +1543,7 @@ pub fn pack_file_outlines(
         } else {
             syms.to_vec()
         };
-        let skel = build_file_skeleton(&filtered, cap);
+        let skel = build_compact_outline(&filtered, cap, sig_cap);
         if format == OutputFormat::Xml {
             format!(
                 "<file_outline path=\"{}\" lines=\"{}\" symbols=\"{}\">\n{}</file_outline>\n\n",
@@ -1530,19 +1563,24 @@ pub fn pack_file_outlines(
         }
     };
 
-    // Pass 1: try full outlines; if they overflow budget across multiple files, automatically
-    // compact to exported/public symbols + balanced per-file cap so ALL requested files fit in 1 call!
+    // Pass 1: try full compact outlines; if they exceed budget (or >2400 tok across 3+ large files),
+    // automatically compact to exported/public symbols + balanced per-file cap so ALL requested files stay lean!
     let full_blocks: Vec<String> = outlines
         .iter()
         .map(|(f, syms)| render_block(f, syms, full_max_syms, false))
         .collect();
     let full_total_toks: usize = full_blocks.iter().map(|b| estimate_tokens(b)).sum();
+    let compact_trigger = if outlines.len() >= 3 {
+        hard_limit.min(2400)
+    } else {
+        hard_limit
+    };
 
-    let chosen_blocks: Vec<String> = if full_total_toks <= hard_limit || outlines.len() <= 1 {
+    let chosen_blocks: Vec<String> = if full_total_toks <= compact_trigger || outlines.len() <= 1 {
         full_blocks
     } else {
-        let approx_total_syms = hard_limit / 14;
-        let per_file_cap = (approx_total_syms / outlines.len().max(1)).clamp(8, 35);
+        let approx_total_syms = compact_trigger / 12;
+        let per_file_cap = (approx_total_syms / outlines.len().max(1)).clamp(8, 30);
         outlines
             .iter()
             .map(|(f, syms)| render_block(f, syms, per_file_cap, true))
