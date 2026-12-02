@@ -99,6 +99,25 @@ const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "setattr",
     "super",
     "type",
+    // Common callback / parameter identifiers that must NEVER trigger global name fallback
+    // (prevents parameter calls like `def lazy_model_operation(self, function): function(...)`
+    // from linking to unrelated global symbols with the same name).
+    "function",
+    "func",
+    "callback",
+    "handler",
+    "action",
+    "view",
+    "klass",
+    "factory",
+    "wrapper",
+    "inner",
+    "target",
+    "middleware",
+    "task",
+    "method",
+    "predicate",
+    "resolver",
     // Common Python stdlib/builtin string, file, logging, regex, json, path methods
     "upper",
     "lower",
@@ -855,6 +874,42 @@ pub fn resolve_all_edges(
         }
     }
 
+    // Build function/method return-type lookup from parsed signatures (`-> &MyType`, `-> Result<MyType, E>`,
+    // `: Promise<MyType>`) so chained getter calls (`self.record().fields()`, `local_record().fields()`) resolve cleanly.
+    let mut fn_return_types_by_name: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for s in &symbols {
+        if !matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+            continue;
+        }
+        if let Some(mut rty) = extract_signature_return_type(&s.signature) {
+            if rty == "Self" {
+                if let Some((owner, _)) = s
+                    .qualified_name
+                    .rsplit_once("::")
+                    .or_else(|| s.qualified_name.rsplit_once('.'))
+                {
+                    let clean_owner = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                    if clean_owner
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_uppercase())
+                        .unwrap_or(false)
+                    {
+                        rty = clean_owner;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            let entry = fn_return_types_by_name.entry(s.name.clone()).or_default();
+            if !entry.iter().any(|(fid, t)| *fid == s.file_id && *t == rty) {
+                entry.push((s.file_id, rty));
+            }
+        }
+    }
+
     // =========================================================================
     // LAYER 2: Scoped Call Resolution
     // =========================================================================
@@ -1035,6 +1090,28 @@ pub fn resolve_all_edges(
                                 || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
                             {
                                 scoped_types.insert(fty.as_str());
+                            }
+                        }
+                        if scoped_types.len() == 1 {
+                            return scoped_types.into_iter().next().map(|s| s.to_string());
+                        }
+                        if uniq_types.len() == 1 {
+                            return uniq_types.into_iter().next().map(|s| s.to_string());
+                        }
+                        None
+                    })
+                    .or_else(|| {
+                        // Chained getter return type (`self.record().fields()`, `local_record().fields()`):
+                        // resolve return type of `recv_tail` from same/imported files or unique repo consensus
+                        let cands = fn_return_types_by_name.get(recv_tail)?;
+                        let mut uniq_types: HashSet<&str> = HashSet::new();
+                        let mut scoped_types: HashSet<&str> = HashSet::new();
+                        for (fid, rty) in cands {
+                            uniq_types.insert(rty.as_str());
+                            if *fid == *file_id
+                                || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                            {
+                                scoped_types.insert(rty.as_str());
                             }
                         }
                         if scoped_types.len() == 1 {
@@ -1662,4 +1739,153 @@ fn resolve_in_ancestors<'a>(
         }
     }
     Vec::new()
+}
+
+/// Extract the primary named return type from a Rust/Python/TS function or method signature
+/// (e.g. `pub fn record(&self) -> &ItemRecord` -> `Some("ItemRecord")`,
+/// `fn load() -> Result<Option<Arc<ItemRecord>>, Err>` -> `Some("ItemRecord")`,
+/// `public getRecord(): Promise<ItemRecord>` -> `Some("ItemRecord")`).
+fn extract_signature_return_type(sig: &str) -> Option<String> {
+    let raw_ret = if let Some(paren_end) = sig.rfind(')') {
+        let after = sig[paren_end + 1..].trim();
+        if let Some(rest) = after.strip_prefix("->") {
+            rest.trim()
+        } else if let Some(rest) = after.strip_prefix(':') {
+            rest.trim()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let cut = raw_ret
+        .split(['{', ';'])
+        .next()
+        .unwrap_or(raw_ret)
+        .split(" where ")
+        .next()
+        .unwrap_or(raw_ret)
+        .trim()
+        .trim_end_matches(':')
+        .trim();
+
+    let mut cur = cut;
+    for _ in 0..5 {
+        let trimmed = cur.trim();
+        let trimmed = trimmed
+            .trim_start_matches('&')
+            .trim_start();
+        let trimmed = if trimmed.starts_with('\'') {
+            trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim_start())
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        let trimmed = trimmed.strip_prefix("mut ").unwrap_or(trimmed).trim();
+
+        // Unwrap generic containers: Result<T, E>, Option<T>, Arc<T>, Box<T>, Rc<T>, Promise<T>, Optional<T>, Cow<'a, T>
+        if let Some(lt) = trimmed.find('<') {
+            let outer = trimmed[..lt].trim().rsplit("::").next().unwrap_or("");
+            if matches!(
+                outer,
+                "Result"
+                    | "Option"
+                    | "Arc"
+                    | "Rc"
+                    | "Box"
+                    | "Pin"
+                    | "MutexGuard"
+                    | "RwLockReadGuard"
+                    | "Promise"
+                    | "Optional"
+                    | "Cow"
+            ) {
+                if let Some(gt) = trimmed.rfind('>') {
+                    let inner = &trimmed[lt + 1..gt];
+                    // Split top-level comma (respecting nested `<...>`)
+                    let mut depth = 0usize;
+                    let mut comma_pos = None;
+                    for (idx, ch) in inner.char_indices() {
+                        match ch {
+                            '<' | '(' | '[' => depth += 1,
+                            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                            ',' if depth == 0 => {
+                                comma_pos = Some(idx);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    cur = if outer == "Cow" {
+                        comma_pos
+                            .map(|p| inner[p + 1..].trim())
+                            .unwrap_or(inner.trim())
+                    } else {
+                        comma_pos
+                            .map(|p| inner[..p].trim())
+                            .unwrap_or(inner.trim())
+                    };
+                    continue;
+                }
+            }
+        }
+        cur = trimmed;
+        break;
+    }
+
+    // Handle TS union `ItemRecord | undefined | null`
+    let first_union = cur.split('|').next().unwrap_or(cur).trim();
+    let no_generics = first_union.split('<').next().unwrap_or(first_union).trim();
+    let leaf = no_generics
+        .rsplit("::")
+        .next()
+        .unwrap_or(no_generics)
+        .rsplit('.')
+        .next()
+        .unwrap_or(no_generics)
+        .trim();
+
+    if leaf.len() < 2
+        || !leaf.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+        || !leaf.chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    if matches!(
+        leaf,
+        "String"
+            | "Vec"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "Result"
+            | "Option"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "Path"
+            | "PathBuf"
+            | "Duration"
+            | "Instant"
+            | "Bool"
+            | "Boolean"
+            | "Number"
+            | "Object"
+            | "Promise"
+            | "Array"
+            | "Record"
+            | "Any"
+            | "Void"
+            | "None"
+            | "Unknown"
+            | "Never"
+            | "Error"
+    ) {
+        return None;
+    }
+    Some(leaf.to_string())
 }
