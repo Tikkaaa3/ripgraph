@@ -1236,18 +1236,25 @@ fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
                 }
             }
         }
-        // TS/JS class/interface field: `authSvc: AuthService`
+        // TS/JS class/interface field: `authSvc: AuthService` or `private readonly svc = new AuthService()` / `Foo.fromContainer(...)`
         (
             Language::TypeScript | Language::Tsx | Language::JavaScript,
             "public_field_definition" | "property_signature",
         ) => {
-            if let (Some(n), Some(t)) = (
-                node.child_by_field_name("name"),
-                node.child_by_field_name("type"),
-            ) {
+            if let Some(n) = node.child_by_field_name("name") {
                 let fname = ctx.text(n).trim();
-                let fty = clean_type_name(ctx.text(t).trim_start_matches(':'));
-                if is_ident(fname) && !fty.is_empty() {
+                if !is_ident(fname) {
+                    return;
+                }
+                let fty = node
+                    .child_by_field_name("type")
+                    .map(|t| clean_type_name(ctx.text(t).trim_start_matches(':')))
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        node.child_by_field_name("value")
+                            .and_then(|v| extract_js_rhs_type(v, ctx))
+                    });
+                if let Some(fty) = fty {
                     ctx.field_types.push((owner, fname.to_string(), fty));
                 }
             }
@@ -1307,6 +1314,38 @@ fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
         }
         _ => {}
     }
+}
+
+fn extract_js_rhs_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
+    if val.kind() == "new_expression" {
+        let ctor = val.child_by_field_name("constructor")?;
+        let t = clean_type_name(ctx.text(ctor));
+        return if t.is_empty() { None } else { Some(t) };
+    }
+    if val.kind() == "call_expression" {
+        // Static factory methods returning an instance of their owning class:
+        // `ExternalContextCreator.fromContainer(container)` -> `ExternalContextCreator`
+        let func = val.child_by_field_name("function")?;
+        if func.kind() == "member_expression" {
+            let obj = func.child_by_field_name("object").map(|n| ctx.text(n).trim())?;
+            let prop = func.child_by_field_name("property").map(|n| ctx.text(n).trim())?;
+            let is_pascal = obj.len() >= 2
+                && obj.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+                && obj.chars().any(|c| c.is_ascii_lowercase());
+            let is_factory = prop.starts_with("from")
+                || prop.starts_with("create")
+                || prop.starts_with("make")
+                || prop.starts_with("build")
+                || prop == "of";
+            if is_pascal && is_factory {
+                let t = clean_type_name(obj);
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
@@ -1381,13 +1420,8 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                 }
             }
             if let Some(val) = node.child_by_field_name("value") {
-                if val.kind() == "new_expression" {
-                    if let Some(ctor) = val.child_by_field_name("constructor") {
-                        let t = clean_type_name(ctx.text(ctor));
-                        if !t.is_empty() {
-                            ctx.bind_local(var_name, t);
-                        }
-                    }
+                if let Some(t) = extract_js_rhs_type(val, ctx) {
+                    ctx.bind_local(var_name, t);
                 }
             }
         }
