@@ -1347,7 +1347,9 @@ pub fn resolve_all_edges(
                                 resolved.push((*dst, 0.96, "typed_recv_scoped"));
                             }
                         } else {
-                            // Prefer production definitions over test/sample fixtures
+                            // Prefer exported (`pub`) production definitions over crate-internal helpers
+                            // when multiple same-name types exist across modules (e.g. `runtime::Handle::current`
+                            // vs internal `scheduler::Handle::current` / `time::Handle::current`).
                             let prod_list: Vec<&&Symbol> = list
                                 .iter()
                                 .filter(|s| {
@@ -1358,11 +1360,19 @@ pub fn resolve_all_edges(
                                             .unwrap_or(false)
                                 })
                                 .collect();
-                            let chosen: &[&&Symbol] = if !prod_list.is_empty() {
-                                &prod_list
-                            } else {
-                                &[]
-                            };
+                            let exported_prod: Vec<&&Symbol> = prod_list
+                                .iter()
+                                .copied()
+                                .filter(|s| s.exported)
+                                .collect();
+                            let chosen: &[&&Symbol] =
+                                if !exported_prod.is_empty() && exported_prod.len() <= 3 {
+                                    &exported_prod
+                                } else if !prod_list.is_empty() {
+                                    &prod_list
+                                } else {
+                                    &[]
+                                };
                             if !chosen.is_empty() && chosen.len() <= 3 {
                                 for dst in chosen {
                                     resolved.push((**dst, 0.88, "typed_recv_global"));
