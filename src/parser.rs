@@ -116,6 +116,7 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         literals: Vec::new(),
         scope_stack: Vec::new(),
         active_fn_stack: Vec::new(),
+        macro_depth: 0,
     };
 
     walk_node(tree.root_node(), &mut ctx);
@@ -220,6 +221,7 @@ struct ExtractCtx<'a> {
     literals: Vec<(String, usize)>,
     scope_stack: Vec<String>,
     active_fn_stack: Vec<String>,
+    macro_depth: usize,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -404,6 +406,12 @@ fn walk_node(node: Node, ctx: &mut ExtractCtx) {
     // 4. Capture calls (including Rust macro token-tree calls like `assert!(Foo::bar(...))`)
     extract_call(node, ctx);
     if ctx.language == Language::Rust && kind == "macro_invocation" {
+        // Re-parse Rust item-wrapper macros (`cfg_coop! { ... }`, `cfg_rt! { ... }`, `pin_project! { ... }`)
+        // as real Rust AST items so wrapped functions/structs/impls (e.g. Tokio's `poll_proceed`) are indexed
+        // with exact original file line numbers!
+        if ctx.active_fn_stack.is_empty() && ctx.macro_depth < 3 && try_reparse_rust_item_macro(node, ctx) {
+            return;
+        }
         extract_rust_macro_calls(node, ctx);
     }
 
@@ -583,6 +591,15 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                     Some((
                         make_sym(name, SymbolKind::Constant, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        false,
+                    ))
+                }
+                "macro_definition" => {
+                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let macro_exported = has_rust_macro_export_attr(node, ctx);
+                    Some((
+                        make_sym(name, SymbolKind::Function, start_line, end_line, macro_exported, Vec::new(), node, ctx),
                         false,
                         false,
                     ))
@@ -1929,6 +1946,123 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
         }
         i += 1;
     }
+}
+
+fn has_rust_macro_export_attr(node: Node, ctx: &ExtractCtx) -> bool {
+    let mut cur = node.prev_sibling();
+    while let Some(sib) = cur {
+        if sib.kind() == "attribute_item" {
+            let txt = ctx.text(sib);
+            if txt.contains("macro_export") {
+                return true;
+            }
+            cur = sib.prev_sibling();
+        } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
+            cur = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Re-parse Rust item-wrapper macros (`cfg_coop! { ... }`, `cfg_rt! { ... }`, `pin_project! { ... }`)
+/// by padding newlines to the token tree's starting row so every extracted symbol, call, import,
+/// and binding preserves its exact 1-based line number in the original file.
+fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
+    let Some(macro_node) = node.child_by_field_name("macro") else {
+        return false;
+    };
+    let raw_name = ctx.text(macro_node).trim();
+    let leaf = raw_name.rsplit("::").next().unwrap_or(raw_name);
+    let is_item_wrapper = (leaf.starts_with("cfg_") && leaf != "cfg_if")
+        || matches!(leaf, "pin_project" | "pin_project_lite");
+    if !is_item_wrapper {
+        return false;
+    }
+
+    let mut tt_node = None;
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if ch.kind() == "token_tree" {
+            tt_node = Some(ch);
+            break;
+        }
+    }
+    let Some(tt) = tt_node else {
+        return false;
+    };
+    let start_b = tt.start_byte();
+    let end_b = tt.end_byte();
+    if end_b <= start_b + 2 || end_b > ctx.source.len() {
+        return false;
+    }
+    let raw_tt = &ctx.source[start_b..end_b];
+    if !raw_tt.starts_with('{') || !raw_tt.ends_with('}') {
+        return false;
+    }
+    let inner = &ctx.source[start_b + 1..end_b - 1];
+    let has_item_kw = inner.contains("fn ")
+        || inner.contains("struct ")
+        || inner.contains("enum ")
+        || inner.contains("trait ")
+        || inner.contains("impl ")
+        || inner.contains("impl<")
+        || inner.contains("type ")
+        || inner.contains("const ")
+        || inner.contains("static ")
+        || inner.contains("mod ")
+        || inner.contains("use ")
+        || inner.contains("macro_rules!");
+    if !has_item_kw {
+        return false;
+    }
+
+    let mut padded = String::with_capacity(tt.start_position().row + inner.len());
+    for _ in 0..tt.start_position().row {
+        padded.push('\n');
+    }
+    padded.push_str(inner);
+
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(sub_tree) = parser.parse(&padded, None) else {
+        return false;
+    };
+
+    let mut sub_ctx = ExtractCtx {
+        source: &padded,
+        lines: padded.lines().collect(),
+        language: Language::Rust,
+        file_is_test: ctx.file_is_test,
+        in_test_depth: ctx.in_test_depth,
+        symbols: Vec::new(),
+        imports: Vec::new(),
+        calls: Vec::new(),
+        local_bindings: Vec::new(),
+        field_types: Vec::new(),
+        literals: Vec::new(),
+        scope_stack: ctx.scope_stack.clone(),
+        active_fn_stack: Vec::new(),
+        macro_depth: ctx.macro_depth + 1,
+    };
+    walk_node(sub_tree.root_node(), &mut sub_ctx);
+
+    if sub_ctx.symbols.is_empty() && sub_ctx.imports.is_empty() && sub_ctx.calls.is_empty() {
+        return false;
+    }
+    ctx.symbols.extend(sub_ctx.symbols);
+    ctx.imports.extend(sub_ctx.imports);
+    ctx.calls.extend(sub_ctx.calls);
+    ctx.local_bindings.extend(sub_ctx.local_bindings);
+    ctx.field_types.extend(sub_ctx.field_types);
+    ctx.literals.extend(sub_ctx.literals);
+    true
 }
 
 fn is_rust_keyword(s: &str) -> bool {
