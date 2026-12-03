@@ -134,6 +134,12 @@ enum Commands {
         /// Skip automatic dirty-file sync
         #[arg(long)]
         no_sync: bool,
+        /// Classify top files into architectural roles via local Laya (cached per file hash in SQLite)
+        #[arg(long)]
+        semantic: bool,
+        /// Local System-1 classifier backend for --semantic: auto, laya, clef, none
+        #[arg(long, default_value = "auto")]
+        classifier: String,
     },
 
     /// Show index statistics and live Laya/Clef-Flash classifier availability
@@ -141,6 +147,72 @@ enum Commands {
         /// Output JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Manage the optional local Laya System-1 semantic turbocharger (install/start/stop/status/logs)
+    Laya {
+        #[command(subcommand)]
+        action: LayaCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum LayaCommand {
+    /// Configure or download Laya GGUF model + llama-server (default HuggingFace URL with local/URL overrides)
+    Install {
+        /// Local path or custom URL to Laya GGUF model (defaults to official ggml-org/Laya-GGUF Q8_0)
+        #[arg(long)]
+        model: Option<String>,
+        /// Local path or custom URL to llama-server binary (auto-detects PATH or downloads latest llama.cpp release)
+        #[arg(long)]
+        llama_server: Option<String>,
+        /// Port to save in ~/.ripgraph/laya/config.json (default 8081)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Re-download even if model or binary is already present
+        #[arg(long)]
+        force: bool,
+    },
+    /// Launch Laya llama-server in the background and wait until healthy
+    Start {
+        /// Port to bind (overrides saved config)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Host to bind (default 127.0.0.1)
+        #[arg(long)]
+        host: Option<String>,
+        /// Offload layers to GPU (-ngl 99) instead of CPU-only default
+        #[arg(long)]
+        gpu: bool,
+        /// Force CPU-only mode (-ngl 0 -dev none)
+        #[arg(long)]
+        cpu: bool,
+        /// CPU thread count
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Context window size (default 4096)
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Override GGUF model path for this start
+        #[arg(long)]
+        model: Option<String>,
+        /// Override llama-server binary path for this start
+        #[arg(long)]
+        llama_server: Option<String>,
+    },
+    /// Stop the managed background Laya server
+    Stop,
+    /// Check Laya endpoint health, latency, PID, and configured model/binary paths
+    Status {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show recent lines from the Laya background server log
+    Logs {
+        /// Number of trailing lines to print
+        #[arg(long, default_value_t = 40)]
+        lines: usize,
     },
 }
 
@@ -311,14 +383,18 @@ fn main() -> Result<()> {
             focus,
             format,
             no_sync,
+            semantic,
+            classifier,
         } => {
             let root = resolve_repo_root(cli.repo)?;
-            let out = ripgraph::run_map(
+            let out = ripgraph::run_map_with_options(
                 &root,
                 focus.as_deref(),
                 budget,
                 OutputFormat::from_str(&format),
                 !no_sync,
+                semantic,
+                ClassifierBackend::from_str(&classifier),
             )?;
             print!("{}", out);
         }
@@ -341,7 +417,10 @@ fn main() -> Result<()> {
                 println!("  Languages: {}", val["languages"]);
                 println!("  Edges: {}", val["edge_kinds"]);
                 println!(
-                    "  Classifiers: Laya (:8081) = {}, Clef-Flash (:8082) = {}",
+                    "  Classifiers: Laya ({}) = {}, Clef-Flash (:8082) = {}",
+                    val["classifiers"]["laya_url"]
+                        .as_str()
+                        .unwrap_or("http://127.0.0.1:8081"),
                     if val["classifiers"]["laya_8081"].as_bool().unwrap_or(false) {
                         "ONLINE"
                     } else {
@@ -355,6 +434,123 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Laya { action } => match action {
+            LayaCommand::Install {
+                model,
+                llama_server,
+                port,
+                force,
+            } => {
+                let cfg = ripgraph::laya::install_laya(
+                    model.as_deref(),
+                    llama_server.as_deref(),
+                    port,
+                    force,
+                )?;
+                println!("Laya configured ({})", ripgraph::laya::config_path().display());
+                println!(
+                    "  llama-server : {}",
+                    cfg.llama_server_path.as_deref().unwrap_or("(unset)")
+                );
+                println!(
+                    "  model        : {}",
+                    cfg.model_path.as_deref().unwrap_or("(unset)")
+                );
+                println!("  endpoint     : {}", cfg.endpoint_url());
+                println!("Run `ripgraph laya start` to start the semantic turbocharger.");
+            }
+            LayaCommand::Start {
+                port,
+                host,
+                gpu,
+                cpu,
+                threads,
+                ctx,
+                model,
+                llama_server,
+            } => {
+                let gpu_layers = if gpu {
+                    Some(99)
+                } else if cpu {
+                    Some(0)
+                } else {
+                    None
+                };
+                let (cfg, pid, elapsed_ms, already_running) = ripgraph::laya::start_laya(
+                    port,
+                    host.as_deref(),
+                    gpu_layers,
+                    threads,
+                    ctx,
+                    model.as_deref(),
+                    llama_server.as_deref(),
+                )?;
+                if already_running {
+                    println!(
+                        "Laya is already ONLINE at {} (health {} ms)",
+                        cfg.endpoint_url(),
+                        elapsed_ms
+                    );
+                } else {
+                    println!(
+                        "Laya started ONLINE at {} in {} ms (pid: {}, model: {})",
+                        cfg.endpoint_url(),
+                        elapsed_ms,
+                        pid.map(|p| p.to_string()).unwrap_or_else(|| "?".to_string()),
+                        cfg.model_path.as_deref().unwrap_or("(unset)")
+                    );
+                }
+            }
+            LayaCommand::Stop => {
+                if let Some(pid) = ripgraph::laya::stop_laya()? {
+                    println!("Stopped managed Laya server (pid {}).", pid);
+                } else {
+                    println!("No managed Laya server PID found (nothing to stop).");
+                }
+            }
+            LayaCommand::Status { json } => {
+                let st = ripgraph::laya::laya_status();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    let state = if st.running {
+                        format!("ONLINE ({} ms)", st.health_ms.unwrap_or(0))
+                    } else {
+                        "offline".to_string()
+                    };
+                    println!("ripgraph laya status: {}", state);
+                    println!("  endpoint     : {}", st.endpoint);
+                    if let Some(ov) = &st.env_override {
+                        println!("  env override : RIPGRAPH_LAYA_URL={}", ov);
+                    }
+                    println!(
+                        "  managed pid  : {}",
+                        st.managed_pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "none (external or stopped)".to_string())
+                    );
+                    println!(
+                        "  model        : {} ({})",
+                        st.model_path.as_deref().unwrap_or("(not configured)"),
+                        if st.model_exists { "found" } else { "missing" }
+                    );
+                    println!(
+                        "  llama-server : {} ({})",
+                        st.llama_server_path.as_deref().unwrap_or("(not configured)"),
+                        if st.llama_server_exists {
+                            "found"
+                        } else {
+                            "missing"
+                        }
+                    );
+                    println!("  config       : {}", st.config_path);
+                    println!("  logs         : {}", st.log_path);
+                }
+            }
+            LayaCommand::Logs { lines } => {
+                print!("{}", ripgraph::laya::read_log_tail(lines)?);
+            }
+        },
     }
     Ok(())
 }

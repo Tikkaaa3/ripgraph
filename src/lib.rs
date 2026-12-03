@@ -1,5 +1,6 @@
 pub mod git;
 pub mod graph;
+pub mod laya;
 pub mod model;
 pub mod packer;
 pub mod parser;
@@ -247,7 +248,8 @@ pub fn run_query(
     let fts_hits = store.fts_search_symbols(&q_tokens, 160).unwrap_or_default();
     let (mut candidates, call_paths, has_exact) =
         graph.retrieve_query_candidates_with_fts(task, &fts_hits, depth, 40);
-    let clf_used = reranker::rerank_query_candidates(task, &mut candidates, has_exact, classifier);
+    let clf_used =
+        reranker::rerank_query_candidates(repo_root, task, &mut candidates, has_exact, classifier);
 
     Ok(packer::pack_query_result(
         repo_root,
@@ -319,18 +321,42 @@ pub fn run_multi_impact(
         }
         let clf_used = if direction == ImpactDirection::Callees {
             "structural(callees)".to_string()
-        } else if let Some(t) = task_hint {
-            reranker::rerank_impact_callers(
-                t,
-                &report.target,
-                &mut report.hop1_callers,
-                report.prod_hop1_count,
-                hub_cap,
-                &test_paths,
-                classifier,
-            )
         } else {
-            "structural(auto-fit)".to_string()
+            let mut clf_label = if let Some(t) = task_hint {
+                let (name, triage) = reranker::triage_impact_callers(
+                    repo_root,
+                    t,
+                    &report.target,
+                    &mut report.hop1_callers,
+                    report.prod_hop1_count,
+                    hub_cap,
+                    &test_paths,
+                    classifier,
+                );
+                report.risk_triage = triage;
+                name
+            } else {
+                "structural(auto-fit)".to_string()
+            };
+
+            if !report.unresolved_same_name.is_empty() {
+                let verdicts = reranker::disambiguate_unresolved_calls(
+                    repo_root,
+                    &report.target,
+                    &report.unresolved_same_name,
+                    classifier,
+                );
+                if !verdicts.is_empty() {
+                    if verdicts.iter().all(|v| !v.likely_match) {
+                        report.coverage = "semantic-verified".to_string();
+                    }
+                    report.unresolved_verdicts = verdicts;
+                    if !clf_label.starts_with("laya") && !clf_label.starts_with("clef") {
+                        clf_label = "laya(disambig)".to_string();
+                    }
+                }
+            }
+            clf_label
         };
 
         apply_impact_caps(&mut report, hub_cap, hub_cap + 6);
@@ -523,13 +549,95 @@ pub fn run_map(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
-    let store = ensure_synced(repo_root, auto_sync)?;
+    run_map_with_options(
+        repo_root,
+        focus,
+        budget_tokens,
+        format,
+        auto_sync,
+        false,
+        ClassifierBackend::Auto,
+    )
+}
+
+pub fn run_map_with_options(
+    repo_root: &Path,
+    focus: Option<&str>,
+    budget_tokens: usize,
+    format: OutputFormat,
+    auto_sync: bool,
+    semantic: bool,
+    classifier: ClassifierBackend,
+) -> Result<String> {
+    let mut store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
     let symbols = store.all_symbols()?;
     let edges = store.all_edges()?;
 
     let graph = CodeGraph::build(files.clone(), symbols.clone(), edges);
     let pr = graph.file_pagerank(None, 0.85, 20);
+
+    let (file_roles, role_source): (Option<HashMap<String, (String, f64)>>, Option<String>) =
+        if semantic {
+            let mut syms_by_file: HashMap<i64, Vec<&model::Symbol>> = HashMap::new();
+            for s in &symbols {
+                syms_by_file.entry(s.file_id).or_default().push(s);
+            }
+            let mut ranked: Vec<(&model::FileRecord, f64)> = files
+                .iter()
+                .filter(|f| {
+                    if let Some(pref) = focus {
+                        let p = pref.trim().replace('\\', "/").to_ascii_lowercase();
+                        if !p.is_empty() {
+                            return f.path.to_ascii_lowercase().contains(&p);
+                        }
+                    }
+                    true
+                })
+                .map(|f| {
+                    let mut r = pr.get(&f.id).copied().unwrap_or(0.0);
+                    if f.is_test {
+                        r *= 0.4;
+                    }
+                    (f, r)
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.path.cmp(&b.0.path))
+            });
+            let top_files: Vec<&model::FileRecord> =
+                ranked.into_iter().take(12).map(|(f, _)| f).collect();
+
+            let cached = store.get_file_roles().unwrap_or_default();
+            let (clf_name, newly) =
+                reranker::classify_file_roles(&top_files, &syms_by_file, &cached, classifier, 12);
+            if !newly.is_empty() {
+                let _ = store.upsert_file_roles(&newly);
+            }
+            let mut merged: HashMap<String, (String, f64)> = HashMap::new();
+            for f in &top_files {
+                if let Some((h, role, conf)) = cached.get(&f.path) {
+                    if h == &f.hash {
+                        merged.insert(f.path.clone(), (role.clone(), *conf));
+                    }
+                }
+            }
+            for (path, _, role, conf) in newly {
+                merged.insert(path, (role, conf));
+            }
+            let src = if let Some(n) = clf_name {
+                Some(n.to_string())
+            } else if !merged.is_empty() {
+                Some("laya(cached)".to_string())
+            } else {
+                None
+            };
+            (if merged.is_empty() { None } else { Some(merged) }, src)
+        } else {
+            (None, None)
+        };
 
     Ok(packer::pack_repo_map(
         &repo_display_name(repo_root),
@@ -539,6 +647,8 @@ pub fn run_map(
         focus,
         budget_tokens,
         format,
+        file_roles.as_ref(),
+        role_source.as_deref(),
     ))
 }
 
@@ -574,6 +684,7 @@ pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
         "languages": langs,
         "edge_kinds": edge_kinds,
         "classifiers": {
+            "laya_url": laya::effective_laya_url(),
             "laya_8081": laya_up,
             "clef_flash_8082": clef_up,
         }

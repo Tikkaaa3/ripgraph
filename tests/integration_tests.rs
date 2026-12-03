@@ -1863,6 +1863,7 @@ pub fn dispatch_incoming(req: &str) -> bool { parse_http_mutation(req) }
         make_cand(6, 12, "c.ts", "fn_f", 0.80),
     ];
     let clf = ripgraph::reranker::rerank_query_candidates(
+        tmp.path(),
         "request scoped transient provider resolution",
         &mut flat_clustered,
         false,
@@ -2587,4 +2588,470 @@ impl Builder {
         "outline must include macro_rules! impl_handler and water-fill all 50 helpers in big.rs:\n{}",
         ol
     );
+}
+
+#[test]
+fn v090_laya_semantic_turbocharger_risk_triage_intent_disambig_roles_and_lifecycle() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    // Guard to always restore process env vars even if assertions fail
+    struct EnvGuard {
+        old_url: Option<String>,
+        old_home: Option<String>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.old_url {
+                Some(v) => std::env::set_var("RIPGRAPH_LAYA_URL", v),
+                None => std::env::remove_var("RIPGRAPH_LAYA_URL"),
+            }
+            match &self.old_home {
+                Some(v) => std::env::set_var("RIPGRAPH_HOME", v),
+                None => std::env::remove_var("RIPGRAPH_HOME"),
+            }
+        }
+    }
+    let _guard = EnvGuard {
+        old_url: std::env::var("RIPGRAPH_LAYA_URL").ok(),
+        old_home: std::env::var("RIPGRAPH_HOME").ok(),
+    };
+
+    // Start a deterministic in-process mock Laya `/health` + `/v1/systemone` HTTP server
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let role_calls = Arc::new(AtomicUsize::new(0));
+    let stop_bg = stop_flag.clone();
+    let role_calls_bg = role_calls.clone();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 32768];
+                    let mut total = 0usize;
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while total < buf.len() {
+                        match stream.read(&mut buf[total..]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total += n;
+                                if header_end.is_none() {
+                                    if let Some(pos) =
+                                        buf[..total].windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                        for line in hdr.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(he) = header_end {
+                                    if total >= he + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..total]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let body_json = if first_line.contains("/health") {
+                        r#"{"status":"ok"}"#.to_string()
+                    } else if first_line.contains("/v1/systemone") {
+                        let body_slice = header_end
+                            .map(|he| &buf[he..total.min(he + content_len)])
+                            .unwrap_or(&[]);
+                        let v: serde_json::Value =
+                            serde_json::from_slice(body_slice).unwrap_or_default();
+                        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                        let q_obj = v.get("questions").and_then(|q| q.as_object());
+                        if q_obj.map(|m| m.contains_key("risk")).unwrap_or(false) {
+                            let (ch, p_break) = if state.contains("api_checkout") {
+                                ("will_break", 0.91)
+                            } else if state.contains("safe_retry") {
+                                ("safe", 0.22)
+                            } else {
+                                ("will_break", 0.58)
+                            };
+                            serde_json::json!({
+                                "model": "laya",
+                                "answers": {
+                                    "risk": {
+                                        "type": "choice",
+                                        "choice": ch,
+                                        "probabilities": {
+                                            "will_break": p_break,
+                                            "safe": 1.0 - p_break
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string()
+                        } else if q_obj.map(|m| m.contains_key("rel")).unwrap_or(false) {
+                            let p_rel = if state.contains("dedup_guard") {
+                                0.96
+                            } else {
+                                0.28
+                            };
+                            serde_json::json!({
+                                "model": "laya",
+                                "answers": {
+                                    "rel": {
+                                        "type": "choice",
+                                        "choice": if p_rel >= 0.5 { "relevant" } else { "irrelevant" },
+                                        "probabilities": {
+                                            "relevant": p_rel,
+                                            "irrelevant": 1.0 - p_rel
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string()
+                        } else if q_obj.map(|m| m.contains_key("match")).unwrap_or(false) {
+                            let p_match = if state.contains("math_vec") { 0.14 } else { 0.92 };
+                            serde_json::json!({
+                                "model": "laya",
+                                "answers": {
+                                    "match": {
+                                        "type": "choice",
+                                        "choice": if p_match >= 0.5 { "same_target" } else { "unrelated_method" },
+                                        "probabilities": {
+                                            "same_target": p_match,
+                                            "unrelated_method": 1.0 - p_match
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string()
+                        } else {
+                            role_calls_bg.fetch_add(1, Ordering::SeqCst);
+                            let role = if state.contains("auth.rs") {
+                                "auth"
+                            } else if state.contains("storage.rs") {
+                                "storage"
+                            } else if state.contains("router.rs") {
+                                "routing"
+                            } else {
+                                "core"
+                            };
+                            serde_json::json!({
+                                "model": "laya",
+                                "answers": {
+                                    "role": {
+                                        "type": "choice",
+                                        "choice": role,
+                                        "probabilities": { role: 0.95 }
+                                    }
+                                }
+                            })
+                            .to_string()
+                        }
+                    } else {
+                        r#"{"error":"not found"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_json.len(),
+                        body_json
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp_home = TempDir::new().unwrap();
+    let mock_url = format!("http://127.0.0.1:{}", port);
+    std::env::set_var("RIPGRAPH_HOME", tmp_home.path());
+    std::env::set_var("RIPGRAPH_LAYA_URL", &mock_url);
+
+    // 1. M1.1 Lifecycle config & status check (using local dummy overrides)
+    let dummy_bin = tmp_home.path().join("llama-server-mock");
+    let dummy_gguf = tmp_home.path().join("Laya-Q8_0.gguf");
+    std::fs::write(&dummy_bin, b"mock").unwrap();
+    std::fs::write(&dummy_gguf, b"gguf").unwrap();
+    let cfg = ripgraph::laya::install_laya(
+        Some(dummy_gguf.to_str().unwrap()),
+        Some(dummy_bin.to_str().unwrap()),
+        Some(port),
+        false,
+    )
+    .unwrap();
+    assert_eq!(cfg.port, port);
+    let st = ripgraph::laya::laya_status();
+    assert!(st.running && st.model_exists && st.llama_server_exists);
+    assert!(ripgraph::laya::stop_laya().unwrap().is_none());
+
+    // Build test repo covering Risk Triage, Zero-Identifier Intent Search, Disambiguation, & Roles
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/lease.rs",
+        r#"
+pub fn acquire_lease(key: &str) -> u64 {
+    key.len() as u64
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/auth.rs",
+        r#"
+use crate::lease::acquire_lease;
+
+pub fn api_checkout(key: &str) -> u64 {
+    let token = acquire_lease(key);
+    token + 1
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/storage.rs",
+        r#"
+use crate::lease::acquire_lease;
+
+fn safe_retry(key: &str) -> Option<u64> {
+    let val = acquire_lease(key);
+    Some(val).or(None)
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/router.rs",
+        r#"
+use crate::lease::acquire_lease;
+
+fn log_route_event(key: &str) -> u64 {
+    acquire_lease(key)
+}
+"#,
+    );
+    // 4 scattered files for zero-identifier intent search (note: dedup_guard uses different
+    // wording from the user's conceptual query so BM25 alone ranks it below generic webhook fns!)
+    write_test_file(
+        &tmp,
+        "src/webhooks_a.rs",
+        r#"
+/// Handles incoming webhook delivery payload parsing and validation.
+pub fn parse_webhook(raw: &str) -> &str { raw }
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/webhooks_b.rs",
+        r#"
+/// Records incoming webhook delivery attempt metadata.
+pub fn record_delivery(id: &str) -> usize { id.len() }
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/webhooks_c.rs",
+        r#"
+/// Inspects the idempotency ledger so already-seen webhook keys are skipped safely.
+pub fn dedup_guard(event_id: &str) -> bool { !event_id.is_empty() }
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/webhooks_d.rs",
+        r#"
+/// Dispatches webhook delivery callback over HTTP transport.
+pub fn send_webhook(url: &str) -> bool { !url.is_empty() }
+"#,
+    );
+    // Python dynamic-call disambiguation scenario (2 classes share method name `process` so
+    // untyped `vec.process(1)` is genuinely unresolved statically!)
+    write_test_file(
+        &tmp,
+        "py/billing.py",
+        r#"
+class BillingEngine:
+    def process(self, amount):
+        return amount * 100
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "py/math_vec.py",
+        r#"
+class VectorMath:
+    def process(self, v):
+        return v
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "py/audit.py",
+        r#"
+class AuditLog:
+    def process(self, entry):
+        return entry
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "py/math_vec_caller.py",
+        r#"
+from .billing import BillingEngine
+from .math_vec import VectorMath
+from .audit import AuditLog
+
+def normalize(vec):
+    _ = (BillingEngine, VectorMath, AuditLog)
+    return vec.process(1)
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // 2. M1.2 Semantic Risk Triage on `impact --task` (even when prod_hop1_count <= hub_cap!)
+    let imp_laya = ripgraph::run_impact(
+        tmp.path(),
+        "acquire_lease",
+        Some("return Result instead of u64 on lock contention"),
+        2,
+        10,
+        3500,
+        ClassifierBackend::Auto,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_laya.contains("classifier=\"laya(risk-triage)\"")
+            && imp_laya.contains("<risk_triage")
+            && imp_laya.contains("[HIGH")
+            && imp_laya.contains("[SAFE"),
+        "impact --task with Laya online must emit <risk_triage> with HIGH and SAFE tiers:\n{}",
+        imp_laya
+    );
+    let pos_high = imp_laya.find("api_checkout").unwrap();
+    let pos_safe = imp_laya.find("safe_retry").unwrap();
+    assert!(
+        pos_high < pos_safe,
+        "HIGH risk caller (api_checkout) must appear before SAFE caller (safe_retry):\n{}",
+        imp_laya
+    );
+
+    // Zero-daemon standalone check: `--classifier none` must emit NO <risk_triage>
+    let imp_off = ripgraph::run_impact(
+        tmp.path(),
+        "acquire_lease",
+        Some("return Result instead of u64"),
+        2,
+        10,
+        3500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(!imp_off.contains("<risk_triage"));
+
+    // 3. M1.3 Zero-Identifier Intent Search on `query`
+    let q_out = ripgraph::run_query(
+        tmp.path(),
+        "stop duplicate webhook delivery replays",
+        2500,
+        2,
+        ClassifierBackend::Auto,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let pos_dedup = q_out.find("name=\"dedup_guard\"").unwrap_or(usize::MAX);
+    let pos_parse = q_out.find("name=\"parse_webhook\"").unwrap_or(usize::MAX);
+    assert!(
+        q_out.contains("classifier=\"laya(intent)\"") && pos_dedup < pos_parse,
+        "Zero-identifier conceptual query across scattered files must engage laya(intent) and promote dedup_guard above parse_webhook:\n{}",
+        q_out
+    );
+
+    // 4. M1.4a Dynamic-call disambiguation upgrades coverage="semantic-verified" when all noise
+    let imp_py = ripgraph::run_impact(
+        tmp.path(),
+        "BillingEngine.process",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::Auto,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_py.contains("coverage=\"semantic-verified\"") && imp_py.contains("[unlikely"),
+        "Unresolved math_vec.py site must be annotated [unlikely] and upgrade coverage to semantic-verified:\n{}",
+        imp_py
+    );
+
+    // 5. M1.4b Architectural Role Labeling + SQLite cache hit on 2nd run
+    let map1 = ripgraph::run_map_with_options(
+        tmp.path(),
+        None,
+        2000,
+        OutputFormat::Xml,
+        false,
+        true,
+        ClassifierBackend::Auto,
+    )
+    .unwrap();
+    let calls_after_first = role_calls.load(Ordering::SeqCst);
+    assert!(
+        map1.contains("semantic=\"laya\"")
+            && map1.contains("role=\"auth\"")
+            && map1.contains("role=\"storage\"")
+            && calls_after_first > 0,
+        "1st map --semantic must classify roles via Laya:\n{}",
+        map1
+    );
+
+    let map2 = ripgraph::run_map_with_options(
+        tmp.path(),
+        None,
+        2000,
+        OutputFormat::Xml,
+        false,
+        true,
+        ClassifierBackend::Auto,
+    )
+    .unwrap();
+    assert_eq!(
+        role_calls.load(Ordering::SeqCst),
+        calls_after_first,
+        "2nd map --semantic must hit SQLite file_roles cache with 0 extra Laya calls!"
+    );
+    assert!(
+        map2.contains("semantic=\"laya(cached)\"") && map2.contains("role=\"auth\""),
+        "2nd map --semantic must report cached semantic roles:\n{}",
+        map2
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }

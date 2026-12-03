@@ -1993,6 +1993,8 @@ impl CodeGraph {
             target,
             coverage,
             unresolved_same_name,
+            unresolved_verdicts: Vec::new(),
+            risk_triage: Vec::new(),
             related_types,
             other_matches,
             hop1_callers,

@@ -877,19 +877,100 @@ pub fn pack_impact_result(
         }
     }
 
+    // 1c-bis. Laya Semantic Risk Triage (`--task` + Laya online): concise [HIGH]/[MEDIUM]/[SAFE]
+    //         breakdown of Hop-1 production callers right after <all_caller_files>.
+    if show_callers && !report.risk_triage.is_empty() {
+        let high_cnt = report
+            .risk_triage
+            .iter()
+            .filter(|t| t.level == crate::model::RiskLevel::High)
+            .count();
+        let med_cnt = report
+            .risk_triage
+            .iter()
+            .filter(|t| t.level == crate::model::RiskLevel::Medium)
+            .count();
+        let safe_cnt = report
+            .risk_triage
+            .iter()
+            .filter(|t| t.level == crate::model::RiskLevel::Safe)
+            .count();
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<risk_triage classifier=\"{}\" high=\"{}\" medium=\"{}\" safe=\"{}\">\n",
+                xml_escape_attr(classifier_used),
+                high_cnt,
+                med_cnt,
+                safe_cnt
+            )
+        } else {
+            format!(
+                "### Semantic Risk Triage (`{}` · {} HIGH, {} MEDIUM, {} SAFE)\n",
+                classifier_used, high_cnt, med_cnt, safe_cnt
+            )
+        };
+        for item in &report.risk_triage {
+            let row = format!(
+                "  [{} {:.2}] {}:{} (L{}) — {}\n",
+                item.level.as_str(),
+                item.score,
+                item.file_path,
+                item.caller_qname,
+                item.line,
+                item.reason
+            );
+            if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
+                break;
+            }
+            sec.push_str(&row);
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</risk_triage>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+
     // 1d. Honest deterministic diagnostic: if any raw AST calls to `target.name` could not be
     // statically typed, list them explicitly so the agent has zero blind spots.
+    // When Laya disambiguation ran, annotate each site with `[likely 0.94]` or `[unlikely 0.42]`.
     if show_callers && !report.unresolved_same_name.is_empty() {
         let total_unres: usize = report
             .unresolved_same_name
             .iter()
             .map(|(_, ls)| ls.len())
             .sum();
+        let verdict_map: HashMap<(&str, usize), (bool, f64)> = report
+            .unresolved_verdicts
+            .iter()
+            .map(|v| ((v.file_path.as_str(), v.line), (v.likely_match, v.score)))
+            .collect();
+        let likely_cnt = report
+            .unresolved_verdicts
+            .iter()
+            .filter(|v| v.likely_match)
+            .count();
+        let note_attr = if !verdict_map.is_empty() {
+            format!(
+                "Laya disambiguated {} likely match(es) out of {} untyped calls to '{}'",
+                likely_cnt, total_unres, report.target.name
+            )
+        } else {
+            format!(
+                "calls to '{}' with dynamically/untyped receiver; inspect if relevant",
+                report.target.name
+            )
+        };
         let mut sec = if format == OutputFormat::Xml {
             format!(
-                "<unresolved_same_name count=\"{}\" note=\"calls to '{}' with dynamically/untyped receiver; inspect if relevant\">\n",
+                "<unresolved_same_name count=\"{}\" note=\"{}\">\n",
                 total_unres,
-                xml_escape_attr(&report.target.name)
+                xml_escape_attr(&note_attr)
             )
         } else {
             format!(
@@ -898,7 +979,21 @@ pub fn pack_impact_result(
             )
         };
         for (path, lines) in report.unresolved_same_name.iter().take(20) {
-            let ls: Vec<String> = lines.iter().map(|l| format!("L{}", l)).collect();
+            let ls: Vec<String> = lines
+                .iter()
+                .map(|l| {
+                    if let Some(&(likely, sc)) = verdict_map.get(&(path.as_str(), *l)) {
+                        format!(
+                            "L{} [{} {:.2}]",
+                            l,
+                            if likely { "likely" } else { "unlikely" },
+                            sc
+                        )
+                    } else {
+                        format!("L{}", l)
+                    }
+                })
+                .collect();
             let row = format!("  {}: {}\n", path, ls.join(", "));
             if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
                 break;
@@ -1697,6 +1792,8 @@ pub fn pack_repo_map(
     focus_prefix: Option<&str>,
     budget_tokens: usize,
     format: OutputFormat,
+    file_roles: Option<&HashMap<String, (String, f64)>>,
+    role_source: Option<&str>,
 ) -> String {
     let budget = budget_tokens.max(300);
 
@@ -1744,16 +1841,23 @@ pub fn pack_repo_map(
                 break;
             }
             used += t;
-            entries.push(json!({
+            let role_info = file_roles.and_then(|m| m.get(&f.path));
+            let mut obj = json!({
                 "path": f.path,
                 "language": f.language.as_str(),
                 "lines": f.line_count,
                 "pagerank": (*pr * 100.0).round() / 100.0,
                 "skeleton": skel,
-            }));
+            });
+            if let Some((role, conf)) = role_info {
+                obj["role"] = json!(role);
+                obj["role_confidence"] = json!((*conf * 100.0).round() / 100.0);
+            }
+            entries.push(obj);
         }
         return serde_json::to_string_pretty(&json!({
             "repo": repo_name,
+            "semantic_roles": role_source,
             "files_shown": entries.len(),
             "total_files": ranked_files.len(),
             "budget_tokens": budget,
@@ -1773,22 +1877,39 @@ pub fn pack_repo_map(
             .get(&f.id)
             .map(|v| build_file_skeleton(v, 16))
             .unwrap_or_else(|| format!("// {} lines (no top-level symbols)\n", f.line_count));
+        let role_info = file_roles.and_then(|m| m.get(&f.path));
         let block = if format == OutputFormat::Xml {
+            let role_attr = match role_info {
+                Some((role, conf)) => {
+                    format!(
+                        " role=\"{}\" role_conf=\"{:.2}\"",
+                        xml_escape_attr(role),
+                        conf
+                    )
+                }
+                None => String::new(),
+            };
             format!(
-                "<file path=\"{}\" lang=\"{}\" lines=\"{}\" rank=\"{:.2}\">\n{}</file>\n",
+                "<file path=\"{}\" lang=\"{}\" lines=\"{}\" rank=\"{:.2}\"{}>\n{}</file>\n",
                 xml_escape_attr(&f.path),
                 f.language.as_str(),
                 f.line_count,
                 pr,
+                role_attr,
                 skel
             )
         } else {
+            let role_tag = match role_info {
+                Some((role, conf)) => format!(" · role: {} ({:.0}%)", role, conf * 100.0),
+                None => String::new(),
+            };
             format!(
-                "### `{}` ({} · {} lines · rank {:.2})\n```\n{}```\n\n",
+                "### `{}` ({} · {} lines · rank {:.2}{})\n```\n{}```\n\n",
                 f.path,
                 f.language.as_str(),
                 f.line_count,
                 pr,
+                role_tag,
                 skel
             )
         };
@@ -1803,23 +1924,33 @@ pub fn pack_repo_map(
 
     let final_used = estimate_tokens(&body) + 45;
     if format == OutputFormat::Xml {
+        let sem_attr = match role_source {
+            Some(src) => format!(" semantic=\"{}\"", xml_escape_attr(src)),
+            None => String::new(),
+        };
         format!(
-            "<repo_map repo=\"{}\" files_shown=\"{}\" total_files=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</repo_map>\n",
+            "<repo_map repo=\"{}\" files_shown=\"{}\" total_files=\"{}\" budget=\"{}\" used_tokens=\"{}\"{}>\n{}</repo_map>\n",
             xml_escape_attr(repo_name),
             shown,
             ranked_files.len(),
             budget,
             final_used,
+            sem_attr,
             body
         )
     } else {
+        let sem_tag = match role_source {
+            Some(src) => format!(" · semantic: `{}`", src),
+            None => String::new(),
+        };
         format!(
-            "## ripgraph Repo Map (`{}` · {}/{} files · {}/{} tok)\n\n{}",
+            "## ripgraph Repo Map (`{}` · {}/{} files · {}/{} tok{})\n\n{}",
             repo_name,
             shown,
             ranked_files.len(),
             final_used,
             budget,
+            sem_tag,
             body
         )
     }

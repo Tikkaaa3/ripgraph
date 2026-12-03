@@ -168,6 +168,13 @@ impl GraphStore {
                 body_text,
                 tokenize = 'porter unicode61'
             );
+
+            CREATE TABLE IF NOT EXISTS file_roles (
+                file_path TEXT PRIMARY KEY,
+                file_hash TEXT NOT NULL,
+                role TEXT NOT NULL,
+                confidence REAL NOT NULL
+            );
             ",
         )?;
 
@@ -621,6 +628,52 @@ impl GraphStore {
             .conn
             .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
             .optional()?)
+    }
+
+    /// Load cached Laya architectural roles keyed by `file_path -> (file_hash, role, confidence)`.
+    pub fn get_file_roles(&self) -> Result<HashMap<String, (String, String, f64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path, file_hash, role, confidence FROM file_roles")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                ),
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (path, val) = row?;
+            map.insert(path, val);
+        }
+        Ok(map)
+    }
+
+    /// Persist newly classified Laya architectural roles in SQLite so subsequent runs hit cache in 0ms.
+    pub fn upsert_file_roles(&mut self, entries: &[(String, String, String, f64)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO file_roles (file_path, file_hash, role, confidence)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(file_path) DO UPDATE SET
+                    file_hash = excluded.file_hash,
+                    role = excluded.role,
+                    confidence = excluded.confidence",
+            )?;
+            for (path, hash, role, conf) in entries {
+                stmt.execute(params![path, hash, role, conf])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Run weighted SQLite FTS5 BM25 search across symbol names, file paths, signatures,

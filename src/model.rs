@@ -305,11 +305,51 @@ impl ImpactDirection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    High,
+    Medium,
+    Safe,
+}
+
+impl RiskLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RiskLevel::High => "HIGH",
+            RiskLevel::Medium => "MEDIUM",
+            RiskLevel::Safe => "SAFE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RiskTriageItem {
+    pub file_path: String,
+    pub caller_qname: String,
+    pub line: usize,
+    pub level: RiskLevel,
+    pub score: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnresolvedVerdict {
+    pub file_path: String,
+    pub line: usize,
+    pub likely_match: bool,
+    pub score: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactReport {
     pub target: Symbol,
     pub coverage: String,
     pub unresolved_same_name: Vec<(String, Vec<usize>)>,
+    #[serde(default)]
+    pub unresolved_verdicts: Vec<UnresolvedVerdict>,
+    #[serde(default)]
+    pub risk_triage: Vec<RiskTriageItem>,
     pub related_types: Vec<Symbol>,
     pub other_matches: Vec<Symbol>,
     pub hop1_callers: Vec<ImpactCaller>,
