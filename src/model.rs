@@ -11,6 +11,10 @@ pub enum Language {
     Go,
     CSharp,
     Java,
+    C,
+    Cpp,
+    Ruby,
+    Php,
     Markdown,
     Unknown,
 }
@@ -26,6 +30,10 @@ impl Language {
             "go" => Language::Go,
             "cs" => Language::CSharp,
             "java" => Language::Java,
+            "c" | "h" => Language::C,
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
+            "rb" => Language::Ruby,
+            "php" => Language::Php,
             "md" | "mdx" => Language::Markdown,
             _ => Language::Unknown,
         }
@@ -41,6 +49,10 @@ impl Language {
             Language::Go => "go",
             Language::CSharp => "csharp",
             Language::Java => "java",
+            Language::C => "c",
+            Language::Cpp => "cpp",
+            Language::Ruby => "ruby",
+            Language::Php => "php",
             Language::Markdown => "markdown",
             Language::Unknown => "unknown",
         }
@@ -56,6 +68,10 @@ impl Language {
             "go" => Language::Go,
             "csharp" => Language::CSharp,
             "java" => Language::Java,
+            "c" => Language::C,
+            "cpp" => Language::Cpp,
+            "ruby" => Language::Ruby,
+            "php" => Language::Php,
             "markdown" => Language::Markdown,
             _ => Language::Unknown,
         }

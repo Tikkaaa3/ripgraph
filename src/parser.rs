@@ -93,6 +93,10 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         Language::Go => tree_sitter_go::LANGUAGE.into(),
         Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         Language::Java => tree_sitter_java::LANGUAGE.into(),
+        Language::C => tree_sitter_c::LANGUAGE.into(),
+        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+        Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+        Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
         Language::Markdown | Language::Unknown => return Ok(None),
     };
     parser.set_language(&ts_lang)?;
@@ -394,6 +398,78 @@ fn walk_node(node: Node, ctx: &mut ExtractCtx) {
                     alias: None,
                     line: node.start_position().row + 1,
                 });
+            }
+        }
+        (Language::C | Language::Cpp, "preproc_include") => {
+            if let Some(p) = node.child_by_field_name("path") {
+                let raw = ctx
+                    .text(p)
+                    .trim()
+                    .trim_matches('"')
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .to_string();
+                if !raw.is_empty() {
+                    ctx.imports.push(ParsedImport {
+                        raw_module: raw,
+                        imported_name: None,
+                        alias: None,
+                        line: node.start_position().row + 1,
+                    });
+                }
+            }
+        }
+        (Language::Ruby, "call") => {
+            if let Some(m) = node.child_by_field_name("method") {
+                let mn = ctx.text(m).trim();
+                if mn == "require" || mn == "require_relative" {
+                    if let Some(args) = node.child_by_field_name("arguments") {
+                        let raw = ctx
+                            .text(args)
+                            .trim()
+                            .trim_matches(|c| c == '(' || c == ')' || c == '\'' || c == '"')
+                            .trim()
+                            .to_string();
+                        if !raw.is_empty() {
+                            ctx.imports.push(ParsedImport {
+                                raw_module: raw,
+                                imported_name: None,
+                                alias: None,
+                                line: node.start_position().row + 1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        (Language::Php, "namespace_use_declaration") => {
+            let txt = ctx
+                .text(node)
+                .trim()
+                .trim_start_matches("use")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            for part in txt.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let (path_part, alias) = if let Some((a, b)) = p.split_once(" as ") {
+                    (a.trim(), Some(b.trim().to_string()))
+                } else {
+                    (p, None)
+                };
+                let norm = path_part.trim_start_matches('\\').replace('\\', "/");
+                let short = norm.rsplit('/').next().map(|s| s.to_string());
+                if !norm.is_empty() {
+                    ctx.imports.push(ParsedImport {
+                        raw_module: norm,
+                        imported_name: short,
+                        alias,
+                        line: node.start_position().row + 1,
+                    });
+                }
             }
         }
         _ => {}
@@ -916,7 +992,208 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
             }
             _ => None,
         },
+        Language::C | Language::Cpp => match kind {
+            "function_definition" => {
+                let decl = node.child_by_field_name("declarator")?;
+                let raw_name = extract_c_declarator_name(decl, ctx)?;
+                let trimmed = ctx.text(node).trim_start();
+                let exported = !trimmed.starts_with("static ");
+                let (sym_kind, sym_name) = if let Some((owner, meth)) = raw_name.rsplit_once("::") {
+                    // C++ out-of-line method `ClassName::method(...)`
+                    let mut sym = make_sym(
+                        meth.trim(),
+                        SymbolKind::Method,
+                        start_line,
+                        end_line,
+                        exported,
+                        Vec::new(),
+                        node,
+                        ctx,
+                    );
+                    sym.qualified_name = format!("{}::{}", owner.trim(), meth.trim());
+                    return Some((sym, false, true));
+                } else if ctx.scope_stack.is_empty() {
+                    (SymbolKind::Function, raw_name)
+                } else {
+                    (SymbolKind::Method, raw_name)
+                };
+                Some((
+                    make_sym(&sym_name, sym_kind, start_line, end_line, exported, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            "struct_specifier" | "class_specifier" => {
+                // Only emit definitions with a body (`field_declaration_list`), not forward decls or type refs
+                node.child_by_field_name("body")?;
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                if name.is_empty() {
+                    return None;
+                }
+                let sym_kind = if kind == "class_specifier" {
+                    SymbolKind::Class
+                } else {
+                    SymbolKind::Struct
+                };
+                Some((
+                    make_sym(name, sym_kind, start_line, end_line, true, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "enum_specifier" => {
+                node.child_by_field_name("body")?;
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                if name.is_empty() {
+                    return None;
+                }
+                Some((
+                    make_sym(name, SymbolKind::Enum, start_line, end_line, true, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "namespace_definition" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                if name.is_empty() {
+                    return None;
+                }
+                Some((
+                    make_sym(name, SymbolKind::Module, start_line, end_line, true, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            _ => None,
+        },
+        Language::Ruby => match kind {
+            "class" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let mut supers = Vec::new();
+                if let Some(sc) = node.child_by_field_name("superclass") {
+                    let s = ctx.text(sc).trim().trim_start_matches('<').trim();
+                    if !s.is_empty() {
+                        supers.push(s.to_string());
+                    }
+                }
+                Some((
+                    make_sym(name, SymbolKind::Class, start_line, end_line, true, supers, node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "module" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                Some((
+                    make_sym(name, SymbolKind::Module, start_line, end_line, true, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "method" | "singleton_method" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let sym_kind = if ctx.scope_stack.is_empty() {
+                    SymbolKind::Function
+                } else {
+                    SymbolKind::Method
+                };
+                Some((
+                    make_sym(name, sym_kind, start_line, end_line, !name.starts_with('_'), Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            _ => None,
+        },
+        Language::Php => match kind {
+            "class_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                Some((
+                    make_sym(name, SymbolKind::Class, start_line, end_line, true, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "interface_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                Some((
+                    make_sym(name, SymbolKind::Interface, start_line, end_line, true, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "trait_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                Some((
+                    make_sym(name, SymbolKind::Trait, start_line, end_line, true, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "enum_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                Some((
+                    make_sym(name, SymbolKind::Enum, start_line, end_line, true, Vec::new(), node, ctx),
+                    true,
+                    false,
+                ))
+            }
+            "function_definition" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                Some((
+                    make_sym(name, SymbolKind::Function, start_line, end_line, true, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            "method_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let txt = ctx.text(node).trim_start();
+                let exported = !txt.starts_with("private") && !txt.starts_with("protected");
+                Some((
+                    make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
+                    false,
+                    true,
+                ))
+            }
+            _ => None,
+        },
         Language::Markdown | Language::Unknown => None,
+    }
+}
+
+/// Recursively unwrap C/C++ declarators (`pointer_declarator`, `reference_declarator`,
+/// `function_declarator`, `parenthesized_declarator`) to extract the function/method name.
+fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
+    match node.kind() {
+        "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name" => {
+            let s = ctx.text(node).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+        _ => {
+            if let Some(inner) = node.child_by_field_name("declarator") {
+                if let Some(n) = extract_c_declarator_name(inner, ctx) {
+                    return Some(n);
+                }
+            }
+            let mut cursor = node.walk();
+            for ch in node.children(&mut cursor) {
+                if matches!(
+                    ch.kind(),
+                    "identifier"
+                        | "field_identifier"
+                        | "qualified_identifier"
+                        | "function_declarator"
+                        | "pointer_declarator"
+                        | "reference_declarator"
+                ) {
+                    if let Some(n) = extract_c_declarator_name(ch, ctx) {
+                        return Some(n);
+                    }
+                }
+            }
+            None
+        }
     }
 }
 
@@ -1815,10 +2092,57 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
     let line = node.start_position().row + 1;
 
     let fn_node = match (ctx.language, kind) {
-        (Language::Rust | Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Go, "call_expression") => {
-            node.child_by_field_name("function")
-        }
+        (
+            Language::Rust
+            | Language::TypeScript
+            | Language::Tsx
+            | Language::JavaScript
+            | Language::Go
+            | Language::C
+            | Language::Cpp,
+            "call_expression",
+        ) => node.child_by_field_name("function"),
         (Language::Python, "call") => node.child_by_field_name("function"),
+        (Language::Ruby, "call") => {
+            let name = node.child_by_field_name("method").map(|n| ctx.text(n).trim());
+            let obj = node
+                .child_by_field_name("receiver")
+                .map(|n| clean_receiver(ctx.text(n)));
+            if let Some(callee) = name {
+                if !callee.is_empty()
+                    && callee != "require"
+                    && callee != "require_relative"
+                    && !is_noise_call(callee)
+                {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: obj.filter(|s| !s.is_empty()),
+                        callee_name: callee.to_string(),
+                        line,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::Php, "function_call_expression") => node.child_by_field_name("function"),
+        (Language::Php, "member_call_expression" | "scoped_call_expression") => {
+            let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim());
+            let obj = node
+                .child_by_field_name("object")
+                .or_else(|| node.child_by_field_name("scope"))
+                .map(|n| clean_receiver(ctx.text(n).trim_start_matches('$')));
+            if let Some(callee) = name {
+                if !callee.is_empty() && !is_noise_call(callee) {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: obj.filter(|s| !s.is_empty()),
+                        callee_name: callee.to_string(),
+                        line,
+                    });
+                }
+            }
+            return;
+        }
         (Language::CSharp, "invocation_expression") => node.child_by_field_name("function"),
         (Language::Java, "method_invocation") => {
             let name = node.child_by_field_name("name").map(|n| ctx.text(n));
@@ -1844,7 +2168,9 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
         return;
     }
 
-    let (receiver, callee) = if let Some((lhs, rhs)) = raw.rsplit_once('.') {
+    let (receiver, callee) = if let Some((lhs, rhs)) = raw.rsplit_once("->") {
+        (Some(clean_receiver(lhs)), rhs.trim())
+    } else if let Some((lhs, rhs)) = raw.rsplit_once('.') {
         (Some(clean_receiver(lhs)), rhs.trim())
     } else if let Some((lhs, rhs)) = raw.rsplit_once("::") {
         (Some(clean_receiver(lhs)), rhs.trim())

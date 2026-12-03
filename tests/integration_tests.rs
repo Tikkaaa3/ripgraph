@@ -3305,3 +3305,98 @@ fn v010_batch3_ui_overview_and_static_offline_export() {
         "Static UI export must embed live JSON snapshot cleanly"
     );
 }
+
+#[test]
+fn v010_batch4_c_cpp_ruby_php_parsers() {
+    let tmp = TempDir::new().unwrap();
+
+    // C
+    write_test_file(
+        &tmp,
+        "c/engine.c",
+        r#"
+#include "engine.h"
+int compute_checksum(int x) { return x * 31; }
+int run_pipeline(int v) { return compute_checksum(v); }
+"#,
+    );
+    // C++
+    write_test_file(
+        &tmp,
+        "cpp/cache.cpp",
+        r#"
+namespace storage {
+class CacheStore {
+public:
+    int fetch_entry(int id) { return id + 1; }
+};
+}
+int read_through(storage::CacheStore* c, int id) {
+    return c->fetch_entry(id);
+}
+"#,
+    );
+    // Ruby
+    write_test_file(
+        &tmp,
+        "rb/billing.rb",
+        r#"
+require_relative "ledger"
+class InvoiceService
+  def finalize_invoice(id)
+    id.to_s
+  end
+end
+def handle_webhook(svc, id)
+  svc.finalize_invoice(id)
+end
+"#,
+    );
+    // PHP
+    write_test_file(
+        &tmp,
+        "php/mailer.php",
+        r#"<?php
+use App\Queue\Dispatcher;
+class Mailer {
+    public function send_receipt($user) {
+        return $user;
+    }
+}
+function notify_buyer($mailer, $u) {
+    return $mailer->send_receipt($u);
+}
+"#,
+    );
+
+    let stats = ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+    assert_eq!(stats.files_total, 4);
+
+    // Verify impact call resolution across all 4 newly supported languages
+    for (target, expected_caller) in [
+        ("compute_checksum", "run_pipeline"),
+        ("fetch_entry", "read_through"),
+        ("finalize_invoice", "handle_webhook"),
+        ("send_receipt", "notify_buyer"),
+    ] {
+        let imp = ripgraph::run_impact(
+            tmp.path(),
+            target,
+            None,
+            2,
+            10,
+            2500,
+            ClassifierBackend::None,
+            OutputFormat::Xml,
+            false,
+        )
+        .unwrap();
+        assert!(
+            imp.contains(expected_caller),
+            "Impact for {} must find caller {}:\n{}",
+            target,
+            expected_caller,
+            imp
+        );
+    }
+}
