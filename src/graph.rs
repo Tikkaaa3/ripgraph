@@ -942,27 +942,57 @@ impl CodeGraph {
         (ranked, call_paths, has_exact_symbol_hit)
     }
 
+    /// Split a `path:symbol` spec at the first single `:` (never splitting inside `::` and
+    /// skipping Windows drive prefixes like `C:\...`), so `tsdb/compact.go:LeveledCompactor::Plan`
+    /// cleanly splits into `("tsdb/compact.go", "LeveledCompactor::Plan")`.
+    fn split_path_and_sym(q: &str) -> Option<(&str, &str)> {
+        let bytes = q.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b':' {
+                let prev_colon = i > 0 && bytes[i - 1] == b':';
+                let next_colon = i + 1 < bytes.len() && bytes[i + 1] == b':';
+                if prev_colon || next_colon {
+                    continue;
+                }
+                // Skip Windows drive letter prefix (`C:\...` or `C:/...`)
+                if i == 1 && bytes[0].is_ascii_alphabetic() {
+                    continue;
+                }
+                let left = &q[..i];
+                let right = &q[i + 1..];
+                if !right.is_empty() && (left.contains('/') || left.contains('\\') || left.contains('.')) {
+                    return Some((left, right));
+                }
+            }
+        }
+        None
+    }
+
     /// Find matching target symbols for `ripgraph impact` and `ripgraph slice`.
     pub fn find_target_symbols(&self, query: &str) -> Vec<Symbol> {
         let q = query.trim();
         let q_lower = q.to_ascii_lowercase();
 
-        let (path_filter, orig_sym_query, sym_query) = if let Some((left, right)) = q.rsplit_once(':') {
-            if !left.ends_with(':') && (left.contains('/') || left.contains('.')) {
-                (
-                    Some(left.to_ascii_lowercase()),
-                    right.to_string(),
-                    right.to_ascii_lowercase(),
-                )
-            } else {
-                (None, q.to_string(), q_lower.clone())
-            }
+        let (path_filter, orig_sym_query, sym_query) = if let Some((left, right)) = Self::split_path_and_sym(q) {
+            (
+                Some(left.replace('\\', "/").to_ascii_lowercase()),
+                right.to_string(),
+                right.to_ascii_lowercase(),
+            )
         } else {
             (None, q.to_string(), q_lower.clone())
         };
         let orig_sym_query_norm = orig_sym_query.replace("::", ".");
         let sym_query_norm = sym_query.replace("::", ".");
         let sym_query_canon = canonical_ident(&sym_query_norm);
+        // Optional `mod::fn` lookup (`coop::budget` -> file stem or parent dir `coop` + symbol `budget`)
+        let mod_leaf_query: Option<(&str, &str)> = if path_filter.is_none() {
+            sym_query_norm
+                .rsplit_once('.')
+                .filter(|(m, l)| m.len() >= 2 && !l.is_empty())
+        } else {
+            None
+        };
 
         let mut scored: Vec<(i32, usize, usize, usize, &Symbol)> = Vec::new();
         for s in self.symbols.values() {
@@ -976,10 +1006,31 @@ impl CodeGraph {
             let qname_norm = qname_l.replace("::", ".");
             let qname_orig_norm = s.qualified_name.replace("::", ".");
             let name_canon = canonical_ident(&s.name);
+            let fp_lower_pre = s.file_path.to_ascii_lowercase();
+            let mod_path_match = mod_leaf_query.map(|(mod_part, leaf)| {
+                if name_l != leaf && qname_norm != leaf {
+                    return false;
+                }
+                let mod_seg = mod_part.rsplit('.').next().unwrap_or(mod_part);
+                let file_stem = fp_lower_pre
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&fp_lower_pre)
+                    .split('.')
+                    .next()
+                    .unwrap_or("");
+                let parent_dir = fp_lower_pre
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.rsplit('/').next().unwrap_or(d))
+                    .unwrap_or("");
+                file_stem == mod_seg || (file_stem == "mod" && parent_dir == mod_seg) || parent_dir == mod_seg
+            }).unwrap_or(false);
             let mut rank = if qname_norm == sym_query_norm {
                 100
             } else if name_l == sym_query_norm {
                 90
+            } else if mod_path_match {
+                88
             } else if qname_norm.ends_with(&format!(".{}", sym_query_norm)) {
                 85
             } else if sym_query_canon.len() >= 4 && name_canon == sym_query_canon {
@@ -1470,7 +1521,35 @@ impl CodeGraph {
                 if resolved_call_sites.contains(&(*fid, *line)) {
                     continue;
                 }
+                // Never flag recursive self-calls or internal calls inside the target symbol's own body
+                // as "unresolved callers" (resolver intentionally omits self-edges).
+                if *fid == target.file_id && *line >= target.start_line && *line <= target.end_line {
+                    continue;
+                }
                 if let Some(ref owner_l) = owner_type_lower {
+                    // When target is a scoped `Type::method` (e.g. `SearcherBuilder::new`, `Handle::current`),
+                    // skip calls with an explicit DIFFERENT UpperCamelCase type receiver (`LineBufferBuilder::new`).
+                    if let Some(r) = recv.as_deref() {
+                        let r_tail = r
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(r)
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(r)
+                            .trim();
+                        if r_tail.len() >= 2
+                            && r_tail
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_uppercase())
+                                .unwrap_or(false)
+                            && r_tail != "Self"
+                            && r_tail.to_ascii_lowercase() != *owner_l
+                        {
+                            continue;
+                        }
+                    }
                     let recv_matches = recv
                         .as_deref()
                         .map(|r| {
@@ -1984,7 +2063,8 @@ impl CodeGraph {
                 }
             }
 
-            // Otherwise treat as a symbol query (`Type::method`, `ApiError`, `file:symbol`)
+            // Otherwise treat as a symbol query (`Type::method`, `ApiError`, `file:Type::method`),
+            // OR as a bare indexed file path (`tokio/src/runtime/runtime.rs` -> slice L1..end up to budget).
             let hits = self.find_target_symbols(spec);
             if let Some(sym) = hits.first() {
                 out.push(ResolvedSlice {
@@ -1997,6 +2077,30 @@ impl CodeGraph {
                         sym.qualified_name, sym.start_line, sym.end_line
                     )),
                 });
+            } else if !spec.contains(':') && (spec.contains('/') || spec.contains('\\') || spec.contains('.')) {
+                let norm = spec.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+                let matched_file = self
+                    .files
+                    .values()
+                    .find(|f| f.path.to_ascii_lowercase() == norm)
+                    .or_else(|| {
+                        self.files
+                            .values()
+                            .filter(|f| {
+                                let fp = f.path.to_ascii_lowercase();
+                                fp.ends_with(&format!("/{}", norm))
+                            })
+                            .min_by_key(|f| f.path.len())
+                    });
+                if let Some(f) = matched_file {
+                    out.push(ResolvedSlice {
+                        label: spec.to_string(),
+                        file_path: f.path.clone(),
+                        start_line: 1,
+                        end_line: f.line_count.max(1),
+                        enclosing_symbol: None,
+                    });
+                }
             }
         }
         out

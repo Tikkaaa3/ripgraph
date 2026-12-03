@@ -449,29 +449,40 @@ pub fn run_slice(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
-    // Fast path: when EVERY spec is a file-based `path:start-end` or `path:line`, verify only
-    // those files' mtimes (<1ms, zero `git` subprocess spawns) and load only their symbols!
+    // Fast path: when EVERY spec specifies a file path (`path:start-end`, `path:line`,
+    // `path:Type::Method`, or bare `path/to/file.ext`), verify only those files' mtimes
+    // (<1ms, zero `git` subprocess spawns) and load only their symbols!
     let mut file_paths = Vec::new();
     let mut all_file_specs = !specs.is_empty();
     for raw in specs {
         let s = raw.trim();
-        if let Some((left, right)) = s.rsplit_once(':') {
-            let rc = right.trim_start_matches('L').trim_start_matches('l');
-            let is_range_or_line = rc.parse::<usize>().is_ok()
-                || rc
-                    .split_once('-')
-                    .map(|(a, b)| {
-                        a.parse::<usize>().is_ok()
-                            && b.trim_start_matches('L').trim_start_matches('l').parse::<usize>().is_ok()
-                    })
-                    .unwrap_or(false);
-            if is_range_or_line {
-                file_paths.push(left.to_string());
-                continue;
+        let mut extracted_path: Option<&str> = None;
+        // Scan for first single `:` (not `::`, skipping Windows drive letter `C:`)
+        let bytes = s.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b':' {
+                let prev_c = i > 0 && bytes[i - 1] == b':';
+                let next_c = i + 1 < bytes.len() && bytes[i + 1] == b':';
+                if prev_c || next_c || (i == 1 && bytes[0].is_ascii_alphabetic()) {
+                    continue;
+                }
+                let left = &s[..i];
+                let right = &s[i + 1..];
+                if !right.is_empty() && (left.contains('/') || left.contains('\\') || left.contains('.')) {
+                    extracted_path = Some(left);
+                    break;
+                }
             }
         }
-        all_file_specs = false;
-        break;
+        if extracted_path.is_none() && !s.contains(':') && (s.contains('/') || s.contains('\\')) {
+            extracted_path = Some(s);
+        }
+        if let Some(p) = extracted_path {
+            file_paths.push(p.to_string());
+        } else {
+            all_file_specs = false;
+            break;
+        }
     }
 
     let (files, symbols) = if all_file_specs {
