@@ -211,7 +211,7 @@ fn download_file_with_progress(url: &str, dest: &Path, label: &str) -> Result<()
         .build();
     let resp = agent
         .get(url)
-        .set("User-Agent", "ripgraph-laya-installer/0.9")
+        .set("User-Agent", concat!("ripgraph/", env!("CARGO_PKG_VERSION")))
         .call()
         .with_context(|| format!("downloading {}", url))?;
 
@@ -405,7 +405,7 @@ fn download_llama_server(custom_url: Option<&str>) -> Result<PathBuf> {
             .build();
         let release: serde_json::Value = agent
             .get(LLAMA_CPP_RELEASES_API)
-            .set("User-Agent", "ripgraph-laya-installer/0.9")
+            .set("User-Agent", concat!("ripgraph/", env!("CARGO_PKG_VERSION")))
             .call()
             .context("fetching llama.cpp latest release metadata")?
             .into_json()?;

@@ -56,7 +56,7 @@ Instead of dumping raw grep lines or bloated file reads into an LLM's context wi
 
 ```bash
 ripgraph impact Handle::current \
-  --task "return Result<Handle, TryCurrentError> instead of panicking" \
+  --task "return Result<Handle, TryCurrentError> instead of panicking when outside runtime" \
   --budget 3000
 ```
 
@@ -64,20 +64,24 @@ ripgraph impact Handle::current \
 <impact_pack target="tokio/src/runtime/handle.rs:Handle::current"
              coverage="exact" classifier="laya(risk-triage)"
              prod_hop1="12" hop1_truncated="2" hop2="16" hop3="16" deeper="15"
-             budget="3000" used_tokens="2931">
+             budget="3000" used_tokens="2949">
 
-<target path="tokio/src/runtime/handle.rs" symbol="Handle::current" lines="177-180">
-177:     pub fn current() -> Self {
-178:         context::current()
-179:     }
+<target path="tokio/src/runtime/handle.rs" symbol="Handle::current" lines="144-148">
+144:     pub fn current() -> Self {
+145:         Handle {
+146:             inner: scheduler::Handle::current(),
+147:         }
+148:     }
 </target>
 
-<all_caller_files total_files="18" prod_files="10" test_files="8" total_sites="28" coverage="exact">
-  tokio/src/task/builder.rs
-    Builder::spawn_blocking (L175-210): L194
+<all_caller_files total_files="20" prod_files="10" test_files="10" total_sites="54" coverage="exact">
+  tokio-util/src/io/sync_bridge.rs
+    SyncIoBridge::new (L393-395): L394
   tokio/src/runtime/blocking/pool.rs
-    spawn_mandatory_blocking (L250-270): L262
-    spawn_blocking (L235-248): L243
+    spawn_blocking (L238-245): L243
+    spawn_mandatory_blocking (L257-264): L262
+  tokio/src/task/builder.rs
+    Builder::spawn_blocking (L186-196): L194
   ...
 </all_caller_files>
 
@@ -86,6 +90,7 @@ ripgraph impact Handle::current \
   [HIGH 0.78] tokio/src/io/bsd/poll_aio.rs:Aio::new_with_interest (L143) — direct breaking dependency
   [HIGH 0.78] tokio/src/runtime/blocking/pool.rs:spawn_mandatory_blocking (L262) — direct breaking dependency
   [MEDIUM 0.72] tokio/src/runtime/blocking/pool.rs:spawn_blocking (L243) — review callsite behavior
+  ...
 </risk_triage>
 
 <hop1_callers prod_total="12" snippets_shown="10" omitted_prod_snippets="2">
@@ -176,7 +181,7 @@ Need to share a snapshot in a PR or open it completely offline? Run `ripgraph ui
 
 ## Benchmarks (Honest Numbers)
 
-We evaluated `ripgraph` (`v0.8.8`, before the `v0.9.0` Laya upgrade) across **12 public repositories in 4 languages** (`tokio`, `axum`, `ripgrep`, `caddy`, `prometheus`, `cli/cli`, `django`, `fastapi`, `pytest`, `nestjs`, `vite`, `trpc`), with **4 real-world engineering tasks per repo × 3 repeated trials = 576 Claude Haiku runs** comparing:
+I evaluated `ripgraph` (`v0.8.8`, before the `v0.9.0` Laya upgrade) across **12 public repositories in 4 languages** (`tokio`, `axum`, `ripgrep`, `caddy`, `prometheus`, `cli/cli`, `django`, `fastapi`, `pytest`, `nestjs`, `vite`, `trpc`), with **4 real-world engineering tasks per repo × 3 repeated trials = 576 Claude Haiku runs** comparing:
 
 - **Baseline** — standard Claude Code tools (`Grep`, `Glob`, `Read`)
 - **Graphify** — pre-indexed Graphify knowledge graph
@@ -187,16 +192,16 @@ We evaluated `ripgraph` (`v0.8.8`, before the `v0.9.0` Laya upgrade) across **12
 
 | Tool | Accuracy | Turns | Wall Time | Input Tokens | Raw Cost | Cache-Norm Cost | Primary Tool Calls / Run |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Baseline** | 99.0 ± 4.3% | 25.5 ± 10.1 | 72.6 ± 24.9s | 567.6K ± 272.8K | \$0.0273 | \$0.1079 | 0.0 |
-| **Graphify** | 99.5 ± 2.5% | 24.1 ± 8.7 | 79.2 ± 26.7s | 585.3K ± 252.9K | \$0.0237 | \$0.1111 | 2.3 |
-| **CBM (MCP)** | 99.3 ± 3.6% | 24.5 ± 9.4 | 65.9 ± 21.5s | 550.1K ± 292.8K | \$0.0236 | \$0.1009 | 1.1 |
-| **ripgraph** | **98.9 ± 7.9%\*** | **11.2 ± 5.6** | **54.0 ± 25.4s\*\*** | **377.1K ± 203.3K** | **\$0.0166** | **\$0.0748** | **6.2** |
+| **Baseline** | 99.0 ± 4.3% | 25.5 ± 10.1 | 72.6 ± 24.9s | 567.6K ± 272.8K | `$0.0273` | `$0.1079` | 0.0 |
+| **Graphify** | 99.5 ± 2.5% | 24.1 ± 8.7 | 79.2 ± 26.7s | 585.3K ± 252.9K | `$0.0237` | `$0.1111` | 2.3 |
+| **CBM (MCP)** | 99.3 ± 3.6% | 24.5 ± 9.4 | 65.9 ± 21.5s | 550.1K ± 292.8K | `$0.0236` | `$0.1009` | 1.1 |
+| **ripgraph** | **98.9 ± 7.9%\*** | **11.2 ± 5.6** | **54.0 ± 25.4s\*\*** | **377.1K ± 203.3K** | **`$0.0166`** | **`$0.0748`** | **6.2** |
 
 **Honest notes on those numbers:**
 - **\*Accuracy footnote:** `ripgraph` scored `140/144` perfect `8/8` runs (the highest perfect-run rate of all 4 tools). One single run (`cli/cli`) scored `1/8` due to a Claude Code runner quirk where a backgrounded `rg` timed out at 120s and overwrote the completed `8/8` final message with a 2-sentence status note. Excluding that runner overwrite, `ripgraph` accuracy was **99.5 ± 3.3%**.
 - **\*\*Wall time footnote:** One `fastapi` run experienced a `283s` Anthropic API retry stall (tool time was `3.9s`); excluding that API stall, `ripgraph` wall time was **52.7 ± 16.2s** (lowest variance across all 4 tools).
-- **Why CLI adoption mattered:** Agents called `ripgraph` in **99.3%** of runs (`143/144`, `6.2` calls/run), cutting turns by **~55%** (`11.2` vs `24.1–25.5`) and cache-normalized token cost by **~31%** vs baseline (`\$0.0748` vs `\$0.1079`). By contrast, Claude Haiku skipped CBM's MCP tools in `101/144` runs (`70.1%` zero-tool rate) and fell back to `Grep`/`Read`.
-- **What we haven't re-benchmarked yet:** These 576 runs measure `v0.8.8` structural performance; the new `v0.9.0` Laya semantic features and `v0.10.0` `diff`/`path`/`arch` commands have deterministic integration tests (`26/26` passing) and live repo verification, with a larger `N = 10` Stage 2 benchmark planned next. See [BENCHMARKING.md](BENCHMARKING.md) for methodology.
+- **Why CLI adoption mattered:** Agents called `ripgraph` in **99.3%** of runs (`143/144`, `6.2` calls/run), cutting turns by **~55%** (`11.2` vs `24.1–25.5`) and cache-normalized token cost by **~31%** vs baseline (`$0.0748` vs `$0.1079`). By contrast, Claude Haiku skipped CBM's MCP tools in `101/144` runs (`70.1%` zero-tool rate) and fell back to `Grep`/`Read`.
+- **What hasn't been re-benchmarked yet:** These 576 runs measure `v0.8.8` structural performance; the `v0.9.0` Laya semantic features and `v0.10.0` `diff`/`path`/`arch` commands are covered by deterministic integration tests (`26/26` passing) and live repo checks, with a larger `N = 10` Stage 2 benchmark planned next. See [BENCHMARKING.md](BENCHMARKING.md) for methodology.
 
 ---
 
@@ -206,7 +211,7 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 
 - **Choose `ripgraph`** if you work in a terminal/IDE coding agent (Claude Code, Codex, Cursor, Windsurf, `pi`) and want a **single zero-daemon binary**, fast incremental Tree-sitter indexing, exact blast-radius & git-diff impact analysis, hard token budgets, and optional local semantic triage with Laya.
 - **Choose [Graphify](https://github.com/safishamsi/graphify)** if you want a **multimodal knowledge graph** spanning code, PDFs, papers, screenshots, and whiteboard photos, with Obsidian vault and wiki generation.
-- **Choose [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp)** if your agent runs in a **strict MCP-only sandbox** without shell access (we intentionally do not ship an MCP server today), or if you need cross-repo graphs, Hybrid LSP type checking, or coverage across 100+ niche languages.
+- **Choose [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp)** if your agent runs in a **strict MCP-only sandbox** without shell access (`ripgraph` intentionally does not ship an MCP server today), or if you need cross-repo graphs, Hybrid LSP type checking, or coverage across 100+ niche languages.
 
 ---
 
