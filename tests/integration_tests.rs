@@ -2422,3 +2422,169 @@ func TestHandle(t *testing.T) {
         q
     );
 }
+
+#[test]
+fn v088_slice_path_type_method_bare_file_exact_self_calls_waterfill_outline_and_rust_cfg_macros() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Rust file with `cfg_coop! { ... }` wrapped function + `macro_rules!` + `OtherType::new()` + self-call
+    write_test_file(
+        &tmp,
+        "src/coop/mod.rs",
+        r#"
+macro_rules! impl_handler {
+    ($t:ty) => { impl $t {} };
+}
+
+pub fn budget() -> usize {
+    128
+}
+
+cfg_coop! {
+    /// Poll cooperative budget inside cfg_coop! macro wrapper
+    pub fn poll_proceed(remaining: usize) -> bool {
+        if remaining == 0 {
+            return poll_proceed(1);
+        }
+        remaining > 0
+    }
+}
+
+pub struct Builder;
+pub struct OtherBuilder;
+
+impl OtherBuilder {
+    pub fn new() -> Self {
+        OtherBuilder
+    }
+}
+
+impl Builder {
+    pub fn new() -> Self {
+        let _other = OtherBuilder::new();
+        Builder
+    }
+
+    pub fn run(&self) -> bool {
+        poll_proceed(budget())
+    }
+}
+"#,
+    );
+
+    // 2. Large file (50 functions) + tiny sibling files to verify water-filling `--outline`
+    let mut big_rs = String::new();
+    for i in 0..50 {
+        big_rs.push_str(&format!("pub fn helper_{:02}(x: usize) -> usize {{ x + {} }}\n", i, i));
+    }
+    write_test_file(&tmp, "src/big.rs", &big_rs);
+    write_test_file(&tmp, "src/small_a.rs", "pub fn alpha() {}\n");
+    write_test_file(&tmp, "src/small_b.rs", "pub fn beta() {}\n");
+
+    let stats = ripgraph::index_repo(tmp.path(), 400, true).unwrap();
+    assert!(stats.files_total >= 4);
+
+    // A. Rust `cfg_coop! { ... }` wrapped `poll_proceed` is indexed with exact original line number (> 10)
+    //    AND its recursive self-call does NOT trigger false `coverage="partial"`!
+    let imp_pp = ripgraph::run_impact(
+        tmp.path(),
+        "poll_proceed",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_pp.contains("symbol=\"poll_proceed\"")
+            && imp_pp.contains("lines=\"12-17\"")
+            && imp_pp.contains("coverage=\"exact\"")
+            && imp_pp.contains("Builder::run"),
+        "cfg_coop!-wrapped poll_proceed must be indexed at exact lines 12-17 with coverage=\"exact\":\n{}",
+        imp_pp
+    );
+
+    // B. Scoped `Builder::new` must NOT flag `OtherBuilder::new()` as unresolved same-name -> `coverage="exact"`
+    let imp_new = ripgraph::run_impact(
+        tmp.path(),
+        "src/coop/mod.rs:Builder::new",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_new.contains("symbol=\"Builder::new\"") && imp_new.contains("coverage=\"exact\""),
+        "path:Type::Method impact must resolve Builder::new with coverage=\"exact\" (ignoring OtherBuilder::new):\n{}",
+        imp_new
+    );
+
+    // C. Module-qualified `coop::budget` lookup resolves `src/coop/mod.rs:budget`
+    let imp_mod = ripgraph::run_impact(
+        tmp.path(),
+        "coop::budget",
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_mod.contains("symbol=\"budget\"") && imp_mod.contains("src/coop/mod.rs"),
+        "Module-qualified coop::budget must resolve src/coop/mod.rs:budget:\n{}",
+        imp_mod
+    );
+
+    // D. `ripgraph slice path:Type::Method` AND `ripgraph slice <bare-file>` BOTH resolve cleanly (never shown="0")
+    let sl = ripgraph::run_slice(
+        tmp.path(),
+        &[
+            "src/coop/mod.rs:Builder::run".to_string(),
+            "src/small_a.rs".to_string(),
+        ],
+        3000,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        sl.contains("shown=\"2\"")
+            && sl.contains("Builder::run")
+            && sl.contains("pub fn alpha()"),
+        "slice must support both path:Type::Method and bare file paths:\n{}",
+        sl
+    );
+
+    // E. Rust `macro_rules! impl_handler` is indexed and appears in `--outline`, and water-filling
+    //    gives `src/big.rs` all 50 functions without truncating while budget has plenty of headroom!
+    let ol = ripgraph::run_outline(
+        tmp.path(),
+        &[
+            "src/coop/mod.rs".to_string(),
+            "src/big.rs".to_string(),
+            "src/small_a.rs".to_string(),
+            "src/small_b.rs".to_string(),
+        ],
+        5000,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        ol.contains("impl_handler")
+            && ol.contains("helper_49")
+            && !ol.contains("more symbols"),
+        "outline must include macro_rules! impl_handler and water-fill all 50 helpers in big.rs:\n{}",
+        ol
+    );
+}
