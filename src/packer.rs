@@ -1519,37 +1519,38 @@ pub fn pack_file_outlines(
     }
 
     let hard_limit = budget.saturating_sub(45);
-    let full_max_syms = if outlines.len() <= 2 { 75 } else { 36 };
     let sig_cap = if outlines.len() <= 2 { 85 } else { 72 };
 
-    let render_block = |f: &FileRecord, syms: &[&Symbol], cap: usize, public_only: bool| -> String {
-        let filtered: Vec<&Symbol> = if public_only {
-            let pub_syms: Vec<&Symbol> = syms
-                .iter()
-                .copied()
-                .filter(|s| {
-                    s.exported
-                        || matches!(
-                            s.kind,
-                            SymbolKind::Class | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Struct
-                        )
-                })
-                .collect();
-            if pub_syms.is_empty() {
-                syms.to_vec()
-            } else {
-                pub_syms
-            }
-        } else {
+    fn filter_syms<'a>(syms: &[&'a Symbol], public_only: bool) -> Vec<&'a Symbol> {
+        if !public_only {
+            return syms.to_vec();
+        }
+        let pub_syms: Vec<&'a Symbol> = syms
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.exported
+                    || matches!(
+                        s.kind,
+                        SymbolKind::Class | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Struct
+                    )
+            })
+            .collect();
+        if pub_syms.is_empty() {
             syms.to_vec()
-        };
-        let skel = build_compact_outline(&filtered, cap, sig_cap);
+        } else {
+            pub_syms
+        }
+    }
+
+    let render_block = |f: &FileRecord, filtered: &[&Symbol], total_syms: usize, cap: usize| -> String {
+        let skel = build_compact_outline(filtered, cap, sig_cap);
         if format == OutputFormat::Xml {
             format!(
                 "<file_outline path=\"{}\" lines=\"{}\" symbols=\"{}\">\n{}</file_outline>\n\n",
                 xml_escape_attr(&f.path),
                 f.line_count,
-                syms.len(),
+                total_syms,
                 skel
             )
         } else {
@@ -1557,34 +1558,95 @@ pub fn pack_file_outlines(
                 "### `{}` ({} lines · {} symbols)\n```\n{}```\n\n",
                 f.path,
                 f.line_count,
-                syms.len(),
+                total_syms,
                 skel
             )
         }
     };
 
-    // Pass 1: try full compact outlines; if they exceed budget (or >2400 tok across 3+ large files),
-    // automatically compact to exported/public symbols + balanced per-file cap so ALL requested files stay lean!
+    // Water-filling symbol cap allocation: small files take only the symbols they actually have,
+    // and all unused capacity flows to larger files so large files (`walk.rs`, `fixtures.py`, `server.go`)
+    // are never prematurely truncated while thousands of tokens of `--budget` remain unused!
+    let waterfill_caps = |counts: &[usize], total_slots: usize| -> Vec<usize> {
+        let n = counts.len();
+        let mut caps = vec![0usize; n];
+        let mut remaining_slots = total_slots;
+        let mut active: Vec<usize> = (0..n).collect();
+        while !active.is_empty() && remaining_slots > 0 {
+            let share = (remaining_slots / active.len()).max(1);
+            let mut next_active = Vec::new();
+            let mut progressed = false;
+            for idx in active {
+                if counts[idx] <= share {
+                    caps[idx] = counts[idx];
+                    remaining_slots = remaining_slots.saturating_sub(counts[idx]);
+                    progressed = true;
+                } else {
+                    next_active.push(idx);
+                }
+            }
+            if !progressed {
+                let per = (remaining_slots / next_active.len()).max(1);
+                let mut rem = remaining_slots.saturating_sub(per * next_active.len());
+                for idx in next_active {
+                    let extra = usize::from(rem > 0);
+                    if rem > 0 {
+                        rem -= 1;
+                    }
+                    caps[idx] = (per + extra).min(counts[idx]);
+                }
+                break;
+            }
+            active = next_active;
+        }
+        caps
+    };
+
+    // Pass 1: try untruncated full outlines (up to 250 syms/file); if they fit within target budget
+    // (keep 3+ file outlines lean at <= 3200 tok, 1-2 file outlines up to hard_limit), return them verbatim!
+    let all_filtered: Vec<Vec<&Symbol>> = outlines
+        .iter()
+        .map(|(_, syms)| filter_syms(syms, false))
+        .collect();
     let full_blocks: Vec<String> = outlines
         .iter()
-        .map(|(f, syms)| render_block(f, syms, full_max_syms, false))
+        .zip(all_filtered.iter())
+        .map(|((f, syms), filt)| render_block(f, filt, syms.len(), 250))
         .collect();
     let full_total_toks: usize = full_blocks.iter().map(|b| estimate_tokens(b)).sum();
     let compact_trigger = if outlines.len() >= 3 {
-        hard_limit.min(2400)
+        hard_limit.min(3200)
     } else {
         hard_limit
     };
 
-    let chosen_blocks: Vec<String> = if full_total_toks <= compact_trigger || outlines.len() <= 1 {
+    let chosen_blocks: Vec<String> = if full_total_toks <= compact_trigger {
         full_blocks
     } else {
-        let approx_total_syms = compact_trigger / 12;
-        let per_file_cap = (approx_total_syms / outlines.len().max(1)).clamp(8, 30);
-        outlines
+        // Pass 2: try water-filled full outlines within compact_trigger (or public-only if still huge)
+        let pub_filtered: Vec<Vec<&Symbol>> = outlines
             .iter()
-            .map(|(f, syms)| render_block(f, syms, per_file_cap, true))
-            .collect()
+            .map(|(_, syms)| filter_syms(syms, true))
+            .collect();
+        let pub_full_blocks: Vec<String> = outlines
+            .iter()
+            .zip(pub_filtered.iter())
+            .map(|((f, syms), filt)| render_block(f, filt, syms.len(), 250))
+            .collect();
+        let pub_total_toks: usize = pub_full_blocks.iter().map(|b| estimate_tokens(b)).sum();
+        if pub_total_toks <= compact_trigger {
+            pub_full_blocks
+        } else {
+            let counts: Vec<usize> = pub_filtered.iter().map(|v| v.len()).collect();
+            let approx_total_syms = (compact_trigger / 13).max(outlines.len() * 8);
+            let caps = waterfill_caps(&counts, approx_total_syms);
+            outlines
+                .iter()
+                .zip(pub_filtered.iter())
+                .zip(caps.into_iter())
+                .map(|(((f, syms), filt), cap)| render_block(f, filt, syms.len(), cap.max(8)))
+                .collect()
+        }
     };
 
     let mut body = String::new();
