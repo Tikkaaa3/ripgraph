@@ -252,6 +252,19 @@ enum Commands {
         #[arg(long)]
         no_sync: bool,
     },
+
+    /// Launch an on-demand 4-view local web UI explorer (zero daemon) or export a single offline HTML file
+    Ui {
+        /// Local port to bind (default 7878; use 0 for ephemeral)
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// Do not auto-open the browser
+        #[arg(long)]
+        no_open: bool,
+        /// Export a 100% self-contained single-file offline HTML explorer instead of starting a server
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -866,6 +879,22 @@ fn main() -> Result<()> {
                 !no_sync,
             )?;
             print!("{}", out);
+        }
+        Commands::Ui {
+            port,
+            no_open,
+            export,
+        } => {
+            let root = resolve_repo_root(cli.repo)?;
+            if let Some(out_path) = export {
+                ripgraph::ui::export_ui_html(&root, &out_path)?;
+                println!(
+                    "Exported self-contained offline ripgraph UI to {}",
+                    out_path.display()
+                );
+            } else {
+                ripgraph::ui::serve_ui(&root, port, !no_open)?;
+            }
         }
     }
     Ok(())

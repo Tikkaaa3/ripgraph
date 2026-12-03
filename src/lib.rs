@@ -8,6 +8,7 @@ pub mod reranker;
 pub mod resolver;
 pub mod setup;
 pub mod store;
+pub mod ui;
 
 use crate::graph::{apply_impact_caps, CodeGraph};
 use crate::model::{EdgeKind, ImpactDirection, ParsedFile};

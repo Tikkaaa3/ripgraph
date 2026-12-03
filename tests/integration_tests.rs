@@ -3277,3 +3277,31 @@ pub fn save_row(id: &str) -> u64 {
         );
     }
 }
+
+#[test]
+fn v010_batch3_ui_overview_and_static_offline_export() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/api/server.rs",
+        "use crate::db::store::save;\npub fn boot() { save(); }\n",
+    );
+    write_test_file(&tmp, "src/db/store.rs", "pub fn save() {}\n");
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    let ov = ripgraph::ui::build_ui_overview(tmp.path()).unwrap();
+    assert_eq!(ov["counts"]["files"], 2);
+    assert!(ov["modules"].as_array().unwrap().len() >= 2);
+    assert!(!ov["nodes"].as_array().unwrap().is_empty());
+
+    let html_path = tmp.path().join("out").join("graph.html");
+    ripgraph::ui::export_ui_html(tmp.path(), &html_path).unwrap();
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(
+        html.contains("ripgraph UI")
+            && html.contains("src/api/server.rs")
+            && html.contains("src/db/store.rs")
+            && !html.contains("/*__STATIC_DATA__*/null"),
+        "Static UI export must embed live JSON snapshot cleanly"
+    );
+}
