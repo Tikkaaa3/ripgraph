@@ -3400,3 +3400,46 @@ function notify_buyer($mailer, $u) {
         );
     }
 }
+
+#[test]
+fn v0101_security_hardening_xss_host_check_git_arg_injection_and_filename_sanitization() {
+    // 1. UI export escapes `<`/`>`/`&` inside JSON (blocks `</SCRIPT>` breakout) and has zero inline `onclick=`
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/untrusted.rs",
+        "/// </SCRIPT><img src=x onerror=alert(1)>\npub fn safe_fn() {}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+    let html_path = tmp.path().join("export.html");
+    ripgraph::ui::export_ui_html(tmp.path(), &html_path).unwrap();
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(!html.contains("onclick=\""), "UI must use data-* delegated handlers, never inline onclick=");
+    assert!(!html.contains("</SCRIPT>"), "Exported HTML must escape uppercase </SCRIPT> inside JSON");
+
+    // 2. DNS rebinding Host allowlist
+    assert!(ripgraph::ui::is_allowed_host("127.0.0.1:7878", 7878));
+    assert!(ripgraph::ui::is_allowed_host("localhost:7878", 7878));
+    assert!(ripgraph::ui::is_allowed_host("[::1]:7878", 7878));
+    assert!(!ripgraph::ui::is_allowed_host("evil.com:7878", 7878));
+    assert!(!ripgraph::ui::is_allowed_host("127.0.0.1.evil.com:7878", 7878));
+    assert!(!ripgraph::ui::is_allowed_host("127.0.0.1:9999", 7878));
+
+    // 3. Git argument injection blocked in `git_diff_changed_lines`
+    assert!(ripgraph::git::git_diff_changed_lines(tmp.path(), Some("--output=/tmp/pwn")).is_err());
+    assert!(ripgraph::git::git_diff_changed_lines(tmp.path(), Some("--ext-diff")).is_err());
+
+    // 4. Downloaded filename sanitizer strips path traversal & shell/PowerShell metacharacters
+    assert_eq!(
+        ripgraph::laya::sanitize_download_filename("https://x.test/../../evil';calc;'.zip?sig=1", "fallback.zip"),
+        "evilcalc.zip"
+    );
+    assert_eq!(
+        ripgraph::laya::sanitize_download_filename("https://x.test/..hidden", "fallback.gguf"),
+        "hidden"
+    );
+    assert_eq!(
+        ripgraph::laya::sanitize_download_filename("https://x.test/a..b.zip", "fallback.zip"),
+        "fallback.zip"
+    );
+}

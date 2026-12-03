@@ -252,7 +252,12 @@ pub fn build_ui_overview(repo_root: &Path) -> Result<Value> {
 /// Export a 100% self-contained single-file offline HTML explorer (`ripgraph ui --export graph.html`).
 pub fn export_ui_html(repo_root: &Path, output_path: &Path) -> Result<()> {
     let overview = build_ui_overview(repo_root)?;
-    let json_str = serde_json::to_string(&overview)?.replace("</script>", "<\\/script>");
+    // Escape `<`, `>`, `&` as JSON unicode escapes so neither `</script>`, `</SCRIPT>`, nor `<!--`
+    // inside untrusted repo symbols/paths can ever break out of the embedded <script> block.
+    let json_str = serde_json::to_string(&overview)?
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
     let html = UI_HTML_TEMPLATE.replace("/*__STATIC_DATA__*/null", &json_str);
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -302,6 +307,22 @@ fn parse_query_params(raw_query: &str) -> HashMap<String, String> {
     map
 }
 
+/// Strict Host/Origin guard to prevent DNS rebinding and cross-origin reads against `ripgraph ui`.
+pub fn is_allowed_host(host: &str, actual_port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == format!("127.0.0.1:{}", actual_port)
+        || h == format!("localhost:{}", actual_port)
+        || h == format!("[::1]:{}", actual_port)
+        || (actual_port == 80 && (h == "127.0.0.1" || h == "localhost"))
+}
+
+fn is_allowed_origin(origin: &str, actual_port: u16) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{}", actual_port)
+        || o == format!("http://localhost:{}", actual_port)
+        || o == format!("http://[::1]:{}", actual_port)
+}
+
 fn write_http_response(
     stream: &mut std::net::TcpStream,
     status: &str,
@@ -309,7 +330,7 @@ fn write_http_response(
     body: &[u8],
 ) {
     let hdr = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.len()
@@ -364,7 +385,32 @@ pub fn serve_ui(repo_root: &Path, port: u16, auto_open: bool) -> Result<()> {
             _ => continue,
         };
         let req = String::from_utf8_lossy(&buf[..n]);
-        let first_line = req.lines().next().unwrap_or("");
+        let mut lines = req.lines();
+        let first_line = lines.next().unwrap_or("");
+        let mut host_hdr: Option<&str> = None;
+        let mut origin_hdr: Option<&str> = None;
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("host") {
+                    host_hdr = Some(v.trim());
+                } else if k.eq_ignore_ascii_case("origin") {
+                    origin_hdr = Some(v.trim());
+                }
+            }
+        }
+        let host_ok = host_hdr
+            .map(|h| is_allowed_host(h, actual_port))
+            .unwrap_or(false);
+        let origin_ok = origin_hdr
+            .map(|o| is_allowed_origin(o, actual_port))
+            .unwrap_or(true);
+        if !host_ok || !origin_ok {
+            write_http_response(&mut stream, "403 Forbidden", "text/plain", b"Forbidden");
+            continue;
+        }
         let target = first_line.split_whitespace().nth(1).unwrap_or("/");
         let (path, raw_q) = target.split_once('?').unwrap_or((target, ""));
         let params = parse_query_params(raw_q);
@@ -567,7 +613,14 @@ const UI_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 const STATIC_DATA = /*__STATIC_DATA__*/null;
 let DATA = null;
 
-function esc(s){return String(s||"").replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function esc(s){return String(s||"").replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+document.addEventListener('click',e=>{
+  const impBtn=e.target.closest('[data-impact]');
+  if(impBtn){openImpact(impBtn.getAttribute('data-impact'));return;}
+  const slBtn=e.target.closest('[data-slice]');
+  if(slBtn){viewSlice(slBtn.getAttribute('data-slice'));return;}
+});
 
 document.querySelectorAll('nav button').forEach(btn=>{
   btn.onclick=()=>{
@@ -591,7 +644,7 @@ function renderArch(){
     <div class="card">
       <h3><span>${esc(m.name)}</span>${m.role?`<span class="tag role-${esc(m.role)}">${esc(m.role)}</span>`:''}</h3>
       <div class="meta">${m.files} files · ${m.lines} lines · ${m.symbols} symbols · rank ${m.rank}</div>
-      <div class="syms">${(m.key_symbols||[]).map(s=>`<button class="sym-btn" onclick="openImpact('${esc(s)}')">${esc(s)}</button>`).join('')}</div>
+      <div class="syms">${(m.key_symbols||[]).map(s=>`<button class="sym-btn" data-impact="${esc(s)}">${esc(s)}</button>`).join('')}</div>
     </div>`).join('');
   const ed=document.getElementById('arch-edges');
   ed.innerHTML=(DATA.module_edges||[]).slice(0,25).map(e=>
@@ -672,7 +725,7 @@ function showNode(n){
   document.getElementById('node-info').innerHTML=`
     <div style="font-family:ui-monospace,monospace;color:#e6edf3;margin-bottom:6px;">${esc(n.path)}</div>
     <div class="meta">${esc(n.lang)} · ${n.lines} lines · rank ${n.rank}${n.role?` · role: ${esc(n.role)}`:''}</div>
-    <div class="syms">${(n.symbols||[]).map(s=>`<button class="sym-btn" onclick="openImpact('${esc(n.path)}:${esc(s.name)}')">${esc(s.name)} (${esc(s.lines)})</button>`).join('')||'<span class="meta">No symbols</span>'}</div>`;
+    <div class="syms">${(n.symbols||[]).map(s=>`<button class="sym-btn" data-impact="${esc(n.path)}:${esc(s.name)}">${esc(s.name)} (${esc(s.lines)})</button>`).join('')||'<span class="meta">No symbols</span>'}</div>`;
 }
 
 async function runImpact(){
@@ -714,8 +767,8 @@ async function runSearch(){
   const j=await r.json();
   const items=j.symbols||[];
   resDiv.innerHTML=items.map(s=>`<div class="row">
-    <button class="sym-btn" onclick="viewSlice('${esc(s.path)}:${esc(s.name)}')">${esc(s.path)}:${esc(s.name)}</button>
-    <button class="secondary" onclick="openImpact('${esc(s.path)}:${esc(s.name)}')">Impact</button>
+    <button class="sym-btn" data-slice="${esc(s.path)}:${esc(s.name)}">${esc(s.path)}:${esc(s.name)}</button>
+    <button class="secondary" data-impact="${esc(s.path)}:${esc(s.name)}">Impact</button>
   </div>`).join('')||'<div class="meta">No matching symbols.</div>';
 }
 
@@ -723,8 +776,8 @@ function renderTopSymbols(){
   const resDiv=document.getElementById('search-results');
   resDiv.innerHTML='<h3 style="margin-top:0;font-size:13px;">Top Symbols by PageRank</h3>'+(DATA.top_symbols||[]).slice(0,40).map(s=>`
     <div class="row">
-      <button class="sym-btn" onclick="viewSlice('${esc(s.file)}:${esc(s.name)}')">${esc(s.file)}:${esc(s.name)}</button>
-      <button class="secondary" onclick="openImpact('${esc(s.file)}:${esc(s.name)}')">Impact</button>
+      <button class="sym-btn" data-slice="${esc(s.file)}:${esc(s.name)}">${esc(s.file)}:${esc(s.name)}</button>
+      <button class="secondary" data-impact="${esc(s.file)}:${esc(s.name)}">Impact</button>
     </div>`).join('');
 }
 

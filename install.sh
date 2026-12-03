@@ -38,12 +38,34 @@ case "$OS" in
     ;;
 esac
 
-URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+BASE_URL="https://github.com/${REPO}/releases/latest/download"
+URL="${BASE_URL}/${ASSET}"
+SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "[ripgraph] Downloading ${URL} ..."
 if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
+  if curl -fsSL "$SUMS_URL" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+    EXPECTED="$(grep " ${ASSET}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' | head -n 1)"
+    if [ -n "$EXPECTED" ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+      elif command -v shasum >/dev/null 2>&1; then
+        ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+      else
+        ACTUAL=""
+      fi
+      if [ -n "$ACTUAL" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+        echo "[ripgraph] ERROR: SHA256 checksum mismatch for ${ASSET}!" >&2
+        echo "  expected: ${EXPECTED}" >&2
+        echo "  actual  : ${ACTUAL}" >&2
+        exit 1
+      fi
+      [ -n "$ACTUAL" ] && echo "[ripgraph] Verified SHA256 checksum (${ACTUAL})."
+    fi
+  fi
+
   mkdir -p "$INSTALL_DIR"
   tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
   mv "${TMP_DIR}/ripgraph" "${INSTALL_DIR}/ripgraph"
@@ -51,7 +73,7 @@ if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
   echo "[ripgraph] Installed to ${INSTALL_DIR}/ripgraph"
 elif command -v cargo >/dev/null 2>&1; then
   echo "[ripgraph] Prebuilt release not available yet; falling back to cargo install ..."
-  cargo install --git "https://github.com/${REPO}.git" --force
+  cargo install ripgraph --force
 else
   echo "[ripgraph] Failed to download ${URL} and cargo is not installed." >&2
   exit 1

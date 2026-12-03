@@ -333,6 +333,28 @@ fn select_llama_cpp_asset(assets: &[serde_json::Value]) -> Option<(String, Strin
     None
 }
 
+/// Sanitize a filename extracted from an arbitrary URL so it can never traverse directories
+/// or inject shell/PowerShell metacharacters (`..`, `/`, `\`, `'`, `;`, `$`, etc.).
+pub fn sanitize_download_filename(raw: &str, fallback: &str) -> String {
+    let base = raw
+        .split('?')
+        .next()
+        .unwrap_or(raw)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<()> {
     fs::create_dir_all(dest_dir)?;
     let name = archive
@@ -342,15 +364,15 @@ fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<()> {
         .to_ascii_lowercase();
 
     let status = if name.ends_with(".zip") && cfg!(windows) {
+        // Pass paths via environment variables + `-LiteralPath` so single quotes, `$`, or wildcard
+        // characters (`[ ]`) in user profile paths or filenames can NEVER trigger PowerShell injection.
         Command::new("powershell")
+            .env("RG_ARCHIVE", archive)
+            .env("RG_DEST", dest_dir)
             .args([
                 "-NoProfile",
                 "-Command",
-                &format!(
-                    "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                    archive.display(),
-                    dest_dir.display()
-                ),
+                "Expand-Archive -LiteralPath $env:RG_ARCHIVE -DestinationPath $env:RG_DEST -Force",
             ])
             .status()
             .context("running PowerShell Expand-Archive")?
@@ -387,12 +409,7 @@ fn download_llama_server(custom_url: Option<&str>) -> Result<PathBuf> {
     fs::create_dir_all(&bin_dir)?;
 
     let (asset_name, download_url) = if let Some(u) = custom_url {
-        let fname = u
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("llama-server-download")
-            .to_string();
+        let fname = sanitize_download_filename(u, "llama-server-download");
         (fname, u.to_string())
     } else {
         eprintln!(
@@ -480,17 +497,10 @@ pub fn install_laya(
     let models_dir = laya_dir().join("models");
     let model_path = if let Some(spec) = model_override {
         if is_url(spec) {
-            let fname = spec
-                .split('?')
-                .next()
-                .unwrap_or(spec)
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_LAYA_MODEL_FILENAME);
-            let dest = models_dir.join(fname);
+            let fname = sanitize_download_filename(spec, DEFAULT_LAYA_MODEL_FILENAME);
+            let dest = models_dir.join(&fname);
             if force || !dest.is_file() {
-                download_file_with_progress(spec, &dest, fname)?;
+                download_file_with_progress(spec, &dest, &fname)?;
             } else {
                 eprintln!("[ripgraph laya] Model already present: {}", dest.display());
             }

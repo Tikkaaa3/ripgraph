@@ -251,6 +251,9 @@ pub fn git_diff_changed_lines(
             cmd.arg("--cached");
         }
         Some(rev) if !rev.is_empty() => {
+            if rev.starts_with('-') {
+                anyhow::bail!("invalid git revision '{}': cannot start with '-'", rev);
+            }
             cmd.arg(rev);
         }
         _ => {
@@ -259,6 +262,7 @@ pub fn git_diff_changed_lines(
             }
         }
     }
+    cmd.arg("--");
     let output = cmd.output()?;
     if !output.status.success() {
         return Ok(Vec::new());
