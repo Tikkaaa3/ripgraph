@@ -2,8 +2,14 @@
 name = "ripgraph"
 version = "0.10.0"
 edition = "2021"
-description = "Fast local AST + Git co-change + System-1 (Laya/Clef-Flash) reranked code graph and token-budget context packer for AI coding agents."
+description = "Fast, standalone, zero-daemon Tree-sitter AST code graph and token-budgeted context packer for AI coding agents and developers."
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Tikkaaa3/ripgraph"
+homepage = "https://github.com/Tikkaaa3/ripgraph"
+keywords = ["ast", "code-graph", "tree-sitter", "cli", "ai"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/*", "install.sh", "install.ps1", "BENCHMARKING.md"]
 
 [[bin]]
 name = "ripgraph"
