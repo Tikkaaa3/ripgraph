@@ -3055,3 +3055,78 @@ def normalize(vec):
     stop_flag.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn v010_batch1_hygiene_global_storage_hooks_install_watch_and_doctor() {
+    let tmp = TempDir::new().unwrap();
+    // Simulate a git repository directory structure (`.git/info`, `.git/hooks`)
+    std::fs::create_dir_all(tmp.path().join(".git").join("info")).unwrap();
+    write_test_file(&tmp, "src/lib.rs", "pub fn alpha() -> i32 { 1 }\n");
+
+    // 1. Indexing auto-updates `.git/info/exclude` without touching `.gitignore`
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+    let exclude = std::fs::read_to_string(tmp.path().join(".git").join("info").join("exclude"))
+        .unwrap();
+    assert!(exclude.contains(".ripgraph/"));
+    assert!(!tmp.path().join(".gitignore").exists());
+
+    // 2. `ripgraph install --agent all --hooks` writes CLAUDE.md, AGENTS.md, Cursor, Windsurf,
+    //    Claude PostToolUse hook, and all 3 git hooks idempotently!
+    let rep = ripgraph::setup::install_agent_setup(
+        tmp.path(),
+        &["all".to_string()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(rep.updated_files.len(), 4);
+    assert_eq!(rep.git_hooks.len(), 3);
+    assert!(rep.claude_hook.is_some());
+    assert!(tmp.path().join("CLAUDE.md").is_file());
+    assert!(tmp.path().join("AGENTS.md").is_file());
+    assert!(tmp.path().join(".cursor/rules/ripgraph.mdc").is_file());
+    assert!(tmp.path().join(".windsurfrules").is_file());
+    let claude_settings =
+        std::fs::read_to_string(tmp.path().join(".claude/settings.local.json")).unwrap();
+    assert!(claude_settings.contains("PostToolUse") && claude_settings.contains("ripgraph sync"));
+
+    // Idempotent re-run must not duplicate the block
+    let _ = ripgraph::setup::install_agent_setup(tmp.path(), &["claude".to_string()], true).unwrap();
+    let claude_md = std::fs::read_to_string(tmp.path().join("CLAUDE.md")).unwrap();
+    assert_eq!(claude_md.matches("<!-- ripgraph:start -->").count(), 1);
+
+    // 3. `ripgraph doctor` reports healthy index, clean exclude, 3/3 hooks, 4 agent docs
+    let doc = ripgraph::setup::run_doctor(tmp.path()).unwrap();
+    assert_eq!(doc["index"]["exists"], true);
+    assert_eq!(doc["git"]["info_exclude_clean"], true);
+    assert_eq!(doc["git"]["hooks_installed"], 3);
+    assert_eq!(doc["agents"]["configured"].as_array().unwrap().len(), 4);
+
+    // 4. `hooks remove` cleans all 3 hooks cleanly
+    let removed = ripgraph::setup::remove_git_hooks(tmp.path()).unwrap();
+    assert_eq!(removed.len(), 3);
+    assert!(ripgraph::setup::git_hooks_status(tmp.path())
+        .iter()
+        .all(|(_, ok)| !ok));
+
+    // 5. `run_watch` (bounded 1 tick) picks up newly added files (`src/beta.rs` + agent markdowns)
+    write_test_file(&tmp, "src/beta.rs", "pub fn beta() -> i32 { 2 }\n");
+    let synced = ripgraph::run_watch(tmp.path(), 250, Some(1)).unwrap();
+    assert!(synced >= 1, "expected watch to sync newly added files, got {}", synced);
+
+    // 6. Global storage path resolution check
+    let old_storage = std::env::var("RIPGRAPH_STORAGE").ok();
+    let old_home = std::env::var("RIPGRAPH_HOME").ok();
+    let tmp_home = TempDir::new().unwrap();
+    std::env::set_var("RIPGRAPH_HOME", tmp_home.path());
+    std::env::set_var("RIPGRAPH_STORAGE", "global");
+    let global_db = ripgraph::store::resolve_db_path(tmp.path());
+    assert!(global_db.starts_with(tmp_home.path().join("repos")));
+    match old_storage {
+        Some(v) => std::env::set_var("RIPGRAPH_STORAGE", v),
+        None => std::env::remove_var("RIPGRAPH_STORAGE"),
+    }
+    match old_home {
+        Some(v) => std::env::set_var("RIPGRAPH_HOME", v),
+        None => std::env::remove_var("RIPGRAPH_HOME"),
+    }
+}

@@ -16,6 +16,10 @@ struct Cli {
     #[arg(long, global = true)]
     repo: Option<PathBuf>,
 
+    /// Store index DB globally under ~/.ripgraph/repos/<hash>/index.db instead of <repo>/.ripgraph/
+    #[arg(long, global = true)]
+    global: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -154,6 +158,52 @@ enum Commands {
         #[command(subcommand)]
         action: LayaCommand,
     },
+
+    /// One-command repo & AI coding agent setup (CLAUDE.md, AGENTS.md, Cursor, Windsurf, hooks, optional Laya)
+    Install {
+        /// Comma-separated agent targets: claude, codex, cursor, windsurf, all
+        #[arg(long, default_value = "claude,codex")]
+        agent: Vec<String>,
+        /// Also install silent git hooks (post-commit/merge/checkout) + Claude Code PostToolUse hook
+        #[arg(long)]
+        hooks: bool,
+        /// Also configure & start local Laya semantic turbocharger
+        #[arg(long)]
+        with_laya: bool,
+        /// Skip initial `ripgraph index` during install
+        #[arg(long)]
+        no_index: bool,
+    },
+
+    /// Manage silent git auto-sync hooks (post-commit, post-merge, post-checkout)
+    Hooks {
+        #[command(subcommand)]
+        action: HooksCommand,
+    },
+
+    /// Watch for file changes and incrementally sync the index in the foreground (zero background daemon)
+    Watch {
+        /// Polling interval in milliseconds
+        #[arg(long, default_value_t = 1500)]
+        interval_ms: u64,
+    },
+
+    /// Diagnose index freshness, git hygiene, hooks, agent config, and Laya availability
+    Doctor {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HooksCommand {
+    /// Install silent non-blocking git hooks (post-commit, post-merge, post-checkout)
+    Install,
+    /// Remove ripgraph blocks from git hooks
+    Remove,
+    /// Show which git hooks have ripgraph auto-sync installed
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -240,6 +290,9 @@ fn dunce_canonicalize(p: &PathBuf) -> PathBuf {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.global {
+        std::env::set_var("RIPGRAPH_STORAGE", "global");
+    }
 
     match cli.command {
         Commands::Index {
@@ -551,6 +604,155 @@ fn main() -> Result<()> {
                 print!("{}", ripgraph::laya::read_log_tail(lines)?);
             }
         },
+        Commands::Install {
+            agent,
+            hooks,
+            with_laya,
+            no_index,
+        } => {
+            let root = resolve_repo_root(cli.repo)?;
+            let report = ripgraph::setup::install_agent_setup(&root, &agent, hooks)?;
+            println!("ripgraph install complete for {}", root.display());
+            if !report.updated_files.is_empty() {
+                println!("  agent docs   : {}", report.updated_files.join(", "));
+            }
+            if report.git_exclude_updated {
+                println!("  git hygiene  : added .ripgraph/ to .git/info/exclude");
+            }
+            if !report.git_hooks.is_empty() {
+                println!("  git hooks    : {}", report.git_hooks.join(", "));
+            }
+            if let Some(ch) = &report.claude_hook {
+                println!("  claude hook  : {} (PostToolUse auto-sync)", ch);
+            }
+            if !no_index {
+                let stats = ripgraph::index_repo(&root, 400, false)?;
+                println!(
+                    "  index        : {} files, {} symbols, {} edges ({} ms)",
+                    stats.files_total, stats.symbols_total, stats.edges_total, stats.elapsed_ms
+                );
+            }
+            if with_laya {
+                let cfg = ripgraph::laya::install_laya(None, None, None, false)?;
+                let (_, _, ms, already) =
+                    ripgraph::laya::start_laya(None, None, None, None, None, None, None)?;
+                println!(
+                    "  laya         : {} at {} ({} ms)",
+                    if already { "already ONLINE" } else { "started ONLINE" },
+                    cfg.endpoint_url(),
+                    ms
+                );
+            }
+        }
+        Commands::Hooks { action } => {
+            let root = resolve_repo_root(cli.repo)?;
+            match action {
+                HooksCommand::Install => {
+                    let hooks = ripgraph::setup::install_git_hooks(&root)?;
+                    println!("Installed silent ripgraph sync hooks: {}", hooks.join(", "));
+                }
+                HooksCommand::Remove => {
+                    let removed = ripgraph::setup::remove_git_hooks(&root)?;
+                    if removed.is_empty() {
+                        println!("No ripgraph git hooks were installed.");
+                    } else {
+                        println!("Removed ripgraph sync hooks: {}", removed.join(", "));
+                    }
+                }
+                HooksCommand::Status => {
+                    for (name, active) in ripgraph::setup::git_hooks_status(&root) {
+                        println!(
+                            "  {:14} : {}",
+                            name,
+                            if active { "installed" } else { "not installed" }
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Watch { interval_ms } => {
+            let root = resolve_repo_root(cli.repo)?;
+            eprintln!(
+                "[ripgraph watch] Watching {} every {} ms (Ctrl+C to stop)...",
+                root.display(),
+                interval_ms
+            );
+            let _ = ripgraph::run_watch(&root, interval_ms, None)?;
+        }
+        Commands::Doctor { json } => {
+            let root = resolve_repo_root(cli.repo)?;
+            let report = ripgraph::setup::run_doctor(&root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "ripgraph doctor v{} — {}",
+                    report["version"].as_str().unwrap_or(""),
+                    report["repo"].as_str().unwrap_or("")
+                );
+                let idx = &report["index"];
+                println!(
+                    "  Index        : {} ({:.1} KB, {} files, {} symbols, {} edges, {})",
+                    if idx["exists"].as_bool().unwrap_or(false) {
+                        idx["path"].as_str().unwrap_or("")
+                    } else {
+                        "MISSING"
+                    },
+                    idx["bytes"].as_u64().unwrap_or(0) as f64 / 1024.0,
+                    idx["files"],
+                    idx["symbols"],
+                    idx["edges"],
+                    if idx["fresh"].as_bool().unwrap_or(false) {
+                        "fresh"
+                    } else {
+                        "stale"
+                    }
+                );
+                println!(
+                    "  Storage mode : {}",
+                    report["storage_mode"].as_str().unwrap_or("local")
+                );
+                let git = &report["git"];
+                println!(
+                    "  Git hygiene  : repo={}, .git/info/exclude={}, hooks={}/3",
+                    git["is_repo"],
+                    if git["info_exclude_clean"].as_bool().unwrap_or(false) {
+                        "clean"
+                    } else {
+                        "needs update"
+                    },
+                    git["hooks_installed"]
+                );
+                let agents: Vec<&str> = report["agents"]["configured"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                println!(
+                    "  Agent docs   : {}",
+                    if agents.is_empty() {
+                        "none".to_string()
+                    } else {
+                        agents.join(", ")
+                    }
+                );
+                let laya_on = report["laya"]["running"].as_bool().unwrap_or(false);
+                println!(
+                    "  Laya         : {} ({})",
+                    if laya_on { "ONLINE" } else { "offline" },
+                    report["laya"]["endpoint"].as_str().unwrap_or("")
+                );
+                if let Some(recs) = report["recommendations"].as_array() {
+                    if !recs.is_empty() {
+                        println!("  Next steps:");
+                        for r in recs {
+                            if let Some(s) = r.as_str() {
+                                println!("    - {}", s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

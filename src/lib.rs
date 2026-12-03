@@ -6,6 +6,7 @@ pub mod packer;
 pub mod parser;
 pub mod reranker;
 pub mod resolver;
+pub mod setup;
 pub mod store;
 
 use crate::graph::{apply_impact_caps, CodeGraph};
@@ -200,7 +201,7 @@ pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
 }
 
 fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
-    let db_path = repo_root.join(".ripgraph").join("index.db");
+    let db_path = store::resolve_db_path(repo_root);
     if !db_path.exists() {
         let _ = index_repo(repo_root, 400, false)?;
         return GraphStore::open(repo_root);
@@ -422,7 +423,7 @@ fn ensure_files_fresh(
     raw_paths: &[String],
     auto_sync: bool,
 ) -> Result<(GraphStore, Vec<crate::model::FileRecord>, Vec<i64>)> {
-    let db_path = repo_root.join(".ripgraph").join("index.db");
+    let db_path = store::resolve_db_path(repo_root);
     if !db_path.exists() {
         let _ = index_repo(repo_root, 400, false)?;
     }
@@ -650,6 +651,76 @@ pub fn run_map_with_options(
         file_roles.as_ref(),
         role_source.as_deref(),
     ))
+}
+
+/// Lightweight foreground file watcher that incrementally syncs modified files on a polling interval.
+/// Pass `max_ticks = Some(n)` for bounded/test runs, or `None` to watch until Ctrl+C.
+pub fn run_watch(repo_root: &Path, interval_ms: u64, max_ticks: Option<usize>) -> Result<usize> {
+    let _ = ensure_synced(repo_root, false)?;
+    let poll = std::time::Duration::from_millis(interval_ms.max(250));
+    let mut ticks = 0usize;
+    let mut total_synced = 0usize;
+
+    loop {
+        if let Some(limit) = max_ticks {
+            if ticks >= limit {
+                break;
+            }
+        }
+        ticks += 1;
+
+        let store = GraphStore::open(repo_root)?;
+        let existing = store.existing_file_hashes()?;
+        let cur_head = git::git_head(repo_root);
+        let stored_head = store.get_meta("git_head").ok().flatten();
+        drop(store);
+
+        let head_changed = cur_head.is_some() && cur_head != stored_head;
+        if head_changed {
+            let stats = index_repo(repo_root, 400, false)?;
+            if stats.files_parsed > 0 || stats.files_removed > 0 {
+                total_synced += stats.files_parsed + stats.files_removed;
+                eprintln!(
+                    "[ripgraph watch] HEAD changed -> synced {} parsed, {} removed in {} ms",
+                    stats.files_parsed, stats.files_removed, stats.elapsed_ms
+                );
+            }
+        } else {
+            let repo_files = git::list_repo_files(repo_root)?;
+            let mut changed_paths: Vec<String> = Vec::new();
+            let mut seen_rel: HashSet<String> = HashSet::new();
+            for (abs, rel) in &repo_files {
+                seen_rel.insert(rel.clone());
+                let cur_m = file_mtime(abs);
+                match existing.get(rel) {
+                    None => changed_paths.push(rel.clone()),
+                    Some((_, _, old_m)) if cur_m != *old_m => changed_paths.push(rel.clone()),
+                    _ => {}
+                }
+            }
+            for old_rel in existing.keys() {
+                if !seen_rel.contains(old_rel) {
+                    changed_paths.push(old_rel.clone());
+                }
+            }
+            if !changed_paths.is_empty() {
+                let stats = sync_files(repo_root, &changed_paths)?;
+                if stats.files_parsed > 0 || stats.files_removed > 0 {
+                    total_synced += stats.files_parsed + stats.files_removed;
+                    eprintln!(
+                        "[ripgraph watch] synced {} parsed, {} removed in {} ms",
+                        stats.files_parsed, stats.files_removed, stats.elapsed_ms
+                    );
+                }
+            }
+        }
+
+        if max_ticks.map(|l| ticks >= l).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(poll);
+    }
+    Ok(total_synced)
 }
 
 pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {

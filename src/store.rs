@@ -12,11 +12,65 @@ pub struct GraphStore {
     pub db_path: PathBuf,
 }
 
+pub fn is_global_storage() -> bool {
+    std::env::var("RIPGRAPH_STORAGE")
+        .map(|v| v.eq_ignore_ascii_case("global"))
+        .unwrap_or(false)
+}
+
+/// Resolve the SQLite index path for `repo_root`:
+/// - Local default: `<repo_root>/.ripgraph/index.db`
+/// - Global mode (`--global` or `RIPGRAPH_STORAGE=global`): `~/.ripgraph/repos/<hash16>/index.db`
+pub fn resolve_db_path(repo_root: &Path) -> PathBuf {
+    if is_global_storage() {
+        let canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let norm = canon.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let hash = blake3::hash(norm.as_bytes()).to_hex();
+        let short = &hash.as_str()[..16];
+        crate::laya::ripgraph_home_dir()
+            .join("repos")
+            .join(short)
+            .join("index.db")
+    } else {
+        repo_root.join(".ripgraph").join("index.db")
+    }
+}
+
+/// Silently ensure `.ripgraph/` is listed in `.git/info/exclude` (never dirtying `.gitignore`
+/// and keeping `git status` clean). Returns `Ok(true)` if `.git/info/exclude` was updated.
+pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<bool> {
+    let dot_git = repo_root.join(".git");
+    if !dot_git.is_dir() {
+        return Ok(false);
+    }
+    let info_dir = dot_git.join("info");
+    fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing
+        .lines()
+        .any(|l| l.trim() == ".ripgraph" || l.trim() == ".ripgraph/")
+    {
+        return Ok(false);
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str("# ripgraph local code graph index\n.ripgraph/\n");
+    fs::write(&exclude_path, updated)?;
+    Ok(true)
+}
+
 impl GraphStore {
     pub fn open(repo_root: &Path) -> Result<Self> {
-        let dir = repo_root.join(".ripgraph");
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let db_path = dir.join("index.db");
+        let db_path = resolve_db_path(repo_root);
+        if let Some(dir) = db_path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        if !is_global_storage() {
+            let _ = ensure_git_info_exclude(repo_root);
+        }
         let conn = Connection::open(&db_path)
             .with_context(|| format!("opening SQLite db {}", db_path.display()))?;
 
