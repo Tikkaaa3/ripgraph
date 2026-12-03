@@ -3130,3 +3130,150 @@ fn v010_batch1_hygiene_global_storage_hooks_install_watch_and_doctor() {
         None => std::env::remove_var("RIPGRAPH_HOME"),
     }
 }
+
+#[test]
+fn v010_batch2_diff_path_arch_and_multi_target_slice() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/api/handler.rs",
+        r#"
+use crate::service::orders::create_order;
+
+pub fn handle_http_post(id: &str) -> u64 {
+    create_order(id)
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/service/orders.rs",
+        r#"
+use crate::db::repo::save_row;
+
+pub fn create_order(id: &str) -> u64 {
+    save_row(id)
+}
+
+pub fn cancel_order(id: &str) -> bool {
+    !id.is_empty()
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/db/repo.rs",
+        r#"
+pub fn save_row(id: &str) -> u64 {
+    id.len() as u64
+}
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // 1. Multi-target shorthand `file:Sym1,Sym2` in `slice`
+    let sl = ripgraph::run_slice(
+        tmp.path(),
+        &["src/service/orders.rs:create_order,cancel_order".to_string()],
+        3000,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        sl.contains("shown=\"2\"") && sl.contains("create_order") && sl.contains("cancel_order"),
+        "file:Sym1,Sym2 shorthand must expand and slice both symbols:\n{}",
+        sl
+    );
+
+    // 2. `ripgraph path` finds 2-hop chain handle_http_post -> create_order -> save_row
+    let path_out = ripgraph::run_path(
+        tmp.path(),
+        "handle_http_post",
+        "save_row",
+        6,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        path_out.contains("hops=\"2\"")
+            && path_out.contains("handle_http_post")
+            && path_out.contains("create_order")
+            && path_out.contains("save_row"),
+        "path must find 2-hop chain handle_http_post -> create_order -> save_row:\n{}",
+        path_out
+    );
+
+    // 3. `ripgraph arch` aggregates modules & cross-module edges
+    let arch_out = ripgraph::run_arch(
+        tmp.path(),
+        None,
+        2500,
+        false,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        arch_out.contains("src/api")
+            && arch_out.contains("src/service")
+            && arch_out.contains("src/db")
+            && arch_out.contains("src/api -> src/service")
+            && arch_out.contains("src/service -> src/db"),
+        "arch must list modules and cross-module dependency edges:\n{}",
+        arch_out
+    );
+
+    // 4. `ripgraph diff` maps git diff hunks to changed AST symbols and computes blast radius
+    let git_ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(tmp.path())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if git_ok {
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(tmp.path())
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Tester"])
+            .current_dir(tmp.path())
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["add", "src/"])
+            .current_dir(tmp.path())
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(tmp.path())
+            .status();
+        // Modify `save_row` in working tree
+        write_test_file(
+            &tmp,
+            "src/db/repo.rs",
+            r#"
+pub fn save_row(id: &str) -> u64 {
+    (id.len() as u64) + 42
+}
+"#,
+        );
+        let diff_out = ripgraph::run_diff(
+            tmp.path(),
+            None,
+            3000,
+            ClassifierBackend::None,
+            OutputFormat::Xml,
+            true,
+        )
+        .unwrap();
+        assert!(
+            diff_out.contains("name=\"save_row\"") && diff_out.contains("src/service/orders.rs"),
+            "diff must identify modified save_row and its caller file src/service/orders.rs:\n{}",
+            diff_out
+        );
+    }
+}

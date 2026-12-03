@@ -469,6 +469,46 @@ fn ensure_files_fresh(
     Ok((store, files, fids))
 }
 
+/// Expand multi-target slice shorthand (`path/to/file.rs:Sym1,Sym2,10-20` -> 3 individual specs).
+fn expand_slice_specs(specs: &[String]) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for raw in specs {
+        let s = raw.trim();
+        let bytes = s.as_bytes();
+        let mut split_idx = None;
+        for i in 0..bytes.len() {
+            if bytes[i] == b':' {
+                let prev_c = i > 0 && bytes[i - 1] == b':';
+                let next_c = i + 1 < bytes.len() && bytes[i + 1] == b':';
+                if prev_c || next_c || (i == 1 && bytes[0].is_ascii_alphabetic()) {
+                    continue;
+                }
+                let left = &s[..i];
+                let right = &s[i + 1..];
+                if !right.is_empty()
+                    && right.contains(',')
+                    && (left.contains('/') || left.contains('\\') || left.contains('.'))
+                {
+                    split_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        if let Some(i) = split_idx {
+            let left = &s[..i];
+            for item in s[i + 1..].split(',') {
+                let t = item.trim();
+                if !t.is_empty() {
+                    expanded.push(format!("{}:{}", left, t));
+                }
+            }
+        } else if !s.is_empty() {
+            expanded.push(s.to_string());
+        }
+    }
+    expanded
+}
+
 pub fn run_slice(
     repo_root: &Path,
     specs: &[String],
@@ -476,6 +516,8 @@ pub fn run_slice(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
+    let specs_owned = expand_slice_specs(specs);
+    let specs = specs_owned.as_slice();
     // Fast path: when EVERY spec specifies a file path (`path:start-end`, `path:line`,
     // `path:Type::Method`, or bare `path/to/file.ext`), verify only those files' mtimes
     // (<1ms, zero `git` subprocess spawns) and load only their symbols!
@@ -721,6 +763,473 @@ pub fn run_watch(repo_root: &Path, interval_ms: u64, max_ticks: Option<usize>) -
         std::thread::sleep(poll);
     }
     Ok(total_synced)
+}
+
+/// Shortest directed call/inheritance path(s) between two symbols (`ripgraph path <from> <to>`).
+pub fn run_path(
+    repo_root: &Path,
+    from_query: &str,
+    to_query: &str,
+    max_hops: usize,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+    let (from_sym, to_sym, paths) = graph.find_shortest_paths(from_query, to_query, max_hops)?;
+
+    if format == OutputFormat::Json {
+        let json_paths: Vec<Vec<serde_json::Value>> = paths
+            .iter()
+            .map(|p| {
+                p.iter()
+                    .map(|(s, ln)| {
+                        serde_json::json!({
+                            "file": s.file_path,
+                            "symbol": s.qualified_name,
+                            "lines": format!("{}-{}", s.start_line, s.end_line),
+                            "call_line": ln,
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "from": format!("{}:{}", from_sym.file_path, from_sym.qualified_name),
+            "to": format!("{}:{}", to_sym.file_path, to_sym.qualified_name),
+            "found": !paths.is_empty(),
+            "hops": paths.first().map(|p| p.len().saturating_sub(1)),
+            "paths": json_paths,
+        }))?);
+    }
+
+    let mut out = String::new();
+    if format == OutputFormat::Xml {
+        out.push_str(&format!(
+            "<call_paths from=\"{}:{}\" to=\"{}:{}\" count=\"{}\" max_hops=\"{}\">\n",
+            from_sym.file_path,
+            from_sym.qualified_name,
+            to_sym.file_path,
+            to_sym.qualified_name,
+            paths.len(),
+            max_hops
+        ));
+        if paths.is_empty() {
+            out.push_str("  <!-- No directed call path found within max_hops. -->\n");
+        }
+        for (idx, p) in paths.iter().enumerate() {
+            let hops = p.len().saturating_sub(1);
+            let chain: Vec<String> = p
+                .iter()
+                .map(|(s, ln)| match ln {
+                    Some(l) => format!("{}:{} (via L{})", s.file_path, s.qualified_name, l),
+                    None => format!("{}:{} (L{}-{})", s.file_path, s.qualified_name, s.start_line, s.end_line),
+                })
+                .collect();
+            out.push_str(&format!(
+                "  <path index=\"{}\" hops=\"{}\">{}</path>\n",
+                idx + 1,
+                hops,
+                chain.join(" -> ")
+            ));
+        }
+        out.push_str("</call_paths>\n");
+    } else {
+        out.push_str(&format!(
+            "## Call Path: `{}:{}` -> `{}:{}`\n\n",
+            from_sym.file_path, from_sym.qualified_name, to_sym.file_path, to_sym.qualified_name
+        ));
+        if paths.is_empty() {
+            out.push_str("_No directed call path found within max_hops._\n");
+        } else {
+            for (idx, p) in paths.iter().enumerate() {
+                let hops = p.len().saturating_sub(1);
+                let chain: Vec<String> = p
+                    .iter()
+                    .map(|(s, ln)| match ln {
+                        Some(l) => format!("`{}:{}` (L{})", s.file_path, s.qualified_name, l),
+                        None => format!("`{}:{}`", s.file_path, s.qualified_name),
+                    })
+                    .collect();
+                out.push_str(&format!("{}. ({} hops) {}\n", idx + 1, hops, chain.join(" → ")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Map `git diff` hunks to enclosing AST symbols and compute combined blast radius (`ripgraph diff`).
+pub fn run_diff(
+    repo_root: &Path,
+    base: Option<&str>,
+    budget_tokens: usize,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let changed = git::git_diff_changed_lines(repo_root, base)?;
+    if changed.is_empty() {
+        return Ok(match format {
+            OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
+                "base": base.unwrap_or("HEAD"),
+                "changed_files": 0,
+                "changed_symbols": [],
+            }))?,
+            OutputFormat::Xml => format!(
+                "<diff_impact base=\"{}\" changed_files=\"0\" changed_symbols=\"0\">\n<!-- No git diff hunks found. -->\n</diff_impact>\n",
+                base.unwrap_or("HEAD")
+            ),
+            OutputFormat::Markdown => "## ripgraph Diff Impact\n\n_No git diff hunks found._\n".to_string(),
+        });
+    }
+
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?)
+        .with_raw_calls(store.raw_calls()?);
+
+    let mut changed_syms: Vec<model::Symbol> = Vec::new();
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    for (rel, lines) in &changed {
+        for &ln in lines {
+            if let Some(sym) = graph.enclosing_symbol_at(rel, ln) {
+                if seen_ids.insert(sym.id) {
+                    changed_syms.push(sym);
+                }
+            }
+        }
+    }
+    changed_syms.truncate(12);
+
+    let mut entries = Vec::new();
+    for sym in &changed_syms {
+        let query = format!("{}:{}", sym.file_path, sym.qualified_name);
+        if let Ok(rep) = graph.compute_impact(&query, 2) {
+            let prod_files: Vec<String> = rep
+                .all_hop1_files
+                .iter()
+                .filter(|f| !f.is_test)
+                .map(|f| f.file_path.clone())
+                .collect();
+            let test_files: Vec<String> = rep
+                .all_hop1_files
+                .iter()
+                .filter(|f| f.is_test)
+                .map(|f| f.file_path.clone())
+                .collect();
+            entries.push((sym.clone(), rep.prod_hop1_count, prod_files, test_files, rep.coverage));
+        }
+    }
+
+    let _ = (budget_tokens, classifier);
+    if format == OutputFormat::Json {
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(s, cnt, pf, tf, cov)| {
+                serde_json::json!({
+                    "file": s.file_path,
+                    "symbol": s.qualified_name,
+                    "lines": format!("{}-{}", s.start_line, s.end_line),
+                    "prod_callers": cnt,
+                    "prod_caller_files": pf,
+                    "test_files": tf,
+                    "coverage": cov,
+                })
+            })
+            .collect();
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "base": base.unwrap_or("HEAD"),
+            "changed_files": changed.len(),
+            "changed_symbols": items,
+        }))?);
+    }
+
+    let mut out = String::new();
+    if format == OutputFormat::Xml {
+        out.push_str(&format!(
+            "<diff_impact base=\"{}\" changed_files=\"{}\" changed_symbols=\"{}\">\n",
+            base.unwrap_or("HEAD"),
+            changed.len(),
+            entries.len()
+        ));
+        for (s, cnt, pf, tf, cov) in &entries {
+            out.push_str(&format!(
+                "  <changed_symbol path=\"{}\" name=\"{}\" lines=\"{}-{}\" prod_callers=\"{}\" test_files=\"{}\" coverage=\"{}\">\n",
+                s.file_path, s.qualified_name, s.start_line, s.end_line, cnt, tf.len(), cov
+            ));
+            if !pf.is_empty() {
+                out.push_str(&format!("    <prod_caller_files>{}</prod_caller_files>\n", pf.iter().take(10).cloned().collect::<Vec<_>>().join(", ")));
+            }
+            if !tf.is_empty() {
+                out.push_str(&format!("    <test_files>{}</test_files>\n", tf.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
+            }
+            out.push_str("  </changed_symbol>\n");
+        }
+        out.push_str("</diff_impact>\n");
+    } else {
+        out.push_str(&format!(
+            "## ripgraph Diff Impact (`{}` · {} changed files · {} changed symbols)\n\n",
+            base.unwrap_or("HEAD"),
+            changed.len(),
+            entries.len()
+        ));
+        for (s, cnt, pf, tf, cov) in &entries {
+            out.push_str(&format!(
+                "- **`{}:{}`** (L{}-{}) — {} prod callers ({}), {} test files\n",
+                s.file_path, s.qualified_name, s.start_line, s.end_line, cnt, cov, tf.len()
+            ));
+            if !pf.is_empty() {
+                out.push_str(&format!("  - Prod caller files: `{}`\n", pf.iter().take(8).cloned().collect::<Vec<_>>().join("`, `")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn module_key_for_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() <= 1 {
+        "<root>".to_string()
+    } else if parts.len() == 2 {
+        parts[0].to_string()
+    } else {
+        format!("{}/{}", parts[0], parts[1])
+    }
+}
+
+/// High-level module architecture overview (`ripgraph arch [--semantic]`).
+pub fn run_arch(
+    repo_root: &Path,
+    focus: Option<&str>,
+    budget_tokens: usize,
+    semantic: bool,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let mut store = ensure_synced(repo_root, auto_sync)?;
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+    let edges = store.all_edges()?;
+    let graph = CodeGraph::build(files.clone(), symbols.clone(), edges.clone());
+    let pr = graph.file_pagerank(None, 0.85, 20);
+
+    let file_by_id: HashMap<i64, &model::FileRecord> = files.iter().map(|f| (f.id, f)).collect();
+    let mut syms_by_file: HashMap<i64, Vec<&model::Symbol>> = HashMap::new();
+    for s in &symbols {
+        syms_by_file.entry(s.file_id).or_default().push(s);
+    }
+
+    let filtered_files: Vec<&model::FileRecord> = files
+        .iter()
+        .filter(|f| {
+            if let Some(pref) = focus {
+                let p = pref.trim().replace('\\', "/").to_ascii_lowercase();
+                if !p.is_empty() {
+                    return f.path.to_ascii_lowercase().contains(&p);
+                }
+            }
+            true
+        })
+        .collect();
+
+    // Optional cached/live Laya role labeling for top 12 files
+    let mut file_roles: HashMap<String, String> = HashMap::new();
+    let mut role_source: Option<String> = None;
+    if semantic {
+        let mut ranked: Vec<(&model::FileRecord, f64)> = filtered_files
+            .iter()
+            .map(|&f| (f, pr.get(&f.id).copied().unwrap_or(0.0)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let top12: Vec<&model::FileRecord> = ranked.into_iter().take(12).map(|(f, _)| f).collect();
+        let cached = store.get_file_roles().unwrap_or_default();
+        let (clf, newly) =
+            reranker::classify_file_roles(&top12, &syms_by_file, &cached, classifier, 12);
+        if !newly.is_empty() {
+            let _ = store.upsert_file_roles(&newly);
+        }
+        for f in &filtered_files {
+            if let Some((h, role, _)) = cached.get(&f.path) {
+                if h == &f.hash {
+                    file_roles.insert(f.path.clone(), role.clone());
+                }
+            }
+        }
+        for (p, _, r, _) in newly {
+            file_roles.insert(p, r);
+        }
+        role_source = clf.map(|s| s.to_string()).or_else(|| {
+            if !file_roles.is_empty() {
+                Some("laya(cached)".to_string())
+            } else {
+                None
+            }
+        });
+    }
+
+    // Aggregate modules
+    #[derive(Default)]
+    struct ModAgg {
+        files: usize,
+        lines: usize,
+        symbols: usize,
+        pr_sum: f64,
+        roles: HashMap<String, usize>,
+        top_syms: Vec<(f64, String)>,
+    }
+    let mut mods: HashMap<String, ModAgg> = HashMap::new();
+    for f in &filtered_files {
+        let mk = module_key_for_path(&f.path);
+        let entry = mods.entry(mk).or_default();
+        entry.files += 1;
+        entry.lines += f.line_count;
+        let fpr = pr.get(&f.id).copied().unwrap_or(0.0);
+        entry.pr_sum += fpr;
+        if let Some(role) = file_roles.get(&f.path) {
+            *entry.roles.entry(role.clone()).or_insert(0) += 1;
+        }
+        if let Some(f_syms) = syms_by_file.get(&f.id) {
+            entry.symbols += f_syms.len();
+            for s in f_syms.iter().filter(|s| s.exported && !s.is_test).take(4) {
+                entry.top_syms.push((fpr, s.qualified_name.clone()));
+            }
+        }
+    }
+
+    // Cross-module dependency edges
+    let mut mod_edges: HashMap<(String, String), usize> = HashMap::new();
+    for e in &edges {
+        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Inherits) {
+            continue;
+        }
+        let (Some(sf), Some(df)) = (file_by_id.get(&e.src_file_id), file_by_id.get(&e.dst_file_id)) else {
+            continue;
+        };
+        let sm = module_key_for_path(&sf.path);
+        let dm = module_key_for_path(&df.path);
+        if sm != dm && mods.contains_key(&sm) && mods.contains_key(&dm) {
+            *mod_edges.entry((sm, dm)).or_insert(0) += 1;
+        }
+    }
+
+    let mut mod_list: Vec<(String, ModAgg)> = mods.into_iter().collect();
+    mod_list.sort_by(|a, b| {
+        b.1.pr_sum
+            .partial_cmp(&a.1.pr_sum)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.files.cmp(&a.1.files))
+    });
+    let max_mods = (budget_tokens / 90).clamp(8, 30);
+    mod_list.truncate(max_mods);
+
+    let mut edge_list: Vec<((String, String), usize)> = mod_edges.into_iter().collect();
+    edge_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    edge_list.truncate(24);
+
+    if format == OutputFormat::Json {
+        let modules_json: Vec<serde_json::Value> = mod_list
+            .iter()
+            .map(|(name, m)| {
+                let mut syms = m.top_syms.clone();
+                syms.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                let key_syms: Vec<String> = syms.into_iter().take(6).map(|(_, n)| n).collect();
+                let top_role = m.roles.iter().max_by_key(|(_, c)| *c).map(|(r, _)| r.clone());
+                serde_json::json!({
+                    "module": name,
+                    "files": m.files,
+                    "lines": m.lines,
+                    "symbols": m.symbols,
+                    "rank": (m.pr_sum * 100.0).round() / 100.0,
+                    "role": top_role,
+                    "key_symbols": key_syms,
+                })
+            })
+            .collect();
+        let edges_json: Vec<serde_json::Value> = edge_list
+            .iter()
+            .map(|((s, d), c)| serde_json::json!({"from": s, "to": d, "edges": c}))
+            .collect();
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "repo": repo_display_name(repo_root),
+            "semantic": role_source,
+            "modules": modules_json,
+            "dependencies": edges_json,
+        }))?);
+    }
+
+    let mut out = String::new();
+    if format == OutputFormat::Xml {
+        let sem = role_source
+            .as_deref()
+            .map(|s| format!(" semantic=\"{}\"", s))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "<architecture repo=\"{}\" modules=\"{}\" total_files=\"{}\"{}>\n",
+            repo_display_name(repo_root),
+            mod_list.len(),
+            filtered_files.len(),
+            sem
+        ));
+        for (name, m) in &mod_list {
+            let mut syms = m.top_syms.clone();
+            syms.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut uniq_syms = Vec::new();
+            for (_, s) in syms {
+                if !uniq_syms.contains(&s) {
+                    uniq_syms.push(s);
+                    if uniq_syms.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+            let role_attr = m
+                .roles
+                .iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(r, _)| format!(" role=\"{}\"", r))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  <module name=\"{}\" files=\"{}\" lines=\"{}\" symbols=\"{}\" rank=\"{:.2}\"{}>",
+                name, m.files, m.lines, m.symbols, m.pr_sum, role_attr
+            ));
+            out.push_str(&uniq_syms.join(", "));
+            out.push_str("</module>\n");
+        }
+        if !edge_list.is_empty() {
+            out.push_str("  <dependencies>\n");
+            for ((s, d), c) in &edge_list {
+                out.push_str(&format!("    {} -> {} ({} edges)\n", s, d, c));
+            }
+            out.push_str("  </dependencies>\n");
+        }
+        out.push_str("</architecture>\n");
+    } else {
+        out.push_str(&format!(
+            "## Architecture Overview (`{}` · {} modules · {} files)\n\n",
+            repo_display_name(repo_root),
+            mod_list.len(),
+            filtered_files.len()
+        ));
+        for (name, m) in &mod_list {
+            let role_str = m
+                .roles
+                .iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(r, _)| format!(" · role: `{}`", r))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- **`{}`** ({} files · {} lines · {} symbols{})\n",
+                name, m.files, m.lines, m.symbols, role_str
+            ));
+        }
+        if !edge_list.is_empty() {
+            out.push_str("\n### Module Dependencies\n");
+            for ((s, d), c) in &edge_list {
+                out.push_str(&format!("- `{}` → `{}` ({} edges)\n", s, d, c));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {

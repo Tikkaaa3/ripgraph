@@ -237,3 +237,85 @@ pub fn dirty_supported_files(repo_root: &Path) -> Option<Vec<String>> {
     dirty.dedup();
     Some(dirty)
 }
+
+/// Parse `git diff --unified=0` hunks into `(rel_path, changed_new_lines)` for `ripgraph diff`.
+/// Supports `base = None` (working tree vs HEAD), `Some("staged")` (`--cached`), or any git rev/range.
+pub fn git_diff_changed_lines(
+    repo_root: &Path,
+    base: Option<&str>,
+) -> Result<Vec<(String, Vec<usize>)>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_root).arg("diff").arg("--unified=0");
+    match base.map(|s| s.trim()) {
+        Some("staged") | Some("--cached") | Some("cached") => {
+            cmd.arg("--cached");
+        }
+        Some(rev) if !rev.is_empty() => {
+            cmd.arg(rev);
+        }
+        _ => {
+            if git_head(repo_root).is_some() {
+                cmd.arg("HEAD");
+            }
+        }
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut by_file: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut current_file: Option<String> = None;
+
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let norm = rest.trim().replace('\\', "/");
+            if norm != "/dev/null" && !norm.is_empty() {
+                current_file = Some(norm);
+            } else {
+                current_file = None;
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            let Some(ref file) = current_file else {
+                continue;
+            };
+            if let Some(plus_pos) = line.find('+') {
+                let after_plus = &line[plus_pos + 1..];
+                let range_token = after_plus
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches("@@");
+                let (start_str, count_str) = range_token
+                    .split_once(',')
+                    .unwrap_or((range_token, "1"));
+                if let Ok(start) = start_str.parse::<usize>() {
+                    let count = count_str.parse::<usize>().unwrap_or(1);
+                    let lines = by_file.entry(file.clone()).or_default();
+                    if count == 0 {
+                        if start > 0 {
+                            lines.push(start);
+                        }
+                    } else {
+                        for ln in start..(start + count.min(200)) {
+                            lines.push(ln);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(String, Vec<usize>)> = by_file
+        .into_iter()
+        .map(|(f, mut ls)| {
+            ls.sort_unstable();
+            ls.dedup();
+            (f, ls)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}

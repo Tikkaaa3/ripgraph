@@ -2186,6 +2186,121 @@ impl CodeGraph {
             .collect();
         Some(labels.join(", "))
     }
+
+    /// Find up to 3 shortest directed call/inheritance paths between two symbols (`from_query` -> `to_query`)
+    /// using BFS up to `max_hops`.
+    pub fn find_shortest_paths(
+        &self,
+        from_query: &str,
+        to_query: &str,
+        max_hops: usize,
+    ) -> anyhow::Result<(Symbol, Symbol, Vec<Vec<(Symbol, Option<usize>)>>)> {
+        let from_sym = self
+            .find_target_symbols(from_query)
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("No source symbol matched '{}'", from_query))?;
+        let to_sym = self
+            .find_target_symbols(to_query)
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("No destination symbol matched '{}'", to_query))?;
+
+        if from_sym.id == to_sym.id {
+            return Ok((from_sym.clone(), to_sym, vec![vec![(from_sym, None)]]));
+        }
+
+        let limit = max_hops.clamp(1, 10);
+        let mut queue: std::collections::VecDeque<Vec<(i64, Option<usize>)>> =
+            std::collections::VecDeque::new();
+        queue.push_back(vec![(from_sym.id, None)]);
+        let mut best_len: Option<usize> = None;
+        let mut found: Vec<Vec<(i64, Option<usize>)>> = Vec::new();
+        let mut visited_depth: HashMap<i64, usize> = HashMap::new();
+        visited_depth.insert(from_sym.id, 0);
+
+        while let Some(path) = queue.pop_front() {
+            let cur_hops = path.len() - 1;
+            if let Some(bl) = best_len {
+                if cur_hops >= bl {
+                    continue;
+                }
+            }
+            if cur_hops >= limit {
+                continue;
+            }
+            let cur_id = path.last().unwrap().0;
+            if let Some(out_edges) = self.sym_out.get(&cur_id) {
+                let mut nexts: Vec<(i64, Option<usize>)> = Vec::new();
+                for &eidx in out_edges {
+                    let e = &self.edges[eidx];
+                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                        continue;
+                    }
+                    let Some(dst) = e.dst_symbol_id else {
+                        continue;
+                    };
+                    if path.iter().any(|(id, _)| *id == dst) {
+                        continue;
+                    }
+                    nexts.push((dst, e.line));
+                }
+                nexts.sort_by_key(|(id, ln)| (*id, ln.unwrap_or(0)));
+                nexts.dedup_by_key(|(id, _)| *id);
+
+                for (dst, line) in nexts {
+                    let next_hops = cur_hops + 1;
+                    if dst == to_sym.id {
+                        let mut full = path.clone();
+                        full.push((dst, line));
+                        best_len = Some(next_hops);
+                        found.push(full);
+                        if found.len() >= 3 {
+                            break;
+                        }
+                        continue;
+                    }
+                    let prev_d = visited_depth.get(&dst).copied().unwrap_or(usize::MAX);
+                    if next_hops <= prev_d {
+                        visited_depth.insert(dst, next_hops);
+                        let mut next_path = path.clone();
+                        next_path.push((dst, line));
+                        queue.push_back(next_path);
+                    }
+                }
+                if found.len() >= 3 {
+                    break;
+                }
+            }
+        }
+
+        let resolved_paths: Vec<Vec<(Symbol, Option<usize>)>> = found
+            .into_iter()
+            .map(|p| {
+                p.into_iter()
+                    .filter_map(|(sid, ln)| self.symbols.get(&sid).cloned().map(|s| (s, ln)))
+                    .collect()
+            })
+            .collect();
+
+        Ok((from_sym, to_sym, resolved_paths))
+    }
+
+    /// Map a `(rel_path, line)` to its narrowest enclosing AST symbol.
+    pub fn enclosing_symbol_at(&self, rel_path: &str, line: usize) -> Option<Symbol> {
+        let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+        let fid = self
+            .files
+            .values()
+            .find(|f| f.path.to_ascii_lowercase() == norm)
+            .map(|f| f.id)?;
+        let syms = self.symbols_by_file.get(&fid)?;
+        syms.iter()
+            .filter_map(|sid| self.symbols.get(sid))
+            .filter(|s| s.start_line <= line && line <= s.end_line)
+            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+            .cloned()
+    }
 }
 
 /// Apply hub caps after optional System-1 reranking so the highest-relevance callers survive,

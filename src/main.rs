@@ -194,6 +194,64 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Compute AST blast radius of current git diff hunks (`HEAD`, `staged`, or any git rev)
+    Diff {
+        /// Git base ref or `"staged"` (defaults to working tree vs HEAD)
+        #[arg(long)]
+        base: Option<String>,
+        /// Hard token budget
+        #[arg(long, default_value_t = 3500)]
+        budget: usize,
+        /// Classifier backend: auto, laya, clef, none
+        #[arg(long, default_value = "auto")]
+        classifier: String,
+        /// Output format: xml, md, json
+        #[arg(long, default_value = "xml")]
+        format: String,
+        /// Skip automatic dirty-file sync
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// Find shortest directed call/inheritance path(s) between two symbols
+    Path {
+        /// Source symbol name or file:symbol
+        from: String,
+        /// Destination symbol name or file:symbol
+        to: String,
+        /// Maximum call hops to traverse (default 6)
+        #[arg(long, default_value_t = 6)]
+        max_hops: usize,
+        /// Output format: xml, md, json
+        #[arg(long, default_value = "xml")]
+        format: String,
+        /// Skip automatic dirty-file sync
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// High-level module architecture summary with cross-module edges and optional Laya role labels
+    Arch {
+        /// Optional subdirectory filter
+        #[arg(long)]
+        focus: Option<String>,
+        /// Hard token budget
+        #[arg(long, default_value_t = 2500)]
+        budget: usize,
+        /// Label top modules with cached/live Laya architectural roles
+        #[arg(long)]
+        semantic: bool,
+        /// Classifier backend: auto, laya, clef, none
+        #[arg(long, default_value = "auto")]
+        classifier: String,
+        /// Output format: xml, md, json
+        #[arg(long, default_value = "xml")]
+        format: String,
+        /// Skip automatic dirty-file sync
+        #[arg(long)]
+        no_sync: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -752,6 +810,62 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Commands::Diff {
+            base,
+            budget,
+            classifier,
+            format,
+            no_sync,
+        } => {
+            let root = resolve_repo_root(cli.repo)?;
+            let out = ripgraph::run_diff(
+                &root,
+                base.as_deref(),
+                budget,
+                ClassifierBackend::from_str(&classifier),
+                OutputFormat::from_str(&format),
+                !no_sync,
+            )?;
+            print!("{}", out);
+        }
+        Commands::Path {
+            from,
+            to,
+            max_hops,
+            format,
+            no_sync,
+        } => {
+            let root = resolve_repo_root(cli.repo)?;
+            let out = ripgraph::run_path(
+                &root,
+                &from,
+                &to,
+                max_hops,
+                OutputFormat::from_str(&format),
+                !no_sync,
+            )?;
+            print!("{}", out);
+        }
+        Commands::Arch {
+            focus,
+            budget,
+            semantic,
+            classifier,
+            format,
+            no_sync,
+        } => {
+            let root = resolve_repo_root(cli.repo)?;
+            let out = ripgraph::run_arch(
+                &root,
+                focus.as_deref(),
+                budget,
+                semantic,
+                ClassifierBackend::from_str(&classifier),
+                OutputFormat::from_str(&format),
+                !no_sync,
+            )?;
+            print!("{}", out);
         }
     }
     Ok(())
