@@ -537,7 +537,17 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
 
     match ctx.language {
         Language::Rust => {
-            let exported = ctx.text(node).trim_start().starts_with("pub");
+            // Only true public items (`pub fn`, `pub struct`, etc.) are `exported`;
+            // crate/module-restricted items (`pub(crate)`, `pub(super)`, `pub(in ...)`) stay internal
+            // so public API symbols always win impact tie-breaks over internal helpers.
+            let trimmed = ctx.text(node).trim_start();
+            let exported = trimmed.starts_with("pub")
+                && !trimmed.starts_with("pub(")
+                && trimmed
+                    .as_bytes()
+                    .get(3)
+                    .map(|b| b.is_ascii_whitespace())
+                    .unwrap_or(false);
             match kind {
                 "function_item" => {
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
