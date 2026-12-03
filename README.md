@@ -1,8 +1,8 @@
 # ripgraph
 
 [![Release](https://img.shields.io/github/v/release/Tikkaaa3/ripgraph?style=flat&color=blue)](https://github.com/Tikkaaa3/ripgraph/releases/latest)
+[![Crates.io](https://img.shields.io/crates/v/ripgraph?style=flat&color=orange)](https://crates.io/crates/ripgraph)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Rust](https://img.shields.io/badge/built_with-Rust-orange)](#architecture)
 [![Languages](https://img.shields.io/badge/languages-13-blue)](#supported-languages)
 [![Zero Daemon](https://img.shields.io/badge/runtime-standalone_%2F_zero_daemon-lightgrey)](#design-principles)
 
@@ -16,21 +16,26 @@ It is **100% standalone and zero-daemon by default**. If you want local semantic
 
 ## Quick Start
 
-### 1. Install (No Rust toolchain required)
+### 1. Install
 
-**macOS / Linux:**
+**Homebrew (macOS / Linux):**
+```bash
+brew install Tikkaaa3/tap/ripgraph
+```
+
+**Shell installer (macOS / Linux, no toolchain required):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Tikkaaa3/ripgraph/main/install.sh | sh
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell, no toolchain required):**
 ```powershell
 irm https://raw.githubusercontent.com/Tikkaaa3/ripgraph/main/install.ps1 | iex
 ```
 
-**From source (Cargo):**
+**Cargo (crates.io):**
 ```bash
-cargo install --git https://github.com/Tikkaaa3/ripgraph.git --force
+cargo install ripgraph
 ```
 
 ### 2. Wire up your repo & AI coding agents in one command
