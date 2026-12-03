@@ -1,12 +1,22 @@
 # ripgraph
 
-Fast, standalone, zero-daemon Rust codebase knowledge graph, SQLite FTS5 hybrid retriever, and token-budgeted context packer for AI coding agents (Claude Code, Codex, Cursor, Windsurf, `pi`) and human developers.
+[![Release](https://img.shields.io/github/v/release/Tikkaaa3/ripgraph?style=flat&color=blue)](https://github.com/Tikkaaa3/ripgraph/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Rust](https://img.shields.io/badge/built_with-Rust-orange)](#architecture)
+[![Languages](https://img.shields.io/badge/languages-13-blue)](#supported-languages)
+[![Zero Daemon](https://img.shields.io/badge/runtime-standalone_%2F_zero_daemon-lightgrey)](#design-principles)
 
-- **100% standalone & zero-daemon by default** — instant single-binary CLI with automatic `.git/info/exclude` hygiene and zero background processes required.
-- **Optional Laya semantic turbocharger** — 1-command `ripgraph laya install && ripgraph laya start` unlocks local `[HIGH]/[MEDIUM]/[SAFE]` breaking-change risk triage, zero-identifier conceptual intent search, dynamic-call disambiguation, and SQLite-cached architectural role labeling.
-- **13 languages natively parsed via Tree-sitter** — Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C#, Java, C, C++, Ruby, PHP, and Markdown.
+**A fast, local-first AST code graph and token-budgeted context packer for AI coding agents and developers.**
 
-## Quick Install (Zero-Toolchain)
+`ripgraph` parses your repository with Tree-sitter, resolves imports, calls, inheritance, tests, and git co-change into a single SQLite WAL + FTS5 database, and packs fresh, line-numbered code slices under a hard `--budget` token limit.
+
+It is **100% standalone and zero-daemon by default**. If you want local semantic intelligence, a one-command optional **Laya** helper unlocks breaking-change risk triage, zero-identifier intent search, dynamic-call disambiguation, and cached architectural role labeling — entirely on your own machine.
+
+---
+
+## Quick Start
+
+### 1. Install (No Rust toolchain required)
 
 **macOS / Linux:**
 ```bash
@@ -23,59 +33,218 @@ irm https://raw.githubusercontent.com/Tikkaaa3/ripgraph/main/install.ps1 | iex
 cargo install --git https://github.com/Tikkaaa3/ripgraph.git --force
 ```
 
-## 1-Command Repository & Agent Setup
+### 2. Wire up your repo & AI coding agents in one command
 
-Inside any repository:
 ```bash
-# Wire AI coding agents (CLAUDE.md, AGENTS.md, Cursor, Windsurf) + silent git & Claude auto-sync hooks + index
+cd your-project
+
+# Indexes the repo, adds .ripgraph/ to .git/info/exclude (keeps git status clean),
+# writes concise instructions for your AI agents, and installs silent auto-sync hooks
 ripgraph install --agent claude,codex --hooks
 
-# Optional: also install & start the local Laya semantic turbocharger
-ripgraph install --agent all --hooks --with-laya
-
-# Check health, freshness, git hygiene, hooks, agent config & Laya status
+# Verify everything is healthy
 ripgraph doctor
 ```
 
-## CLI Usage
+Supported `--agent` targets: `claude` (`CLAUDE.md` + `.claude/settings.local.json` `PostToolUse` hook), `codex` (`AGENTS.md`), `cursor` (`.cursor/rules/ripgraph.mdc`), `windsurf` (`.windsurfrules`), or `all`.
+
+---
+
+## What It Actually Outputs
+
+Instead of dumping raw grep lines or bloated file reads into an LLM's context window, `ripgraph` returns structured, line-numbered XML (or `--format md|json`) strictly capped to `--budget` tokens:
 
 ```bash
-# Index or incrementally refresh (auto-adds .ripgraph/ to .git/info/exclude; or pass --global)
-ripgraph index
-ripgraph sync src/auth/service.ts
+ripgraph impact Handle::current \
+  --task "return Result<Handle, TryCurrentError> instead of panicking" \
+  --budget 3000
+```
 
-# Hybrid FTS5 BM25 + graph + Laya zero-identifier intent search
-ripgraph query "prevent duplicate webhook deliveries" --budget 2500
+```xml
+<impact_pack target="tokio/src/runtime/handle.rs:Handle::current"
+             coverage="exact" classifier="laya(risk-triage)"
+             prod_hop1="12" hop1_truncated="2" hop2="16" hop3="16" deeper="15"
+             budget="3000" used_tokens="2931">
 
-# Blast-radius impact analysis + Laya [HIGH]/[MEDIUM]/[SAFE] risk triage
-ripgraph impact AuthService::save --task "add mandatory tenant_id param" --budget 3500
+<target path="tokio/src/runtime/handle.rs" symbol="Handle::current" lines="177-180">
+177:     pub fn current() -> Self {
+178:         context::current()
+179:     }
+</target>
+
+<all_caller_files total_files="18" prod_files="10" test_files="8" total_sites="28" coverage="exact">
+  tokio/src/task/builder.rs
+    Builder::spawn_blocking (L175-210): L194
+  tokio/src/runtime/blocking/pool.rs
+    spawn_mandatory_blocking (L250-270): L262
+    spawn_blocking (L235-248): L243
+  ...
+</all_caller_files>
+
+<risk_triage classifier="laya(risk-triage)" high="3" medium="5" safe="0">
+  [HIGH 0.82] tokio/src/task/builder.rs:Builder::spawn_blocking (L194) — direct call in public API
+  [HIGH 0.78] tokio/src/io/bsd/poll_aio.rs:Aio::new_with_interest (L143) — direct breaking dependency
+  [HIGH 0.78] tokio/src/runtime/blocking/pool.rs:spawn_mandatory_blocking (L262) — direct breaking dependency
+  [MEDIUM 0.72] tokio/src/runtime/blocking/pool.rs:spawn_blocking (L243) — review callsite behavior
+</risk_triage>
+
+<hop1_callers prod_total="12" snippets_shown="10" omitted_prod_snippets="2">
+  ...
+</hop1_callers>
+</impact_pack>
+```
+
+Note the `coverage` attribute: `ripgraph` is explicit about static certainty (`exact`, `semantic-verified`, or `partial` with `<unresolved_same_name>` listing any dynamically-typed callsites it could not prove statically).
+
+---
+
+## Core Commands
+
+```bash
+# Search by concept, topic, or symbol (FTS5 BM25 + PageRank + optional Laya intent search)
+ripgraph query "how does connection pooling handle timeouts" --budget 2500
+
+# Blast-radius impact analysis: callers (default), forward callees, or both
+ripgraph impact AuthService::save --task "add tenant_id parameter" --depth 3 --budget 3500
 ripgraph impact ASGIHandler::handle --direction callees --depth 3
 
-# Batch-read symbols, multi-target shorthand (`file:Sym1,Sym2`), line ranges, or outlines
-ripgraph slice src/service/orders.rs:create_order,cancel_order src/types.rs:10-45
+# Batch-read exact symbols, multi-target shorthand (`file:Sym1,Sym2`), line ranges, or file outlines
+ripgraph slice src/orders.rs:create_order,cancel_order src/types.rs:10-45 --budget 3000
 ripgraph slice --outline src/handlers/base.py src/handlers/asgi.py
 
-# Git diff blast radius, shortest call paths, and module architecture
-ripgraph diff                        # working tree vs HEAD (or --base staged / main)
-ripgraph path handle_http save_row   # shortest directed call chain
-ripgraph arch --semantic             # module graph + cached Laya architectural roles
-ripgraph map --semantic              # PageRank AST skeleton map + cached roles
+# AST blast radius of your current git diff (working tree, --base staged, or any git ref)
+ripgraph diff
+ripgraph diff --base main
 
-# On-demand 4-view offline web explorer (zero daemon; Ctrl+C to stop) or single-file HTML export
+# Shortest directed call / inheritance paths between two symbols
+ripgraph path handle_http_post save_row --max-hops 6
+
+# High-level module architecture & PageRank repo map (add --semantic for cached Laya role labels)
+ripgraph arch --semantic
+ripgraph map --focus src/auth --semantic
+
+# On-demand 4-view local web explorer (zero daemon; Ctrl+C to stop) or single-file HTML export
 ripgraph ui
 ripgraph ui --export graph.html
 
-# Foreground watcher & silent git hooks
-ripgraph hooks install               # post-commit, post-merge, post-checkout
-ripgraph watch                       # optional foreground polling watcher
+# Index maintenance & diagnostics
+ripgraph index                         # full or incremental index (BLAKE3 content-hashed)
+ripgraph sync src/auth/service.ts      # millisecond targeted sync
+ripgraph hooks install                 # silent post-commit / post-merge / post-checkout sync
+ripgraph watch                         # optional foreground file watcher
+ripgraph doctor                        # health, freshness, git hygiene, hooks, agents & Laya check
+ripgraph stats                         # language & edge breakdown
+```
 
-# Optional Laya System-1 semantic turbocharger lifecycle
-ripgraph laya install                # default ggml-org/Laya-GGUF + llama-server (override with --model / --llama-server)
-ripgraph laya start                  # detached start + /health wait
-ripgraph laya status                 # endpoint health, latency, PID, paths
-ripgraph laya logs --lines 40
+---
+
+## Optional Local Semantic Turbocharger (Laya)
+
+`ripgraph` never requires an LLM, API key, or daemon to work. When you want deeper semantic capabilities locally (zero cloud tokens), you can enable **Laya** (`ggml-org/Laya-GGUF`, ~429 MB Q8_0 on CPU or GPU) in two commands:
+
+```bash
+ripgraph laya install   # downloads official Laya-Q8_0.gguf + llama-server (or override with --model / --llama-server)
+ripgraph laya start     # launches detached on 127.0.0.1:8081 and waits for /health
+ripgraph laya status    # endpoint, latency, PID, configured paths
+ripgraph laya logs      # recent server logs
 ripgraph laya stop
 ```
+
+When Laya is running, `ripgraph` auto-detects it and unlocks 4 capabilities while keeping exact symbol lookups on the `<25 ms` structural fast path:
+
+1. **Semantic Risk Triage (`ripgraph impact <sym> --task "<change>"`)** — inspects 5-line code windows around real Hop-1 production call sites and classifies each into `[HIGH]`, `[MEDIUM]`, or `[SAFE]` with calibrated scores, moving high-risk callers to the top.
+2. **Zero-Identifier Intent Search (`ripgraph query`)** — engages on pure natural-language conceptual queries with scattered lexical hits while leaving exact/identifier queries untouched.
+3. **Dynamic-Call Disambiguation (`<unresolved_same_name>`)** — annotates untyped same-name callsites as `[likely]` or `[unlikely]` without hiding any site, upgrading `coverage` to `"semantic-verified"` when all remaining untyped sites are confirmed noise.
+4. **SQLite-Cached Architectural Role Labeling (`ripgraph map --semantic`, `ripgraph arch --semantic`)** — classifies top files into `entrypoint`, `routing`, `auth`, `storage`, `worker`, `config`, `errors`, or `core` and caches results in SQLite keyed by `(file_path, file_hash)` so repeat runs hit cache with zero model calls.
+
+Pass `--classifier none` on any command to force pure structural mode.
+
+---
+
+## On-Demand Offline UI (`ripgraph ui`)
+
+For human exploration and PR reviews, `ripgraph ui` launches a lightweight local web app using Rust's standard `TcpListener` (no background daemon, no external CDN dependencies, exits cleanly on `Ctrl+C`):
+
+- **Architecture Map** — module cards with file/symbol counts, PageRank bars, cached Laya role badges, and top cross-module dependencies.
+- **Interactive Call & Dependency Graph** — pan/zoom HTML5 canvas graph with live module/file filtering and click-to-inspect node sidebar.
+- **Blast Radius & Risk Triage** — trace any symbol (optionally with `--task`) directly in the browser.
+- **Search & Code Slicer** — instant FTS5+PPR search with inline line-numbered source viewer.
+
+Need to share a snapshot in a PR or open it completely offline? Run `ripgraph ui --export graph.html` to write a single self-contained HTML file.
+
+---
+
+## Benchmarks (Honest Numbers)
+
+We evaluated `ripgraph` (`v0.8.8`, before the `v0.9.0` Laya upgrade) across **12 public repositories in 4 languages** (`tokio`, `axum`, `ripgrep`, `caddy`, `prometheus`, `cli/cli`, `django`, `fastapi`, `pytest`, `nestjs`, `vite`, `trpc`), with **4 real-world engineering tasks per repo × 3 repeated trials = 576 Claude Haiku runs** comparing:
+
+- **Baseline** — standard Claude Code tools (`Grep`, `Glob`, `Read`)
+- **Graphify** — pre-indexed Graphify knowledge graph
+- **codebase-memory-mcp (CBM)** — pre-indexed CBM MCP server
+- **ripgraph** — pre-indexed `ripgraph` CLI
+
+### Grand Total (`N = 144` runs per tool, `mean ± std`)
+
+| Tool | Accuracy | Turns | Wall Time | Input Tokens | Raw Cost | Cache-Norm Cost | Primary Tool Calls / Run |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** | 99.0 ± 4.3% | 25.5 ± 10.1 | 72.6 ± 24.9s | 567.6K ± 272.8K | \$0.0273 | \$0.1079 | 0.0 |
+| **Graphify** | 99.5 ± 2.5% | 24.1 ± 8.7 | 79.2 ± 26.7s | 585.3K ± 252.9K | \$0.0237 | \$0.1111 | 2.3 |
+| **CBM (MCP)** | 99.3 ± 3.6% | 24.5 ± 9.4 | 65.9 ± 21.5s | 550.1K ± 292.8K | \$0.0236 | \$0.1009 | 1.1 |
+| **ripgraph** | **98.9 ± 7.9%\*** | **11.2 ± 5.6** | **54.0 ± 25.4s\*\*** | **377.1K ± 203.3K** | **\$0.0166** | **\$0.0748** | **6.2** |
+
+**Honest notes on those numbers:**
+- **\*Accuracy footnote:** `ripgraph` scored `140/144` perfect `8/8` runs (the highest perfect-run rate of all 4 tools). One single run (`cli/cli`) scored `1/8` due to a Claude Code runner quirk where a backgrounded `rg` timed out at 120s and overwrote the completed `8/8` final message with a 2-sentence status note. Excluding that runner overwrite, `ripgraph` accuracy was **99.5 ± 3.3%**.
+- **\*\*Wall time footnote:** One `fastapi` run experienced a `283s` Anthropic API retry stall (tool time was `3.9s`); excluding that API stall, `ripgraph` wall time was **52.7 ± 16.2s** (lowest variance across all 4 tools).
+- **Why CLI adoption mattered:** Agents called `ripgraph` in **99.3%** of runs (`143/144`, `6.2` calls/run), cutting turns by **~55%** (`11.2` vs `24.1–25.5`) and cache-normalized token cost by **~31%** vs baseline (`\$0.0748` vs `\$0.1079`). By contrast, Claude Haiku skipped CBM's MCP tools in `101/144` runs (`70.1%` zero-tool rate) and fell back to `Grep`/`Read`.
+- **What we haven't re-benchmarked yet:** These 576 runs measure `v0.8.8` structural performance; the new `v0.9.0` Laya semantic features and `v0.10.0` `diff`/`path`/`arch` commands have deterministic integration tests (`26/26` passing) and live repo verification, with a larger `N = 10` Stage 2 benchmark planned next. See [BENCHMARKING.md](BENCHMARKING.md) for methodology.
+
+---
+
+## Where `ripgraph` Fits — And Where Other Tools Are Better
+
+Every tool makes real trade-offs. Here is an honest breakdown:
+
+- **Choose `ripgraph`** if you work in a terminal/IDE coding agent (Claude Code, Codex, Cursor, Windsurf, `pi`) and want a **single zero-daemon binary**, fast incremental Tree-sitter indexing, exact blast-radius & git-diff impact analysis, hard token budgets, and optional local semantic triage with Laya.
+- **Choose [Graphify](https://github.com/safishamsi/graphify)** if you want a **multimodal knowledge graph** spanning code, PDFs, papers, screenshots, and whiteboard photos, with Obsidian vault and wiki generation.
+- **Choose [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp)** if your agent runs in a **strict MCP-only sandbox** without shell access (we intentionally do not ship an MCP server today), or if you need cross-repo graphs, Hybrid LSP type checking, or coverage across 100+ niche languages.
+
+---
+
+## Supported Languages
+
+13 languages parsed natively via Tree-sitter (zero external LSP required):
+
+| Language | Extensions | Highlights |
+| :--- | :--- | :--- |
+| **Rust** | `.rs` | `impl` methods, `pub` vs `pub(crate)`, `macro_rules!`, `cfg_*!` / `pin_project!` re-parsing, `#[cfg(test)]` isolation |
+| **TypeScript / TSX** | `.ts`, `.mts`, `.cts`, `.tsx` | `tsconfig.json` aliases, monorepo workspaces, `export *` barrels, DI constructor properties, Jest/Vitest blocks |
+| **JavaScript / JSX** | `.js`, `.mjs`, `.cjs`, `.jsx` | ES/CommonJS imports, barrels, object-literal namespaces, test blocks |
+| **Python** | `.py`, `.pyi` | `__init__.py` barrels, `self.*`/`cls.*`/`super().*` inheritance resolution, decorators, closures, module singletons |
+| **Go** | `.go` | Receiver methods, `go.mod` module prefixes, same-package sibling visibility, embedded struct fields, sentinels |
+| **C / C++** | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `#include`, pointer/reference declarators, namespaces, `Class::method`, `ptr->method()` calls |
+| **C# / Java** | `.cs`, `.java` | Classes, records, structs, interfaces, enums, `using`/`import`, method invocations |
+| **Ruby** | `.rb` | Classes with superclass inheritance, modules, `def`/`def self.*`, `require`/`require_relative` |
+| **PHP** | `.php` | Classes, interfaces, traits, enums, `use` namespace imports, `$obj->method()` / `Class::method()` |
+| **Markdown** | `.md`, `.mdx` | Heading structure and doc-to-code symbol references |
+
+---
+
+## Storage Hygiene & Daily Maintenance
+
+- **Clean `git status`:** By default, `ripgraph` stores its index at `.ripgraph/index.db` and automatically adds `.ripgraph/` to `.git/info/exclude` (never modifying your tracked `.gitignore`).
+- **Global storage option:** Pass `--global` (or set `RIPGRAPH_STORAGE=global`) to keep all indexes outside your repo under `~/.ripgraph/repos/<repo-hash>/index.db`.
+- **Zero manual re-indexing:** Every read command (`query`, `impact`, `slice`, `diff`, `path`, `arch`, `map`) automatically checks `HEAD` + dirty files and incrementally syncs only changed files in milliseconds. Add `ripgraph hooks install` (or `ripgraph install --hooks`) for silent background sync on `git commit`, `merge`, `checkout`, and Claude Code edits.
+
+---
+
+## Design Principles
+
+1. **Zero daemon by default** — no background process eating RAM when you aren't using it.
+2. **Honest static coverage** — never silently pretend a dynamic call graph is 100% complete; report `exact`, `semantic-verified`, or `partial` with explicit `<unresolved_same_name>` pointers.
+3. **Hard token budgets** — every context-packing command respects `--budget` so agents never blow up context windows on large hubs or 1,000-line files.
+4. **Local-first privacy** — your source code never leaves your machine (including when Laya is enabled).
+
+---
 
 ## Architecture
 
@@ -84,12 +253,12 @@ ripgraph laya stop
 | `src/model.rs` | Core types (`Language`, `Symbol`, `GraphEdge`, `ImpactReport`, `RiskTriageItem`, `UnresolvedVerdict`) |
 | `src/parser.rs` | 13-language Tree-sitter AST, DI/barrel/macro/test-block, body snippet & Markdown extractor |
 | `src/store.rs` | Incremental SQLite WAL store, `symbols_fts` FTS5 BM25, `file_roles` cache, `.git/info/exclude` & `--global` |
-| `src/git.rs` | `.gitignore`-aware parallel repo walker, `git log` co-change miner & `git diff` hunk parser |
-| `src/resolver.rs` | 3-layer import/barrel/workspace/go.mod, scoped call, inheritance, route/IPC, test & co-change resolver |
+| `src/git.rs` | `.gitignore`-aware parallel walker, `git log` co-change miner & `git diff` hunk parser |
+| `src/resolver.rs` | 3-layer import/barrel/workspace/`go.mod`, scoped call, inheritance, route/IPC, test & co-change resolver |
 | `src/graph.rs` | Hybrid FTS5 + IDF/PageRank retrieval, Hop 0..4+ impact traversal & BFS `find_shortest_paths` |
 | `src/reranker.rs` | Calibrated Laya `/v1/systemone` `choice` engine (risk triage, intent search, call disambiguation, role labels) |
 | `src/laya.rs` | 1-command Laya lifecycle manager (`install`, `start`, `stop`, `status`, `logs`) |
-| `src/setup.rs` | `ripgraph install` (agent docs + PostToolUse hook), `ripgraph hooks`, and `ripgraph doctor` |
+| `src/setup.rs` | `ripgraph install` (agent docs + `PostToolUse` hook), `ripgraph hooks`, and `ripgraph doctor` |
 | `src/ui.rs` | On-demand 4-view offline local UI explorer (`ripgraph ui`) and `--export` static HTML builder |
 | `src/packer.rs` | Hard token-budget XML/MD/JSON packer with water-filling outlines & per-file diversity |
 | `src/lib.rs` | Library orchestration (`index_repo`, `sync_files`, `run_query`, `run_impact`, `run_slice`, `run_diff`, `run_path`, `run_arch`, `run_map`, `run_watch`) |
@@ -98,10 +267,10 @@ ripgraph laya stop
 ## Environment Variables
 
 - `RIPGRAPH_LAYA_URL` — overrides `~/.ripgraph/laya/config.json` (default `http://127.0.0.1:8081`)
-- `RIPGRAPH_CLEF_URL` — defaults to `http://127.0.0.1:8082`
-- `RIPGRAPH_STORAGE=global` — equivalent to `--global` (`~/.ripgraph/repos/<hash>/index.db`)
-- `RIPGRAPH_HOME` — custom base directory for user state (defaults to `~/.ripgraph`)
+- `RIPGRAPH_CLEF_URL` — optional Clef-Flash endpoint (default `http://127.0.0.1:8082`)
+- `RIPGRAPH_STORAGE=global` — store index under `~/.ripgraph/repos/<hash>/index.db`
+- `RIPGRAPH_HOME` — override `~/.ripgraph` base directory
 
-## Benchmarking
+## License
 
-See [BENCHMARKING.md](BENCHMARKING.md) for our 3-tier evaluation pyramid and automated forensic auditing methodology.
+MIT
