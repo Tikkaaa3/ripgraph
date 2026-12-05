@@ -288,6 +288,13 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
     }
     if auto_sync {
         let store = GraphStore::open(repo_root)?;
+        // After a schema upgrade (or interrupted first build), the DB file exists but `files` is empty:
+        // always rebuild automatically so upgrades never require a manual `ripgraph index`.
+        if store.all_files()?.is_empty() {
+            drop(store);
+            let _ = index_repo(repo_root, 400, false)?;
+            return GraphStore::open(repo_root);
+        }
         // Fast path on git repos: if HEAD matches last indexed commit, only sync dirty files (~25ms vs full walk)
         if let (Some(cur_head), Some(stored_head)) = (
             git::git_head(repo_root),
@@ -507,8 +514,14 @@ fn ensure_files_fresh(
     if !db_path.exists() {
         let _ = index_repo(repo_root, 400, false)?;
     }
-    let store = GraphStore::open(repo_root)?;
-    let files = store.all_files()?;
+    let mut store = GraphStore::open(repo_root)?;
+    let mut files = store.all_files()?;
+    if files.is_empty() {
+        drop(store);
+        let _ = index_repo(repo_root, 400, false)?;
+        store = GraphStore::open(repo_root)?;
+        files = store.all_files()?;
+    }
     let fids = match_file_ids_for_paths(&files, raw_paths);
 
     if !auto_sync {
@@ -543,8 +556,14 @@ fn ensure_files_fresh(
     }
     drop(store);
     let _ = sync_files(repo_root, &dirty_paths)?;
-    let store = GraphStore::open(repo_root)?;
-    let files = store.all_files()?;
+    let mut store = GraphStore::open(repo_root)?;
+    let mut files = store.all_files()?;
+    if files.is_empty() {
+        drop(store);
+        let _ = index_repo(repo_root, 400, false)?;
+        store = GraphStore::open(repo_root)?;
+        files = store.all_files()?;
+    }
     let fids = match_file_ids_for_paths(&files, raw_paths);
     Ok((store, files, fids))
 }

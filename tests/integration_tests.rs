@@ -3761,3 +3761,203 @@ CREATE INDEX idx_notes_title ON notes(title);
         imp_ps
     );
 }
+
+#[test]
+fn v0111_phase0_upgrade_auto_reindex_stdlib_guard_pub_use_path_and_scripts_sql() {
+    let tmp = TempDir::new().unwrap();
+
+    // Multi-crate Rust workspace: `app-cli` (alphabetically first `main`), `app` (connected `main`), `core` (`pub use` barrel)
+    write_test_file(
+        &tmp,
+        "crates/app-cli/Cargo.toml",
+        "[package]\nname = \"app-cli\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"app-core\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-cli/src/main.rs",
+        "fn main() {\n    println!(\"cli\");\n}\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/src/lib.rs",
+        "pub mod images;\npub use images::remove_unused_images;\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/src/images.rs",
+        r#"
+use std::fs;
+
+pub fn remove_unused_images(path: &str) {
+    let _ = fs::remove_file(path);
+    let _ = std::fs::remove_file(path);
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/src/block.rs",
+        "pub fn remove_file(id: &str) -> bool { !id.is_empty() }\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app/src/main.rs",
+        r#"
+use app_core::remove_unused_images;
+
+fn main() {
+    remove_unused_images("a.png");
+    app_core::images::remove_unused_images("b.png");
+}
+"#,
+    );
+
+    // Top-level PowerShell script with ZERO `function` definitions + SQL migration `042_exact_border.sql`
+    write_test_file(
+        &tmp,
+        "scripts/check-backup.ps1",
+        "# Backup gate verification script\nparam([string]$Vault)\nif (-not (Test-Path $Vault)) { exit 1 }\n",
+    );
+    write_test_file(
+        &tmp,
+        "migrations/042_exact_border.sql",
+        "-- Add exact border color column\nALTER TABLE notes ADD COLUMN border_hex TEXT;\n",
+    );
+    // Competing Rust file with plain words `check`, `backup`, `exact`, `border`
+    write_test_file(
+        &tmp,
+        "crates/app/src/style.rs",
+        "pub fn check_border_style(exact: bool) -> bool { exact }\n",
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // 1. `fs::remove_file` and `std::fs::remove_file` must NOT falsely link to `crates/core/src/block.rs:remove_file`!
+    let imp_block = ripgraph::run_impact(
+        tmp.path(),
+        "crates/core/src/block.rs:remove_file",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_block.contains("prod_hop1=\"0\"") && !imp_block.contains("images.rs"),
+        "std::fs::remove_file must NOT link to block.rs:remove_file:\n{}",
+        imp_block
+    );
+
+    // 2. `impact remove_unused_images` finds BOTH `pub use` barrel call AND inline `app_core::images::` call from `main`!
+    let imp_cleanup = ripgraph::run_impact(
+        tmp.path(),
+        "remove_unused_images",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_cleanup.contains("crates/app/src/main.rs") && imp_cleanup.contains("main"),
+        "expected impact remove_unused_images to include caller from crates/app/src/main.rs:\n{}",
+        imp_cleanup
+    );
+
+    // 3. `path main remove_unused_images` automatically skips disconnected `app-cli/src/main.rs` and finds `app/src/main.rs`!
+    let path_out = ripgraph::run_path(
+        tmp.path(),
+        "main",
+        "remove_unused_images",
+        4,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        path_out.contains("crates/app/src/main.rs:main")
+            && path_out.contains("crates/core/src/images.rs:remove_unused_images")
+            && !path_out.contains("count=\"0\""),
+        "expected multi-candidate path to pick connected crates/app/src/main.rs:main:\n{}",
+        path_out
+    );
+
+    // 4. Plain-word queries find top-level `.ps1` gate script and `042` SQL migration!
+    let q_ps1 = ripgraph::run_query(
+        tmp.path(),
+        "check-backup gate script",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q_ps1.contains("scripts/check-backup.ps1"),
+        "expected 'check-backup gate script' to find scripts/check-backup.ps1:\n{}",
+        q_ps1
+    );
+
+    let q_sql = ripgraph::run_query(
+        tmp.path(),
+        "migration 42 exact border",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q_sql.contains("migrations/042_exact_border.sql"),
+        "expected 'migration 42 exact border' to find migrations/042_exact_border.sql:\n{}",
+        q_sql
+    );
+
+    // 5. Seamless schema upgrade: downgrade `schema_version` to "7" while keeping `git_head` set,
+    //    then verify `run_query(..., auto_sync = true)` automatically re-indexes without manual `ripgraph index`!
+    {
+        let st = GraphStore::open(tmp.path()).unwrap();
+        st.set_meta("schema_version", "7").unwrap();
+        st.set_meta("git_head", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+            .unwrap();
+    }
+    let q_after_upgrade = ripgraph::run_query(
+        tmp.path(),
+        "remove_unused_images",
+        2000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        true,
+    )
+    .unwrap();
+    assert!(
+        q_after_upgrade.contains("crates/core/src/images.rs"),
+        "expected auto_sync to seamlessly re-index after schema version upgrade:\n{}",
+        q_after_upgrade
+    );
+
+    // 6. Exported UI HTML uses matching JSON fields (`j.items`, `s.symbol`, `sl.content`, `sl.lines`)
+    let ui_path = tmp.path().join("ui.html");
+    ripgraph::ui::export_ui_html(tmp.path(), &ui_path).unwrap();
+    let html = fs::read_to_string(&ui_path).unwrap();
+    assert!(html.contains("j.items||j.symbols") && html.contains("sl.content??sl.code"));
+}

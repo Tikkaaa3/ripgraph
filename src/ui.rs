@@ -504,6 +504,42 @@ pub fn serve_ui(repo_root: &Path, port: u16, auto_open: bool) -> Result<()> {
                     }
                 }
             }
+            "/api/diff" => {
+                let base = params.get("base").map(|s| s.trim()).filter(|s| !s.is_empty());
+                match crate::run_diff(
+                    repo_root,
+                    base,
+                    3500,
+                    ClassifierBackend::None,
+                    OutputFormat::Json,
+                    false,
+                ) {
+                    Ok(body) => {
+                        write_http_response(&mut stream, "200 OK", "application/json", body.as_bytes());
+                    }
+                    Err(e) => {
+                        let body = serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
+                        write_http_response(&mut stream, "400 Bad Request", "application/json", &body);
+                    }
+                }
+            }
+            "/api/path" => {
+                let from = params.get("from").map(|s| s.as_str()).unwrap_or("");
+                let to = params.get("to").map(|s| s.as_str()).unwrap_or("");
+                let max_hops = params
+                    .get("max_hops")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(6);
+                match crate::run_path(repo_root, from, to, max_hops, OutputFormat::Json, false) {
+                    Ok(body) => {
+                        write_http_response(&mut stream, "200 OK", "application/json", body.as_bytes());
+                    }
+                    Err(e) => {
+                        let body = serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
+                        write_http_response(&mut stream, "400 Bad Request", "application/json", &body);
+                    }
+                }
+            }
             _ => {
                 write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found");
             }
@@ -768,11 +804,15 @@ async function runSearch(){
   resDiv.innerHTML='<div class="meta">Searching...</div>';
   const r=await fetch('/api/search?q='+encodeURIComponent(q));
   const j=await r.json();
-  const items=j.symbols||[];
-  resDiv.innerHTML=items.map(s=>`<div class="row">
-    <button class="sym-btn" data-slice="${esc(s.path)}:${esc(s.name)}">${esc(s.path)}:${esc(s.name)}</button>
-    <button class="secondary" data-impact="${esc(s.path)}:${esc(s.name)}">Impact</button>
-  </div>`).join('')||'<div class="meta">No matching symbols.</div>';
+  const items=j.items||j.symbols||[];
+  resDiv.innerHTML=items.map(s=>{
+    const p=s.path||s.file||'';
+    const n=s.symbol||s.name||'';
+    return `<div class="row">
+    <button class="sym-btn" data-slice="${esc(p)}:${esc(n)}">${esc(p)}:${esc(n)}</button>
+    <button class="secondary" data-impact="${esc(p)}:${esc(n)}">Impact</button>
+  </div>`;
+  }).join('')||'<div class="meta">No matching symbols.</div>';
 }
 
 function renderTopSymbols(){
@@ -791,8 +831,16 @@ async function viewSlice(spec){
   const r=await fetch('/api/slice?spec='+encodeURIComponent(spec));
   const j=await r.json();
   const sl=(j.slices||[])[0];
-  if(!sl){v.innerHTML='<div class="meta">Could not resolve slice.</div>';return;}
-  v.innerHTML=`<h3 style="margin-top:0;font-size:13px;">${esc(sl.path)}:${esc(sl.label)} (L${sl.start_line}-${sl.end_line})</h3><pre>${esc(sl.code)}</pre>`;
+  if(!sl){
+    const un=(j.unresolved||[])[0];
+    const hint=un&&un.did_you_mean&&un.did_you_mean.length?` Did you mean: ${esc(un.did_you_mean.join(', '))}`:'';
+    v.innerHTML=`<div class="meta">Could not resolve slice.${hint}</div>`;
+    return;
+  }
+  const title=sl.enclosing_symbol||sl.spec||sl.label||'';
+  const lines=sl.lines||(sl.start_line?`${sl.start_line}-${sl.end_line}`:'');
+  const code=sl.content??sl.code??'';
+  v.innerHTML=`<h3 style="margin-top:0;font-size:13px;">${esc(sl.path)} — ${esc(title)} (L${esc(lines)})</h3><pre>${esc(code)}</pre>`;
 }
 
 document.getElementById('impact-run').onclick=runImpact;

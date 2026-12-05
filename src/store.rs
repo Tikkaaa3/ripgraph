@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "8";
+const SCHEMA_VERSION: &str = "9";
 
 pub struct GraphStore {
     conn: Connection,
@@ -108,6 +108,7 @@ impl GraphStore {
                 DROP TABLE IF EXISTS symbols_fts;
                 DROP TABLE IF EXISTS symbols;
                 DROP TABLE IF EXISTS files;
+                DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs');
                 PRAGMA foreign_keys = ON;
                 ",
             )?;
@@ -893,11 +894,26 @@ fn split_code_tokens(raw: &str) -> String {
         if cur.len() >= 2 {
             parts.push(cur.to_ascii_lowercase());
         }
+        // Emit zero-stripped numeric tokens (`042` -> `42`, `001` -> `1`) so queries like
+        // "migration 42" match `042_exact_border.sql` in SQLite FTS5.
+        let mut extra_nums: Vec<String> = Vec::new();
+        for tok in std::iter::once(word).chain(parts.iter().map(|s| s.as_str())) {
+            if tok.len() >= 2 && tok.starts_with('0') && tok.bytes().all(|b| b.is_ascii_digit()) {
+                let stripped = tok.trim_start_matches('0');
+                if !stripped.is_empty() && !extra_nums.iter().any(|x| x == stripped) {
+                    extra_nums.push(stripped.to_string());
+                }
+            }
+        }
         if parts.len() > 1 {
             for p in parts {
                 out.push(' ');
                 out.push_str(&p);
             }
+        }
+        for num in extra_nums {
+            out.push(' ');
+            out.push_str(&num);
         }
     }
     out

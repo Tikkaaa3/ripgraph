@@ -872,6 +872,9 @@ pub fn resolve_all_edges(
     // Go stdlib / third-party package bindings: file_id -> set of local package identifiers
     // so calls like `errors.Is(...)`, `filepath.Join(...)`, `time.Duration(...)` never falsely resolve to local symbols.
     let mut go_external_pkg_bindings: HashMap<i64, HashSet<String>> = HashMap::new();
+    // Rust stdlib / external-crate bindings (`use std::fs;`, `use std::fs::remove_file;`, `use tokio::fs;`):
+    // prevents `fs::remove_file(...)` from falsely hitting Priority 5 `unique_global` on a local `remove_file`!
+    let mut rust_external_bindings: HashMap<i64, HashSet<String>> = HashMap::new();
 
     // Every Go file implicitly sees all non-test sibling `.go` files in the same package directory
     for f in &files {
@@ -1002,6 +1005,32 @@ pub fn resolve_all_edges(
                 &rust_crates,
             )
         }) else {
+            // Record unresolved Rust stdlib / third-party crate imports (e.g. `use std::fs;`,
+            // `use std::fs::remove_file;`, `use anyhow::Context;`) so calls on those bindings
+            // never fall through to Priority 5 `unique_global` and match unrelated local symbols!
+            if src_file.language == Language::Rust && !is_reexport {
+                let first_seg = raw_module
+                    .trim_start_matches("::")
+                    .split("::")
+                    .next()
+                    .unwrap_or("");
+                let is_local_root = matches!(first_seg, "crate" | "self" | "super")
+                    || rust_crates.contains_key(first_seg);
+                if !is_local_root && !first_seg.is_empty() {
+                    let local_sym = alias
+                        .clone()
+                        .or_else(|| imported_name.clone())
+                        .or_else(|| raw_module.rsplit("::").next().map(|s| s.to_string()));
+                    if let Some(k) = local_sym {
+                        if k != "*" && !k.is_empty() {
+                            rust_external_bindings
+                                .entry(*file_id)
+                                .or_default()
+                                .insert(k);
+                        }
+                    }
+                }
+            }
             continue;
         };
         if dst_file_id == *file_id {
@@ -1397,6 +1426,105 @@ pub fn resolve_all_edges(
                 }
             }
 
+            // 2a-bis: Rust external / stdlib module guard (`std::fs::remove_file`, `fs::remove_file`,
+            // `core::mem::take`, `alloc::...`, or any external `use` recorded in `rust_external_bindings`)
+            // + inline `::`-qualified local module calls (`crate::images::cleanup()`, `other_crate::mod::fn()`).
+            if resolved.is_empty() && !is_super_recv && src_file.language == Language::Rust {
+                let clean_mod_recv = recv_raw.trim().trim_start_matches("::");
+                let first_seg = clean_mod_recv.split("::").next().unwrap_or("");
+                let is_rust_stdlib_root = matches!(first_seg, "std" | "core" | "alloc");
+                let is_rust_stdlib_mod = matches!(
+                    recv_tail,
+                    "fs" | "io"
+                        | "env"
+                        | "mem"
+                        | "ptr"
+                        | "cmp"
+                        | "fmt"
+                        | "str"
+                        | "slice"
+                        | "sync"
+                        | "thread"
+                        | "time"
+                        | "path"
+                        | "net"
+                        | "process"
+                        | "ffi"
+                        | "os"
+                        | "pin"
+                        | "task"
+                        | "future"
+                        | "iter"
+                        | "ops"
+                        | "convert"
+                        | "marker"
+                        | "cell"
+                        | "rc"
+                        | "collections"
+                        | "hash"
+                        | "num"
+                        | "char"
+                        | "f32"
+                        | "f64"
+                );
+                let has_local_shadow = file_imp_binds
+                    .and_then(|m| m.get(recv_tail))
+                    .is_some()
+                    || fn_local_binds
+                        .and_then(|m| m.get(recv_tail))
+                        .is_some()
+                    || mod_local_binds
+                        .and_then(|m| m.get(recv_tail))
+                        .is_some();
+                let is_ext_binding = rust_external_bindings
+                    .get(file_id)
+                    .map(|s| s.contains(recv_tail) || s.contains(first_seg))
+                    .unwrap_or(false);
+                if is_rust_stdlib_root || (!has_local_shadow && (is_ext_binding || is_rust_stdlib_mod)) {
+                    continue;
+                }
+
+                // Inline `::`-qualified local Rust module call (`crate::images::cleanup()`, `my_crate::cleanup()`, etc.)
+                if clean_mod_recv.contains("::") || rust_crates.contains_key(first_seg) {
+                    if let Some(dst_fid) = resolve_module_to_file(
+                        src_file,
+                        clean_mod_recv,
+                        &path_to_id,
+                        &stem_to_ids,
+                        &tsconfig,
+                        &rust_crates,
+                    ) {
+                        if let Some((real_fid, real_sid)) = resolve_through_barrels(
+                            dst_fid,
+                            callee_name,
+                            &syms_by_file_name,
+                            &barrel_star,
+                            &barrel_named,
+                            &mut barrel_cache,
+                        ) {
+                            if let Some(list) = syms_by_file_name.get(&(real_fid, callee_name.clone())) {
+                                for dst in list {
+                                    if dst.id == real_sid {
+                                        resolved.push((*dst, 0.98, "rust_inline_mod_call"));
+                                    }
+                                }
+                            }
+                            if resolved.is_empty() {
+                                if let Some(dst) = symbols.iter().find(|s| s.id == real_sid) {
+                                    resolved.push((dst, 0.98, "rust_inline_mod_call"));
+                                }
+                            }
+                        } else if let Some(list) =
+                            syms_by_file_name.get(&(dst_fid, callee_name.clone()))
+                        {
+                            for dst in list {
+                                resolved.push((*dst, 0.97, "rust_inline_mod_call"));
+                            }
+                        }
+                    }
+                }
+            }
+
             // 2b: Receiver is an imported module/namespace alias (`store.all_files()`, `transaction.atomic()`),
             // OR an imported Go package (`head.Open()`, `router.New()`), OR an imported class/singleton
             if resolved.is_empty() && !is_super_recv && src_file.language == Language::Go {
@@ -1677,6 +1805,17 @@ pub fn resolve_all_edges(
             }
         } else {
             // Unqualified call `callee_name(...)`
+            // 0: Skip Rust unqualified calls explicitly imported from stdlib/external crates
+            // (e.g. `use std::fs::remove_file; remove_file(p);`) unless defined in the same file
+            if src_file.language == Language::Rust
+                && rust_external_bindings
+                    .get(file_id)
+                    .map(|s| s.contains(callee_name))
+                    .unwrap_or(false)
+                && !syms_by_file_name.contains_key(&(*file_id, callee_name.clone()))
+            {
+                continue;
+            }
             // 1a: Explicit imported symbol binding
             if let Some(binds) = file_imp_binds {
                 if let Some((dst_fid, orig_name)) = binds.get(callee_name) {

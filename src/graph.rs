@@ -341,6 +341,30 @@ impl CodeGraph {
             })
             .collect();
 
+        let asks_scripts = task_lower.contains("script")
+            || task_lower.contains("gate")
+            || task_lower.contains(".ps1")
+            || task_lower.contains("powershell")
+            || task_lower.contains("bash")
+            || task_lower.contains("shell");
+        let asks_sql = task_lower.contains("migration")
+            || task_lower.contains("sql")
+            || task_lower.contains("schema")
+            || task_lower.contains("table");
+
+        let expand_zero_stripped = |parts: &mut HashSet<String>| {
+            let extras: Vec<String> = parts
+                .iter()
+                .filter(|t| t.len() >= 2 && t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit()))
+                .filter_map(|t| {
+                    let s = t.trim_start_matches('0');
+                    if s.is_empty() { None } else { Some(s.to_string()) }
+                })
+                .collect();
+            for e in extras {
+                parts.insert(e);
+            }
+        };
         let asks_consts_or_errors = task_lower.contains("const")
             || task_lower.contains("lifetime")
             || task_lower.contains("limit")
@@ -388,9 +412,12 @@ impl CodeGraph {
                 exact_hit = true;
             }
 
-            let name_parts: HashSet<String> = tokenize_identifier(&s.name).into_iter().collect();
-            let path_parts: HashSet<String> = tokenize_identifier(&s.file_path).into_iter().collect();
+            let mut name_parts: HashSet<String> = tokenize_identifier(&s.name).into_iter().collect();
+            let mut path_parts: HashSet<String> = tokenize_identifier(&s.file_path).into_iter().collect();
+            expand_zero_stripped(&mut name_parts);
+            expand_zero_stripped(&mut path_parts);
 
+            let mut path_matched_terms = 0usize;
             for tok in &tokens {
                 let idf = *idf_map.get(tok.as_str()).unwrap_or(&1.0);
                 // Emphasize rare domain tokens super-linearly (`idf^1.35`)
@@ -409,9 +436,11 @@ impl CodeGraph {
                 }
 
                 if path_parts.contains(tok) {
-                    score += 0.45 * w;
+                    score += 0.65 * w;
+                    path_matched_terms += 1;
+                    hit_this_tok = true;
                 } else if tok.len() >= 3 && path_l.contains(tok.as_str()) {
-                    score += 0.20 * w;
+                    score += 0.25 * w;
                 }
 
                 if tok.len() >= 3 && sig_l.contains(tok.as_str()) {
@@ -426,6 +455,11 @@ impl CodeGraph {
                     matched_terms += 1;
                     matched_toks.push(tok.as_str());
                 }
+            }
+            // Multi-token path/filename boost (`scripts/check-backup.ps1` for "check-backup gate script",
+            // `migrations/042_exact_border.sql` for "migration 42 exact border")
+            if path_matched_terms >= 2 {
+                score += 18.0 * (path_matched_terms as f64);
             }
 
             // Fuse SQLite FTS5 BM25 (Porter-stemmed metadata + symbol body search)
@@ -448,6 +482,19 @@ impl CodeGraph {
                 }
                 if s.kind == SymbolKind::Heading {
                     score *= if asks_docs { 0.85 } else { 0.22 };
+                }
+                if let Some(f) = self.files.get(&s.file_id) {
+                    if asks_scripts
+                        && matches!(
+                            f.language,
+                            crate::model::Language::PowerShell | crate::model::Language::Shell
+                        )
+                    {
+                        score *= 1.55;
+                    }
+                    if asks_sql && f.language == crate::model::Language::Sql {
+                        score *= 1.55;
+                    }
                 }
                 if matches!(s.kind, SymbolKind::Constant) && !asks_consts_or_errors && fts_val < 0.65 {
                     score *= 0.65;
@@ -1553,6 +1600,42 @@ impl CodeGraph {
                 if recv.as_deref() == Some("@type") {
                     continue;
                 }
+                // Skip obvious Rust stdlib module calls (`std::fs::remove_file`, `fs::remove_file`, `io::...`)
+                // so stdlib functions never pollute `<unresolved_same_name>` for local functions with the same name.
+                if let Some(r) = recv.as_deref() {
+                    let clean_r = r.trim().trim_start_matches("::");
+                    let first_seg = clean_r.split("::").next().unwrap_or("");
+                    let tail_seg = clean_r.rsplit("::").next().unwrap_or(clean_r);
+                    let is_rust_file = self
+                        .files
+                        .get(fid)
+                        .map(|f| f.language == crate::model::Language::Rust)
+                        .unwrap_or(false);
+                    if is_rust_file
+                        && (matches!(first_seg, "std" | "core" | "alloc")
+                            || matches!(
+                                tail_seg,
+                                "fs" | "io"
+                                    | "env"
+                                    | "mem"
+                                    | "ptr"
+                                    | "cmp"
+                                    | "fmt"
+                                    | "str"
+                                    | "slice"
+                                    | "sync"
+                                    | "thread"
+                                    | "time"
+                                    | "path"
+                                    | "net"
+                                    | "process"
+                                    | "ffi"
+                                    | "os"
+                            ))
+                    {
+                        continue;
+                    }
+                }
                 if resolved_call_sites.contains(&(*fid, *line)) {
                     continue;
                 }
@@ -2358,93 +2441,133 @@ impl CodeGraph {
     }
 
     /// Find up to 3 shortest directed call/inheritance paths between two symbols (`from_query` -> `to_query`)
-    /// using BFS up to `max_hops`.
+    /// using BFS up to `max_hops`. When `from_query` or `to_query` is ambiguous (e.g. multiple `main`
+    /// functions in a Cargo workspace), checks the top matching pair first and automatically falls back
+    /// across other matching candidates so `path main target_fn` finds the connected `main`!
     pub fn find_shortest_paths(
         &self,
         from_query: &str,
         to_query: &str,
         max_hops: usize,
     ) -> anyhow::Result<(Symbol, Symbol, Vec<Vec<(Symbol, Option<usize>)>>)> {
-        let from_sym = self
+        let from_cands: Vec<Symbol> = self
             .find_target_symbols(from_query)
             .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No source symbol matched '{}'", from_query))?;
-        let to_sym = self
+            .take(8)
+            .collect();
+        if from_cands.is_empty() {
+            bail!("No source symbol matched '{}'", from_query);
+        }
+        let to_cands: Vec<Symbol> = self
             .find_target_symbols(to_query)
             .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No destination symbol matched '{}'", to_query))?;
-
-        if from_sym.id == to_sym.id {
-            return Ok((from_sym.clone(), to_sym, vec![vec![(from_sym, None)]]));
+            .take(8)
+            .collect();
+        if to_cands.is_empty() {
+            bail!("No destination symbol matched '{}'", to_query);
         }
 
         let limit = max_hops.clamp(1, 10);
-        let mut queue: std::collections::VecDeque<Vec<(i64, Option<usize>)>> =
-            std::collections::VecDeque::new();
-        queue.push_back(vec![(from_sym.id, None)]);
-        let mut best_len: Option<usize> = None;
-        let mut found: Vec<Vec<(i64, Option<usize>)>> = Vec::new();
-        let mut visited_depth: HashMap<i64, usize> = HashMap::new();
-        visited_depth.insert(from_sym.id, 0);
+        let bfs_pair = |src_id: i64, dst_id: i64| -> Vec<Vec<(i64, Option<usize>)>> {
+            if src_id == dst_id {
+                return vec![vec![(src_id, None)]];
+            }
+            let mut queue: std::collections::VecDeque<Vec<(i64, Option<usize>)>> =
+                std::collections::VecDeque::new();
+            queue.push_back(vec![(src_id, None)]);
+            let mut best_len: Option<usize> = None;
+            let mut found: Vec<Vec<(i64, Option<usize>)>> = Vec::new();
+            let mut visited_depth: HashMap<i64, usize> = HashMap::new();
+            visited_depth.insert(src_id, 0);
 
-        while let Some(path) = queue.pop_front() {
-            let cur_hops = path.len() - 1;
-            if let Some(bl) = best_len {
-                if cur_hops >= bl {
+            while let Some(path) = queue.pop_front() {
+                let cur_hops = path.len() - 1;
+                if let Some(bl) = best_len {
+                    if cur_hops >= bl {
+                        continue;
+                    }
+                }
+                if cur_hops >= limit {
                     continue;
                 }
-            }
-            if cur_hops >= limit {
-                continue;
-            }
-            let cur_id = path.last().unwrap().0;
-            if let Some(out_edges) = self.sym_out.get(&cur_id) {
-                let mut nexts: Vec<(i64, Option<usize>)> = Vec::new();
-                for &eidx in out_edges {
-                    let e = &self.edges[eidx];
-                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
-                        continue;
-                    }
-                    let Some(dst) = e.dst_symbol_id else {
-                        continue;
-                    };
-                    if path.iter().any(|(id, _)| *id == dst) {
-                        continue;
-                    }
-                    nexts.push((dst, e.line));
-                }
-                nexts.sort_by_key(|(id, ln)| (*id, ln.unwrap_or(0)));
-                nexts.dedup_by_key(|(id, _)| *id);
-
-                for (dst, line) in nexts {
-                    let next_hops = cur_hops + 1;
-                    if dst == to_sym.id {
-                        let mut full = path.clone();
-                        full.push((dst, line));
-                        best_len = Some(next_hops);
-                        found.push(full);
-                        if found.len() >= 3 {
-                            break;
+                let cur_id = path.last().unwrap().0;
+                if let Some(out_edges) = self.sym_out.get(&cur_id) {
+                    let mut nexts: Vec<(i64, Option<usize>)> = Vec::new();
+                    for &eidx in out_edges {
+                        let e = &self.edges[eidx];
+                        if !matches!(
+                            e.kind,
+                            EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                        ) {
+                            continue;
                         }
-                        continue;
+                        let Some(dst) = e.dst_symbol_id else {
+                            continue;
+                        };
+                        if path.iter().any(|(id, _)| *id == dst) {
+                            continue;
+                        }
+                        nexts.push((dst, e.line));
                     }
-                    let prev_d = visited_depth.get(&dst).copied().unwrap_or(usize::MAX);
-                    if next_hops <= prev_d {
-                        visited_depth.insert(dst, next_hops);
-                        let mut next_path = path.clone();
-                        next_path.push((dst, line));
-                        queue.push_back(next_path);
+                    nexts.sort_by_key(|(id, ln)| (*id, ln.unwrap_or(0)));
+                    nexts.dedup_by_key(|(id, _)| *id);
+
+                    for (dst, line) in nexts {
+                        let next_hops = cur_hops + 1;
+                        if dst == dst_id {
+                            let mut full = path.clone();
+                            full.push((dst, line));
+                            best_len = Some(next_hops);
+                            found.push(full);
+                            if found.len() >= 3 {
+                                break;
+                            }
+                            continue;
+                        }
+                        let prev_d = visited_depth.get(&dst).copied().unwrap_or(usize::MAX);
+                        if next_hops <= prev_d {
+                            visited_depth.insert(dst, next_hops);
+                            let mut next_path = path.clone();
+                            next_path.push((dst, line));
+                            queue.push_back(next_path);
+                        }
+                    }
+                    if found.len() >= 3 {
+                        break;
                     }
                 }
-                if found.len() >= 3 {
-                    break;
+            }
+            found
+        };
+
+        // 1. Try top-ranked pair first; if connected, return immediately
+        let mut chosen_from = from_cands[0].clone();
+        let mut chosen_to = to_cands[0].clone();
+        let mut best_found = bfs_pair(chosen_from.id, chosen_to.id);
+
+        // 2. If top pair has no directed path, search remaining matching candidates (preferring shortest hop count)
+        if best_found.is_empty() && (from_cands.len() > 1 || to_cands.len() > 1) {
+            let mut best_hops = usize::MAX;
+            for f in &from_cands {
+                for t in &to_cands {
+                    if f.id == chosen_from.id && t.id == chosen_to.id {
+                        continue;
+                    }
+                    let paths = bfs_pair(f.id, t.id);
+                    if let Some(first_p) = paths.first() {
+                        let hops = first_p.len().saturating_sub(1);
+                        if hops < best_hops {
+                            best_hops = hops;
+                            chosen_from = f.clone();
+                            chosen_to = t.clone();
+                            best_found = paths;
+                        }
+                    }
                 }
             }
         }
 
-        let resolved_paths: Vec<Vec<(Symbol, Option<usize>)>> = found
+        let resolved_paths: Vec<Vec<(Symbol, Option<usize>)>> = best_found
             .into_iter()
             .map(|p| {
                 p.into_iter()
@@ -2453,7 +2576,7 @@ impl CodeGraph {
             })
             .collect();
 
-        Ok((from_sym, to_sym, resolved_paths))
+        Ok((chosen_from, chosen_to, resolved_paths))
     }
 
     /// Map a `(rel_path, line)` to its narrowest enclosing AST symbol.

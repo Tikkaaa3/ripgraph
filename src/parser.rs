@@ -390,6 +390,46 @@ fn parse_powershell(
         }
     }
 
+    let file_stem = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("script");
+    if symbols.is_empty()
+        || !symbols
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(file_stem))
+    {
+        let doc = collect_leading_comment_doc(&lines, lines.iter().position(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        }).unwrap_or(0), &["#"]);
+        let body = lines
+            .iter()
+            .take(45)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        symbols.insert(
+            0,
+            ParsedSymbol {
+                name: file_stem.to_string(),
+                qualified_name: file_stem.to_string(),
+                kind: SymbolKind::Module,
+                start_line: 1,
+                end_line: line_count.max(1),
+                signature: format!("powershell script {}", rel_path),
+                doc,
+                body_snippet: truncate_str(&body, 1200),
+                exported: true,
+                is_test,
+                supertypes: Vec::new(),
+            },
+        );
+    }
+
     ParsedFile {
         rel_path: rel_path.to_string(),
         language: Language::PowerShell,
@@ -485,6 +525,50 @@ fn parse_shell(
         }
     }
 
+    let file_stem = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("script");
+    if symbols.is_empty()
+        || !symbols
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(file_stem))
+    {
+        let first_code = lines
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+            .unwrap_or(0);
+        let doc = collect_leading_comment_doc(&lines, first_code, &["#"]);
+        let body = lines
+            .iter()
+            .take(45)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        symbols.insert(
+            0,
+            ParsedSymbol {
+                name: file_stem.to_string(),
+                qualified_name: file_stem.to_string(),
+                kind: SymbolKind::Module,
+                start_line: 1,
+                end_line: line_count.max(1),
+                signature: format!("shell script {}", rel_path),
+                doc,
+                body_snippet: truncate_str(&body, 1200),
+                exported: true,
+                is_test,
+                supertypes: Vec::new(),
+            },
+        );
+    }
+
     ParsedFile {
         rel_path: rel_path.to_string(),
         language: Language::Shell,
@@ -524,7 +608,7 @@ fn parse_sql(
             .filter(|w| !w.is_empty())
             .collect();
         let w0 = words.first().copied().unwrap_or("").to_ascii_uppercase();
-        if w0 == "CREATE" || w0 == "ALTER" {
+        if w0 == "CREATE" || w0 == "ALTER" || w0 == "DROP" {
             let mut idx = 1usize;
             while idx < words.len() {
                 let wu = words[idx].to_ascii_uppercase();
@@ -582,8 +666,8 @@ fn parse_sql(
                             "INDEX" => SymbolKind::Constant,
                             _ => SymbolKind::Struct,
                         };
-                        let qualified = if w0 == "ALTER" {
-                            format!("ALTER::{}", clean_name)
+                        let qualified = if w0 == "ALTER" || w0 == "DROP" {
+                            format!("{}::{}", w0, clean_name)
                         } else {
                             clean_name.to_string()
                         };
@@ -612,6 +696,53 @@ fn parse_sql(
             }
         }
         i += 1;
+    }
+
+    // Always index the SQL file stem (e.g. `042_exact_border`) as a module-level symbol with its body
+    // so queries like "migration 42 exact border" hit the migration file directly even when it only
+    // alters columns or runs DML (`UPDATE`/`INSERT`).
+    let file_stem = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("migration");
+    if symbols.is_empty()
+        || !symbols
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(file_stem))
+    {
+        let first_stmt = lines
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("--")
+            })
+            .unwrap_or(0);
+        let doc = collect_leading_comment_doc(&lines, first_stmt, &["--"]);
+        let body = lines
+            .iter()
+            .take(50)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        symbols.insert(
+            0,
+            ParsedSymbol {
+                name: file_stem.to_string(),
+                qualified_name: file_stem.to_string(),
+                kind: SymbolKind::Module,
+                start_line: 1,
+                end_line: line_count.max(1),
+                signature: format!("sql {}", rel_path),
+                doc,
+                body_snippet: truncate_str(&body, 1200),
+                exported: true,
+                is_test,
+                supertypes: Vec::new(),
+            },
+        );
     }
 
     ParsedFile {
@@ -1912,18 +2043,59 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
 
 fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
     let line = node.start_position().row + 1;
-    let txt = ctx
-        .text(node)
-        .trim()
-        .trim_start_matches("pub")
-        .trim()
-        .trim_start_matches("use")
+    let raw = ctx.text(node).trim();
+    let mut rest = raw;
+    let mut is_pub_reexport = false;
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        let after_pub_t = after_pub.trim_start();
+        if let Some(after_paren) = after_pub_t.strip_prefix('(') {
+            if let Some(close_idx) = after_paren.find(')') {
+                is_pub_reexport = true;
+                rest = after_paren[close_idx + 1..].trim_start();
+            }
+        } else if after_pub
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_whitespace())
+            .unwrap_or(false)
+        {
+            is_pub_reexport = true;
+            rest = after_pub_t;
+        }
+    }
+    let txt = rest
+        .strip_prefix("use")
+        .unwrap_or(rest)
         .trim()
         .trim_end_matches(';')
         .trim();
     if txt.is_empty() {
         return;
     }
+
+    let mut push_item = |raw_mod: &str, name: Option<&str>, alias: Option<String>| {
+        ctx.imports.push(ParsedImport {
+            raw_module: raw_mod.to_string(),
+            imported_name: name.map(|s| s.to_string()),
+            alias: alias.clone(),
+            line,
+        });
+        if is_pub_reexport {
+            if let Some(n) = name {
+                let reexp = if n == "*" {
+                    "__reexport__*".to_string()
+                } else {
+                    format!("__reexport__:{}", n)
+                };
+                ctx.imports.push(ParsedImport {
+                    raw_module: raw_mod.to_string(),
+                    imported_name: Some(reexp),
+                    alias,
+                    line,
+                });
+            }
+        }
+    };
 
     if let (Some(l), Some(r)) = (txt.find('{'), txt.rfind('}')) {
         let prefix = txt[..l].trim().trim_end_matches("::");
@@ -1937,12 +2109,7 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
             } else {
                 (p, None)
             };
-            ctx.imports.push(ParsedImport {
-                raw_module: prefix.to_string(),
-                imported_name: Some(name.to_string()),
-                alias,
-                line,
-            });
+            push_item(prefix, Some(name), alias);
         }
     } else {
         let (path_part, alias) = if let Some((a, b)) = txt.split_once(" as ") {
@@ -1951,19 +2118,9 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
             (txt, None)
         };
         if let Some((prefix, last)) = path_part.rsplit_once("::") {
-            ctx.imports.push(ParsedImport {
-                raw_module: prefix.to_string(),
-                imported_name: Some(last.to_string()),
-                alias,
-                line,
-            });
+            push_item(prefix, Some(last), alias);
         } else {
-            ctx.imports.push(ParsedImport {
-                raw_module: path_part.to_string(),
-                imported_name: None,
-                alias,
-                line,
-            });
+            push_item(path_part, None, alias);
         }
     }
 }
