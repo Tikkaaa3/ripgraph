@@ -3964,7 +3964,11 @@ fn main() {
     let ui_path = tmp.path().join("ui.html");
     ripgraph::ui::export_ui_html(tmp.path(), &ui_path).unwrap();
     let html = fs::read_to_string(&ui_path).unwrap();
-    assert!(html.contains("j.items||j.symbols") && html.contains("sl.content??sl.code"));
+    assert!(
+        html.contains("j.items || j.symbols")
+            && html.contains("sl.content ?? sl.code")
+            && html.contains("sl.lines")
+    );
 }
 
 #[test]
@@ -4277,4 +4281,68 @@ func DefaultConfig() ServerConfig {
             diff_plain
         );
     }
+}
+
+#[test]
+fn v0120_phase2_ui_overview_clusters_cycles_and_privacy_export() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(
+        &tmp,
+        "src/api/routes.rs",
+        "use crate::service::orders::create_order;\npub fn post_order(id: &str) -> u64 { create_order(id) }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/service/orders.rs",
+        "use crate::db::repo::save_row;\npub fn create_order(id: &str) -> u64 { save_row(id) }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/db/repo.rs",
+        "use crate::service::orders::create_order;\npub fn save_row(id: &str) -> u64 { if id.is_empty() { create_order(\"x\") } else { id.len() as u64 } }\n",
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // 1. Static overview (default) includes Louvain clusters, God Nodes, cycles, and NEVER exposes abs_root
+    let ov_static = ripgraph::ui::build_ui_overview(tmp.path()).unwrap();
+    assert_eq!(ov_static["counts"]["files"], 3);
+    assert!(ov_static["abs_root"].is_null(), "Static overview must never expose local abs_root");
+    assert!(!ov_static["clusters"].as_array().unwrap().is_empty());
+    assert!(!ov_static["god_nodes"].as_array().unwrap().is_empty());
+    assert!(
+        !ov_static["file_cycles"].as_array().unwrap().is_empty(),
+        "Expected orders.rs <-> repo.rs cycle in UI overview"
+    );
+    let nodes = ov_static["nodes"].as_array().unwrap();
+    assert!(nodes.iter().any(|n| n["in_cycle"] == true));
+    assert!(nodes.iter().all(|n| n["cluster"].is_string()));
+
+    // 2. Live overview includes abs_root for VS Code deep-links
+    let ov_live = ripgraph::ui::build_ui_overview_with_options(tmp.path(), true).unwrap();
+    assert!(
+        ov_live["abs_root"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+        "Live overview must include abs_root for VS Code links"
+    );
+
+    // 3. Static HTML export contains all 4 Phase 2 views, Cmd+K palette, syntax highlighter,
+    //    zero inline onclick=, and zero leaked local filesystem paths
+    let out_html = tmp.path().join("phase2-ui.html");
+    ripgraph::ui::export_ui_html(tmp.path(), &out_html).unwrap();
+    let html = fs::read_to_string(&out_html).unwrap();
+    assert!(html.contains("id=\"arch-canvas\""));
+    assert!(html.contains("id=\"graph-canvas\""));
+    assert!(html.contains("id=\"dag-canvas\""));
+    assert!(html.contains("id=\"view-health\""));
+    assert!(html.contains("id=\"cmd-modal\""));
+    assert!(html.contains("function highlightLine("));
+    assert!(!html.contains("onclick=\""));
+    assert!(!html.contains("</SCRIPT>"));
+    let live_root = ov_live["abs_root"].as_str().unwrap();
+    assert!(
+        !html.contains(live_root),
+        "Exported static HTML must never leak local filesystem path: {}",
+        live_root
+    );
 }

@@ -1,0 +1,2077 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ripgraph UI — Code Graph Explorer</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-canvas: #080a0f;
+    --panel: #111620;
+    --card: #161c28;
+    --card-hover: #1c2434;
+    --border: rgba(148, 163, 184, 0.15);
+    --border-strong: rgba(148, 163, 184, 0.28);
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --dim: #5c6773;
+    --accent: #60a5fa;
+    --accent-bg: rgba(96, 165, 250, 0.12);
+    --purple: #c084fc;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --cyan: #22d3ee;
+    --code-bg: #0c1017;
+    --line-hl: rgba(251, 191, 36, 0.14);
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #f6f8fa;
+    --bg-canvas: #ffffff;
+    --panel: #ffffff;
+    --card: #f8fafc;
+    --card-hover: #eef2f7;
+    --border: rgba(15, 23, 42, 0.12);
+    --border-strong: rgba(15, 23, 42, 0.24);
+    --text: #0f172a;
+    --muted: #475569;
+    --dim: #94a3b8;
+    --accent: #2563eb;
+    --accent-bg: rgba(37, 99, 235, 0.10);
+    --purple: #7c3aed;
+    --green: #059669;
+    --amber: #d97706;
+    --rose: #e11d48;
+    --cyan: #0891b2;
+    --code-bg: #f8fafc;
+    --line-hl: rgba(217, 119, 6, 0.15);
+    --shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; font-family: var(--sans); background: var(--bg); color: var(--text); font-size: 13px; -webkit-font-smoothing: antialiased; }
+  body { display: flex; flex-direction: column; }
+
+  /* Top Bar */
+  header {
+    height: 48px; flex: none; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; gap: 10px; background: var(--panel); border-bottom: 1px solid var(--border);
+    z-index: 20;
+  }
+  .h-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .logo { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; letter-spacing: -0.02em; white-space: nowrap; }
+  .logo-dot { width: 10px; height: 10px; border-radius: 3px; background: linear-gradient(135deg, var(--accent), var(--purple)); box-shadow: 0 0 10px rgba(96,165,250,0.45); }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; font-family: var(--mono); }
+  .pill.ok { border-color: rgba(52,211,153,0.4); color: var(--green); background: rgba(52,211,153,0.08); }
+  .pill.warn { border-color: rgba(251,113,133,0.45); color: var(--rose); background: rgba(251,113,133,0.10); cursor: pointer; }
+  .nav-tabs { display: flex; gap: 3px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+  .nav-tabs button {
+    background: transparent; border: none; color: var(--muted); padding: 5px 11px; border-radius: 6px;
+    cursor: pointer; font-size: 12px; font-weight: 500; transition: all 0.14s ease; white-space: nowrap;
+  }
+  .nav-tabs button:hover { color: var(--text); }
+  .nav-tabs button.active { background: var(--card); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,0.25); }
+  .h-right { display: flex; align-items: center; gap: 8px; }
+  .cmd-trigger {
+    display: flex; align-items: center; gap: 8px; background: var(--bg); border: 1px solid var(--border);
+    color: var(--muted); padding: 5px 10px; border-radius: 7px; cursor: pointer; font-size: 12px;
+    transition: border-color 0.15s;
+  }
+  .cmd-trigger:hover { border-color: var(--border-strong); color: var(--text); }
+  kbd { font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--card); border: 1px solid var(--border); color: var(--muted); }
+  .icon-btn {
+    background: var(--bg); border: 1px solid var(--border); color: var(--muted); width: 30px; height: 30px;
+    border-radius: 7px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 13px; transition: all 0.14s;
+  }
+  .icon-btn:hover { border-color: var(--border-strong); color: var(--text); }
+
+  /* 3-Pane IDE Shell */
+  .shell { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+
+  /* Left Rail */
+  aside#left-rail {
+    width: 260px; flex: none; background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0; transition: width 0.18s ease;
+  }
+  aside#left-rail.collapsed { width: 0; overflow: hidden; border-right: none; }
+  .rail-head { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .rail-input {
+    width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 9px; border-radius: 6px; font-size: 12px; outline: none;
+  }
+  .rail-input:focus { border-color: var(--accent); }
+  .rail-seg { display: flex; gap: 4px; }
+  .rail-seg button {
+    flex: 1; background: var(--bg); border: 1px solid var(--border); color: var(--muted);
+    padding: 4px 6px; border-radius: 5px; font-size: 11px; cursor: pointer;
+  }
+  .rail-seg button.active { background: var(--accent-bg); border-color: rgba(96,165,250,0.45); color: var(--accent); font-weight: 600; }
+  .rail-body { flex: 1; overflow-y: auto; padding: 6px; }
+  .tree-group { margin-bottom: 4px; }
+  .tree-group-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 7px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600;
+    color: var(--text); user-select: none;
+  }
+  .tree-group-hdr:hover { background: var(--card); }
+  .tree-group-hdr .cnt { font-size: 10px; color: var(--muted); font-family: var(--mono); }
+  .tree-files { padding-left: 10px; margin-top: 2px; display: flex; flex-direction: column; gap: 1px; }
+  .tree-file {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 4px 7px; border-radius: 5px; cursor: pointer; font-family: var(--mono); font-size: 11px;
+    color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tree-file:hover { background: var(--card); color: var(--text); }
+  .tree-file.active { background: var(--accent-bg); color: var(--accent); }
+  .dot-lang { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+
+  /* Main Center Workspace */
+  .center { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; background: var(--bg-canvas); }
+  .view { display: none; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+  .view.active { display: flex; }
+
+  /* Floating Canvas Toolbars */
+  .canvas-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border); flex: none;
+  }
+  .bar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .btn {
+    background: var(--card); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px; transition: all 0.14s; white-space: nowrap;
+  }
+  .btn:hover { background: var(--card-hover); border-color: var(--border-strong); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.sm { padding: 3px 8px; font-size: 11px; }
+  .chip {
+    background: var(--bg); border: 1px solid var(--border); color: var(--muted);
+    padding: 3px 8px; border-radius: 999px; cursor: pointer; font-size: 11px; font-family: var(--mono);
+    display: inline-flex; align-items: center; gap: 5px; transition: all 0.12s;
+  }
+  .chip.on { background: var(--accent-bg); border-color: rgba(96,165,250,0.45); color: var(--text); }
+  .chip-dot { width: 7px; height: 7px; border-radius: 50%; }
+  .inp {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 10px; border-radius: 6px; font-size: 12px; outline: none;
+  }
+  .inp:focus { border-color: var(--accent); }
+  .canvas-stage { flex: 1; position: relative; min-height: 0; overflow: hidden; }
+  canvas.graph-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas.graph-canvas:active { cursor: grabbing; }
+  .canvas-hud {
+    position: absolute; bottom: 12px; left: 12px; display: flex; gap: 8px; align-items: center;
+    background: rgba(17, 22, 32, 0.86); backdrop-filter: blur(8px); padding: 5px 10px;
+    border-radius: 8px; border: 1px solid var(--border); font-size: 11px; color: var(--muted);
+    pointer-events: none;
+  }
+  [data-theme="light"] .canvas-hud { background: rgba(255,255,255,0.90); }
+  .canvas-legend {
+    position: absolute; bottom: 12px; right: 12px; display: flex; gap: 10px; align-items: center;
+    background: rgba(17, 22, 32, 0.86); backdrop-filter: blur(8px); padding: 5px 10px;
+    border-radius: 8px; border: 1px solid var(--border); font-size: 11px; color: var(--muted);
+    pointer-events: none;
+  }
+  [data-theme="light"] .canvas-legend { background: rgba(255,255,255,0.90); }
+  .legend-item { display: inline-flex; align-items: center; gap: 4px; }
+
+  /* Bottom strip in Architecture view */
+  .arch-strip {
+    height: 155px; flex: none; border-top: 1px solid var(--border); background: var(--panel);
+    display: grid; grid-template-columns: 1.2fr 1fr; gap: 1px; overflow: hidden;
+  }
+  .strip-pane { padding: 10px 12px; overflow-y: auto; background: var(--panel); }
+  .strip-pane + .strip-pane { border-left: 1px solid var(--border); }
+  .strip-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 700; margin: 0 0 8px; display: flex; align-items: center; justify-content: space-between; }
+
+  /* Tables & Scroll views */
+  .scroll-body { flex: 1; overflow-y: auto; padding: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; margin-bottom: 12px; }
+  .card h4 { margin: 0 0 8px; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; border-radius: 6px; font-size: 12px; border-bottom: 1px solid var(--border);
+  }
+  .row:last-child { border-bottom: none; }
+  .row:hover { background: var(--card-hover); }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); font-size: 11px; }
+  .badge {
+    font-family: var(--mono); font-size: 10px; padding: 2px 6px; border-radius: 4px;
+    background: var(--bg); border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .badge.high { color: var(--rose); border-color: rgba(251,113,133,0.45); background: rgba(251,113,133,0.10); font-weight: 700; }
+  .badge.medium { color: var(--amber); border-color: rgba(251,191,36,0.45); background: rgba(251,191,36,0.10); font-weight: 700; }
+  .badge.safe { color: var(--green); border-color: rgba(52,211,153,0.45); background: rgba(52,211,153,0.10); font-weight: 700; }
+  .badge.accent { color: var(--accent); border-color: rgba(96,165,250,0.4); background: var(--accent-bg); }
+  .badge.purple { color: var(--purple); border-color: rgba(192,132,252,0.4); background: rgba(192,132,252,0.10); }
+  .sym-btn {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text); font-family: var(--mono);
+    font-size: 11px; padding: 3px 7px; border-radius: 5px; cursor: pointer; transition: all 0.12s;
+  }
+  .sym-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .syms-wrap { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+
+  /* Right Split Drawer (Inspector + Code Slicer) */
+  .resizer { width: 4px; cursor: col-resize; background: transparent; flex: none; transition: background 0.15s; }
+  .resizer:hover, .resizer.dragging { background: var(--accent); }
+  aside#right-drawer {
+    width: 440px; min-width: 280px; max-width: 65vw; flex: none; background: var(--panel);
+    border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0;
+  }
+  aside#right-drawer.collapsed { width: 0 !important; min-width: 0; overflow: hidden; border-left: none; }
+  .drawer-head {
+    display: flex; align-items: center; justify-content: space-between; padding: 7px 10px;
+    border-bottom: 1px solid var(--border); gap: 8px;
+  }
+  .drawer-tabs { display: flex; gap: 4px; }
+  .drawer-tabs button {
+    background: transparent; border: 1px solid transparent; color: var(--muted); padding: 4px 10px;
+    border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .drawer-tabs button.active { background: var(--card); border-color: var(--border); color: var(--text); }
+  .drawer-pane { display: none; flex: 1; flex-direction: column; min-height: 0; overflow-y: auto; padding: 12px; }
+  .drawer-pane.active { display: flex; }
+
+  /* Syntax-Highlighted Code Block */
+  .code-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--border);
+  }
+  .code-box {
+    flex: 1; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+    overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.55; padding: 6px 0;
+  }
+  .code-line { display: flex; padding: 0 10px; white-space: pre; }
+  .code-line.hl { background: var(--line-hl); border-left: 2px solid var(--amber); padding-left: 8px; }
+  .ln { width: 42px; flex: none; color: var(--dim); text-align: right; padding-right: 12px; user-select: none; }
+  .code-txt { flex: 1; }
+  .tok-kw { color: #ff7b72; }
+  .tok-ty { color: #ffa657; }
+  .tok-str { color: #a5d6ff; }
+  .tok-num { color: #79c0ff; }
+  .tok-cmt { color: #6e7681; font-style: italic; }
+  .tok-fn { color: #d2a8ff; }
+  [data-theme="light"] .tok-kw { color: #cf222e; }
+  [data-theme="light"] .tok-ty { color: #953800; }
+  [data-theme="light"] .tok-str { color: #0a3069; }
+  [data-theme="light"] .tok-num { color: #0550ae; }
+  [data-theme="light"] .tok-cmt { color: #6e7781; }
+  [data-theme="light"] .tok-fn { color: #8250df; }
+
+  /* Command Palette Modal */
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.58); backdrop-filter: blur(3px);
+    display: none; align-items: flex-start; justify-content: center; padding-top: 11vh; z-index: 100;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    width: 600px; max-width: 92vw; background: var(--panel); border: 1px solid var(--border-strong);
+    border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; display: flex; flex-direction: column;
+  }
+  .modal-inp-wrap { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .modal-inp {
+    flex: 1; background: transparent; border: none; color: var(--text); font-size: 14px; outline: none;
+  }
+  .modal-list { max-height: 360px; overflow-y: auto; padding: 6px; }
+  .modal-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 7px; cursor: pointer;
+  }
+  .modal-item.sel, .modal-item:hover { background: var(--accent-bg); }
+  .modal-foot {
+    padding: 7px 12px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted);
+    display: flex; justify-content: space-between;
+  }
+
+  /* Toast */
+  #toast {
+    position: fixed; bottom: 18px; right: 18px; background: var(--card); border: 1px solid var(--border-strong);
+    color: var(--text); padding: 8px 14px; border-radius: 8px; box-shadow: var(--shadow); font-size: 12px;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 150;
+  }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="h-left">
+    <button id="toggle-left" class="icon-btn" title="Toggle sidebar">☰</button>
+    <div class="logo"><span class="logo-dot"></span><span>ripgraph</span></div>
+    <span id="repo-badge" class="pill">loading...</span>
+    <span id="stats-badge" class="pill"></span>
+    <span id="cycle-badge" class="pill" style="display:none;" data-goto-health="cycles"></span>
+  </div>
+  <nav class="nav-tabs" role="tablist">
+    <button class="active" data-view="arch">Architecture</button>
+    <button data-view="graph">Dependency Graph</button>
+    <button data-view="impact">Blast Radius &amp; Path</button>
+    <button data-view="health">Diff &amp; Health</button>
+  </nav>
+  <div class="h-right">
+    <button id="cmd-open" class="cmd-trigger"><span>Search symbols...</span><kbd>Ctrl K</kbd></button>
+    <span id="laya-badge" class="pill">Laya: checking</span>
+    <button id="theme-toggle" class="icon-btn" title="Toggle light/dark theme">◐</button>
+    <button id="toggle-right" class="icon-btn" title="Toggle code drawer">◨</button>
+  </div>
+</header>
+
+<div class="shell">
+  <!-- Left Sidebar -->
+  <aside id="left-rail">
+    <div class="rail-head">
+      <input id="rail-filter" class="rail-input" type="text" placeholder="Filter files or clusters..." />
+      <div class="rail-seg">
+        <button id="rail-mode-clusters" class="active">Clusters</button>
+        <button id="rail-mode-modules">Folders</button>
+      </div>
+    </div>
+    <div id="rail-tree" class="rail-body"></div>
+  </aside>
+
+  <!-- Main Workspace -->
+  <main class="center">
+    <!-- View 1: Layered Architecture Map -->
+    <section id="view-arch" class="view active">
+      <div class="canvas-bar">
+        <div class="bar-group">
+          <button id="arch-mode-clusters" class="btn sm primary">Louvain Clusters</button>
+          <button id="arch-mode-modules" class="btn sm">Directory Modules</button>
+          <span class="muted">Double-click a box to drill into its files</span>
+        </div>
+        <div class="bar-group">
+          <button id="arch-fit" class="btn sm">Fit View (F)</button>
+        </div>
+      </div>
+      <div class="canvas-stage">
+        <canvas id="arch-canvas" class="graph-canvas"></canvas>
+        <div class="canvas-hud">Layered Topology · Scroll to zoom · Drag to pan · Click to inspect · Double-click to drill down</div>
+        <div class="canvas-legend">
+          <span class="legend-item"><span class="chip-dot" style="background:var(--accent)"></span>Dependency</span>
+          <span class="legend-item"><span class="chip-dot" style="background:var(--rose)"></span>Cycle</span>
+          <span class="legend-item"><span class="chip-dot" style="background:var(--amber)"></span>God Node</span>
+        </div>
+      </div>
+      <div class="arch-strip">
+        <div class="strip-pane">
+          <h4 class="strip-title"><span>Top God Nodes (PageRank × Fan-In)</span><span id="god-count"></span></h4>
+          <div id="arch-gods"></div>
+        </div>
+        <div class="strip-pane">
+          <h4 class="strip-title"><span>Circular Dependencies</span><span id="arch-cyc-count"></span></h4>
+          <div id="arch-cycles"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 2: Focus-Mode Dependency Graph -->
+    <section id="view-graph" class="view">
+      <div class="canvas-bar">
+        <div class="bar-group">
+          <input id="graph-filter" class="inp" type="text" placeholder="Filter file / cluster..." style="width:185px;" />
+          <div class="rail-seg" style="width:auto;">
+            <button data-focus-mode="all" class="active">All</button>
+            <button data-focus-mode="cluster">Cluster</button>
+            <button data-focus-mode="hop1">1-Hop</button>
+            <button data-focus-mode="hop2">2-Hop</button>
+          </div>
+          <button id="graph-toggle-tests" class="chip">Tests</button>
+        </div>
+        <div class="bar-group">
+          <button data-edge-kind="calls" class="chip on"><span class="chip-dot" style="background:#60a5fa"></span>calls</button>
+          <button data-edge-kind="references" class="chip on"><span class="chip-dot" style="background:#c084fc"></span>refs</button>
+          <button data-edge-kind="imports" class="chip on"><span class="chip-dot" style="background:#34d399"></span>imports</button>
+          <button data-edge-kind="inherits" class="chip on"><span class="chip-dot" style="background:#22d3ee"></span>inherits</button>
+          <button data-edge-kind="co_change" class="chip"><span class="chip-dot" style="background:#fbbf24"></span>co-change</button>
+          <button id="graph-relayout" class="btn sm">Re-layout</button>
+          <button id="graph-fit" class="btn sm">Fit (F)</button>
+        </div>
+      </div>
+      <div class="canvas-stage">
+        <canvas id="graph-canvas" class="graph-canvas"></canvas>
+        <div id="graph-hud" class="canvas-hud">Hover a node to spotlight neighborhood · Drag node to pin · Scroll zooms to cursor</div>
+        <div class="canvas-legend">
+          <span class="legend-item"><span class="chip-dot" style="background:#fbbf24"></span>Incoming Caller</span>
+          <span class="legend-item"><span class="chip-dot" style="background:#22d3ee"></span>Outgoing Dep</span>
+          <span class="legend-item"><span class="chip-dot" style="background:#fb7185"></span>In Cycle</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 3: Visual Blast Radius & Call Path DAG -->
+    <section id="view-impact" class="view">
+      <div class="canvas-bar">
+        <div class="bar-group" style="flex:1;">
+          <div class="rail-seg" style="width:170px;">
+            <button id="imp-tab-blast" class="active">Blast Radius</button>
+            <button id="imp-tab-path">Call Path</button>
+          </div>
+          <div id="imp-blast-controls" class="bar-group" style="flex:1;">
+            <input id="impact-sym" class="inp mono" type="text" placeholder="Symbol (e.g. EdgeKind or src/graph.rs:compute_impact)" style="flex:1;min-width:210px;" />
+            <input id="impact-task" class="inp" type="text" placeholder="Optional --task planned change (Laya risk triage)" style="flex:1;min-width:190px;" />
+            <button id="impact-run" class="btn primary">Trace Blast Radius</button>
+          </div>
+          <div id="imp-path-controls" class="bar-group" style="flex:1;display:none;">
+            <input id="path-from" class="inp mono" type="text" placeholder="From symbol (e.g. main)" style="flex:1;min-width:160px;" />
+            <span class="muted">→</span>
+            <input id="path-to" class="inp mono" type="text" placeholder="To symbol (e.g. compute_impact)" style="flex:1;min-width:180px;" />
+            <button id="path-run" class="btn primary">Find Shortest Path</button>
+          </div>
+        </div>
+        <div class="bar-group">
+          <button id="dag-fit" class="btn sm">Fit DAG</button>
+        </div>
+      </div>
+      <div class="canvas-stage" style="flex:1.15;">
+        <canvas id="dag-canvas" class="graph-canvas"></canvas>
+        <div id="dag-hud" class="canvas-hud">Click any swimlane node to open its exact source &amp; call-site lines in the Code Drawer</div>
+        <div class="canvas-legend">
+          <span class="legend-item"><span class="chip-dot" style="background:var(--rose)"></span>HIGH Risk</span>
+          <span class="legend-item"><span class="chip-dot" style="background:var(--amber)"></span>MEDIUM Risk</span>
+          <span class="legend-item"><span class="chip-dot" style="background:var(--green)"></span>SAFE</span>
+          <span class="legend-item"><span class="chip-dot" style="background:var(--accent)"></span>Target / Prod</span>
+          <span class="legend-item"><span class="chip-dot" style="background:var(--dim)"></span>Test</span>
+        </div>
+      </div>
+      <div id="impact-details" class="scroll-body" style="flex:0.85;border-top:1px solid var(--border);background:var(--panel);">
+        <div class="muted">Enter a symbol above or click any symbol in Architecture, Graph, or Cmd+K to visualize Hop 3 → Hop 2 → Hop 1 → Target → Callees.</div>
+      </div>
+    </section>
+
+    <!-- View 4: Git Diff Review & Code Health -->
+    <section id="view-health" class="view">
+      <div class="canvas-bar">
+        <div class="bar-group">
+          <button data-health-tab="diff" class="btn sm primary">Git Diff Review</button>
+          <button data-health-tab="dead" class="btn sm">Dead &amp; Test-Only</button>
+          <button data-health-tab="cycles" class="btn sm">Cycles</button>
+        </div>
+        <div id="health-diff-bar" class="bar-group">
+          <input id="diff-base" class="inp mono" type="text" placeholder="Base ref (default: HEAD, or staged, HEAD~3)" style="width:240px;" />
+          <button id="diff-run" class="btn sm primary">Analyze Diff</button>
+          <button id="diff-copy-tests" class="btn sm">Copy Impacted Tests</button>
+        </div>
+        <div id="health-dead-bar" class="bar-group" style="display:none;">
+          <label class="muted" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="dead-inc-exp" type="checkbox" /> Include exported
+          </label>
+          <button id="dead-run" class="btn sm primary">Run Dead-Code Scan</button>
+        </div>
+        <div id="health-cycles-bar" class="bar-group" style="display:none;">
+          <button data-cyc-level="file" class="btn sm primary">File Level</button>
+          <button data-cyc-level="module" class="btn sm">Module Level</button>
+        </div>
+      </div>
+      <div id="health-body" class="scroll-body">
+        <div class="muted">Select a tab above to inspect working-tree diff blast radius, unreferenced/test-only symbols, or circular dependencies.</div>
+      </div>
+    </section>
+  </main>
+
+  <div id="drawer-resizer" class="resizer" title="Drag to resize drawer"></div>
+
+  <!-- Persistent Right Split Drawer -->
+  <aside id="right-drawer">
+    <div class="drawer-head">
+      <div class="drawer-tabs">
+        <button class="active" data-drawer="inspector">Inspector</button>
+        <button data-drawer="code">Code Slicer</button>
+      </div>
+      <div id="drawer-actions" class="bar-group"></div>
+    </div>
+    <div id="drawer-inspector" class="drawer-pane active">
+      <div class="muted">Click any cluster, file, or symbol to inspect incoming callers, outgoing dependencies, and outlines.</div>
+    </div>
+    <div id="drawer-code" class="drawer-pane">
+      <div class="muted">Click any symbol or call site to view syntax-highlighted source code without leaving the graph.</div>
+    </div>
+  </aside>
+</div>
+
+<!-- Cmd+K Command Palette -->
+<div id="cmd-modal" class="modal-bg">
+  <div class="modal">
+    <div class="modal-inp-wrap">
+      <span style="color:var(--accent);font-weight:700;">⌘</span>
+      <input id="cmd-input" class="modal-inp" type="text" placeholder="Jump to symbol, file, cluster, or type conceptual query..." autocomplete="off" />
+      <kbd>ESC</kbd>
+    </div>
+    <div id="cmd-list" class="modal-list"></div>
+    <div class="modal-foot">
+      <span><kbd>↑↓</kbd> navigate · <kbd>Enter</kbd> inspect/slice · <kbd>Shift+Enter</kbd> blast radius</span>
+      <span id="cmd-status">instant local index</span>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const STATIC_DATA = /*__STATIC_DATA__*/null;
+let DATA = null;
+
+// Global UI state
+const state = {
+  view: 'arch',
+  archMode: 'clusters', // 'clusters' | 'modules'
+  railMode: 'clusters',
+  focusMode: 'all', // 'all' | 'cluster' | 'hop1' | 'hop2'
+  activeCluster: null,
+  showTests: false,
+  edgeKinds: new Set(['calls', 'references', 'imports', 'inherits']),
+  selectedFileId: null,
+  hoveredFileId: null,
+  hoveredArchId: null,
+  selectedArchId: null,
+  lastDiffTests: [],
+  healthTab: 'diff',
+  cycLevel: 'file',
+  impSubMode: 'blast',
+  lastImpact: null,
+  lastPath: null,
+};
+
+const CLUSTER_COLORS = ['#60a5fa','#c084fc','#34d399','#fbbf24','#fb7185','#22d3ee','#f472b6','#a78bfa','#4ade80','#fb923c','#38bdf8','#e879f9'];
+const ROLE_COLOR = { auth:'#f472b6', storage:'#34d399', routing:'#60a5fa', worker:'#fbbf24', entrypoint:'#c084fc', config:'#22d3ee', errors:'#fb7185', core:'#94a3b8' };
+const EDGE_COLOR = { calls:'#60a5fa', references:'#c084fc', imports:'#34d399', inherits:'#22d3ee', co_change:'#fbbf24', test_of:'#64748b', route_link:'#f472b6' };
+const LANG_COLOR = { rust:'#f97316', typescript:'#3b82f6', tsx:'#38bdf8', javascript:'#eab308', python:'#22c55e', go:'#06b6d4', c:'#94a3b8', cpp:'#6366f1', csharp:'#a855f7', java:'#ef4444', ruby:'#f43f5e', php:'#8b5cf6', powershell:'#2563eb', shell:'#10b981', sql:'#f59e0b', markdown:'#64748b' };
+
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function toast(msg){const el=document.getElementById('toast');el.textContent=msg;el.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>el.classList.remove('show'),2000);}
+function isLight(){return document.documentElement.getAttribute('data-theme')==='light';}
+
+/* ==================== Lightweight Offline Syntax Highlighter ==================== */
+const KW_SET = new Set(['fn','pub','let','mut','const','static','struct','enum','trait','impl','for','in','if','else','match','while','loop','return','use','mod','crate','super','self','Self','async','await','move','where','type','ref','as','break','continue','true','false','function','class','interface','export','import','from','default','extends','implements','new','this','try','catch','finally','throw','switch','case','def','None','True','False','and','or','not','with','yield','lambda','raise','except','pass','package','func','var','chan','defer','go','select','range','map','SELECT','FROM','WHERE','CREATE','ALTER','TABLE','INDEX','VIEW','TRIGGER','DROP','INSERT','INTO','UPDATE','SET','DELETE','PRIMARY','KEY','NOT','NULL','IF','EXISTS','ADD','COLUMN','param']);
+function highlightLine(raw, lang){
+  const escaped = esc(raw);
+  // Line comments
+  const cmtRe = (lang==='python'||lang==='shell'||lang==='powershell'||lang==='ruby') ? /(#.*)$/ : (lang==='sql' ? /(--.*)$/ : /(\/\/.*)$/);
+  let comment = '', code = escaped;
+  const cm = escaped.match(cmtRe);
+  if(cm && !escaped.slice(0, cm.index).includes('&quot;')) {
+    comment = `<span class="tok-cmt">${cm[1]}</span>`;
+    code = escaped.slice(0, cm.index);
+  }
+  code = code.replace(/(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;)/g, '<span class="tok-str">$1</span>');
+  code = code.replace(/\b([0-9]+(?:\.[0-9]+)?)\b/g, '<span class="tok-num">$1</span>');
+  code = code.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, w) => {
+    if(KW_SET.has(w)) return `<span class="tok-kw">${w}</span>`;
+    if(w.length>=2 && w[0]>='A' && w[0]<='Z' && /[a-z]/.test(w)) return `<span class="tok-ty">${w}</span>`;
+    return w;
+  });
+  return code + comment;
+}
+
+/* ==================== Global Delegated Event Handler (Zero inline onclick) ==================== */
+document.addEventListener('click', e => {
+  const navBtn = e.target.closest('.nav-tabs button[data-view]');
+  if(navBtn){ switchView(navBtn.dataset.view); return; }
+
+  const drTab = e.target.closest('.drawer-tabs button[data-drawer]');
+  if(drTab){ switchDrawer(drTab.dataset.drawer); return; }
+
+  const impBtn = e.target.closest('[data-impact]');
+  if(impBtn){ openImpact(impBtn.getAttribute('data-impact')); return; }
+
+  const slBtn = e.target.closest('[data-slice]');
+  if(slBtn){
+    const spec = slBtn.getAttribute('data-slice');
+    const hl = slBtn.getAttribute('data-hl') ? parseInt(slBtn.getAttribute('data-hl'), 10) : null;
+    viewSlice(spec, hl);
+    return;
+  }
+
+  const fBtn = e.target.closest('[data-select-file]');
+  if(fBtn){
+    const fp = fBtn.getAttribute('data-select-file');
+    const node = (DATA.nodes||[]).find(n => n.path === fp);
+    if(node){
+      selectFileNode(node, true);
+    } else {
+      viewSlice(fp, null);
+    }
+    return;
+  }
+
+  const drillBtn = e.target.closest('[data-drill-cluster]');
+  if(drillBtn){
+    drillIntoCluster(drillBtn.getAttribute('data-drill-cluster'));
+    return;
+  }
+
+  const copyBtn = e.target.closest('[data-copy]');
+  if(copyBtn){
+    const txt = copyBtn.getAttribute('data-copy');
+    navigator.clipboard?.writeText(txt).then(()=>toast('Copied: '+txt)).catch(()=>toast(txt));
+    return;
+  }
+
+  const healthJump = e.target.closest('[data-goto-health]');
+  if(healthJump){
+    switchView('health');
+    switchHealthTab(healthJump.getAttribute('data-goto-health'));
+    return;
+  }
+
+  const hTab = e.target.closest('[data-health-tab]');
+  if(hTab){ switchHealthTab(hTab.getAttribute('data-health-tab')); return; }
+
+  const cycLvl = e.target.closest('[data-cyc-level]');
+  if(cycLvl){
+    state.cycLevel = cycLvl.getAttribute('data-cyc-level');
+    document.querySelectorAll('[data-cyc-level]').forEach(b=>b.classList.toggle('primary', b.getAttribute('data-cyc-level')===state.cycLevel));
+    loadCycles();
+    return;
+  }
+
+  const fmBtn = e.target.closest('[data-focus-mode]');
+  if(fmBtn){
+    state.focusMode = fmBtn.getAttribute('data-focus-mode');
+    document.querySelectorAll('[data-focus-mode]').forEach(b=>b.classList.toggle('active', b.getAttribute('data-focus-mode')===state.focusMode));
+    if(state.focusMode === 'all') state.activeCluster = null;
+    drawDepGraph();
+    return;
+  }
+
+  const ekBtn = e.target.closest('[data-edge-kind]');
+  if(ekBtn){
+    const k = ekBtn.getAttribute('data-edge-kind');
+    if(state.edgeKinds.has(k)) state.edgeKinds.delete(k); else state.edgeKinds.add(k);
+    ekBtn.classList.toggle('on', state.edgeKinds.has(k));
+    drawDepGraph();
+    return;
+  }
+});
+
+function switchView(v){
+  state.view = v;
+  document.querySelectorAll('.nav-tabs button').forEach(b=>b.classList.toggle('active', b.dataset.view===v));
+  document.querySelectorAll('.view').forEach(sec=>sec.classList.toggle('active', sec.id==='view-'+v));
+  requestAnimationFrame(()=>{
+    if(v==='arch') { layoutArch(); fitArch(); drawArch(); }
+    if(v==='graph') { drawDepGraph(); }
+    if(v==='impact') { drawDag(); }
+    if(v==='health') { loadCurrentHealthTab(); }
+  });
+}
+
+function switchDrawer(tab){
+  document.querySelectorAll('.drawer-tabs button').forEach(b=>b.classList.toggle('active', b.dataset.drawer===tab));
+  document.querySelectorAll('.drawer-pane').forEach(p=>p.classList.toggle('active', p.id==='drawer-'+tab));
+}
+
+function drillIntoCluster(name){
+  state.activeCluster = name;
+  state.focusMode = 'cluster';
+  document.querySelectorAll('[data-focus-mode]').forEach(b=>b.classList.toggle('active', b.getAttribute('data-focus-mode')==='cluster'));
+  document.getElementById('graph-filter').value = '';
+  switchView('graph');
+  fitDepGraph(true);
+  drawDepGraph();
+  toast('Focused cluster: ' + name);
+}
+
+/* ==================== Left Rail Tree ==================== */
+function renderRail(){
+  const q = (document.getElementById('rail-filter').value||'').toLowerCase().trim();
+  const body = document.getElementById('rail-tree');
+  const groups = new Map();
+  for(const n of (DATA.nodes||[])){
+    if(!state.showTests && n.is_test && !q) continue;
+    const gKey = state.railMode === 'clusters' ? (n.cluster||n.module) : n.module;
+    if(q && !n.path.toLowerCase().includes(q) && !gKey.toLowerCase().includes(q)) continue;
+    if(!groups.has(gKey)) groups.set(gKey, []);
+    groups.get(gKey).push(n);
+  }
+  const sorted = [...groups.entries()].sort((a,b)=>b[1].length - a[1].length);
+  body.innerHTML = sorted.map(([g, list]) => {
+    const items = list.slice(0, 35).map(n => {
+      const fname = n.path.split('/').pop();
+      const active = n.id === state.selectedFileId ? ' active' : '';
+      const dot = LANG_COLOR[n.lang] || '#60a5fa';
+      return `<div class="tree-file${active}" data-select-file="${esc(n.path)}" title="${esc(n.path)}">
+        <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;">
+          <span class="dot-lang" style="background:${dot}"></span>${esc(fname)}
+        </span>
+        <span class="muted">${n.in_deg?('↓'+n.in_deg):''}</span>
+      </div>`;
+    }).join('');
+    return `<div class="tree-group">
+      <div class="tree-group-hdr" data-drill-cluster="${esc(g)}">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(g)}</span>
+        <span class="cnt">${list.length}</span>
+      </div>
+      <div class="tree-files">${items}</div>
+    </div>`;
+  }).join('') || '<div class="muted" style="padding:10px;">No matching files.</div>';
+}
+
+/* ==================== VIEW 1: Layered Architecture Map ==================== */
+let archNodes = [], archEdges = [], archCam = {x:0,y:0,z:1}, archDrag = null;
+
+function layoutArch(){
+  const rawItems = state.archMode === 'clusters' ? (DATA.clusters||[]) : (DATA.modules||[]);
+  const rawEdges = state.archMode === 'clusters' ? (DATA.cluster_edges||[]) : (DATA.module_edges||[]);
+  const items = rawItems.slice(0, 24);
+  const nameSet = new Set(items.map(m => m.name));
+  const edges = rawEdges.filter(e => nameSet.has(e.from) && nameSet.has(e.to));
+
+  // Detect bidirectional / cyclic module pairs
+  const edgePair = new Set(edges.map(e => e.from + '=>' + e.to));
+  const cycNames = new Set((DATA.module_cycles||[]).flat());
+
+  // Compute topological layer (0 = entrypoints/consumers with high out/in ratio, bottom = foundational models/stores)
+  const inW = new Map(), outW = new Map();
+  items.forEach(m => { inW.set(m.name, 0); outW.set(m.name, 0); });
+  edges.forEach(e => {
+    outW.set(e.from, (outW.get(e.from)||0) + e.weight);
+    inW.set(e.to, (inW.get(e.to)||0) + e.weight);
+  });
+
+  const ROLE_LAYER = { entrypoint: 0, routing: 1, auth: 1, worker: 2, core: 2, config: 3, errors: 3, storage: 3 };
+  const layers = [[], [], [], []];
+  items.forEach((m, idx) => {
+    let L;
+    if(m.role && ROLE_LAYER[m.role] !== undefined) {
+      L = ROLE_LAYER[m.role];
+    } else {
+      const iv = inW.get(m.name)||0, ov = outW.get(m.name)||0;
+      const ratio = (iv - ov) / (iv + ov + 1); // -1 = pure caller (top), +1 = pure foundation (bottom)
+      L = ratio < -0.35 ? 0 : (ratio < 0.05 ? 1 : (ratio < 0.45 ? 2 : 3));
+    }
+    layers[L].push({ ...m, idx, layer: L, color: CLUSTER_COLORS[idx % CLUSTER_COLORS.length], inCycle: cycNames.has(m.name) });
+  });
+
+  const nonEmpty = layers.filter(l => l.length > 0);
+  const boxW = 205, boxH = 74, gapX = 36, gapY = 92;
+  archNodes = [];
+  nonEmpty.forEach((row, rIdx) => {
+    const totalW = row.length * boxW + (row.length - 1) * gapX;
+    const startX = -totalW / 2;
+    const y = (rIdx - (nonEmpty.length - 1) / 2) * (boxH + gapY);
+    row.forEach((item, cIdx) => {
+      archNodes.push({
+        ...item,
+        x: startX + cIdx * (boxW + gapX) + boxW / 2,
+        y, w: boxW, h: boxH,
+      });
+    });
+  });
+
+  archEdges = edges.map(e => ({
+    ...e,
+    isCycle: edgePair.has(e.to + '=>' + e.from) || (cycNames.has(e.from) && cycNames.has(e.to))
+  }));
+}
+
+function fitArch(){
+  const c = document.getElementById('arch-canvas');
+  const rect = c.parentElement.getBoundingClientRect();
+  if(!archNodes.length || !rect.width) return;
+  let minX=1e9, maxX=-1e9, minY=1e9, maxY=-1e9;
+  for(const n of archNodes){
+    minX=Math.min(minX, n.x-n.w/2); maxX=Math.max(maxX, n.x+n.w/2);
+    minY=Math.min(minY, n.y-n.h/2); maxY=Math.max(maxY, n.y+n.h/2);
+  }
+  const bw = Math.max(100, maxX-minX+80), bh = Math.max(100, maxY-minY+80);
+  const z = Math.min(1.15, Math.min(rect.width/bw, rect.height/bh));
+  archCam = { x: -((minX+maxX)/2)*z, y: -((minY+maxY)/2)*z, z };
+}
+
+function drawArch(){
+  const c = document.getElementById('arch-canvas');
+  const rect = c.parentElement.getBoundingClientRect();
+  if(!rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  c.width = rect.width * dpr; c.height = rect.height * dpr;
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+
+  // Subtle dot grid
+  const step = 28 * archCam.z;
+  if(step > 10){
+    ctx.fillStyle = isLight() ? 'rgba(15,23,42,0.08)' : 'rgba(148,163,184,0.08)';
+    const ox = (rect.width/2 + archCam.x) % step;
+    const oy = (rect.height/2 + archCam.y) % step;
+    for(let x=ox; x<rect.width; x+=step) for(let y=oy; y<rect.height; y+=step) ctx.fillRect(x, y, 1.5, 1.5);
+  }
+
+  const byName = new Map(archNodes.map(n => [n.name, n]));
+  const active = state.hoveredArchId || state.selectedArchId;
+  const maxW = Math.max(1, ...archEdges.map(e => e.weight));
+
+  ctx.save();
+  ctx.translate(rect.width/2 + archCam.x, rect.height/2 + archCam.y);
+  ctx.scale(archCam.z, archCam.z);
+
+  // Curved edges with directional arrowheads
+  for(const e of archEdges){
+    const a = byName.get(e.from), b = byName.get(e.to);
+    if(!a || !b) continue;
+    const rel = !active || active === e.from || active === e.to;
+    ctx.globalAlpha = rel ? (active ? 0.92 : 0.45) : 0.08;
+    const stroke = e.isCycle ? '#fb7185' : (active && active===e.from ? '#22d3ee' : (active && active===e.to ? '#fbbf24' : '#60a5fa'));
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = Math.max(1.2, Math.min(4.5, 1.2 + (e.weight / maxW) * 3.2));
+
+    const sx = a.x, sy = a.y + (b.y >= a.y ? a.h/2 : -a.h/2);
+    const tx = b.x, ty = b.y + (b.y >= a.y ? -b.h/2 : b.h/2);
+    const sameRow = Math.abs(a.y - b.y) < 10;
+    const cx = sameRow ? (sx+tx)/2 : (sx+tx)/2 + (e.isCycle ? 38 : 18);
+    const cy = sameRow ? a.y - a.h/2 - 42 : (sy+ty)/2;
+
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.quadraticCurveTo(cx, cy, tx, ty);
+    ctx.stroke();
+
+    // Arrowhead
+    const ang = Math.atan2(ty - cy, tx - cx);
+    const al = 8;
+    ctx.fillStyle = stroke;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx - al*Math.cos(ang-0.38), ty - al*Math.sin(ang-0.38));
+    ctx.lineTo(tx - al*Math.cos(ang+0.38), ty - al*Math.sin(ang+0.38));
+    ctx.closePath();
+    ctx.fill();
+
+    if(rel && active){
+      const lx = 0.25*sx + 0.5*cx + 0.25*tx, ly = 0.25*sy + 0.5*cy + 0.25*ty;
+      ctx.font = '600 10px ui-monospace,monospace';
+      ctx.fillStyle = isLight() ? '#0f172a' : '#e6edf3';
+      ctx.fillText(String(e.weight), lx+4, ly-3);
+    }
+  }
+
+  // Rounded module/cluster boxes
+  for(const n of archNodes){
+    const connected = !active || active===n.name || archEdges.some(e => (e.from===active && e.to===n.name) || (e.to===active && e.from===n.name));
+    ctx.globalAlpha = connected ? 1 : 0.2;
+    const x = n.x - n.w/2, y = n.y - n.h/2;
+    roundRect(ctx, x, y, n.w, n.h, 10);
+    ctx.fillStyle = isLight() ? '#ffffff' : '#151b26';
+    ctx.fill();
+    ctx.lineWidth = (n.name === state.selectedArchId) ? 2.2 : (n.inCycle ? 1.8 : 1.2);
+    ctx.strokeStyle = n.inCycle ? '#fb7185' : (n.name === active ? n.color : (isLight() ? 'rgba(15,23,42,0.18)' : 'rgba(148,163,184,0.22)'));
+    ctx.stroke();
+
+    // Accent bar on left
+    ctx.fillStyle = n.role ? (ROLE_COLOR[n.role] || n.color) : n.color;
+    roundRect(ctx, x+1, y+8, 4, n.h-16, 2);
+    ctx.fill();
+
+    // Title
+    ctx.fillStyle = isLight() ? '#0f172a' : '#f1f5f9';
+    ctx.font = '600 12px -apple-system,BlinkMacSystemFont,sans-serif';
+    const title = n.name.length > 23 ? n.name.slice(0,22)+'…' : n.name;
+    ctx.fillText(title, x+14, y+24);
+
+    // Role badge
+    if(n.role){
+      ctx.font = '600 10px ui-monospace,monospace';
+      ctx.fillStyle = ROLE_COLOR[n.role] || '#60a5fa';
+      ctx.fillText(n.role.toUpperCase(), x+14, y+40);
+    }
+
+    // Metrics
+    ctx.font = '11px ui-monospace,monospace';
+    ctx.fillStyle = isLight() ? '#475569' : '#8b949e';
+    ctx.fillText(`${n.files}f · ${n.symbols}s · rank ${Number(n.rank||0).toFixed(2)}`, x+14, y+59);
+  }
+  ctx.restore();
+}
+
+function renderArchStrip(){
+  const gods = DATA.god_nodes || [];
+  document.getElementById('god-count').textContent = gods.length + ' hubs';
+  document.getElementById('arch-gods').innerHTML = gods.slice(0,8).map(g => `
+    <div class="row">
+      <button class="sym-btn" data-select-file="${esc(g.file_path)}">${esc(g.file_path)}</button>
+      <span class="muted mono">rank ${Number(g.pagerank).toFixed(2)} · ↓${g.in_degree} ↑${g.out_degree}</span>
+    </div>`).join('') || '<div class="muted">No god nodes.</div>';
+
+  const cycs = DATA.file_cycles || [];
+  document.getElementById('arch-cyc-count').textContent = cycs.length + ' cycles';
+  document.getElementById('arch-cycles').innerHTML = cycs.slice(0,6).map(c => `
+    <div class="row">
+      <span class="mono" style="color:var(--rose);font-size:11px;">${c.map(f=>`<button class="sym-btn" data-select-file="${esc(f)}">${esc(f.split('/').pop())}</button>`).join(' ↔ ')}</span>
+    </div>`).join('') || '<div class="muted" style="color:var(--green);">No circular file dependencies detected.</div>';
+}
+
+function setupArchCanvas(){
+  const c = document.getElementById('arch-canvas');
+  const toWorld = (e) => {
+    const r = c.getBoundingClientRect();
+    return { wx: (e.clientX - r.left - r.width/2 - archCam.x)/archCam.z, wy: (e.clientY - r.top - r.height/2 - archCam.y)/archCam.z };
+  };
+  const hitTest = (wx, wy) => archNodes.find(n => Math.abs(wx-n.x)<=n.w/2 && Math.abs(wy-n.y)<=n.h/2);
+
+  c.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = c.getBoundingClientRect();
+    const mx = e.clientX - r.left - r.width/2, my = e.clientY - r.top - r.height/2;
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    const nz = Math.max(0.3, Math.min(3, archCam.z * factor));
+    archCam.x = mx - (mx - archCam.x) * (nz / archCam.z);
+    archCam.y = my - (my - archCam.y) * (nz / archCam.z);
+    archCam.z = nz;
+    drawArch();
+  }, {passive:false});
+
+  c.addEventListener('mousedown', e => { archDrag = {x:e.clientX, y:e.clientY, cx:archCam.x, cy:archCam.y, moved:false}; });
+  window.addEventListener('mousemove', e => {
+    if(state.view !== 'arch') return;
+    if(archDrag){
+      const dx=e.clientX-archDrag.x, dy=e.clientY-archDrag.y;
+      if(Math.hypot(dx,dy)>3) archDrag.moved=true;
+      archCam.x=archDrag.cx+dx; archCam.y=archDrag.cy+dy;
+      drawArch(); return;
+    }
+    const {wx,wy} = toWorld(e);
+    const h = hitTest(wx,wy);
+    const hid = h ? h.name : null;
+    if(hid !== state.hoveredArchId){ state.hoveredArchId = hid; c.style.cursor = hid ? 'pointer' : 'grab'; drawArch(); }
+  });
+  window.addEventListener('mouseup', e => {
+    if(!archDrag) return;
+    const moved = archDrag.moved;
+    archDrag = null;
+    if(!moved && state.view === 'arch'){
+      const {wx,wy} = toWorld(e);
+      const h = hitTest(wx,wy);
+      if(h){ state.selectedArchId = h.name; inspectCluster(h); drawArch(); }
+    }
+  });
+  c.addEventListener('dblclick', e => {
+    const {wx,wy} = toWorld(e);
+    const h = hitTest(wx,wy);
+    if(h) drillIntoCluster(h.name);
+  });
+
+  document.getElementById('arch-mode-clusters').onclick = () => {
+    state.archMode = 'clusters';
+    document.getElementById('arch-mode-clusters').classList.add('primary');
+    document.getElementById('arch-mode-modules').classList.remove('primary');
+    layoutArch(); fitArch(); drawArch();
+  };
+  document.getElementById('arch-mode-modules').onclick = () => {
+    state.archMode = 'modules';
+    document.getElementById('arch-mode-modules').classList.add('primary');
+    document.getElementById('arch-mode-clusters').classList.remove('primary');
+    layoutArch(); fitArch(); drawArch();
+  };
+  document.getElementById('arch-fit').onclick = () => { fitArch(); drawArch(); };
+}
+
+function inspectCluster(cl){
+  switchDrawer('inspector');
+  const files = (DATA.nodes||[]).filter(n => (state.archMode==='clusters' ? n.cluster : n.module) === cl.name);
+  const inc = archEdges.filter(e => e.to === cl.name);
+  const out = archEdges.filter(e => e.from === cl.name);
+  document.getElementById('drawer-actions').innerHTML = `<button class="btn sm primary" data-drill-cluster="${esc(cl.name)}">Drill Into Files →</button>`;
+  document.getElementById('drawer-inspector').innerHTML = `
+    <div style="margin-bottom:10px;">
+      <div style="font-size:15px;font-weight:700;">${esc(cl.name)}</div>
+      <div class="muted" style="margin-top:3px;">${cl.files} files · ${cl.lines} lines · ${cl.symbols} symbols · rank ${Number(cl.rank||0).toFixed(2)}${cl.role?` · role: ${esc(cl.role)}`:''}</div>
+    </div>
+    <div class="card">
+      <h4><span>Key Exported Symbols</span></h4>
+      <div class="syms-wrap">${(cl.key_symbols||[]).map(s=>`<button class="sym-btn" data-impact="${esc(s)}">${esc(s)}</button>`).join('')||'<span class="muted">None</span>'}</div>
+    </div>
+    <div class="card">
+      <h4><span>Incoming (${inc.length}) / Outgoing (${out.length})</span></h4>
+      ${inc.map(e=>`<div class="row"><span class="mono">← ${esc(e.from)}</span><span class="badge accent">${e.weight}</span></div>`).join('')}
+      ${out.map(e=>`<div class="row"><span class="mono">→ ${esc(e.to)}</span><span class="badge purple">${e.weight}</span></div>`).join('')}
+      ${(!inc.length&&!out.length)?'<div class="muted">Isolated cluster.</div>':''}
+    </div>
+    <div class="card">
+      <h4><span>Files (${files.length})</span></h4>
+      ${files.slice(0,40).map(f=>`<div class="row"><button class="sym-btn" data-select-file="${esc(f.path)}">${esc(f.path)}</button><span class="muted">↓${f.in_deg}</span></div>`).join('')}
+    </div>`;
+}
+
+/* ==================== VIEW 2: Focus-Mode Dependency Graph ==================== */
+let depNodes = [], depCam = {x:0,y:0,z:1}, depDrag = null, depDragNode = null;
+
+function layoutDepGraph(){
+  const raw = DATA.nodes || [];
+  const clusters = [...new Set(raw.map(n => n.cluster || n.module))];
+  const cPos = new Map();
+  const R = Math.max(220, clusters.length * 36);
+  clusters.forEach((cl, i) => {
+    const a = (i / Math.max(1, clusters.length)) * Math.PI * 2;
+    cPos.set(cl, { x: Math.cos(a) * R, y: Math.sin(a) * R, color: CLUSTER_COLORS[i % CLUSTER_COLORS.length] });
+  });
+
+  depNodes = raw.map((n, i) => {
+    const cp = cPos.get(n.cluster || n.module) || {x:0,y:0,color:'#60a5fa'};
+    const ang = ((i * 2.39996) % (Math.PI * 2));
+    const rad = 24 + Math.sqrt((i % 25) + 1) * 26;
+    return {
+      ...n,
+      x: cp.x + Math.cos(ang) * rad,
+      y: cp.y + Math.sin(ang) * rad,
+      vx: 0, vy: 0,
+      cx: cp.x, cy: cp.y,
+      color: n.role ? (ROLE_COLOR[n.role] || cp.color) : cp.color,
+      rad: Math.max(5.5, Math.min(16, 5.5 + Math.sqrt(n.in_deg + 1) * 1.4)),
+    };
+  });
+
+  // Deterministic 55-iteration cluster-gravity force layout (fast <25ms even for 400 nodes!)
+  const byId = new Map(depNodes.map(n => [n.id, n]));
+  const links = (DATA.links || []).filter(l => l.kind !== 'co_change');
+  const N = depNodes.length;
+  for(let iter=0; iter<55; iter++){
+    const cool = 1 - iter/60;
+    // Repulsion (grid-sampled for speed when N>160)
+    const stride = N > 180 ? 2 : 1;
+    for(let i=0; i<N; i++){
+      const a = depNodes[i];
+      // Cluster gravity
+      a.vx += (a.cx - a.x) * 0.035;
+      a.vy += (a.cy - a.y) * 0.035;
+      for(let j=i+1; j<N; j+=stride){
+        const b = depNodes[j];
+        let dx = a.x - b.x, dy = a.y - b.y;
+        let d2 = dx*dx + dy*dy + 1;
+        if(d2 > 22000) continue;
+        const f = (1350 / d2) * cool;
+        const d = Math.sqrt(d2);
+        const fx = (dx/d)*f, fy = (dy/d)*f;
+        a.vx += fx; a.vy += fy;
+        b.vx -= fx; b.vy -= fy;
+      }
+    }
+    // Spring attraction along edges
+    for(const l of links){
+      const a = byId.get(l.source), b = byId.get(l.target);
+      if(!a || !b) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.sqrt(dx*dx + dy*dy) + 0.1;
+      const ideal = (a.cluster === b.cluster) ? 68 : 165;
+      const f = (dist - ideal) * 0.008 * cool;
+      const fx = (dx/dist)*f, fy = (dy/dist)*f;
+      a.vx += fx; a.vy += fy;
+      b.vx -= fx; b.vy -= fy;
+    }
+    for(const n of depNodes){
+      n.x += Math.max(-22, Math.min(22, n.vx * 0.55));
+      n.y += Math.max(-22, Math.min(22, n.vy * 0.55));
+      n.vx *= 0.45; n.vy *= 0.45;
+    }
+  }
+}
+
+function getVisibleDepSet(){
+  const q = (document.getElementById('graph-filter').value||'').toLowerCase().trim();
+  const visible = new Set();
+  const byId = new Map(depNodes.map(n => [n.id, n]));
+  const activeLinks = (DATA.links||[]).filter(l => state.edgeKinds.has(l.kind));
+
+  const baseFilter = (n) => {
+    if(!state.showTests && n.is_test) return false;
+    if(q && !n.path.toLowerCase().includes(q) && !(n.cluster||'').toLowerCase().includes(q) && !n.module.toLowerCase().includes(q)) return false;
+    return true;
+  };
+
+  if(state.focusMode === 'cluster' && state.activeCluster){
+    for(const n of depNodes){
+      if(baseFilter(n) && (n.cluster === state.activeCluster || n.module === state.activeCluster)) visible.add(n.id);
+    }
+    return { visible, activeLinks };
+  }
+
+  if((state.focusMode === 'hop1' || state.focusMode === 'hop2') && state.selectedFileId && byId.has(state.selectedFileId)){
+    visible.add(state.selectedFileId);
+    const hops = state.focusMode === 'hop2' ? 2 : 1;
+    let frontier = [state.selectedFileId];
+    for(let h=0; h<hops; h++){
+      const next = [];
+      for(const l of activeLinks){
+        if(frontier.includes(l.source) && !visible.has(l.target)){
+          const tn = byId.get(l.target);
+          if(tn && baseFilter(tn)){ visible.add(l.target); next.push(l.target); }
+        }
+        if(frontier.includes(l.target) && !visible.has(l.source)){
+          const sn = byId.get(l.source);
+          if(sn && baseFilter(sn)){ visible.add(l.source); next.push(l.source); }
+        }
+      }
+      frontier = next;
+    }
+    return { visible, activeLinks };
+  }
+
+  for(const n of depNodes){ if(baseFilter(n)) visible.add(n.id); }
+  return { visible, activeLinks };
+}
+
+function fitDepGraph(useVisibleOnly){
+  const c = document.getElementById('graph-canvas');
+  const rect = c.parentElement.getBoundingClientRect();
+  if(!rect.width || !depNodes.length) return;
+  const { visible } = getVisibleDepSet();
+  const subset = useVisibleOnly ? depNodes.filter(n => visible.has(n.id)) : depNodes;
+  if(!subset.length) return;
+  let minX=1e9, maxX=-1e9, minY=1e9, maxY=-1e9;
+  for(const n of subset){ minX=Math.min(minX,n.x); maxX=Math.max(maxX,n.x); minY=Math.min(minY,n.y); maxY=Math.max(maxY,n.y); }
+  const bw=Math.max(120, maxX-minX+120), bh=Math.max(120, maxY-minY+120);
+  const z = Math.max(0.25, Math.min(1.6, Math.min(rect.width/bw, rect.height/bh)));
+  depCam = { x: -((minX+maxX)/2)*z, y: -((minY+maxY)/2)*z, z };
+}
+
+function drawDepGraph(){
+  const c = document.getElementById('graph-canvas');
+  const rect = c.parentElement.getBoundingClientRect();
+  if(!rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  c.width = rect.width * dpr; c.height = rect.height * dpr;
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+
+  const { visible, activeLinks } = getVisibleDepSet();
+  const byId = new Map(depNodes.map(n => [n.id, n]));
+  const focusId = state.hoveredFileId || state.selectedFileId;
+  const incomingSet = new Set(), outgoingSet = new Set();
+  if(focusId){
+    for(const l of activeLinks){
+      if(!visible.has(l.source) || !visible.has(l.target)) continue;
+      if(l.target === focusId) incomingSet.add(l.source);
+      if(l.source === focusId) outgoingSet.add(l.target);
+    }
+  }
+
+  document.getElementById('graph-hud').textContent =
+    `${visible.size} files visible · ${state.focusMode.toUpperCase()} mode` +
+    (state.activeCluster && state.focusMode==='cluster' ? ` (${state.activeCluster})` : '') +
+    ` · Scroll zooms to cursor · Drag nodes to pin`;
+
+  ctx.save();
+  ctx.translate(rect.width/2 + depCam.x, rect.height/2 + depCam.y);
+  ctx.scale(depCam.z, depCam.z);
+
+  // Curved directional edges
+  for(const l of activeLinks){
+    if(!visible.has(l.source) || !visible.has(l.target)) continue;
+    const a = byId.get(l.source), b = byId.get(l.target);
+    if(!a || !b) continue;
+    const isInc = focusId && l.target === focusId;
+    const isOut = focusId && l.source === focusId;
+    const related = !focusId || isInc || isOut;
+    ctx.globalAlpha = focusId ? (related ? 0.90 : 0.05) : 0.24;
+    const col = isInc ? '#fbbf24' : (isOut ? '#22d3ee' : (EDGE_COLOR[l.kind] || '#60a5fa'));
+    ctx.strokeStyle = col;
+    ctx.lineWidth = related && focusId ? Math.min(3, 1.3 + Math.log2(l.count+1)*0.6) : 0.9;
+
+    const mx = (a.x + b.x)/2, my = (a.y + b.y)/2;
+    const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
+    const curve = Math.min(28, dist * 0.14);
+    const cx = mx - (dy/dist)*curve, cy = my + (dx/dist)*curve;
+
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.quadraticCurveTo(cx, cy, b.x, b.y);
+    ctx.stroke();
+
+    // Directional arrowhead near target node boundary
+    if(related && (focusId || depCam.z > 0.7)){
+      const ang = Math.atan2(b.y - cy, b.x - cx);
+      const ax = b.x - Math.cos(ang)*(b.rad+3), ay = b.y - Math.sin(ang)*(b.rad+3);
+      const al = focusId ? 7.5 : 5.5;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax - al*Math.cos(ang-0.4), ay - al*Math.sin(ang-0.4));
+      ctx.lineTo(ax - al*Math.cos(ang+0.4), ay - al*Math.sin(ang+0.4));
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // Nodes + crisp labels
+  ctx.font = '11px ui-monospace,monospace';
+  for(const n of depNodes){
+    if(!visible.has(n.id)) continue;
+    const isSelf = n.id === focusId;
+    const isNbr = incomingSet.has(n.id) || outgoingSet.has(n.id);
+    ctx.globalAlpha = focusId ? ((isSelf || isNbr) ? 1 : 0.12) : 0.95;
+
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, n.rad, 0, Math.PI*2);
+    ctx.fillStyle = n.is_test ? '#64748b' : n.color;
+    ctx.fill();
+
+    if(isSelf || n.id === state.selectedFileId){
+      ctx.strokeStyle = isLight() ? '#0f172a' : '#ffffff';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+    } else if(n.in_cycle){
+      ctx.strokeStyle = '#fb7185';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    } else if(incomingSet.has(n.id)){
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    } else if(outgoingSet.has(n.id)){
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+
+    const showLabel = isSelf || isNbr || depCam.z > 0.85 || n.rad >= 10 || visible.size <= 30;
+    if(showLabel){
+      const label = n.path.split('/').pop();
+      ctx.fillStyle = isLight() ? '#0f172a' : '#e6edf3';
+      ctx.fillText(label, n.x + n.rad + 4, n.y + 3.5);
+    }
+  }
+  ctx.restore();
+}
+
+function setupDepCanvas(){
+  const c = document.getElementById('graph-canvas');
+  const toWorld = (e) => {
+    const r = c.getBoundingClientRect();
+    return { wx:(e.clientX-r.left-r.width/2-depCam.x)/depCam.z, wy:(e.clientY-r.top-r.height/2-depCam.y)/depCam.z };
+  };
+  const hitTest = (wx, wy) => {
+    const { visible } = getVisibleDepSet();
+    for(let i=depNodes.length-1; i>=0; i--){
+      const n = depNodes[i];
+      if(visible.has(n.id) && Math.hypot(n.x-wx, n.y-wy) <= n.rad+4) return n;
+    }
+    return null;
+  };
+
+  c.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = c.getBoundingClientRect();
+    const mx = e.clientX - r.left - r.width/2, my = e.clientY - r.top - r.height/2;
+    const factor = e.deltaY < 0 ? 1.13 : 0.88;
+    const nz = Math.max(0.2, Math.min(4.5, depCam.z * factor));
+    depCam.x = mx - (mx - depCam.x) * (nz / depCam.z);
+    depCam.y = my - (my - depCam.y) * (nz / depCam.z);
+    depCam.z = nz;
+    drawDepGraph();
+  }, {passive:false});
+
+  c.addEventListener('mousedown', e => {
+    const {wx,wy} = toWorld(e);
+    const hit = hitTest(wx,wy);
+    if(hit){
+      depDragNode = { node: hit, sx: e.clientX, sy: e.clientY, nx: hit.x, ny: hit.y, moved: false };
+    } else {
+      depDrag = { sx: e.clientX, sy: e.clientY, cx: depCam.x, cy: depCam.y, moved: false };
+    }
+  });
+
+  window.addEventListener('mousemove', e => {
+    if(state.view !== 'graph') return;
+    if(depDragNode){
+      const dx = (e.clientX - depDragNode.sx)/depCam.z, dy = (e.clientY - depDragNode.sy)/depCam.z;
+      if(Math.hypot(dx,dy)>2) depDragNode.moved = true;
+      depDragNode.node.x = depDragNode.nx + dx;
+      depDragNode.node.y = depDragNode.ny + dy;
+      drawDepGraph(); return;
+    }
+    if(depDrag){
+      const dx = e.clientX - depDrag.sx, dy = e.clientY - depDrag.sy;
+      if(Math.hypot(dx,dy)>3) depDrag.moved = true;
+      depCam.x = depDrag.cx + dx; depCam.y = depDrag.cy + dy;
+      drawDepGraph(); return;
+    }
+    const {wx,wy} = toWorld(e);
+    const h = hitTest(wx,wy);
+    const hid = h ? h.id : null;
+    if(hid !== state.hoveredFileId){ state.hoveredFileId = hid; c.style.cursor = hid ? 'pointer' : 'grab'; drawDepGraph(); }
+  });
+
+  window.addEventListener('mouseup', e => {
+    if(depDragNode){
+      const { node, moved } = depDragNode;
+      depDragNode = null;
+      if(!moved) selectFileNode(node, false);
+      return;
+    }
+    if(depDrag){
+      const moved = depDrag.moved;
+      depDrag = null;
+      if(!moved && state.view==='graph'){
+        state.selectedFileId = null;
+        drawDepGraph();
+      }
+    }
+  });
+
+  document.getElementById('graph-filter').oninput = drawDepGraph;
+  document.getElementById('graph-fit').onclick = () => { fitDepGraph(true); drawDepGraph(); };
+  document.getElementById('graph-relayout').onclick = () => { layoutDepGraph(); fitDepGraph(true); drawDepGraph(); };
+  document.getElementById('graph-toggle-tests').onclick = () => {
+    state.showTests = !state.showTests;
+    document.getElementById('graph-toggle-tests').classList.toggle('on', state.showTests);
+    renderRail();
+    drawDepGraph();
+  };
+}
+
+async function selectFileNode(node, jumpToGraph){
+  state.selectedFileId = node.id;
+  renderRail();
+  if(jumpToGraph && state.view !== 'graph'){
+    // Keep user in current view unless they explicitly drilled, just update inspector & code
+  }
+  if(state.view === 'graph') drawDepGraph();
+  switchDrawer('inspector');
+
+  const byId = new Map((DATA.nodes||[]).map(n => [n.id, n]));
+  const inc = (DATA.links||[]).filter(l => l.target === node.id).map(l => ({ file: byId.get(l.source)?.path, kind: l.kind, count: l.count })).filter(x => x.file);
+  const out = (DATA.links||[]).filter(l => l.source === node.id).map(l => ({ file: byId.get(l.target)?.path, kind: l.kind, count: l.count })).filter(x => x.file);
+
+  let syms = node.symbols || [];
+  if(!STATIC_DATA){
+    try {
+      const r = await fetch('/api/outline?file=' + encodeURIComponent(node.path));
+      const j = await r.json();
+      const first = (j.files||[])[0];
+      if(first && first.symbols && first.symbols.length) syms = first.symbols;
+    } catch(_){}
+  }
+
+  document.getElementById('drawer-actions').innerHTML = `
+    <button class="btn sm" data-slice="${esc(node.path)}">Read File</button>
+    <button class="btn sm" data-copy="ripgraph slice --outline ${esc(node.path)}">Copy CLI</button>`;
+
+  document.getElementById('drawer-inspector').innerHTML = `
+    <div style="margin-bottom:10px;">
+      <div class="mono" style="font-size:13px;font-weight:700;word-break:break-all;">${esc(node.path)}</div>
+      <div class="muted" style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;">
+        <span class="badge accent">${esc(node.lang)}</span>
+        <span class="badge">${node.lines} lines</span>
+        <span class="badge">rank ${Number(node.rank||0).toFixed(2)}</span>
+        <span class="badge">↓${node.in_deg} ↑${node.out_deg}</span>
+        ${node.role?`<span class="badge purple">${esc(node.role)}</span>`:''}
+        ${node.in_cycle?`<span class="badge high">IN CYCLE</span>`:''}
+      </div>
+    </div>
+    <div class="card">
+      <h4><span>Symbols (${syms.length})</span><span class="muted">Click to slice · ↗ for Impact</span></h4>
+      ${syms.map(s=>`<div class="row">
+        <button class="sym-btn" data-slice="${esc(node.path)}:${esc(s.name)}" title="${esc(s.sig||s.signature||'')}">${esc(s.name)} <span class="muted">L${esc(s.lines)}</span></button>
+        <button class="btn sm" data-impact="${esc(node.path)}:${esc(s.name)}">Impact</button>
+      </div>`).join('') || '<div class="muted">No symbols indexed.</div>'}
+    </div>
+    <div class="card">
+      <h4><span>Incoming Callers / Importers (${inc.length})</span></h4>
+      ${inc.slice(0,25).map(x=>`<div class="row"><button class="sym-btn" data-select-file="${esc(x.file)}">${esc(x.file)}</button><span class="badge">${esc(x.kind)} ×${x.count}</span></div>`).join('')||'<div class="muted">None.</div>'}
+    </div>
+    <div class="card">
+      <h4><span>Outgoing Dependencies (${out.length})</span></h4>
+      ${out.slice(0,25).map(x=>`<div class="row"><button class="sym-btn" data-select-file="${esc(x.file)}">${esc(x.file)}</button><span class="badge">${esc(x.kind)} ×${x.count}</span></div>`).join('')||'<div class="muted">None.</div>'}
+    </div>`;
+}
+
+/* ==================== VIEW 3: Visual Blast Radius & Call Path Swimlane DAG ==================== */
+let dagNodes = [], dagEdges = [], dagCam = {x:0,y:0,z:1}, dagDrag = null, dagHoverId = null;
+
+function openImpact(sym){
+  switchView('impact');
+  setImpMode('blast');
+  document.getElementById('impact-sym').value = sym;
+  runImpact();
+}
+
+function setImpMode(m){
+  state.impSubMode = m;
+  document.getElementById('imp-tab-blast').classList.toggle('active', m==='blast');
+  document.getElementById('imp-tab-path').classList.toggle('active', m==='path');
+  document.getElementById('imp-blast-controls').style.display = m==='blast' ? 'flex' : 'none';
+  document.getElementById('imp-path-controls').style.display = m==='path' ? 'flex' : 'none';
+}
+
+async function runImpact(){
+  const sym = document.getElementById('impact-sym').value.trim();
+  const task = document.getElementById('impact-task').value.trim();
+  const det = document.getElementById('impact-details');
+  if(!sym) return;
+  if(STATIC_DATA){
+    det.innerHTML = '<div class="card">Live blast radius &amp; Laya risk triage require running <code>ripgraph ui</code> locally (static export mode is read-only).</div>';
+    return;
+  }
+  det.innerHTML = '<div class="muted">Tracing multi-hop blast radius...</div>';
+  const r = await fetch('/api/impact?sym=' + encodeURIComponent(sym) + '&task=' + encodeURIComponent(task));
+  const j = await r.json();
+  if(j.error){ det.innerHTML = `<div class="card" style="color:var(--rose)">${esc(j.error)}</div>`; return; }
+  const rep = j.report;
+  state.lastImpact = j;
+  buildImpactDag(rep);
+  fitDag();
+  drawDag();
+  // Also show target code in Code Drawer immediately!
+  viewSlice(`${rep.target.file_path}:${rep.target.qualified_name}`, rep.target.start_line);
+
+  const testOnly = rep.prod_hop1_count===0 && rep.test_hop1_count>0 ? '<span class="badge medium">TEST-ONLY CALLERS</span>' : '';
+  let html = `<div class="card">
+    <h4>
+      <span class="mono">${esc(rep.target.file_path)}:${esc(rep.target.qualified_name)}</span>
+      <span style="display:flex;gap:6px;align-items:center;">${testOnly}<span class="badge accent">${esc(rep.coverage)} · ${esc(j.classifier)}</span></span>
+    </h4>
+    <div class="muted">Lines ${rep.target.start_line}-${rep.target.end_line} · Prod Hop-1: <b>${rep.prod_hop1_count}</b> · Test Hop-1: <b>${rep.test_hop1_count||0}</b> · Hop-2: <b>${(rep.hop2_callers||[]).length}</b> · Hop-3: <b>${(rep.hop3_callers||[]).length}</b> · Forward deps: <b>${(rep.forward_deps||[]).length}</b></div>
+  </div>`;
+  if((rep.risk_triage||[]).length){
+    html += `<div class="card"><h4><span>Semantic Risk Triage (${esc(j.classifier)})</span></h4>` +
+      rep.risk_triage.map(t => `<div class="row">
+        <span class="badge ${esc(t.level)}">${esc(t.level).toUpperCase()} ${t.score.toFixed(2)}</span>
+        <button class="sym-btn" data-slice="${esc(t.file_path)}:${t.line}" data-hl="${t.line}">${esc(t.file_path)}:${esc(t.caller_qname)} (L${t.line})</button>
+        <span class="muted">${esc(t.reason)}</span>
+      </div>`).join('') + `</div>`;
+  }
+  html += `<div class="card"><h4><span>All Resolved Direct Caller Files (${(rep.all_hop1_files||[]).length})</span></h4>` +
+    (rep.all_hop1_files||[]).map(f => `<div class="row">
+      <span><button class="sym-btn" data-select-file="${esc(f.file_path)}">${esc(f.file_path)}</button> ${f.is_test?'<span class="badge">test</span>':''}</span>
+      <span class="muted mono">${f.groups.map(g=>`${esc(g.caller_qname)} (${g.call_lines.slice(0,5).map(l=>'L'+l).join(',')})`).join(' · ')}</span>
+    </div>`).join('') + `</div>`;
+  det.innerHTML = html;
+}
+
+function buildImpactDag(rep){
+  dagNodes = []; dagEdges = [];
+  const triageMap = new Map((rep.risk_triage||[]).map(t => [`${t.file_path}:${t.caller_qname}`, t.level]));
+  const testPaths = new Set((rep.all_hop1_files||[]).filter(f=>f.is_test).map(f=>f.file_path));
+
+  // Swimlanes: col 0 = Hop 3, col 1 = Hop 2, col 2 = Hop 1, col 3 = Hop 0 Target, col 4 = Forward Callees
+  const cols = [[], [], [], [], []];
+  const targetId = 'T:' + rep.target.file_path + ':' + rep.target.qualified_name;
+  cols[3].push({
+    id: targetId, col: 3, title: rep.target.qualified_name, sub: rep.target.file_path,
+    spec: `${rep.target.file_path}:${rep.target.qualified_name}`, hl: rep.target.start_line,
+    tone: 'target', badge: 'TARGET'
+  });
+
+  const seenH1 = new Set();
+  for(const c of (rep.hop1_callers||[]).slice(0, 12)){
+    const q = c.symbol ? c.symbol.qualified_name : '<module>';
+    const id = `H1:${c.file_path}:${q}`;
+    if(seenH1.has(id)) continue;
+    seenH1.add(id);
+    const isTest = testPaths.has(c.file_path) || (c.symbol && c.symbol.is_test);
+    const risk = triageMap.get(`${c.file_path}:${q}`);
+    cols[2].push({
+      id, col: 2, title: q, sub: `${c.file_path}:L${c.line}`,
+      spec: `${c.file_path}:${c.line}`, hl: c.line,
+      tone: risk || (isTest ? 'test' : 'prod'),
+      badge: risk ? risk.toUpperCase() : (isTest ? 'TEST' : c.edge_kind)
+    });
+    dagEdges.push({ from: id, to: targetId, tone: risk || (isTest ? 'test' : 'prod') });
+  }
+
+  const seenH2 = new Set();
+  for(const c of (rep.hop2_callers||[]).slice(0, 10)){
+    const q = c.symbol ? c.symbol.qualified_name : '<module>';
+    const id = `H2:${c.file_path}:${q}`;
+    if(seenH2.has(id)) continue;
+    seenH2.add(id);
+    cols[1].push({
+      id, col: 1, title: q, sub: `${c.file_path}:L${c.line}`,
+      spec: `${c.file_path}:${c.line}`, hl: c.line, tone: 'hop2', badge: 'HOP 2'
+    });
+    // Link to matching H1 node if found in call_path, else first H1 or target
+    const h1Match = cols[2].find(h1 => c.call_path && c.call_path.includes(h1.title));
+    dagEdges.push({ from: id, to: h1Match ? h1Match.id : targetId, tone: 'hop2' });
+  }
+
+  const seenH3 = new Set();
+  for(const c of (rep.hop3_callers||[]).slice(0, 8)){
+    const q = c.symbol ? c.symbol.qualified_name : '<module>';
+    const id = `H3:${c.file_path}:${q}`;
+    if(seenH3.has(id)) continue;
+    seenH3.add(id);
+    cols[0].push({
+      id, col: 0, title: q, sub: `${c.file_path}:L${c.line}`,
+      spec: `${c.file_path}:${c.line}`, hl: c.line, tone: 'hop3', badge: 'HOP 3'
+    });
+    const h2Match = cols[1].find(h2 => c.call_path && c.call_path.includes(h2.title));
+    dagEdges.push({ from: id, to: h2Match ? h2Match.id : (cols[2][0]?.id || targetId), tone: 'hop3' });
+  }
+
+  for(const d of (rep.forward_deps||[]).slice(0, 10)){
+    const id = `FWD:${d.file_path}:${d.qualified_name}`;
+    cols[4].push({
+      id, col: 4, title: d.qualified_name, sub: `${d.file_path}:L${d.start_line}`,
+      spec: `${d.file_path}:${d.qualified_name}`, hl: d.start_line, tone: 'callee', badge: 'CALLEE'
+    });
+    dagEdges.push({ from: targetId, to: id, tone: 'callee' });
+  }
+
+  layoutSwimlanes(cols, ['Hop 3 Entrypoints', 'Hop 2 Transitive', 'Hop 1 Direct Callers', 'Target (Hop 0)', 'Forward Callees']);
+}
+
+async function runPath(){
+  const from = document.getElementById('path-from').value.trim();
+  const to = document.getElementById('path-to').value.trim();
+  const det = document.getElementById('impact-details');
+  if(!from || !to) return;
+  if(STATIC_DATA){ det.innerHTML = '<div class="card">Live path tracing requires running <code>ripgraph ui</code> locally.</div>'; return; }
+  det.innerHTML = '<div class="muted">Finding shortest call paths...</div>';
+  const r = await fetch('/api/path?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to));
+  const j = await r.json();
+  if(j.error){ det.innerHTML = `<div class="card" style="color:var(--rose)">${esc(j.error)}</div>`; return; }
+  state.lastPath = j;
+  dagNodes = []; dagEdges = [];
+  const paths = j.paths || [];
+  if(!paths.length){
+    drawDag();
+    det.innerHTML = `<div class="card">No directed call path found between <code>${esc(j.from)}</code> and <code>${esc(j.to)}</code> within 6 hops.</div>`;
+    return;
+  }
+  const maxLen = Math.max(...paths.map(p => p.length));
+  const cols = Array.from({length: maxLen}, () => []);
+  const seen = new Set();
+  paths.forEach(p => {
+    for(let i=0; i<p.length; i++){
+      const step = p[i];
+      const id = `P${i}:${step.file}:${step.symbol}`;
+      if(!seen.has(id)){
+        seen.add(id);
+        cols[i].push({
+          id, col: i, title: step.symbol, sub: `${step.file} (L${step.lines})`,
+          spec: `${step.file}:${step.symbol}`, hl: step.call_line || null,
+          tone: i===0 ? 'hop3' : (i===p.length-1 ? 'target' : 'prod'),
+          badge: i===0 ? 'START' : (i===p.length-1 ? 'GOAL' : `HOP ${i}`)
+        });
+      }
+      if(i > 0){
+        const prev = p[i-1];
+        dagEdges.push({ from: `P${i-1}:${prev.file}:${prev.symbol}`, to: id, tone: 'prod' });
+      }
+    }
+  });
+  layoutSwimlanes(cols, cols.map((_,i)=> i===0?'Source':(i===cols.length-1?'Destination':`Hop ${i}`)));
+  fitDag();
+  drawDag();
+  det.innerHTML = `<div class="card"><h4><span>Shortest Call Paths (${paths.length} found · ${j.hops} hops)</span></h4>` +
+    paths.map((p,idx) => `<div class="row"><span class="badge accent">#${idx+1}</span><span class="mono" style="flex:1;">${p.map(s=>`<button class="sym-btn" data-slice="${esc(s.file)}:${esc(s.symbol)}">${esc(s.symbol)}</button>`).join(' → ')}</span></div>`).join('') + `</div>`;
+}
+
+let dagHeaders = [];
+function layoutSwimlanes(cols, labels){
+  const activeCols = [];
+  cols.forEach((arr, idx) => { if(arr.length) activeCols.push({ arr, label: labels[idx] }); });
+  const boxW = 200, boxH = 54, gapX = 72, gapY = 18;
+  dagNodes = []; dagHeaders = [];
+  activeCols.forEach((col, cIdx) => {
+    const x = (cIdx - (activeCols.length - 1)/2) * (boxW + gapX);
+    const totalH = col.arr.length * boxH + (col.arr.length - 1) * gapY;
+    const startY = -totalH / 2;
+    dagHeaders.push({ x, y: startY - 28, label: col.label });
+    col.arr.forEach((item, rIdx) => {
+      dagNodes.push({ ...item, x, y: startY + rIdx*(boxH+gapY) + boxH/2, w: boxW, h: boxH });
+    });
+  });
+}
+
+function fitDag(){
+  const c = document.getElementById('dag-canvas');
+  const rect = c.parentElement.getBoundingClientRect();
+  if(!dagNodes.length || !rect.width) return;
+  let minX=1e9, maxX=-1e9, minY=1e9, maxY=-1e9;
+  for(const n of dagNodes){
+    minX=Math.min(minX,n.x-n.w/2); maxX=Math.max(maxX,n.x+n.w/2);
+    minY=Math.min(minY,n.y-n.h/2-40); maxY=Math.max(maxY,n.y+n.h/2);
+  }
+  const bw=Math.max(120,maxX-minX+80), bh=Math.max(120,maxY-minY+80);
+  const z = Math.max(0.35, Math.min(1.15, Math.min(rect.width/bw, rect.height/bh)));
+  dagCam = { x:-((minX+maxX)/2)*z, y:-((minY+maxY)/2)*z, z };
+}
+
+const TONE_COLOR = { target:'#60a5fa', high:'#fb7185', medium:'#fbbf24', safe:'#34d399', prod:'#60a5fa', test:'#64748b', hop2:'#a78bfa', hop3:'#c084fc', callee:'#22d3ee' };
+
+function drawDag(){
+  const c = document.getElementById('dag-canvas');
+  const rect = c.parentElement.getBoundingClientRect();
+  if(!rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  c.width = rect.width * dpr; c.height = rect.height * dpr;
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+  if(!dagNodes.length){
+    ctx.fillStyle = isLight() ? '#64748b' : '#5c6773';
+    ctx.font = '13px -apple-system,sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Run Blast Radius or Call Path above to render the interactive Swimlane DAG', rect.width/2, rect.height/2);
+    ctx.textAlign = 'left';
+    return;
+  }
+
+  const byId = new Map(dagNodes.map(n => [n.id, n]));
+  ctx.save();
+  ctx.translate(rect.width/2 + dagCam.x, rect.height/2 + dagCam.y);
+  ctx.scale(dagCam.z, dagCam.z);
+
+  // Swimlane column labels
+  ctx.font = '700 10px ui-monospace,monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = isLight() ? '#475569' : '#8b949e';
+  for(const h of dagHeaders) ctx.fillText(h.label.toUpperCase(), h.x, h.y);
+  ctx.textAlign = 'left';
+
+  // Smooth cubic Bezier edges left-to-right
+  for(const e of dagEdges){
+    const a = byId.get(e.from), b = byId.get(e.to);
+    if(!a || !b) continue;
+    const rel = !dagHoverId || dagHoverId===a.id || dagHoverId===b.id;
+    ctx.globalAlpha = rel ? 0.82 : 0.14;
+    const col = TONE_COLOR[e.tone] || '#60a5fa';
+    ctx.strokeStyle = col;
+    ctx.lineWidth = rel && dagHoverId ? 2.2 : 1.4;
+    const sx = a.x + a.w/2, sy = a.y, tx = b.x - b.w/2, ty = b.y;
+    const mid = (sx + tx) / 2;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.bezierCurveTo(mid, sy, mid, ty, tx, ty);
+    ctx.stroke();
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx-7, ty-3.8);
+    ctx.lineTo(tx-7, ty+3.8);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Swimlane nodes
+  for(const n of dagNodes){
+    const col = TONE_COLOR[n.tone] || '#60a5fa';
+    const hov = n.id === dagHoverId;
+    ctx.globalAlpha = 1;
+    const x = n.x - n.w/2, y = n.y - n.h/2;
+    roundRect(ctx, x, y, n.w, n.h, 8);
+    ctx.fillStyle = n.tone==='target' ? (isLight()?'#eff6ff':'#162338') : (isLight()?'#ffffff':'#151b26');
+    ctx.fill();
+    ctx.lineWidth = (n.tone==='target' || hov) ? 2.2 : 1.2;
+    ctx.strokeStyle = hov ? '#ffffff' : col;
+    ctx.stroke();
+
+    ctx.fillStyle = col;
+    roundRect(ctx, x+1, y+7, 3.5, n.h-14, 2);
+    ctx.fill();
+
+    ctx.font = '600 11.5px ui-monospace,monospace';
+    ctx.fillStyle = isLight() ? '#0f172a' : '#f1f5f9';
+    const title = n.title.length > 22 ? n.title.slice(0,21)+'…' : n.title;
+    ctx.fillText(title, x+12, y+22);
+
+    ctx.font = '10px ui-monospace,monospace';
+    ctx.fillStyle = isLight() ? '#475569' : '#8b949e';
+    const sub = n.sub.length > 26 ? '…' + n.sub.slice(-25) : n.sub;
+    ctx.fillText(sub, x+12, y+41);
+  }
+  ctx.restore();
+}
+
+function setupDagCanvas(){
+  const c = document.getElementById('dag-canvas');
+  const toWorld = (e) => {
+    const r = c.getBoundingClientRect();
+    return { wx:(e.clientX-r.left-r.width/2-dagCam.x)/dagCam.z, wy:(e.clientY-r.top-r.height/2-dagCam.y)/dagCam.z };
+  };
+  const hitTest = (wx,wy) => dagNodes.find(n => Math.abs(wx-n.x)<=n.w/2 && Math.abs(wy-n.y)<=n.h/2);
+
+  c.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = c.getBoundingClientRect();
+    const mx = e.clientX - r.left - r.width/2, my = e.clientY - r.top - r.height/2;
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    const nz = Math.max(0.3, Math.min(3, dagCam.z * factor));
+    dagCam.x = mx - (mx - dagCam.x) * (nz / dagCam.z);
+    dagCam.y = my - (my - dagCam.y) * (nz / dagCam.z);
+    dagCam.z = nz;
+    drawDag();
+  }, {passive:false});
+  c.addEventListener('mousedown', e => { dagDrag = {x:e.clientX, y:e.clientY, cx:dagCam.x, cy:dagCam.y, moved:false}; });
+  window.addEventListener('mousemove', e => {
+    if(state.view !== 'impact') return;
+    if(dagDrag){
+      const dx=e.clientX-dagDrag.x, dy=e.clientY-dagDrag.y;
+      if(Math.hypot(dx,dy)>3) dagDrag.moved=true;
+      dagCam.x=dagDrag.cx+dx; dagCam.y=dagDrag.cy+dy;
+      drawDag(); return;
+    }
+    const {wx,wy} = toWorld(e);
+    const h = hitTest(wx,wy);
+    const hid = h ? h.id : null;
+    if(hid !== dagHoverId){ dagHoverId = hid; c.style.cursor = hid ? 'pointer' : 'grab'; drawDag(); }
+  });
+  window.addEventListener('mouseup', e => {
+    if(!dagDrag) return;
+    const moved = dagDrag.moved;
+    dagDrag = null;
+    if(!moved && state.view === 'impact'){
+      const {wx,wy} = toWorld(e);
+      const h = hitTest(wx,wy);
+      if(h) viewSlice(h.spec, h.hl);
+    }
+  });
+  document.getElementById('imp-tab-blast').onclick = () => setImpMode('blast');
+  document.getElementById('imp-tab-path').onclick = () => setImpMode('path');
+  document.getElementById('impact-run').onclick = runImpact;
+  document.getElementById('path-run').onclick = runPath;
+  document.getElementById('dag-fit').onclick = () => { fitDag(); drawDag(); };
+  document.getElementById('impact-sym').onkeydown = e => { if(e.key==='Enter') runImpact(); };
+  document.getElementById('impact-task').onkeydown = e => { if(e.key==='Enter') runImpact(); };
+  document.getElementById('path-from').onkeydown = e => { if(e.key==='Enter') runPath(); };
+  document.getElementById('path-to').onkeydown = e => { if(e.key==='Enter') runPath(); };
+}
+
+/* ==================== VIEW 4: Live Git Diff Review & Code Health ==================== */
+function switchHealthTab(tab){
+  state.healthTab = tab;
+  document.querySelectorAll('[data-health-tab]').forEach(b=>b.classList.toggle('primary', b.getAttribute('data-health-tab')===tab));
+  document.getElementById('health-diff-bar').style.display = tab==='diff' ? 'flex' : 'none';
+  document.getElementById('health-dead-bar').style.display = tab==='dead' ? 'flex' : 'none';
+  document.getElementById('health-cycles-bar').style.display = tab==='cycles' ? 'flex' : 'none';
+  loadCurrentHealthTab();
+}
+
+function loadCurrentHealthTab(){
+  if(state.healthTab === 'diff') loadDiff();
+  else if(state.healthTab === 'dead') loadDead();
+  else loadCycles();
+}
+
+async function loadDiff(){
+  const body = document.getElementById('health-body');
+  if(STATIC_DATA){ body.innerHTML = '<div class="card">Live Git Diff Review requires running <code>ripgraph ui</code> locally.</div>'; return; }
+  const base = document.getElementById('diff-base').value.trim();
+  body.innerHTML = '<div class="muted">Analyzing git diff blast radius...</div>';
+  const r = await fetch('/api/diff?base=' + encodeURIComponent(base));
+  const j = await r.json();
+  if(j.error){ body.innerHTML = `<div class="card" style="color:var(--rose)">${esc(j.error)}</div>`; return; }
+  state.lastDiffTests = j.impacted_test_files || [];
+  const syms = j.changed_symbols || [];
+  let html = `<div class="card">
+    <h4><span>Git Diff Blast Radius (base: <code>${esc(j.base)}</code>)</span><span class="badge accent">${j.changed_files} files · ${syms.length} symbols · ${state.lastDiffTests.length} impacted test files</span></h4>
+    ${syms.map(s=>`<div class="row">
+      <span><button class="sym-btn" data-slice="${esc(s.file)}:${esc(s.symbol)}">${esc(s.file)}:${esc(s.symbol)}</button> <span class="muted">L${esc(s.lines)}</span></span>
+      <span style="display:flex;gap:6px;align-items:center;">
+        <span class="badge ${s.prod_callers>5?'high':(s.prod_callers>0?'medium':'safe')}">${s.prod_callers} prod callers</span>
+        <button class="btn sm" data-impact="${esc(s.file)}:${esc(s.symbol)}">Blast Radius</button>
+      </span>
+    </div>`).join('') || '<div class="muted">Working tree is clean (no changed AST symbols vs base). Try entering <code>HEAD~1</code> or <code>HEAD~3</code> above.</div>'}
+  </div>`;
+  if(state.lastDiffTests.length){
+    html += `<div class="card"><h4><span>Change-Aware Impacted Tests (${state.lastDiffTests.length} files)</span></h4>` +
+      state.lastDiffTests.map(tf=>`<div class="row"><button class="sym-btn" data-select-file="${esc(tf)}">${esc(tf)}</button><span class="badge">test</span></div>`).join('') + `</div>`;
+  }
+  body.innerHTML = html;
+}
+
+async function loadDead(){
+  const body = document.getElementById('health-body');
+  if(STATIC_DATA){ body.innerHTML = '<div class="card">Dead-code scan requires running <code>ripgraph ui</code> locally.</div>'; return; }
+  const inc = document.getElementById('dead-inc-exp').checked ? '1' : '0';
+  body.innerHTML = '<div class="muted">Auditing unreferenced and test-only symbols...</div>';
+  const r = await fetch('/api/dead?include_exported=' + inc);
+  const j = await r.json();
+  if(j.error){ body.innerHTML = `<div class="card" style="color:var(--rose)">${esc(j.error)}</div>`; return; }
+  const unused = j.unused || [], testOnly = j.test_only || [];
+  body.innerHTML = `
+    <div class="card">
+      <h4><span>Unreferenced Symbols (${unused.length})</span><span class="muted">Scanned ${j.scanned_symbols} symbols</span></h4>
+      ${unused.slice(0,80).map(item=>`<div class="row">
+        <button class="sym-btn" data-slice="${esc(item.symbol.file_path)}:${esc(item.symbol.qualified_name)}">${esc(item.symbol.file_path)}:${esc(item.symbol.qualified_name)}</button>
+        <span class="badge high">${esc(item.symbol.kind)} · L${item.symbol.start_line}-${item.symbol.end_line}</span>
+      </div>`).join('') || '<div class="muted" style="color:var(--green);">No unreferenced symbols found.</div>'}
+    </div>
+    <div class="card">
+      <h4><span>Test-Only Symbols (${testOnly.length})</span><span class="muted">Called only by tests — safe check before deleting</span></h4>
+      ${testOnly.slice(0,80).map(item=>`<div class="row">
+        <button class="sym-btn" data-slice="${esc(item.symbol.file_path)}:${esc(item.symbol.qualified_name)}">${esc(item.symbol.file_path)}:${esc(item.symbol.qualified_name)}</button>
+        <span class="muted mono">${esc((item.test_callers||[]).slice(0,3).join(', '))}</span>
+      </div>`).join('') || '<div class="muted">None found.</div>'}
+    </div>`;
+}
+
+async function loadCycles(){
+  const body = document.getElementById('health-body');
+  let cycles;
+  if(STATIC_DATA){
+    cycles = state.cycLevel==='module' ? (DATA.module_cycles||[]) : (DATA.file_cycles||[]);
+  } else {
+    body.innerHTML = '<div class="muted">Detecting circular dependencies...</div>';
+    const r = await fetch('/api/cycles?level=' + encodeURIComponent(state.cycLevel));
+    const j = await r.json();
+    cycles = j.cycles || [];
+  }
+  body.innerHTML = `<div class="card">
+    <h4><span>Circular Dependencies (${esc(state.cycLevel)} level)</span><span class="badge ${cycles.length?'high':'safe'}">${cycles.length} cycle(s)</span></h4>
+    ${cycles.map((c,i)=>`<div class="row">
+      <span class="badge high">#${i+1} (${c.length})</span>
+      <span style="flex:1;display:flex;flex-wrap:wrap;gap:5px;align-items:center;">${c.map(f=>`<button class="sym-btn" data-select-file="${esc(f)}">${esc(f)}</button>`).join('<span style="color:var(--rose);">↔</span>')}</span>
+    </div>`).join('') || '<div class="muted" style="color:var(--green);">Zero circular dependencies detected!</div>'}
+  </div>`;
+}
+
+/* ==================== Code Slicer Drawer ==================== */
+async function viewSlice(spec, hlLine){
+  switchDrawer('code');
+  const pane = document.getElementById('drawer-code');
+  const actions = document.getElementById('drawer-actions');
+  if(STATIC_DATA){
+    pane.innerHTML = `<div class="card">Static HTML export does not embed full repository source files.<br/><br/>Run locally:<br/><code class="mono">ripgraph slice ${esc(spec)}</code></div>`;
+    return;
+  }
+  pane.innerHTML = '<div class="muted">Loading source slice...</div>';
+  const r = await fetch('/api/slice?spec=' + encodeURIComponent(spec));
+  const j = await r.json();
+  const sl = (j.slices||[])[0];
+  if(!sl){
+    const un = (j.unresolved||[])[0];
+    const hint = un && un.did_you_mean && un.did_you_mean.length ? `<div style="margin-top:8px;">Did you mean:<div class="syms-wrap">${un.did_you_mean.map(d=>`<button class="sym-btn" data-slice="${esc(d.split(' ')[0])}">${esc(d)}</button>`).join('')}</div></div>` : '';
+    pane.innerHTML = `<div class="card">Could not resolve <code>${esc(spec)}</code>.${hint}</div>`;
+    return;
+  }
+  const title = sl.enclosing_symbol || sl.spec || '';
+  const linesRange = sl.lines || '';
+  const firstLine = parseInt(String(linesRange).split('-')[0], 10) || 1;
+  const rawCode = sl.content ?? sl.code ?? '';
+  const node = (DATA.nodes||[]).find(n => n.path === sl.path);
+  const lang = node ? node.lang : 'rust';
+
+  const vsUrl = DATA.abs_root ? `vscode://file/${encodeURI(DATA.abs_root + '/' + sl.path)}:${hlLine||firstLine}` : null;
+  actions.innerHTML = `
+    <button class="btn sm" data-impact="${esc(sl.path)}:${esc(title.split(' ')[0])}">Blast Radius</button>
+    <button class="btn sm" data-copy="ripgraph slice ${esc(spec)}">Copy CLI</button>
+    ${vsUrl?`<a class="btn sm" href="${esc(vsUrl)}" style="text-decoration:none;">VS Code</a>`:''}`;
+
+  const renderedLines = rawCode.split('\n').filter((l,i,arr)=>!(i===arr.length-1 && l==='')).map(row => {
+    const m = row.match(/^(\d+):\s?(.*)$/);
+    const lnNum = m ? parseInt(m[1], 10) : null;
+    const text = m ? m[2] : row;
+    const isHl = hlLine && lnNum === hlLine;
+    return `<div class="code-line${isHl?' hl':''}"><span class="ln">${lnNum??''}</span><span class="code-txt">${highlightLine(text, lang)}</span></div>`;
+  }).join('');
+
+  pane.innerHTML = `
+    <div class="code-hdr">
+      <div>
+        <div class="mono" style="font-weight:700;font-size:12px;">${esc(sl.path)}</div>
+        <div class="muted">${esc(title)} · L${esc(linesRange)}</div>
+      </div>
+    </div>
+    <div class="code-box">${renderedLines}</div>`;
+}
+
+/* ==================== Cmd/Ctrl+K Command Palette ==================== */
+let cmdItems = [], cmdSel = 0, cmdTimer = null;
+
+function openCmdPalette(){
+  const bg = document.getElementById('cmd-modal');
+  bg.classList.add('open');
+  const inp = document.getElementById('cmd-input');
+  inp.value = '';
+  inp.focus();
+  updateCmdResults('');
+}
+function closeCmdPalette(){ document.getElementById('cmd-modal').classList.remove('open'); }
+
+function updateCmdResults(q){
+  const ql = q.toLowerCase().trim();
+  const out = [];
+  for(const cl of (DATA.clusters||[])){
+    if(!ql || cl.name.toLowerCase().includes(ql)){
+      out.push({ type:'cluster', title:cl.name, sub:`${cl.files} files · Louvain cluster`, target:cl.name });
+    }
+    if(out.length >= 5) break;
+  }
+  for(const n of (DATA.nodes||[])){
+    if(!ql || n.path.toLowerCase().includes(ql)){
+      out.push({ type:'file', title:n.path.split('/').pop(), sub:n.path, target:n.path });
+    }
+    if(out.length >= 14) break;
+  }
+  for(const s of (DATA.top_symbols||[])){
+    if(!ql || s.name.toLowerCase().includes(ql) || s.file.toLowerCase().includes(ql)){
+      out.push({ type:'symbol', title:s.name, sub:`${s.file} (L${s.lines})`, target:`${s.file}:${s.name}` });
+    }
+    if(out.length >= 28) break;
+  }
+  cmdItems = out; cmdSel = 0;
+  document.getElementById('cmd-status').textContent = `${out.length} instant matches`;
+  renderCmdList();
+
+  // Live semantic/FTS5 search when user types >= 3 chars
+  clearTimeout(cmdTimer);
+  if(!STATIC_DATA && ql.length >= 3){
+    cmdTimer = setTimeout(async () => {
+      try {
+        const r = await fetch('/api/search?q=' + encodeURIComponent(q));
+        const j = await r.json();
+        const hits = (j.items || j.symbols || []).map(s => ({
+          type:'symbol', title: s.symbol || s.name,
+          sub: `${s.path || s.file} (L${s.lines||''}) · rel ${s.relevance??''}`,
+          target: `${s.path || s.file}:${s.symbol || s.name}`
+        }));
+        if(hits.length && document.getElementById('cmd-input').value.trim() === q.trim()){
+          cmdItems = [...hits, ...out.filter(o => o.type!=='symbol')].slice(0, 28);
+          cmdSel = 0;
+          document.getElementById('cmd-status').textContent = `${hits.length} live query hits`;
+          renderCmdList();
+        }
+      } catch(_){}
+    }, 180);
+  }
+}
+
+function renderCmdList(){
+  const list = document.getElementById('cmd-list');
+  list.innerHTML = cmdItems.map((it, idx) => `
+    <div class="modal-item${idx===cmdSel?' sel':''}" data-cmd-idx="${idx}">
+      <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;">
+        <div class="mono" style="font-weight:600;font-size:12px;">${esc(it.title)}</div>
+        <div class="muted">${esc(it.sub)}</div>
+      </div>
+      <span class="badge ${it.type==='cluster'?'purple':(it.type==='symbol'?'accent':'')}">${esc(it.type)}</span>
+    </div>`).join('') || '<div class="muted" style="padding:14px;">No matches.</div>';
+}
+
+function executeCmdItem(it, shiftKey){
+  if(!it) return;
+  closeCmdPalette();
+  if(it.type === 'cluster'){ drillIntoCluster(it.target); }
+  else if(it.type === 'file'){
+    const node = (DATA.nodes||[]).find(n => n.path === it.target);
+    if(node) selectFileNode(node, false);
+    viewSlice(it.target, null);
+  } else {
+    if(shiftKey) openImpact(it.target);
+    else viewSlice(it.target, null);
+  }
+}
+
+/* ==================== Helpers & Shell Wiring ==================== */
+function roundRect(ctx, x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.arcTo(x+w, y, x+w, y+h, r);
+  ctx.arcTo(x+w, y+h, x, y+h, r);
+  ctx.arcTo(x, y+h, x, y, r);
+  ctx.arcTo(x, y, x+w, y, r);
+  ctx.closePath();
+}
+
+function setupShell(){
+  document.getElementById('toggle-left').onclick = () => { document.getElementById('left-rail').classList.toggle('collapsed'); setTimeout(()=>{drawArch();drawDepGraph();drawDag();}, 200); };
+  document.getElementById('toggle-right').onclick = () => { document.getElementById('right-drawer').classList.toggle('collapsed'); setTimeout(()=>{drawArch();drawDepGraph();drawDag();}, 200); };
+  document.getElementById('theme-toggle').onclick = () => {
+    const next = isLight() ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', next);
+    drawArch(); drawDepGraph(); drawDag();
+  };
+  document.getElementById('rail-filter').oninput = renderRail;
+  document.getElementById('rail-mode-clusters').onclick = () => {
+    state.railMode = 'clusters';
+    document.getElementById('rail-mode-clusters').classList.add('active');
+    document.getElementById('rail-mode-modules').classList.remove('active');
+    renderRail();
+  };
+  document.getElementById('rail-mode-modules').onclick = () => {
+    state.railMode = 'modules';
+    document.getElementById('rail-mode-modules').classList.add('active');
+    document.getElementById('rail-mode-clusters').classList.remove('active');
+    renderRail();
+  };
+  document.getElementById('diff-run').onclick = loadDiff;
+  document.getElementById('diff-base').onkeydown = e => { if(e.key==='Enter') loadDiff(); };
+  document.getElementById('diff-copy-tests').onclick = () => {
+    if(!state.lastDiffTests.length){ toast('No impacted tests to copy'); return; }
+    const txt = state.lastDiffTests.join('\n');
+    navigator.clipboard?.writeText(txt).then(()=>toast(`Copied ${state.lastDiffTests.length} test path(s)`));
+  };
+  document.getElementById('dead-run').onclick = loadDead;
+  document.getElementById('dead-inc-exp').onchange = loadDead;
+
+  // Resizable right drawer
+  const resizer = document.getElementById('drawer-resizer');
+  const drawer = document.getElementById('right-drawer');
+  let resizing = false;
+  resizer.addEventListener('mousedown', () => { resizing = true; resizer.classList.add('dragging'); });
+  window.addEventListener('mousemove', e => {
+    if(!resizing) return;
+    const w = Math.max(280, Math.min(window.innerWidth * 0.65, window.innerWidth - e.clientX));
+    drawer.style.width = w + 'px';
+  });
+  window.addEventListener('mouseup', () => {
+    if(resizing){ resizing = false; resizer.classList.remove('dragging'); drawArch(); drawDepGraph(); drawDag(); }
+  });
+
+  // Command palette events
+  document.getElementById('cmd-open').onclick = openCmdPalette;
+  document.getElementById('cmd-modal').addEventListener('click', e => {
+    if(e.target.id === 'cmd-modal') { closeCmdPalette(); return; }
+    const itemEl = e.target.closest('[data-cmd-idx]');
+    if(itemEl) executeCmdItem(cmdItems[parseInt(itemEl.getAttribute('data-cmd-idx'),10)], e.shiftKey);
+  });
+  document.getElementById('cmd-input').addEventListener('input', e => updateCmdResults(e.target.value));
+  document.getElementById('cmd-input').addEventListener('keydown', e => {
+    if(e.key==='ArrowDown'){ e.preventDefault(); cmdSel = Math.min(cmdItems.length-1, cmdSel+1); renderCmdList(); }
+    else if(e.key==='ArrowUp'){ e.preventDefault(); cmdSel = Math.max(0, cmdSel-1); renderCmdList(); }
+    else if(e.key==='Enter'){ e.preventDefault(); executeCmdItem(cmdItems[cmdSel], e.shiftKey); }
+    else if(e.key==='Escape'){ closeCmdPalette(); }
+  });
+
+  // Global keyboard shortcuts
+  window.addEventListener('keydown', e => {
+    if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k'){ e.preventDefault(); openCmdPalette(); return; }
+    if(e.key === 'Escape'){ closeCmdPalette(); return; }
+    if(document.activeElement && ['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) return;
+    if(e.key.toLowerCase() === 'f'){
+      if(state.view==='arch'){ fitArch(); drawArch(); }
+      else if(state.view==='graph'){ fitDepGraph(true); drawDepGraph(); }
+      else if(state.view==='impact'){ fitDag(); drawDag(); }
+    }
+  });
+  window.addEventListener('resize', () => { drawArch(); drawDepGraph(); drawDag(); });
+}
+
+async function init(){
+  DATA = STATIC_DATA || await (await fetch('/api/overview')).json();
+  document.getElementById('repo-badge').textContent = `${DATA.repo} v${DATA.version}`;
+  document.getElementById('stats-badge').textContent = `${DATA.counts.files} files · ${DATA.counts.symbols} syms · ${DATA.counts.edges} edges`;
+  if(DATA.counts.file_cycles > 0){
+    const cb = document.getElementById('cycle-badge');
+    cb.style.display = 'inline-block';
+    cb.className = 'pill warn';
+    cb.textContent = `⚠ ${DATA.counts.file_cycles} cycle${DATA.counts.file_cycles>1?'s':''}`;
+  }
+  const lb = document.getElementById('laya-badge');
+  lb.textContent = DATA.laya_online ? 'Laya: ONLINE' : 'Laya: standalone';
+  if(DATA.laya_online) lb.classList.add('ok');
+
+  setupShell();
+  setupArchCanvas();
+  setupDepCanvas();
+  setupDagCanvas();
+  renderRail();
+  renderArchStrip();
+  layoutArch();
+  fitArch();
+  drawArch();
+  layoutDepGraph();
+  fitDepGraph(false);
+}
+init();
+</script>
+</body>
+</html>
