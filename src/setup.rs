@@ -15,19 +15,24 @@ const DOC_END: &str = "<!-- ripgraph:end -->";
 const AGENT_INSTRUCTIONS: &str = r#"<!-- ripgraph:start -->
 ## ripgraph — Local AST Code Graph
 
-Use `ripgraph` first for fast, token-budgeted code navigation instead of blind multi-file grepping:
+Use `ripgraph` first for structured code navigation, symbol reading, and blast-radius analysis instead of `cat`/`sed` or blind multi-file grepping:
 
-- **Explore / locate code:** `ripgraph query "<task or topic>" --budget 2500`
-- **Before changing any symbol (blast radius + risk triage):**
-  `ripgraph impact <SymbolName> --task "<planned change>" --budget 3500`
-- **Forward call pipeline:** `ripgraph impact <SymbolName> --direction callees`
-- **Batch-read exact symbols or line ranges:** `ripgraph slice path/to/file.rs:Sym1,Sym2 other.rs:10-40`
-- **Compact file outlines:** `ripgraph slice --outline file1.rs file2.rs`
-- **Diff blast radius before committing:** `ripgraph diff`
-- **Shortest call path between symbols:** `ripgraph path <FromSymbol> <ToSymbol>`
+### Building / Editing
+- **Read file structure before editing:** `ripgraph slice --outline file1.rs file2.rs`
+- **Read exact symbols or line ranges (replaces `cat`/`sed`):** `ripgraph slice path/to/file.rs:Sym1,Sym2 other.rs:10-40`
+- **Locate unfamiliar code by concept or symbol:** `ripgraph query "<task or topic>" --budget 2500`
 - **Architecture overview:** `ripgraph arch` (add `--semantic` if Laya is running)
 
-`ripgraph` auto-syncs dirty files on read. If Laya is running (`ripgraph laya status`), `--task` automatically adds `[HIGH]/[MEDIUM]/[SAFE]` risk triage.
+### Reviewing / Refactoring / Cross-File Safety
+- **Start every review with diff blast radius:** `ripgraph diff` (or `ripgraph diff --base HEAD~3`)
+- **Find every caller/user before changing or deleting a symbol:**
+  `ripgraph impact <SymbolName> --task "<planned change>" --budget 3500`
+- **Trace forward call pipeline:** `ripgraph impact <SymbolName> --direction callees`
+- **Shortest call chain between two symbols:** `ripgraph path <FromSymbol> <ToSymbol>`
+
+### Honest Boundary
+- Use `rg` / grep for exact arbitrary string literals, external dependencies outside the repo, or non-code config text.
+- `ripgraph` auto-detects the repo root from subfolders and auto-syncs dirty files on read. If Laya is running (`ripgraph laya status`), `--task` adds `[HIGH]/[MEDIUM]/[SAFE]` risk triage.
 <!-- ripgraph:end -->"#;
 
 fn upsert_marked_block(existing: &str, start: &str, end: &str, block: &str) -> String {
@@ -71,12 +76,7 @@ fn strip_marked_block(existing: &str, start: &str, end: &str) -> Option<String> 
 }
 
 fn git_hooks_dir(repo_root: &Path) -> Option<PathBuf> {
-    let dot_git = repo_root.join(".git");
-    if dot_git.is_dir() {
-        Some(dot_git.join("hooks"))
-    } else {
-        None
-    }
+    crate::git::resolve_git_common_dir(repo_root).map(|d| d.join("hooks"))
 }
 
 pub fn install_git_hooks(repo_root: &Path) -> Result<Vec<String>> {
@@ -150,10 +150,15 @@ pub fn git_hooks_status(repo_root: &Path) -> Vec<(String, bool)> {
         .collect()
 }
 
-fn install_claude_post_tool_hook(repo_root: &Path) -> Result<PathBuf> {
+fn install_claude_post_tool_hook(repo_root: &Path, local_only: bool) -> Result<PathBuf> {
     let dir = repo_root.join(".claude");
     fs::create_dir_all(&dir)?;
-    let path = dir.join("settings.local.json");
+    let filename = if local_only {
+        "settings.local.json"
+    } else {
+        "settings.json"
+    };
+    let path = dir.join(filename);
     let mut root: Value = if path.is_file() {
         serde_json::from_str(&fs::read_to_string(&path)?).unwrap_or_else(|_| json!({}))
     } else {
@@ -206,11 +211,21 @@ pub struct InstallReport {
 
 /// One-command agent & repo setup: injects idempotent `ripgraph` guidance into selected agent
 /// instruction files (`claude`, `codex`, `cursor`, `windsurf`, or `all`), configures `.git/info/exclude`,
-/// and optionally installs silent git hooks + Claude Code `PostToolUse` auto-sync hook.
+/// and optionally installs silent git hooks + Claude Code `PostToolUse` auto-sync hook
+/// (in committed `.claude/settings.json` by default so git worktrees inherit it).
 pub fn install_agent_setup(
     repo_root: &Path,
     agents: &[String],
     with_hooks: bool,
+) -> Result<InstallReport> {
+    install_agent_setup_with_options(repo_root, agents, with_hooks, false)
+}
+
+pub fn install_agent_setup_with_options(
+    repo_root: &Path,
+    agents: &[String],
+    with_hooks: bool,
+    local_claude_hooks: bool,
 ) -> Result<InstallReport> {
     let mut targets: Vec<PathBuf> = Vec::new();
     let mut want_claude = false;
@@ -286,14 +301,14 @@ pub fn install_agent_setup(
 
     let git_exclude_updated = store::ensure_git_info_exclude(repo_root).unwrap_or(false);
 
-    let git_hooks = if with_hooks && repo_root.join(".git").is_dir() {
+    let git_hooks = if with_hooks && crate::git::resolve_git_common_dir(repo_root).is_some() {
         install_git_hooks(repo_root)?
     } else {
         Vec::new()
     };
 
     let claude_hook = if with_hooks && want_claude {
-        let p = install_claude_post_tool_hook(repo_root)?;
+        let p = install_claude_post_tool_hook(repo_root, local_claude_hooks)?;
         Some(
             p.strip_prefix(repo_root)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -341,14 +356,22 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
         && (cur_head.is_none() || cur_head == stored_head)
         && dirty_count == 0;
 
-    let exclude_ok = if repo_root.join(".git").is_dir() {
-        let ex_path = repo_root.join(".git").join("info").join("exclude");
+    let exclude_ok = if let Some(common_git) = crate::git::resolve_git_common_dir(repo_root) {
+        let ex_path = common_git.join("info").join("exclude");
         fs::read_to_string(&ex_path)
             .map(|c| c.lines().any(|l| l.trim().contains(".ripgraph")))
             .unwrap_or(false)
     } else {
         true
     };
+
+    let claude_shared_hook = fs::read_to_string(repo_root.join(".claude").join("settings.json"))
+        .map(|c| c.contains("ripgraph sync"))
+        .unwrap_or(false);
+    let claude_local_hook =
+        fs::read_to_string(repo_root.join(".claude").join("settings.local.json"))
+            .map(|c| c.contains("ripgraph sync"))
+            .unwrap_or(false);
 
     let hooks = git_hooks_status(repo_root);
     let hooks_installed = hooks.iter().filter(|(_, ok)| *ok).count();
@@ -390,6 +413,9 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
     } else if is_git && hooks_installed == 0 {
         recs.push("Run `ripgraph hooks install` for silent automatic post-commit/merge/checkout sync.".to_string());
     }
+    if claude_local_hook && !claude_shared_hook {
+        recs.push("Claude PostToolUse hook is only in `.claude/settings.local.json` (not shared with git worktrees); run `ripgraph install --agent claude --hooks` to move it to `.claude/settings.json`.".to_string());
+    }
     if !laya_st.running {
         recs.push("Optional: run `ripgraph laya install && ripgraph laya start` to unlock local semantic risk triage & role labels.".to_string());
     }
@@ -419,6 +445,8 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
         },
         "agents": {
             "configured": configured_agents,
+            "claude_hook_shared": claude_shared_hook,
+            "claude_hook_local": claude_local_hook,
         },
         "laya": laya_st,
         "recommendations": recs,

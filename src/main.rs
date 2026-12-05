@@ -164,9 +164,12 @@ enum Commands {
         /// Comma-separated agent targets: claude, codex, cursor, windsurf, all
         #[arg(long, default_value = "claude,codex")]
         agent: Vec<String>,
-        /// Also install silent git hooks (post-commit/merge/checkout) + Claude Code PostToolUse hook
+        /// Also install silent git hooks (post-commit/merge/checkout) + Claude Code PostToolUse hook (.claude/settings.json)
         #[arg(long)]
         hooks: bool,
+        /// Write the Claude Code PostToolUse hook to gitignored `.claude/settings.local.json` instead of `.claude/settings.json`
+        #[arg(long)]
+        local_hooks: bool,
         /// Also configure & start local Laya semantic turbocharger
         #[arg(long)]
         with_laya: bool,
@@ -337,12 +340,13 @@ enum LayaCommand {
     },
 }
 
-fn resolve_repo_root(arg: Option<PathBuf>) -> Result<PathBuf> {
-    let raw = match arg {
-        Some(p) => p,
-        None => std::env::current_dir()?,
+fn resolve_repo_root(arg: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
+    let cwd = dunce_canonicalize(&std::env::current_dir()?);
+    let root = match arg {
+        Some(p) => dunce_canonicalize(&p),
+        None => ripgraph::discover_repo_root(&cwd),
     };
-    Ok(dunce_canonicalize(&raw))
+    Ok((root, cwd))
 }
 
 fn dunce_canonicalize(p: &PathBuf) -> PathBuf {
@@ -372,7 +376,7 @@ fn main() -> Result<()> {
             force,
             json,
         } => {
-            let root = resolve_repo_root(path.or(cli.repo))?;
+            let (root, _) = resolve_repo_root(path.or(cli.repo))?;
             let stats = ripgraph::index_repo(&root, commits, force)?;
             if json {
                 println!(
@@ -403,8 +407,12 @@ fn main() -> Result<()> {
             }
         }
         Commands::Sync { files, json } => {
-            let root = resolve_repo_root(cli.repo)?;
-            let stats = ripgraph::sync_files(&root, &files)?;
+            let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let norm_files: Vec<String> = files
+                .iter()
+                .map(|f| ripgraph::normalize_spec_from_cwd(&root, &cwd, f))
+                .collect();
+            let stats = ripgraph::sync_files(&root, &norm_files)?;
             if json {
                 println!(
                     "{}",
@@ -435,7 +443,7 @@ fn main() -> Result<()> {
             format,
             no_sync,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, _) = resolve_repo_root(cli.repo)?;
             let out = ripgraph::run_query(
                 &root,
                 &task,
@@ -459,10 +467,14 @@ fn main() -> Result<()> {
             include_tests,
             direction,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let norm_symbols: Vec<String> = symbols
+                .iter()
+                .map(|s| ripgraph::normalize_spec_from_cwd(&root, &cwd, s))
+                .collect();
             let out = ripgraph::run_multi_impact(
                 &root,
-                &symbols,
+                &norm_symbols,
                 task.as_deref(),
                 depth,
                 hub_cap,
@@ -482,11 +494,15 @@ fn main() -> Result<()> {
             no_sync,
             outline,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let norm_specs: Vec<String> = specs
+                .iter()
+                .map(|s| ripgraph::normalize_spec_from_cwd(&root, &cwd, s))
+                .collect();
             let out = if outline {
                 ripgraph::run_outline(
                     &root,
-                    &specs,
+                    &norm_specs,
                     budget,
                     OutputFormat::from_str(&format),
                     !no_sync,
@@ -494,7 +510,7 @@ fn main() -> Result<()> {
             } else {
                 ripgraph::run_slice(
                     &root,
-                    &specs,
+                    &norm_specs,
                     budget,
                     OutputFormat::from_str(&format),
                     !no_sync,
@@ -510,10 +526,11 @@ fn main() -> Result<()> {
             semantic,
             classifier,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let norm_focus = focus.map(|f| ripgraph::normalize_spec_from_cwd(&root, &cwd, &f));
             let out = ripgraph::run_map_with_options(
                 &root,
-                focus.as_deref(),
+                norm_focus.as_deref(),
                 budget,
                 OutputFormat::from_str(&format),
                 !no_sync,
@@ -523,7 +540,7 @@ fn main() -> Result<()> {
             print!("{}", out);
         }
         Commands::Stats { json } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, _) = resolve_repo_root(cli.repo)?;
             let val = ripgraph::collect_stats_json(&root)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
@@ -678,11 +695,17 @@ fn main() -> Result<()> {
         Commands::Install {
             agent,
             hooks,
+            local_hooks,
             with_laya,
             no_index,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
-            let report = ripgraph::setup::install_agent_setup(&root, &agent, hooks)?;
+            let (root, _) = resolve_repo_root(cli.repo)?;
+            let report = ripgraph::setup::install_agent_setup_with_options(
+                &root,
+                &agent,
+                hooks,
+                local_hooks,
+            )?;
             println!("ripgraph install complete for {}", root.display());
             if !report.updated_files.is_empty() {
                 println!("  agent docs   : {}", report.updated_files.join(", "));
@@ -716,7 +739,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Hooks { action } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, _) = resolve_repo_root(cli.repo)?;
             match action {
                 HooksCommand::Install => {
                     let hooks = ripgraph::setup::install_git_hooks(&root)?;
@@ -742,7 +765,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Watch { interval_ms } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, _) = resolve_repo_root(cli.repo)?;
             eprintln!(
                 "[ripgraph watch] Watching {} every {} ms (Ctrl+C to stop)...",
                 root.display(),
@@ -751,7 +774,7 @@ fn main() -> Result<()> {
             let _ = ripgraph::run_watch(&root, interval_ms, None)?;
         }
         Commands::Doctor { json } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, _) = resolve_repo_root(cli.repo)?;
             let report = ripgraph::setup::run_doctor(&root)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -831,7 +854,7 @@ fn main() -> Result<()> {
             format,
             no_sync,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, _) = resolve_repo_root(cli.repo)?;
             let out = ripgraph::run_diff(
                 &root,
                 base.as_deref(),
@@ -849,11 +872,13 @@ fn main() -> Result<()> {
             format,
             no_sync,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let norm_from = ripgraph::normalize_spec_from_cwd(&root, &cwd, &from);
+            let norm_to = ripgraph::normalize_spec_from_cwd(&root, &cwd, &to);
             let out = ripgraph::run_path(
                 &root,
-                &from,
-                &to,
+                &norm_from,
+                &norm_to,
                 max_hops,
                 OutputFormat::from_str(&format),
                 !no_sync,
@@ -868,10 +893,11 @@ fn main() -> Result<()> {
             format,
             no_sync,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let norm_focus = focus.map(|f| ripgraph::normalize_spec_from_cwd(&root, &cwd, &f));
             let out = ripgraph::run_arch(
                 &root,
-                focus.as_deref(),
+                norm_focus.as_deref(),
                 budget,
                 semantic,
                 ClassifierBackend::from_str(&classifier),
@@ -885,7 +911,7 @@ fn main() -> Result<()> {
             no_open,
             export,
         } => {
-            let root = resolve_repo_root(cli.repo)?;
+            let (root, _) = resolve_repo_root(cli.repo)?;
             if let Some(out_path) = export {
                 ripgraph::ui::export_ui_html(&root, &out_path)?;
                 println!(

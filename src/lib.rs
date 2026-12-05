@@ -42,6 +42,85 @@ fn file_mtime(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+fn clean_canonicalize(p: &Path) -> PathBuf {
+    match fs::canonicalize(p) {
+        Ok(canon) => {
+            let s = canon.to_string_lossy();
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(stripped)
+            } else {
+                canon
+            }
+        }
+        Err(_) => p.to_path_buf(),
+    }
+}
+
+/// Walk upward from `start_dir` to discover the nearest repository root containing either
+/// `.git` (directory or worktree file) or an existing `.ripgraph/index.db`.
+/// Prevents creating stray `.ripgraph/` folders when invoked from a subdirectory.
+pub fn discover_repo_root(start_dir: &Path) -> PathBuf {
+    let start = clean_canonicalize(start_dir);
+    for anc in start.ancestors() {
+        if anc.join(".git").exists() || anc.join(".ripgraph").join("index.db").is_file() {
+            return anc.to_path_buf();
+        }
+    }
+    start
+}
+
+/// Normalize a user-provided file path or `path:rhs` spec from `cwd` into a clean `repo_root`-relative
+/// path when invoked from a subdirectory (or with an absolute path inside `repo_root`).
+pub fn normalize_spec_from_cwd(repo_root: &Path, cwd: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let root = clean_canonicalize(repo_root);
+    let cur = clean_canonicalize(cwd);
+
+    // Split optional single `:` suffix (e.g. `file.rs:10-40`, `file.rs:Sym1,Sym2`) without splitting `::` or `C:\`
+    let (left, rhs_opt) = if let Some((l, r)) = CodeGraph::split_path_and_sym(trimmed) {
+        (l, Some(r))
+    } else {
+        (trimmed, None)
+    };
+
+    let rebuild = |rel_path: &Path| -> String {
+        let norm = rel_path.to_string_lossy().replace('\\', "/");
+        match rhs_opt {
+            Some(r) => format!("{}:{}", norm, r),
+            None => norm,
+        }
+    };
+
+    let left_path = Path::new(left);
+    if left_path.is_absolute() {
+        let canon_left = clean_canonicalize(left_path);
+        if let Ok(rel) = canon_left.strip_prefix(&root) {
+            return rebuild(rel);
+        }
+        return trimmed.to_string();
+    }
+
+    // If `cwd` is a subdirectory of `repo_root`, prefer an existing cwd-relative file
+    // whenever `repo_root.join(left)` does not exist (e.g. `cd crates/app && ripgraph slice src/lib.rs:foo`).
+    if cur != root && cur.starts_with(&root) {
+        let from_root = root.join(left_path);
+        if !from_root.exists() {
+            let from_cwd = cur.join(left_path);
+            if from_cwd.exists() {
+                let canon_cwd = clean_canonicalize(&from_cwd);
+                if let Ok(rel) = canon_cwd.strip_prefix(&root) {
+                    return rebuild(rel);
+                }
+            }
+        }
+    }
+
+    trimmed.to_string()
+}
+
 fn repo_display_name(repo_root: &Path) -> String {
     repo_root
         .file_name()
@@ -555,20 +634,29 @@ pub fn run_slice(
         }
     }
 
-    let (files, symbols) = if all_file_specs {
+    let (store, files, symbols) = if all_file_specs {
         let (store, files, fids) = ensure_files_fresh(repo_root, &file_paths, auto_sync)?;
         let symbols = store.symbols_for_file_ids(&fids)?;
-        (files, symbols)
+        (store, files, symbols)
     } else {
         let store = ensure_synced(repo_root, auto_sync)?;
         let files = store.all_files()?;
         let symbols = store.all_symbols()?;
-        (files, symbols)
+        (store, files, symbols)
     };
 
     let graph = CodeGraph::build(files, symbols, Vec::new());
-    let resolved = graph.resolve_slice_specs(specs);
-    Ok(packer::pack_slices(repo_root, &resolved, budget_tokens, format))
+    let (resolved, unresolved) =
+        graph.resolve_slice_specs_with_diagnostics(specs, Some(repo_root), |sym_name| {
+            store.find_symbols_by_name_ci(sym_name, 5).unwrap_or_default()
+        });
+    Ok(packer::pack_slices_with_unresolved(
+        repo_root,
+        &resolved,
+        &unresolved,
+        budget_tokens,
+        format,
+    ))
 }
 
 pub fn run_outline(
@@ -1100,7 +1188,10 @@ pub fn run_arch(
     // Cross-module dependency edges
     let mut mod_edges: HashMap<(String, String), usize> = HashMap::new();
     for e in &edges {
-        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Inherits) {
+        if !matches!(
+            e.kind,
+            EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+        ) {
             continue;
         }
         let (Some(sf), Some(df)) = (file_by_id.get(&e.src_file_id), file_by_id.get(&e.dst_file_id)) else {

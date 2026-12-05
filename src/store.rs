@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "7";
+const SCHEMA_VERSION: &str = "8";
 
 pub struct GraphStore {
     conn: Connection,
@@ -37,13 +37,13 @@ pub fn resolve_db_path(repo_root: &Path) -> PathBuf {
 }
 
 /// Silently ensure `.ripgraph/` is listed in `.git/info/exclude` (never dirtying `.gitignore`
-/// and keeping `git status` clean). Returns `Ok(true)` if `.git/info/exclude` was updated.
+/// and keeping `git status` clean, including inside git worktrees).
+/// Returns `Ok(true)` if `info/exclude` was updated.
 pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<bool> {
-    let dot_git = repo_root.join(".git");
-    if !dot_git.is_dir() {
+    let Some(common_git) = crate::git::resolve_git_common_dir(repo_root) else {
         return Ok(false);
-    }
-    let info_dir = dot_git.join("info");
+    };
+    let info_dir = common_git.join("info");
     fs::create_dir_all(&info_dir)?;
     let exclude_path = info_dir.join("exclude");
     let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
@@ -730,8 +730,50 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Run weighted SQLite FTS5 BM25 search across symbol names, file paths, signatures,
+    /// Case-insensitive lookup for symbols by short or qualified name across the whole repo
+    /// (used to emit actionable `did_you_mean` hints when `ripgraph slice wrong_file:sym` misses).
+    pub fn find_symbols_by_name_ci(&self, name_query: &str, limit: usize) -> Result<Vec<Symbol>> {
+        let norm = name_query.trim().replace("::", ".").to_ascii_lowercase();
+        let leaf = norm.rsplit('.').next().unwrap_or(&norm);
+        if leaf.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             WHERE lower(s.name) = ?1 OR lower(s.qualified_name) = ?2
+             ORDER BY s.is_test ASC, s.exported DESC, f.path ASC, s.start_line ASC
+             LIMIT ?3",
+        )?;
+        let q_colon = norm.replace('.', "::");
+        let rows = stmt.query_map(params![leaf, q_colon, limit as i64], |r| {
+            Ok(Symbol {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                file_path: r.get(2)?,
+                name: r.get(3)?,
+                qualified_name: r.get(4)?,
+                kind: SymbolKind::from_str(&r.get::<_, String>(5)?),
+                start_line: r.get::<_, i64>(6)? as usize,
+                end_line: r.get::<_, i64>(7)? as usize,
+                signature: r.get(8)?,
+                doc: r.get(9)?,
+                exported: r.get::<_, i64>(10)? != 0,
+                is_test: r.get::<_, i64>(11)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Run two-phase weighted SQLite FTS5 BM25 search across symbol names, file paths, signatures,
     /// doc comments, and symbol body snippets with built-in Porter stemming.
+    /// Phase 1 runs an `AND` query across multi-term queries (boosted 1.45x) so exact multi-concept
+    /// hits are never crowded out by `LIMIT` of a single common word; Phase 2 fills with `OR`.
     /// Returns `(symbol_id, positive_bm25_score)` sorted highest-relevance first.
     pub fn fts_search_symbols(&self, tokens: &[String], limit: usize) -> Result<Vec<(i64, f64)>> {
         let mut clean_terms: Vec<String> = Vec::new();
@@ -753,7 +795,6 @@ impl GraphStore {
             return Ok(Vec::new());
         }
 
-        let match_expr = clean_terms.join(" OR ");
         // Column weights: symbol_id=0, name=10.0, path=3.0, sig=4.5, doc=3.0, body=2.2
         let mut stmt = self.conn.prepare(
             "SELECT symbol_id, bm25(symbols_fts, 0.0, 10.0, 3.0, 4.5, 3.0, 2.2) AS rank
@@ -762,21 +803,45 @@ impl GraphStore {
              ORDER BY rank ASC
              LIMIT ?2",
         )?;
-        let rows = match stmt.query_map(params![match_expr, limit as i64], |r| {
+
+        let mut merged: HashMap<i64, f64> = HashMap::new();
+
+        // Phase 1: Conjunctive AND search for 2..=4 terms so multi-term matches always surface first
+        if clean_terms.len() >= 2 && clean_terms.len() <= 4 {
+            let and_expr = clean_terms.join(" AND ");
+            if let Ok(rows) = stmt.query_map(params![and_expr, (limit / 2).max(40) as i64], |r| {
+                let sid: i64 = r.get(0)?;
+                let rank: f64 = r.get(1)?;
+                Ok((sid, (-rank).max(0.01) * 1.45))
+            }) {
+                for r in rows.flatten() {
+                    merged.insert(r.0, r.1);
+                }
+            }
+        }
+
+        // Phase 2: Disjunctive OR backfill
+        let or_expr = clean_terms.join(" OR ");
+        if let Ok(rows) = stmt.query_map(params![or_expr, limit as i64], |r| {
             let sid: i64 = r.get(0)?;
             let rank: f64 = r.get(1)?;
             Ok((sid, (-rank).max(0.01)))
         }) {
-            Ok(it) => it,
-            Err(_) => return Ok(Vec::new()),
-        };
-
-        let mut out = Vec::new();
-        for r in rows {
-            if let Ok(pair) = r {
-                out.push(pair);
+            for (sid, sc) in rows.flatten() {
+                merged
+                    .entry(sid)
+                    .and_modify(|prev| {
+                        if sc > *prev {
+                            *prev = sc;
+                        }
+                    })
+                    .or_insert(sc);
             }
         }
+
+        let mut out: Vec<(i64, f64)> = merged.into_iter().collect();
+        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        out.truncate(limit);
         Ok(out)
     }
 }

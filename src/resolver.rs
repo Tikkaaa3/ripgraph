@@ -418,12 +418,90 @@ fn try_match_file(candidate_base: &str, path_to_id: &HashMap<String, i64>) -> Op
     None
 }
 
+/// Discover Rust crate names -> repo-relative `src` directories from root `Cargo.toml`
+/// and workspace subdirectories (`crates/*`, `packages/*`, `libs/*`, `apps/*`, and top-level dirs).
+/// Maps both raw package name (`my-crate`) and normalized Rust identifier (`my_crate`).
+fn load_rust_workspace_crates(repo_root: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let parse_cargo_toml = |cargo_path: &Path| -> Option<String> {
+        let raw = fs::read_to_string(cargo_path).ok()?;
+        let mut in_pkg = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_pkg = trimmed == "[package]";
+                continue;
+            }
+            if in_pkg {
+                if let Some(rest) = trimmed.strip_prefix("name") {
+                    let rest = rest.trim();
+                    if let Some(val) = rest.strip_prefix('=') {
+                        let name = val.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !name.is_empty() {
+                            return Some(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut register = |crate_dir: &Path, rel_src: String| {
+        let cargo_toml = crate_dir.join("Cargo.toml");
+        if let Some(name) = parse_cargo_toml(&cargo_toml) {
+            let ident = name.replace('-', "_");
+            map.entry(ident).or_insert_with(|| rel_src.clone());
+            map.entry(name).or_insert_with(|| rel_src.clone());
+        }
+        if let Some(dir_name) = crate_dir.file_name().and_then(|s| s.to_str()) {
+            let ident = dir_name.replace('-', "_");
+            map.entry(ident).or_insert(rel_src);
+        }
+    };
+
+    if repo_root.join("Cargo.toml").is_file() && repo_root.join("src").is_dir() {
+        register(repo_root, "src".to_string());
+    }
+
+    for parent in ["crates", "packages", "libs", "apps", "modules"] {
+        let dir_path = repo_root.join(parent);
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("Cargo.toml").is_file() && p.join("src").is_dir() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    register(&p, format!("{}/{}/src", parent, fname));
+                }
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(repo_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("Cargo.toml").is_file() && p.join("src").is_dir() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if !matches!(fname, "target" | ".git" | ".ripgraph") {
+                        register(&p, format!("{}/src", fname));
+                    }
+                }
+            }
+        }
+    }
+
+    map
+}
+
 fn resolve_module_to_file(
     src_file: &FileRecord,
     raw_module: &str,
     path_to_id: &HashMap<String, i64>,
     stem_to_ids: &HashMap<String, Vec<i64>>,
     tsconfig: &TsConfigPaths,
+    rust_crates: &HashMap<String, String>,
 ) -> Option<i64> {
     let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
     if raw.is_empty() {
@@ -484,10 +562,22 @@ fn resolve_module_to_file(
             if segments.is_empty() {
                 return None;
             }
-            // Locate crate root ("src" or parent of src_file containing src/)
+            // Locate crate root ("src", sibling `src` for `tests/`|`benches/`|`examples/`, or parent of `/src/`)
             let crate_src = if let Some(idx) = src_file.path.find("/src/") {
                 format!("{}/src", &src_file.path[..idx])
             } else if src_file.path.starts_with("src/") {
+                "src".to_string()
+            } else if let Some(idx) = src_file
+                .path
+                .find("/tests/")
+                .or_else(|| src_file.path.find("/benches/"))
+                .or_else(|| src_file.path.find("/examples/"))
+            {
+                format!("{}/src", &src_file.path[..idx])
+            } else if src_file.path.starts_with("tests/")
+                || src_file.path.starts_with("benches/")
+                || src_file.path.starts_with("examples/")
+            {
                 "src".to_string()
             } else {
                 src_dir.to_string()
@@ -511,9 +601,10 @@ fn resolve_module_to_file(
             match segments[0] {
                 "crate" => {
                     if segments.len() > 1 {
-                        return try_segments(&crate_src, &segments[1..]);
+                        return try_segments(&crate_src, &segments[1..])
+                            .or_else(|| try_match_file(&format!("{}/lib", crate_src), path_to_id));
                     }
-                    None
+                    try_match_file(&format!("{}/lib", crate_src), path_to_id)
                 }
                 "self" => {
                     if segments.len() > 1 {
@@ -533,7 +624,18 @@ fn resolve_module_to_file(
                     }
                     None
                 }
-                _ => {
+                first => {
+                    // Check known Cargo workspace crates first (`use other_crate::mod::Item;` or `use my_crate::Item;`)
+                    if let Some(ws_src) = rust_crates.get(first) {
+                        if segments.len() > 1 {
+                            if let Some(id) = try_segments(ws_src, &segments[1..]) {
+                                return Some(id);
+                            }
+                        }
+                        if let Some(id) = try_match_file(&format!("{}/lib", ws_src), path_to_id) {
+                            return Some(id);
+                        }
+                    }
                     // Could be sibling `mod foo;` or `use mycrate::foo::Bar;`
                     if let Some(id) = try_segments(src_dir, &segments) {
                         return Some(id);
@@ -629,6 +731,7 @@ pub fn resolve_all_edges(
 
     let tsconfig = load_tsconfig_paths(repo_root);
     let go_module_path = load_go_module_path(repo_root);
+    let rust_crates = load_rust_workspace_crates(repo_root);
     let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
 
     let mut file_by_id: HashMap<i64, &FileRecord> = HashMap::new();
@@ -717,10 +820,24 @@ pub fn resolve_all_edges(
         }
         let dst_file_id = if is_py_init && iname != "*" {
             resolve_py_submodule(src_file, raw_module, iname, &path_to_id).or_else(|| {
-                resolve_module_to_file(src_file, raw_module, &path_to_id, &stem_to_ids, &tsconfig)
+                resolve_module_to_file(
+                    src_file,
+                    raw_module,
+                    &path_to_id,
+                    &stem_to_ids,
+                    &tsconfig,
+                    &rust_crates,
+                )
             })
         } else {
-            resolve_module_to_file(src_file, raw_module, &path_to_id, &stem_to_ids, &tsconfig)
+            resolve_module_to_file(
+                src_file,
+                raw_module,
+                &path_to_id,
+                &stem_to_ids,
+                &tsconfig,
+                &rust_crates,
+            )
         };
         let Some(dst_file_id) = dst_file_id else {
             continue;
@@ -876,7 +993,14 @@ pub fn resolve_all_edges(
         };
 
         let Some(dst_file_id) = py_submod_fid.or_else(|| {
-            resolve_module_to_file(src_file, raw_module, &path_to_id, &stem_to_ids, &tsconfig)
+            resolve_module_to_file(
+                src_file,
+                raw_module,
+                &path_to_id,
+                &stem_to_ids,
+                &tsconfig,
+                &rust_crates,
+            )
         }) else {
             continue;
         };
@@ -1071,6 +1195,137 @@ pub fn resolve_all_edges(
         // Per-function scoped bindings first, falling back to module-level bindings in the same file
         let fn_local_binds = raw_bindings.get(&(*file_id, caller_qname.clone()));
         let mod_local_binds = raw_bindings.get(&(*file_id, "<module>".to_string()));
+
+        // Dedicated path for `@type` references (Rust struct literals, enum/variant patterns,
+        // type annotations, GPUI action handlers) -> resolve ONLY against type/const definitions
+        // and emit `EdgeKind::References` (never polluting function calls or unresolved_same_name!).
+        if receiver.as_deref() == Some("@type") {
+            let is_type_sym = |s: &&Symbol| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Struct
+                        | SymbolKind::Enum
+                        | SymbolKind::Trait
+                        | SymbolKind::Interface
+                        | SymbolKind::Class
+                        | SymbolKind::TypeAlias
+                        | SymbolKind::Constant
+                )
+            };
+            let mut type_hits: Vec<(&Symbol, f64, &'static str)> = Vec::new();
+            // 1. Explicit imported symbol binding
+            if let Some(binds) = file_imp_binds {
+                if let Some((dst_fid, orig_name)) = binds.get(callee_name) {
+                    let target_name = orig_name.as_deref().unwrap_or(callee_name);
+                    if let Some(list) = syms_by_file_name.get(&(*dst_fid, target_name.to_string())) {
+                        for dst in list.iter().filter(|s| is_type_sym(s)) {
+                            type_hits.push((*dst, 0.98, "imported_type_ref"));
+                        }
+                    }
+                }
+            }
+            // 2. Same-file type definition
+            if type_hits.is_empty() {
+                if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
+                    for dst in list.iter().filter(|s| is_type_sym(s)) {
+                        if Some(dst.id) != src_sym_id
+                            && !(*line >= dst.start_line && *line <= dst.end_line)
+                        {
+                            type_hits.push((*dst, 0.92, "same_file_type_ref"));
+                        }
+                    }
+                }
+            }
+            // 3. Imported file type definition (handles `use crate::foo::*;`)
+            if type_hits.is_empty() {
+                if let Some(imps) = file_imports {
+                    let mut hits: Vec<&Symbol> = Vec::new();
+                    for dst_fid in imps {
+                        if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.clone())) {
+                            hits.extend(list.iter().copied().filter(|s| is_type_sym(&s)));
+                        }
+                    }
+                    if !hits.is_empty() && hits.len() <= 3 {
+                        for dst in hits {
+                            type_hits.push((dst, 0.88, "imported_file_type_ref"));
+                        }
+                    }
+                }
+            }
+            // 4. Conservative global type match (unique or <=2 exported prod definitions)
+            if type_hits.is_empty() {
+                if let Some(all_hits) = syms_by_name.get(callee_name) {
+                    let prod_types: Vec<&Symbol> = all_hits
+                        .iter()
+                        .copied()
+                        .filter(|s| {
+                            is_type_sym(&s)
+                                && !s.is_test
+                                && !file_by_id
+                                    .get(&s.file_id)
+                                    .map(|f| f.is_test)
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    let exported_types: Vec<&Symbol> = prod_types
+                        .iter()
+                        .copied()
+                        .filter(|s| s.exported)
+                        .collect();
+                    let chosen = if prod_types.len() == 1 {
+                        prod_types
+                    } else if !exported_types.is_empty() && exported_types.len() <= 2 {
+                        exported_types
+                    } else {
+                        Vec::new()
+                    };
+                    for dst in chosen {
+                        if Some(dst.id) != src_sym_id
+                            && !(dst.file_id == *file_id
+                                && *line >= dst.start_line
+                                && *line <= dst.end_line)
+                        {
+                            type_hits.push((dst, 0.72, "global_type_ref"));
+                        }
+                    }
+                }
+            }
+            for (dst, weight, reason) in type_hits {
+                if Some(dst.id) == src_sym_id {
+                    continue;
+                }
+                edges.push(GraphEdge {
+                    src_file_id: *file_id,
+                    dst_file_id: dst.file_id,
+                    src_symbol_id: src_sym_id,
+                    dst_symbol_id: Some(dst.id),
+                    kind: EdgeKind::References,
+                    weight,
+                    line: Some(*line),
+                    detail: reason.to_string(),
+                });
+                if src_is_test {
+                    let dst_is_test = dst.is_test
+                        || file_by_id
+                            .get(&dst.file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false);
+                    if !dst_is_test {
+                        edges.push(GraphEdge {
+                            src_file_id: *file_id,
+                            dst_file_id: dst.file_id,
+                            src_symbol_id: src_sym_id,
+                            dst_symbol_id: Some(dst.id),
+                            kind: EdgeKind::TestOf,
+                            weight: 0.90,
+                            line: Some(*line),
+                            detail: "test_type_ref".to_string(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
 
         let mut resolved: Vec<(&Symbol, f64, &'static str)> = Vec::new();
 

@@ -149,23 +149,82 @@ pub fn extract_git_cochanges(repo_root: &Path, max_commits: usize) -> Vec<(Strin
     result
 }
 
+/// Resolve the `.git` directory for `repo_root`, supporting both normal repositories
+/// (`.git/` directory) and git worktrees (`.git` file containing `gitdir: <path>`).
+pub fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let line = raw.lines().next()?.trim();
+        let target = line.strip_prefix("gitdir:")?.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(target);
+        let resolved = if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
+        if resolved.is_dir() {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+/// Resolve the shared common git directory (where `info/exclude`, `hooks/`, and `refs/` live).
+/// For normal repos this equals `.git/`; for git worktrees this follows `<gitdir>/commondir`.
+pub fn resolve_git_common_dir(repo_root: &Path) -> Option<PathBuf> {
+    let git_dir = resolve_git_dir(repo_root)?;
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&commondir_file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let resolved = if p.is_absolute() {
+                    p
+                } else {
+                    git_dir.join(p)
+                };
+                if resolved.is_dir() {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    Some(git_dir)
+}
+
 /// Return current git HEAD commit hash without spawning `git` on the common `.git/HEAD` path (<0.2ms),
-/// falling back to `git rev-parse HEAD` for packed-refs or worktree edge cases.
+/// supporting git worktrees and falling back to `git rev-parse HEAD` for packed-refs edge cases.
 pub fn git_head(repo_root: &Path) -> Option<String> {
     let dot_git = repo_root.join(".git");
     if !dot_git.exists() {
         return None;
     }
-    // Fast native read of `.git/HEAD` -> `.git/refs/...`
-    if dot_git.is_dir() {
-        if let Ok(head_raw) = std::fs::read_to_string(dot_git.join("HEAD")) {
+    // Fast native read of `<git_dir>/HEAD` -> `<git_dir or common_dir>/refs/...`
+    if let Some(git_dir) = resolve_git_dir(repo_root) {
+        if let Ok(head_raw) = std::fs::read_to_string(git_dir.join("HEAD")) {
             let head = head_raw.trim();
             if let Some(ref_rel) = head.strip_prefix("ref: ") {
-                let ref_path = dot_git.join(ref_rel.trim());
-                if let Ok(sha_raw) = std::fs::read_to_string(ref_path) {
-                    let sha = sha_raw.trim();
-                    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Some(sha.to_string());
+                let ref_rel = ref_rel.trim();
+                let candidates = [
+                    git_dir.join(ref_rel),
+                    resolve_git_common_dir(repo_root)
+                        .unwrap_or_else(|| git_dir.clone())
+                        .join(ref_rel),
+                ];
+                for ref_path in candidates {
+                    if let Ok(sha_raw) = std::fs::read_to_string(ref_path) {
+                        let sha = sha_raw.trim();
+                        if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Some(sha.to_string());
+                        }
                     }
                 }
             } else if head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {

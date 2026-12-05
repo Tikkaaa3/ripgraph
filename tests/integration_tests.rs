@@ -3086,8 +3086,18 @@ fn v010_batch1_hygiene_global_storage_hooks_install_watch_and_doctor() {
     assert!(tmp.path().join(".cursor/rules/ripgraph.mdc").is_file());
     assert!(tmp.path().join(".windsurfrules").is_file());
     let claude_settings =
-        std::fs::read_to_string(tmp.path().join(".claude/settings.local.json")).unwrap();
+        std::fs::read_to_string(tmp.path().join(".claude/settings.json")).unwrap();
     assert!(claude_settings.contains("PostToolUse") && claude_settings.contains("ripgraph sync"));
+    // Opt-in local-only hook writes `.claude/settings.local.json`
+    let rep_local = ripgraph::setup::install_agent_setup_with_options(
+        tmp.path(),
+        &["claude".to_string()],
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(rep_local.claude_hook.as_deref(), Some(".claude/settings.local.json"));
+    assert!(tmp.path().join(".claude/settings.local.json").is_file());
 
     // Idempotent re-run must not duplicate the block
     let _ = ripgraph::setup::install_agent_setup(tmp.path(), &["claude".to_string()], true).unwrap();
@@ -3441,5 +3451,313 @@ fn v0101_security_hardening_xss_host_check_git_arg_injection_and_filename_saniti
     assert_eq!(
         ripgraph::laya::sanitize_download_filename("https://x.test/a..b.zip", "fallback.zip"),
         "fallback.zip"
+    );
+}
+
+#[test]
+fn v0110_batch_a_subfolders_worktrees_slice_hints_and_honest_query() {
+    let tmp = TempDir::new().unwrap();
+    // Simulate a git worktree: main common git dir + worktree `.git` file pointing to gitdir with `commondir`
+    let main_git = tmp.path().join("main-git");
+    let wt_gitdir = main_git.join("worktrees").join("wt1");
+    let wt_root = tmp.path().join("wt1");
+    fs::create_dir_all(main_git.join("refs").join("heads")).unwrap();
+    fs::create_dir_all(&wt_gitdir).unwrap();
+    fs::create_dir_all(wt_root.join("crates").join("app").join("src")).unwrap();
+
+    let fake_sha = "0123456789abcdef0123456789abcdef01234567";
+    fs::write(main_git.join("refs/heads/feature"), format!("{}\n", fake_sha)).unwrap();
+    fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+    fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        wt_root.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+
+    fs::write(
+        wt_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("crates/app/src/held.rs"),
+        "pub fn card_of(id: u64) -> u64 { id + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_root.join("crates/app/src/other.rs"),
+        "pub fn unrelated_helper() -> bool { true }\n",
+    )
+    .unwrap();
+
+    // 1. Subfolder discovery walks up to the worktree root (never creating a stray `.ripgraph/` in subfolder)
+    let sub = wt_root.join("crates").join("app");
+    let discovered = ripgraph::discover_repo_root(&sub);
+    assert_eq!(
+        discovered.canonicalize().unwrap(),
+        wt_root.canonicalize().unwrap()
+    );
+    let norm_spec = ripgraph::normalize_spec_from_cwd(&wt_root, &sub, "src/held.rs:card_of");
+    assert_eq!(norm_spec, "crates/app/src/held.rs:card_of");
+
+    // 2. Worktree git support: `git_head`, `ensure_git_info_exclude`, `install_git_hooks`, and `run_doctor`
+    assert_eq!(
+        ripgraph::git::git_head(&wt_root).as_deref(),
+        Some(fake_sha)
+    );
+    ripgraph::index_repo(&wt_root, 10, true).unwrap();
+    assert!(!sub.join(".ripgraph").exists());
+    let exclude = fs::read_to_string(main_git.join("info/exclude")).unwrap();
+    assert!(exclude.contains(".ripgraph/"));
+    let hooks = ripgraph::setup::install_git_hooks(&wt_root).unwrap();
+    assert_eq!(hooks.len(), 3);
+    let doc = ripgraph::setup::run_doctor(&wt_root).unwrap();
+    assert_eq!(doc["git"]["info_exclude_clean"], true);
+    assert_eq!(doc["git"]["hooks_installed"], 3);
+
+    // 3. `slice` emits `did_you_mean` when asking for a symbol in the wrong file + slices bare Cargo.toml
+    let sl = ripgraph::run_slice(
+        &wt_root,
+        &[
+            "crates/app/src/other.rs:card_of".to_string(),
+            "Cargo.toml".to_string(),
+        ],
+        2000,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        sl.contains("<unresolved_slice") && sl.contains("crates/app/src/held.rs:card_of"),
+        "expected did_you_mean pointing to held.rs:card_of, got:\n{}",
+        sl
+    );
+    assert!(
+        sl.contains("members = [\"crates/app\"]"),
+        "expected bare Cargo.toml slice to succeed, got:\n{}",
+        sl
+    );
+
+    // 4. Honest `query` on 0 matches: NEVER dumps unrelated PageRank hubs
+    let q_miss = ripgraph::run_query(
+        &wt_root,
+        "zzzznonexistent_quantum_flux_symbol",
+        2000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q_miss.contains("confidence=\"none\"") && !q_miss.contains("<symbol "),
+        "expected honest empty query with confidence=none and zero hallucinated symbols, got:\n{}",
+        q_miss
+    );
+}
+
+#[test]
+fn v0110_batch_b_rust_type_action_refs_workspace_tests_and_scripts() {
+    let tmp = TempDir::new().unwrap();
+
+    // Cargo workspace with two crates + integration test in `crates/core/tests/`
+    write_test_file(
+        &tmp,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"noteapp-core\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/ui/Cargo.toml",
+        "[package]\nname = \"noteapp-ui\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/src/undo.rs",
+        r#"
+pub enum TreeUndo {
+    Delete { id: u64 },
+    Rename { old: String, new: String },
+}
+
+pub fn test_only_helper(x: i32) -> i32 {
+    x * 2
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/src/actions.rs",
+        r#"
+gpui::actions!(noteapp, [OpenNote, CloseTab]);
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/ui/src/workspace.rs",
+        r#"
+use noteapp_core::undo::TreeUndo;
+use noteapp_core::actions::OpenNote;
+
+pub fn record_delete(id: u64) -> TreeUndo {
+    TreeUndo::Delete { id }
+}
+
+pub fn handle_open_note(_action: &OpenNote) -> bool {
+    true
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/tests/undo_integration.rs",
+        r#"
+use noteapp_core::undo::test_only_helper;
+
+#[test]
+fn verifies_helper() {
+    assert_eq!(test_only_helper(21), 42);
+}
+"#,
+    );
+    // PowerShell gate, Bash script, and SQL migration
+    write_test_file(
+        &tmp,
+        "scripts/gate.ps1",
+        r#"
+# Run release gate checks
+function Invoke-ReleaseGate {
+    param([string]$Target)
+    Test-ArtifactHash $Target
+}
+
+function Test-ArtifactHash {
+    param([string]$Target)
+    Write-Output $Target
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "scripts/deploy.sh",
+        r#"
+# Build release bundle
+build_bundle() {
+    echo "building"
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "migrations/001_notes.sql",
+        r#"
+-- Core notes table
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL
+);
+
+CREATE INDEX idx_notes_title ON notes(title);
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // 1. `impact TreeUndo` finds `crates/ui/src/workspace.rs::record_delete` across workspace crates!
+    let imp_undo = ripgraph::run_impact(
+        tmp.path(),
+        "TreeUndo",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_undo.contains("crates/ui/src/workspace.rs") && imp_undo.contains("record_delete"),
+        "expected impact TreeUndo to find cross-crate user record_delete, got:\n{}",
+        imp_undo
+    );
+
+    // 2. `impact OpenNote` finds GPUI `actions!` definition AND `handle_open_note` consumer!
+    let imp_action = ripgraph::run_impact(
+        tmp.path(),
+        "OpenNote",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_action.contains("crates/core/src/actions.rs")
+            && imp_action.contains("crates/ui/src/workspace.rs")
+            && imp_action.contains("handle_open_note"),
+        "expected impact OpenNote to find actions! def and handle_open_note usage, got:\n{}",
+        imp_action
+    );
+
+    // 3. `impact test_only_helper` resolves `tests/undo_integration.rs` -> `src/undo.rs` and flags `test_only="true"`!
+    let imp_test_only = ripgraph::run_impact(
+        tmp.path(),
+        "test_only_helper",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_test_only.contains("prod_hop1=\"0\"")
+            && imp_test_only.contains("test_hop1=\"1\"")
+            && imp_test_only.contains("test_only=\"true\"")
+            && imp_test_only.contains("undo_integration.rs"),
+        "expected test-only caller from crates/core/tests/undo_integration.rs, got:\n{}",
+        imp_test_only
+    );
+
+    // 4. `.ps1`, `.sh`, and `.sql` files are indexed and work with `slice --outline`, `impact`, and `query`!
+    let outl = ripgraph::run_outline(
+        tmp.path(),
+        &[
+            "scripts/gate.ps1".to_string(),
+            "scripts/deploy.sh".to_string(),
+            "migrations/001_notes.sql".to_string(),
+        ],
+        2000,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(outl.contains("Invoke-ReleaseGate"), "missing PowerShell fn:\n{}", outl);
+    assert!(outl.contains("build_bundle"), "missing Shell fn:\n{}", outl);
+    assert!(outl.contains("notes") && outl.contains("idx_notes_title"), "missing SQL objects:\n{}", outl);
+
+    let imp_ps = ripgraph::run_impact(
+        tmp.path(),
+        "Test-ArtifactHash",
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_ps.contains("Invoke-ReleaseGate"),
+        "expected PowerShell caller Invoke-ReleaseGate, got:\n{}",
+        imp_ps
     );
 }

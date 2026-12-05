@@ -41,6 +41,13 @@ pub struct ResolvedSlice {
     pub enclosing_symbol: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UnresolvedSliceSpec {
+    pub spec: String,
+    pub reason: String,
+    pub suggestions: Vec<String>,
+}
+
 pub struct CodeGraph {
     pub files: HashMap<i64, FileRecord>,
     pub symbols: HashMap<i64, Symbol>,
@@ -145,6 +152,7 @@ impl CodeGraph {
             }
             let w = match e.kind {
                 EdgeKind::Calls => e.weight * 1.2,
+                EdgeKind::References => e.weight * 1.05,
                 EdgeKind::Imports => e.weight * 1.0,
                 EdgeKind::Inherits => e.weight * 1.1,
                 EdgeKind::RouteLink => e.weight * 0.9,
@@ -289,7 +297,11 @@ impl CodeGraph {
         let asks_docs = task_lower.contains("readme")
             || task_lower.contains("doc")
             || task_lower.contains("guide")
-            || task_lower.contains("architecture");
+            || task_lower.contains("architecture")
+            || task_lower.contains("skill")
+            || task_lower.contains("rule")
+            || task_lower.contains("migration")
+            || task_lower.contains("script");
 
         let mut sym_scores: HashMap<i64, f64> = HashMap::new();
         let mut sym_reasons: HashMap<i64, String> = HashMap::new();
@@ -419,7 +431,15 @@ impl CodeGraph {
             // Fuse SQLite FTS5 BM25 (Porter-stemmed metadata + symbol body search)
             let fts_val = fts_norm.get(&s.id).copied().unwrap_or(0.0);
             if fts_val > 0.0 {
-                score += 36.0 * fts_val;
+                // When the query has multiple domain tokens and this symbol matched ZERO tokens
+                // in its name/path/signature/doc (body-only FTS coincidence), dampen weak hits
+                // so multi-term symbol matches decisively win over incidental body mentions.
+                let fts_weight = if tokens.len() >= 2 && matched_terms == 0 && fts_val < 0.70 {
+                    18.0
+                } else {
+                    36.0
+                };
+                score += fts_weight * fts_val;
             }
 
             if score > 0.0 {
@@ -514,26 +534,15 @@ impl CodeGraph {
 
         // 2. Personalized PageRank as a MULTIPLICATIVE tie-breaker (never lets unrelated hubs like
         //    `Failure::new` jump ahead of actual query matches!).
-        let pr = if file_seeds.is_empty() {
-            self.file_pagerank(None, 0.85, 20)
-        } else {
-            self.file_pagerank(Some(&file_seeds), 0.85, 20)
-        };
-
+        //    When `file_seeds` is empty (ZERO lexical or FTS5 matches), DO NOT hallucinate unrelated
+        //    PageRank hub files — return empty candidates so the caller gets an honest "no matches"
+        //    diagnostic instead of misleading unrelated code.
         if file_seeds.is_empty() {
-            for (&fid, &pr_score) in &pr {
-                if pr_score < 0.05 {
-                    continue;
-                }
-                if let Some(sids) = self.symbols_by_file.get(&fid) {
-                    for &sid in sids.iter().take(4) {
-                        let s = &self.symbols[&sid];
-                        sym_scores.insert(sid, pr_score * if s.exported { 1.2 } else { 0.7 });
-                        sym_reasons.insert(sid, "pagerank_hub".to_string());
-                    }
-                }
-            }
-        } else {
+            return (Vec::new(), Vec::new(), false);
+        }
+
+        let pr = self.file_pagerank(Some(&file_seeds), 0.85, 20);
+        {
             for (&sid, sc) in sym_scores.iter_mut() {
                 if let Some(s) = self.symbols.get(&sid) {
                     let pr_val = pr.get(&s.file_id).copied().unwrap_or(0.0);
@@ -945,7 +954,7 @@ impl CodeGraph {
     /// Split a `path:symbol` spec at the first single `:` (never splitting inside `::` and
     /// skipping Windows drive prefixes like `C:\...`), so `tsdb/compact.go:LeveledCompactor::Plan`
     /// cleanly splits into `("tsdb/compact.go", "LeveledCompactor::Plan")`.
-    fn split_path_and_sym(q: &str) -> Option<(&str, &str)> {
+    pub fn split_path_and_sym(q: &str) -> Option<(&str, &str)> {
         let bytes = q.as_bytes();
         for i in 0..bytes.len() {
             if bytes[i] == b':' {
@@ -1079,7 +1088,7 @@ impl CodeGraph {
                 total_in_deg = in_edges.len();
                 for &eidx in in_edges {
                     let e = &self.edges[eidx];
-                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
                         continue;
                     }
                     let src_is_test = e
@@ -1104,7 +1113,10 @@ impl CodeGraph {
                     v.iter()
                         .filter(|&&eidx| {
                             let e = &self.edges[eidx];
-                            matches!(e.kind, EdgeKind::Imports | EdgeKind::Calls | EdgeKind::Inherits)
+                            matches!(
+                                e.kind,
+                                EdgeKind::Imports | EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                            )
                                 && !self
                                     .files
                                     .get(&e.src_file_id)
@@ -1292,7 +1304,11 @@ impl CodeGraph {
 
                 if !matches!(
                     e.kind,
-                    EdgeKind::Calls | EdgeKind::Inherits | EdgeKind::Imports | EdgeKind::DocMentions
+                    EdgeKind::Calls
+                        | EdgeKind::References
+                        | EdgeKind::Inherits
+                        | EdgeKind::Imports
+                        | EdgeKind::DocMentions
                 ) {
                     continue;
                 }
@@ -1306,8 +1322,10 @@ impl CodeGraph {
                     continue;
                 }
 
-                let count_as_direct_consumer = matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits)
-                    || (is_type_or_const && e.kind == EdgeKind::Imports);
+                let count_as_direct_consumer = matches!(
+                    e.kind,
+                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                ) || (is_type_or_const && e.kind == EdgeKind::Imports);
                 if count_as_direct_consumer {
                     let (qname, def_lines) = match &src_sym {
                         Some(s) => (s.qualified_name.clone(), Some((s.start_line, s.end_line))),
@@ -1414,11 +1432,12 @@ impl CodeGraph {
         let edge_kind_priority = |k: EdgeKind| -> u8 {
             match k {
                 EdgeKind::Calls => 0,
-                EdgeKind::Inherits => 1,
-                EdgeKind::Imports => 2,
-                EdgeKind::RouteLink => 3,
-                EdgeKind::DocMentions => 4,
-                _ => 5,
+                EdgeKind::References => 1,
+                EdgeKind::Inherits => 2,
+                EdgeKind::Imports => 3,
+                EdgeKind::RouteLink => 4,
+                EdgeKind::DocMentions => 5,
+                _ => 6,
             }
         };
         hop1_callers.sort_by(|a, b| {
@@ -1440,8 +1459,21 @@ impl CodeGraph {
             .iter()
             .filter(|c| {
                 !is_caller_test(c)
-                    && (matches!(c.edge_kind, EdgeKind::Calls | EdgeKind::Inherits)
-                        || (is_type_or_const && c.edge_kind == EdgeKind::Imports))
+                    && (matches!(
+                        c.edge_kind,
+                        EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                    ) || (is_type_or_const && c.edge_kind == EdgeKind::Imports))
+            })
+            .count();
+
+        let test_hop1_count = hop1_callers
+            .iter()
+            .filter(|c| {
+                is_caller_test(c)
+                    && (matches!(
+                        c.edge_kind,
+                        EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                    ) || (is_type_or_const && c.edge_kind == EdgeKind::Imports))
             })
             .count();
 
@@ -1518,6 +1550,9 @@ impl CodeGraph {
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
         if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
             for (fid, _caller, recv, line) in raw_list {
+                if recv.as_deref() == Some("@type") {
+                    continue;
+                }
                 if resolved_call_sites.contains(&(*fid, *line)) {
                     continue;
                 }
@@ -1605,7 +1640,7 @@ impl CodeGraph {
                     .copied()
                     .filter(|&eidx| {
                         let e = &self.edges[eidx];
-                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
                             return false;
                         }
                         let Some(h2_sid) = e.src_symbol_id else {
@@ -1703,7 +1738,7 @@ impl CodeGraph {
                     .copied()
                     .filter(|&eidx| {
                         let e = &self.edges[eidx];
-                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
                             return false;
                         }
                         let Some(h3_sid) = e.src_symbol_id else {
@@ -1911,7 +1946,7 @@ impl CodeGraph {
                     let mut cands: Vec<(f64, usize, &Symbol)> = Vec::new();
                     for &eidx in out_edges {
                         let e = &self.edges[eidx];
-                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
                             continue;
                         }
                         let Some(dst_sid) = e.dst_symbol_id else {
@@ -1999,6 +2034,7 @@ impl CodeGraph {
             other_matches,
             hop1_callers,
             prod_hop1_count,
+            test_hop1_count,
             hop1_truncated: 0,
             all_hop1_files,
             hop2_callers,
@@ -2015,7 +2051,24 @@ impl CodeGraph {
 
     /// Resolve a batch of slice targets (`path:start-end`, `path:line` -> enclosing function, or `SymbolName`).
     pub fn resolve_slice_specs(&self, specs: &[String]) -> Vec<ResolvedSlice> {
+        let (resolved, _) = self.resolve_slice_specs_with_diagnostics(specs, None, |_| Vec::new());
+        resolved
+    }
+
+    /// Resolve a batch of slice targets while also returning actionable `UnresolvedSliceSpec`
+    /// diagnostics (`did_you_mean` hints when a symbol lives in another file, or closest file paths)
+    /// and supporting bare-file slicing for any existing repo file (e.g. `Cargo.toml`, scripts).
+    pub fn resolve_slice_specs_with_diagnostics<F>(
+        &self,
+        specs: &[String],
+        repo_root: Option<&std::path::Path>,
+        mut global_symbol_lookup: F,
+    ) -> (Vec<ResolvedSlice>, Vec<UnresolvedSliceSpec>)
+    where
+        F: FnMut(&str) -> Vec<Symbol>,
+    {
         let mut out = Vec::new();
+        let mut unresolved = Vec::new();
         for raw in specs {
             let spec = raw.trim();
             if spec.is_empty() {
@@ -2023,17 +2076,20 @@ impl CodeGraph {
             }
             // Check `path:start-end` or `path:line`
             if let Some((left, right)) = spec.rsplit_once(':') {
-                let norm_path = left.replace('\\', "/");
+                let norm_path = left.replace('\\', "/").trim_start_matches("./").to_string();
                 let r_clean = right.trim_start_matches('L').trim_start_matches('l');
                 if let Some((a_s, b_s)) = r_clean.split_once('-') {
                     let b_clean = b_s.trim_start_matches('L').trim_start_matches('l');
                     if let (Ok(a), Ok(b)) = (a_s.parse::<usize>(), b_clean.parse::<usize>()) {
+                        let resolved_path = self
+                            .resolve_indexed_file_path(&norm_path)
+                            .unwrap_or_else(|| norm_path.clone());
                         let start = a.max(1);
                         let end = b.max(start);
-                        let enc = self.find_overlapping_symbols_label(&norm_path, start, end);
+                        let enc = self.find_overlapping_symbols_label(&resolved_path, start, end);
                         out.push(ResolvedSlice {
                             label: spec.to_string(),
-                            file_path: norm_path,
+                            file_path: resolved_path,
                             start_line: start,
                             end_line: end,
                             enclosing_symbol: enc,
@@ -2041,7 +2097,10 @@ impl CodeGraph {
                         continue;
                     }
                 } else if let Ok(line_no) = r_clean.parse::<usize>() {
-                    if let Some(enc) = self.find_enclosing_symbol(&norm_path, line_no) {
+                    let resolved_path = self
+                        .resolve_indexed_file_path(&norm_path)
+                        .unwrap_or_else(|| norm_path.clone());
+                    if let Some(enc) = self.find_enclosing_symbol(&resolved_path, line_no) {
                         out.push(ResolvedSlice {
                             label: spec.to_string(),
                             file_path: enc.file_path.clone(),
@@ -2055,7 +2114,7 @@ impl CodeGraph {
                     } else {
                         out.push(ResolvedSlice {
                             label: spec.to_string(),
-                            file_path: norm_path,
+                            file_path: resolved_path,
                             start_line: line_no.saturating_sub(10).max(1),
                             end_line: line_no + 15,
                             enclosing_symbol: None,
@@ -2066,7 +2125,7 @@ impl CodeGraph {
             }
 
             // Otherwise treat as a symbol query (`Type::method`, `ApiError`, `file:Type::method`),
-            // OR as a bare indexed file path (`tokio/src/runtime/runtime.rs` -> slice L1..end up to budget).
+            // OR as a bare indexed/on-disk file path (`tokio/src/runtime/runtime.rs`, `Cargo.toml`).
             let hits = self.find_target_symbols(spec);
             if let Some(sym) = hits.first() {
                 out.push(ResolvedSlice {
@@ -2079,22 +2138,12 @@ impl CodeGraph {
                         sym.qualified_name, sym.start_line, sym.end_line
                     )),
                 });
-            } else if !spec.contains(':') && (spec.contains('/') || spec.contains('\\') || spec.contains('.')) {
-                let norm = spec.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
-                let matched_file = self
-                    .files
-                    .values()
-                    .find(|f| f.path.to_ascii_lowercase() == norm)
-                    .or_else(|| {
-                        self.files
-                            .values()
-                            .filter(|f| {
-                                let fp = f.path.to_ascii_lowercase();
-                                fp.ends_with(&format!("/{}", norm))
-                            })
-                            .min_by_key(|f| f.path.len())
-                    });
-                if let Some(f) = matched_file {
+                continue;
+            }
+
+            if !spec.contains(':') && (spec.contains('/') || spec.contains('\\') || spec.contains('.')) {
+                let norm = spec.replace('\\', "/").trim_start_matches("./").to_string();
+                if let Some(f) = self.find_indexed_file(&norm) {
                     out.push(ResolvedSlice {
                         label: spec.to_string(),
                         file_path: f.path.clone(),
@@ -2102,10 +2151,131 @@ impl CodeGraph {
                         end_line: f.line_count.max(1),
                         enclosing_symbol: None,
                     });
+                    continue;
+                }
+                // Fallback: allow bare-file slice on ANY existing non-indexed repo file (e.g. Cargo.toml, scripts)
+                if let Some(root) = repo_root {
+                    let candidate = root.join(&norm);
+                    if candidate.is_file() {
+                        if let (Ok(canon_root), Ok(canon_cand)) =
+                            (std::fs::canonicalize(root), std::fs::canonicalize(&candidate))
+                        {
+                            if canon_cand.starts_with(&canon_root) {
+                                let line_count = std::fs::read_to_string(&canon_cand)
+                                    .map(|s| s.lines().count().max(1))
+                                    .unwrap_or(1);
+                                out.push(ResolvedSlice {
+                                    label: spec.to_string(),
+                                    file_path: norm,
+                                    start_line: 1,
+                                    end_line: line_count,
+                                    enclosing_symbol: None,
+                                });
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
+
+            // Emit actionable diagnostic + did_you_mean hints so misses are never silent!
+            if let Some((path_part, sym_part)) = Self::split_path_and_sym(spec) {
+                let norm_path = path_part.replace('\\', "/").trim_start_matches("./").to_string();
+                let mut suggestions: Vec<String> = global_symbol_lookup(sym_part)
+                    .into_iter()
+                    .take(5)
+                    .map(|s| {
+                        format!(
+                            "{}:{} (L{}-{})",
+                            s.file_path, s.qualified_name, s.start_line, s.end_line
+                        )
+                    })
+                    .collect();
+                let file_exists_in_idx = self.find_indexed_file(&norm_path).is_some();
+                let reason = if !file_exists_in_idx {
+                    if suggestions.is_empty() {
+                        suggestions = self.suggest_similar_files(&norm_path, 4);
+                    }
+                    format!("file '{}' not found in index", path_part)
+                } else {
+                    if suggestions.is_empty() {
+                        if let Some(f) = self.find_indexed_file(&norm_path) {
+                            if let Some(sids) = self.symbols_by_file.get(&f.id) {
+                                suggestions = sids
+                                    .iter()
+                                    .filter_map(|id| self.symbols.get(id))
+                                    .take(5)
+                                    .map(|s| format!("{}:{}", f.path, s.qualified_name))
+                                    .collect();
+                            }
+                        }
+                    }
+                    format!("symbol '{}' not found in '{}'", sym_part, path_part)
+                };
+                unresolved.push(UnresolvedSliceSpec {
+                    spec: spec.to_string(),
+                    reason,
+                    suggestions,
+                });
+            } else {
+                let mut suggestions: Vec<String> = global_symbol_lookup(spec)
+                    .into_iter()
+                    .take(5)
+                    .map(|s| {
+                        format!(
+                            "{}:{} (L{}-{})",
+                            s.file_path, s.qualified_name, s.start_line, s.end_line
+                        )
+                    })
+                    .collect();
+                if suggestions.is_empty() && (spec.contains('/') || spec.contains('\\') || spec.contains('.')) {
+                    suggestions = self.suggest_similar_files(spec, 4);
+                }
+                unresolved.push(UnresolvedSliceSpec {
+                    spec: spec.to_string(),
+                    reason: format!("no file or symbol matched '{}'", spec),
+                    suggestions,
+                });
+            }
         }
-        out
+        (out, unresolved)
+    }
+
+    fn find_indexed_file(&self, norm: &str) -> Option<&FileRecord> {
+        let lower = norm.trim_start_matches("./").to_ascii_lowercase();
+        self.files
+            .values()
+            .find(|f| f.path.to_ascii_lowercase() == lower)
+            .or_else(|| {
+                self.files
+                    .values()
+                    .filter(|f| f.path.to_ascii_lowercase().ends_with(&format!("/{}", lower)))
+                    .min_by_key(|f| f.path.len())
+            })
+    }
+
+    fn resolve_indexed_file_path(&self, norm: &str) -> Option<String> {
+        self.find_indexed_file(norm).map(|f| f.path.clone())
+    }
+
+    fn suggest_similar_files(&self, raw_path: &str, limit: usize) -> Vec<String> {
+        let norm = raw_path.replace('\\', "/").to_ascii_lowercase();
+        let tail = norm.rsplit('/').next().unwrap_or(&norm);
+        let stem = tail.split('.').next().unwrap_or(tail);
+        if stem.len() < 2 {
+            return Vec::new();
+        }
+        let mut hits: Vec<&str> = self
+            .files
+            .values()
+            .filter(|f| {
+                let fp = f.path.to_ascii_lowercase();
+                fp.contains(tail) || fp.contains(stem)
+            })
+            .map(|f| f.path.as_str())
+            .collect();
+        hits.sort_by_key(|p| (usize::from(!p.to_ascii_lowercase().ends_with(tail)), p.len()));
+        hits.into_iter().take(limit).map(|s| s.to_string()).collect()
     }
 
     /// Resolve a batch of file paths (exact or suffix match) into compact AST outlines (`ripgraph slice --outline`).
@@ -2234,7 +2404,7 @@ impl CodeGraph {
                 let mut nexts: Vec<(i64, Option<usize>)> = Vec::new();
                 for &eidx in out_edges {
                     let e = &self.edges[eidx];
-                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                    if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
                         continue;
                     }
                     let Some(dst) = e.dst_symbol_id else {
@@ -2325,7 +2495,12 @@ pub fn apply_impact_caps(report: &mut ImpactReport, hop1_cap: usize, hop2_cap: u
     let mut other = Vec::new();
     let mut seen_prod_files: HashSet<String> = HashSet::new();
     for c in std::mem::take(&mut report.hop1_callers) {
-        if !is_test_caller(&c) && matches!(c.edge_kind, EdgeKind::Calls | EdgeKind::Inherits) {
+        if !is_test_caller(&c)
+            && matches!(
+                c.edge_kind,
+                EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+            )
+        {
             if seen_prod_files.insert(c.file_path.clone()) {
                 prod_first_pass.push(c);
             } else {
@@ -2349,7 +2524,13 @@ pub fn apply_impact_caps(report: &mut ImpactReport, hop1_cap: usize, hop2_cap: u
         let kept_prod = report
             .hop1_callers
             .iter()
-            .filter(|c| !is_test_caller(c) && matches!(c.edge_kind, EdgeKind::Calls | EdgeKind::Inherits))
+            .filter(|c| {
+                !is_test_caller(c)
+                    && matches!(
+                        c.edge_kind,
+                        EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                    )
+            })
             .count();
         report.hop1_truncated = report.prod_hop1_count.saturating_sub(kept_prod);
     } else {

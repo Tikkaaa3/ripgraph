@@ -15,6 +15,9 @@ pub enum Language {
     Cpp,
     Ruby,
     Php,
+    PowerShell,
+    Shell,
+    Sql,
     Markdown,
     Unknown,
 }
@@ -34,6 +37,9 @@ impl Language {
             "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
             "rb" => Language::Ruby,
             "php" => Language::Php,
+            "ps1" | "psm1" => Language::PowerShell,
+            "sh" | "bash" | "zsh" => Language::Shell,
+            "sql" => Language::Sql,
             "md" | "mdx" => Language::Markdown,
             _ => Language::Unknown,
         }
@@ -53,6 +59,9 @@ impl Language {
             Language::Cpp => "cpp",
             Language::Ruby => "ruby",
             Language::Php => "php",
+            Language::PowerShell => "powershell",
+            Language::Shell => "shell",
+            Language::Sql => "sql",
             Language::Markdown => "markdown",
             Language::Unknown => "unknown",
         }
@@ -72,6 +81,9 @@ impl Language {
             "cpp" => Language::Cpp,
             "ruby" => Language::Ruby,
             "php" => Language::Php,
+            "powershell" => Language::PowerShell,
+            "shell" => Language::Shell,
+            "sql" => Language::Sql,
             "markdown" => Language::Markdown,
             _ => Language::Unknown,
         }
@@ -138,6 +150,7 @@ impl SymbolKind {
 pub enum EdgeKind {
     Imports,
     Calls,
+    References,
     Inherits,
     TestOf,
     RouteLink,
@@ -150,6 +163,7 @@ impl EdgeKind {
         match self {
             EdgeKind::Imports => "imports",
             EdgeKind::Calls => "calls",
+            EdgeKind::References => "references",
             EdgeKind::Inherits => "inherits",
             EdgeKind::TestOf => "test_of",
             EdgeKind::RouteLink => "route_link",
@@ -162,6 +176,7 @@ impl EdgeKind {
         match s {
             "imports" => EdgeKind::Imports,
             "calls" => EdgeKind::Calls,
+            "references" => EdgeKind::References,
             "inherits" => EdgeKind::Inherits,
             "test_of" => EdgeKind::TestOf,
             "route_link" => EdgeKind::RouteLink,
@@ -370,6 +385,7 @@ pub struct ImpactReport {
     pub other_matches: Vec<Symbol>,
     pub hop1_callers: Vec<ImpactCaller>,
     pub prod_hop1_count: usize,
+    pub test_hop1_count: usize,
     pub hop1_truncated: usize,
     /// Complete deduplicated index of EVERY direct Hop-1 caller file grouped by enclosing function
     /// and its definition line range (populated before hub truncation).

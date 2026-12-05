@@ -77,10 +77,28 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
 
     let _ = repo_root; // kept for future per-repo config hooks
 
-    if language == Language::Markdown {
-        return Ok(Some(parse_markdown(
-            rel_path, &source, hash, mtime, line_count, is_test,
-        )));
+    match language {
+        Language::Markdown => {
+            return Ok(Some(parse_markdown(
+                rel_path, &source, hash, mtime, line_count, is_test,
+            )));
+        }
+        Language::PowerShell => {
+            return Ok(Some(parse_powershell(
+                rel_path, &source, hash, mtime, line_count, is_test,
+            )));
+        }
+        Language::Shell => {
+            return Ok(Some(parse_shell(
+                rel_path, &source, hash, mtime, line_count, is_test,
+            )));
+        }
+        Language::Sql => {
+            return Ok(Some(parse_sql(
+                rel_path, &source, hash, mtime, line_count, is_test,
+            )));
+        }
+        _ => {}
     }
 
     let mut parser = Parser::new();
@@ -97,7 +115,11 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
         Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
         Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
-        Language::Markdown | Language::Unknown => return Ok(None),
+        Language::PowerShell
+        | Language::Shell
+        | Language::Sql
+        | Language::Markdown
+        | Language::Unknown => return Ok(None),
     };
     parser.set_language(&ts_lang)?;
 
@@ -121,6 +143,7 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         scope_stack: Vec::new(),
         active_fn_stack: Vec::new(),
         macro_depth: 0,
+        seen_type_refs: std::collections::HashSet::new(),
     };
 
     walk_node(tree.root_node(), &mut ctx);
@@ -211,6 +234,402 @@ fn parse_markdown(
     }
 }
 
+fn find_brace_block_end(lines: &[&str], start_idx: usize) -> usize {
+    let mut depth: i32 = 0;
+    let mut saw_open = false;
+    for (offset, line) in lines.iter().enumerate().skip(start_idx) {
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut prev_esc = false;
+        for ch in line.chars() {
+            if prev_esc {
+                prev_esc = false;
+                continue;
+            }
+            if ch == '\\' || ch == '`' {
+                prev_esc = true;
+                continue;
+            }
+            if ch == '\'' && !in_dq {
+                in_sq = !in_sq;
+                continue;
+            }
+            if ch == '"' && !in_sq {
+                in_dq = !in_dq;
+                continue;
+            }
+            if !in_sq && !in_dq {
+                if ch == '#' {
+                    break;
+                }
+                if ch == '{' {
+                    depth += 1;
+                    saw_open = true;
+                } else if ch == '}' {
+                    depth -= 1;
+                    if saw_open && depth <= 0 {
+                        return offset + 1;
+                    }
+                }
+            }
+        }
+        if saw_open && depth <= 0 {
+            return offset + 1;
+        }
+    }
+    (start_idx + 1).min(lines.len().max(1))
+}
+
+fn collect_leading_comment_doc(lines: &[&str], start_idx: usize, prefixes: &[&str]) -> String {
+    if start_idx == 0 {
+        return String::new();
+    }
+    let mut docs = Vec::new();
+    let mut idx = start_idx - 1;
+    for _ in 0..4 {
+        let trimmed = lines.get(idx).copied().unwrap_or("").trim();
+        let matched = prefixes
+            .iter()
+            .find_map(|p| trimmed.strip_prefix(p).map(|rest| rest.trim()));
+        if let Some(clean) = matched {
+            if !clean.is_empty() {
+                docs.push(clean.to_string());
+            }
+        } else {
+            break;
+        }
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
+    }
+    docs.reverse();
+    truncate_str(&docs.join(" "), 220)
+}
+
+fn parse_powershell(
+    rel_path: &str,
+    source: &str,
+    hash: String,
+    mtime: i64,
+    line_count: usize,
+    is_test: bool,
+) -> ParsedFile {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut symbols = Vec::new();
+    let mut defined_names: Vec<String> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let rest = if let Some(r) = lower.strip_prefix("function ") {
+            Some(&trimmed[trimmed.len() - r.len()..])
+        } else if let Some(r) = lower.strip_prefix("filter ") {
+            Some(&trimmed[trimmed.len() - r.len()..])
+        } else {
+            None
+        };
+        if let Some(after_kw) = rest {
+            let raw_name = after_kw
+                .split(|c: char| c.is_whitespace() || c == '(' || c == '{')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let clean_name = raw_name
+                .strip_prefix("script:")
+                .or_else(|| raw_name.strip_prefix("global:"))
+                .or_else(|| raw_name.strip_prefix("local:"))
+                .unwrap_or(raw_name);
+            if clean_name.len() >= 2
+                && clean_name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            {
+                let start_line = idx + 1;
+                let end_line = find_brace_block_end(&lines, idx);
+                let sig = truncate_str(trimmed.trim_end_matches('{').trim(), 180);
+                let doc = collect_leading_comment_doc(&lines, idx, &["#"]);
+                let body = lines
+                    .get(idx..end_line.min(idx + 35))
+                    .map(|sl| sl.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default();
+                defined_names.push(clean_name.to_string());
+                symbols.push(ParsedSymbol {
+                    name: clean_name.to_string(),
+                    qualified_name: clean_name.to_string(),
+                    kind: SymbolKind::Function,
+                    start_line,
+                    end_line,
+                    signature: sig,
+                    doc,
+                    body_snippet: truncate_str(&body, 900),
+                    exported: true,
+                    is_test,
+                    supertypes: Vec::new(),
+                });
+            }
+        }
+    }
+
+    let mut calls = Vec::new();
+    if !defined_names.is_empty() {
+        for sym in &symbols {
+            for ln in (sym.start_line + 1)..=sym.end_line.min(lines.len()) {
+                let text = lines[ln - 1].split('#').next().unwrap_or("");
+                for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+                    if tok != sym.name && defined_names.iter().any(|n| n.eq_ignore_ascii_case(tok)) {
+                        calls.push(ParsedCall {
+                            caller_qualified_name: sym.qualified_name.clone(),
+                            receiver: None,
+                            callee_name: tok.to_string(),
+                            line: ln,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    ParsedFile {
+        rel_path: rel_path.to_string(),
+        language: Language::PowerShell,
+        hash,
+        mtime,
+        line_count,
+        is_test,
+        symbols,
+        imports: Vec::new(),
+        calls,
+        local_bindings: Vec::new(),
+        field_types: Vec::new(),
+        literals: Vec::new(),
+    }
+}
+
+fn parse_shell(
+    rel_path: &str,
+    source: &str,
+    hash: String,
+    mtime: i64,
+    line_count: usize,
+    is_test: bool,
+) -> ParsedFile {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut symbols = Vec::new();
+    let mut defined_names: Vec<String> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let fn_name = if let Some(after) = trimmed.strip_prefix("function ") {
+            let cand = after
+                .split(|c: char| c.is_whitespace() || c == '(' || c == '{')
+                .next()
+                .unwrap_or("");
+            if is_ident(cand) { Some(cand) } else { None }
+        } else if let Some((lhs, rhs)) = trimmed.split_once("()") {
+            let cand = lhs.trim();
+            let rhs_t = rhs.trim();
+            if is_ident(cand) && (rhs_t.is_empty() || rhs_t.starts_with('{')) {
+                Some(cand)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(name) = fn_name {
+            let start_line = idx + 1;
+            let end_line = find_brace_block_end(&lines, idx);
+            let sig = truncate_str(trimmed.trim_end_matches('{').trim(), 180);
+            let doc = collect_leading_comment_doc(&lines, idx, &["#"]);
+            let body = lines
+                .get(idx..end_line.min(idx + 35))
+                .map(|sl| sl.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            defined_names.push(name.to_string());
+            symbols.push(ParsedSymbol {
+                name: name.to_string(),
+                qualified_name: name.to_string(),
+                kind: SymbolKind::Function,
+                start_line,
+                end_line,
+                signature: sig,
+                doc,
+                body_snippet: truncate_str(&body, 900),
+                exported: true,
+                is_test,
+                supertypes: Vec::new(),
+            });
+        }
+    }
+
+    let mut calls = Vec::new();
+    if !defined_names.is_empty() {
+        for sym in &symbols {
+            for ln in (sym.start_line + 1)..=sym.end_line.min(lines.len()) {
+                let text = lines[ln - 1].split('#').next().unwrap_or("");
+                for tok in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                    if tok != sym.name && defined_names.iter().any(|n| n == tok) {
+                        calls.push(ParsedCall {
+                            caller_qualified_name: sym.qualified_name.clone(),
+                            receiver: None,
+                            callee_name: tok.to_string(),
+                            line: ln,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    ParsedFile {
+        rel_path: rel_path.to_string(),
+        language: Language::Shell,
+        hash,
+        mtime,
+        line_count,
+        is_test,
+        symbols,
+        imports: Vec::new(),
+        calls,
+        local_bindings: Vec::new(),
+        field_types: Vec::new(),
+        literals: Vec::new(),
+    }
+}
+
+fn parse_sql(
+    rel_path: &str,
+    source: &str,
+    hash: String,
+    mtime: i64,
+    line_count: usize,
+    is_test: bool,
+) -> ParsedFile {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut symbols = Vec::new();
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        let words: Vec<&str> = trimmed
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let w0 = words.first().copied().unwrap_or("").to_ascii_uppercase();
+        if w0 == "CREATE" || w0 == "ALTER" {
+            let mut idx = 1usize;
+            while idx < words.len() {
+                let wu = words[idx].to_ascii_uppercase();
+                if matches!(
+                    wu.as_str(),
+                    "OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "UNIQUE" | "VIRTUAL" | "MATERIALIZED"
+                ) {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let obj_kind = words.get(idx).copied().unwrap_or("").to_ascii_uppercase();
+            if matches!(
+                obj_kind.as_str(),
+                "TABLE" | "VIEW" | "INDEX" | "TRIGGER" | "FUNCTION" | "PROCEDURE"
+            ) {
+                idx += 1;
+                // Skip optional IF NOT EXISTS / IF EXISTS
+                if words
+                    .get(idx)
+                    .map(|w| w.eq_ignore_ascii_case("IF"))
+                    .unwrap_or(false)
+                {
+                    idx += 1;
+                    if words
+                        .get(idx)
+                        .map(|w| w.eq_ignore_ascii_case("NOT"))
+                        .unwrap_or(false)
+                    {
+                        idx += 1;
+                    }
+                    if words
+                        .get(idx)
+                        .map(|w| w.eq_ignore_ascii_case("EXISTS"))
+                        .unwrap_or(false)
+                    {
+                        idx += 1;
+                    }
+                }
+                if let Some(raw_name) = words.get(idx) {
+                    let clean_name = raw_name
+                        .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']' || c == ';');
+                    if !clean_name.is_empty() {
+                        let start_line = i + 1;
+                        let mut end_line = start_line;
+                        for j in i..lines.len() {
+                            end_line = j + 1;
+                            if lines[j].contains(';') {
+                                break;
+                            }
+                        }
+                        let sym_kind = match obj_kind.as_str() {
+                            "FUNCTION" | "PROCEDURE" | "TRIGGER" => SymbolKind::Function,
+                            "INDEX" => SymbolKind::Constant,
+                            _ => SymbolKind::Struct,
+                        };
+                        let qualified = if w0 == "ALTER" {
+                            format!("ALTER::{}", clean_name)
+                        } else {
+                            clean_name.to_string()
+                        };
+                        let doc = collect_leading_comment_doc(&lines, i, &["--"]);
+                        let body = lines
+                            .get(i..end_line.min(i + 30))
+                            .map(|sl| sl.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
+                            .unwrap_or_default();
+                        symbols.push(ParsedSymbol {
+                            name: clean_name.to_string(),
+                            qualified_name: qualified,
+                            kind: sym_kind,
+                            start_line,
+                            end_line,
+                            signature: truncate_str(trimmed, 180),
+                            doc,
+                            body_snippet: truncate_str(&body, 900),
+                            exported: true,
+                            is_test,
+                            supertypes: Vec::new(),
+                        });
+                        i = end_line;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    ParsedFile {
+        rel_path: rel_path.to_string(),
+        language: Language::Sql,
+        hash,
+        mtime,
+        line_count,
+        is_test,
+        symbols,
+        imports: Vec::new(),
+        calls: Vec::new(),
+        local_bindings: Vec::new(),
+        field_types: Vec::new(),
+        literals: Vec::new(),
+    }
+}
+
 struct ExtractCtx<'a> {
     source: &'a str,
     lines: Vec<&'a str>,
@@ -226,6 +645,7 @@ struct ExtractCtx<'a> {
     scope_stack: Vec<String>,
     active_fn_stack: Vec<String>,
     macro_depth: usize,
+    seen_type_refs: std::collections::HashSet<(String, String, usize)>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -479,16 +899,23 @@ fn walk_node(node: Node, ctx: &mut ExtractCtx) {
     extract_local_binding(node, ctx);
     extract_field_type(node, ctx);
 
-    // 4. Capture calls (including Rust macro token-tree calls like `assert!(Foo::bar(...))`)
+    // 4. Capture calls & Rust type/struct/enum/action references
     extract_call(node, ctx);
-    if ctx.language == Language::Rust && kind == "macro_invocation" {
-        // Re-parse Rust item-wrapper macros (`cfg_coop! { ... }`, `cfg_rt! { ... }`, `pin_project! { ... }`)
-        // as real Rust AST items so wrapped functions/structs/impls (e.g. Tokio's `poll_proceed`) are indexed
-        // with exact original file line numbers!
-        if ctx.active_fn_stack.is_empty() && ctx.macro_depth < 3 && try_reparse_rust_item_macro(node, ctx) {
-            return;
+    if ctx.language == Language::Rust {
+        extract_rust_type_ref(node, ctx);
+        if kind == "macro_invocation" {
+            // Capture GPUI-style `actions!(namespace, [OpenNote, CloseTab, ...])` macro definitions
+            if ctx.active_fn_stack.is_empty() && extract_rust_actions_macro(node, ctx) {
+                return;
+            }
+            // Re-parse Rust item-wrapper macros (`cfg_coop! { ... }`, `cfg_rt! { ... }`, `pin_project! { ... }`)
+            // as real Rust AST items so wrapped functions/structs/impls (e.g. Tokio's `poll_proceed`) are indexed
+            // with exact original file line numbers!
+            if ctx.active_fn_stack.is_empty() && ctx.macro_depth < 3 && try_reparse_rust_item_macro(node, ctx) {
+                return;
+            }
+            extract_rust_macro_calls(node, ctx);
         }
-        extract_rust_macro_calls(node, ctx);
     }
 
     // 5. Track Rust inline `#[cfg(test)] mod tests { ... }` blocks so unit tests inside `src/*.rs`
@@ -1158,7 +1585,11 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
             }
             _ => None,
         },
-        Language::Markdown | Language::Unknown => None,
+        Language::PowerShell
+        | Language::Shell
+        | Language::Sql
+        | Language::Markdown
+        | Language::Unknown => None,
     }
 }
 
@@ -2247,41 +2678,324 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
             continue;
         }
         // Check if `children[i]` is an identifier followed by a `token_tree` starting with `(`
-        // (or `::<...>` then `(`)
+        // OR turbofish `::<...>` followed by `(`
         if ch.kind() == "identifier" {
-            let next_tt = children.get(i + 1).copied();
-            if let Some(ntt) = next_tt {
+            let mut next_call_idx: Option<usize> = None;
+            if let Some(ntt) = children.get(i + 1).copied() {
                 if ntt.kind() == "token_tree" && ctx.text(ntt).starts_with('(') {
-                    let callee = ctx.text(ch).trim();
-                    if is_ident(callee) && !is_noise_call(callee) && !is_rust_keyword(callee) {
-                        // Look backward for `Receiver ::` or `receiver .`
-                        let receiver = if i >= 2 {
-                            let sep = ctx.text(children[i - 1]).trim();
-                            let prev = children[i - 2];
-                            if (sep == "::" || sep == ".") && prev.kind() == "identifier" {
-                                Some(ctx.text(prev).trim().to_string())
-                            } else {
-                                None
+                    next_call_idx = Some(i + 1);
+                } else if ctx.text(ntt).trim() == "::" {
+                    // Scan past `< ... >` turbofish type arguments to check for trailing `(...)`
+                    if children.get(i + 2).map(|n| ctx.text(*n).trim() == "<").unwrap_or(false) {
+                        let mut depth = 0i32;
+                        let mut j = i + 2;
+                        while j < children.len() {
+                            let t = ctx.text(children[j]).trim();
+                            if t == "<" {
+                                depth += 1;
+                            } else if t == ">" {
+                                depth -= 1;
+                                if depth == 0 {
+                                    if let Some(after) = children.get(j + 1).copied() {
+                                        if after.kind() == "token_tree" && ctx.text(after).starts_with('(') {
+                                            next_call_idx = Some(j + 1);
+                                        }
+                                    }
+                                    break;
+                                }
+                            } else if t == ">>" {
+                                depth -= 2;
+                                if depth <= 0 {
+                                    if let Some(after) = children.get(j + 1).copied() {
+                                        if after.kind() == "token_tree" && ctx.text(after).starts_with('(') {
+                                            next_call_idx = Some(j + 1);
+                                        }
+                                    }
+                                    break;
+                                }
                             }
-                        } else {
-                            None
-                        };
-                        ctx.calls.push(ParsedCall {
-                            caller_qualified_name: ctx.current_caller(),
-                            receiver,
-                            callee_name: callee.to_string(),
-                            line: ch.start_position().row + 1,
-                        });
+                            j += 1;
+                        }
                     }
-                    // Also recurse into the argument list `(...)` for nested calls!
-                    scan_rust_token_tree(ntt, ctx);
-                    i += 2;
-                    continue;
                 }
             }
+            if let Some(call_idx) = next_call_idx {
+                let ntt = children[call_idx];
+                let callee = ctx.text(ch).trim();
+                if is_ident(callee) && !is_noise_call(callee) && !is_rust_keyword(callee) {
+                    // Look backward for `Receiver ::` or `receiver .`
+                    let receiver = if i >= 2 {
+                        let sep = ctx.text(children[i - 1]).trim();
+                        let prev = children[i - 2];
+                        if (sep == "::" || sep == ".") && prev.kind() == "identifier" {
+                            Some(ctx.text(prev).trim().to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver,
+                        callee_name: callee.to_string(),
+                        line: ch.start_position().row + 1,
+                    });
+                }
+                // Also recurse into the argument list `(...)` for nested calls!
+                scan_rust_token_tree(ntt, ctx);
+                i = call_idx + 1;
+                continue;
+            }
+            // Capture UpperCamelCase domain type/enum/action references inside macro token trees
+            let ident = ctx.text(ch).trim();
+            emit_rust_type_ref(ident, ch.start_position().row + 1, ctx);
         }
         i += 1;
     }
+}
+
+fn is_ignored_rust_type_ref(name: &str) -> bool {
+    if name.len() < 3 {
+        return true;
+    }
+    let Some(first) = name.chars().next() else {
+        return true;
+    };
+    if !first.is_ascii_uppercase() {
+        return true;
+    }
+    // Skip ALL_CAPS constants unless mixed-case (we still catch PascalCase types/enums/actions)
+    if name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+        return true;
+    }
+    matches!(
+        name,
+        "Self"
+            | "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "Cell"
+            | "RefCell"
+            | "Mutex"
+            | "RwLock"
+            | "Path"
+            | "PathBuf"
+            | "OsStr"
+            | "OsString"
+            | "Duration"
+            | "Instant"
+            | "SystemTime"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "VecDeque"
+            | "Cow"
+            | "Pin"
+            | "Future"
+            | "PhantomData"
+            | "Error"
+            | "Display"
+            | "Debug"
+            | "Clone"
+            | "Copy"
+            | "Send"
+            | "Sync"
+            | "Sized"
+            | "Unpin"
+            | "Default"
+            | "Drop"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "Iterator"
+            | "IntoIterator"
+            | "Into"
+            | "From"
+            | "TryFrom"
+            | "TryInto"
+            | "AsRef"
+            | "AsMut"
+            | "Deref"
+            | "DerefMut"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "Ordering"
+            | "Serialize"
+            | "Deserialize"
+            | "Value"
+            | "Context"
+            | "Window"
+            | "App"
+            | "Entity"
+            | "SharedString"
+    )
+}
+
+fn emit_rust_type_ref(name: &str, line: usize, ctx: &mut ExtractCtx) {
+    let clean = name.split('<').next().unwrap_or(name).trim();
+    if !is_ident(clean) || is_ignored_rust_type_ref(clean) {
+        return;
+    }
+    let caller = ctx.current_caller();
+    if ctx.seen_type_refs.insert((caller.clone(), clean.to_string(), line)) {
+        ctx.calls.push(ParsedCall {
+            caller_qualified_name: caller,
+            receiver: Some("@type".to_string()),
+            callee_name: clean.to_string(),
+            line,
+        });
+    }
+}
+
+/// Extract Rust type/struct/enum/action usages (`TreeUndo { ... }`, `TreeUndo::Delete`,
+/// `|_: &OpenNote, ...|`, `Vec<TreeUndo>`) as `@type` references so `ripgraph impact`
+/// answers cross-file "who uses this type/enum/action?" with exact enclosing functions and lines.
+fn extract_rust_type_ref(node: Node, ctx: &mut ExtractCtx) {
+    let kind = node.kind();
+    let line = node.start_position().row + 1;
+    match kind {
+        "struct_expression" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let raw = ctx.text(name_node).trim();
+                for seg in raw.split("::") {
+                    emit_rust_type_ref(seg, line, ctx);
+                }
+            }
+        }
+        "tuple_struct_pattern" | "struct_pattern" => {
+            if let Some(ty_node) = node.child_by_field_name("type") {
+                let raw = ctx.text(ty_node).trim();
+                for seg in raw.split("::") {
+                    emit_rust_type_ref(seg, line, ctx);
+                }
+            }
+        }
+        "scoped_identifier" => {
+            // Skip `use ...;` declarations (handled by Layer 1 imports)
+            let mut cur = node.parent();
+            while let Some(p) = cur {
+                if p.kind() == "use_declaration" {
+                    return;
+                }
+                if matches!(p.kind(), "function_item" | "block" | "impl_item" | "source_file") {
+                    break;
+                }
+                cur = p.parent();
+            }
+            let raw = ctx.text(node).trim();
+            for seg in raw.split("::") {
+                emit_rust_type_ref(seg, line, ctx);
+            }
+        }
+        "type_identifier" => {
+            // Skip the defining name of `struct Foo` / `enum Foo` / `trait Foo` / `type Foo`
+            // and the `impl Foo` header target (methods inside `impl Foo` already link to `Foo`).
+            if let Some(parent) = node.parent() {
+                if matches!(
+                    parent.kind(),
+                    "struct_item" | "enum_item" | "trait_item" | "type_item"
+                ) && parent
+                    .child_by_field_name("name")
+                    .map(|n| n.id() == node.id())
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                if parent.kind() == "impl_item"
+                    && parent
+                        .child_by_field_name("type")
+                        .map(|n| n.id() == node.id())
+                        .unwrap_or(false)
+                {
+                    return;
+                }
+                if parent.kind() == "type_parameter" {
+                    return;
+                }
+            }
+            emit_rust_type_ref(ctx.text(node).trim(), line, ctx);
+        }
+        _ => {}
+    }
+}
+
+/// Extract GPUI-style `actions!(namespace, [OpenNote, CloseTab, ...])` macro action definitions
+/// so `ripgraph impact OpenNote` and `ripgraph query OpenNote` find both definition and usages.
+fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
+    let Some(macro_node) = node.child_by_field_name("macro") else {
+        return false;
+    };
+    let raw_name = ctx.text(macro_node).trim();
+    let leaf = raw_name.rsplit("::").next().unwrap_or(raw_name);
+    if leaf != "actions" {
+        return false;
+    }
+    let mut tt_node = None;
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if ch.kind() == "token_tree" {
+            tt_node = Some(ch);
+            break;
+        }
+    }
+    let Some(tt) = tt_node else {
+        return false;
+    };
+
+    // Find inner `[ ... ]` token tree containing the action identifiers
+    let mut list_tt = None;
+    let mut tc = tt.walk();
+    for ch in tt.children(&mut tc) {
+        if ch.kind() == "token_tree" && ctx.text(ch).starts_with('[') {
+            list_tt = Some(ch);
+            break;
+        }
+    }
+    let target_tt = list_tt.unwrap_or(tt);
+    let mut found = false;
+    let mut lc = target_tt.walk();
+    for ch in target_tt.children(&mut lc) {
+        if ch.kind() == "identifier" {
+            let ident = ctx.text(ch).trim();
+            if ident.len() >= 2
+                && ident
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false)
+            {
+                let ln = ch.start_position().row + 1;
+                ctx.symbols.push(ParsedSymbol {
+                    name: ident.to_string(),
+                    qualified_name: ctx.qualify(ident),
+                    kind: SymbolKind::Struct,
+                    start_line: ln,
+                    end_line: ln,
+                    signature: format!("action {} (via {}!)", ident, raw_name),
+                    doc: ctx.doc_above(node.start_position().row + 1),
+                    body_snippet: truncate_str(ctx.text(node), 300),
+                    exported: true,
+                    is_test: ctx.file_is_test || ctx.in_test_depth > 0,
+                    supertypes: Vec::new(),
+                });
+                found = true;
+            }
+        }
+    }
+    found
 }
 
 fn has_rust_macro_export_attr(node: Node, ctx: &ExtractCtx) -> bool {
@@ -2386,6 +3100,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         scope_stack: ctx.scope_stack.clone(),
         active_fn_stack: Vec::new(),
         macro_depth: ctx.macro_depth + 1,
+        seen_type_refs: std::collections::HashSet::new(),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);
 

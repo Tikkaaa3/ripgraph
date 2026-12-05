@@ -71,7 +71,10 @@ pub fn build_ui_overview(repo_root: &Path) -> Result<Value> {
 
     let mut mod_edges_map: HashMap<(String, String), usize> = HashMap::new();
     for e in &edges {
-        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Inherits) {
+        if !matches!(
+            e.kind,
+            EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+        ) {
             continue;
         }
         let (Some(sf), Some(df)) = (file_by_id.get(&e.src_file_id), file_by_id.get(&e.dst_file_id)) else {

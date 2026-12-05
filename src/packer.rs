@@ -1,4 +1,4 @@
-use crate::graph::ResolvedSlice;
+use crate::graph::{ResolvedSlice, UnresolvedSliceSpec};
 use crate::model::{EdgeKind, FileRecord, ImpactDirection, ImpactReport, RankedSymbol, Symbol, SymbolKind};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -544,24 +544,41 @@ pub fn pack_query_result(
     }
 
     if body.is_empty() {
-        body.push_str("<!-- No matching symbols found. Try `ripgraph map` to inspect repo structure. -->\n");
+        body.push_str(
+            "<!-- No matching symbols found in the code graph. Try `ripgraph map` for structure, or `rg` for exact string literals / non-code files. -->\n",
+        );
     }
+
+    let confidence = if ranked.is_empty() {
+        "none"
+    } else if ranked.iter().any(|r| r.reason == "exact_symbol") {
+        "high"
+    } else if ranked
+        .first()
+        .map(|r| r.reason == "fts5_body_match")
+        .unwrap_or(false)
+    {
+        "low"
+    } else {
+        "medium"
+    };
 
     let final_used = estimate_tokens(&body) + 38;
     if format == OutputFormat::Xml {
         format!(
-            "<context_pack repo=\"{}\" query=\"{}\" classifier=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</context_pack>\n",
+            "<context_pack repo=\"{}\" query=\"{}\" classifier=\"{}\" confidence=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</context_pack>\n",
             xml_escape_attr(repo_name),
             xml_escape_attr(task),
             xml_escape_attr(classifier_used),
+            confidence,
             budget,
             final_used,
             body
         )
     } else {
         format!(
-            "## ripgraph Context Pack (`{}` · classifier: `{}` · {}/{} tok)\nQuery: `{}`\n\n{}",
-            repo_name, classifier_used, final_used, budget, task, body
+            "## ripgraph Context Pack (`{}` · classifier: `{}` · confidence: `{}` · {}/{} tok)\nQuery: `{}`\n\n{}",
+            repo_name, classifier_used, confidence, final_used, budget, task, body
         )
     }
 }
@@ -1092,7 +1109,10 @@ pub fn pack_impact_result(
                 prev_lines.push(c.line);
                 if is_test {
                     test_snippets_shown += 1;
-                } else if matches!(c.edge_kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                } else if matches!(
+                    c.edge_kind,
+                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                ) {
                     emitted_prod += 1;
                 }
             } else {
@@ -1358,15 +1378,22 @@ pub fn pack_impact_result(
     }
 
     let final_used = estimate_tokens(&body) + 60;
+    let test_only_attr = if report.prod_hop1_count == 0 && report.test_hop1_count > 0 {
+        " test_only=\"true\""
+    } else {
+        ""
+    };
     if format == OutputFormat::Xml {
         format!(
-            "<impact_pack target=\"{}:{}\" coverage=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
+            "<impact_pack target=\"{}:{}\" coverage=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
             xml_escape_attr(&report.target.file_path),
             xml_escape_attr(&report.target.qualified_name),
             xml_escape_attr(&report.coverage),
             xml_escape_attr(classifier_used),
             report.prod_hop1_count,
             report.hop1_truncated,
+            report.test_hop1_count,
+            test_only_attr,
             report.hop2_callers.len(),
             report.hop3_callers.len(),
             report.deeper_count,
@@ -1375,10 +1402,18 @@ pub fn pack_impact_result(
             body
         )
     } else {
+        let test_only_note = if report.prod_hop1_count == 0 && report.test_hop1_count > 0 {
+            " · test-only callers!"
+        } else {
+            ""
+        };
         format!(
-            "## ripgraph Impact Pack (`{}:{}` · classifier: `{}` · {}/{} tok)\n\n{}",
+            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\n{}",
             report.target.file_path,
             report.target.qualified_name,
+            report.prod_hop1_count,
+            report.test_hop1_count,
+            test_only_note,
             classifier_used,
             final_used,
             budget,
@@ -1391,6 +1426,17 @@ pub fn pack_impact_result(
 pub fn pack_slices(
     repo_root: &Path,
     slices: &[ResolvedSlice],
+    budget_tokens: usize,
+    format: OutputFormat,
+) -> String {
+    pack_slices_with_unresolved(repo_root, slices, &[], budget_tokens, format)
+}
+
+/// Pack a batch of exact line/symbol slices alongside any unresolved spec diagnostics (`did_you_mean`).
+pub fn pack_slices_with_unresolved(
+    repo_root: &Path,
+    slices: &[ResolvedSlice],
+    unresolved: &[UnresolvedSliceSpec],
     budget_tokens: usize,
     format: OutputFormat,
 ) -> String {
@@ -1413,10 +1459,21 @@ pub fn pack_slices(
                 "content": content,
             }));
         }
+        let unres_json: Vec<_> = unresolved
+            .iter()
+            .map(|u| {
+                json!({
+                    "spec": u.spec,
+                    "reason": u.reason,
+                    "did_you_mean": u.suggestions,
+                })
+            })
+            .collect();
         return serde_json::to_string_pretty(&json!({
             "budget_tokens": budget,
             "used_tokens": used,
             "slices": items,
+            "unresolved": unres_json,
         }))
         .unwrap_or_default();
     }
@@ -1523,16 +1580,45 @@ pub fn pack_slices(
         }
     }
 
+    if !unresolved.is_empty() {
+        for u in unresolved {
+            if format == OutputFormat::Xml {
+                let hint_attr = if u.suggestions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" did_you_mean=\"{}\"", xml_escape_attr(&u.suggestions.join(", ")))
+                };
+                body.push_str(&format!(
+                    "<unresolved_slice spec=\"{}\" reason=\"{}\"{}/>\n",
+                    xml_escape_attr(&u.spec),
+                    xml_escape_attr(&u.reason),
+                    hint_attr
+                ));
+            } else {
+                let hint = if u.suggestions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — did you mean: `{}`?", u.suggestions.join("`, `"))
+                };
+                body.push_str(&format!(
+                    "_Unresolved slice `{}`: {}{}_\n",
+                    u.spec, u.reason, hint
+                ));
+            }
+        }
+    }
+
     if body.is_empty() {
         body.push_str("<!-- No matching files or symbols resolved for slice specs. -->\n");
     }
 
+    let requested_total = slices.len() + unresolved.len();
     let final_used = estimate_tokens(&body) + 35;
     if format == OutputFormat::Xml {
         format!(
             "<slice_pack shown=\"{}\" requested=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</slice_pack>\n",
             shown,
-            slices.len(),
+            requested_total,
             budget,
             final_used,
             body
@@ -1540,7 +1626,7 @@ pub fn pack_slices(
     } else {
         format!(
             "## ripgraph Batch Slice ({}/{} shown · {}/{} tok)\n\n{}",
-            shown, slices.len(), final_used, budget, body
+            shown, requested_total, final_used, budget, body
         )
     }
 }
