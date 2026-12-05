@@ -1030,23 +1030,38 @@ fn walk_node(node: Node, ctx: &mut ExtractCtx) {
     extract_local_binding(node, ctx);
     extract_field_type(node, ctx);
 
-    // 4. Capture calls & Rust type/struct/enum/action references
+    // 4. Capture calls & cross-language type/struct/enum/component/action references
     extract_call(node, ctx);
-    if ctx.language == Language::Rust {
-        extract_rust_type_ref(node, ctx);
-        if kind == "macro_invocation" {
-            // Capture GPUI-style `actions!(namespace, [OpenNote, CloseTab, ...])` macro definitions
-            if ctx.active_fn_stack.is_empty() && extract_rust_actions_macro(node, ctx) {
-                return;
+    match ctx.language {
+        Language::Rust => {
+            extract_rust_type_ref(node, ctx);
+            if kind == "macro_invocation" {
+                // Capture GPUI-style `actions!(namespace, [OpenNote, CloseTab, ...])` macro definitions
+                if ctx.active_fn_stack.is_empty() && extract_rust_actions_macro(node, ctx) {
+                    return;
+                }
+                // Re-parse Rust item-wrapper macros (`cfg_coop! { ... }`, `cfg_rt! { ... }`, `pin_project! { ... }`)
+                // as real Rust AST items so wrapped functions/structs/impls (e.g. Tokio's `poll_proceed`) are indexed
+                // with exact original file line numbers!
+                if ctx.active_fn_stack.is_empty()
+                    && ctx.macro_depth < 3
+                    && try_reparse_rust_item_macro(node, ctx)
+                {
+                    return;
+                }
+                extract_rust_macro_calls(node, ctx);
             }
-            // Re-parse Rust item-wrapper macros (`cfg_coop! { ... }`, `cfg_rt! { ... }`, `pin_project! { ... }`)
-            // as real Rust AST items so wrapped functions/structs/impls (e.g. Tokio's `poll_proceed`) are indexed
-            // with exact original file line numbers!
-            if ctx.active_fn_stack.is_empty() && ctx.macro_depth < 3 && try_reparse_rust_item_macro(node, ctx) {
-                return;
-            }
-            extract_rust_macro_calls(node, ctx);
         }
+        Language::TypeScript | Language::Tsx | Language::JavaScript => {
+            extract_ts_type_ref(node, ctx);
+        }
+        Language::Python => {
+            extract_py_type_ref(node, ctx);
+        }
+        Language::Go => {
+            extract_go_type_ref(node, ctx);
+        }
+        _ => {}
     }
 
     // 5. Track Rust inline `#[cfg(test)] mod tests { ... }` blocks so unit tests inside `src/*.rs`
@@ -2998,6 +3013,69 @@ fn is_ignored_rust_type_ref(name: &str) -> bool {
             | "App"
             | "Entity"
             | "SharedString"
+            // Common TS/JS/Python/Go stdlib & builtin type noise
+            | "Promise"
+            | "Array"
+            | "Record"
+            | "Partial"
+            | "Required"
+            | "Readonly"
+            | "Pick"
+            | "Omit"
+            | "Exclude"
+            | "Extract"
+            | "ReturnType"
+            | "Parameters"
+            | "Map"
+            | "Set"
+            | "WeakMap"
+            | "WeakSet"
+            | "Date"
+            | "RegExp"
+            | "Object"
+            | "Function"
+            | "Symbol"
+            | "Number"
+            | "Boolean"
+            | "BigInt"
+            | "Uint8Array"
+            | "Buffer"
+            | "HTMLElement"
+            | "Element"
+            | "Event"
+            | "Response"
+            | "Request"
+            | "Headers"
+            | "Optional"
+            | "List"
+            | "Dict"
+            | "Tuple"
+            | "Union"
+            | "Any"
+            | "Callable"
+            | "Sequence"
+            | "Iterable"
+            | "Mapping"
+            | "Type"
+            | "ClassVar"
+            | "Final"
+            | "Literal"
+            | "Exception"
+            | "BaseException"
+            | "ValueError"
+            | "TypeError"
+            | "KeyError"
+            | "AttributeError"
+            | "RuntimeError"
+            | "NotImplementedError"
+            | "OSError"
+            | "IOError"
+            | "StopIteration"
+            | "FileNotFoundError"
+            | "Time"
+            | "Reader"
+            | "Writer"
+            | "Closer"
     )
 }
 
@@ -3084,6 +3162,112 @@ fn extract_rust_type_ref(node: Node, ctx: &mut ExtractCtx) {
                 }
             }
             emit_rust_type_ref(ctx.text(node).trim(), line, ctx);
+        }
+        _ => {}
+    }
+}
+
+/// Extract TypeScript/TSX/JS type, interface, class, and React JSX component references
+/// (`foo: AuthConfig`, `new AuthService()`, `<NoteEditor />`) as `@type` references.
+fn extract_ts_type_ref(node: Node, ctx: &mut ExtractCtx) {
+    let kind = node.kind();
+    let line = node.start_position().row + 1;
+    match kind {
+        "type_identifier" => {
+            if let Some(parent) = node.parent() {
+                if matches!(
+                    parent.kind(),
+                    "interface_declaration"
+                        | "type_alias_declaration"
+                        | "class_declaration"
+                        | "enum_declaration"
+                        | "type_parameter"
+                ) && parent
+                    .child_by_field_name("name")
+                    .map(|n| n.id() == node.id())
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+            }
+            emit_rust_type_ref(ctx.text(node).trim(), line, ctx);
+        }
+        "jsx_opening_element" | "jsx_self_closing_element" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let raw = ctx.text(name_node).trim();
+                let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
+                emit_rust_type_ref(leaf, line, ctx);
+            }
+        }
+        "new_expression" => {
+            if let Some(ctor) = node.child_by_field_name("constructor") {
+                let raw = ctx.text(ctor).trim();
+                let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
+                emit_rust_type_ref(leaf, line, ctx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract Python type annotations (`x: UserModel -> ResultModel`), `except CustomError:`,
+/// and `raise CustomError(...)` references as `@type` references.
+fn extract_py_type_ref(node: Node, ctx: &mut ExtractCtx) {
+    let kind = node.kind();
+    let line = node.start_position().row + 1;
+    match kind {
+        "type" => {
+            let txt = ctx.text(node);
+            for tok in txt.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                emit_rust_type_ref(tok, line, ctx);
+            }
+        }
+        "except_clause" => {
+            let txt = ctx.text(node);
+            let head = txt.split(':').next().unwrap_or(txt);
+            for tok in head.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                emit_rust_type_ref(tok, line, ctx);
+            }
+        }
+        "raise_statement" => {
+            let txt = ctx.text(node);
+            let first = txt
+                .trim_start_matches("raise")
+                .trim()
+                .split(['(', ' '])
+                .next()
+                .unwrap_or("");
+            let leaf = first.rsplit('.').next().unwrap_or(first).trim();
+            emit_rust_type_ref(leaf, line, ctx);
+        }
+        _ => {}
+    }
+}
+
+/// Extract Go struct/interface type references (`cfg Config`, `Server{...}`) as `@type` references.
+fn extract_go_type_ref(node: Node, ctx: &mut ExtractCtx) {
+    let kind = node.kind();
+    let line = node.start_position().row + 1;
+    match kind {
+        "type_identifier" => {
+            if let Some(parent) = node.parent() {
+                if parent.kind() == "type_spec"
+                    && parent
+                        .child_by_field_name("name")
+                        .map(|n| n.id() == node.id())
+                        .unwrap_or(false)
+                {
+                    return;
+                }
+            }
+            emit_rust_type_ref(ctx.text(node).trim(), line, ctx);
+        }
+        "composite_literal" => {
+            if let Some(ty) = node.child_by_field_name("type") {
+                let raw = ctx.text(ty).trim();
+                let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
+                emit_rust_type_ref(leaf, line, ctx);
+            }
         }
         _ => {}
     }

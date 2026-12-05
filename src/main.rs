@@ -156,12 +156,12 @@ enum Commands {
     /// Manage the optional local Laya System-1 semantic turbocharger (install/start/stop/status/logs)
     Laya {
         #[command(subcommand)]
-        action: LayaCommand,
+        action: Box<LayaCommand>,
     },
 
-    /// One-command repo & AI coding agent setup (CLAUDE.md, AGENTS.md, Cursor, Windsurf, hooks, optional Laya)
+    /// One-command repo & AI coding agent setup (Claude, Codex, Cursor, Windsurf, Gemini, Cline, OpenCode, Zed, Aider)
     Install {
-        /// Comma-separated agent targets: claude, codex, cursor, windsurf, all
+        /// Comma-separated agent targets: claude, codex, cursor, windsurf, gemini, cline, opencode, zed, aider, all
         #[arg(long, default_value = "claude,codex")]
         agent: Vec<String>,
         /// Also install silent git hooks (post-commit/merge/checkout) + Claude Code PostToolUse hook (.claude/settings.json)
@@ -198,7 +198,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Compute AST blast radius of current git diff hunks (`HEAD`, `staged`, or any git rev)
+    /// Compute AST blast radius of current git diff hunks (`HEAD`, `staged`, or any git rev), or impacted tests (`--tests`)
     Diff {
         /// Git base ref or `"staged"` (defaults to working tree vs HEAD)
         #[arg(long)]
@@ -209,9 +209,12 @@ enum Commands {
         /// Classifier backend: auto, laya, clef, none
         #[arg(long, default_value = "auto")]
         classifier: String,
-        /// Output format: xml, md, json
+        /// Output format: xml, md, json, plain (plain outputs 1 test path per line with --tests)
         #[arg(long, default_value = "xml")]
         format: String,
+        /// Output change-aware impacted test files & test names for the diff
+        #[arg(long)]
+        tests: bool,
         /// Skip automatic dirty-file sync
         #[arg(long)]
         no_sync: bool,
@@ -234,7 +237,7 @@ enum Commands {
         no_sync: bool,
     },
 
-    /// High-level module architecture summary with cross-module edges and optional Laya role labels
+    /// High-level module architecture summary with cross-module edges, Louvain clusters, and optional Laya roles
     Arch {
         /// Optional subdirectory filter
         #[arg(long)]
@@ -242,6 +245,9 @@ enum Commands {
         /// Hard token budget
         #[arg(long, default_value_t = 2500)]
         budget: usize,
+        /// Group by pure-Rust Louvain functional communities + surface God Nodes & cycles
+        #[arg(long)]
+        clusters: bool,
         /// Label top modules with cached/live Laya architectural roles
         #[arg(long)]
         semantic: bool,
@@ -251,6 +257,85 @@ enum Commands {
         /// Output format: xml, md, json
         #[arg(long, default_value = "xml")]
         format: String,
+        /// Skip automatic dirty-file sync
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// Audit unreferenced (`unused`) and `test-only` code symbols (excludes entrypoints & trait methods)
+    Dead {
+        /// Optional path prefix filter (e.g. `crates/core` or `src/auth`)
+        #[arg(long = "in")]
+        path_prefix: Option<String>,
+        /// Include exported / `pub` symbols in the audit
+        #[arg(long)]
+        include_exported: bool,
+        /// Filter by symbol kind (function, method, struct, enum, trait, class, interface, type, const)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Output format: xml, md, json
+        #[arg(long, default_value = "xml")]
+        format: String,
+        /// Skip automatic dirty-file sync
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// Detect circular dependencies at the file or module level via Tarjan SCC
+    Cycles {
+        /// Granularity: file (default) or module
+        #[arg(long, default_value = "file")]
+        level: String,
+        /// Output format: xml, md, json
+        #[arg(long, default_value = "xml")]
+        format: String,
+        /// Skip automatic dirty-file sync
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// Filter symbols structurally by kind, path, name, and caller fan-in (ergonomic alternative to Cypher)
+    Find {
+        /// Filter by symbol kind (function, method, struct, enum, trait, class, interface, type, const)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Filter by path substring/prefix
+        #[arg(long = "in")]
+        path_prefix: Option<String>,
+        /// Filter by symbol name substring
+        #[arg(long)]
+        name: Option<String>,
+        /// Minimum production caller count
+        #[arg(long)]
+        min_callers: Option<usize>,
+        /// Maximum production caller count
+        #[arg(long)]
+        max_callers: Option<usize>,
+        /// Only show exported (`pub` / `export`) symbols
+        #[arg(long)]
+        exported: bool,
+        /// Only show symbols with 0 production callers
+        #[arg(long)]
+        unused: bool,
+        /// Include test symbols in results
+        #[arg(long)]
+        include_tests: bool,
+        /// Maximum results to return (default 50)
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Output format: xml, md, json
+        #[arg(long, default_value = "xml")]
+        format: String,
+        /// Skip automatic dirty-file sync
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// Generate a deterministic zero-LLM Markdown architecture & health report (GRAPH_REPORT.md)
+    Report {
+        /// Optional output file path (prints to stdout if omitted)
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// Skip automatic dirty-file sync
         #[arg(long)]
         no_sync: bool,
@@ -363,7 +448,324 @@ fn dunce_canonicalize(p: &PathBuf) -> PathBuf {
     }
 }
 
+#[inline(never)]
+fn handle_laya(action: LayaCommand) -> Result<()> {
+    match action {
+        LayaCommand::Install {
+            model,
+            llama_server,
+            port,
+            force,
+        } => {
+            let cfg = ripgraph::laya::install_laya(
+                model.as_deref(),
+                llama_server.as_deref(),
+                port,
+                force,
+            )?;
+            println!("Laya configured ({})", ripgraph::laya::config_path().display());
+            println!(
+                "  llama-server : {}",
+                cfg.llama_server_path.as_deref().unwrap_or("(unset)")
+            );
+            println!(
+                "  model        : {}",
+                cfg.model_path.as_deref().unwrap_or("(unset)")
+            );
+            println!("  endpoint     : {}", cfg.endpoint_url());
+            println!("Run `ripgraph laya start` to start the semantic turbocharger.");
+        }
+        LayaCommand::Start {
+            port,
+            host,
+            gpu,
+            cpu,
+            threads,
+            ctx,
+            model,
+            llama_server,
+        } => {
+            let gpu_layers = if gpu {
+                Some(99)
+            } else if cpu {
+                Some(0)
+            } else {
+                None
+            };
+            let (cfg, pid, elapsed_ms, already_running) = ripgraph::laya::start_laya(
+                port,
+                host.as_deref(),
+                gpu_layers,
+                threads,
+                ctx,
+                model.as_deref(),
+                llama_server.as_deref(),
+            )?;
+            if already_running {
+                println!(
+                    "Laya is already ONLINE at {} (health {} ms)",
+                    cfg.endpoint_url(),
+                    elapsed_ms
+                );
+            } else {
+                println!(
+                    "Laya started ONLINE at {} in {} ms (pid: {}, model: {})",
+                    cfg.endpoint_url(),
+                    elapsed_ms,
+                    pid.map(|p| p.to_string()).unwrap_or_else(|| "?".to_string()),
+                    cfg.model_path.as_deref().unwrap_or("(unset)")
+                );
+            }
+        }
+        LayaCommand::Stop => {
+            if let Some(pid) = ripgraph::laya::stop_laya()? {
+                println!("Stopped managed Laya server (pid {}).", pid);
+            } else {
+                println!("No managed Laya server PID found (nothing to stop).");
+            }
+        }
+        LayaCommand::Status { json } => {
+            let st = ripgraph::laya::laya_status();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                let state = if st.running {
+                    format!("ONLINE ({} ms)", st.health_ms.unwrap_or(0))
+                } else {
+                    "offline".to_string()
+                };
+                println!("ripgraph laya status: {}", state);
+                println!("  endpoint     : {}", st.endpoint);
+                if let Some(ov) = &st.env_override {
+                    println!("  env override : RIPGRAPH_LAYA_URL={}", ov);
+                }
+                println!(
+                    "  managed pid  : {}",
+                    st.managed_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "none (external or stopped)".to_string())
+                );
+                println!(
+                    "  model        : {} ({})",
+                    st.model_path.as_deref().unwrap_or("(not configured)"),
+                    if st.model_exists { "found" } else { "missing" }
+                );
+                println!(
+                    "  llama-server : {} ({})",
+                    st.llama_server_path.as_deref().unwrap_or("(not configured)"),
+                    if st.llama_server_exists {
+                        "found"
+                    } else {
+                        "missing"
+                    }
+                );
+                println!("  config       : {}", st.config_path);
+                println!("  logs         : {}", st.log_path);
+            }
+        }
+        LayaCommand::Logs { lines } => {
+            print!("{}", ripgraph::laya::read_log_tail(lines)?);
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_doctor(repo: Option<PathBuf>, json: bool) -> Result<()> {
+    let (root, _) = resolve_repo_root(repo)?;
+    let report = ripgraph::setup::run_doctor(&root)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "ripgraph doctor v{} — {}",
+            report["version"].as_str().unwrap_or(""),
+            report["repo"].as_str().unwrap_or("")
+        );
+        let idx = &report["index"];
+        println!(
+            "  Index        : {} ({:.1} KB, {} files, {} symbols, {} edges, {})",
+            if idx["exists"].as_bool().unwrap_or(false) {
+                idx["path"].as_str().unwrap_or("")
+            } else {
+                "MISSING"
+            },
+            idx["bytes"].as_u64().unwrap_or(0) as f64 / 1024.0,
+            idx["files"],
+            idx["symbols"],
+            idx["edges"],
+            if idx["fresh"].as_bool().unwrap_or(false) {
+                "fresh"
+            } else {
+                "stale"
+            }
+        );
+        println!(
+            "  Storage mode : {}",
+            report["storage_mode"].as_str().unwrap_or("local")
+        );
+        let git = &report["git"];
+        println!(
+            "  Git hygiene  : repo={}, .git/info/exclude={}, hooks={}/3",
+            git["is_repo"],
+            if git["info_exclude_clean"].as_bool().unwrap_or(false) {
+                "clean"
+            } else {
+                "needs update"
+            },
+            git["hooks_installed"]
+        );
+        let agents: Vec<&str> = report["agents"]["configured"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        println!(
+            "  Agent docs   : {}",
+            if agents.is_empty() {
+                "none".to_string()
+            } else {
+                agents.join(", ")
+            }
+        );
+        let laya_on = report["laya"]["running"].as_bool().unwrap_or(false);
+        println!(
+            "  Laya         : {} ({})",
+            if laya_on { "ONLINE" } else { "offline" },
+            report["laya"]["endpoint"].as_str().unwrap_or("")
+        );
+        if let Some(recs) = report["recommendations"].as_array() {
+            if !recs.is_empty() {
+                println!("  Next steps:");
+                for r in recs {
+                    if let Some(s) = r.as_str() {
+                        println!("    - {}", s);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_install(
+    repo: Option<PathBuf>,
+    agent: Vec<String>,
+    hooks: bool,
+    local_hooks: bool,
+    with_laya: bool,
+    no_index: bool,
+) -> Result<()> {
+    let (root, _) = resolve_repo_root(repo)?;
+    let report =
+        ripgraph::setup::install_agent_setup_with_options(&root, &agent, hooks, local_hooks)?;
+    println!("ripgraph install complete for {}", root.display());
+    if !report.updated_files.is_empty() {
+        println!("  agent docs   : {}", report.updated_files.join(", "));
+    }
+    if report.git_exclude_updated {
+        println!("  git hygiene  : added .ripgraph/ to .git/info/exclude");
+    }
+    if !report.git_hooks.is_empty() {
+        println!("  git hooks    : {}", report.git_hooks.join(", "));
+    }
+    if let Some(ch) = &report.claude_hook {
+        println!("  claude hook  : {} (PostToolUse auto-sync)", ch);
+    }
+    if !no_index {
+        let stats = ripgraph::index_repo(&root, 400, false)?;
+        println!(
+            "  index        : {} files, {} symbols, {} edges ({} ms)",
+            stats.files_total, stats.symbols_total, stats.edges_total, stats.elapsed_ms
+        );
+    }
+    if with_laya {
+        let cfg = ripgraph::laya::install_laya(None, None, None, false)?;
+        let (_, _, ms, already) =
+            ripgraph::laya::start_laya(None, None, None, None, None, None, None)?;
+        println!(
+            "  laya         : {} at {} ({} ms)",
+            if already { "already ONLINE" } else { "started ONLINE" },
+            cfg.endpoint_url(),
+            ms
+        );
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_stats(repo: Option<PathBuf>, json: bool) -> Result<()> {
+    let (root, _) = resolve_repo_root(repo)?;
+    let val = ripgraph::collect_stats_json(&root)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!("ripgraph stats — {}", val["repo"].as_str().unwrap_or(""));
+        println!(
+            "  DB: {} ({:.1} KB)",
+            val["db_path"].as_str().unwrap_or(""),
+            val["db_bytes"].as_u64().unwrap_or(0) as f64 / 1024.0
+        );
+        println!(
+            "  Indexed: {} files, {} symbols, {} edges",
+            val["files"], val["symbols"], val["edges"]
+        );
+        println!("  Languages: {}", val["languages"]);
+        println!("  Edges: {}", val["edge_kinds"]);
+        println!(
+            "  Classifiers: Laya ({}) = {}, Clef-Flash (:8082) = {}",
+            val["classifiers"]["laya_url"]
+                .as_str()
+                .unwrap_or("http://127.0.0.1:8081"),
+            if val["classifiers"]["laya_8081"].as_bool().unwrap_or(false) {
+                "ONLINE"
+            } else {
+                "offline"
+            },
+            if val["classifiers"]["clef_flash_8082"]
+                .as_bool()
+                .unwrap_or(false)
+            {
+                "ONLINE"
+            } else {
+                "offline"
+            }
+        );
+    }
+    Ok(())
+}
+
+fn parse_symbol_kind_flag(s: &str) -> ripgraph::model::SymbolKind {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "fn" | "func" | "function" => ripgraph::model::SymbolKind::Function,
+        "method" => ripgraph::model::SymbolKind::Method,
+        "class" => ripgraph::model::SymbolKind::Class,
+        "struct" => ripgraph::model::SymbolKind::Struct,
+        "interface" => ripgraph::model::SymbolKind::Interface,
+        "trait" => ripgraph::model::SymbolKind::Trait,
+        "enum" => ripgraph::model::SymbolKind::Enum,
+        "type" | "typealias" | "alias" => ripgraph::model::SymbolKind::TypeAlias,
+        "const" | "constant" => ripgraph::model::SymbolKind::Constant,
+        "mod" | "module" => ripgraph::model::SymbolKind::Module,
+        "heading" => ripgraph::model::SymbolKind::Heading,
+        other => ripgraph::model::SymbolKind::from_str(other),
+    }
+}
+
 fn main() -> Result<()> {
+    // Windows MSVC defaults to a 1 MB main-thread stack, which can overflow in unoptimized builds
+    // or on deeply nested ASTs. Run on an explicit 8 MB stack for consistent cross-platform safety.
+    let handle = std::thread::Builder::new()
+        .name("ripgraph-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_cli)?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     if cli.global {
         std::env::set_var("RIPGRAPH_STORAGE", "global");
@@ -540,158 +942,11 @@ fn main() -> Result<()> {
             print!("{}", out);
         }
         Commands::Stats { json } => {
-            let (root, _) = resolve_repo_root(cli.repo)?;
-            let val = ripgraph::collect_stats_json(&root)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&val)?);
-            } else {
-                println!("ripgraph stats — {}", val["repo"].as_str().unwrap_or(""));
-                println!(
-                    "  DB: {} ({:.1} KB)",
-                    val["db_path"].as_str().unwrap_or(""),
-                    val["db_bytes"].as_u64().unwrap_or(0) as f64 / 1024.0
-                );
-                println!(
-                    "  Indexed: {} files, {} symbols, {} edges",
-                    val["files"], val["symbols"], val["edges"]
-                );
-                println!("  Languages: {}", val["languages"]);
-                println!("  Edges: {}", val["edge_kinds"]);
-                println!(
-                    "  Classifiers: Laya ({}) = {}, Clef-Flash (:8082) = {}",
-                    val["classifiers"]["laya_url"]
-                        .as_str()
-                        .unwrap_or("http://127.0.0.1:8081"),
-                    if val["classifiers"]["laya_8081"].as_bool().unwrap_or(false) {
-                        "ONLINE"
-                    } else {
-                        "offline"
-                    },
-                    if val["classifiers"]["clef_flash_8082"].as_bool().unwrap_or(false) {
-                        "ONLINE"
-                    } else {
-                        "offline"
-                    }
-                );
-            }
+            handle_stats(cli.repo, json)?;
         }
-        Commands::Laya { action } => match action {
-            LayaCommand::Install {
-                model,
-                llama_server,
-                port,
-                force,
-            } => {
-                let cfg = ripgraph::laya::install_laya(
-                    model.as_deref(),
-                    llama_server.as_deref(),
-                    port,
-                    force,
-                )?;
-                println!("Laya configured ({})", ripgraph::laya::config_path().display());
-                println!(
-                    "  llama-server : {}",
-                    cfg.llama_server_path.as_deref().unwrap_or("(unset)")
-                );
-                println!(
-                    "  model        : {}",
-                    cfg.model_path.as_deref().unwrap_or("(unset)")
-                );
-                println!("  endpoint     : {}", cfg.endpoint_url());
-                println!("Run `ripgraph laya start` to start the semantic turbocharger.");
-            }
-            LayaCommand::Start {
-                port,
-                host,
-                gpu,
-                cpu,
-                threads,
-                ctx,
-                model,
-                llama_server,
-            } => {
-                let gpu_layers = if gpu {
-                    Some(99)
-                } else if cpu {
-                    Some(0)
-                } else {
-                    None
-                };
-                let (cfg, pid, elapsed_ms, already_running) = ripgraph::laya::start_laya(
-                    port,
-                    host.as_deref(),
-                    gpu_layers,
-                    threads,
-                    ctx,
-                    model.as_deref(),
-                    llama_server.as_deref(),
-                )?;
-                if already_running {
-                    println!(
-                        "Laya is already ONLINE at {} (health {} ms)",
-                        cfg.endpoint_url(),
-                        elapsed_ms
-                    );
-                } else {
-                    println!(
-                        "Laya started ONLINE at {} in {} ms (pid: {}, model: {})",
-                        cfg.endpoint_url(),
-                        elapsed_ms,
-                        pid.map(|p| p.to_string()).unwrap_or_else(|| "?".to_string()),
-                        cfg.model_path.as_deref().unwrap_or("(unset)")
-                    );
-                }
-            }
-            LayaCommand::Stop => {
-                if let Some(pid) = ripgraph::laya::stop_laya()? {
-                    println!("Stopped managed Laya server (pid {}).", pid);
-                } else {
-                    println!("No managed Laya server PID found (nothing to stop).");
-                }
-            }
-            LayaCommand::Status { json } => {
-                let st = ripgraph::laya::laya_status();
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&st)?);
-                } else {
-                    let state = if st.running {
-                        format!("ONLINE ({} ms)", st.health_ms.unwrap_or(0))
-                    } else {
-                        "offline".to_string()
-                    };
-                    println!("ripgraph laya status: {}", state);
-                    println!("  endpoint     : {}", st.endpoint);
-                    if let Some(ov) = &st.env_override {
-                        println!("  env override : RIPGRAPH_LAYA_URL={}", ov);
-                    }
-                    println!(
-                        "  managed pid  : {}",
-                        st.managed_pid
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "none (external or stopped)".to_string())
-                    );
-                    println!(
-                        "  model        : {} ({})",
-                        st.model_path.as_deref().unwrap_or("(not configured)"),
-                        if st.model_exists { "found" } else { "missing" }
-                    );
-                    println!(
-                        "  llama-server : {} ({})",
-                        st.llama_server_path.as_deref().unwrap_or("(not configured)"),
-                        if st.llama_server_exists {
-                            "found"
-                        } else {
-                            "missing"
-                        }
-                    );
-                    println!("  config       : {}", st.config_path);
-                    println!("  logs         : {}", st.log_path);
-                }
-            }
-            LayaCommand::Logs { lines } => {
-                print!("{}", ripgraph::laya::read_log_tail(lines)?);
-            }
-        },
+        Commands::Laya { action } => {
+            handle_laya(*action)?;
+        }
         Commands::Install {
             agent,
             hooks,
@@ -699,44 +954,7 @@ fn main() -> Result<()> {
             with_laya,
             no_index,
         } => {
-            let (root, _) = resolve_repo_root(cli.repo)?;
-            let report = ripgraph::setup::install_agent_setup_with_options(
-                &root,
-                &agent,
-                hooks,
-                local_hooks,
-            )?;
-            println!("ripgraph install complete for {}", root.display());
-            if !report.updated_files.is_empty() {
-                println!("  agent docs   : {}", report.updated_files.join(", "));
-            }
-            if report.git_exclude_updated {
-                println!("  git hygiene  : added .ripgraph/ to .git/info/exclude");
-            }
-            if !report.git_hooks.is_empty() {
-                println!("  git hooks    : {}", report.git_hooks.join(", "));
-            }
-            if let Some(ch) = &report.claude_hook {
-                println!("  claude hook  : {} (PostToolUse auto-sync)", ch);
-            }
-            if !no_index {
-                let stats = ripgraph::index_repo(&root, 400, false)?;
-                println!(
-                    "  index        : {} files, {} symbols, {} edges ({} ms)",
-                    stats.files_total, stats.symbols_total, stats.edges_total, stats.elapsed_ms
-                );
-            }
-            if with_laya {
-                let cfg = ripgraph::laya::install_laya(None, None, None, false)?;
-                let (_, _, ms, already) =
-                    ripgraph::laya::start_laya(None, None, None, None, None, None, None)?;
-                println!(
-                    "  laya         : {} at {} ({} ms)",
-                    if already { "already ONLINE" } else { "started ONLINE" },
-                    cfg.endpoint_url(),
-                    ms
-                );
-            }
+            handle_install(cli.repo, agent, hooks, local_hooks, with_laya, no_index)?;
         }
         Commands::Hooks { action } => {
             let (root, _) = resolve_repo_root(cli.repo)?;
@@ -774,94 +992,27 @@ fn main() -> Result<()> {
             let _ = ripgraph::run_watch(&root, interval_ms, None)?;
         }
         Commands::Doctor { json } => {
-            let (root, _) = resolve_repo_root(cli.repo)?;
-            let report = ripgraph::setup::run_doctor(&root)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
-                    "ripgraph doctor v{} — {}",
-                    report["version"].as_str().unwrap_or(""),
-                    report["repo"].as_str().unwrap_or("")
-                );
-                let idx = &report["index"];
-                println!(
-                    "  Index        : {} ({:.1} KB, {} files, {} symbols, {} edges, {})",
-                    if idx["exists"].as_bool().unwrap_or(false) {
-                        idx["path"].as_str().unwrap_or("")
-                    } else {
-                        "MISSING"
-                    },
-                    idx["bytes"].as_u64().unwrap_or(0) as f64 / 1024.0,
-                    idx["files"],
-                    idx["symbols"],
-                    idx["edges"],
-                    if idx["fresh"].as_bool().unwrap_or(false) {
-                        "fresh"
-                    } else {
-                        "stale"
-                    }
-                );
-                println!(
-                    "  Storage mode : {}",
-                    report["storage_mode"].as_str().unwrap_or("local")
-                );
-                let git = &report["git"];
-                println!(
-                    "  Git hygiene  : repo={}, .git/info/exclude={}, hooks={}/3",
-                    git["is_repo"],
-                    if git["info_exclude_clean"].as_bool().unwrap_or(false) {
-                        "clean"
-                    } else {
-                        "needs update"
-                    },
-                    git["hooks_installed"]
-                );
-                let agents: Vec<&str> = report["agents"]["configured"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-                    .unwrap_or_default();
-                println!(
-                    "  Agent docs   : {}",
-                    if agents.is_empty() {
-                        "none".to_string()
-                    } else {
-                        agents.join(", ")
-                    }
-                );
-                let laya_on = report["laya"]["running"].as_bool().unwrap_or(false);
-                println!(
-                    "  Laya         : {} ({})",
-                    if laya_on { "ONLINE" } else { "offline" },
-                    report["laya"]["endpoint"].as_str().unwrap_or("")
-                );
-                if let Some(recs) = report["recommendations"].as_array() {
-                    if !recs.is_empty() {
-                        println!("  Next steps:");
-                        for r in recs {
-                            if let Some(s) = r.as_str() {
-                                println!("    - {}", s);
-                            }
-                        }
-                    }
-                }
-            }
+            handle_doctor(cli.repo, json)?;
         }
         Commands::Diff {
             base,
             budget,
             classifier,
             format,
+            tests,
             no_sync,
         } => {
             let (root, _) = resolve_repo_root(cli.repo)?;
-            let out = ripgraph::run_diff(
+            let plain = format.eq_ignore_ascii_case("plain");
+            let out = ripgraph::run_diff_with_options(
                 &root,
                 base.as_deref(),
                 budget,
                 ClassifierBackend::from_str(&classifier),
                 OutputFormat::from_str(&format),
                 !no_sync,
+                tests,
+                plain,
             )?;
             print!("{}", out);
         }
@@ -888,6 +1039,7 @@ fn main() -> Result<()> {
         Commands::Arch {
             focus,
             budget,
+            clusters,
             semantic,
             classifier,
             format,
@@ -895,16 +1047,90 @@ fn main() -> Result<()> {
         } => {
             let (root, cwd) = resolve_repo_root(cli.repo)?;
             let norm_focus = focus.map(|f| ripgraph::normalize_spec_from_cwd(&root, &cwd, &f));
-            let out = ripgraph::run_arch(
+            let out = ripgraph::run_arch_with_options(
                 &root,
                 norm_focus.as_deref(),
                 budget,
                 semantic,
+                clusters,
                 ClassifierBackend::from_str(&classifier),
                 OutputFormat::from_str(&format),
                 !no_sync,
             )?;
             print!("{}", out);
+        }
+        Commands::Dead {
+            path_prefix,
+            include_exported,
+            kind,
+            format,
+            no_sync,
+        } => {
+            let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let norm_pref = path_prefix.map(|p| ripgraph::normalize_spec_from_cwd(&root, &cwd, &p));
+            let kf = kind.as_deref().map(parse_symbol_kind_flag);
+            let out = ripgraph::run_dead(
+                &root,
+                norm_pref.as_deref(),
+                include_exported,
+                kf,
+                OutputFormat::from_str(&format),
+                !no_sync,
+            )?;
+            print!("{}", out);
+        }
+        Commands::Cycles {
+            level,
+            format,
+            no_sync,
+        } => {
+            let (root, _) = resolve_repo_root(cli.repo)?;
+            let out = ripgraph::run_cycles(
+                &root,
+                &level,
+                OutputFormat::from_str(&format),
+                !no_sync,
+            )?;
+            print!("{}", out);
+        }
+        Commands::Find {
+            kind,
+            path_prefix,
+            name,
+            min_callers,
+            max_callers,
+            exported,
+            unused,
+            include_tests,
+            limit,
+            format,
+            no_sync,
+        } => {
+            let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let norm_pref = path_prefix.map(|p| ripgraph::normalize_spec_from_cwd(&root, &cwd, &p));
+            let kf = kind.as_deref().map(parse_symbol_kind_flag);
+            let filter = ripgraph::graph::FindFilter {
+                kind: kf,
+                path_prefix: norm_pref.as_deref(),
+                name_contains: name.as_deref(),
+                min_callers,
+                max_callers,
+                exported_only: exported,
+                unused_only: unused,
+                include_tests,
+                limit,
+            };
+            let out = ripgraph::run_find(&root, &filter, OutputFormat::from_str(&format), !no_sync)?;
+            print!("{}", out);
+        }
+        Commands::Report { out, no_sync } => {
+            let (root, _) = resolve_repo_root(cli.repo)?;
+            let md = ripgraph::run_report(&root, out.as_deref(), !no_sync)?;
+            if let Some(p) = out {
+                println!("Wrote ripgraph architecture report to {}", p.display());
+            } else {
+                print!("{}", md);
+            }
         }
         Commands::Ui {
             port,

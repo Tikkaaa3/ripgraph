@@ -975,13 +975,43 @@ pub fn run_diff(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
+    run_diff_with_options(
+        repo_root,
+        base,
+        budget_tokens,
+        classifier,
+        format,
+        auto_sync,
+        false,
+        false,
+    )
+}
+
+/// Extended `ripgraph diff` supporting `--tests` (change-aware test selection) and `--format plain`
+/// (one test file per line for piping into test runners).
+#[allow(clippy::too_many_arguments)]
+pub fn run_diff_with_options(
+    repo_root: &Path,
+    base: Option<&str>,
+    budget_tokens: usize,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+    tests_only: bool,
+    plain_format: bool,
+) -> Result<String> {
     let changed = git::git_diff_changed_lines(repo_root, base)?;
     if changed.is_empty() {
+        if plain_format {
+            return Ok(String::new());
+        }
         return Ok(match format {
             OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
                 "base": base.unwrap_or("HEAD"),
                 "changed_files": 0,
                 "changed_symbols": [],
+                "impacted_test_files": [],
+                "impacted_tests": [],
             }))?,
             OutputFormat::Xml => format!(
                 "<diff_impact base=\"{}\" changed_files=\"0\" changed_symbols=\"0\">\n<!-- No git diff hunks found. -->\n</diff_impact>\n",
@@ -997,7 +1027,15 @@ pub fn run_diff(
 
     let mut changed_syms: Vec<model::Symbol> = Vec::new();
     let mut seen_ids: HashSet<i64> = HashSet::new();
+    let mut impacted_test_files: Vec<String> = Vec::new();
+    let mut impacted_test_syms: Vec<String> = Vec::new();
+    let mut seen_tfiles: HashSet<String> = HashSet::new();
+    let mut seen_tsyms: HashSet<String> = HashSet::new();
+
     for (rel, lines) in &changed {
+        if parser::detect_is_test(rel) && seen_tfiles.insert(rel.clone()) {
+            impacted_test_files.push(rel.clone());
+        }
         for &ln in lines {
             if let Some(sym) = graph.enclosing_symbol_at(rel, ln) {
                 if seen_ids.insert(sym.id) {
@@ -1006,29 +1044,96 @@ pub fn run_diff(
             }
         }
     }
-    changed_syms.truncate(12);
+    changed_syms.truncate(if tests_only { 24 } else { 12 });
 
     let mut entries = Vec::new();
     for sym in &changed_syms {
         let query = format!("{}:{}", sym.file_path, sym.qualified_name);
-        if let Ok(rep) = graph.compute_impact(&query, 2) {
+        if let Ok(rep) = graph.compute_impact(&query, 3) {
             let prod_files: Vec<String> = rep
                 .all_hop1_files
                 .iter()
                 .filter(|f| !f.is_test)
                 .map(|f| f.file_path.clone())
                 .collect();
-            let test_files: Vec<String> = rep
+            let mut test_files: Vec<String> = rep
                 .all_hop1_files
                 .iter()
                 .filter(|f| f.is_test)
                 .map(|f| f.file_path.clone())
                 .collect();
+            for ts in &rep.tests {
+                if !test_files.contains(&ts.file_path) {
+                    test_files.push(ts.file_path.clone());
+                }
+                if seen_tfiles.insert(ts.file_path.clone()) {
+                    impacted_test_files.push(ts.file_path.clone());
+                }
+                let label = format!("{}:{}", ts.file_path, ts.qualified_name);
+                if seen_tsyms.insert(label.clone()) {
+                    impacted_test_syms.push(label);
+                }
+            }
+            for tf in &test_files {
+                if seen_tfiles.insert(tf.clone()) {
+                    impacted_test_files.push(tf.clone());
+                }
+            }
             entries.push((sym.clone(), rep.prod_hop1_count, prod_files, test_files, rep.coverage));
         }
     }
+    impacted_test_files.sort();
+    impacted_test_syms.sort();
 
     let _ = (budget_tokens, classifier);
+    if plain_format {
+        return Ok(if impacted_test_files.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", impacted_test_files.join("\n"))
+        });
+    }
+
+    if tests_only {
+        if format == OutputFormat::Json {
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "base": base.unwrap_or("HEAD"),
+                "changed_files": changed.len(),
+                "changed_symbols": entries.len(),
+                "impacted_test_files": impacted_test_files,
+                "impacted_tests": impacted_test_syms,
+            }))?);
+        }
+        let mut out = String::new();
+        if format == OutputFormat::Xml {
+            out.push_str(&format!(
+                "<diff_tests base=\"{}\" changed_symbols=\"{}\" test_files=\"{}\" tests=\"{}\">\n",
+                base.unwrap_or("HEAD"),
+                entries.len(),
+                impacted_test_files.len(),
+                impacted_test_syms.len()
+            ));
+            for tf in &impacted_test_files {
+                out.push_str(&format!("  <test_file>{}</test_file>\n", tf));
+            }
+            for ts in impacted_test_syms.iter().take(40) {
+                out.push_str(&format!("  <test>{}</test>\n", ts));
+            }
+            out.push_str("</diff_tests>\n");
+        } else {
+            out.push_str(&format!(
+                "## Impacted Tests (`{}` · {} files · {} tests)\n\n",
+                base.unwrap_or("HEAD"),
+                impacted_test_files.len(),
+                impacted_test_syms.len()
+            ));
+            for tf in &impacted_test_files {
+                out.push_str(&format!("- `{}`\n", tf));
+            }
+        }
+        return Ok(out);
+    }
+
     if format == OutputFormat::Json {
         let items: Vec<serde_json::Value> = entries
             .iter()
@@ -1048,16 +1153,19 @@ pub fn run_diff(
             "base": base.unwrap_or("HEAD"),
             "changed_files": changed.len(),
             "changed_symbols": items,
+            "impacted_test_files": impacted_test_files,
+            "impacted_tests": impacted_test_syms,
         }))?);
     }
 
     let mut out = String::new();
     if format == OutputFormat::Xml {
         out.push_str(&format!(
-            "<diff_impact base=\"{}\" changed_files=\"{}\" changed_symbols=\"{}\">\n",
+            "<diff_impact base=\"{}\" changed_files=\"{}\" changed_symbols=\"{}\" impacted_test_files=\"{}\">\n",
             base.unwrap_or("HEAD"),
             changed.len(),
-            entries.len()
+            entries.len(),
+            impacted_test_files.len()
         ));
         for (s, cnt, pf, tf, cov) in &entries {
             out.push_str(&format!(
@@ -1075,10 +1183,11 @@ pub fn run_diff(
         out.push_str("</diff_impact>\n");
     } else {
         out.push_str(&format!(
-            "## ripgraph Diff Impact (`{}` · {} changed files · {} changed symbols)\n\n",
+            "## ripgraph Diff Impact (`{}` · {} changed files · {} changed symbols · {} impacted test files)\n\n",
             base.unwrap_or("HEAD"),
             changed.len(),
-            entries.len()
+            entries.len(),
+            impacted_test_files.len()
         ));
         for (s, cnt, pf, tf, cov) in &entries {
             out.push_str(&format!(
@@ -1104,7 +1213,7 @@ fn module_key_for_path(path: &str) -> String {
     }
 }
 
-/// High-level module architecture overview (`ripgraph arch [--semantic]`).
+/// High-level module architecture overview (`ripgraph arch [--clusters] [--semantic]`).
 pub fn run_arch(
     repo_root: &Path,
     focus: Option<&str>,
@@ -1114,6 +1223,132 @@ pub fn run_arch(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
+    run_arch_with_options(
+        repo_root,
+        focus,
+        budget_tokens,
+        semantic,
+        false,
+        classifier,
+        format,
+        auto_sync,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_arch_with_options(
+    repo_root: &Path,
+    focus: Option<&str>,
+    budget_tokens: usize,
+    semantic: bool,
+    clusters: bool,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    if clusters {
+        let store = ensure_synced(repo_root, auto_sync)?;
+        let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+        let (mut comms, mut cross_edges, god_nodes) = graph.detect_louvain_communities(focus);
+        let cycles = graph.find_file_cycles();
+        let max_c = (budget_tokens / 100).clamp(6, 25);
+        comms.truncate(max_c);
+        cross_edges.truncate(24);
+
+        if format == OutputFormat::Json {
+            let ce: Vec<serde_json::Value> = cross_edges
+                .iter()
+                .map(|((a, b), w)| serde_json::json!({"from": a, "to": b, "edges": w}))
+                .collect();
+            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                "repo": repo_display_name(repo_root),
+                "mode": "louvain_clusters",
+                "clusters": comms,
+                "dependencies": ce,
+                "god_nodes": god_nodes,
+                "cycles": cycles,
+            }))?);
+        }
+
+        let mut out = String::new();
+        if format == OutputFormat::Xml {
+            out.push_str(&format!(
+                "<architecture repo=\"{}\" mode=\"louvain_clusters\" clusters=\"{}\" cycles=\"{}\">\n",
+                repo_display_name(repo_root),
+                comms.len(),
+                cycles.len()
+            ));
+            for c in &comms {
+                out.push_str(&format!(
+                    "  <cluster name=\"{}\" files=\"{}\" lines=\"{}\" symbols=\"{}\" rank=\"{:.2}\">{}</cluster>\n",
+                    c.name,
+                    c.files.len(),
+                    c.total_lines,
+                    c.total_symbols,
+                    c.pagerank_sum,
+                    c.top_symbols.join(", ")
+                ));
+            }
+            if !god_nodes.is_empty() {
+                out.push_str("  <god_nodes>\n");
+                for g in god_nodes.iter().take(8) {
+                    out.push_str(&format!(
+                        "    {} (rank {:.2}, in={}, out={}, symbols={})\n",
+                        g.file_path, g.pagerank, g.in_degree, g.out_degree, g.symbols
+                    ));
+                }
+                out.push_str("  </god_nodes>\n");
+            }
+            if !cross_edges.is_empty() {
+                out.push_str("  <dependencies>\n");
+                for ((a, b), w) in &cross_edges {
+                    out.push_str(&format!("    {} -> {} ({} edges)\n", a, b, w));
+                }
+                out.push_str("  </dependencies>\n");
+            }
+            if !cycles.is_empty() {
+                out.push_str(&format!("  <cycles count=\"{}\">\n", cycles.len()));
+                for cyc in cycles.iter().take(10) {
+                    out.push_str(&format!("    {}\n", cyc.join(" <-> ")));
+                }
+                out.push_str("  </cycles>\n");
+            }
+            out.push_str("</architecture>\n");
+        } else {
+            out.push_str(&format!(
+                "## Architecture Clusters (`{}` · {} Louvain communities · {} file cycles)\n\n",
+                repo_display_name(repo_root),
+                comms.len(),
+                cycles.len()
+            ));
+            for c in &comms {
+                out.push_str(&format!(
+                    "- **`{}`** ({} files · {} lines · {} symbols · rank {:.2})\n",
+                    c.name,
+                    c.files.len(),
+                    c.total_lines,
+                    c.total_symbols,
+                    c.pagerank_sum
+                ));
+            }
+            if !god_nodes.is_empty() {
+                out.push_str("\n### Top God Nodes\n");
+                for g in god_nodes.iter().take(8) {
+                    out.push_str(&format!(
+                        "- `{}` (rank {:.2} · in {} / out {} · {} symbols)\n",
+                        g.file_path, g.pagerank, g.in_degree, g.out_degree, g.symbols
+                    ));
+                }
+            }
+            if !cycles.is_empty() {
+                out.push_str("\n### Circular Dependencies\n");
+                for cyc in cycles.iter().take(10) {
+                    out.push_str(&format!("- `{}`\n", cyc.join("` ↔ `")));
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
     let symbols = store.all_symbols()?;
@@ -1341,6 +1576,378 @@ pub fn run_arch(
         }
     }
     Ok(out)
+}
+
+/// Audit unreferenced (`unused`) vs `test_only` symbols (`ripgraph dead`).
+pub fn run_dead(
+    repo_root: &Path,
+    path_prefix: Option<&str>,
+    include_exported: bool,
+    kind_filter: Option<model::SymbolKind>,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?)
+        .with_raw_calls(store.raw_calls()?);
+    let rep = graph.find_dead_symbols(path_prefix, include_exported, kind_filter);
+
+    if format == OutputFormat::Json {
+        return Ok(serde_json::to_string_pretty(&rep)?);
+    }
+    let mut out = String::new();
+    if format == OutputFormat::Xml {
+        out.push_str(&format!(
+            "<dead_code repo=\"{}\" scanned=\"{}\" unused=\"{}\" test_only=\"{}\" include_exported=\"{}\">\n",
+            repo_display_name(repo_root),
+            rep.scanned_symbols,
+            rep.unused.len(),
+            rep.test_only.len(),
+            include_exported
+        ));
+        if !rep.unused.is_empty() {
+            out.push_str("  <unused>\n");
+            for item in rep.unused.iter().take(80) {
+                let s = &item.symbol;
+                out.push_str(&format!(
+                    "    {}:L{}-{} | {} ({})\n",
+                    s.file_path,
+                    s.start_line,
+                    s.end_line,
+                    s.qualified_name,
+                    s.kind.as_str()
+                ));
+            }
+            out.push_str("  </unused>\n");
+        }
+        if !rep.test_only.is_empty() {
+            out.push_str("  <test_only>\n");
+            for item in rep.test_only.iter().take(80) {
+                let s = &item.symbol;
+                out.push_str(&format!(
+                    "    {}:L{}-{} | {} ({}) — tests: {}\n",
+                    s.file_path,
+                    s.start_line,
+                    s.end_line,
+                    s.qualified_name,
+                    s.kind.as_str(),
+                    item.test_callers.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            out.push_str("  </test_only>\n");
+        }
+        out.push_str("</dead_code>\n");
+    } else {
+        out.push_str(&format!(
+            "## Dead Code Audit (`{}` · {} scanned · {} unused · {} test-only)\n\n",
+            repo_display_name(repo_root),
+            rep.scanned_symbols,
+            rep.unused.len(),
+            rep.test_only.len()
+        ));
+        if !rep.unused.is_empty() {
+            out.push_str("### Unreferenced Symbols\n");
+            for item in rep.unused.iter().take(80) {
+                let s = &item.symbol;
+                out.push_str(&format!(
+                    "- `{}:L{}-{}` `{}` ({})\n",
+                    s.file_path,
+                    s.start_line,
+                    s.end_line,
+                    s.qualified_name,
+                    s.kind.as_str()
+                ));
+            }
+            out.push('\n');
+        }
+        if !rep.test_only.is_empty() {
+            out.push_str("### Test-Only Symbols\n");
+            for item in rep.test_only.iter().take(80) {
+                let s = &item.symbol;
+                out.push_str(&format!(
+                    "- `{}:L{}-{}` `{}` — tests: `{}`\n",
+                    s.file_path,
+                    s.start_line,
+                    s.end_line,
+                    s.qualified_name,
+                    item.test_callers.iter().take(4).cloned().collect::<Vec<_>>().join("`, `")
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Detect circular dependencies at the file or module level (`ripgraph cycles`).
+pub fn run_cycles(
+    repo_root: &Path,
+    level: &str,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+    let is_mod = level.eq_ignore_ascii_case("module") || level.eq_ignore_ascii_case("mod");
+    let cycles = if is_mod {
+        graph.find_module_cycles()
+    } else {
+        graph.find_file_cycles()
+    };
+    let level_label = if is_mod { "module" } else { "file" };
+
+    if format == OutputFormat::Json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "repo": repo_display_name(repo_root),
+            "level": level_label,
+            "count": cycles.len(),
+            "cycles": cycles,
+        }))?);
+    }
+    let mut out = String::new();
+    if format == OutputFormat::Xml {
+        out.push_str(&format!(
+            "<cycles repo=\"{}\" level=\"{}\" count=\"{}\">\n",
+            repo_display_name(repo_root),
+            level_label,
+            cycles.len()
+        ));
+        for (idx, c) in cycles.iter().enumerate() {
+            out.push_str(&format!(
+                "  <cycle index=\"{}\" size=\"{}\">{}</cycle>\n",
+                idx + 1,
+                c.len(),
+                c.join(" <-> ")
+            ));
+        }
+        out.push_str("</cycles>\n");
+    } else {
+        out.push_str(&format!(
+            "## Circular Dependencies (`{}` · {} level · {} cycles)\n\n",
+            repo_display_name(repo_root),
+            level_label,
+            cycles.len()
+        ));
+        if cycles.is_empty() {
+            out.push_str("_No circular dependencies detected._\n");
+        } else {
+            for (idx, c) in cycles.iter().enumerate() {
+                out.push_str(&format!("{}. ({} nodes) `{}`\n", idx + 1, c.len(), c.join("` ↔ `")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Structural symbol filter (`ripgraph find --kind ... --in ... --min-callers ...`).
+pub fn run_find(
+    repo_root: &Path,
+    filter: &graph::FindFilter<'_>,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+    let items = graph.find_symbols_filtered(filter);
+
+    if format == OutputFormat::Json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "repo": repo_display_name(repo_root),
+            "count": items.len(),
+            "items": items,
+        }))?);
+    }
+    let mut out = String::new();
+    if format == OutputFormat::Xml {
+        out.push_str(&format!(
+            "<find_results repo=\"{}\" count=\"{}\">\n",
+            repo_display_name(repo_root),
+            items.len()
+        ));
+        for it in &items {
+            let s = &it.symbol;
+            out.push_str(&format!(
+                "  <symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" kind=\"{}\" exported=\"{}\" prod_callers=\"{}\" test_callers=\"{}\">{}</symbol>\n",
+                s.file_path,
+                s.start_line,
+                s.end_line,
+                s.qualified_name,
+                s.kind.as_str(),
+                s.exported,
+                it.prod_callers,
+                it.test_callers,
+                s.signature
+            ));
+        }
+        out.push_str("</find_results>\n");
+    } else {
+        out.push_str(&format!(
+            "## ripgraph Find ({} matches)\n\n",
+            items.len()
+        ));
+        for it in &items {
+            let s = &it.symbol;
+            out.push_str(&format!(
+                "- `{}:L{}-{}` **`{}`** ({} · prod callers: {}, test callers: {})\n",
+                s.file_path,
+                s.start_line,
+                s.end_line,
+                s.qualified_name,
+                s.kind.as_str(),
+                it.prod_callers,
+                it.test_callers
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Generate a deterministic zero-LLM Markdown architecture & health report (`ripgraph report`).
+pub fn run_report(
+    repo_root: &Path,
+    out_path: Option<&Path>,
+    auto_sync: bool,
+) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let files = store.all_files()?;
+    let symbols = store.all_symbols()?;
+    let edges = store.all_edges()?;
+    let raw_calls = store.raw_calls()?;
+    let cached_roles = store.get_file_roles().unwrap_or_default();
+
+    let graph = CodeGraph::build(files.clone(), symbols.clone(), edges.clone())
+        .with_raw_calls(raw_calls);
+    let (clusters, cross_edges, god_nodes) = graph.detect_louvain_communities(None);
+    let file_cycles = graph.find_file_cycles();
+    let dead = graph.find_dead_symbols(None, false, None);
+
+    let mut lang_counts: HashMap<&'static str, usize> = HashMap::new();
+    for f in &files {
+        *lang_counts.entry(f.language.as_str()).or_insert(0) += 1;
+    }
+    let mut lang_vec: Vec<(&str, usize)> = lang_counts.into_iter().collect();
+    lang_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut entrypoints: Vec<String> = symbols
+        .iter()
+        .filter(|s| !s.is_test && matches!(s.name.as_str(), "main" | "run" | "serve"))
+        .map(|s| format!("`{}:{}` (L{}-{})", s.file_path, s.qualified_name, s.start_line, s.end_line))
+        .collect();
+    entrypoints.sort();
+    entrypoints.dedup();
+
+    let mut md = String::new();
+    md.push_str(&format!("# Repository Graph Report: `{}`\n\n", repo_display_name(repo_root)));
+    md.push_str(&format!(
+        "- **Files:** {} · **Symbols:** {} · **Edges:** {}\n",
+        files.len(),
+        symbols.len(),
+        edges.len()
+    ));
+    let langs_str: Vec<String> = lang_vec
+        .iter()
+        .map(|(l, c)| format!("{} ({})", l, c))
+        .collect();
+    md.push_str(&format!("- **Languages:** {}\n", langs_str.join(", ")));
+    md.push_str(&format!(
+        "- **Health:** {} Louvain communities · {} file cycle(s) · {} unreferenced / {} test-only internal symbols\n\n",
+        clusters.len(),
+        file_cycles.len(),
+        dead.unused.len(),
+        dead.test_only.len()
+    ));
+
+    md.push_str("## Top God Nodes (Highest Structural Centrality)\n\n");
+    md.push_str("| File | PageRank | Fan-In | Fan-Out | Symbols | Role |\n");
+    md.push_str("| :--- | ---: | ---: | ---: | ---: | :--- |\n");
+    for g in god_nodes.iter().take(10) {
+        let role = cached_roles
+            .get(&g.file_path)
+            .map(|(_, r, _)| r.as_str())
+            .unwrap_or("—");
+        md.push_str(&format!(
+            "| `{}` | {:.2} | {} | {} | {} | {} |\n",
+            g.file_path, g.pagerank, g.in_degree, g.out_degree, g.symbols, role
+        ));
+    }
+
+    md.push_str("\n## Louvain Functional Communities\n\n");
+    for c in clusters.iter().take(15) {
+        let syms_preview = if c.top_symbols.is_empty() {
+            String::new()
+        } else {
+            format!(" — key: `{}`", c.top_symbols.join("`, `"))
+        };
+        md.push_str(&format!(
+            "- **`{}`** ({} files · {} lines · {} symbols · rank {:.2}){}\n",
+            c.name,
+            c.files.len(),
+            c.total_lines,
+            c.total_symbols,
+            c.pagerank_sum,
+            syms_preview
+        ));
+    }
+
+    if !cross_edges.is_empty() {
+        md.push_str("\n## Strongest Cross-Community Couplings\n\n");
+        for ((a, b), w) in cross_edges.iter().take(12) {
+            md.push_str(&format!("- `{}` → `{}` ({} edges)\n", a, b, w));
+        }
+    }
+
+    md.push_str("\n## Circular Dependencies\n\n");
+    if file_cycles.is_empty() {
+        md.push_str("_None detected at file level._\n");
+    } else {
+        for (i, cyc) in file_cycles.iter().take(12).enumerate() {
+            md.push_str(&format!("{}. ({} files) `{}`\n", i + 1, cyc.len(), cyc.join("` ↔ `")));
+        }
+    }
+
+    if !entrypoints.is_empty() {
+        md.push_str("\n## Key Entrypoints\n\n");
+        for ep in entrypoints.iter().take(15) {
+            md.push_str(&format!("- {}\n", ep));
+        }
+    }
+
+    md.push_str("\n## Dead / Test-Only Internal Symbols\n\n");
+    if dead.unused.is_empty() && dead.test_only.is_empty() {
+        md.push_str("_No unreferenced or test-only internal symbols found._\n");
+    } else {
+        for item in dead.unused.iter().take(20) {
+            let s = &item.symbol;
+            md.push_str(&format!(
+                "- `[unused]` `{}:L{}-{}` `{}` ({})\n",
+                s.file_path,
+                s.start_line,
+                s.end_line,
+                s.qualified_name,
+                s.kind.as_str()
+            ));
+        }
+        for item in dead.test_only.iter().take(20) {
+            let s = &item.symbol;
+            md.push_str(&format!(
+                "- `[test-only]` `{}:L{}-{}` `{}` — used by `{}`\n",
+                s.file_path,
+                s.start_line,
+                s.end_line,
+                s.qualified_name,
+                item.test_callers.iter().take(3).cloned().collect::<Vec<_>>().join("`, `")
+            ));
+        }
+    }
+
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(p, &md)?;
+    }
+    Ok(md)
 }
 
 pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {

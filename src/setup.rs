@@ -24,9 +24,10 @@ Use `ripgraph` first for structured code navigation, symbol reading, and blast-r
 - **Architecture overview:** `ripgraph arch` (add `--semantic` if Laya is running)
 
 ### Reviewing / Refactoring / Cross-File Safety
-- **Start every review with diff blast radius:** `ripgraph diff` (or `ripgraph diff --base HEAD~3`)
+- **Start every review with diff blast radius:** `ripgraph diff` (or `ripgraph diff --tests` for impacted tests)
 - **Find every caller/user before changing or deleting a symbol:**
   `ripgraph impact <SymbolName> --task "<planned change>" --budget 3500`
+- **Audit unreferenced vs test-only internal symbols:** `ripgraph dead`
 - **Trace forward call pipeline:** `ripgraph impact <SymbolName> --direction callees`
 - **Shortest call chain between two symbols:** `ripgraph path <FromSymbol> <ToSymbol>`
 
@@ -249,6 +250,11 @@ pub fn install_agent_setup_with_options(
                 targets.push(repo_root.join("AGENTS.md"));
                 targets.push(repo_root.join(".cursor").join("rules").join("ripgraph.mdc"));
                 targets.push(repo_root.join(".windsurfrules"));
+                targets.push(repo_root.join("GEMINI.md"));
+                targets.push(repo_root.join(".clinerules"));
+                targets.push(repo_root.join("OPENCODE.md"));
+                targets.push(repo_root.join(".rules"));
+                targets.push(repo_root.join("CONVENTIONS.md"));
             }
             "claude" | "claude-code" => {
                 want_claude = true;
@@ -263,9 +269,24 @@ pub fn install_agent_setup_with_options(
             "windsurf" => {
                 targets.push(repo_root.join(".windsurfrules"));
             }
+            "gemini" | "gemini-cli" => {
+                targets.push(repo_root.join("GEMINI.md"));
+            }
+            "cline" | "roo" | "roocode" => {
+                targets.push(repo_root.join(".clinerules"));
+            }
+            "opencode" => {
+                targets.push(repo_root.join("OPENCODE.md"));
+            }
+            "zed" => {
+                targets.push(repo_root.join(".rules"));
+            }
+            "aider" => {
+                targets.push(repo_root.join("CONVENTIONS.md"));
+            }
             other => {
                 bail!(
-                    "Unknown agent '{}'. Supported: claude, codex, cursor, windsurf, all",
+                    "Unknown agent '{}'. Supported: claude, codex, cursor, windsurf, gemini, cline, opencode, zed, aider, all",
                     other
                 );
             }
@@ -384,6 +405,11 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
             repo_root.join(".cursor").join("rules").join("ripgraph.mdc"),
         ),
         (".windsurfrules", repo_root.join(".windsurfrules")),
+        ("GEMINI.md", repo_root.join("GEMINI.md")),
+        (".clinerules", repo_root.join(".clinerules")),
+        ("OPENCODE.md", repo_root.join("OPENCODE.md")),
+        (".rules", repo_root.join(".rules")),
+        ("CONVENTIONS.md", repo_root.join("CONVENTIONS.md")),
     ];
     let configured_agents: Vec<String> = agent_files
         .iter()

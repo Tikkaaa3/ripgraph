@@ -3078,13 +3078,18 @@ fn v010_batch1_hygiene_global_storage_hooks_install_watch_and_doctor() {
         true,
     )
     .unwrap();
-    assert_eq!(rep.updated_files.len(), 4);
+    assert_eq!(rep.updated_files.len(), 9);
     assert_eq!(rep.git_hooks.len(), 3);
     assert!(rep.claude_hook.is_some());
     assert!(tmp.path().join("CLAUDE.md").is_file());
     assert!(tmp.path().join("AGENTS.md").is_file());
     assert!(tmp.path().join(".cursor/rules/ripgraph.mdc").is_file());
     assert!(tmp.path().join(".windsurfrules").is_file());
+    assert!(tmp.path().join("GEMINI.md").is_file());
+    assert!(tmp.path().join(".clinerules").is_file());
+    assert!(tmp.path().join("OPENCODE.md").is_file());
+    assert!(tmp.path().join(".rules").is_file());
+    assert!(tmp.path().join("CONVENTIONS.md").is_file());
     let claude_settings =
         std::fs::read_to_string(tmp.path().join(".claude/settings.json")).unwrap();
     assert!(claude_settings.contains("PostToolUse") && claude_settings.contains("ripgraph sync"));
@@ -3109,7 +3114,7 @@ fn v010_batch1_hygiene_global_storage_hooks_install_watch_and_doctor() {
     assert_eq!(doc["index"]["exists"], true);
     assert_eq!(doc["git"]["info_exclude_clean"], true);
     assert_eq!(doc["git"]["hooks_installed"], 3);
-    assert_eq!(doc["agents"]["configured"].as_array().unwrap().len(), 4);
+    assert_eq!(doc["agents"]["configured"].as_array().unwrap().len(), 9);
 
     // 4. `hooks remove` cleans all 3 hooks cleanly
     let removed = ripgraph::setup::remove_git_hooks(tmp.path()).unwrap();
@@ -3960,4 +3965,316 @@ fn main() {
     ripgraph::ui::export_ui_html(tmp.path(), &ui_path).unwrap();
     let html = fs::read_to_string(&ui_path).unwrap();
     assert!(html.contains("j.items||j.symbols") && html.contains("sl.content??sl.code"));
+}
+
+#[test]
+fn v0120_phase1_dead_cycles_louvain_find_report_diff_tests_and_cross_lang_refs() {
+    let tmp = TempDir::new().unwrap();
+
+    // Rust files with a cycle (`alpha.rs <-> beta.rs`), an unused internal fn, a test-only internal fn, and a live fn
+    write_test_file(
+        &tmp,
+        "src/mod_a/alpha.rs",
+        r#"
+use crate::mod_b::beta::from_beta;
+
+pub fn from_alpha(x: i32) -> i32 {
+    if x > 0 { from_beta(x - 1) } else { live_helper(x) }
+}
+
+fn live_helper(x: i32) -> i32 { x + 1 }
+fn totally_unused_helper(x: i32) -> i32 { x + 2 }
+fn only_tested_helper(x: i32) -> i32 { x * 3 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tests_internal_helper() {
+        assert_eq!(only_tested_helper(2), 6);
+        assert_eq!(from_alpha(0), 1);
+    }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/mod_b/beta.rs",
+        r#"
+use crate::mod_a::alpha::from_alpha;
+
+pub fn from_beta(x: i32) -> i32 {
+    if x > 0 { from_alpha(x - 1) } else { 0 }
+}
+"#,
+    );
+
+    // TypeScript/TSX type + React component references
+    write_test_file(
+        &tmp,
+        "web/types.ts",
+        "export interface AuthConfig { issuer: string; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "web/NoteCard.tsx",
+        "export class NoteCard { render() { return null; } }\n",
+    );
+    write_test_file(
+        &tmp,
+        "web/App.tsx",
+        r#"
+import { AuthConfig } from "./types";
+import { NoteCard } from "./NoteCard";
+
+export function renderApp(cfg: AuthConfig) {
+    return <NoteCard title={cfg.issuer} />;
+}
+"#,
+    );
+
+    // Python type hint + exception references
+    write_test_file(
+        &tmp,
+        "py/errors.py",
+        "class BillingError(Exception):\n    pass\n",
+    );
+    write_test_file(
+        &tmp,
+        "py/charge.py",
+        r#"
+from py.errors import BillingError
+
+def charge_user(amount: int) -> None:
+    if amount <= 0:
+        raise BillingError("invalid")
+"#,
+    );
+
+    // Go struct composite literal + type annotation references
+    write_test_file(
+        &tmp,
+        "go/config.go",
+        "package app\n\ntype ServerConfig struct { Port int }\n",
+    );
+    write_test_file(
+        &tmp,
+        "go/server.go",
+        r#"
+package app
+
+func DefaultConfig() ServerConfig {
+    return ServerConfig{Port: 8080}
+}
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // 1. `ripgraph dead` separates truly `unused` vs `test_only` internal functions cleanly
+    let dead_xml = ripgraph::run_dead(tmp.path(), None, false, None, OutputFormat::Xml, false).unwrap();
+    assert!(
+        dead_xml.contains("<unused>")
+            && dead_xml.contains("totally_unused_helper")
+            && dead_xml.contains("<test_only>")
+            && dead_xml.contains("only_tested_helper")
+            && dead_xml.contains("tests_internal_helper")
+            && !dead_xml.contains("live_helper"),
+        "unexpected dead code report:\n{}",
+        dead_xml
+    );
+
+    // 2. `ripgraph cycles` detects both file-level and module-level circular dependencies
+    let file_cyc = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(
+        file_cyc.contains("src/mod_a/alpha.rs") && file_cyc.contains("src/mod_b/beta.rs"),
+        "expected file cycle alpha <-> beta:\n{}",
+        file_cyc
+    );
+    let mod_cyc = ripgraph::run_cycles(tmp.path(), "module", OutputFormat::Xml, false).unwrap();
+    assert!(
+        mod_cyc.contains("src/mod_a") && mod_cyc.contains("src/mod_b"),
+        "expected module cycle mod_a <-> mod_b:\n{}",
+        mod_cyc
+    );
+
+    // 3. `ripgraph arch --clusters` runs pure-Rust Louvain communities + God Nodes + cycles
+    let clusters = ripgraph::run_arch_with_options(
+        tmp.path(),
+        None,
+        2500,
+        false,
+        true,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        clusters.contains("mode=\"louvain_clusters\"")
+            && clusters.contains("<god_nodes>")
+            && clusters.contains("<cycles"),
+        "unexpected louvain arch output:\n{}",
+        clusters
+    );
+
+    // 4. `ripgraph find` filters structurally by kind & caller count
+    let found = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: Some(ripgraph::model::SymbolKind::Function),
+            path_prefix: Some("src/mod_a"),
+            name_contains: None,
+            min_callers: Some(1),
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 20,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        found.contains("from_alpha")
+            && found.contains("live_helper")
+            && !found.contains("totally_unused_helper"),
+        "unexpected find output:\n{}",
+        found
+    );
+
+    // 5. `ripgraph report --out GRAPH_REPORT.md` generates deterministic markdown report
+    let rep_path = tmp.path().join("GRAPH_REPORT.md");
+    let md = ripgraph::run_report(tmp.path(), Some(&rep_path), false).unwrap();
+    assert!(rep_path.is_file());
+    assert!(
+        md.contains("## Top God Nodes")
+            && md.contains("## Louvain Functional Communities")
+            && md.contains("## Circular Dependencies")
+            && md.contains("totally_unused_helper"),
+        "unexpected GRAPH_REPORT.md:\n{}",
+        md
+    );
+
+    // 6. Cross-language `References` edges for TS/TSX, Python, and Go
+    let imp_ts = ripgraph::run_impact(
+        tmp.path(),
+        "AuthConfig",
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_ts.contains("web/App.tsx") && imp_ts.contains("renderApp"),
+        "expected TS interface ref AuthConfig -> renderApp:\n{}",
+        imp_ts
+    );
+
+    let imp_jsx = ripgraph::run_impact(
+        tmp.path(),
+        "NoteCard",
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_jsx.contains("web/App.tsx") && imp_jsx.contains("renderApp"),
+        "expected TSX component ref NoteCard -> renderApp:\n{}",
+        imp_jsx
+    );
+
+    let imp_py = ripgraph::run_impact(
+        tmp.path(),
+        "BillingError",
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_py.contains("py/charge.py") && imp_py.contains("charge_user"),
+        "expected Python exception ref BillingError -> charge_user:\n{}",
+        imp_py
+    );
+
+    let imp_go = ripgraph::run_impact(
+        tmp.path(),
+        "ServerConfig",
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_go.contains("go/server.go") && imp_go.contains("DefaultConfig"),
+        "expected Go struct ref ServerConfig -> DefaultConfig:\n{}",
+        imp_go
+    );
+
+    // 7. `ripgraph diff --tests` (plain & XML) maps modified Rust function to impacted test file
+    let init_ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(tmp.path())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if init_ok {
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(tmp.path())
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(tmp.path())
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["add", "src"])
+            .current_dir(tmp.path())
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(tmp.path())
+            .status();
+
+        // Modify `only_tested_helper` in `src/mod_a/alpha.rs`
+        let alpha_path = tmp.path().join("src/mod_a/alpha.rs");
+        let cur = fs::read_to_string(&alpha_path).unwrap();
+        fs::write(&alpha_path, cur.replace("x * 3", "x * 4")).unwrap();
+
+        let diff_plain = ripgraph::run_diff_with_options(
+            tmp.path(),
+            None,
+            2500,
+            ClassifierBackend::None,
+            OutputFormat::Xml,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            diff_plain.contains("src/mod_a/alpha.rs"),
+            "expected diff --tests --format plain to list impacted test file:\n{}",
+            diff_plain
+        );
+    }
 }

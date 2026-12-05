@@ -540,6 +540,33 @@ pub fn serve_ui(repo_root: &Path, port: u16, auto_open: bool) -> Result<()> {
                     }
                 }
             }
+            "/api/dead" => {
+                let inc_exp = params
+                    .get("include_exported")
+                    .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                match crate::run_dead(repo_root, None, inc_exp, None, OutputFormat::Json, false) {
+                    Ok(body) => {
+                        write_http_response(&mut stream, "200 OK", "application/json", body.as_bytes());
+                    }
+                    Err(e) => {
+                        let body = serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
+                        write_http_response(&mut stream, "400 Bad Request", "application/json", &body);
+                    }
+                }
+            }
+            "/api/cycles" => {
+                let level = params.get("level").map(|s| s.as_str()).unwrap_or("file");
+                match crate::run_cycles(repo_root, level, OutputFormat::Json, false) {
+                    Ok(body) => {
+                        write_http_response(&mut stream, "200 OK", "application/json", body.as_bytes());
+                    }
+                    Err(e) => {
+                        let body = serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
+                        write_http_response(&mut stream, "400 Bad Request", "application/json", &body);
+                    }
+                }
+            }
             _ => {
                 write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found");
             }

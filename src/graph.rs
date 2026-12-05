@@ -48,6 +48,59 @@ pub struct UnresolvedSliceSpec {
     pub suggestions: Vec<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CommunityCluster {
+    pub id: usize,
+    pub name: String,
+    pub files: Vec<String>,
+    pub total_lines: usize,
+    pub total_symbols: usize,
+    pub pagerank_sum: f64,
+    pub top_symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GodNode {
+    pub file_path: String,
+    pub pagerank: f64,
+    pub in_degree: usize,
+    pub out_degree: usize,
+    pub symbols: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeadSymbolEntry {
+    pub symbol: Symbol,
+    pub test_callers: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeadCodeReport {
+    pub unused: Vec<DeadSymbolEntry>,
+    pub test_only: Vec<DeadSymbolEntry>,
+    pub scanned_symbols: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct FindFilter<'a> {
+    pub kind: Option<SymbolKind>,
+    pub path_prefix: Option<&'a str>,
+    pub name_contains: Option<&'a str>,
+    pub min_callers: Option<usize>,
+    pub max_callers: Option<usize>,
+    pub exported_only: bool,
+    pub unused_only: bool,
+    pub include_tests: bool,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FindResultItem {
+    pub symbol: Symbol,
+    pub prod_callers: usize,
+    pub test_callers: usize,
+}
+
 pub struct CodeGraph {
     pub files: HashMap<i64, FileRecord>,
     pub symbols: HashMap<i64, Symbol>,
@@ -1502,6 +1555,17 @@ impl CodeGraph {
                 .then_with(|| a.line.cmp(&b.line))
         });
 
+        let files_with_direct_usage: HashSet<&str> = hop1_callers
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.edge_kind,
+                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                )
+            })
+            .map(|c| c.file_path.as_str())
+            .collect();
+
         let prod_hop1_count = hop1_callers
             .iter()
             .filter(|c| {
@@ -1509,7 +1573,9 @@ impl CodeGraph {
                     && (matches!(
                         c.edge_kind,
                         EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                    ) || (is_type_or_const && c.edge_kind == EdgeKind::Imports))
+                    ) || (is_type_or_const
+                        && c.edge_kind == EdgeKind::Imports
+                        && !files_with_direct_usage.contains(c.file_path.as_str())))
             })
             .count();
 
@@ -1520,7 +1586,9 @@ impl CodeGraph {
                     && (matches!(
                         c.edge_kind,
                         EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                    ) || (is_type_or_const && c.edge_kind == EdgeKind::Imports))
+                    ) || (is_type_or_const
+                        && c.edge_kind == EdgeKind::Imports
+                        && !files_with_direct_usage.contains(c.file_path.as_str())))
             })
             .count();
 
@@ -2594,6 +2662,760 @@ impl CodeGraph {
             .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
             .cloned()
     }
+
+    /// Detect circular dependencies among non-test code files using Tarjan's SCC algorithm (<5ms).
+    pub fn find_file_cycles(&self) -> Vec<Vec<String>> {
+        let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut nodes: Vec<i64> = self
+            .files
+            .values()
+            .filter(|f| !f.is_test && f.language.is_code())
+            .map(|f| f.id)
+            .collect();
+        nodes.sort_unstable();
+        let node_set: HashSet<i64> = nodes.iter().copied().collect();
+
+        for e in &self.edges {
+            if e.src_file_id == e.dst_file_id {
+                continue;
+            }
+            if !matches!(
+                e.kind,
+                EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+            ) {
+                continue;
+            }
+            if node_set.contains(&e.src_file_id) && node_set.contains(&e.dst_file_id) {
+                adj.entry(e.src_file_id).or_default().push(e.dst_file_id);
+            }
+        }
+        for list in adj.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+
+        let sccs = tarjan_sccs(&nodes, &adj);
+        let mut cycles: Vec<Vec<String>> = sccs
+            .into_iter()
+            .filter(|scc| scc.len() >= 2)
+            .map(|scc| {
+                let mut paths: Vec<String> = scc
+                    .into_iter()
+                    .filter_map(|id| self.files.get(&id).map(|f| f.path.clone()))
+                    .collect();
+                paths.sort();
+                paths
+            })
+            .collect();
+        cycles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        cycles
+    }
+
+    /// Detect circular dependencies at the 2-segment module level using Tarjan's SCC algorithm.
+    pub fn find_module_cycles(&self) -> Vec<Vec<String>> {
+        let mod_of = |path: &str| -> String {
+            let parts: Vec<&str> = path.split('/').collect();
+            if parts.len() <= 1 {
+                "<root>".to_string()
+            } else if parts.len() == 2 {
+                parts[0].to_string()
+            } else {
+                format!("{}/{}", parts[0], parts[1])
+            }
+        };
+
+        let mut mod_to_id: HashMap<String, i64> = HashMap::new();
+        let mut id_to_mod: Vec<String> = Vec::new();
+        let mut intern = |m: String| -> i64 {
+            if let Some(&id) = mod_to_id.get(&m) {
+                id
+            } else {
+                let id = id_to_mod.len() as i64;
+                id_to_mod.push(m.clone());
+                mod_to_id.insert(m, id);
+                id
+            }
+        };
+
+        let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+        for e in &self.edges {
+            if !matches!(
+                e.kind,
+                EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+            ) {
+                continue;
+            }
+            let (Some(sf), Some(df)) = (
+                self.files.get(&e.src_file_id),
+                self.files.get(&e.dst_file_id),
+            ) else {
+                continue;
+            };
+            if sf.is_test || df.is_test || !sf.language.is_code() || !df.language.is_code() {
+                continue;
+            }
+            let sm = mod_of(&sf.path);
+            let dm = mod_of(&df.path);
+            if sm != dm {
+                let sid = intern(sm);
+                let did = intern(dm);
+                adj.entry(sid).or_default().push(did);
+            }
+        }
+        for list in adj.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let nodes: Vec<i64> = (0..id_to_mod.len() as i64).collect();
+        let sccs = tarjan_sccs(&nodes, &adj);
+        let mut cycles: Vec<Vec<String>> = sccs
+            .into_iter()
+            .filter(|scc| scc.len() >= 2)
+            .map(|scc| {
+                let mut mods: Vec<String> = scc
+                    .into_iter()
+                    .filter_map(|id| id_to_mod.get(id as usize).cloned())
+                    .collect();
+                mods.sort();
+                mods
+            })
+            .collect();
+        cycles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        cycles
+    }
+
+    /// Pure-Rust deterministic Louvain modularity community detection over structural file edges,
+    /// returning `(clusters, cross_cluster_edges, top_god_nodes)`.
+    pub fn detect_louvain_communities(
+        &self,
+        focus: Option<&str>,
+    ) -> (Vec<CommunityCluster>, Vec<((String, String), usize)>, Vec<GodNode>) {
+        let pr = self.file_pagerank(None, 0.85, 20);
+        let focus_l = focus
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut fids: Vec<i64> = self
+            .files
+            .values()
+            .filter(|f| {
+                if f.is_test {
+                    return false;
+                }
+                if let Some(ref fl) = focus_l {
+                    f.path.to_ascii_lowercase().contains(fl)
+                } else {
+                    true
+                }
+            })
+            .map(|f| f.id)
+            .collect();
+        fids.sort_by(|a, b| self.files[a].path.cmp(&self.files[b].path));
+        if fids.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let fid_to_idx: HashMap<i64, usize> =
+            fids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let n = fids.len();
+
+        // Build undirected weighted adjacency for Louvain modularity + directed degree counts for God Nodes
+        let mut adj: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n];
+        let mut in_deg = vec![0usize; n];
+        let mut out_deg = vec![0usize; n];
+        for e in &self.edges {
+            if e.src_file_id == e.dst_file_id {
+                continue;
+            }
+            let (Some(&u), Some(&v)) = (
+                fid_to_idx.get(&e.src_file_id),
+                fid_to_idx.get(&e.dst_file_id),
+            ) else {
+                continue;
+            };
+            let w = match e.kind {
+                EdgeKind::Calls => e.weight * 1.4,
+                EdgeKind::References => e.weight * 1.2,
+                EdgeKind::Imports => e.weight * 1.0,
+                EdgeKind::Inherits => e.weight * 1.3,
+                EdgeKind::RouteLink => e.weight * 1.0,
+                EdgeKind::CoChange => e.weight * 0.5,
+                EdgeKind::TestOf | EdgeKind::DocMentions => continue,
+            };
+            *adj[u].entry(v).or_insert(0.0) += w;
+            *adj[v].entry(u).or_insert(0.0) += w;
+            out_deg[u] += 1;
+            in_deg[v] += 1;
+        }
+
+        let mut ki = vec![0.0_f64; n];
+        let mut total_m2 = 0.0_f64;
+        for i in 0..n {
+            let s: f64 = adj[i].values().sum();
+            ki[i] = s;
+            total_m2 += s;
+        }
+
+        let mut comm: Vec<usize> = (0..n).collect();
+        if total_m2 > 1e-9 {
+            let mut sigma_tot = ki.clone();
+            for _pass in 0..12 {
+                let mut moved = false;
+                for i in 0..n {
+                    if adj[i].is_empty() {
+                        continue;
+                    }
+                    let c_old = comm[i];
+                    sigma_tot[c_old] -= ki[i];
+
+                    let mut neigh_weights: HashMap<usize, f64> = HashMap::new();
+                    for (&nbr, &w) in &adj[i] {
+                        *neigh_weights.entry(comm[nbr]).or_insert(0.0) += w;
+                    }
+
+                    let mut best_c = c_old;
+                    let mut best_gain = 0.0_f64;
+                    let mut cand_comms: Vec<(usize, f64)> = neigh_weights.into_iter().collect();
+                    cand_comms.sort_by_key(|(c, _)| *c);
+                    for (c, k_i_in) in cand_comms {
+                        let gain = k_i_in - (sigma_tot[c] * ki[i]) / total_m2;
+                        if gain > best_gain + 1e-9 {
+                            best_gain = gain;
+                            best_c = c;
+                        }
+                    }
+
+                    comm[i] = best_c;
+                    sigma_tot[best_c] += ki[i];
+                    if best_c != c_old {
+                        moved = true;
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+
+        // Group files by detected community (merge isolated singletons with same directory prefix)
+        let mut by_comm: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (idx, &c) in comm.iter().enumerate() {
+            by_comm.entry(c).or_default().push(idx);
+        }
+
+        let mut raw_clusters: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        let mut ordered_comms: Vec<(usize, Vec<usize>)> = by_comm.into_iter().collect();
+        ordered_comms.sort_by_key(|(c, _)| *c);
+
+        for (_, idxs) in ordered_comms {
+            // Infer human-readable cluster name from dominant directory prefix or top PageRank file
+            let mut dir_counts: HashMap<String, usize> = HashMap::new();
+            for &idx in &idxs {
+                let path = &self.files[&fids[idx]].path;
+                let dir = path
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.to_string())
+                    .unwrap_or_else(|| "<root>".to_string());
+                *dir_counts.entry(dir).or_insert(0) += 1;
+            }
+            let top_dir = dir_counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(d, _)| d)
+                .unwrap_or_else(|| "cluster".to_string());
+            let top_file = idxs
+                .iter()
+                .max_by(|&&a, &&b| {
+                    pr.get(&fids[a])
+                        .copied()
+                        .unwrap_or(0.0)
+                        .partial_cmp(&pr.get(&fids[b]).copied().unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|&idx| {
+                    self.files[&fids[idx]]
+                        .path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let base_name = if idxs.len() == 1 && !top_file.is_empty() {
+                format!("{}/{}", top_dir, top_file)
+            } else if !top_file.is_empty() && top_dir != "<root>" {
+                format!("{} ({})", top_dir, top_file)
+            } else {
+                top_dir
+            };
+            let seq = name_counts.entry(base_name.clone()).or_insert(0);
+            *seq += 1;
+            let final_name = if *seq == 1 {
+                base_name
+            } else {
+                format!("{} #{}", base_name, seq)
+            };
+            raw_clusters.push((final_name, idxs));
+        }
+
+        let mut idx_to_cluster_name: HashMap<usize, String> = HashMap::new();
+        let mut clusters: Vec<CommunityCluster> = Vec::new();
+        for (cid, (name, idxs)) in raw_clusters.into_iter().enumerate() {
+            let mut file_paths = Vec::new();
+            let mut total_lines = 0usize;
+            let mut total_symbols = 0usize;
+            let mut pr_sum = 0.0_f64;
+            let mut sym_cands: Vec<(f64, String)> = Vec::new();
+            for &idx in &idxs {
+                idx_to_cluster_name.insert(idx, name.clone());
+                let f = &self.files[&fids[idx]];
+                let fpr = pr.get(&f.id).copied().unwrap_or(0.0);
+                file_paths.push(f.path.clone());
+                total_lines += f.line_count;
+                pr_sum += fpr;
+                if let Some(sids) = self.symbols_by_file.get(&f.id) {
+                    total_symbols += sids.len();
+                    for &sid in sids {
+                        if let Some(s) = self.symbols.get(&sid) {
+                            if s.exported && !s.is_test && s.kind != SymbolKind::Heading {
+                                sym_cands.push((fpr, s.qualified_name.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            file_paths.sort();
+            sym_cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut top_symbols = Vec::new();
+            for (_, sn) in sym_cands {
+                if top_symbols.len() >= 6 {
+                    break;
+                }
+                if !top_symbols.contains(&sn) {
+                    top_symbols.push(sn);
+                }
+            }
+            clusters.push(CommunityCluster {
+                id: cid,
+                name,
+                files: file_paths,
+                total_lines,
+                total_symbols,
+                pagerank_sum: (pr_sum * 100.0).round() / 100.0,
+                top_symbols,
+            });
+        }
+        clusters.sort_by(|a, b| {
+            b.pagerank_sum
+                .partial_cmp(&a.pagerank_sum)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.files.len().cmp(&a.files.len()))
+        });
+
+        let mut cross_edges_map: HashMap<(String, String), usize> = HashMap::new();
+        for e in &self.edges {
+            if !matches!(
+                e.kind,
+                EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+            ) {
+                continue;
+            }
+            let (Some(&u), Some(&v)) = (
+                fid_to_idx.get(&e.src_file_id),
+                fid_to_idx.get(&e.dst_file_id),
+            ) else {
+                continue;
+            };
+            if let (Some(cu), Some(cv)) = (idx_to_cluster_name.get(&u), idx_to_cluster_name.get(&v)) {
+                if cu != cv {
+                    *cross_edges_map.entry((cu.clone(), cv.clone())).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut cross_edges: Vec<((String, String), usize)> = cross_edges_map.into_iter().collect();
+        cross_edges.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut god_nodes: Vec<GodNode> = (0..n)
+            .map(|i| {
+                let f = &self.files[&fids[i]];
+                GodNode {
+                    file_path: f.path.clone(),
+                    pagerank: (pr.get(&f.id).copied().unwrap_or(0.0) * 100.0).round() / 100.0,
+                    in_degree: in_deg[i],
+                    out_degree: out_deg[i],
+                    symbols: self.symbols_by_file.get(&f.id).map(|v| v.len()).unwrap_or(0),
+                }
+            })
+            .collect();
+        // Weight PageRank by log fan-in so isolated 2-file co-change loops (`install.sh <-> install.ps1`)
+        // never outrank genuine architectural hubs (`model.rs`, `store.rs`, `graph.rs`).
+        let hub_score = |g: &GodNode| -> f64 { g.pagerank * ((g.in_degree as f64) + 1.0).ln() };
+        god_nodes.sort_by(|a, b| {
+            hub_score(b)
+                .partial_cmp(&hub_score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.in_degree.cmp(&a.in_degree))
+        });
+        god_nodes.truncate(12);
+
+        (clusters, cross_edges, god_nodes)
+    }
+
+    /// Count `(prod_callers, test_callers, test_caller_labels)` for a symbol using incoming
+    /// Calls, References, Inherits, and (for types/consts) Imports edges.
+    fn symbol_caller_counts(&self, s: &Symbol) -> (usize, usize, Vec<String>) {
+        let is_type_or_const = matches!(
+            s.kind,
+            SymbolKind::Class
+                | SymbolKind::Interface
+                | SymbolKind::Struct
+                | SymbolKind::Trait
+                | SymbolKind::Enum
+                | SymbolKind::TypeAlias
+                | SymbolKind::Constant
+        );
+        let mut prod = 0usize;
+        let mut test = 0usize;
+        let mut test_files: Vec<String> = Vec::new();
+        if let Some(in_edges) = self.sym_in.get(&s.id) {
+            for &eidx in in_edges {
+                let e = &self.edges[eidx];
+                if e.src_symbol_id == Some(s.id) {
+                    continue;
+                }
+                let relevant = matches!(
+                    e.kind,
+                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                ) || (is_type_or_const && e.kind == EdgeKind::Imports);
+                if !relevant {
+                    continue;
+                }
+                let src_file = self.files.get(&e.src_file_id);
+                let src_sym = e.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                let is_test = src_file.map(|f| f.is_test).unwrap_or(false)
+                    || src_sym.map(|sym| sym.is_test).unwrap_or(false);
+                if is_test {
+                    test += 1;
+                    if let Some(sf) = src_file {
+                        let label = match src_sym {
+                            Some(sym) => format!("{}:{}", sf.path, sym.qualified_name),
+                            None => sf.path.clone(),
+                        };
+                        if !test_files.contains(&label) {
+                            test_files.push(label);
+                        }
+                    }
+                } else {
+                    prod += 1;
+                }
+            }
+        }
+        test_files.sort();
+        (prod, test, test_files)
+    }
+
+    /// Audit unreferenced (`unused`) vs `test_only` code symbols, automatically excluding common
+    /// entrypoints (`main`, trait/dunder methods, route targets, and optionally `pub`/exported APIs).
+    pub fn find_dead_symbols(
+        &self,
+        path_prefix: Option<&str>,
+        include_exported: bool,
+        kind_filter: Option<SymbolKind>,
+    ) -> DeadCodeReport {
+        let pref_l = path_prefix
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let route_target_files: HashSet<i64> = self
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::RouteLink)
+            .map(|e| e.dst_file_id)
+            .collect();
+
+        let is_entrypoint_or_trait_method = |s: &Symbol| -> bool {
+            let nl = s.name.to_ascii_lowercase();
+            if matches!(
+                nl.as_str(),
+                "main"
+                    | "init"
+                    | "new"
+                    | "default"
+                    | "constructor"
+                    | "__init__"
+                    | "__str__"
+                    | "__repr__"
+                    | "__eq__"
+                    | "__hash__"
+                    | "__len__"
+                    | "__iter__"
+                    | "__next__"
+                    | "__enter__"
+                    | "__exit__"
+                    | "fmt"
+                    | "drop"
+                    | "clone"
+                    | "from"
+                    | "into"
+                    | "try_from"
+                    | "try_into"
+                    | "as_ref"
+                    | "as_mut"
+                    | "deref"
+                    | "deref_mut"
+                    | "eq"
+                    | "ne"
+                    | "cmp"
+                    | "partial_cmp"
+                    | "hash"
+                    | "next"
+                    | "poll"
+                    | "servehttp"
+                    | "error"
+                    | "string"
+                    | "render"
+            ) {
+                return true;
+            }
+            // Skip `lib.rs` / `index.ts` / `__init__.py` top-level exported API symbols unless `--include-exported`
+            if s.exported
+                && (s.file_path.ends_with("/lib.rs")
+                    || s.file_path == "src/lib.rs"
+                    || s.file_path.ends_with("/index.ts")
+                    || s.file_path.ends_with("/__init__.py"))
+            {
+                return true;
+            }
+            false
+        };
+
+        let mut unused = Vec::new();
+        let mut test_only = Vec::new();
+        let mut scanned = 0usize;
+
+        let mut syms: Vec<&Symbol> = self.symbols.values().collect();
+        syms.sort_by(|a, b| a.file_path.cmp(&b.file_path).then_with(|| a.start_line.cmp(&b.start_line)));
+
+        for s in syms {
+            if matches!(s.kind, SymbolKind::Heading | SymbolKind::Module) {
+                continue;
+            }
+            // Skip constants by default unless `--kind const` is explicitly requested (constants
+            // are read by value rather than invoked, avoiding ALL_CAPS constant noise).
+            if kind_filter.is_none() && s.kind == SymbolKind::Constant {
+                continue;
+            }
+            if let Some(kf) = kind_filter {
+                if s.kind != kf {
+                    continue;
+                }
+            }
+            let file_is_test = self
+                .files
+                .get(&s.file_id)
+                .map(|f| f.is_test)
+                .unwrap_or(false);
+            if s.is_test || file_is_test {
+                continue;
+            }
+            if let Some(ref pl) = pref_l {
+                if !s.file_path.to_ascii_lowercase().contains(pl) {
+                    continue;
+                }
+            }
+            if !include_exported && s.exported {
+                continue;
+            }
+            if is_entrypoint_or_trait_method(s) {
+                continue;
+            }
+            // Skip functions inside HTTP route-linked handler files if exported
+            if s.exported && route_target_files.contains(&s.file_id) {
+                continue;
+            }
+            scanned += 1;
+
+            let (prod, test, test_callers) = self.symbol_caller_counts(s);
+            if prod == 0 {
+                if test > 0 {
+                    test_only.push(DeadSymbolEntry {
+                        symbol: s.clone(),
+                        test_callers,
+                    });
+                } else {
+                    // Check if any raw unresolved call matches `s.name` (avoid false positives on dynamic/callback calls)
+                    let has_raw = self
+                        .raw_calls_by_callee
+                        .get(&s.name)
+                        .map(|list| {
+                            list.iter().any(|(fid, _, recv, ln)| {
+                                recv.as_deref() != Some("@type")
+                                    && !(*fid == s.file_id
+                                        && *ln >= s.start_line
+                                        && *ln <= s.end_line)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !has_raw {
+                        unused.push(DeadSymbolEntry {
+                            symbol: s.clone(),
+                            test_callers: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        DeadCodeReport {
+            unused,
+            test_only,
+            scanned_symbols: scanned,
+        }
+    }
+
+    /// Ergonomic structural graph filter (`ripgraph find --kind ... --in ... --min-callers ...`).
+    pub fn find_symbols_filtered(&self, filter: &FindFilter<'_>) -> Vec<FindResultItem> {
+        let pref_l = filter
+            .path_prefix
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let name_l = filter
+            .name_contains
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut items = Vec::new();
+        for s in self.symbols.values() {
+            if let Some(kf) = filter.kind {
+                if s.kind != kf {
+                    continue;
+                }
+            }
+            let is_test = s.is_test
+                || self
+                    .files
+                    .get(&s.file_id)
+                    .map(|f| f.is_test)
+                    .unwrap_or(false);
+            if !filter.include_tests && is_test {
+                continue;
+            }
+            if filter.exported_only && !s.exported {
+                continue;
+            }
+            if let Some(ref pl) = pref_l {
+                if !s.file_path.to_ascii_lowercase().contains(pl) {
+                    continue;
+                }
+            }
+            if let Some(ref nl) = name_l {
+                if !s.name.to_ascii_lowercase().contains(nl)
+                    && !s.qualified_name.to_ascii_lowercase().contains(nl)
+                {
+                    continue;
+                }
+            }
+            let (prod_callers, test_callers, _) = self.symbol_caller_counts(s);
+            if filter.unused_only && prod_callers > 0 {
+                continue;
+            }
+            if let Some(min_c) = filter.min_callers {
+                if prod_callers < min_c {
+                    continue;
+                }
+            }
+            if let Some(max_c) = filter.max_callers {
+                if prod_callers > max_c {
+                    continue;
+                }
+            }
+            items.push(FindResultItem {
+                symbol: s.clone(),
+                prod_callers,
+                test_callers,
+            });
+        }
+
+        items.sort_by(|a, b| {
+            b.prod_callers
+                .cmp(&a.prod_callers)
+                .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
+                .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
+        });
+        items.truncate(filter.limit.max(1));
+        items
+    }
+}
+
+/// Deterministic iterative Tarjan Strongly Connected Components over integer node IDs
+/// (heap-allocated call stack so arbitrarily large cyclic graphs can never overflow the stack).
+fn tarjan_sccs(nodes: &[i64], adj: &HashMap<i64, Vec<i64>>) -> Vec<Vec<i64>> {
+    let mut index = 0usize;
+    let mut indices: HashMap<i64, usize> = HashMap::new();
+    let mut lowlink: HashMap<i64, usize> = HashMap::new();
+    let mut on_stack: HashSet<i64> = HashSet::new();
+    let mut tarjan_stack: Vec<i64> = Vec::new();
+    let mut sccs: Vec<Vec<i64>> = Vec::new();
+
+    for &start in nodes {
+        if indices.contains_key(&start) {
+            continue;
+        }
+        // `(node, next_neighbor_idx)`
+        let mut call_stack: Vec<(i64, usize)> = vec![(start, 0)];
+        indices.insert(start, index);
+        lowlink.insert(start, index);
+        index += 1;
+        tarjan_stack.push(start);
+        on_stack.insert(start);
+
+        while let Some((v, ni)) = call_stack.last_mut() {
+            let v_id = *v;
+            let nbrs = adj.get(&v_id).map(|v| v.as_slice()).unwrap_or(&[]);
+            if *ni < nbrs.len() {
+                let w = nbrs[*ni];
+                *ni += 1;
+                if !indices.contains_key(&w) {
+                    indices.insert(w, index);
+                    lowlink.insert(w, index);
+                    index += 1;
+                    tarjan_stack.push(w);
+                    on_stack.insert(w);
+                    call_stack.push((w, 0));
+                } else if on_stack.contains(&w) {
+                    let iw = indices[&w];
+                    let lv = lowlink.get_mut(&v_id).unwrap();
+                    if iw < *lv {
+                        *lv = iw;
+                    }
+                }
+            } else {
+                call_stack.pop();
+                if lowlink[&v_id] == indices[&v_id] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack.remove(&w);
+                        comp.push(w);
+                        if w == v_id {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+                if let Some(&(parent, _)) = call_stack.last() {
+                    let lv = lowlink[&v_id];
+                    let lp = lowlink.get_mut(&parent).unwrap();
+                    if lv < *lp {
+                        *lp = lv;
+                    }
+                }
+            }
+        }
+    }
+    sccs
 }
 
 /// Apply hub caps after optional System-1 reranking so the highest-relevance callers survive,
