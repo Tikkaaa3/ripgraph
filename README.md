@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/Tikkaaa3/ripgraph?style=flat&color=blue)](https://github.com/Tikkaaa3/ripgraph/releases/latest)
 [![Crates.io](https://img.shields.io/crates/v/ripgraph?style=flat&color=orange)](https://crates.io/crates/ripgraph)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Languages](https://img.shields.io/badge/languages-13-blue)](#supported-languages)
+[![Languages](https://img.shields.io/badge/languages-16-blue)](#supported-languages)
 [![Zero Daemon](https://img.shields.io/badge/runtime-standalone_%2F_zero_daemon-lightgrey)](#design-principles)
 
 **A fast, local-first AST code graph and token-budgeted context packer for AI coding agents and developers.**
@@ -51,7 +51,7 @@ ripgraph install --agent claude,codex --hooks
 ripgraph doctor
 ```
 
-Supported `--agent` targets: `claude` (`CLAUDE.md` + committed `.claude/settings.json` `PostToolUse` hook so git worktrees inherit it; pass `--local-hooks` for `.claude/settings.local.json`), `codex` (`AGENTS.md`), `cursor` (`.cursor/rules/ripgraph.mdc`), `windsurf` (`.windsurfrules`), or `all`.
+Supported `--agent` targets: `claude` (`CLAUDE.md` + committed `.claude/settings.json` `PostToolUse` hook so git worktrees inherit it; pass `--local-hooks` for `.claude/settings.local.json`), `codex` (`AGENTS.md`), `cursor` (`.cursor/rules/ripgraph.mdc`), `windsurf` (`.windsurfrules`), `gemini` (`GEMINI.md`), `cline` (`.clinerules`), `opencode` (`OPENCODE.md`), `zed` (`.rules`), `aider` (`CONVENTIONS.md`), or `all`.
 
 ---
 
@@ -122,18 +122,23 @@ ripgraph impact ASGIHandler::handle --direction callees --depth 3
 ripgraph slice src/orders.rs:create_order,cancel_order src/types.rs:10-45 --budget 3000
 ripgraph slice --outline src/handlers/base.py src/handlers/asgi.py
 
-# AST blast radius of your current git diff (working tree, --base staged, or any git ref)
+# AST blast radius of your current git diff & change-aware test selection
 ripgraph diff
 ripgraph diff --base main
+ripgraph diff --tests --format plain   # pipe directly into cargo test / pytest / vitest / go test
 
-# Shortest directed call / inheritance paths between two symbols
+# Shortest directed call / inheritance paths between two symbols (multi-candidate across workspaces)
 ripgraph path handle_http_post save_row --max-hops 6
 
-# High-level module architecture & PageRank repo map (add --semantic for cached Laya role labels)
-ripgraph arch --semantic
+# Architecture, Louvain communities, God Nodes, cycles, dead code & structural finder
+ripgraph arch --clusters --semantic
+ripgraph cycles --level file
+ripgraph dead                          # separates truly unused vs test-only internal symbols
+ripgraph find --kind struct --in crates/core --min-callers 2
+ripgraph report --out GRAPH_REPORT.md  # deterministic zero-LLM markdown repo report
 ripgraph map --focus src/auth --semantic
 
-# On-demand 4-view local web explorer (zero daemon; Ctrl+C to stop) or single-file HTML export
+# On-demand 3-pane, 4-view offline local UI explorer (zero daemon; Ctrl+C to stop) or static HTML export
 ripgraph ui
 ripgraph ui --export graph.html
 
@@ -173,14 +178,15 @@ Pass `--classifier none` on any command to force pure structural mode.
 
 ## On-Demand Offline UI (`ripgraph ui`)
 
-For human exploration and PR reviews, `ripgraph ui` launches a lightweight local web app using Rust's standard `TcpListener` (no background daemon, no external CDN dependencies, exits cleanly on `Ctrl+C`):
+For human exploration and PR reviews, `ripgraph ui` launches a lightweight 3-pane IDE-style local web explorer using Rust's standard `TcpListener` (no background daemon, no external CDN dependencies, exits cleanly on `Ctrl+C`):
 
-- **Architecture Map** — module cards with file/symbol counts, PageRank bars, cached Laya role badges, and top cross-module dependencies.
-- **Interactive Call & Dependency Graph** — pan/zoom HTML5 canvas graph with live module/file filtering and click-to-inspect node sidebar.
-- **Blast Radius & Risk Triage** — trace any symbol (optionally with `--task`) directly in the browser.
-- **Search & Code Slicer** — instant FTS5+PPR search with inline line-numbered source viewer.
+- **Architecture Map** — layered Louvain communities and directory modules with curved coupling arrows, circular-dependency red flags, God Nodes strip, and double-click drill-down.
+- **Focus-Mode Dependency Graph** — cluster-gravity 2D canvas with `All` / `Cluster` / `1-Hop` / `2-Hop` focus modes, cursor-zoom, draggable nodes, hover dimming, edge-kind filters, and a `Show Tests` toggle.
+- **Visual Blast Radius & Call Path Swimlane DAG** — renders `impact` (`Hop 3 → Hop 2 → Hop 1 [Laya Risk colors] → Target → Callees`) and shortest call paths interactively; clicking any node opens its highlighted call-site line in the resizable split Code Drawer.
+- **Git Diff Review & Code Health** — live `diff` blast radius with 1-click **Copy Impacted Tests**, plus `dead` (unreferenced vs. test-only) and `cycles` (file/module) panels.
+- **Power-User Ergonomics** — global `Cmd/Ctrl+K` Command Palette, offline syntax-highlighted Code Slicer, 1-click Copy CLI / VS Code deep-links, and Light/Dark theme toggle.
 
-Need to share a snapshot in a PR or open it completely offline? Run `ripgraph ui --export graph.html` to write a single self-contained HTML file.
+Need to share a snapshot in a PR or open it completely offline? Run `ripgraph ui --export graph.html` to write a privacy-safe single self-contained HTML file (no local filesystem paths embedded).
 
 ---
 
@@ -206,7 +212,7 @@ I evaluated `ripgraph` (`v0.8.8`, before the `v0.9.0` Laya upgrade) across **12 
 - **\*Accuracy footnote:** `ripgraph` scored `140/144` perfect `8/8` runs (the highest perfect-run rate of all 4 tools). One single run (`cli/cli`) scored `1/8` due to a Claude Code runner quirk where a backgrounded `rg` timed out at 120s and overwrote the completed `8/8` final message with a 2-sentence status note. Excluding that runner overwrite, `ripgraph` accuracy was **99.5 ± 3.3%**.
 - **\*\*Wall time footnote:** One `fastapi` run experienced a `283s` Anthropic API retry stall (tool time was `3.9s`); excluding that API stall, `ripgraph` wall time was **52.7 ± 16.2s** (lowest variance across all 4 tools).
 - **Why CLI adoption mattered:** Agents called `ripgraph` in **99.3%** of runs (`143/144`, `6.2` calls/run), cutting turns by **~55%** (`11.2` vs `24.1–25.5`) and cache-normalized token cost by **~31%** vs baseline (`$0.0748` vs `$0.1079`). By contrast, Claude Haiku skipped CBM's MCP tools in `101/144` runs (`70.1%` zero-tool rate) and fell back to `Grep`/`Read`.
-- **What hasn't been re-benchmarked yet:** These 576 runs measure `v0.8.8` structural performance; the `v0.9.0`–`v0.11.0` Laya semantic features, `diff`/`path`/`arch` commands, worktree/subfolder UX, and Rust type/action reference tracking are covered by deterministic integration tests (`29/29` passing) and live repo checks, with a larger `N = 10` Stage 2 benchmark planned next. See [BENCHMARKING.md](BENCHMARKING.md) for methodology.
+- **Public zero-cost SWE-bench Verified eval & 4-tier test suite (`v0.12.0`):** In addition to the 576-run agentic study above, I maintain a reproducible 4-tier benchmark stack (`35/35` deterministic CI + precision/recall/fuzz tests, a zero-cost SWE-bench Verified / LocBench retrieval harness in [`benchmarks/public_eval/`](benchmarks/public_eval/README.md) showing `76.0%` File Recall@5 and `40.7%` Function Recall@5 at `-48.5%` fewer tokens than file-level BM25 across 25 real issues, and an engine speed benchmark in [`benchmarks/speed_bench.py`](benchmarks/speed_bench.py)). See [BENCHMARKING.md](BENCHMARKING.md) for full methodology and numbers.
 
 ---
 
@@ -263,7 +269,7 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 | Module | Responsibility |
 | --- | --- |
 | `src/model.rs` | Core types (`Language`, `Symbol`, `GraphEdge`, `ImpactReport`, `RiskTriageItem`, `UnresolvedVerdict`) |
-| `src/parser.rs` | 13-language Tree-sitter AST, DI/barrel/macro/test-block, body snippet & Markdown extractor |
+| `src/parser.rs` | Iterative 16-language Tree-sitter + script/SQL/Markdown AST, DI/barrel/macro/type-ref & test-block extractor |
 | `src/store.rs` | Incremental SQLite WAL store, `symbols_fts` FTS5 BM25, `file_roles` cache, `.git/info/exclude` & `--global` |
 | `src/git.rs` | `.gitignore`-aware parallel walker, `git log` co-change miner & `git diff` hunk parser |
 | `src/resolver.rs` | 3-layer import/barrel/workspace/`go.mod`, scoped call, inheritance, route/IPC, test & co-change resolver |
