@@ -385,6 +385,8 @@ pub struct ImpactReport {
     pub risk_triage: Vec<RiskTriageItem>,
     pub related_types: Vec<Symbol>,
     pub other_matches: Vec<Symbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_match_counts: Vec<(usize, usize)>,
     pub hop1_callers: Vec<ImpactCaller>,
     pub prod_hop1_count: usize,
     pub test_hop1_count: usize,

@@ -289,6 +289,9 @@ enum Commands {
         /// Granularity: file (default) or module
         #[arg(long, default_value = "file")]
         level: String,
+        /// Include compile-time / type-only imports (`import type`, erased interfaces, Python `TYPE_CHECKING`)
+        #[arg(long)]
+        include_type_only: bool,
         /// Output format: xml, md, json
         #[arg(long, default_value = "xml")]
         format: String,
@@ -323,7 +326,7 @@ enum Commands {
         /// Include test symbols in results
         #[arg(long)]
         include_tests: bool,
-        /// Maximum results to return (default 50)
+        /// Maximum results to return (default 50; 0 = unlimited)
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Output format: xml, md, json
@@ -1086,13 +1089,15 @@ fn run_cli() -> Result<()> {
         }
         Commands::Cycles {
             level,
+            include_type_only,
             format,
             no_sync,
         } => {
             let (root, _) = resolve_repo_root(cli.repo)?;
-            let out = ripgraph::run_cycles(
+            let out = ripgraph::run_cycles_with_options(
                 &root,
                 &level,
+                include_type_only,
                 OutputFormat::from_str(&format),
                 !no_sync,
             )?;

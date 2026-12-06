@@ -703,10 +703,15 @@ pub fn pack_impact_result(
         } else {
             "### Other Same-Name Symbols Across Layers\n".to_string()
         };
-        for m in &report.other_matches {
+        for (idx, m) in report.other_matches.iter().enumerate() {
+            let count_str = report
+                .other_match_counts
+                .get(idx)
+                .map(|(p, t)| format!(" ({}, {} prod / {} test)", m.kind.as_str(), p, t))
+                .unwrap_or_else(|| format!(" ({})", m.kind.as_str()));
             sec.push_str(&format!(
-                "  {}:L{}-{} | {} | {}\n",
-                m.file_path, m.start_line, m.end_line, m.qualified_name, m.signature
+                "  {}:L{}-{} | {}{} | {}\n",
+                m.file_path, m.start_line, m.end_line, m.qualified_name, count_str, m.signature
             ));
         }
         if format == OutputFormat::Xml {

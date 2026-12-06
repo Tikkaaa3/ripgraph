@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "27";
+const SCHEMA_VERSION: &str = "33";
 
 pub struct GraphStore {
     conn: Connection,

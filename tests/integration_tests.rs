@@ -745,7 +745,7 @@ describe('RouterContext', () => {
     );
     // 2. Jest/Vitest describe/it block appears cleanly instead of `<module>`!
     assert!(
-        imp.contains("RouterContext::it(\"calls intercept cleanly\")"),
+        imp.contains("describe:RouterContext::it(\"calls intercept cleanly\")"),
         "Jest/Vitest describe/it block must name test caller instead of <module>:\n{}",
         imp
     );
@@ -7311,5 +7311,1691 @@ where = py_cfg
             && !dead_xml.contains("invalid_schema"),
         "Expected dynamic `getattr(self, f'{{key}}_schema')` dispatch to keep `union_schema` off `dead` unused AND test_only:\n{}",
         dead_xml
+    );
+}
+
+#[test]
+fn v0124_typescript_nestjs_field_review_all_findings() {
+    let tmp = TempDir::new().unwrap();
+
+    let write = |root: &std::path::Path, rel: &str, body: &str| {
+        let p = root.join(rel);
+        if let Some(par) = p.parent() {
+            std::fs::create_dir_all(par).unwrap();
+        }
+        std::fs::write(p, body).unwrap();
+    };
+    // 1. Abstract classes + abstract method + concrete method + subclass + super()
+    write(
+        tmp.path(),
+        "packages/core/base.ts",
+        r#"export abstract class ClientProxy {
+  abstract connect(): Promise<void>;
+  send(pattern: string): string {
+    return pattern;
+  }
+  private internalFlush(): void {}
+}
+
+export class TcpClient extends ClientProxy {
+  async connect(): Promise<void> {}
+  override send(pattern: string): string {
+    return super.send(pattern);
+  }
+}
+"#,
+    );
+
+    // 2. Interface + implementor + Promise bare callback param `resolve` + local object mock
+    write(
+        tmp.path(),
+        "packages/core/resolver.ts",
+        r#"export interface Resolver {
+  resolve(app: string): void;
+}
+
+export class RoutesResolver implements Resolver {
+  resolve(app: string): void {
+    void app;
+  }
+}
+
+export class Plain {
+  ping(): number {
+    return 1;
+  }
+}
+
+export class CatsService {
+  findAll(): string[] {
+    return [];
+  }
+}
+"#,
+    );
+
+    // 3. Getters, setters, arrow-function class properties, value callbacks, renamed barrel
+    write(
+        tmp.path(),
+        "packages/common/shapes.ts",
+        r#"export const arrowFn = (n: number): number => n + 1;
+
+export function useLater(): void {}
+
+export function drainBuffer(buf: string): string {
+  return buf;
+}
+
+export class Holder {
+  private _val = 0;
+  get value(): number {
+    return this._val;
+  }
+  set value(v: number) {
+    this._val = v;
+  }
+  get middlewares(): string[] {
+    return [];
+  }
+  handle = (n: number): number => n * 2;
+  static buildHelpMessage = (name: string): string => `help:${name}`;
+}
+
+export function Injectable(): ClassDecorator {
+  return (target) => target;
+}
+"#,
+    );
+
+    // Type alias sharing the exact name `Injectable` with the decorator function above
+    write(
+        tmp.path(),
+        "packages/common/injectable.interface.ts",
+        r#"export type Injectable = unknown;
+"#,
+    );
+
+    // Barrel with renamed re-export + star re-exports
+    write(
+        tmp.path(),
+        "packages/common/index.ts",
+        r#"export * from './injectable.interface.js';
+export * from './shapes.js';
+export { arrowFn as aliasedArrow } from './shapes.js';
+"#,
+    );
+
+    // 4. Generic bounds (`class InstanceLoader<TInjector extends Injector>`) + constructor query ranking
+    write(
+        tmp.path(),
+        "packages/core/injector.ts",
+        r#"export class UnknownDependenciesException extends Error {
+  constructor(msg: string) {
+    super(msg);
+  }
+}
+
+export class Injector {
+  resolveConstructorParams(wrapper: string): string[] {
+    return [wrapper];
+  }
+  loadProvider(wrapper: string): string[] {
+    return this.resolveConstructorParams(wrapper);
+  }
+}
+
+export class InstanceLoader<TInjector extends Injector = Injector> {
+  constructor(private readonly injector: TInjector) {}
+  createInstances(wrapper: string): string[] {
+    return this.injector.loadProvider(wrapper);
+  }
+}
+"#,
+    );
+
+    write(
+        tmp.path(),
+        "packages/app/helper.ts",
+        r#"export function appHelper(): number {
+  return 42;
+}
+"#,
+    );
+
+    // 5. Ambient `export declare class` + external base override (`Transform._transform`) + value ref (`drainBuffer`)
+    write(
+        tmp.path(),
+        "packages/microservices/external.ts",
+        r#"import { Transform } from 'stream';
+import { drainBuffer } from '../common/shapes.js';
+import { appHelper } from '../app/helper.js';
+
+export declare class KafkaClient {
+  connect(): Promise<void>;
+}
+
+export class SseStream extends Transform {
+  _transform(chunk: unknown, _enc: string, cb: () => void): void {
+    void chunk;
+    cb();
+  }
+  unusedStreamHelper(): void {}
+}
+
+export function createGrpcHandler() {
+  void appHelper();
+  return { value: drainBuffer };
+}
+"#,
+    );
+
+    // 6. Cycles:
+    //  - `import type` back-edge (NOT a runtime cycle)
+    //  - erased interface-only cycle (NOT a runtime cycle)
+    //  - lazy `() => import(...)` (NOT a runtime cycle)
+    //  - real runtime value cycle (IS a runtime cycle)
+    write(
+        tmp.path(),
+        "packages/http/node-request.ts",
+        r#"import { setTextContentType } from './set-text-content-type.util.js';
+export class NodeResponse {}
+export function handleReq(res: NodeResponse) {
+  return setTextContentType(res);
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/http/set-text-content-type.util.ts",
+        r#"import type { NodeResponse } from './node-request.js';
+export function setTextContentType(res: NodeResponse) {
+  return res;
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/meta/dynamic-module.interface.ts",
+        r#"import { ModuleMetadata } from './module-metadata.interface.js';
+export interface DynamicModule extends ModuleMetadata {
+  module: string;
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/meta/module-metadata.interface.ts",
+        r#"import { DynamicModule } from './dynamic-module.interface.js';
+export interface ModuleMetadata {
+  imports?: DynamicModule[];
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/log/logger.ts",
+        r#"import { ConsoleLogger } from './console-logger.js';
+export class Logger {
+  make() {
+    return new ConsoleLogger();
+  }
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/log/console-logger.ts",
+        r#"import { Logger } from './logger.js';
+export class ConsoleLogger {
+  parent() {
+    return new Logger();
+  }
+}
+"#,
+    );
+
+    // 6b. Round 2 items:
+    //  - Same-file static arrow method passed by value: `.map(HelpReplFn.buildHelpMessage)`
+    //  - Computed method names: `[self.staticMethodKey]()` / `[asyncMethodKey]()`
+    //  - Class imported only as constructor param type in an undecorated class (no runtime cycle!)
+    //  - Interface method `CanActivate::canActivate` + `for (const guard of guards) { guard.canActivate(ctx); }`
+    write(
+        tmp.path(),
+        "packages/core/help-repl-fn.ts",
+        r#"export class HelpReplFn {
+  action(items: string[]): string[] {
+    return items.map(HelpReplFn.buildHelpMessage);
+  }
+  static buildHelpMessage = (name: string): string => `help:${name}`;
+}
+
+export function buildDynamicModule(staticMethodKey: string, asyncMethodKey: string) {
+  const self = { staticMethodKey };
+  class InternalModuleClass {
+    static [self.staticMethodKey]() {
+      return 1;
+    }
+    static [asyncMethodKey]() {
+      return 2;
+    }
+  }
+  return InternalModuleClass;
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/microservices/client-kafka.ts",
+        r#"import { KafkaReplyPartitionAssigner } from './kafka-reply-partition-assigner.js';
+export class ClientKafka {
+  createAssigner() {
+    return new KafkaReplyPartitionAssigner(this);
+  }
+  getTopic(): string {
+    return 't';
+  }
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/microservices/kafka-reply-partition-assigner.ts",
+        r#"import { ClientKafka } from './client-kafka.js';
+export class KafkaReplyPartitionAssigner {
+  constructor(private readonly client: ClientKafka) {}
+  assign(): string {
+    return this.client.getTopic();
+  }
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/common/can-activate.interface.ts",
+        r#"export interface CanActivate {
+  canActivate(context: string): boolean;
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/core/guards-consumer.ts",
+        r#"import { CanActivate } from '../common/can-activate.interface.js';
+
+export class RolesGuard implements CanActivate {
+  canActivate(context: string): boolean {
+    return context.length > 0;
+  }
+}
+
+export class GuardsConsumer {
+  tryActivate(guards: CanActivate[], context: string): boolean {
+    for (const guard of guards) {
+      if (!guard.canActivate(context)) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+"#,
+    );
+
+    write(
+        tmp.path(),
+        "packages/core/nest-factory.ts",
+        r#"export class NestFactoryStatic {
+  public async create(module: unknown): Promise<string>;
+  public async create(module: unknown, opts: Record<string, unknown>): Promise<string>;
+  public async create(module: unknown, adapter: unknown, opts: Record<string, unknown>): Promise<string>;
+  public async create(
+    module: unknown,
+    adapterOrOpts?: unknown,
+    opts?: Record<string, unknown>,
+  ): Promise<string> {
+    void module;
+    void adapterOrOpts;
+    void opts;
+    return 'app';
+  }
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/pkg/enums/http-status.enum.ts",
+        r#"export interface ArgumentMetadata {
+  type: string;
+}
+
+export enum HttpStatus {
+  BAD_REQUEST = 400,
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/pkg/enums/back.ts",
+        r#"import { HttpStatus } from './index.js';
+export function badStatus(): number {
+  return HttpStatus.BAD_REQUEST;
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/pkg/enums/index.ts",
+        r#"export * from './http-status.enum.js';
+export * from './back.js';
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/pkg/pipes/float.pipe.ts",
+        r#"import { ArgumentMetadata, HttpStatus } from '../index.js';
+export class ParseFloatPipe {
+  transform(v: string, meta: ArgumentMetadata): number {
+    void meta;
+    if (!v) throw new Error(String(HttpStatus.BAD_REQUEST));
+    return Number(v);
+  }
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/core/context-creator.ts",
+        r#"export abstract class ContextCreator {
+  public abstract createConcreteContext<T>(metadata: T[]): T[];
+  public getGlobalMetadata?<T>(): T[];
+  public createContext<T>(): T[] {
+    const g = this.getGlobalMetadata ? this.getGlobalMetadata<T>() : [];
+    return this.createConcreteContext(g);
+  }
+}
+
+export class GuardsContextCreator extends ContextCreator {
+  public createConcreteContext<T>(metadata: T[]): T[] {
+    return metadata;
+  }
+  public getGlobalMetadata<T>(): T[] {
+    return [];
+  }
+}
+
+export abstract class ModuleRef {
+  public abstract resolve<T>(token: string): Promise<T>;
+  public abstract resolve<T>(token: string, ctxId: string): Promise<T>;
+  public abstract resolve<T>(token: string, ctxId: string, opts: { strict: boolean }): Promise<T>;
+  public abstract resolve<T>(token: string, opts: { strict: boolean }): Promise<T>;
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/core/fastify-adapter.ts",
+        r#"export class FastifyAdapter {
+  private readonly versionConstraint = {
+    storage() {
+      return {
+        get(key: string) {
+          return key;
+        },
+      };
+    },
+  };
+
+  public get(path: string): string {
+    return path;
+  }
+}
+
+export function registerRoute(adapter: FastifyAdapter): string {
+  return adapter.get('/health');
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/pkg/pipes/type-only-barrel.ts",
+        r#"import { HttpStatus } from '../index.js';
+export class TypeOnlyBarrelUser {
+  status(s: HttpStatus): HttpStatus {
+    return s;
+  }
+}
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/pkg/pipes/index.ts",
+        r#"export * from './float.pipe.js';
+export * from './type-only-barrel.js';
+"#,
+    );
+    write(
+        tmp.path(),
+        "packages/pkg/index.ts",
+        r#"export * from './enums/index.js';
+export * from './pipes/index.js';
+"#,
+    );
+
+    // 7. Consumer exercising abstract base, interface field, Promise resolve, local mock, getters,
+    //    arrow properties, callback value ref, renamed barrel export, lazy import, and @Injectable
+    write(
+        tmp.path(),
+        "packages/app/use.ts",
+        r#"import { ClientProxy } from '../core/base.js';
+import { Resolver, Plain, CatsService } from '../core/resolver.js';
+import { arrowFn, aliasedArrow, Holder, useLater, Injectable } from '../common/index.js';
+import { InstanceLoader } from '../core/injector.js';
+
+@Injectable()
+export class NestApp {
+  constructor(
+    private readonly routesResolver: Resolver,
+    private readonly proxy: ClientProxy,
+    private readonly loader: InstanceLoader,
+    private readonly cats: CatsService,
+  ) {}
+
+  run(h: Holder): number {
+    this.routesResolver.resolve('app');
+    this.proxy.send('ping');
+    this.loader.createInstances('w');
+    this.cats.findAll();
+    const { middlewares } = h;
+    void middlewares;
+    const v = h.value;
+    h.value = v + 1;
+    const n = h.handle(3);
+    Holder.buildHelpMessage('ok');
+    setTimeout(useLater, 10);
+    const mock = { ping: () => 5 };
+    mock.ping();
+    const p = new Plain();
+    p.ping();
+    const a1 = arrowFn(1);
+    const a2 = aliasedArrow(2);
+    return a1 + a2 + n;
+  }
+
+  async waitReady(): Promise<number> {
+    return new Promise((resolve) => {
+      resolve(1);
+    });
+  }
+
+  async loadLazy() {
+    return () => import('../microservices/external.js');
+  }
+}
+
+export class CrossFileClient extends ClientProxy {
+  async connect(): Promise<void> {}
+  override send(pattern: string): string {
+    return super.send(pattern);
+  }
+}
+
+export function callAbstractParam(b: ClientProxy): string {
+  return b.send('param');
+}
+"#,
+    );
+
+    // 8. Test file with describe('ClientProxy') / describe('send') and object-literal mock for CatsService
+    write(
+        tmp.path(),
+        "packages/app/app.spec.ts",
+        r#"import { ClientProxy } from '../core/base.js';
+import { CatsService } from '../core/resolver.js';
+import { drainBuffer } from '../common/shapes.js';
+
+describe('ClientProxy', () => {
+  describe('send', () => {
+    it('should call publish', () => {
+      const c = {} as ClientProxy;
+      c.send('t');
+      drainBuffer('x');
+    });
+  });
+});
+
+describe('Cats', () => {
+  let catsService = { findAll: () => ['test'] };
+  it('uses mock', () => {
+    catsService.findAll();
+    void CatsService;
+  });
+});
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, false).unwrap();
+
+    // --- Finding #1 & #11e: Abstract class + super.send() + describe: test block prefix ---
+    let imp_send = ripgraph::run_impact(
+        tmp.path(),
+        "ClientProxy.send",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_send.contains("symbol=\"ClientProxy::send\"")
+            && imp_send.contains("packages/core/base.ts")
+            && imp_send.contains("packages/app/use.ts")
+            && imp_send.contains("TcpClient::send")
+            && imp_send.contains("CrossFileClient::send")
+            && imp_send.contains("callAbstractParam")
+            && imp_send.contains("describe:ClientProxy::describe:send::it(\"should call publish\")"),
+        "Expected ClientProxy.send to target abstract class method (not describe block) and find use.ts + cross-file super.send() + typed param:\n{}",
+        imp_send
+    );
+
+    // --- Finding #2: Promise `resolve(1)` NOT linked to RoutesResolver::resolve; `this.routesResolver.resolve` IS linked ---
+    let imp_resolve = ripgraph::run_impact(
+        tmp.path(),
+        "RoutesResolver.resolve",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_resolve.contains("NestApp::run")
+            && !imp_resolve.contains("waitReady")
+            && imp_resolve.contains("prod_hop1=\"1\""),
+        "Expected RoutesResolver.resolve to link ONLY this.routesResolver.resolve (not Promise resolve param):\n{}",
+        imp_resolve
+    );
+
+    // --- Finding #3: Local object mocks must NOT link to Plain::ping or CatsService::findAll ---
+    let imp_ping = ripgraph::run_impact(
+        tmp.path(),
+        "Plain.ping",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let imp_ping_all = imp_ping
+        .split("</all_caller_files>")
+        .next()
+        .unwrap_or(&imp_ping);
+    assert!(
+        imp_ping.contains("prod_hop1=\"1\"")
+            && imp_ping_all.contains("L30")
+            && !imp_ping_all.contains("L28"),
+        "Expected Plain.ping to link ONLY p.ping() on L30 (not local mock.ping() on L28):\n{}",
+        imp_ping
+    );
+    let imp_cats = ripgraph::run_impact(
+        tmp.path(),
+        "CatsService.findAll",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_cats.contains("prod_hop1=\"1\"") && imp_cats.contains("test_hop1=\"0\""),
+        "Expected CatsService.findAll NOT to link mock catsService.findAll() in app.spec.ts:\n{}",
+        imp_cats
+    );
+
+    // --- Finding #4: Getters (`value`, `middlewares`) count as uses & are NOT unused in dead ---
+    let imp_mw = ripgraph::run_impact(
+        tmp.path(),
+        "Holder.middlewares",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_mw.contains("packages/app/use.ts") && imp_mw.contains("prod_hop1=\"1\""),
+        "Expected destructured getter read `const {{ middlewares }} = h` to link to Holder::middlewares:\n{}",
+        imp_mw
+    );
+    let imp_val = ripgraph::run_impact(
+        tmp.path(),
+        "Holder.value",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_val.contains("packages/app/use.ts") && imp_val.contains("prod_hop1=\"1\""),
+        "Expected getter read `h.value` to link to Holder::value:\n{}",
+        imp_val
+    );
+
+    // --- Finding #5: Arrow functions stored as class properties are indexed & linked ---
+    let find_help = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: None,
+            path_prefix: None,
+            name_contains: Some("buildHelpMessage"),
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 10,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_help.contains("Holder::buildHelpMessage") && find_help.contains("prod_callers=\"1\""),
+        "Expected static arrow property Holder::buildHelpMessage to be indexed with 1 prod caller:\n{}",
+        find_help
+    );
+    let imp_handle = ripgraph::run_impact(
+        tmp.path(),
+        "Holder.handle",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_handle.contains("packages/app/use.ts") && imp_handle.contains("prod_hop1=\"1\""),
+        "Expected instance arrow property Holder::handle to be indexed and linked:\n{}",
+        imp_handle
+    );
+
+    // --- Finding #6: `dead` excludes `export declare class`, external base `_transform`, and value refs (`drainBuffer`, `useLater`) ---
+    let dead_xml = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !dead_xml.contains("KafkaClient")
+            && !dead_xml.contains("_transform")
+            && !dead_xml.contains("drainBuffer")
+            && !dead_xml.contains("useLater")
+            && !dead_xml.contains("Holder::middlewares")
+            && dead_xml.contains("unusedStreamHelper"),
+        "Expected dead to exclude declare class, Transform::_transform, drainBuffer/useLater value refs, and read getters, while catching unusedStreamHelper:\n{}",
+        dead_xml
+    );
+    let imp_later = ripgraph::run_impact(
+        tmp.path(),
+        "useLater",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_later.contains("packages/app/use.ts") && imp_later.contains("prod_hop1=\"1\""),
+        "Expected `setTimeout(useLater, 10)` to show up as caller of useLater:\n{}",
+        imp_later
+    );
+
+    // --- Finding #7: `cycles` ignores `import type`, erased interfaces, and lazy `import()`,
+    //     keeps real runtime cycles (direct `console-logger <-> logger` AND barrel cycles!) ---
+    let file_cyc = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(
+        file_cyc.contains("console-logger.ts")
+            && file_cyc.contains("logger.ts")
+            && file_cyc.contains("packages/pkg/enums/back.ts")
+            && file_cyc.contains("packages/pkg/enums/index.ts")
+            && file_cyc.contains("packages/pkg/pipes/float.pipe.ts")
+            && file_cyc.contains("packages/pkg/index.ts")
+            && file_cyc.contains("packages/pkg/pipes/index.ts")
+            && !file_cyc.contains("type-only-barrel.ts")
+            && !file_cyc.contains("node-request.ts")
+            && !file_cyc.contains("dynamic-module.interface.ts"),
+        "Expected runtime file cycles to contain console-logger <-> logger AND both barrel cycles (not type-only imports):\n{}",
+        file_cyc
+    );
+    let file_cyc_with_types = ripgraph::run_cycles_with_options(
+        tmp.path(),
+        "file",
+        true,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        file_cyc_with_types.contains("node-request.ts")
+            && file_cyc_with_types.contains("dynamic-module.interface.ts"),
+        "Expected `--include-type-only` to surface import-type and interface-only cycles:\n{}",
+        file_cyc_with_types
+    );
+    let mod_cyc = ripgraph::run_cycles(tmp.path(), "module", OutputFormat::Xml, false).unwrap();
+    assert!(
+        mod_cyc.contains("count=\"0\""),
+        "Expected 0 runtime module cycles (lazy import() must not create a module cycle):\n{}",
+        mod_cyc
+    );
+
+    // --- Finding #8: `impact Injectable` picks value function over type alias & shows type alias in <other_matches> ---
+    let imp_inj = ripgraph::run_impact(
+        tmp.path(),
+        "Injectable",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_inj.contains("path=\"packages/common/shapes.ts\"")
+            && imp_inj.contains("<other_matches>")
+            && imp_inj.contains("injectable.interface.ts")
+            && imp_inj.contains("(type,"),
+        "Expected `impact Injectable` to choose function over type alias and show type in <other_matches>:\n{}",
+        imp_inj
+    );
+
+    // --- Finding #9 & #10: Renamed barrel export `aliasedArrow(2)` links to `arrowFn`, and import/re-export lines are NOT callers ---
+    let imp_arrow_json = ripgraph::run_impact(
+        tmp.path(),
+        "arrowFn",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Json,
+        false,
+    )
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&imp_arrow_json).unwrap();
+    let hop1 = v["report"]["hop1_callers"].as_array().unwrap();
+    assert!(
+        hop1.iter().all(|c| c["edge_kind"] != "imports"),
+        "Expected NO import/re-export lines in hop1_callers for function arrowFn:\n{}",
+        imp_arrow_json
+    );
+    assert_eq!(
+        v["report"]["prod_hop1_count"].as_u64(),
+        Some(2),
+        "Expected exact 2 prod call sites (arrowFn on L31 + aliasedArrow on L32, NO import lines):\n{}",
+        imp_arrow_json
+    );
+    assert!(
+        hop1.iter().any(|c| c["file_path"] == "packages/app/use.ts" && c["line"] == 31)
+            && hop1.iter().any(|c| c["file_path"] == "packages/app/use.ts" && c["line"] == 32),
+        "Expected both arrowFn(1) on L31 and aliasedArrow(2) on L32 of use.ts to resolve to arrowFn:\n{}",
+        imp_arrow_json
+    );
+
+    // --- Finding #11a: Generic bound `<TInjector extends Injector>` enables `path` through `InstanceLoader` -> `Injector::resolveConstructorParams` ---
+    let path_out = ripgraph::run_path(
+        tmp.path(),
+        "InstanceLoader.createInstances",
+        "Injector.resolveConstructorParams",
+        5,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        path_out.contains("Injector::loadProvider")
+            && path_out.contains("Injector::resolveConstructorParams")
+            && !path_out.contains("count=\"0\""),
+        "Expected generic bound `<TInjector extends Injector>` to enable call path:\n{}",
+        path_out
+    );
+
+    // --- Finding #11b: Query "resolve constructor dependencies injector" ranks Injector::resolveConstructorParams above UnknownDependenciesException::constructor ---
+    let q_out = ripgraph::run_query(
+        tmp.path(),
+        "resolve constructor dependencies injector",
+        2500,
+        8,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let pos_resolve = q_out
+        .find("resolveConstructorParams")
+        .expect("Query must surface Injector::resolveConstructorParams");
+    if let Some(pos_ctor) = q_out.find("UnknownDependenciesException::constructor") {
+        assert!(
+            pos_resolve < pos_ctor,
+            "Expected Injector::resolveConstructorParams to rank above UnknownDependenciesException::constructor:\n{}",
+            q_out
+        );
+    }
+
+    // --- Finding #11c & #11d: `find --limit 0` returns ALL matching symbols, and `private` methods have exported="false" ---
+    let find_all = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: Some(ripgraph::model::SymbolKind::Method),
+            path_prefix: Some("packages/core/base.ts"),
+            name_contains: None,
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 0,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_all.contains("count=\"5\"")
+            && find_all.contains("name=\"ClientProxy::internalFlush\" kind=\"method\" exported=\"false\"")
+            && find_all.contains("name=\"ClientProxy::send\" kind=\"method\" exported=\"true\""),
+        "Expected `find --limit 0` to return all 5 methods and mark private method exported=\"false\":\n{}",
+        find_all
+    );
+
+    // Also verify `export declare class KafkaClient` has exported="true"
+    let find_kafka = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: Some(ripgraph::model::SymbolKind::Class),
+            path_prefix: Some("packages/microservices/external.ts"),
+            name_contains: Some("KafkaClient"),
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 0,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_kafka.contains("name=\"KafkaClient\" kind=\"class\" exported=\"true\""),
+        "Expected `export declare class KafkaClient` to have exported=\"true\":\n{}",
+        find_kafka
+    );
+
+    // --- Round 2 item #1: Same-file static method passed by value `.map(HelpReplFn.buildHelpMessage)` ---
+    let imp_static_val = ripgraph::run_impact(
+        tmp.path(),
+        "HelpReplFn.buildHelpMessage",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_static_val.contains("packages/core/help-repl-fn.ts")
+            && imp_static_val.contains("HelpReplFn::action")
+            && imp_static_val.contains("prod_hop1=\"1\""),
+        "Expected `.map(HelpReplFn.buildHelpMessage)` to link to HelpReplFn::buildHelpMessage:\n{}",
+        imp_static_val
+    );
+
+    // --- Round 2 item #2: Computed method names & interface method signatures excluded from `dead` ---
+    assert!(
+        !dead_xml.contains("[self.staticMethodKey]")
+            && !dead_xml.contains("[asyncMethodKey]")
+            && !dead_xml.contains("HelpReplFn::buildHelpMessage")
+            && !dead_xml.contains("CanActivate::canActivate"),
+        "Expected dead to skip computed method names, static value-ref methods, and interface method signatures:\n{}",
+        dead_xml
+    );
+
+    // --- Round 2 item #3: Undecorated class importing ClientKafka only as param type must NOT form runtime cycle ---
+    assert!(
+        !file_cyc.contains("client-kafka.ts")
+            && !file_cyc.contains("kafka-reply-partition-assigner.ts"),
+        "Expected undecorated type-only class import (client-kafka <-> kafka-reply-partition-assigner) NOT to form a runtime cycle:\n{}",
+        file_cyc
+    );
+    assert!(
+        file_cyc_with_types.contains("client-kafka.ts")
+            && file_cyc_with_types.contains("kafka-reply-partition-assigner.ts"),
+        "Expected `--include-type-only` to surface the elided class-type cycle:\n{}",
+        file_cyc_with_types
+    );
+
+    // --- Round 2 item #4: Interface method `CanActivate.canActivate` is indexed & linked via `for (const guard of guards)` ---
+    let imp_can_act = ripgraph::run_impact(
+        tmp.path(),
+        "CanActivate.canActivate",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_can_act.contains("symbol=\"CanActivate::canActivate\"")
+            && imp_can_act.contains("packages/core/guards-consumer.ts")
+            && imp_can_act.contains("GuardsConsumer::tryActivate")
+            && imp_can_act.contains("prod_hop1=\"1\""),
+        "Expected CanActivate.canActivate to be indexed and linked from `for (const guard of guards)`:\n{}",
+        imp_can_act
+    );
+    let imp_roles_guard = ripgraph::run_impact(
+        tmp.path(),
+        "RolesGuard.canActivate",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_roles_guard.contains("GuardsConsumer::tryActivate")
+            && imp_roles_guard.contains("prod_hop1=\"1\""),
+        "Expected RolesGuard.canActivate to also receive polymorphic caller from GuardsConsumer::tryActivate:\n{}",
+        imp_roles_guard
+    );
+
+    // --- Round 3 regression check: class method overloads must NOT split into separate symbols ---
+    let find_create = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: Some(ripgraph::model::SymbolKind::Method),
+            path_prefix: Some("packages/core/nest-factory.ts"),
+            name_contains: Some("create"),
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 0,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_create.contains("count=\"1\"") && find_create.contains("NestFactoryStatic::create"),
+        "Expected overloaded NestFactoryStatic::create to be indexed ONCE (not 4 times):\n{}",
+        find_create
+    );
+
+    // --- Round 4 checks: optional base method reaches overrides, abstract overloads fold,
+    //     nested object literal method keeps its own path without stealing class callers ---
+    let imp_global_meta = ripgraph::run_impact(
+        tmp.path(),
+        "GuardsContextCreator.getGlobalMetadata",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_global_meta.contains("ContextCreator::createContext")
+            && imp_global_meta.contains("prod_hop1=\"1\""),
+        "Expected optional base method `this.getGlobalMetadata<T>()` to reach GuardsContextCreator::getGlobalMetadata:\n{}",
+        imp_global_meta
+    );
+
+    let find_abs_resolve = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: Some(ripgraph::model::SymbolKind::Method),
+            path_prefix: Some("packages/core/context-creator.ts"),
+            name_contains: Some("resolve"),
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 0,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_abs_resolve.contains("count=\"1\"") && find_abs_resolve.contains("ModuleRef::resolve"),
+        "Expected 4 all-abstract overloads of ModuleRef::resolve to fold into 1 symbol:\n{}",
+        find_abs_resolve
+    );
+
+    let find_fastify_get = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: Some(ripgraph::model::SymbolKind::Method),
+            path_prefix: Some("packages/core/fastify-adapter.ts"),
+            name_contains: Some("get"),
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 0,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_fastify_get.contains("name=\"FastifyAdapter::versionConstraint::storage::get\" kind=\"method\" exported=\"true\" prod_callers=\"0\"")
+            && find_fastify_get.contains("name=\"FastifyAdapter::get\" kind=\"method\" exported=\"true\" prod_callers=\"1\""),
+        "Expected nested object-literal get() to carry its full path and NOT steal FastifyAdapter::get callers:\n{}",
+        find_fastify_get
+    );
+}
+
+#[test]
+fn v0124_tsx_excalidraw_field_review_all_findings() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(
+        &tmp,
+        "src/components.tsx",
+        r#"import React, { forwardRef, memo, useCallback, useState } from "react";
+
+export function FnComp({ label }: { label: string }) {
+  return <span>{label}</span>;
+}
+
+export const ArrowComp = ({ label }: { label: string }) => <b>{label}</b>;
+
+export const MemoComp = memo(({ n }: { n: number }) => <i>{n}</i>);
+
+export const RefComp = forwardRef<HTMLDivElement, { t: string }>((props, ref) => (
+  <div ref={ref}>{props.t}</div>
+));
+
+const MenuItem = ({ text }: { text: string }) => <li>{text}</li>;
+const Menu = ({ children }: { children: React.ReactNode }) => <ul>{children}</ul>;
+Menu.Item = MenuItem;
+export default Menu;
+
+const DropdownTrigger = () => <button>open</button>;
+const DropdownBase = ({ children }: { children: React.ReactNode }) => <div>{children}</div>;
+export const Dropdown = Object.assign(DropdownBase, { Trigger: DropdownTrigger });
+
+export function useCounter(start: number) {
+  const [n, setN] = useState(start);
+  const inc = useCallback(() => setN((x) => x + 1), []);
+  return { n, inc };
+}
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "src/App.tsx",
+        r#"import React from "react";
+import { ExternalBox } from "@acme/ui";
+import Menu, { ArrowComp, Dropdown, FnComp, MemoComp, RefComp, useCounter } from "./components";
+
+const Local = ({ x }: { x: number }) => <p>{x}</p>;
+
+function handleSave() {
+  return 1;
+}
+
+export function App() {
+  const { n, inc } = useCounter(0);
+  const onReset = () => handleSave();
+  return (
+    <div>
+      <FnComp label="a" />
+      <ArrowComp label="b"></ArrowComp>
+      <MemoComp n={n} />
+      <RefComp t="r" />
+      <Local x={1} />
+      <Menu>
+        <Menu.Item text="i" />
+      </Menu>
+      <Dropdown>
+        <Dropdown.Trigger />
+      </Dropdown>
+      <ExternalBox />
+      <button onClick={handleSave}>save</button>
+      <button onClick={() => handleSave()}>save2</button>
+      <button onClick={inc}>inc</button>
+      <button onClick={onReset}>reset</button>
+    </div>
+  );
+}
+
+export class Board extends React.Component<{}, { z: number }> {
+  state = { z: 0 };
+  private onPointerDown = () => {
+    this.setState({ z: 1 });
+  };
+  handleCanvasContextMenu = () => {
+    return 1;
+  };
+  handleWheel() {
+    return 2;
+  }
+  render() {
+    return (
+      <canvas
+        onPointerDown={this.onPointerDown}
+        onContextMenu={this.handleCanvasContextMenu}
+        onWheel={this.handleWheel.bind(this)}
+      >
+        <FnComp label="c" />
+      </canvas>
+    );
+  }
+}
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "src/more.tsx",
+        r#"import React from "react";
+import { FnComp } from "./components";
+
+export const Cond = ({ show }: { show: boolean }) => (
+  <div>
+    {show && <FnComp label="x" />}
+    {show ? <FnComp label="y" /> : null}
+  </div>
+);
+
+export const RenderProp = ({ render }: { render: (n: number) => React.ReactNode }) => <>{render(1)}</>;
+
+export const UseRender = () => <RenderProp render={(n) => <FnComp label={String(n)} />} />;
+
+export function ExternalBox() {
+  return <div />;
+}
+"#,
+    );
+
+    // Finding #3: module-level `||` fallback value reference
+    write_test_file(
+        &tmp,
+        "src/hooks/useSyncExternalStore.ts",
+        r#"import React from "react";
+
+function useSyncExternalStorePolyfill<T>(subscribe: () => void, getSnapshot: () => T): T {
+  subscribe();
+  return getSnapshot();
+}
+
+export const useSyncExternalStore =
+  React.useSyncExternalStore || useSyncExternalStorePolyfill;
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/hooks/useSyncExternalStore.test.ts",
+        r#"import { useSyncExternalStore } from "./useSyncExternalStore";
+describe("useSyncExternalStore", () => {
+  it("works", () => {
+    useSyncExternalStore(() => {}, () => 1);
+  });
+});
+"#,
+    );
+
+    // Finding #4: unresolved production call & getter read held back from `dead` test_only
+    write_test_file(
+        &tmp,
+        "src/fonts/ExcalidrawFontFace.ts",
+        r#"export class ExcalidrawFontFace {
+  private _ff = {};
+  public get fontFace() {
+    return this._ff;
+  }
+  public toCSS(): string {
+    return "@font-face {}";
+  }
+  public onlyInTest(): number {
+    return 42;
+  }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/fonts/Fonts.ts",
+        r#"import { ExcalidrawFontFace } from "./ExcalidrawFontFace";
+
+export function renderFonts(map: Map<string, any>) {
+  const css: string[] = [];
+  for (const [, fontFace] of map.entries()) {
+    const native = fontFace.fontFace;
+    css.push(fontFace.toCSS());
+    if (!native) break;
+  }
+  return css;
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/fonts/Fonts.test.ts",
+        r#"import { ExcalidrawFontFace } from "./ExcalidrawFontFace";
+describe("ExcalidrawFontFace", () => {
+  it("formats css and exposes fontFace", () => {
+    const f = new ExcalidrawFontFace();
+    const _a = f.fontFace;
+    f.toCSS();
+    f.onlyInTest();
+  });
+});
+"#,
+    );
+
+    // Finding #5: `impact file:line` on an overload signature
+    write_test_file(
+        &tmp,
+        "packages/math/src/point.ts",
+        r#"export type GlobalPoint = [number, number];
+export function pointFrom(x: number, y: number): GlobalPoint;
+export function pointFrom(x: number, y: number, z: number): GlobalPoint;
+export function pointFrom(x: number, y: number): GlobalPoint {
+  return [x, y];
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "packages/math/src/use.ts",
+        r#"import { pointFrom } from "./point";
+export function makeOrigin() {
+  return pointFrom(0, 0);
+}
+"#,
+    );
+
+    // Finding #6: `type _ = Assert<...>`, config hooks, plugin object hooks, and generated Emscripten file
+    write_test_file(
+        &tmp,
+        "src/Scene.ts",
+        r#"type Assert<T extends true> = T;
+type _ = Assert<true>;
+export function sceneOk(): number {
+  return 1;
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "vite.config.mts",
+        r#"export const build = {
+  rollupOptions: {
+    output: {
+      manualChunks: (id: string) => id,
+    },
+  },
+};
+export function lazyChunksPlugin() {
+  return {
+    generateBundle() {
+      return null;
+    },
+  };
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "scripts/plugins.ts",
+        r#"export function bundleStatsPlugin() {
+  return {
+    writeBundle() {
+      return null;
+    },
+  };
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/vendor/woff2-bindings.ts",
+        r#"// Emscripten-generated WebAssembly bindings — DO NOT EDIT
+let HEAPU8: Uint8Array;
+let HEAP32: Int32Array;
+export function emscriptenInternalHelper() {
+  return HEAPU8.length + HEAP32.length;
+}
+"#,
+    );
+
+    // Regression guards for `dead` unresolved-call hold-back:
+    // Unrelated receivers (`this.producer.send`, `natsClient?.close`, `auth_flow.close`,
+    // `class _CookieCompatRequest(urllib.request.Request)`) must NOT hide test-only methods!
+    write_test_file(
+        &tmp,
+        "src/client/client-proxy.ts",
+        r#"export abstract class ClientProxy {
+  public send(pattern: string) {
+    return pattern;
+  }
+  public close() {
+    return;
+  }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/client/client-kafka.ts",
+        r#"import { ClientProxy } from "./client-proxy";
+export class ClientKafka extends ClientProxy {
+  private producer: any;
+  public dispatch(natsClient: any, msg: string) {
+    this.producer.send(msg);
+    natsClient?.close();
+  }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/client/client-proxy.spec.ts",
+        r#"import { ClientProxy } from "./client-proxy";
+describe("ClientProxy", () => {
+  it("calls send and close", () => {
+    const p = {} as ClientProxy;
+    p.send("a");
+    p.close();
+  });
+});
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "pypkg/_client.py",
+        r#"import urllib.request
+
+class HTTPError(Exception):
+    @property
+    def request(self):
+        return None
+
+class _CookieCompatRequest(urllib.request.Request):
+    """Compat wrapper."""
+    pass
+
+class Client:
+    def close(self):
+        pass
+
+    def run_auth(self, auth_flow):
+        auth_flow.close()
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "pypkg/tests/test_client.py",
+        r#"from pypkg._client import Client, HTTPError
+
+def test_close_and_error():
+    c = Client()
+    c.close()
+    e = HTTPError()
+    assert e.request is None
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+
+    // 1. JSX tags link to function, arrow, memo, forwardRef, local, default-export, and compound member components
+    let imp_fn = ripgraph::run_impact(
+        tmp.path(),
+        "FnComp",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_fn.contains("prod_hop1=\"5\"")
+            && imp_fn.contains("App (L11-34): L16")
+            && imp_fn.contains("Board::render (L47-57): L54")
+            && imp_fn.contains("Cond (L4-9): L6, L7")
+            && imp_fn.contains("UseRender (L13-13): L13"),
+        "Expected FnComp to link all 5 JSX usages (App, Board.render, &&, ternary, render-prop):\n{}",
+        imp_fn
+    );
+
+    for (sym, expected_file, expected_line) in [
+        ("ArrowComp", "src/App.tsx", "L17"),
+        ("MemoComp", "src/App.tsx", "L18"),
+        ("RefComp", "src/App.tsx", "L19"),
+        ("Local", "src/App.tsx", "L20"),
+        ("Menu", "src/App.tsx", "L21"),
+        ("MenuItem", "src/App.tsx", "L22"),
+        ("DropdownTrigger", "src/App.tsx", "L25"),
+    ] {
+        let imp = ripgraph::run_impact(
+            tmp.path(),
+            sym,
+            None,
+            2,
+            10,
+            3000,
+            ClassifierBackend::None,
+            OutputFormat::Xml,
+            false,
+        )
+        .unwrap();
+        assert!(
+            imp.contains(expected_file) && imp.contains(expected_line),
+            "Expected JSX component `{}` to link from `{}` `{}`:\n{}",
+            sym,
+            expected_file,
+            expected_line,
+            imp
+        );
+    }
+
+    // External `@acme/ui` `<ExternalBox />` must NOT falsely link to unrelated local `more.tsx:ExternalBox`
+    let imp_ext_box = ripgraph::run_impact(
+        tmp.path(),
+        "ExternalBox",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_ext_box.contains("prod_hop1=\"0\"") && !imp_ext_box.contains("<hop1_callers"),
+        "External package `<ExternalBox />` must NOT link to unrelated local ExternalBox:\n{}",
+        imp_ext_box
+    );
+
+    // 2. JSX attribute handler references (bare, `this.prop`, `.bind(this)`)
+    let imp_save = ripgraph::run_impact(
+        tmp.path(),
+        "handleSave",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_save.contains("L13") && imp_save.contains("L28") && imp_save.contains("L29"),
+        "Expected handleSave to link from onReset (:13), JSX onClick={{handleSave}} (:28), and arrow (:29):\n{}",
+        imp_save
+    );
+
+    for (sym, expected_line) in [
+        ("Board.onPointerDown", "L50"),
+        ("Board.handleCanvasContextMenu", "L51"),
+        ("Board.handleWheel", "L52"),
+    ] {
+        let imp = ripgraph::run_impact(
+            tmp.path(),
+            sym,
+            None,
+            2,
+            10,
+            3000,
+            ClassifierBackend::None,
+            OutputFormat::Xml,
+            false,
+        )
+        .unwrap();
+        assert!(
+            imp.contains("src/App.tsx") && imp.contains(expected_line),
+            "Expected JSX prop handler `{}` to link from `src/App.tsx` `{}`:\n{}",
+            sym,
+            expected_line,
+            imp
+        );
+    }
+
+    // 3. Module-level `||` fallback counts for `useSyncExternalStorePolyfill`
+    let imp_poly = ripgraph::run_impact(
+        tmp.path(),
+        "useSyncExternalStorePolyfill",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_poly.contains("L9") && imp_poly.contains("prod_hop1=\"1\""),
+        "Expected module-level `||` fallback to link useSyncExternalStorePolyfill:\n{}",
+        imp_poly
+    );
+
+    // 4 & 6. `dead --include-exported` holds back on unresolved prod calls/getters & filters noise
+    let dead_exp = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !dead_exp.contains("useSyncExternalStorePolyfill"),
+        "useSyncExternalStorePolyfill used in `||` must NOT be in dead:\n{}",
+        dead_exp
+    );
+    assert!(
+        !dead_exp.contains("ExcalidrawFontFace::toCSS")
+            && !dead_exp.contains("ExcalidrawFontFace::fontFace"),
+        "Symbols with unresolved prod calls/getter reads (toCSS, fontFace) must NOT be in dead test_only:\n{}",
+        dead_exp
+    );
+    assert!(
+        dead_exp.contains("ExcalidrawFontFace::onlyInTest"),
+        "Genuinely test-only ExcalidrawFontFace::onlyInTest must STILL be reported in dead:\n{}",
+        dead_exp
+    );
+    assert!(
+        dead_exp.contains("ClientProxy::send")
+            && dead_exp.contains("ClientProxy::close")
+            && dead_exp.contains("Client::close")
+            && dead_exp.contains("HTTPError::request"),
+        "Unrelated-receiver calls (producer.send, natsClient.close, auth_flow.close, urllib.request.Request) must NOT hide test-only methods:\n{}",
+        dead_exp
+    );
+    assert!(
+        !dead_exp.contains("| _ (")
+            && !dead_exp.contains("manualChunks")
+            && !dead_exp.contains("generateBundle")
+            && !dead_exp.contains("writeBundle")
+            && !dead_exp.contains("emscriptenInternalHelper"),
+        "`type _`, config/plugin object-literal hooks, and generated Emscripten code must be excluded from dead:\n{}",
+        dead_exp
+    );
+
+    // 5. `impact file:line` on an overload signature resolves to the folded function
+    let imp_overload = ripgraph::run_impact(
+        tmp.path(),
+        "packages/math/src/point.ts:2",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_overload.contains("symbol=\"pointFrom\"")
+            && imp_overload.contains("lines=\"2-6\"")
+            && imp_overload.contains("makeOrigin"),
+        "Expected `impact packages/math/src/point.ts:2` on overload signature to resolve to pointFrom:\n{}",
+        imp_overload
     );
 }

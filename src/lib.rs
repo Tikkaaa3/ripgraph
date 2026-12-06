@@ -2060,6 +2060,163 @@ pub fn run_dead_with_limit(
         .map(|sym| sym.name.clone())
         .collect();
 
+    let is_ts_js_path = |p: &str| {
+        p.ends_with(".ts")
+            || p.ends_with(".tsx")
+            || p.ends_with(".js")
+            || p.ends_with(".jsx")
+            || p.ends_with(".mts")
+            || p.ends_with(".cts")
+            || p.ends_with(".mjs")
+            || p.ends_with(".cjs")
+    };
+    let known_ts_classes: std::collections::HashSet<String> = graph
+        .symbols
+        .values()
+        .filter(|sym| {
+            is_ts_js_path(&sym.file_path)
+                && matches!(
+                    sym.kind,
+                    crate::model::SymbolKind::Class | crate::model::SymbolKind::Interface
+                )
+        })
+        .map(|sym| sym.name.clone())
+        .collect();
+
+    let ts_external_base_defines_method = |base_tail: &str, method_name: &str| -> bool {
+        match base_tail {
+            "Transform" | "Duplex" | "Writable" | "Readable" | "PassThrough" | "Stream" => {
+                matches!(
+                    method_name,
+                    "_transform"
+                        | "_flush"
+                        | "_write"
+                        | "_writev"
+                        | "_read"
+                        | "_final"
+                        | "_destroy"
+                        | "_construct"
+                )
+            }
+            "EventEmitter" => matches!(
+                method_name,
+                "on" | "once"
+                    | "off"
+                    | "emit"
+                    | "addListener"
+                    | "removeListener"
+                    | "removeAllListeners"
+                    | "listeners"
+                    | "rawListeners"
+                    | "listenerCount"
+                    | "eventNames"
+                    | "setMaxListeners"
+                    | "getMaxListeners"
+                    | "prependListener"
+                    | "prependOnceListener"
+            ),
+            "Map" | "WeakMap" | "Set" | "WeakSet" | "Array" => matches!(
+                method_name,
+                "get" | "set"
+                    | "has"
+                    | "delete"
+                    | "clear"
+                    | "keys"
+                    | "values"
+                    | "entries"
+                    | "forEach"
+                    | "add"
+                    | "toJSON"
+                    | "toString"
+                    | "valueOf"
+            ),
+            "HTMLElement" | "Element" => matches!(
+                method_name,
+                "connectedCallback"
+                    | "disconnectedCallback"
+                    | "adoptedCallback"
+                    | "attributeChangedCallback"
+            ),
+            "Component" | "PureComponent" => matches!(
+                method_name,
+                "render"
+                    | "componentDidMount"
+                    | "componentDidUpdate"
+                    | "componentWillUnmount"
+                    | "shouldComponentUpdate"
+                    | "getSnapshotBeforeUpdate"
+                    | "componentDidCatch"
+                    | "getDerivedStateFromError"
+                    | "getDerivedStateFromProps"
+            ),
+            "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError"
+            | "AggregateError" => matches!(method_name, "toString" | "toJSON"),
+            other => {
+                if other.ends_with("Error") || other.ends_with("Exception") {
+                    matches!(method_name, "toString" | "toJSON")
+                } else {
+                    false
+                }
+            }
+        }
+    };
+
+    let is_ts_external_base_method =
+        |lines: &[String], start_line_1: usize, method_name: &str| -> bool {
+            if start_line_1 == 0 || lines.is_empty() {
+                return false;
+            }
+            let idx = (start_line_1 - 1).min(lines.len() - 1);
+            let mut depth: i32 = 0;
+            let mut i = idx;
+            while i > 0 {
+                i -= 1;
+                let code = lines[i].split("//").next().unwrap_or(&lines[i]);
+                for ch in code.chars().rev() {
+                    if ch == '}' {
+                        depth += 1;
+                    } else if ch == '{' {
+                        depth -= 1;
+                        if depth < 0 {
+                            let hdr_start = i.saturating_sub(4);
+                            let hdr = lines[hdr_start..=i]
+                                .iter()
+                                .map(|l| l.split("//").next().unwrap_or(l).trim())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let before_brace = hdr.rsplit_once('{').map(|(a, _)| a).unwrap_or(&hdr);
+                            if let Some((_, after_ext)) = before_brace.split_once(" extends ") {
+                                let ext_part = after_ext
+                                    .split(" implements ")
+                                    .next()
+                                    .unwrap_or(after_ext)
+                                    .split('<')
+                                    .next()
+                                    .unwrap_or(after_ext)
+                                    .trim();
+                                let base_tail = ext_part
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or("")
+                                    .rsplit('.')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim();
+                                if !base_tail.is_empty()
+                                    && !known_ts_classes.contains(base_tail)
+                                    && ts_external_base_defines_method(base_tail, method_name)
+                                {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+            false
+        };
+
     let py_external_base_defines_method = |base_tail: &str, method_name: &str, is_test_only: bool| -> bool {
         match base_tail {
             "Mapping" | "MutableMapping" | "dict" | "UserDict" | "OrderedDict" | "defaultdict" => {
@@ -2372,9 +2529,53 @@ pub fn run_dead_with_limit(
         std::collections::HashMap::new();
     let mut py_getattr_cache: std::collections::HashMap<i64, Vec<(String, String)>> =
         std::collections::HashMap::new();
+    let mut generated_file_cache: std::collections::HashMap<i64, bool> =
+        std::collections::HashMap::new();
+    let is_generated_source = |lines: &[String]| -> bool {
+        let mut has_heap_u8 = false;
+        let mut has_heap_32 = false;
+        for line in lines.iter().take(80) {
+            let low = line.to_ascii_lowercase();
+            if low.contains("@generated")
+                || low.contains("do not edit")
+                || low.contains("auto-generated")
+                || low.contains("automatically generated")
+                || low.contains("this file is generated")
+                || low.contains("this file was generated")
+                || low.contains("generated by ")
+                || low.contains("emscripten")
+                || low.contains("wasm-bindgen")
+            {
+                return true;
+            }
+            if line.contains("HEAPU8") {
+                has_heap_u8 = true;
+            }
+            if line.contains("HEAP32") {
+                has_heap_32 = true;
+            }
+            if has_heap_u8 && has_heap_32 {
+                return true;
+            }
+        }
+        false
+    };
     let mut verified_unused = Vec::with_capacity(rep.unused.len());
     for entry in rep.unused.into_iter() {
         let s = &entry.symbol;
+        if path_prefix.is_none() {
+            let is_gen = *generated_file_cache.entry(s.file_id).or_insert_with(|| {
+                let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
+                    std::fs::read_to_string(repo_root.join(&s.file_path))
+                        .map(|c| c.lines().map(|l| l.to_string()).collect())
+                        .unwrap_or_default()
+                });
+                is_generated_source(own_lines)
+            });
+            if is_gen {
+                continue;
+            }
+        }
         if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
             let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
                 std::fs::read_to_string(repo_root.join(&s.file_path))
@@ -2401,6 +2602,15 @@ pub fn run_dead_with_limit(
                     && (suff.is_empty() || s.name.ends_with(suff.as_str()))
                     && s.name.len() > pref.len() + suff.len()
             }) {
+                continue;
+            }
+        } else if s.kind == crate::model::SymbolKind::Method && is_ts_js_path(&s.file_path) {
+            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
+                std::fs::read_to_string(repo_root.join(&s.file_path))
+                    .map(|c| c.lines().map(|l| l.to_string()).collect())
+                    .unwrap_or_default()
+            });
+            if is_ts_external_base_method(own_lines, s.start_line, &s.name) {
                 continue;
             }
         }
@@ -2481,6 +2691,19 @@ pub fn run_dead_with_limit(
     // out of `test_only`, matching `unused`!
     rep.test_only.retain(|entry| {
         let s = &entry.symbol;
+        if path_prefix.is_none() {
+            let is_gen = *generated_file_cache.entry(s.file_id).or_insert_with(|| {
+                let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
+                    std::fs::read_to_string(repo_root.join(&s.file_path))
+                        .map(|c| c.lines().map(|l| l.to_string()).collect())
+                        .unwrap_or_default()
+                });
+                is_generated_source(own_lines)
+            });
+            if is_gen {
+                return false;
+            }
+        }
         if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
             let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
                 std::fs::read_to_string(repo_root.join(&s.file_path))
@@ -2507,6 +2730,15 @@ pub fn run_dead_with_limit(
                     && (suff.is_empty() || s.name.ends_with(suff.as_str()))
                     && s.name.len() > pref.len() + suff.len()
             }) {
+                return false;
+            }
+        } else if s.kind == crate::model::SymbolKind::Method && is_ts_js_path(&s.file_path) {
+            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
+                std::fs::read_to_string(repo_root.join(&s.file_path))
+                    .map(|c| c.lines().map(|l| l.to_string()).collect())
+                    .unwrap_or_default()
+            });
+            if is_ts_external_base_method(own_lines, s.start_line, &s.name) {
                 return false;
             }
         }
@@ -2670,13 +2902,25 @@ pub fn run_cycles(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
+    run_cycles_with_options(repo_root, level, false, format, auto_sync)
+}
+
+/// Detect circular dependencies with optional `--include-type-only` flag (includes TS `import type`
+/// / erased interface imports and Python `if TYPE_CHECKING:` imports).
+pub fn run_cycles_with_options(
+    repo_root: &Path,
+    level: &str,
+    include_type_only: bool,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
     let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
     let is_mod = level.eq_ignore_ascii_case("module") || level.eq_ignore_ascii_case("mod");
     let cycles = if is_mod {
-        graph.find_module_cycles()
+        graph.find_module_cycles_with_options(include_type_only)
     } else {
-        graph.find_file_cycles()
+        graph.find_file_cycles_with_options(include_type_only)
     };
     let level_label = if is_mod { "module" } else { "file" };
 

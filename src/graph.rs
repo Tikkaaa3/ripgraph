@@ -426,6 +426,30 @@ impl CodeGraph {
         // code-shaped identifier (snake_case, camelCase, Type::method) OR a short <=4-word lookup.
         // Long natural-language questions containing plain English words like "challenge" or
         // "mutation" remain conceptual queries so the Adaptive `auto` Gate invokes Laya/Clef-Flash!
+        // Generic structural/lifecycle method names that appear on nearly every class (`constructor`,
+        // `init`, `default`, `new`, `render`, ...) should NOT receive the flat exact-symbol bonus on
+        // multi-word prose queries like `"resolve constructor dependencies injector"`.
+        let is_generic_query_ident = |w: &str| -> bool {
+            matches!(
+                w,
+                "constructor"
+                    | "init"
+                    | "new"
+                    | "default"
+                    | "main"
+                    | "render"
+                    | "close"
+                    | "destroy"
+                    | "dispose"
+                    | "setup"
+                    | "teardown"
+                    | "index"
+                    | "value"
+                    | "error"
+                    | "options"
+                    | "config"
+            )
+        };
         let code_shaped_words: HashSet<String> = task
             .split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '.')
             .map(|w| w.trim_matches('.'))
@@ -440,7 +464,10 @@ impl CodeGraph {
                     && !w.ends_with(".go");
                 let has_camel = w.chars().any(|c| c.is_ascii_lowercase())
                     && w.chars().skip(1).any(|c| c.is_ascii_uppercase());
-                has_snake || has_colon || has_dot_member || has_camel || (is_short_lookup && w.len() >= 4)
+                let short_plain = is_short_lookup
+                    && w.len() >= 4
+                    && (tokens.len() == 1 || !is_generic_query_ident(&w.to_ascii_lowercase()));
+                has_snake || has_colon || has_dot_member || has_camel || short_plain
             })
             .map(canonical_ident)
             .filter(|w| w.len() >= 4)
@@ -606,6 +633,7 @@ impl CodeGraph {
             } else if dotted_code_words.is_empty()
                 && name_canon.len() >= 5
                 && code_shaped_words.contains(&name_canon)
+                && (tokens.len() == 1 || !is_generic_query_ident(&name_l))
             {
                 score += if long_nl_query { 26.0 } else { 65.0 };
                 matched_terms += 2;
@@ -621,6 +649,7 @@ impl CodeGraph {
                 && dotted_code_words.is_empty()
                 && name_l.len() >= 4
                 && raw_words_lower.contains(name_l.as_str())
+                && (tokens.len() == 1 || !is_generic_query_ident(&name_l))
             {
                 score += 48.0;
                 matched_terms += 2;
@@ -628,11 +657,17 @@ impl CodeGraph {
             }
 
             let mut name_parts: HashSet<String> = tokenize_identifier(&s.name).into_iter().collect();
+            let qname_owner_parts: HashSet<String> = s
+                .qualified_name
+                .rsplit_once("::")
+                .map(|(o, _)| tokenize_identifier(o).into_iter().collect())
+                .unwrap_or_default();
             let mut path_parts: HashSet<String> = tokenize_identifier(&s.file_path).into_iter().collect();
             expand_zero_stripped(&mut name_parts);
             expand_zero_stripped(&mut path_parts);
 
             let mut path_matched_terms = 0usize;
+            let mut name_matched_any = false;
             for tok in &tokens {
                 let idf = *idf_map.get(tok.as_str()).unwrap_or(&1.0);
                 // Emphasize rare domain tokens super-linearly (`idf^1.35`)
@@ -640,14 +675,24 @@ impl CodeGraph {
                 let mut hit_this_tok = false;
 
                 if name_l == *tok {
-                    score += 3.2 * w;
+                    let mult = if tokens.len() >= 2 && name_l == "constructor" {
+                        0.45
+                    } else {
+                        3.2
+                    };
+                    score += mult * w;
                     hit_this_tok = true;
+                    if name_l != "constructor" {
+                        name_matched_any = true;
+                    }
                 } else if name_parts.contains(tok) {
                     score += 2.2 * w;
                     hit_this_tok = true;
+                    name_matched_any = true;
                 } else if tok.len() >= 3 && name_l.contains(tok.as_str()) {
                     score += 1.2 * w;
                     hit_this_tok = true;
+                    name_matched_any = true;
                 }
 
                 if path_parts.contains(tok) {
@@ -669,6 +714,21 @@ impl CodeGraph {
                 if hit_this_tok {
                     matched_terms += 1;
                     matched_toks.push(tok.as_str());
+                }
+            }
+            // If a non-constructor method already matched part of its own name (e.g.
+            // `Injector::resolveConstructorParams` matching `resolve` + `constructor`), also reward
+            // query tokens matching its owning class (`Injector`), without boosting `::constructor` stubs!
+            if name_matched_any && name_l != "constructor" && !qname_owner_parts.is_empty() {
+                for tok in &tokens {
+                    if qname_owner_parts.contains(tok) && !name_parts.contains(tok) {
+                        let idf = *idf_map.get(tok.as_str()).unwrap_or(&1.0);
+                        score += 1.1 * idf.powf(1.35);
+                        if !matched_toks.contains(&tok.as_str()) {
+                            matched_terms += 1;
+                            matched_toks.push(tok.as_str());
+                        }
+                    }
                 }
             }
             // Multi-token path/filename boost (`scripts/check-backup.ps1` for "check-backup gate script",
@@ -1529,6 +1589,9 @@ impl CodeGraph {
             } else if s.signature.starts_with("@setter ") {
                 rank -= 4;
             }
+            if s.kind == SymbolKind::TypeAlias {
+                rank -= 8;
+            }
             if s.kind == SymbolKind::Heading {
                 rank -= 30;
             }
@@ -1714,6 +1777,13 @@ impl CodeGraph {
             .take(8)
             .cloned()
             .collect();
+        let other_match_counts: Vec<(usize, usize)> = other_matches
+            .iter()
+            .map(|s| {
+                let (prod, test, _) = self.symbol_caller_counts(s);
+                (prod, test)
+            })
+            .collect();
 
         let related_types = self.find_related_types(&target);
 
@@ -1738,6 +1808,31 @@ impl CodeGraph {
         > = HashMap::new();
         let mut tests: Vec<Symbol> = Vec::new();
         let mut test_ids: HashSet<i64> = HashSet::new();
+
+        // Precompute files that already have a direct call/reference/inheritance edge to `target`
+        // so import/re-export lines never inflate caller lists alongside real calls!
+        let direct_usage_fids: HashSet<i64> = self
+            .sym_in
+            .get(&target.id)
+            .map(|eidxs| {
+                eidxs
+                    .iter()
+                    .filter_map(|&eidx| {
+                        let e = &self.edges[eidx];
+                        if e.src_symbol_id != Some(target.id)
+                            && matches!(
+                                e.kind,
+                                EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                            )
+                        {
+                            Some(e.src_file_id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // 1. Direct incoming symbol-level edges (Calls, Inherits, TestOf, DocMentions)
         if let Some(eidxs) = self.sym_in.get(&target.id) {
@@ -1781,6 +1876,13 @@ impl CodeGraph {
                         | EdgeKind::Imports
                         | EdgeKind::DocMentions
                 ) {
+                    continue;
+                }
+                // Never list import/re-export lines as callers of a function or method,
+                // and for types/consts skip redundant import lines in files that already have direct usages.
+                if e.kind == EdgeKind::Imports
+                    && (!is_type_or_const || direct_usage_fids.contains(&src_file.id))
+                {
                     continue;
                 }
 
@@ -2042,7 +2144,13 @@ impl CodeGraph {
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
         if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
             for (fid, caller_qname, recv, line) in raw_list {
-                if recv.as_deref() == Some("@type") {
+                if recv.as_deref() == Some("@type")
+                    || recv.as_deref() == Some("@val")
+                    || recv
+                        .as_deref()
+                        .map(|r| r.starts_with("@val:"))
+                        .unwrap_or(false)
+                {
                     continue;
                 }
                 let is_py_prop_raw = recv
@@ -2805,6 +2913,7 @@ impl CodeGraph {
             risk_triage: Vec::new(),
             related_types,
             other_matches,
+            other_match_counts,
             hop1_callers,
             prod_hop1_count,
             test_hop1_count,
@@ -3287,6 +3396,10 @@ impl CodeGraph {
 
     /// Detect circular dependencies among non-test code files using Tarjan's SCC algorithm (<5ms).
     pub fn find_file_cycles(&self) -> Vec<Vec<String>> {
+        self.find_file_cycles_with_options(false)
+    }
+
+    pub fn find_file_cycles_with_options(&self, include_type_only: bool) -> Vec<Vec<String>> {
         let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut nodes: Vec<i64> = self
             .files
@@ -3319,36 +3432,6 @@ impl CodeGraph {
             ) else {
                 continue;
             };
-            // In Python, circular dependencies are top-level runtime import cycles:
-            // `if TYPE_CHECKING:` imports, lazy in-function imports, and runtime method calls on
-            // duck-typed/type-annotated parameters never cause import-time circular dependencies!
-            if sf.language == crate::model::Language::Python
-                && df.language == crate::model::Language::Python
-            {
-                if e.kind != EdgeKind::Imports
-                    || e.detail.starts_with("type_checking:")
-                    || e.detail.starts_with("lazy_import:")
-                {
-                    continue;
-                }
-            }
-            // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
-            // and barrel `reexport:` facades (`lib.rs`/`mod.rs`/`index.ts`/`__init__.py`) re-export
-            // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
-            if e.kind == EdgeKind::Imports {
-                if e.detail.starts_with("mod_decl:") {
-                    continue;
-                }
-                let is_barrel_file = sf.path.ends_with("/lib.rs")
-                    || sf.path == "src/lib.rs"
-                    || sf.path.ends_with("/mod.rs")
-                    || sf.path.ends_with("/index.ts")
-                    || sf.path.ends_with("/index.js")
-                    || sf.path.ends_with("/__init__.py");
-                if is_barrel_file && e.detail.starts_with("reexport:") {
-                    continue;
-                }
-            }
             let is_js = |l: crate::model::Language| {
                 matches!(
                     l,
@@ -3357,6 +3440,47 @@ impl CodeGraph {
                         | crate::model::Language::JavaScript
                 )
             };
+            // In Python and TypeScript/JS, circular dependencies are top-level load-time import cycles:
+            // `if TYPE_CHECKING:` / `import type` / erased `interface`/`type` imports, lazy in-function
+            // imports, and runtime method calls never cause load-time circular dependencies!
+            if sf.language == crate::model::Language::Python
+                && df.language == crate::model::Language::Python
+            {
+                if e.kind != EdgeKind::Imports
+                    || e.detail.starts_with("lazy_import:")
+                    || (!include_type_only && e.detail.starts_with("type_checking:"))
+                {
+                    continue;
+                }
+            }
+            if is_js(sf.language) && is_js(df.language) {
+                if e.kind != EdgeKind::Imports
+                    || e.detail.starts_with("lazy_import:")
+                    || e.detail.starts_with("barrel_resolved:")
+                    || (!include_type_only
+                        && (e.detail.starts_with("type_checking:")
+                            || e.detail.starts_with("type_only:")))
+                {
+                    continue;
+                }
+            }
+            // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
+            // and Rust/Python barrel `reexport:` facades (`lib.rs`/`mod.rs`/`__init__.py`) re-export
+            // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
+            // NOTE: TypeScript/JS `index.ts`/`index.js` barrels ARE evaluated at runtime in ESM/CJS,
+            // so a child file importing back through its own barrel forms a real runtime cycle!
+            if e.kind == EdgeKind::Imports {
+                if e.detail.starts_with("mod_decl:") {
+                    continue;
+                }
+                let is_barrel_file = sf.path.ends_with("/lib.rs")
+                    || sf.path == "src/lib.rs"
+                    || sf.path.ends_with("/mod.rs")
+                    || sf.path.ends_with("/__init__.py");
+                if is_barrel_file && e.detail.starts_with("reexport:") {
+                    continue;
+                }
+            }
             let is_c = |l: crate::model::Language| {
                 matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
             };
@@ -3394,6 +3518,10 @@ impl CodeGraph {
 
     /// Detect circular dependencies at the 2-segment module level using Tarjan's SCC algorithm.
     pub fn find_module_cycles(&self) -> Vec<Vec<String>> {
+        self.find_module_cycles_with_options(false)
+    }
+
+    pub fn find_module_cycles_with_options(&self, include_type_only: bool) -> Vec<Vec<String>> {
         let mod_of = |path: &str| -> String {
             let parts: Vec<&str> = path.split('/').collect();
             if parts.len() <= 1 {
@@ -3435,39 +3563,6 @@ impl CodeGraph {
             ) else {
                 continue;
             };
-            // In Python, circular dependencies are top-level runtime import cycles:
-            // `if TYPE_CHECKING:` imports, lazy in-function imports, and runtime method calls on
-            // duck-typed/type-annotated parameters never cause import-time circular dependencies!
-            if sf.language == crate::model::Language::Python
-                && df.language == crate::model::Language::Python
-            {
-                if e.kind != EdgeKind::Imports
-                    || e.detail.starts_with("type_checking:")
-                    || e.detail.starts_with("lazy_import:")
-                {
-                    continue;
-                }
-            }
-            // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
-            // and barrel `reexport:` facades (`lib.rs`/`mod.rs`/`index.ts`/`__init__.py`) re-export
-            // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
-            if e.kind == EdgeKind::Imports {
-                if e.detail.starts_with("mod_decl:") {
-                    continue;
-                }
-                let is_barrel_file = sf.path.ends_with("/lib.rs")
-                    || sf.path == "src/lib.rs"
-                    || sf.path.ends_with("/mod.rs")
-                    || sf.path.ends_with("/index.ts")
-                    || sf.path.ends_with("/index.js")
-                    || sf.path.ends_with("/__init__.py");
-                if is_barrel_file && e.detail.starts_with("reexport:") {
-                    continue;
-                }
-            }
-            if sf.is_test || df.is_test || !sf.language.is_code() || !df.language.is_code() {
-                continue;
-            }
             let is_js = |l: crate::model::Language| {
                 matches!(
                     l,
@@ -3476,6 +3571,50 @@ impl CodeGraph {
                         | crate::model::Language::JavaScript
                 )
             };
+            // In Python and TypeScript/JS, circular dependencies are top-level load-time import cycles:
+            // `if TYPE_CHECKING:` / `import type` / erased `interface`/`type` imports, lazy in-function
+            // imports, and runtime method calls never cause load-time circular dependencies!
+            if sf.language == crate::model::Language::Python
+                && df.language == crate::model::Language::Python
+            {
+                if e.kind != EdgeKind::Imports
+                    || e.detail.starts_with("lazy_import:")
+                    || (!include_type_only && e.detail.starts_with("type_checking:"))
+                {
+                    continue;
+                }
+            }
+            if is_js(sf.language) && is_js(df.language) {
+                if e.kind != EdgeKind::Imports
+                    || e.detail.starts_with("lazy_import:")
+                    || e.detail.starts_with("barrel_resolved:")
+                    || (!include_type_only
+                        && (e.detail.starts_with("type_checking:")
+                            || e.detail.starts_with("type_only:")))
+                {
+                    continue;
+                }
+            }
+            // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
+            // and Rust/Python barrel `reexport:` facades (`lib.rs`/`mod.rs`/`__init__.py`) re-export
+            // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
+            // NOTE: TypeScript/JS `index.ts`/`index.js` barrels ARE evaluated at runtime in ESM/CJS,
+            // so a child file importing back through its own barrel forms a real runtime cycle!
+            if e.kind == EdgeKind::Imports {
+                if e.detail.starts_with("mod_decl:") {
+                    continue;
+                }
+                let is_barrel_file = sf.path.ends_with("/lib.rs")
+                    || sf.path == "src/lib.rs"
+                    || sf.path.ends_with("/mod.rs")
+                    || sf.path.ends_with("/__init__.py");
+                if is_barrel_file && e.detail.starts_with("reexport:") {
+                    continue;
+                }
+            }
+            if sf.is_test || df.is_test || !sf.language.is_code() || !df.language.is_code() {
+                continue;
+            }
             let is_c = |l: crate::model::Language| {
                 matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
             };
@@ -3870,6 +4009,210 @@ impl CodeGraph {
             .map(|e| e.dst_file_id)
             .collect();
 
+        // TypeScript/Java/C# interface declarations: their `method_signature` members are pure
+        // type contracts (not dead executable implementations) so `dead` skips them.
+        let interface_owners: HashSet<(i64, &str)> = self
+            .symbols
+            .values()
+            .filter(|s| s.kind == SymbolKind::Interface)
+            .map(|s| (s.file_id, s.qualified_name.as_str()))
+            .collect();
+
+        // Callable owners (`Function | Method`) per file: anonymous object-literal methods nested
+        // inside a function/method body (e.g. Rollup/Vite/Multer/Fastify plugin hooks like
+        // `lazyChunksPlugin::generateBundle`, `diskStorage::_removeFile`, `storage::del`) are
+        // duck-typed callback objects handed to callers/frameworks, not statically typed classes.
+        let callable_owners: HashSet<(i64, &str)> = self
+            .symbols
+            .values()
+            .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+            .map(|s| (s.file_id, s.qualified_name.as_str()))
+            .collect();
+
+        // Precompute statically resolved `(src_file_id, line, dst_symbol_name)` triples once
+        // so `test_only` can hold back when a symbol still has an unresolved production call or
+        // property read (consistent with `impact`'s `coverage="partial"` diagnostic).
+        let mut resolved_call_names_at_line: HashSet<(i64, usize, &str)> = HashSet::new();
+        for e in &self.edges {
+            if e.kind == EdgeKind::Calls || e.kind == EdgeKind::References {
+                if let (Some(ln), Some(dst_id)) = (e.line, e.dst_symbol_id) {
+                    if let Some(dst_sym) = self.symbols.get(&dst_id) {
+                        resolved_call_names_at_line.insert((
+                            e.src_file_id,
+                            ln,
+                            dst_sym.name.as_str(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let has_unresolved_prod_call = |s: &Symbol| -> bool {
+            if !matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+                return false;
+            }
+            let Some(raw_list) = self.raw_calls_by_callee.get(&s.name) else {
+                return false;
+            };
+            let tgt_lang = self.files.get(&s.file_id).map(|f| f.language);
+            let target_is_prop = s.signature.starts_with("@property ");
+            let target_is_setter = s.signature.starts_with("@setter ");
+            let owner_type_lower: Option<String> = s
+                .qualified_name
+                .rsplit_once("::")
+                .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner).to_ascii_lowercase())
+                .filter(|o| o.len() >= 3);
+            let importing_files: HashSet<i64> = {
+                let mut set: HashSet<i64> = self
+                    .file_in
+                    .get(&s.file_id)
+                    .map(|idxs| {
+                        idxs.iter()
+                            .filter_map(|&i| {
+                                let e = &self.edges[i];
+                                if e.kind == EdgeKind::Imports {
+                                    Some(e.src_file_id)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                set.insert(s.file_id);
+                set
+            };
+            for (fid, caller_qname, recv, line) in raw_list {
+                if recv.as_deref() == Some("@type")
+                    || recv.as_deref() == Some("@val")
+                    || recv
+                        .as_deref()
+                        .map(|r| r.starts_with("@val:"))
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let is_prop_raw = recv
+                    .as_deref()
+                    .map(|r| r.starts_with("@prop:"))
+                    .unwrap_or(false);
+                let is_prop_set_raw = recv
+                    .as_deref()
+                    .map(|r| r.starts_with("@prop_set:"))
+                    .unwrap_or(false);
+                if is_prop_raw && !target_is_prop {
+                    continue;
+                }
+                if is_prop_set_raw && !target_is_setter {
+                    continue;
+                }
+                if resolved_call_names_at_line.contains(&(*fid, *line, s.name.as_str())) {
+                    continue;
+                }
+                if *fid == s.file_id && *line >= s.start_line && *line <= s.end_line {
+                    continue;
+                }
+                let Some(frec) = self.files.get(fid) else {
+                    continue;
+                };
+                if frec.is_test {
+                    continue;
+                }
+                if let Some(tl) = tgt_lang {
+                    let is_js = |l: crate::model::Language| {
+                        matches!(
+                            l,
+                            crate::model::Language::TypeScript
+                                | crate::model::Language::Tsx
+                                | crate::model::Language::JavaScript
+                        )
+                    };
+                    let is_c = |l: crate::model::Language| {
+                        matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
+                    };
+                    let sl = frec.language;
+                    if !(sl == tl || (is_js(sl) && is_js(tl)) || (is_c(sl) && is_c(tl))) {
+                        continue;
+                    }
+                }
+                if let Some(ref owner_l) = owner_type_lower {
+                    if recv.is_none() && s.kind == SymbolKind::Method {
+                        continue;
+                    }
+                    if !importing_files.contains(fid) {
+                        continue;
+                    }
+                    let mut recv_matches = false;
+                    if let Some(r) = recv.as_deref() {
+                        let rt = r
+                            .strip_prefix("@prop:")
+                            .or_else(|| r.strip_prefix("@prop_set:"))
+                            .unwrap_or(r)
+                            .trim();
+                        if matches!(rt, "self" | "this" | "Self" | "cls") {
+                            if let Some((caller_owner, _)) = caller_qname
+                                .rsplit_once("::")
+                                .or_else(|| caller_qname.rsplit_once('.'))
+                            {
+                                let co_short = caller_owner
+                                    .rsplit("::")
+                                    .next()
+                                    .unwrap_or(caller_owner)
+                                    .rsplit('.')
+                                    .next()
+                                    .unwrap_or(caller_owner)
+                                    .to_ascii_lowercase();
+                                if co_short == *owner_l {
+                                    recv_matches = true;
+                                } else {
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let r_tail = rt
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or(rt)
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(rt)
+                                .trim();
+                            if r_tail.len() >= 2
+                                && r_tail
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.is_ascii_uppercase())
+                                    .unwrap_or(false)
+                                && r_tail != "Self"
+                                && r_tail.to_ascii_lowercase() != *owner_l
+                            {
+                                continue;
+                            }
+                            let rl = r_tail.trim_start_matches('_').to_ascii_lowercase();
+                            recv_matches = rl == *owner_l
+                                || rl.ends_with(owner_l.as_str())
+                                || (rl.len() >= 5 && owner_l.ends_with(rl.as_str()));
+                        }
+                    }
+                    let prop_name_matches_owner = target_is_prop
+                        && s.name.len() >= 6
+                        && owner_l.ends_with(&s.name.to_ascii_lowercase());
+                    if !recv_matches && !prop_name_matches_owner {
+                        continue;
+                    }
+                    return true;
+                } else {
+                    if recv.is_some() {
+                        continue;
+                    }
+                    if importing_files.contains(fid) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
         let is_entrypoint_or_trait_method = |s: &Symbol| -> bool {
             let nl = s.name.to_ascii_lowercase();
             if matches!(
@@ -3914,9 +4257,47 @@ impl CodeGraph {
             ) {
                 return true;
             }
-            // Skip Python `if TYPE_CHECKING:` typing-only method stubs (`RootModel.model_dump`)
-            if s.signature.starts_with("@type_checking ") {
+            // Skip Python `if TYPE_CHECKING:` stubs, TypeScript ambient `declare` / `.d.ts` declarations,
+            // computed runtime method names (`[self.staticMethodKey]`, `[Symbol.iterator]`),
+            // throwaway `_` names (`type _ = Assert<...>`), and interface method signatures.
+            if s.signature.starts_with("@type_checking ")
+                || s.signature.starts_with("declare ")
+                || s.signature.starts_with("export declare ")
+                || s.file_path.ends_with(".d.ts")
+                || s.name == "_"
+                || (s.name.starts_with('[') && s.name.ends_with(']'))
+            {
                 return true;
+            }
+            if s.kind == SymbolKind::Method {
+                if let Some((owner_q, _)) = s.qualified_name.rsplit_once("::") {
+                    if interface_owners.contains(&(s.file_id, owner_q)) {
+                        return true;
+                    }
+                    // Skip anonymous object-literal hook methods nested inside a TS/JS function or method
+                    // (e.g. `lazyChunksPlugin::generateBundle`, `diskStorage::_removeFile`, `storage::del`)
+                    let is_ts_js = s.file_path.ends_with(".ts")
+                        || s.file_path.ends_with(".tsx")
+                        || s.file_path.ends_with(".js")
+                        || s.file_path.ends_with(".jsx")
+                        || s.file_path.ends_with(".mts")
+                        || s.file_path.ends_with(".cts")
+                        || s.file_path.ends_with(".mjs")
+                        || s.file_path.ends_with(".cjs");
+                    if is_ts_js {
+                        let mut cur = owner_q;
+                        loop {
+                            if callable_owners.contains(&(s.file_id, cur)) {
+                                return true;
+                            }
+                            if let Some((parent, _)) = cur.rsplit_once("::") {
+                                cur = parent;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             // Skip all Python dunder protocol methods (`__lt__`, `__new__`, `__aenter__`, etc.)
             // and stdlib `urllib.request`/`http.cookiejar` duck-typed adapter hooks.
@@ -3993,11 +4374,19 @@ impl CodeGraph {
             if s.qualified_name.contains("_Impl::") {
                 continue;
             }
-            // Skip benchmark/example harness files in repo-wide dead-code scans unless `--in` targets them
-            // (outgoing calls from `examples/*.rs` still count as real callers in `impact` & `dead`!).
+            // Skip benchmark/example harness files and build/tool config files (`vite.config.*`,
+            // `docusaurus.config.*`, `webpack.config.*`, etc.) in repo-wide dead-code scans unless
+            // `--in` targets them (outgoing calls from them still count as real callers!).
             let fp_l = s.file_path.to_ascii_lowercase();
+            let is_js_tool_config = fp_l.ends_with(".config.ts")
+                || fp_l.ends_with(".config.js")
+                || fp_l.ends_with(".config.mjs")
+                || fp_l.ends_with(".config.cjs")
+                || fp_l.ends_with(".config.mts")
+                || fp_l.ends_with(".config.cts");
             if pref_l.is_none()
-                && (fp_l.starts_with("bench/")
+                && (is_js_tool_config
+                    || fp_l.starts_with("bench/")
                     || fp_l.contains("/bench/")
                     || fp_l.starts_with("benchmarks/")
                     || fp_l.contains("/benchmarks/")
@@ -4043,7 +4432,7 @@ impl CodeGraph {
                         || nl.starts_with("setup_test_")
                         || nl.ends_with("_for_test")
                         || nl.ends_with("_for_tests");
-                    if !is_test_helper_name {
+                    if !is_test_helper_name && !has_unresolved_prod_call(s) {
                         test_only.push(DeadSymbolEntry {
                             symbol: s.clone(),
                             test_callers,
@@ -4057,6 +4446,11 @@ impl CodeGraph {
                         .map(|list| {
                             list.iter().any(|(fid, _, recv, ln)| {
                                 recv.as_deref() != Some("@type")
+                                    && recv.as_deref() != Some("@val")
+                                    && !recv
+                                        .as_deref()
+                                        .map(|r| r.starts_with("@val:"))
+                                        .unwrap_or(false)
                                     && !(*fid == s.file_id
                                         && *ln >= s.start_line
                                         && *ln <= s.end_line)
@@ -4149,7 +4543,9 @@ impl CodeGraph {
                 .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
                 .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
         });
-        items.truncate(filter.limit.max(1));
+        if filter.limit > 0 {
+            items.truncate(filter.limit);
+        }
         items
     }
 }
