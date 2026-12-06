@@ -516,6 +516,18 @@ impl CodeGraph {
             || task_lower.contains("sql")
             || task_lower.contains("schema")
             || task_lower.contains("table");
+        // Detect natural-language sentence queries (e.g. "where are unused images deleted at launch")
+        // vs exact identifier lookups (e.g. "border_hex", "cleanUnusedImages"): on pure prose
+        // questions that do not ask about SQL/migrations, dampen SQL migration tables so code
+        // implementation functions stay #1 and #2.
+        let has_code_ident = task.split_whitespace().any(|raw_w| {
+            let w = raw_w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            w.contains('_')
+                || (w.len() >= 3
+                    && w.chars().skip(1).any(|c| c.is_ascii_uppercase())
+                    && w.chars().any(|c| c.is_ascii_lowercase()))
+        });
+        let is_nl_sentence = tokens.len() >= 4 && !has_code_ident;
 
         let expand_zero_stripped = |parts: &mut HashSet<String>| {
             let extras: Vec<String> = parts
@@ -663,6 +675,8 @@ impl CodeGraph {
                     }
                     if asks_sql && f.language == crate::model::Language::Sql {
                         score *= 1.55;
+                    } else if !asks_sql && is_nl_sentence && f.language == crate::model::Language::Sql {
+                        score *= 0.42;
                     }
                 }
                 if matches!(s.kind, SymbolKind::Constant) && !asks_consts_or_errors && fts_val < 0.65 {
@@ -816,9 +830,16 @@ impl CodeGraph {
                 if !asks_static && is_vendored_static(&fp_l) {
                     continue;
                 }
-                // Dampen markdown docs in whole-file BM25 unless user asked for docs
+                // Dampen markdown docs unless asked for docs, and dampen SQL migration files on
+                // natural-language code questions (`"where are unused images deleted at launch"`)
+                // while keeping exact SQL column/identifier lookups (`"border_hex"`) at full strength!
                 let file_w = if frec.language == crate::model::Language::Markdown && !asks_docs {
                     0.20
+                } else if frec.language == crate::model::Language::Sql
+                    && !asks_sql
+                    && is_nl_sentence
+                {
+                    0.35
                 } else {
                     1.0
                 };
@@ -1934,7 +1955,7 @@ impl CodeGraph {
                 // Skip obvious Rust stdlib module calls (`std::fs::remove_file`, `fs::remove_file`, `io::...`)
                 // so stdlib functions never pollute `<unresolved_same_name>` for local functions with the same name.
                 if let Some(r) = recv.as_deref() {
-                    let clean_r = r.trim().trim_start_matches("::");
+                    let clean_r = r.trim().trim_start_matches("::").trim_end_matches("::");
                     let first_seg = clean_r.split("::").next().unwrap_or("");
                     let tail_seg = clean_r.rsplit("::").next().unwrap_or(clean_r);
                     let is_rust_file = self
@@ -2042,6 +2063,60 @@ impl CodeGraph {
                                 if !co_short.is_empty() && co_short != *owner_l {
                                     continue;
                                 }
+                            }
+                        }
+                        // In Rust, a lowercase dot-method call (`cx.new(...)`) can NEVER invoke an
+                        // associated function that takes no `self` receiver (`Workspace::new(cx: &mut Context<Self>)`).
+                        if src_lang == Some(crate::model::Language::Rust)
+                            && !rt.contains("::")
+                            && rt
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_lowercase() || c == '_')
+                                .unwrap_or(false)
+                        {
+                            let after_fn = target
+                                .signature
+                                .find("fn ")
+                                .map(|i| &target.signature[i + 3..])
+                                .unwrap_or(&target.signature);
+                            let has_self = after_fn
+                                .find('(')
+                                .map(|open| {
+                                    let fp = after_fn[open + 1..]
+                                        .split([',', ')'])
+                                        .next()
+                                        .unwrap_or("")
+                                        .trim();
+                                    let mut s = fp.trim_start_matches('&').trim_start();
+                                    if s.starts_with('\'') {
+                                        s = s
+                                            .split_once(char::is_whitespace)
+                                            .map(|(_, r)| r.trim_start())
+                                            .unwrap_or("");
+                                    }
+                                    if let Some(am) = s.strip_prefix("mut") {
+                                        if am
+                                            .chars()
+                                            .next()
+                                            .map(|c| c.is_ascii_whitespace())
+                                            .unwrap_or(false)
+                                        {
+                                            s = am.trim_start();
+                                        }
+                                    }
+                                    s.strip_prefix("self")
+                                        .map(|a| {
+                                            a.chars()
+                                                .next()
+                                                .map(|c| c.is_ascii_whitespace() || c == ':')
+                                                .unwrap_or(true)
+                                        })
+                                        .unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                            if !has_self {
+                                continue;
                             }
                         }
                         let r_tail = r
@@ -2849,7 +2924,7 @@ impl CodeGraph {
         let from_cands: Vec<Symbol> = self
             .find_target_symbols(from_query)
             .into_iter()
-            .take(8)
+            .take(32)
             .collect();
         if from_cands.is_empty() {
             bail!("No source symbol matched '{}'", from_query);
@@ -2857,7 +2932,7 @@ impl CodeGraph {
         let to_cands: Vec<Symbol> = self
             .find_target_symbols(to_query)
             .into_iter()
-            .take(8)
+            .take(32)
             .collect();
         if to_cands.is_empty() {
             bail!("No destination symbol matched '{}'", to_query);
@@ -3025,6 +3100,23 @@ impl CodeGraph {
             ) else {
                 continue;
             };
+            // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
+            // and barrel `reexport:` facades (`lib.rs`/`mod.rs`/`index.ts`/`__init__.py`) re-export
+            // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
+            if e.kind == EdgeKind::Imports {
+                if e.detail.starts_with("mod_decl:") {
+                    continue;
+                }
+                let is_barrel_file = sf.path.ends_with("/lib.rs")
+                    || sf.path == "src/lib.rs"
+                    || sf.path.ends_with("/mod.rs")
+                    || sf.path.ends_with("/index.ts")
+                    || sf.path.ends_with("/index.js")
+                    || sf.path.ends_with("/__init__.py");
+                if is_barrel_file && e.detail.starts_with("reexport:") {
+                    continue;
+                }
+            }
             let is_js = |l: crate::model::Language| {
                 matches!(
                     l,
@@ -3111,6 +3203,23 @@ impl CodeGraph {
             ) else {
                 continue;
             };
+            // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
+            // and barrel `reexport:` facades (`lib.rs`/`mod.rs`/`index.ts`/`__init__.py`) re-export
+            // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
+            if e.kind == EdgeKind::Imports {
+                if e.detail.starts_with("mod_decl:") {
+                    continue;
+                }
+                let is_barrel_file = sf.path.ends_with("/lib.rs")
+                    || sf.path == "src/lib.rs"
+                    || sf.path.ends_with("/mod.rs")
+                    || sf.path.ends_with("/index.ts")
+                    || sf.path.ends_with("/index.js")
+                    || sf.path.ends_with("/__init__.py");
+                if is_barrel_file && e.detail.starts_with("reexport:") {
+                    continue;
+                }
+            }
             if sf.is_test || df.is_test || !sf.language.is_code() || !df.language.is_code() {
                 continue;
             }
@@ -3593,16 +3702,42 @@ impl CodeGraph {
                     continue;
                 }
             }
-            let file_is_test = self
-                .files
-                .get(&s.file_id)
-                .map(|f| f.is_test)
-                .unwrap_or(false);
+            let src_file = self.files.get(&s.file_id);
+            let file_is_test = src_file.map(|f| f.is_test).unwrap_or(false);
             if s.is_test || file_is_test {
                 continue;
             }
+            // SQL triggers/views/tables are executed by the database engine, never invoked by code.
+            if src_file
+                .map(|f| f.language == crate::model::Language::Sql)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            // Skip Windows COM interface implementations (`*_Impl::*`, e.g. `windows-rs` `#[implement(...)]`)
+            if s.qualified_name.contains("_Impl::") {
+                continue;
+            }
+            // Skip benchmark/example harness files in repo-wide dead-code scans unless `--in` targets them
+            // (outgoing calls from `examples/*.rs` still count as real callers in `impact` & `dead`!).
+            let fp_l = s.file_path.to_ascii_lowercase();
+            if pref_l.is_none()
+                && (fp_l.starts_with("bench/")
+                    || fp_l.contains("/bench/")
+                    || fp_l.starts_with("benchmarks/")
+                    || fp_l.contains("/benchmarks/")
+                    || fp_l.starts_with("benches/")
+                    || fp_l.contains("/benches/")
+                    || fp_l.starts_with("example/")
+                    || fp_l.starts_with("examples/")
+                    || fp_l.contains("/example/")
+                    || fp_l.contains("/examples/")
+                    || (fp_l.ends_with(".mjs") && fp_l.contains("bench")))
+            {
+                continue;
+            }
             if let Some(ref pl) = pref_l {
-                if !s.file_path.to_ascii_lowercase().contains(pl) {
+                if !fp_l.contains(pl) {
                     continue;
                 }
             }

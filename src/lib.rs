@@ -1958,14 +1958,97 @@ pub fn run_dead_with_limit(
         .with_raw_calls(store.raw_calls()?);
     let mut rep = graph.find_dead_symbols(path_prefix, include_exported, kind_filter);
 
-    // Filter out false positives where a function/symbol is referenced by value (e.g. `.map(group_json)`,
-    // window procedure `Some(close_requests)`, `pub use foo::canvas_file_name`, or `#[serde(default = "...")]`)
-    // by checking `files_fts` + exact whole-word non-comment occurrences outside the symbol's own lines!
+    // Filter out false positives where a function/symbol is:
+    //  1) a Rust trait implementation method (`impl SomeTrait for MyType { fn ... }`), required by the trait contract
+    //  2) referenced by value (e.g. `.map(group_json)`, window procedure `Some(close_requests)`,
+    //     `pub use foo::canvas_file_name`, or `#[serde(default = "...")]`)
+    // checked via `files_fts` + exact whole-word non-comment occurrences outside the symbol's own lines!
+    let is_rust_trait_impl_method = |lines: &[String], start_line: usize| -> bool {
+        if start_line <= 1 || lines.is_empty() {
+            return false;
+        }
+        let mut depth: i32 = 0;
+        let mut idx = (start_line - 1).min(lines.len());
+        while idx > 0 {
+            idx -= 1;
+            let raw = lines[idx].as_str();
+            let code = raw.split("//").next().unwrap_or(raw);
+            for ch in code.chars().rev() {
+                if ch == '}' {
+                    depth += 1;
+                } else if ch == '{' {
+                    depth -= 1;
+                    if depth < 0 {
+                        // Collect up to 6 lines of the enclosing header (`impl<...> Trait for Type {`)
+                        let hdr_start = idx.saturating_sub(5);
+                        let mut hdr = String::new();
+                        for l in &lines[hdr_start..=idx] {
+                            let c = l.split("//").next().unwrap_or(l).trim();
+                            if !hdr.is_empty() {
+                                hdr.push(' ');
+                            }
+                            hdr.push_str(c);
+                        }
+                        let before_brace = hdr.rsplit_once('{').map(|(a, _)| a).unwrap_or(&hdr);
+                        let Some(impl_pos) = before_brace.rfind("impl") else {
+                            return false;
+                        };
+                        let after_impl = &before_brace[impl_pos + 4..];
+                        // Ensure `impl` was a standalone keyword (followed by whitespace or `<`)
+                        if !after_impl
+                            .chars()
+                            .next()
+                            .map(|c| c.is_ascii_whitespace() || c == '<')
+                            .unwrap_or(false)
+                        {
+                            return false;
+                        }
+                        let before_where = after_impl
+                            .split(" where ")
+                            .next()
+                            .unwrap_or(after_impl);
+                        // Check for ` for ` at angle-bracket depth 0 (`impl<T> Trait<T> for Type`)
+                        let bytes = before_where.as_bytes();
+                        let mut angle: i32 = 0;
+                        let mut i = 0;
+                        while i < bytes.len() {
+                            match bytes[i] {
+                                b'<' => angle += 1,
+                                b'>' => angle = (angle - 1).max(0),
+                                _ => {
+                                    if angle == 0
+                                        && i + 5 <= bytes.len()
+                                        && &bytes[i..i + 5] == b" for "
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    };
+
     let mut file_text_cache: std::collections::HashMap<i64, Vec<String>> =
         std::collections::HashMap::new();
     let mut verified_unused = Vec::with_capacity(rep.unused.len());
     for entry in rep.unused.into_iter() {
         let s = &entry.symbol;
+        if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
+            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
+                std::fs::read_to_string(repo_root.join(&s.file_path))
+                    .map(|c| c.lines().map(|l| l.to_string()).collect())
+                    .unwrap_or_default()
+            });
+            if is_rust_trait_impl_method(own_lines, s.start_line) {
+                continue;
+            }
+        }
         let cand_fids = store
             .fts_search_files_for_ident(&s.name, 24)
             .unwrap_or_default();

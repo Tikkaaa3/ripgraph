@@ -4651,3 +4651,736 @@ impl NotesPage {
         q_border
     );
 }
+
+#[test]
+fn v0122_field_review_cargo_dag_untyped_dot_cycles_dead_filters_and_nl_sql_ranking() {
+    let tmp = TempDir::new().unwrap();
+
+    // Workspace DAG: `app-model` (leaf, NO dep on `app-calendar`) <- `app-calendar` <- `app-ui`
+    write_test_file(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/app-model\", \"crates/app-calendar\", \"crates/app-ui\"]\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-model/Cargo.toml",
+        "[package]\nname = \"app-model\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-calendar/Cargo.toml",
+        "[package]\nname = \"app-calendar\"\nversion = \"0.1.0\"\n\n[dependencies]\napp-model = { path = \"../app-model\" }\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/Cargo.toml",
+        "[package]\nname = \"app-ui\"\nversion = \"0.1.0\"\n\n[dependencies]\napp-model.workspace = true\napp-calendar = { path = \"../app-calendar\" }\n",
+    );
+
+    // 1. `app-model`: has `lib.rs` with `mod items; mod store;` + `items.rs` using `crate::Id`
+    //    (normal Rust module tree must NOT form a fake file-level cycle!)
+    //    Also calls `span.format_zone()` on a local var typed `Span` (an external type name
+    //    that also exists in `app-calendar`, which `Cargo.toml` forbids `app-model` from reaching!)
+    write_test_file(
+        &tmp,
+        "crates/app-model/src/lib.rs",
+        r#"
+pub mod items;
+pub mod store;
+pub use items::Id;
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-model/src/items.rs",
+        r#"
+pub struct Id(pub u64);
+pub fn parse_span(span: Span) -> String {
+    // External `Span` type — must NEVER resolve across crates to unreachable `app-calendar::ics::Span`!
+    span.format_zone()
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-model/src/store.rs",
+        r#"
+use crate::Id;
+
+pub struct Writer;
+impl Writer {
+    pub fn open(_p: &str) -> Self { Writer }
+    pub fn remove_unused_images(&self, id: &Id) -> usize {
+        clean_unused_images(id)
+    }
+}
+
+pub fn clean_unused_images(_id: &Id) -> usize {
+    // Delete unused images from disk
+    42
+}
+
+pub struct Document;
+impl Document {
+    pub fn is_untouched(&self) -> bool {
+        true
+    }
+}
+
+pub fn unused_model_helper() -> i32 {
+    99
+}
+"#,
+    );
+
+    // 2. `app-calendar`: depends on `app-model`; defines PRIVATE `Zones::when` + `Span::format_zone`
+    write_test_file(
+        &tmp,
+        "crates/app-calendar/src/lib.rs",
+        "pub mod ics;\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-calendar/src/ics.rs",
+        r#"
+use app_model::Id;
+
+pub struct Zones;
+impl Zones {
+    fn when(&self, raw: &str) -> bool {
+        !raw.is_empty()
+    }
+    pub fn resolve(&self, id: &Id, raw: &str) -> bool {
+        let _ = id.0;
+        self.when(raw)
+    }
+}
+
+pub fn parse_ics_line(raw: &str) -> bool {
+    let zones = make_zones_unknown();
+    zones.when(raw)
+}
+
+pub struct Span;
+impl Span {
+    pub fn format_zone(&self) -> String {
+        "UTC".to_string()
+    }
+}
+"#,
+    );
+
+    // 3. `app-ui`: calls external GPUI-style builder `.when(...)` many times (must NEVER attach to `Zones::when`!),
+    //    has a launch entrypoint calling `clean_unused_images`, a Windows COM `TypeWatch_Impl`, and a Rust trait impl!
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/lib.rs",
+        "pub mod view;\npub mod win_watch;\npub mod tabs;\npub mod storage;\npub mod spaces;\npub mod shell;\npub mod tabs_caller;\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/tabs_caller.rs",
+        r#"
+use crate::tabs::Workspace;
+
+pub fn make_external_collections(raw: &str) -> usize {
+    // External stdlib / third-party `::new()` calls in a file importing `Workspace`:
+    // NONE of these may falsely attach as callers of `Workspace::new`!
+    let _b = Box::new(raw.len());
+    let _v: Vec<usize> = Vec::new();
+    let _m = serde_json::Map::new();
+    let _w: Option<Workspace> = None;
+    raw.len()
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/shell.rs",
+        r#"
+use crate::tabs::Workspace;
+
+pub fn boot_workspace() -> Workspace {
+    Workspace::new("main")
+}
+"#,
+    );
+    // Grouped `use` test: `spaces.rs` declares `pub mod saved_store;` and re-exports `pub use saved_store as saved;`
+    // while `tabs.rs` imports it inside a multi-line grouped `use` with comments + nested `{...}`!
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/spaces.rs",
+        r#"
+pub mod saved_store;
+pub mod layout;
+pub const BAR_WIDTH: usize = 240;
+pub use saved_store as saved_reexp;
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/spaces/layout.rs",
+        "pub struct Pane; pub struct Grid;\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/spaces/saved_store.rs",
+        r#"
+// Method with the SAME name defined BEFORE the free function in the same module:
+// `saved_store::from_json(...)` MUST link ONLY to the free fn `from_json`, NEVER to `SavedFilter::from_json`!
+pub struct SavedFilter;
+impl SavedFilter {
+    pub fn from_json(_raw: &str) -> Self {
+        SavedFilter
+    }
+}
+
+pub fn load_saved_layout(raw: &str) -> usize {
+    raw.len() + 7
+}
+pub fn from_json(raw: &str) -> usize {
+    raw.len() + 11
+}
+pub fn from_json_cb(raw: &str) -> Option<usize> {
+    Some(raw.len() + 13)
+}
+pub fn from_json_turbo<T>(_raw: &str) -> usize {
+    std::mem::size_of::<T>()
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t_saved_layout() {
+        let _ = super::SavedFilter::from_json("abc");
+        assert_eq!(super::load_saved_layout("abc"), 10);
+        assert_eq!(super::from_json("abc"), 14);
+        assert_eq!(super::from_json_cb("abc"), Some(16));
+        assert_eq!(super::from_json_turbo::<u64>("abc"), 8);
+    }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/storage.rs",
+        r#"
+use app_model::Id;
+
+pub struct AppWriter;
+impl AppWriter {
+    pub(crate) fn remove_unused_images_local(&self, id: &Id) -> usize {
+        app_model::store::clean_unused_images(id)
+    }
+}
+"#,
+    );
+    // Rust 2018 module tree: `tabs.rs` declares `mod state;` (`tabs/state.rs`) and `mod saved;` (`tabs/saved.rs`)
+    // and `tabs/child.rs` uses `use super::{saved, state};` + calls `state::zooms_from_json(...)` / `saved::from_json(...)`
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/tabs.rs",
+        r#"
+mod state;
+mod saved;
+mod child;
+use crate::spaces::{
+    BAR_WIDTH,
+    // nested braces + comments + module imported inside grouped use!
+    layout::{Pane, Grid},
+    saved_store,
+};
+
+pub struct Workspace;
+impl Workspace {
+    pub fn new(_label: &str) -> Self {
+        let cx = external_ctx();
+        let _ = cx.new(|_| 1usize);
+        Workspace
+    }
+}
+
+pub struct Tabs;
+impl Tabs {
+    pub fn from_json(raw: &str) -> usize {
+        raw.len()
+    }
+}
+
+pub fn load_tabs(raw: &str) -> (usize, usize) {
+    let _ = (BAR_WIDTH, std::mem::size_of::<Pane>(), std::mem::size_of::<Grid>());
+    let a = state::zooms_from_json(raw) + Tabs::from_json(raw);
+    let b = saved::from_json(raw)
+        + saved_store::load_saved_layout(raw)
+        + saved_store::from_json(raw)
+        + Some(raw).and_then(saved_store::from_json_cb).unwrap_or(0)
+        + saved_store::from_json_turbo::<u64>(raw);
+    (a + child::extra_load(raw), b)
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/tabs/state.rs",
+        r#"
+pub(super) fn zooms_from_json(raw: &str) -> usize {
+    raw.len()
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t_zooms() {
+        assert_eq!(super::zooms_from_json("hi"), 2);
+    }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/tabs/saved.rs",
+        r#"
+pub(super) fn from_json(raw: &str) -> usize {
+    raw.len() + 1
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t_saved() {
+        assert_eq!(super::from_json("hi"), 3);
+    }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/tabs/child.rs",
+        r#"
+use super::{saved, state};
+
+pub(super) fn extra_load(raw: &str) -> usize {
+    state::zooms_from_json(raw) + saved::from_json(raw)
+}
+"#,
+    );
+    // Add 10 competing `fn main()` binaries in `examples/` and `spikes/` so plain `path main clean_unused_images`
+    // MUST search past candidate #8 to find `crates/app-ui/src/main.rs:main`!
+    for idx in 0..10 {
+        write_test_file(
+            &tmp,
+            &format!("spikes/tool_{:02}.rs", idx),
+            "fn main() { let _ = 1; }\n",
+        );
+    }
+    write_test_file(
+        &tmp,
+        "crates/app-model/examples/dump.rs",
+        r#"
+use app_model::store::Document;
+
+fn main() {
+    let doc = Document;
+    let _ = doc.is_untouched();
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/view.rs",
+        r#"
+use app_model::Id;
+
+pub struct NotesView;
+pub trait RenderWidget {
+    fn draw_panel(&self) -> usize;
+}
+
+impl RenderWidget for NotesView {
+    fn draw_panel(&self) -> usize {
+        1
+    }
+}
+
+pub fn launch_cleanup(id: &Id) -> usize {
+    let el = external_div();
+    let _ = el.flex().when(true, |x| x);
+    let _ = el.child().when(false, |x| x);
+    app_model::store::clean_unused_images(id)
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/win_watch.rs",
+        r#"
+pub struct TypeWatch_Impl;
+impl TypeWatch_Impl {
+    pub fn OnChange(&self) -> i32 {
+        0
+    }
+}
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "crates/app-ui/src/main.rs",
+        r#"
+use app_model::Id;
+
+fn main() {
+    let id = Id(1);
+    // Match destructuring (`let (writer, _snap) = ...`) with untyped `writer`:
+    // MUST link both cross-crate `pub` (`app-model.workspace = true`) AND same-crate `pub(crate)`!
+    let (writer, _snap) = match storage_wait() {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+    let _ = writer.remove_unused_images(&id);
+    let _ = writer.remove_unused_images_local(&id);
+}
+"#,
+    );
+
+    // 4. SQL migration with a trigger + `note_version_image` table mentioning images + `border_hex` column
+    write_test_file(
+        &tmp,
+        "migrations/0042_images_and_border.sql",
+        r#"
+CREATE TABLE note_version_image (
+    id INTEGER PRIMARY KEY,
+    image_path TEXT NOT NULL,
+    unused_flag INTEGER DEFAULT 0,
+    border_hex TEXT
+);
+
+CREATE TRIGGER trg_note_version_image_delete
+AFTER DELETE ON note_version_image
+BEGIN
+    DELETE FROM note_version_image WHERE unused_flag = 1;
+END;
+"#,
+    );
+
+    // 5. `.mjs` bench harness checks (should be skipped in repo-wide `dead`) + dead PowerShell helper (MUST still be caught!)
+    write_test_file(
+        &tmp,
+        "bench/checks.mjs",
+        "export function checkRenderLatency() { return 1; }\nexport function checkMemoryBudget() { return 2; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "scripts/helpers.ps1",
+        "function Stop-Float {\n    param($Name)\n    Write-Output $Name\n}\n",
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // A: `find` on `Zones::when` must have BOTH real same-file callers (`Zones::resolve` via `self.when`
+    //    AND `parse_ics_line` via untyped `zones.when`), i.e. `prod_callers="2"`, NOT `0` and NOT GPUI's `.when()` calls from `app-ui`!
+    let find_when = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: None,
+            path_prefix: Some("crates/app-calendar"),
+            name_contains: Some("when"),
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 20,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_when.contains("Zones::when") && find_when.contains("prod_callers=\"2\""),
+        "Zones::when must have both real same-file callers (2), not 0 and not external .when() builder calls:\n{}",
+        find_when
+    );
+
+    // A2: `path main clean_unused_images` and `impact` MUST still link `main` -> `Writer::remove_unused_images` -> `clean_unused_images`!
+    let path_main = ripgraph::run_path(
+        tmp.path(),
+        "main",
+        "clean_unused_images",
+        6,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        path_main.contains("crates/app-ui/src/main.rs")
+            && path_main.contains("remove_unused_images")
+            && path_main.contains("clean_unused_images"),
+        "path main clean_unused_images must still find the launch path through untyped writer.remove_unused_images:\n{}",
+        path_main
+    );
+    let imp_clean = ripgraph::run_impact(
+        tmp.path(),
+        "crates/app-model/src/store.rs:clean_unused_images",
+        None,
+        3,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_clean.contains("crates/app-ui/src/main.rs") && imp_clean.contains("remove_unused_images"),
+        "impact on clean_unused_images must include main.rs via Writer::remove_unused_images:\n{}",
+        imp_clean
+    );
+    let imp_local = ripgraph::run_impact(
+        tmp.path(),
+        "crates/app-ui/src/storage.rs:remove_unused_images_local",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_local.contains("crates/app-ui/src/main.rs") && imp_local.contains("prod_hop1=\"1\""),
+        "same-crate pub(crate) method called on untyped destructured `writer` must resolve:\n{}",
+        imp_local
+    );
+
+    // A3: Module-prefixed calls (`state::zooms_from_json(...)`, `saved::from_json(...)`) via Rust 2018
+    //     `mod state;` (`tabs.rs` -> `tabs/state.rs`) AND `use super::{saved, state};` (`tabs/child.rs`)
+    //     MUST resolve as production callers (NOT `prod_hop1="0"` / `test_only="true"`!)
+    let imp_zooms = ripgraph::run_impact(
+        tmp.path(),
+        "crates/app-ui/src/tabs/state.rs:zooms_from_json",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_zooms.contains("crates/app-ui/src/tabs.rs")
+            && imp_zooms.contains("crates/app-ui/src/tabs/child.rs")
+            && !imp_zooms.contains("prod_hop1=\"0\""),
+        "state::zooms_from_json(...) must resolve from both tabs.rs (mod state;) and tabs/child.rs (use super::state;):\n{}",
+        imp_zooms
+    );
+    let imp_saved = ripgraph::run_impact(
+        tmp.path(),
+        "crates/app-ui/src/tabs/saved.rs:from_json",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_saved.contains("crates/app-ui/src/tabs.rs")
+            && imp_saved.contains("crates/app-ui/src/tabs/child.rs")
+            && !imp_saved.contains("prod_hop1=\"0\""),
+        "saved::from_json(...) must resolve from both tabs.rs and tabs/child.rs:\n{}",
+        imp_saved
+    );
+    let imp_grouped = ripgraph::run_impact(
+        tmp.path(),
+        "crates/app-ui/src/spaces/saved_store.rs:load_saved_layout",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_grouped.contains("crates/app-ui/src/tabs.rs") && !imp_grouped.contains("prod_hop1=\"0\""),
+        "module imported inside grouped `use crate::spaces::{{ BAR_WIDTH, layout::{{...}}, saved_store }}` must resolve:\n{}",
+        imp_grouped
+    );
+    // Same function calling BOTH `Tabs::from_json(...)` AND `saved_store::from_json(...)`,
+    // PLUS callback value `.and_then(saved_store::from_json_cb)` AND turbofish `saved_store::from_json_turbo::<u64>(...)`:
+    for sym in [
+        "crates/app-ui/src/spaces/saved_store.rs:from_json",
+        "crates/app-ui/src/spaces/saved_store.rs:from_json_cb",
+        "crates/app-ui/src/spaces/saved_store.rs:from_json_turbo",
+    ] {
+        let imp = ripgraph::run_impact(
+            tmp.path(),
+            sym,
+            None,
+            2,
+            10,
+            2500,
+            ClassifierBackend::None,
+            OutputFormat::Xml,
+            false,
+        )
+        .unwrap();
+        assert!(
+            imp.contains("crates/app-ui/src/tabs.rs") && !imp.contains("prod_hop1=\"0\""),
+            "Expected tabs.rs production caller for {}:\n{}",
+            sym,
+            imp
+        );
+    }
+    // And `SavedFilter::from_json` (a method in the same file) must NOT steal `saved_store::from_json(...)`!
+    let imp_method_from_json = ripgraph::run_impact(
+        tmp.path(),
+        "crates/app-ui/src/spaces/saved_store.rs:SavedFilter::from_json",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_method_from_json.contains("prod_hop1=\"0\"")
+            && !imp_method_from_json.contains("crates/app-ui/src/tabs.rs"),
+        "saved_store::from_json(...) must NOT falsely attach to SavedFilter::from_json:\n{}",
+        imp_method_from_json
+    );
+
+    // A3-bis: `Workspace::new` must have ONLY its 1 real caller (`shell.rs:boot_workspace`),
+    // NEVER `Box::new`, `Vec::new`, `serde_json::Map::new` (in `state.rs`), or `cx.new(...)` (in `tabs.rs`)!
+    let imp_ws_new = ripgraph::run_impact(
+        tmp.path(),
+        "crates/app-ui/src/tabs.rs:Workspace::new",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_ws_new.contains("prod_hop1=\"1\"")
+            && imp_ws_new.contains("crates/app-ui/src/shell.rs")
+            && !imp_ws_new.contains("crates/app-ui/src/tabs_caller.rs"),
+        "Workspace::new must have only its 1 real caller (shell.rs), not Box::new/Vec::new/serde_json::Map::new/cx.new:\n{}",
+        imp_ws_new
+    );
+
+    // A4: Calls from `examples/dump.rs` must count as real production callers (NOT test_only!)
+    let imp_doc = ripgraph::run_impact(
+        tmp.path(),
+        "crates/app-model/src/store.rs:is_untouched",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_doc.contains("crates/app-model/examples/dump.rs") && !imp_doc.contains("prod_hop1=\"0\""),
+        "examples/dump.rs call to Document::is_untouched must count as a production caller:\n{}",
+        imp_doc
+    );
+
+    // B: `cycles` at BOTH file and module level must report ZERO cycles!
+    //    - `lib.rs` `mod items; mod store;` + `use crate::Id` must NOT create a fake file cycle
+    //    - `app-model` (`Cargo.toml` leaf) and `app-calendar` must NOT create a fake module cycle
+    let file_cyc = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(
+        file_cyc.contains("count=\"0\""),
+        "Expected zero file cycles (Rust mod tree + Cargo DAG must not form fake cycles):\n{}",
+        file_cyc
+    );
+    let mod_cyc = ripgraph::run_cycles(tmp.path(), "module", OutputFormat::Xml, false).unwrap();
+    assert!(
+        mod_cyc.contains("count=\"0\""),
+        "Expected zero module cycles (app-model cannot depend on app-calendar per Cargo.toml):\n{}",
+        mod_cyc
+    );
+
+    // C: `dead --include-exported --limit 0`:
+    //    - Must NOT report SQL trigger (`trg_note_version_image_delete`) or SQL table (`note_version_image`)
+    //    - Must NOT report Windows COM `TypeWatch_Impl::OnChange`
+    //    - Must NOT report Rust trait impl method `NotesView::draw_panel`
+    //    - Must NOT report `bench/checks.mjs` exported bench checks
+    //    - MUST STILL report genuinely dead Rust `unused_model_helper` and dead PowerShell `Stop-Float`!
+    let dead = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !dead.contains("trg_note_version_image_delete")
+            && !dead.contains("note_version_image")
+            && !dead.contains("TypeWatch_Impl")
+            && !dead.contains("draw_panel")
+            && !dead.contains("checkRenderLatency")
+            && !dead.contains("checkMemoryBudget")
+            && !dead.contains("zooms_from_json")
+            && !dead.contains("is_untouched")
+            && dead.contains("unused_model_helper")
+            && dead.contains("Stop-Float"),
+        "dead must exclude SQL triggers, *_Impl, Rust trait impls, bench/*.mjs, and live mod-prefixed / examples/ callers while catching real dead Rust & PowerShell fns:\n{}",
+        dead
+    );
+
+    // D: Sentence query "where are unused images deleted at launch" must rank Rust code
+    //    (`clean_unused_images` / `launch_cleanup`) AHEAD of SQL migration `note_version_image`,
+    //    while identifier query `border_hex` still surfaces `migrations/0042_images_and_border.sql`!
+    let q_nl = ripgraph::run_query(
+        tmp.path(),
+        "where are unused images deleted at launch",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let rust_pos = q_nl
+        .find("clean_unused_images")
+        .or_else(|| q_nl.find("launch_cleanup"))
+        .unwrap_or(usize::MAX);
+    let sql_pos = q_nl.find("note_version_image").unwrap_or(usize::MAX);
+    assert!(
+        rust_pos < sql_pos && rust_pos < usize::MAX,
+        "Natural-language query must rank Rust cleanup functions ahead of SQL migration table:\n{}",
+        q_nl
+    );
+
+    let q_ident = ripgraph::run_query(
+        tmp.path(),
+        "border_hex",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q_ident.contains("migrations/0042_images_and_border.sql"),
+        "Identifier query `border_hex` must still surface the SQL migration:\n{}",
+        q_ident
+    );
+}

@@ -16,8 +16,8 @@ pub fn detect_is_test(rel_path: &str) -> bool {
         || lower.starts_with("e2e/")
         || lower.starts_with("sample/")
         || lower.starts_with("samples/")
-        || lower.starts_with("example/")
-        || lower.starts_with("examples/")
+        || ((lower.starts_with("doc/") || lower.starts_with("docs/"))
+            && (lower.contains("/example/") || lower.contains("/examples/")))
         || lower.starts_with("fixtures/")
         || lower.starts_with("__fixtures__/")
         || lower.starts_with("benchmarks/")
@@ -29,8 +29,6 @@ pub fn detect_is_test(rel_path: &str) -> bool {
         || lower.contains("/e2e/")
         || lower.contains("/sample/")
         || lower.contains("/samples/")
-        || lower.contains("/example/")
-        || lower.contains("/examples/")
         || lower.contains("/fixtures/")
         || lower.contains("/__fixtures__/")
         || lower.contains("/benchmarks/")
@@ -962,14 +960,16 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
             extract_rust_use(node, ctx);
         }
         (Language::Rust, "mod_item") => {
-            // `mod foo;` / `pub mod foo;` declares an external module file (`foo.rs` or `foo/mod.rs`)
+            // `mod foo;` / `pub mod foo;` declares an external module file (`foo.rs` or `foo/mod.rs`).
+            // Tag with `__rust_mod__` so `resolver` emits `mod_decl:` Imports (kept for PageRank/UI,
+            // excluded from `cycles` so `lib.rs` `mod` trees + `use crate::...` don't form fake SCCs).
             if node.child_by_field_name("body").is_none() {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let mod_name = ctx.text(name_node).trim().to_string();
                     if !mod_name.is_empty() {
                         ctx.imports.push(ParsedImport {
                             raw_module: mod_name.clone(),
-                            imported_name: None,
+                            imported_name: Some("__rust_mod__".to_string()),
                             alias: Some(mod_name),
                             line: node.start_position().row + 1,
                         });
@@ -2163,6 +2163,38 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
         return;
     }
 
+    // Strip `//` line comments and `/* ... */` block comments inside multi-line `use` trees
+    // so grouped imports like `use crate::spaces::{ BAR_WIDTH, // comment\n saved };` parse cleanly!
+    let mut cleaned_txt = String::with_capacity(txt.len());
+    let mut chars = txt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc == '\n' {
+                    cleaned_txt.push(' ');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut prev = '\0';
+            for nc in chars.by_ref() {
+                if prev == '*' && nc == '/' {
+                    break;
+                }
+                prev = nc;
+            }
+            cleaned_txt.push(' ');
+        } else {
+            cleaned_txt.push(c);
+        }
+    }
+    let txt = cleaned_txt.trim();
+    if txt.is_empty() {
+        return;
+    }
+
     let mut push_item = |raw_mod: &str, name: Option<&str>, alias: Option<String>| {
         ctx.imports.push(ParsedImport {
             raw_module: raw_mod.to_string(),
@@ -2187,32 +2219,84 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
         }
     };
 
-    if let (Some(l), Some(r)) = (txt.find('{'), txt.rfind('}')) {
-        let prefix = txt[..l].trim().trim_end_matches("::");
-        for item in txt[l + 1..r].split(',') {
-            let p = item.trim();
-            if p.is_empty() || p == "self" {
-                continue;
+    fn split_top_level_commas(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    out.push(&s[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
             }
-            let (name, alias) = if let Some((a, b)) = p.split_once(" as ") {
-                (a.trim(), Some(b.trim().to_string()))
-            } else {
-                (p, None)
-            };
-            push_item(prefix, Some(name), alias);
         }
-    } else {
-        let (path_part, alias) = if let Some((a, b)) = txt.split_once(" as ") {
-            (a.trim(), Some(b.trim().to_string()))
+        out.push(&s[start..]);
+        out
+    }
+
+    fn join_mod_prefix(prefix: &str, seg: &str) -> String {
+        let p = prefix.trim().trim_end_matches("::");
+        let s = seg.trim().trim_start_matches("::").trim_end_matches("::");
+        if p.is_empty() {
+            s.to_string()
+        } else if s.is_empty() {
+            p.to_string()
         } else {
-            (txt, None)
-        };
-        if let Some((prefix, last)) = path_part.rsplit_once("::") {
-            push_item(prefix, Some(last), alias);
-        } else {
-            push_item(path_part, None, alias);
+            format!("{}::{}", p, s)
         }
     }
+
+    fn parse_rust_use_tree<F: FnMut(&str, Option<&str>, Option<String>)>(
+        prefix: &str,
+        expr: &str,
+        push_item: &mut F,
+    ) {
+        let e = expr.trim();
+        if e.is_empty() {
+            return;
+        }
+        if let (Some(l), Some(r)) = (e.find('{'), e.rfind('}')) {
+            if r > l {
+                let head = e[..l].trim().trim_end_matches("::");
+                let next_prefix = join_mod_prefix(prefix, head);
+                for item in split_top_level_commas(&e[l + 1..r]) {
+                    parse_rust_use_tree(&next_prefix, item, push_item);
+                }
+                return;
+            }
+        }
+        let (path_part, alias) = if let Some((a, b)) = e.split_once(" as ") {
+            (a.trim(), Some(b.trim().to_string()))
+        } else {
+            (e, None)
+        };
+        if path_part.is_empty() {
+            return;
+        }
+        if path_part == "self" {
+            // `use crate::spaces::saved::{self, Layout};` -> bind `saved` itself!
+            if !prefix.is_empty() {
+                if let Some((parent, last)) = prefix.rsplit_once("::") {
+                    push_item(parent, Some(last), alias);
+                } else {
+                    push_item(prefix, None, alias);
+                }
+            }
+            return;
+        }
+        let full = join_mod_prefix(prefix, path_part);
+        if let Some((mod_part, last)) = full.rsplit_once("::") {
+            push_item(mod_part, Some(last), alias);
+        } else {
+            push_item(&full, None, alias);
+        }
+    }
+
+    parse_rust_use_tree("", txt, &mut push_item);
 }
 
 fn extract_go_import(node: Node, ctx: &mut ExtractCtx) {
@@ -2647,10 +2731,18 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                 }
             }
         }
-        // Rust `let svc: AuthService = ...` or `let svc = AuthService::new()`
+        // Rust `let svc: AuthService = ...`, `let svc = crate::AuthService::new()`,
+        // `let Ok(svc) = Arc::new(AuthService::open(&p))`, `let svc = AuthService { ... }`
         (Language::Rust, "let_declaration") => {
             if let Some(pat) = node.child_by_field_name("pattern") {
-                let var = ctx.text(pat).trim().trim_start_matches("mut ").trim();
+                let raw_pat = ctx.text(pat).trim();
+                let unwrapped_pat = raw_pat
+                    .strip_prefix("Ok(")
+                    .or_else(|| raw_pat.strip_prefix("Some("))
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(raw_pat)
+                    .trim();
+                let var = unwrapped_pat.trim_start_matches("mut ").trim();
                 if !is_ident(var) {
                     return;
                 }
@@ -2663,9 +2755,62 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                 }
                 if let Some(val) = node.child_by_field_name("value") {
                     let vtxt = ctx.text(val).trim();
-                    if let Some((prefix, _)) = vtxt.split_once("::") {
-                        let t = clean_type_name(prefix);
-                        if t.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                    // Unwrap smart-pointer / wrapper constructors (`Arc::new(Writer::open(...))`, `Box::new(...)`)
+                    let mut expr = vtxt;
+                    for wrapper in [
+                        "Arc::new(",
+                        "Rc::new(",
+                        "Box::new(",
+                        "Mutex::new(",
+                        "RwLock::new(",
+                        "RefCell::new(",
+                        "Cell::new(",
+                        "Some(",
+                        "Ok(",
+                    ] {
+                        if let Some(inner) = expr.strip_prefix(wrapper) {
+                            expr = inner.trim();
+                        }
+                    }
+                    // Extract type from qualified constructor (`app_core::Writer::open(...)` -> `Writer`)
+                    // or struct literal (`app_core::Writer { ... }` -> `Writer`)
+                    let head_before_call = expr.split('(').next().unwrap_or(expr).trim();
+                    if head_before_call.contains("::") {
+                        let type_seg = head_before_call
+                            .rsplit("::")
+                            .skip(1)
+                            .find_map(|seg| {
+                                let t = clean_type_name(seg);
+                                if t.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+                                    && !matches!(
+                                        t.as_str(),
+                                        "Arc"
+                                            | "Rc"
+                                            | "Box"
+                                            | "Mutex"
+                                            | "RwLock"
+                                            | "RefCell"
+                                            | "Cell"
+                                            | "Option"
+                                            | "Result"
+                                            | "Vec"
+                                            | "String"
+                                            | "PathBuf"
+                                    )
+                                {
+                                    Some(t)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(t) = type_seg {
+                            ctx.bind_local(var, t);
+                            return;
+                        }
+                    } else if expr.contains('{') && !expr.contains('(') {
+                        let before_brace = expr.split('{').next().unwrap_or("").trim();
+                        let t = clean_type_name(before_brace);
+                        if t.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
                             ctx.bind_local(var, t);
                             return;
                         }
@@ -2765,6 +2910,39 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
     }
 }
 
+/// Strip a trailing Rust generic turbofish (`foo::bar::<Vec<T>>` -> `foo::bar`)
+/// while preserving any earlier `::` module/type separators.
+fn strip_rust_turbofish(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.ends_with('>') {
+        return trimmed;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut open_idx = None;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(idx) = open_idx {
+        let before = trimmed[..idx].trim_end();
+        if let Some(stripped) = before.strip_suffix("::") {
+            return stripped.trim_end();
+        }
+        return before;
+    }
+    trimmed
+}
+
 fn extract_call(node: Node, ctx: &mut ExtractCtx) {
     let kind = node.kind();
     let line = node.start_position().row + 1;
@@ -2841,27 +3019,101 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
     };
 
     let Some(fn_node) = fn_node else { return };
-    let raw = ctx.text(fn_node).trim();
-    if raw.is_empty() {
+
+    // In Rust, capture `::`-scoped function pointers passed by value as call arguments —
+    // e.g. `opt.and_then(saved::from_json)`, `items.map(Tabs::from_json)`, `Some(mod::handler)`!
+    // Must run BEFORE `is_noise_call(callee)` because `.map`/`.filter`/`Some` are filtered as noise.
+    if ctx.language == Language::Rust {
+        if let Some(args) = node.child_by_field_name("arguments") {
+            let mut cursor = args.walk();
+            for child in args.named_children(&mut cursor) {
+                if matches!(child.kind(), "scoped_identifier" | "generic_function") {
+                    let arg_raw = ctx.text(child).trim();
+                    let arg_no_turbo = strip_rust_turbofish(arg_raw);
+                    if let Some((alhs, arhs)) = arg_no_turbo.rsplit_once("::") {
+                        let a_callee = arhs.split('<').next().unwrap_or(arhs).trim();
+                        // Lowercase tail excludes enum variants (`Option::None`) and ALL_CAPS consts (`BAR_WIDTH`)
+                        let is_fn_val = is_ident(a_callee)
+                            && !is_noise_call(a_callee)
+                            && a_callee
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_lowercase())
+                                .unwrap_or(false)
+                            && a_callee.chars().any(|c| c.is_ascii_lowercase());
+                        if is_fn_val {
+                            let alhs_trim = alhs.trim().trim_start_matches("::");
+                            let a_recv = if alhs_trim.contains("::")
+                                && alhs_trim
+                                    .split("::")
+                                    .all(|seg| !seg.is_empty() && is_ident(seg))
+                            {
+                                alhs_trim.to_string()
+                            } else if !alhs_trim.contains("::")
+                                && is_ident(alhs_trim)
+                                && alhs_trim
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.is_ascii_lowercase() || c == '_')
+                                    .unwrap_or(false)
+                            {
+                                format!("{}::", alhs_trim)
+                            } else {
+                                clean_receiver(alhs)
+                            };
+                            if !a_recv.is_empty() {
+                                ctx.calls.push(ParsedCall {
+                                    caller_qualified_name: ctx.current_caller(),
+                                    receiver: Some(a_recv),
+                                    callee_name: a_callee.to_string(),
+                                    line: child.start_position().row + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_orig = ctx.text(fn_node).trim();
+    if raw_orig.is_empty() {
         return;
     }
+    // Strip Rust turbofish suffix (`saved::from_json::<Vec<T>>` -> `saved::from_json`)
+    // BEFORE `rsplit_once("::")` so the turbofish `::` doesn't swallow the callee name!
+    let raw = if ctx.language == Language::Rust {
+        strip_rust_turbofish(raw_orig)
+    } else {
+        raw_orig
+    };
 
     let (receiver, callee) = if let Some((lhs, rhs)) = raw.rsplit_once("->") {
         (Some(clean_receiver(lhs)), rhs.trim())
     } else if let Some((lhs, rhs)) = raw.rsplit_once('.') {
         (Some(clean_receiver(lhs)), rhs.trim())
     } else if let Some((lhs, rhs)) = raw.rsplit_once("::") {
-        // Preserve multi-segment scoped module/crate paths (`app_core::store`, `crate::images`,
-        // `std::fs`, `super::util`) so Rust resolver can resolve cross-crate / inline module calls
-        // and reject `std::*` / `core::*` / `alloc::*` stdlib paths accurately.
+        // Preserve `::` scoped module/crate paths (`app_core::store`, `crate::images`,
+        // `std::fs`, `super::util`) AND preserve a trailing `::` on single-segment lowercase
+        // module prefixes (`state::`, `saved::`, `fs::`) so downstream resolver & `impact`
+        // NEVER confuse module calls (`state::zooms_from_json()`) with dot-instance calls (`meta.is_file()`)!
         let lhs_trim = lhs.trim();
         let trimmed_leading = lhs_trim.trim_start_matches("::");
         let is_clean_scoped_path = trimmed_leading.contains("::")
             && trimmed_leading
                 .split("::")
                 .all(|seg| !seg.is_empty() && is_ident(seg));
+        let is_single_mod_ident = !trimmed_leading.contains("::")
+            && is_ident(trimmed_leading)
+            && trimmed_leading
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_lowercase() || c == '_')
+                .unwrap_or(false);
         let recv_str = if is_clean_scoped_path {
             trimmed_leading.to_string()
+        } else if is_single_mod_ident {
+            format!("{}::", trimmed_leading)
         } else {
             clean_receiver(lhs)
         };
@@ -2989,7 +3241,18 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
                         let sep = ctx.text(children[i - 1]).trim();
                         let prev = children[i - 2];
                         if (sep == "::" || sep == ".") && prev.kind() == "identifier" {
-                            Some(ctx.text(prev).trim().to_string())
+                            let pt = ctx.text(prev).trim();
+                            if sep == "::"
+                                && pt
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.is_ascii_lowercase() || c == '_')
+                                    .unwrap_or(false)
+                            {
+                                Some(format!("{}::", pt))
+                            } else {
+                                Some(pt.to_string())
+                            }
                         } else {
                             None
                         }

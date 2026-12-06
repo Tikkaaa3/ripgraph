@@ -287,6 +287,57 @@ fn rust_crate_prefix(path: &str) -> Option<&str> {
     None
 }
 
+/// True if a Rust function/method signature declares a `self` receiver as its first parameter
+/// (`&self`, `&mut self`, `&'a self`, `self`, `mut self`, `self: Pin<&mut Self>`).
+/// Used to ensure dot-method calls (`cx.new(...)`, `x.from_json(...)`) NEVER match Rust
+/// associated functions that take no `self` parameter (`Workspace::new(cx: &mut Context<Self>)`).
+fn rust_sig_has_self_param(sig: &str) -> bool {
+    // Skip `pub(crate)` / `pub(super)` / `pub(in ...)` visibility parens before `fn `
+    let after_fn = sig
+        .find("fn ")
+        .map(|i| &sig[i + 3..])
+        .unwrap_or(sig);
+    let Some(open) = after_fn.find('(') else {
+        return false;
+    };
+    let rest = &after_fn[open + 1..];
+    let first_param = rest
+        .split([',', ')'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if first_param.is_empty() {
+        return false;
+    }
+    // Strip leading `&`, optional lifetime `'a`, optional `mut`
+    let mut s = first_param.trim_start_matches('&').trim_start();
+    if s.starts_with('\'') {
+        s = s
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim_start())
+            .unwrap_or("");
+    }
+    if let Some(after_mut) = s.strip_prefix("mut") {
+        if after_mut
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_whitespace())
+            .unwrap_or(false)
+        {
+            s = after_mut.trim_start();
+        }
+    }
+    if let Some(after_self) = s.strip_prefix("self") {
+        after_self
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_whitespace() || c == ':')
+            .unwrap_or(true)
+    } else {
+        false
+    }
+}
+
 #[derive(Default)]
 struct TsConfigPaths {
     base_url: Option<String>,
@@ -527,50 +578,243 @@ fn try_match_file(candidate_base: &str, path_to_id: &HashMap<String, i64>) -> Op
     None
 }
 
-/// Discover Rust crate names -> repo-relative `src` directories from root `Cargo.toml`
-/// and workspace subdirectories (`crates/*`, `packages/*`, `libs/*`, `apps/*`, and top-level dirs).
-/// Maps both raw package name (`my-crate`) and normalized Rust identifier (`my_crate`).
-fn load_rust_workspace_crates(repo_root: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let parse_cargo_toml = |cargo_path: &Path| -> Option<String> {
-        let raw = fs::read_to_string(cargo_path).ok()?;
-        let mut in_pkg = false;
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_pkg = trimmed == "[package]";
-                continue;
-            }
-            if in_pkg {
-                if let Some(rest) = trimmed.strip_prefix("name") {
-                    let rest = rest.trim();
-                    if let Some(val) = rest.strip_prefix('=') {
-                        let name = val.trim().trim_matches('"').trim_matches('\'').trim();
-                        if !name.is_empty() {
-                            return Some(name.to_string());
-                        }
-                    }
+/// Cargo workspace crate map + compiler-enforced transitive crate reachability graph.
+/// Built directly from workspace `Cargo.toml` files (`[dependencies]` / `[dev-dependencies]`)
+/// so heuristic cross-crate resolution can NEVER emit impossible edges (e.g. leaf `model` -> `calendar`).
+struct RustWorkspaceGraph {
+    /// crate name (`my-crate`, `my_crate`, and dir name) -> repo-relative `src` dir (`"crates/core/src"`)
+    crates: HashMap<String, String>,
+    /// known crate root prefixes (`"crates/core"`, `""` for root crate), sorted longest-first
+    crate_prefixes: Vec<String>,
+    /// crate root prefix -> transitively reachable crate root prefixes for production code
+    prod_reachable: HashMap<String, HashSet<String>>,
+    /// crate root prefix -> transitively reachable crate root prefixes for test code
+    test_reachable: HashMap<String, HashSet<String>>,
+}
+
+impl RustWorkspaceGraph {
+    fn crate_prefix_of<'a>(&'a self, path: &str) -> Option<&'a str> {
+        for pref in &self.crate_prefixes {
+            if pref.is_empty() {
+                if path.starts_with("src/")
+                    || path.starts_with("tests/")
+                    || path.starts_with("benches/")
+                    || path.starts_with("examples/")
+                {
+                    return Some("");
                 }
+            } else if path.starts_with(pref.as_str())
+                && path.as_bytes().get(pref.len()) == Some(&b'/')
+            {
+                return Some(pref.as_str());
             }
         }
         None
+    }
+
+    /// True if `src_path` is legally allowed by `Cargo.toml` to depend on `dst_path`.
+    /// When `src_path` is inside a known workspace crate `A`:
+    /// - Same crate (`A == B`) is always reachable.
+    /// - Another workspace crate `B` is reachable ONLY if `B` is in `A`'s transitive dependency graph.
+    /// - A non-crate path (e.g. `spikes/probe.rs`) is NEVER reachable from a workspace crate.
+    fn can_reach(&self, src_path: &str, dst_path: &str, src_is_test: bool) -> bool {
+        if self.crate_prefixes.len() <= 1 {
+            return true;
+        }
+        let Some(src_pref) = self.crate_prefix_of(src_path) else {
+            return true;
+        };
+        let Some(dst_pref) = self.crate_prefix_of(dst_path) else {
+            return false;
+        };
+        if src_pref == dst_pref {
+            return true;
+        }
+        let table = if src_is_test {
+            &self.test_reachable
+        } else {
+            &self.prod_reachable
+        };
+        table
+            .get(src_pref)
+            .map(|set| set.contains(dst_pref))
+            .unwrap_or(false)
+    }
+}
+
+/// Discover Rust crate names -> repo-relative `src` directories AND crate-to-crate dependency
+/// reachability from root `Cargo.toml` and workspace subdirectories (`crates/*`, `packages/*`,
+/// `libs/*`, `apps/*`, `modules/*`, and top-level dirs).
+fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut name_to_prefix: HashMap<String, String> = HashMap::new();
+    let mut raw_prod_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut raw_dev_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut crate_prefixes: Vec<String> = Vec::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CargoSec {
+        Other,
+        Package,
+        Deps,
+        DevDeps,
+    }
+
+    let parse_cargo_toml = |cargo_path: &Path| -> Option<(Option<String>, Vec<String>, Vec<String>)> {
+        let raw = fs::read_to_string(cargo_path).ok()?;
+        let mut pkg_name: Option<String> = None;
+        let mut deps: Vec<String> = Vec::new();
+        let mut dev_deps: Vec<String> = Vec::new();
+        let mut sec = CargoSec::Other;
+
+        let extract_quoted_pkg = |rhs: &str| -> Option<String> {
+            let idx = rhs.find("package")?;
+            let after = rhs[idx + "package".len()..].trim_start();
+            let after_eq = after.strip_prefix('=')?.trim_start();
+            let quote = after_eq.chars().next()?;
+            if quote != '"' && quote != '\'' {
+                return None;
+            }
+            let rest = &after_eq[1..];
+            let end = rest.find(quote)?;
+            let name = rest[..end].trim();
+            (!name.is_empty()).then(|| name.to_string())
+        };
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+                let header = trimmed
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim();
+                if header == "package" {
+                    sec = CargoSec::Package;
+                } else if header == "dependencies"
+                    || (header.starts_with("target.") && header.ends_with(".dependencies"))
+                {
+                    sec = CargoSec::Deps;
+                } else if header == "dev-dependencies"
+                    || (header.starts_with("target.") && header.ends_with(".dev-dependencies"))
+                {
+                    sec = CargoSec::DevDeps;
+                } else if let Some(dep_name) = header
+                    .strip_prefix("dependencies.")
+                    .or_else(|| {
+                        header
+                            .find(".dependencies.")
+                            .map(|i| &header[i + ".dependencies.".len()..])
+                    })
+                {
+                    let dn = dep_name.split('.').next().unwrap_or("").trim().trim_matches('"');
+                    if !dn.is_empty() {
+                        deps.push(dn.to_string());
+                    }
+                    sec = CargoSec::Other;
+                } else if let Some(dep_name) = header
+                    .strip_prefix("dev-dependencies.")
+                    .or_else(|| {
+                        header
+                            .find(".dev-dependencies.")
+                            .map(|i| &header[i + ".dev-dependencies.".len()..])
+                    })
+                {
+                    let dn = dep_name.split('.').next().unwrap_or("").trim().trim_matches('"');
+                    if !dn.is_empty() {
+                        dev_deps.push(dn.to_string());
+                    }
+                    sec = CargoSec::Other;
+                } else {
+                    sec = CargoSec::Other;
+                }
+                continue;
+            }
+            match sec {
+                CargoSec::Package => {
+                    if pkg_name.is_none() {
+                        if let Some(rest) = trimmed.strip_prefix("name") {
+                            let rest = rest.trim();
+                            if let Some(val) = rest.strip_prefix('=') {
+                                let name = val
+                                    .split('#')
+                                    .next()
+                                    .unwrap_or(val)
+                                    .trim()
+                                    .trim_matches('"')
+                                    .trim_matches('\'')
+                                    .trim();
+                                if !name.is_empty() {
+                                    pkg_name = Some(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                CargoSec::Deps | CargoSec::DevDeps => {
+                    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                        // Support both standard (`foo = { workspace = true }`) AND dotted TOML keys
+                        // (`foo.workspace = true`, `foo.path = "../foo"`).
+                        let key = lhs
+                            .split('.')
+                            .next()
+                            .unwrap_or(lhs)
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'');
+                        if !key.is_empty()
+                            && key
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                        {
+                            let target_vec = if sec == CargoSec::Deps {
+                                &mut deps
+                            } else {
+                                &mut dev_deps
+                            };
+                            target_vec.push(key.to_string());
+                            if let Some(real_pkg) = extract_quoted_pkg(rhs) {
+                                target_vec.push(real_pkg);
+                            }
+                        }
+                    }
+                }
+                CargoSec::Other => {}
+            }
+        }
+        Some((pkg_name, deps, dev_deps))
     };
 
-    let mut register = |crate_dir: &Path, rel_src: String| {
+    let mut register = |crate_dir: &Path, crate_prefix: String, rel_src: String| {
         let cargo_toml = crate_dir.join("Cargo.toml");
-        if let Some(name) = parse_cargo_toml(&cargo_toml) {
-            let ident = name.replace('-', "_");
-            map.entry(ident).or_insert_with(|| rel_src.clone());
-            map.entry(name).or_insert_with(|| rel_src.clone());
-        }
-        if let Some(dir_name) = crate_dir.file_name().and_then(|s| s.to_str()) {
-            let ident = dir_name.replace('-', "_");
-            map.entry(ident).or_insert(rel_src);
+        if let Some((pkg_name, deps, dev_deps)) = parse_cargo_toml(&cargo_toml) {
+            if let Some(name) = pkg_name {
+                let ident = name.replace('-', "_");
+                map.entry(ident.clone()).or_insert_with(|| rel_src.clone());
+                map.entry(name.clone()).or_insert_with(|| rel_src.clone());
+                name_to_prefix.entry(ident).or_insert_with(|| crate_prefix.clone());
+                name_to_prefix.entry(name).or_insert_with(|| crate_prefix.clone());
+            }
+            if let Some(dir_name) = crate_dir.file_name().and_then(|s| s.to_str()) {
+                let ident = dir_name.replace('-', "_");
+                map.entry(ident.clone()).or_insert_with(|| rel_src.clone());
+                name_to_prefix.entry(ident).or_insert_with(|| crate_prefix.clone());
+                name_to_prefix
+                    .entry(dir_name.to_string())
+                    .or_insert_with(|| crate_prefix.clone());
+            }
+            if !crate_prefixes.contains(&crate_prefix) {
+                crate_prefixes.push(crate_prefix.clone());
+            }
+            raw_prod_deps.entry(crate_prefix.clone()).or_default().extend(deps);
+            raw_dev_deps.entry(crate_prefix).or_default().extend(dev_deps);
         }
     };
 
     if repo_root.join("Cargo.toml").is_file() && repo_root.join("src").is_dir() {
-        register(repo_root, "src".to_string());
+        register(repo_root, String::new(), "src".to_string());
     }
 
     for parent in ["crates", "packages", "libs", "apps", "modules"] {
@@ -582,7 +826,9 @@ fn load_rust_workspace_crates(repo_root: &Path) -> HashMap<String, String> {
             let p = entry.path();
             if p.is_dir() && p.join("Cargo.toml").is_file() && p.join("src").is_dir() {
                 if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    register(&p, format!("{}/{}/src", parent, fname));
+                    let pref = format!("{}/{}", parent, fname);
+                    let src = format!("{}/src", pref);
+                    register(&p, pref, src);
                 }
             }
         }
@@ -594,14 +840,87 @@ fn load_rust_workspace_crates(repo_root: &Path) -> HashMap<String, String> {
             if p.is_dir() && p.join("Cargo.toml").is_file() && p.join("src").is_dir() {
                 if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
                     if !matches!(fname, "target" | ".git" | ".ripgraph") {
-                        register(&p, format!("{}/src", fname));
+                        let pref = fname.to_string();
+                        let src = format!("{}/src", pref);
+                        register(&p, pref, src);
                     }
                 }
             }
         }
     }
 
-    map
+    // Build direct workspace-crate adjacency & transitive closures (prod vs test)
+    let mut direct_prod: HashMap<String, Vec<String>> = HashMap::new();
+    let mut direct_test: HashMap<String, Vec<String>> = HashMap::new();
+    for pref in &crate_prefixes {
+        let mut p_adj = Vec::new();
+        if let Some(deps) = raw_prod_deps.get(pref) {
+            for d in deps {
+                let norm = d.replace('-', "_");
+                if let Some(dst_pref) = name_to_prefix.get(d).or_else(|| name_to_prefix.get(&norm)) {
+                    if dst_pref != pref && !p_adj.contains(dst_pref) {
+                        p_adj.push(dst_pref.clone());
+                    }
+                }
+            }
+        }
+        let mut t_adj = p_adj.clone();
+        if let Some(ddeps) = raw_dev_deps.get(pref) {
+            for d in ddeps {
+                let norm = d.replace('-', "_");
+                if let Some(dst_pref) = name_to_prefix.get(d).or_else(|| name_to_prefix.get(&norm)) {
+                    if dst_pref != pref && !t_adj.contains(dst_pref) {
+                        t_adj.push(dst_pref.clone());
+                    }
+                }
+            }
+        }
+        direct_prod.insert(pref.clone(), p_adj);
+        direct_test.insert(pref.clone(), t_adj);
+    }
+
+    let compute_closure = |start: &str,
+                           first_hop: &HashMap<String, Vec<String>>,
+                           trans_hop: &HashMap<String, Vec<String>>|
+     -> HashSet<String> {
+        let mut vis = HashSet::new();
+        vis.insert(start.to_string());
+        let mut q = std::collections::VecDeque::new();
+        if let Some(ns) = first_hop.get(start) {
+            for n in ns {
+                if vis.insert(n.clone()) {
+                    q.push_back(n.clone());
+                }
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            if let Some(ns) = trans_hop.get(&cur) {
+                for n in ns {
+                    if vis.insert(n.clone()) {
+                        q.push_back(n.clone());
+                    }
+                }
+            }
+        }
+        vis
+    };
+
+    let mut prod_reachable = HashMap::new();
+    let mut test_reachable = HashMap::new();
+    for pref in &crate_prefixes {
+        prod_reachable.insert(pref.clone(), compute_closure(pref, &direct_prod, &direct_prod));
+        test_reachable.insert(pref.clone(), compute_closure(pref, &direct_test, &direct_prod));
+    }
+
+    // Longest non-empty prefixes first, empty root prefix last
+    crate_prefixes.sort_by(|a, b| b.len().cmp(&a.len()));
+
+    RustWorkspaceGraph {
+        crates: map,
+        crate_prefixes,
+        prod_reachable,
+        test_reachable,
+    }
 }
 
 fn resolve_module_to_file(
@@ -707,29 +1026,74 @@ fn resolve_module_to_file(
                 None
             };
 
+            let file_name = src_file.path.rsplit('/').next().unwrap_or(&src_file.path);
+            let is_mod_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
+            let rust2018_submod_dir = if !is_mod_root {
+                Some(file_stem_path(&src_file.path))
+            } else {
+                None
+            };
+
             match segments[0] {
                 "crate" => {
                     if segments.len() > 1 {
                         return try_segments(&crate_src, &segments[1..])
-                            .or_else(|| try_match_file(&format!("{}/lib", crate_src), path_to_id));
+                            .or_else(|| try_match_file(&format!("{}/lib", crate_src), path_to_id))
+                            .or_else(|| try_match_file(&format!("{}/main", crate_src), path_to_id));
                     }
                     try_match_file(&format!("{}/lib", crate_src), path_to_id)
+                        .or_else(|| try_match_file(&format!("{}/main", crate_src), path_to_id))
                 }
                 "self" => {
                     if segments.len() > 1 {
+                        if let Some(ref sub_dir) = rust2018_submod_dir {
+                            if let Some(id) = try_segments(sub_dir, &segments[1..]) {
+                                return Some(id);
+                            }
+                        }
                         return try_segments(src_dir, &segments[1..]);
                     }
                     None
                 }
                 "super" => {
-                    let mut dir = src_dir.to_string();
-                    let mut idx = 0;
-                    while idx < segments.len() && segments[idx] == "super" {
-                        dir = parent_dir(&dir).to_string();
-                        idx += 1;
+                    // In Rust, for a non-`mod.rs` submodule (`src/tabs/bar.rs`), the first `super`
+                    // refers to the parent module (`src/tabs.rs` / `src/tabs/mod.rs`), whose children
+                    // live in `src_dir` (`src/tabs/*`)! For `mod.rs`, the first `super` pops `parent_dir`.
+                    let mut super_count = 0usize;
+                    while super_count < segments.len() && segments[super_count] == "super" {
+                        super_count += 1;
                     }
-                    if idx < segments.len() {
-                        return try_segments(&dir, &segments[idx..]);
+                    let pops = if is_mod_root {
+                        super_count
+                    } else {
+                        super_count.saturating_sub(1)
+                    };
+                    let mut dir = src_dir.to_string();
+                    for _ in 0..pops {
+                        dir = parent_dir(&dir).to_string();
+                    }
+                    if super_count < segments.len() {
+                        if let Some(id) = try_segments(&dir, &segments[super_count..]) {
+                            return Some(id);
+                        }
+                        // Fallback: also try one level higher when non-mod.rs layout differs
+                        if !is_mod_root {
+                            let up = parent_dir(&dir);
+                            if let Some(id) = try_segments(up, &segments[super_count..]) {
+                                return Some(id);
+                            }
+                        }
+                        return None;
+                    }
+                    // Bare `super` (`use super::Item;` where `raw_module == "super"`):
+                    // resolve to parent module file (`src/tabs.rs` or `src/tabs/mod.rs` or `src/lib.rs`)
+                    if !dir.is_empty() {
+                        if let Some(id) = try_match_file(&dir, path_to_id)
+                            .or_else(|| try_match_file(&format!("{}/mod", dir), path_to_id))
+                            .or_else(|| try_match_file(&format!("{}/lib", dir), path_to_id))
+                        {
+                            return Some(id);
+                        }
                     }
                     None
                 }
@@ -742,6 +1106,12 @@ fn resolve_module_to_file(
                             }
                         }
                         if let Some(id) = try_match_file(&format!("{}/lib", ws_src), path_to_id) {
+                            return Some(id);
+                        }
+                    }
+                    // Rust 2018 child submodule (`src/tabs.rs` declaring `mod state;` -> `src/tabs/state.rs`)
+                    if let Some(ref sub_dir) = rust2018_submod_dir {
+                        if let Some(id) = try_segments(sub_dir, &segments) {
                             return Some(id);
                         }
                     }
@@ -840,7 +1210,8 @@ pub fn resolve_all_edges(
 
     let tsconfig = load_tsconfig_paths(repo_root);
     let go_module_path = load_go_module_path(repo_root);
-    let rust_crates = load_rust_workspace_crates(repo_root);
+    let rust_ws = load_rust_workspace_graph(repo_root);
+    let rust_crates = &rust_ws.crates;
     let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
 
     let mut file_by_id: HashMap<i64, &FileRecord> = HashMap::new();
@@ -914,6 +1285,9 @@ pub fn resolve_all_edges(
     // and `from django.db import NotSupportedError` resolve directly to defining file + symbol!
     let mut barrel_star: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut barrel_named: HashMap<(i64, String), (i64, String)> = HashMap::new();
+    // Rust module-level re-exports (`pub mod saved;`, `pub use other::saved;`, `pub use other::saved as s;`)
+    // so `use crate::spaces::{BAR_WIDTH, ..., saved};` resolves `saved` even when `spaces` re-exports it!
+    let mut rust_mod_reexports: HashMap<(i64, String), i64> = HashMap::new();
     for (file_id, raw_module, imported_name, alias, _line) in &raw_imports {
         let Some(iname) = imported_name.as_deref() else {
             continue;
@@ -921,11 +1295,40 @@ pub fn resolve_all_edges(
         let Some(src_file) = file_by_id.get(file_id) else {
             continue;
         };
+        if src_file.language == Language::Rust && iname == "__rust_mod__" {
+            if let Some(mod_fid) = resolve_module_to_file(
+                src_file,
+                raw_module,
+                &path_to_id,
+                &stem_to_ids,
+                &tsconfig,
+                &rust_crates,
+            ) {
+                if mod_fid != *file_id {
+                    let key = alias.as_deref().unwrap_or(raw_module);
+                    rust_mod_reexports.insert((*file_id, key.to_string()), mod_fid);
+                }
+            }
+            continue;
+        }
         let is_ts_reexport = iname.starts_with("__reexport__");
         let is_py_init = src_file.language == Language::Python
             && (src_file.path == "__init__.py" || src_file.path.ends_with("/__init__.py"));
         if !is_ts_reexport && !is_py_init {
             continue;
+        }
+        if src_file.language == Language::Rust {
+            if let Some(orig) = iname.strip_prefix("__reexport__:") {
+                let joined = format!("{}::{}", raw_module.trim_end_matches("::"), orig);
+                if let Some(mod_fid) =
+                    resolve_rust_exact_submodule(src_file, &joined, &path_to_id, &rust_crates)
+                {
+                    if mod_fid != *file_id {
+                        let exported_as = alias.as_deref().unwrap_or(orig);
+                        rust_mod_reexports.insert((*file_id, exported_as.to_string()), mod_fid);
+                    }
+                }
+            }
         }
         let dst_file_id = if is_py_init && iname != "*" {
             resolve_py_submodule(src_file, raw_module, iname, &path_to_id).or_else(|| {
@@ -1087,24 +1490,85 @@ pub fn resolve_all_edges(
             continue;
         }
 
+        let is_rust_mod_decl = imported_name.as_deref() == Some("__rust_mod__");
         let is_reexport = imported_name
             .as_deref()
             .map(|s| s.starts_with("__reexport__"))
             .unwrap_or(false);
 
-        // In Python, `from django.db import transaction` or `from . import checks` may import a
-        // submodule (`django/db/transaction.py` or `django/db/models/__init__.py`) rather than a symbol
-        // inside `django/db/__init__.py`. Check submodule first so `transaction.atomic()` resolves directly!
-        let py_submod_fid = if src_file.language == Language::Python && !is_reexport {
+        // In Python (`from django.db import transaction`) and Rust (`use super::state;`,
+        // `use super::{saved, state};`, `use crate::tabs::state;`), an imported name may itself
+        // be a submodule file rather than a symbol inside the parent module! Resolve exact submodule
+        // files first so `state::zooms_from_json(...)` and `saved::from_json(...)` bind directly!
+        let submod_fid = if src_file.language == Language::Python && !is_reexport {
             imported_name
                 .as_deref()
                 .filter(|s| *s != "*")
                 .and_then(|iname| resolve_py_submodule(src_file, raw_module, iname, &path_to_id))
+        } else if src_file.language == Language::Rust && !is_reexport && !is_rust_mod_decl {
+            imported_name
+                .as_deref()
+                .filter(|s| {
+                    *s != "*"
+                        && s.chars()
+                            .next()
+                            .map(|c| c.is_ascii_lowercase() || c == '_')
+                            .unwrap_or(false)
+                })
+                .and_then(|iname| {
+                    let joined = format!("{}::{}", raw_module.trim_end_matches("::"), iname);
+                    resolve_rust_exact_submodule(src_file, &joined, &path_to_id, &rust_crates)
+                        .or_else(|| {
+                            // Follow Rust module re-exports (`pub mod saved;` / `pub use other::saved;`
+                            // / `pub use other::*;`) through parent modules up to depth 4!
+                            let parent_fid = resolve_module_to_file(
+                                src_file,
+                                raw_module,
+                                &path_to_id,
+                                &stem_to_ids,
+                                &tsconfig,
+                                &rust_crates,
+                            )?;
+                            let mut visited = HashSet::new();
+                            let mut queue = std::collections::VecDeque::new();
+                            visited.insert(parent_fid);
+                            queue.push_back((parent_fid, iname.to_string(), 0usize));
+                            while let Some((cur_fid, cur_name, depth)) = queue.pop_front() {
+                                if let Some(&target_fid) =
+                                    rust_mod_reexports.get(&(cur_fid, cur_name.clone()))
+                                {
+                                    return Some(target_fid);
+                                }
+                                if depth >= 4 {
+                                    continue;
+                                }
+                                if let Some((next_fid, orig_name)) =
+                                    barrel_named.get(&(cur_fid, cur_name.clone()))
+                                {
+                                    if visited.insert(*next_fid) {
+                                        queue.push_back((*next_fid, orig_name.clone(), depth + 1));
+                                    }
+                                }
+                                if let Some(stars) = barrel_star.get(&cur_fid) {
+                                    for &star_fid in stars {
+                                        if visited.insert(star_fid) {
+                                            queue.push_back((
+                                                star_fid,
+                                                cur_name.clone(),
+                                                depth + 1,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            None
+                        })
+                })
         } else {
             None
         };
 
-        let Some(dst_file_id) = py_submod_fid.or_else(|| {
+        let Some(dst_file_id) = submod_fid.or_else(|| {
             resolve_module_to_file(
                 src_file,
                 raw_module,
@@ -1191,7 +1655,7 @@ pub fn resolve_all_edges(
             .insert(dst_file_id);
 
         // Determine if this import links to a specific symbol in dst_file_id (or through barrel re-exports)
-        let effective_imported = if py_submod_fid.is_some() {
+        let effective_imported = if submod_fid.is_some() || is_rust_mod_decl {
             None
         } else {
             imported_name.as_deref().or_else(|| {
@@ -1224,6 +1688,11 @@ pub fn resolve_all_edges(
             (dst_file_id, None)
         };
 
+        let imp_detail = if is_rust_mod_decl {
+            format!("mod_decl:{}", raw_module)
+        } else {
+            raw_module.clone()
+        };
         edges.push(GraphEdge {
             src_file_id: *file_id,
             dst_file_id: resolved_dst_fid,
@@ -1232,7 +1701,7 @@ pub fn resolve_all_edges(
             kind: EdgeKind::Imports,
             weight: 1.0,
             line: Some(*line),
-            detail: raw_module.clone(),
+            detail: imp_detail,
         });
 
         // If src_file is a test file importing non-test code, also emit TestOf
@@ -1257,7 +1726,7 @@ pub fn resolve_all_edges(
         let local_key: Option<String> = alias
             .clone()
             .or_else(|| {
-                if py_submod_fid.is_some() {
+                if submod_fid.is_some() {
                     imported_name.clone()
                 } else {
                     effective_imported.map(|s| s.to_string())
@@ -1423,9 +1892,14 @@ pub fn resolve_all_edges(
                         .filter(|s| {
                             is_type_sym(&s)
                                 && !s.is_test
-                                && !file_by_id
+                                && file_by_id
                                     .get(&s.file_id)
-                                    .map(|f| f.is_test)
+                                    .map(|f| {
+                                        !f.is_test
+                                            && languages_compatible(src_file.language, f.language)
+                                            && (src_file.language != Language::Rust
+                                                || rust_ws.can_reach(&src_file.path, &f.path, src_is_test))
+                                    })
                                     .unwrap_or(false)
                         })
                         .collect();
@@ -1496,7 +1970,8 @@ pub fn resolve_all_edges(
             let recv = recv_raw
                 .trim()
                 .trim_start_matches("this.")
-                .trim_start_matches("self.");
+                .trim_start_matches("self.")
+                .trim_end_matches("::");
             let recv_tail = recv
                 .rsplit('.')
                 .next()
@@ -1541,7 +2016,15 @@ pub fn resolve_all_edges(
                                     Some(s.id) != src_sym_id
                                         && file_by_id
                                             .get(&s.file_id)
-                                            .map(|f| languages_compatible(src_file.language, f.language))
+                                            .map(|f| {
+                                                languages_compatible(src_file.language, f.language)
+                                                    && (src_file.language != Language::Rust
+                                                        || rust_ws.can_reach(
+                                                            &src_file.path,
+                                                            &f.path,
+                                                            src_is_test,
+                                                        ))
+                                            })
                                             .unwrap_or(false)
                                 })
                                 .collect();
@@ -1610,7 +2093,10 @@ pub fn resolve_all_edges(
             // `core::mem::take`, `alloc::...`, or any external `use` recorded in `rust_external_bindings`)
             // + inline `::`-qualified local module calls (`crate::images::cleanup()`, `other_crate::mod::fn()`).
             if resolved.is_empty() && !is_super_recv && src_file.language == Language::Rust {
-                let clean_mod_recv = recv_raw.trim().trim_start_matches("::");
+                let clean_mod_recv = recv_raw
+                    .trim()
+                    .trim_start_matches("::")
+                    .trim_end_matches("::");
                 let first_seg = clean_mod_recv.split("::").next().unwrap_or("");
                 let is_rust_stdlib_root = matches!(first_seg, "std" | "core" | "alloc");
                 let is_rust_stdlib_mod = matches!(
@@ -1660,63 +2146,118 @@ pub fn resolve_all_edges(
                     .get(file_id)
                     .map(|s| s.contains(recv_tail) || s.contains(first_seg))
                     .unwrap_or(false);
-                if is_rust_stdlib_root || (!has_local_shadow && (is_ext_binding || is_rust_stdlib_mod)) {
+                // Multi-segment lowercase external crate path written inline without `use`
+                // (e.g. `serde_json::Map::new()`, `tokio::task::spawn(...)`): `first_seg` is lowercase,
+                // NOT `crate`/`self`/`super`, NOT a workspace crate, and NOT a local/imported module.
+                let first_is_lower = first_seg
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_lowercase())
+                    .unwrap_or(false);
+                let is_inline_ext_crate = clean_mod_recv.contains("::")
+                    && first_is_lower
+                    && !matches!(first_seg, "crate" | "self" | "super")
+                    && !rust_crates.contains_key(first_seg)
+                    && !file_imp_binds
+                        .and_then(|m| m.get(first_seg))
+                        .is_some()
+                    && resolve_rust_exact_submodule(src_file, first_seg, &path_to_id, &rust_crates)
+                        .is_none();
+                if is_rust_stdlib_root
+                    || is_inline_ext_crate
+                    || (!has_local_shadow && (is_ext_binding || is_rust_stdlib_mod))
+                {
                     continue;
                 }
 
-                // Inline `::`-qualified local Rust module call (`crate::images::cleanup()`, `my_crate::cleanup()`, etc.)
-                if clean_mod_recv.contains("::") || rust_crates.contains_key(first_seg) {
-                    if let Some(dst_fid) = resolve_module_to_file(
-                        src_file,
-                        clean_mod_recv,
-                        &path_to_id,
-                        &stem_to_ids,
-                        &tsconfig,
-                        &rust_crates,
-                    ) {
-                        if let Some((real_fid, real_sid)) = resolve_through_barrels(
-                            dst_fid,
-                            callee_name,
-                            &syms_by_file_name,
-                            &barrel_star,
-                            &barrel_named,
-                            &mut barrel_cache,
-                        ) {
-                            if let Some(list) = syms_by_file_name.get(&(real_fid, callee_name.clone())) {
+                // Inline `::`-qualified local Rust module call (`crate::images::cleanup()`,
+                // `my_crate::cleanup()`, OR sibling/child module `state::zooms_from_json()`)
+                let is_rust_scoped_mod_call = recv_raw.contains("::") || rust_crates.contains_key(first_seg);
+                if is_rust_scoped_mod_call {
+                    // Prefer explicit `use` / `mod` binding first when single-segment (`state::foo()`),
+                    // otherwise resolve the scoped module path directly!
+                    let inline_dst_fid = if !clean_mod_recv.contains("::") {
+                        file_imp_binds
+                            .and_then(|m| m.get(clean_mod_recv))
+                            .map(|(fid, _)| *fid)
+                            .or_else(|| {
+                                resolve_rust_exact_submodule(
+                                    src_file,
+                                    clean_mod_recv,
+                                    &path_to_id,
+                                    &rust_crates,
+                                )
+                            })
+                    } else {
+                        resolve_module_to_file(
+                            src_file,
+                            clean_mod_recv,
+                            &path_to_id,
+                            &stem_to_ids,
+                            &tsconfig,
+                            &rust_crates,
+                        )
+                    };
+                    if let Some(dst_fid) = inline_dst_fid {
+                        let tail_is_type = recv_tail
+                            .chars()
+                            .next()
+                            .map(|c| c.is_ascii_uppercase())
+                            .unwrap_or(false);
+                        let type_suffix = format!("{}::{}", recv_tail, callee_name);
+                        let type_suffix_colon = format!("::{}", type_suffix);
+                        if tail_is_type {
+                            // Type-qualified call (`crate::saved::SavedFilter::from_json(...)`):
+                            // match ONLY `Type::method` (`SymbolKind::Method`), never bare free `fn`!
+                            if let Some(list) =
+                                syms_by_file_name.get(&(dst_fid, callee_name.clone()))
+                            {
                                 for dst in list {
-                                    if dst.id == real_sid {
+                                    if dst.qualified_name == type_suffix
+                                        || dst.qualified_name.ends_with(&type_suffix_colon)
+                                    {
                                         resolved.push((*dst, 0.98, "rust_inline_mod_call"));
+                                    }
+                                }
+                            }
+                        } else {
+                            // Module-qualified call (`saved::from_json(...)`, `crate::images::cleanup(...)`):
+                            // match ONLY module-level free functions / non-methods, NEVER `Type::method`!
+                            if let Some((real_fid, real_sid)) = resolve_through_barrels(
+                                dst_fid,
+                                callee_name,
+                                &syms_by_file_name,
+                                &barrel_star,
+                                &barrel_named,
+                                &mut barrel_cache,
+                            ) {
+                                if let Some(list) =
+                                    syms_by_file_name.get(&(real_fid, callee_name.clone()))
+                                {
+                                    for dst in list {
+                                        if dst.id == real_sid && dst.kind != SymbolKind::Method {
+                                            resolved.push((*dst, 0.98, "rust_inline_mod_call"));
+                                        }
+                                    }
+                                }
+                                if resolved.is_empty() {
+                                    if let Some(dst) = symbols
+                                        .iter()
+                                        .find(|s| s.id == real_sid && s.kind != SymbolKind::Method)
+                                    {
+                                        resolved.push((dst, 0.98, "rust_inline_mod_call"));
                                     }
                                 }
                             }
                             if resolved.is_empty() {
-                                if let Some(dst) = symbols.iter().find(|s| s.id == real_sid) {
-                                    resolved.push((dst, 0.98, "rust_inline_mod_call"));
-                                }
-                            }
-                        } else if let Some(list) =
-                            syms_by_file_name.get(&(dst_fid, callee_name.clone()))
-                        {
-                            let tail_is_type = recv_tail
-                                .chars()
-                                .next()
-                                .map(|c| c.is_ascii_uppercase())
-                                .unwrap_or(false);
-                            let type_suffix = format!("{}::{}", recv_tail, callee_name);
-                            let mut matched_typed = false;
-                            if tail_is_type {
-                                for dst in list {
-                                    if dst.qualified_name == type_suffix
-                                        || dst.qualified_name.ends_with(&format!("::{}", type_suffix))
-                                    {
-                                        resolved.push((*dst, 0.98, "rust_inline_mod_call"));
-                                        matched_typed = true;
+                                if let Some(list) =
+                                    syms_by_file_name.get(&(dst_fid, callee_name.clone()))
+                                {
+                                    for dst in list {
+                                        if dst.kind != SymbolKind::Method {
+                                            resolved.push((*dst, 0.97, "rust_inline_mod_call"));
+                                        }
                                     }
-                                }
-                            }
-                            if !matched_typed {
-                                for dst in list {
-                                    resolved.push((*dst, 0.97, "rust_inline_mod_call"));
                                 }
                             }
                         }
@@ -1808,7 +2349,16 @@ pub fn resolve_all_edges(
                             if let Some(list) =
                                 syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
                             {
+                                let is_rust_mod_ns = src_file.language == Language::Rust
+                                    && recv_tail
+                                        .chars()
+                                        .next()
+                                        .map(|c| c.is_ascii_lowercase() || c == '_')
+                                        .unwrap_or(false);
                                 for dst in list {
+                                    if is_rust_mod_ns && dst.kind == SymbolKind::Method {
+                                        continue;
+                                    }
                                     resolved.push((*dst, 0.96, "imported_ns_call"));
                                 }
                             }
@@ -1936,9 +2486,18 @@ pub fn resolve_all_edges(
                                 .iter()
                                 .filter(|s| {
                                     !s.is_test
-                                        && !file_by_id
+                                        && file_by_id
                                             .get(&s.file_id)
-                                            .map(|f| f.is_test)
+                                            .map(|f| {
+                                                !f.is_test
+                                                    && languages_compatible(src_file.language, f.language)
+                                                    && (src_file.language != Language::Rust
+                                                        || rust_ws.can_reach(
+                                                            &src_file.path,
+                                                            &f.path,
+                                                            src_is_test,
+                                                        ))
+                                            })
                                             .unwrap_or(false)
                                 })
                                 .collect();
@@ -1959,7 +2518,7 @@ pub fn resolve_all_edges(
                                 for dst in chosen {
                                     resolved.push((**dst, 0.88, "typed_recv_global"));
                                 }
-                            } else if list.len() <= 3 {
+                            } else if list.len() <= 3 && src_file.language != Language::Rust {
                                 for dst in list {
                                     resolved.push((*dst, 0.88, "typed_recv_global"));
                                 }
@@ -1983,29 +2542,119 @@ pub fn resolve_all_edges(
                 }
             }
 
-            // 2d: Receiver is unknown, check if an imported file defines `callee_name`
-            // Never run this for `self.`/`this.` calls (an unresolved `self.foo()` is a trait/deref
-            // method, never an unrelated imported free function!).
-            if resolved.is_empty() && !is_super_recv && !is_self_recv_call {
+            // 2d: Receiver is unknown:
+            //   (i) First check same-file methods (`zones.when(...)` inside `ics.rs` where `Zones::when`
+            //       is defined in the same file — never creates cross-file cycles!).
+            //   (ii) Then check imported files for matching methods.
+            // NEVER run 2d for:
+            //   - `self.`/`this.`/`super.` calls
+            //   - explicit UpperCamelCase type receivers (`Box::new`, `Vec::new`, `Map::new`):
+            //     if 2b/2c didn't find `Type::method`, it is an external type (stdlib/third-party),
+            //     NEVER an unrelated `Workspace::new` or `DocumentEditor::new`!
+            //   - generic constructor/stdlib/trait names (`new`, `default`, `from`, `into`, `clone`, etc.)
+            //   - Rust dot-calls (`cx.new(...)`) targeting associated functions without a `self` receiver!
+            let recv_tail_is_type = recv_tail
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false);
+            let is_generic_ctor_or_stdlib = matches!(
+                callee_name.as_str(),
+                "new"
+                    | "default"
+                    | "from"
+                    | "into"
+                    | "try_from"
+                    | "try_into"
+                    | "clone"
+                    | "fmt"
+                    | "drop"
+                    | "eq"
+                    | "ne"
+                    | "cmp"
+                    | "partial_cmp"
+                    | "hash"
+                    | "deref"
+                    | "deref_mut"
+                    | "as_ref"
+                    | "as_mut"
+                    | "borrow"
+                    | "borrow_mut"
+                    | "next"
+                    | "poll"
+            ) || ignored_calls.contains(callee_name.as_str());
+            let is_rust_dot_call = src_file.language == Language::Rust && !recv_raw.contains("::");
+            if resolved.is_empty()
+                && !is_super_recv
+                && !is_self_recv_call
+                && !recv_tail_is_type
+                && !is_generic_ctor_or_stdlib
+            {
+                if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
+                    let same_file_methods: Vec<&Symbol> = list
+                        .iter()
+                        .copied()
+                        .filter(|dst| {
+                            Some(dst.id) != src_sym_id
+                                && (dst.kind == SymbolKind::Method
+                                    || (src_file.language != Language::Rust
+                                        && dst.kind == SymbolKind::Function))
+                                && (!is_rust_dot_call || rust_sig_has_self_param(&dst.signature))
+                        })
+                        .collect();
+                    if same_file_methods.len() == 1 {
+                        resolved.push((same_file_methods[0], 0.85, "same_file_method"));
+                    }
+                }
+            }
+            if resolved.is_empty()
+                && !is_super_recv
+                && !is_self_recv_call
+                && !recv_tail_is_type
+                && !is_generic_ctor_or_stdlib
+            {
                 if let Some(imps) = file_imports {
                     let mut imp_hits: Vec<&Symbol> = Vec::new();
                     for dst_fid in imps {
+                        let dst_ok = file_by_id
+                            .get(dst_fid)
+                            .map(|df| {
+                                languages_compatible(src_file.language, df.language)
+                                    && (src_file.language != Language::Rust
+                                        || rust_ws.can_reach(&src_file.path, &df.path, src_is_test))
+                            })
+                            .unwrap_or(false);
+                        if !dst_ok {
+                            continue;
+                        }
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
                         {
+                            let same_crate = src_file.language == Language::Rust
+                                && rust_ws.crate_prefix_of(&src_file.path)
+                                    == file_by_id
+                                        .get(dst_fid)
+                                        .and_then(|df| rust_ws.crate_prefix_of(&df.path));
                             for dst in list {
-                                // In Rust, a dot-method call `x.foo()` cannot invoke a bare free function
-                                if src_file.language == Language::Rust
-                                    && !recv_raw.contains("::")
-                                    && dst.kind == SymbolKind::Function
-                                {
-                                    continue;
+                                // In Rust, a dot-method call `x.foo()` cannot invoke a bare free function,
+                                // an associated function without `self` (`Workspace::new`), or a private
+                                // method defined in another crate!
+                                if is_rust_dot_call {
+                                    if dst.kind == SymbolKind::Function
+                                        || !rust_sig_has_self_param(&dst.signature)
+                                    {
+                                        continue;
+                                    }
+                                    if !dst.exported && !same_crate {
+                                        continue;
+                                    }
                                 }
                                 imp_hits.push(*dst);
                             }
                         }
                     }
                     if imp_hits.len() == 1 {
-                        resolved.push((imp_hits[0], 0.80, "imported_file_method"));
+                        // Unknown-receiver heuristic dot-call: keep below `cycles` 0.80 confidence gate
+                        resolved.push((imp_hits[0], 0.72, "imported_file_method"));
                     } else if imp_hits.len() == 2 {
                         for dst in imp_hits {
                             resolved.push((dst, 0.65, "imported_file_method_multi"));
@@ -2034,6 +2683,9 @@ pub fn resolve_all_edges(
                         syms_by_file_name.get(&(*dst_fid, target_name.to_string()))
                     {
                         for dst in list {
+                            if src_file.language == Language::Rust && dst.kind == SymbolKind::Method {
+                                continue;
+                            }
                             resolved.push((*dst, 1.0, "imported_symbol"));
                         }
                     }
@@ -2045,6 +2697,9 @@ pub fn resolve_all_edges(
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
                     for dst in list {
                         if Some(dst.id) != src_sym_id {
+                            if src_file.language == Language::Rust && dst.kind == SymbolKind::Method {
+                                continue;
+                            }
                             resolved.push((*dst, 0.92, "same_file"));
                         }
                     }
@@ -2079,7 +2734,12 @@ pub fn resolve_all_edges(
                     for dst_fid in imps {
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
                         {
-                            imp_hits.extend(list.iter().copied());
+                            for dst in list {
+                                if src_file.language == Language::Rust && dst.kind == SymbolKind::Method {
+                                    continue;
+                                }
+                                imp_hits.push(*dst);
+                            }
                         }
                     }
                     if !imp_hits.is_empty() && imp_hits.len() <= 3 {
@@ -2116,8 +2776,14 @@ pub fn resolve_all_edges(
         }
 
         // Priority 5: Conservative global name fallback ONLY if unambiguous, same language family,
-        // non-`self.` receiver, and kind-compatible (instance method `meta.is_file()` NEVER matches
-        // an unrelated free function `fn is_file(...)` or a different language like `.mjs` -> `.rs`!).
+        // Cargo.toml-reachable, non-`self.` receiver, and visibility/kind-compatible.
+        // Note: `unique_global` uses `weight = 0.55` (< 0.80 cycle gate), so `cycles` ignores it
+        // while `impact`, `path`, and `find` follow genuine unique domain calls (`writer.remove_unused_images`).
+        // For untyped dot-instance calls (`x.foo()`), we require:
+        //   - target is NOT a free `Function` (blocks `meta.is_file()` -> `mcp/clients.rs:is_file`)
+        //   - target is `exported` (blocks cross-file private `Zones::when` from GPUI `.when()`)
+        //   - distinctive domain name (`snake_case` >= 7 chars OR any name >= 10 chars, blocking
+        //     short fluent/builder methods like `.when()`, `.child()`, `.flex()`, `.focus()`, `.clear()`)
         let callee_lower = callee_name.to_ascii_lowercase();
         let is_dot_instance_call = receiver
             .as_deref()
@@ -2129,8 +2795,30 @@ pub fn resolve_all_edges(
                         .unwrap_or(false)
             })
             .unwrap_or(false);
+        let is_explicit_type_recv = receiver
+            .as_deref()
+            .map(|r| {
+                let tail = r
+                    .trim()
+                    .trim_end_matches("::")
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("");
+                tail.chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let dot_name_is_distinctive =
+            (callee_name.contains('_') && callee_name.len() >= 7) || callee_name.len() >= 10;
         if resolved.is_empty()
             && !is_self_recv_call
+            && !is_explicit_type_recv
+            && (!is_dot_instance_call || dot_name_is_distinctive)
             && callee_name.len() >= 4
             && !ignored_calls.contains(callee_name.as_str())
             && !ignored_calls.contains(callee_lower.as_str())
@@ -2143,16 +2831,39 @@ pub fn resolve_all_edges(
                         if s.kind == SymbolKind::Heading || Some(s.id) == src_sym_id {
                             return false;
                         }
-                        let lang_ok = file_by_id
-                            .get(&s.file_id)
-                            .map(|df| languages_compatible(src_file.language, df.language))
-                            .unwrap_or(false);
-                        if !lang_ok {
+                        let Some(df) = file_by_id.get(&s.file_id) else {
+                            return false;
+                        };
+                        if !languages_compatible(src_file.language, df.language) {
                             return false;
                         }
-                        // A lowercase dot-receiver call (`meta.is_file()`, `x.foo()`) must NEVER
-                        // match a bare free function (`SymbolKind::Function`) via global fallback!
-                        if is_dot_instance_call && s.kind == SymbolKind::Function {
+                        if src_file.language == Language::Rust {
+                            if !rust_ws.can_reach(&src_file.path, &df.path, src_is_test) {
+                                return false;
+                            }
+                            let same_crate = rust_ws.crate_prefix_of(&src_file.path)
+                                == rust_ws.crate_prefix_of(&df.path);
+                            let is_crate_visible = s.exported
+                                || (same_crate && s.signature.trim_start().starts_with("pub("));
+                            // Truly private Rust symbols cannot be called across files/modules via global fallback;
+                            // `pub(crate)` / `pub(super)` symbols ARE callable across files within the same crate!
+                            if !is_crate_visible
+                                && s.file_id != *file_id
+                                && parent_dir(&src_file.path) != parent_dir(&df.path)
+                            {
+                                return false;
+                            }
+                            if is_dot_instance_call
+                                && (s.kind == SymbolKind::Function
+                                    || !rust_sig_has_self_param(&s.signature)
+                                    || (!is_crate_visible && s.file_id != *file_id))
+                            {
+                                return false;
+                            }
+                        } else if is_dot_instance_call
+                            && (s.kind == SymbolKind::Function
+                                || (!s.exported && s.file_id != *file_id))
+                        {
                             return false;
                         }
                         true
@@ -2248,8 +2959,10 @@ pub fn resolve_all_edges(
             .next()
             .unwrap_or(supertype_name);
         if let Some(targets) = syms_by_name.get(short_sup) {
+            let src_file_opt = file_by_id.get(file_id).copied();
+            let src_is_t = src_file_opt.map(|f| f.is_test).unwrap_or(false);
             let file_imps = imported_files.get(file_id);
-            let preferred: Vec<&Symbol> = targets
+            let compat_targets: Vec<&Symbol> = targets
                 .iter()
                 .copied()
                 .filter(|s| {
@@ -2259,16 +2972,31 @@ pub fn resolve_all_edges(
                             | SymbolKind::Struct
                             | SymbolKind::Interface
                             | SymbolKind::Trait
-                    ) && (s.file_id == *file_id
-                        || file_imps.map(|m| m.contains(&s.file_id)).unwrap_or(false))
+                    ) && match (src_file_opt, file_by_id.get(&s.file_id)) {
+                        (Some(sf), Some(df)) => {
+                            languages_compatible(sf.language, df.language)
+                                && (sf.language != Language::Rust
+                                    || rust_ws.can_reach(&sf.path, &df.path, src_is_t))
+                        }
+                        _ => false,
+                    }
                 })
                 .collect();
-            let chosen = if !preferred.is_empty() {
-                preferred
-            } else if targets.len() <= 2 {
-                targets.clone()
+            let preferred: Vec<&Symbol> = compat_targets
+                .iter()
+                .copied()
+                .filter(|s| {
+                    s.file_id == *file_id
+                        || file_imps.map(|m| m.contains(&s.file_id)).unwrap_or(false)
+                })
+                .collect();
+            let (chosen, inh_weight) = if !preferred.is_empty() {
+                (preferred, 0.90)
+            } else if compat_targets.len() <= 2 {
+                // Unimported global fallback: keep below `cycles` 0.80 gate
+                (compat_targets, 0.72)
             } else {
-                Vec::new()
+                (Vec::new(), 0.72)
             };
             for dst in chosen {
                 if Some(dst.id) == src_sym_id {
@@ -2280,7 +3008,7 @@ pub fn resolve_all_edges(
                     src_symbol_id: src_sym_id,
                     dst_symbol_id: Some(dst.id),
                     kind: EdgeKind::Inherits,
-                    weight: 0.90,
+                    weight: inh_weight,
                     line: None,
                     detail: supertype_name.clone(),
                 });
@@ -2441,8 +3169,115 @@ pub fn resolve_all_edges(
         }
     }
 
-    let _ = file_stem_path; // helper available for future module stem indexing
+    let _ = file_stem_path; // used by Rust 2018 submodule resolution
     Ok(best.into_values().collect())
+}
+
+/// Resolve an exact Rust submodule path (`super::state`, `crate::tabs::saved`, `self::state`, `state`)
+/// to a `.rs` or `/mod.rs` file WITHOUT dropping the final segment (so `use crate::store::GraphStore;`
+/// does NOT falsely treat `GraphStore` as a submodule, while `use super::state;` and `use super::{saved, state};`
+/// bind directly to `state.rs` and `saved.rs`!).
+fn resolve_rust_exact_submodule(
+    src_file: &FileRecord,
+    raw_path: &str,
+    path_to_id: &HashMap<String, i64>,
+    rust_crates: &HashMap<String, String>,
+) -> Option<i64> {
+    let cleaned = raw_path.trim().trim_start_matches("::").trim_end_matches("::");
+    let segments: Vec<&str> = cleaned.split("::").filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let src_dir = parent_dir(&src_file.path);
+    let crate_src = if let Some(idx) = src_file.path.find("/src/") {
+        format!("{}/src", &src_file.path[..idx])
+    } else if src_file.path.starts_with("src/") {
+        "src".to_string()
+    } else if let Some(idx) = src_file
+        .path
+        .find("/tests/")
+        .or_else(|| src_file.path.find("/benches/"))
+        .or_else(|| src_file.path.find("/examples/"))
+    {
+        format!("{}/src", &src_file.path[..idx])
+    } else if src_file.path.starts_with("tests/")
+        || src_file.path.starts_with("benches/")
+        || src_file.path.starts_with("examples/")
+    {
+        "src".to_string()
+    } else {
+        src_dir.to_string()
+    };
+
+    let file_name = src_file.path.rsplit('/').next().unwrap_or(&src_file.path);
+    let is_mod_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
+    let rust2018_submod_dir = if !is_mod_root {
+        Some(file_stem_path(&src_file.path))
+    } else {
+        None
+    };
+
+    let try_exact = |base: &str, segs: &[&str]| -> Option<i64> {
+        if segs.is_empty() {
+            return None;
+        }
+        let joined = if base.is_empty() {
+            segs.join("/")
+        } else {
+            format!("{}/{}", base, segs.join("/"))
+        };
+        try_match_file(&joined, path_to_id)
+    };
+
+    match segments[0] {
+        "crate" => try_exact(&crate_src, &segments[1..]),
+        "self" => {
+            if let Some(ref sub_dir) = rust2018_submod_dir {
+                if let Some(id) = try_exact(sub_dir, &segments[1..]) {
+                    return Some(id);
+                }
+            }
+            try_exact(src_dir, &segments[1..])
+        }
+        "super" => {
+            let mut super_count = 0usize;
+            while super_count < segments.len() && segments[super_count] == "super" {
+                super_count += 1;
+            }
+            let pops = if is_mod_root {
+                super_count
+            } else {
+                super_count.saturating_sub(1)
+            };
+            let mut dir = src_dir.to_string();
+            for _ in 0..pops {
+                dir = parent_dir(&dir).to_string();
+            }
+            if let Some(id) = try_exact(&dir, &segments[super_count..]) {
+                return Some(id);
+            }
+            if !is_mod_root {
+                let up = parent_dir(&dir);
+                if let Some(id) = try_exact(up, &segments[super_count..]) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        first => {
+            if let Some(ws_src) = rust_crates.get(first) {
+                if let Some(id) = try_exact(ws_src, &segments[1..]) {
+                    return Some(id);
+                }
+            }
+            if let Some(ref sub_dir) = rust2018_submod_dir {
+                if let Some(id) = try_exact(sub_dir, &segments) {
+                    return Some(id);
+                }
+            }
+            try_exact(src_dir, &segments).or_else(|| try_exact(&crate_src, &segments))
+        }
+    }
 }
 
 /// Follow TS/JS barrel re-exports (`export * from './...'`, `export { Foo as Bar } from './...'`)
@@ -2469,7 +3304,13 @@ fn resolve_through_barrels(
     let mut found = None;
     while let Some((fid, name, depth)) = queue.pop_front() {
         if let Some(list) = syms_by_file_name.get(&(fid, name.clone())) {
-            if let Some(s) = list.first() {
+            // Barrel / module exports target top-level free functions/types/consts, never `Type::method`
+            // when a free symbol with the same name exists in the same file!
+            if let Some(s) = list
+                .iter()
+                .find(|s| s.kind != SymbolKind::Method)
+                .or_else(|| list.first())
+            {
                 found = Some((fid, s.id));
                 break;
             }
