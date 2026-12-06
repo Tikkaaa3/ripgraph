@@ -1,6 +1,6 @@
 [package]
 name = "ripgraph"
-version = "0.12.2"
+version = "0.12.3"
 edition = "2021"
 description = "Fast, standalone, zero-daemon Tree-sitter AST code graph and token-budgeted context packer for AI coding agents and developers."
 license = "MIT"

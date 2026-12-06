@@ -180,7 +180,13 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         store.upsert_parsed_files(&parsed)?;
     }
 
-    let need_edges = force || files_parsed > 0 || files_removed > 0 || store.all_edges()?.is_empty();
+    let cfg_fp = resolver::config_fingerprint(repo_root);
+    let config_changed = store.get_meta("config_fingerprint")?.as_deref() != Some(cfg_fp.as_str());
+    let need_edges = force
+        || files_parsed > 0
+        || files_removed > 0
+        || config_changed
+        || store.all_edges()?.is_empty();
     let mut cochange_count = 0usize;
     if need_edges {
         let cochanges = git::extract_git_cochanges(repo_root, max_commits);
@@ -188,6 +194,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         let edges = resolver::resolve_all_edges(repo_root, &store, &cochanges)?;
         store.replace_edges(&edges)?;
         store.set_meta("cochange_pairs", &cochange_count.to_string())?;
+        store.set_meta("config_fingerprint", &cfg_fp)?;
     } else if let Some(v) = store.get_meta("cochange_pairs")? {
         cochange_count = v.parse().unwrap_or(0);
     }
@@ -261,12 +268,15 @@ pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
         store.upsert_parsed_files(&parsed_vec)?;
     }
 
+    let cfg_fp = resolver::config_fingerprint(repo_root);
+    let config_changed = store.get_meta("config_fingerprint")?.as_deref() != Some(cfg_fp.as_str());
     let mut cochange_count = 0usize;
-    if files_parsed > 0 || removed > 0 {
+    if files_parsed > 0 || removed > 0 || config_changed {
         let cochanges = git::extract_git_cochanges(repo_root, 300);
         cochange_count = cochanges.len();
         let edges = resolver::resolve_all_edges(repo_root, &store, &cochanges)?;
         store.replace_edges(&edges)?;
+        store.set_meta("config_fingerprint", &cfg_fp)?;
     }
 
     Ok(IndexStats {
@@ -295,19 +305,26 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
             let _ = index_repo(repo_root, 400, false)?;
             return GraphStore::open(repo_root);
         }
-        // Fast path on git repos: if HEAD matches last indexed commit, only sync dirty files (~25ms vs full walk)
-        if let (Some(cur_head), Some(stored_head)) = (
-            git::git_head(repo_root),
-            store.get_meta("git_head").ok().flatten(),
-        ) {
-            if cur_head == stored_head {
-                if let Some(dirty) = git::dirty_supported_files(repo_root) {
-                    if dirty.is_empty() {
-                        return Ok(store);
+        // Fast path on git repos: if HEAD matches last indexed commit AND packaging/import config
+        // (`pyproject.toml`, `setup.cfg`, `tsconfig.json`, `Cargo.toml`, `go.mod`) is unchanged,
+        // only sync dirty files (~25ms vs full walk)
+        let cfg_fp = resolver::config_fingerprint(repo_root);
+        let config_changed =
+            store.get_meta("config_fingerprint").ok().flatten().as_deref() != Some(cfg_fp.as_str());
+        if !config_changed {
+            if let (Some(cur_head), Some(stored_head)) = (
+                git::git_head(repo_root),
+                store.get_meta("git_head").ok().flatten(),
+            ) {
+                if cur_head == stored_head {
+                    if let Some(dirty) = git::dirty_supported_files(repo_root) {
+                        if dirty.is_empty() {
+                            return Ok(store);
+                        }
+                        drop(store);
+                        let _ = sync_files(repo_root, &dirty)?;
+                        return GraphStore::open(repo_root);
                     }
-                    drop(store);
-                    let _ = sync_files(repo_root, &dirty)?;
-                    return GraphStore::open(repo_root);
                 }
             }
         }
@@ -2034,7 +2051,326 @@ pub fn run_dead_with_limit(
         false
     };
 
+    let known_py_classes: std::collections::HashSet<String> = graph
+        .symbols
+        .values()
+        .filter(|sym| {
+            sym.file_path.ends_with(".py") && sym.kind == crate::model::SymbolKind::Class
+        })
+        .map(|sym| sym.name.clone())
+        .collect();
+
+    let py_external_base_defines_method = |base_tail: &str, method_name: &str, is_test_only: bool| -> bool {
+        match base_tail {
+            "Mapping" | "MutableMapping" | "dict" | "UserDict" | "OrderedDict" | "defaultdict" => {
+                matches!(
+                    method_name,
+                    "keys"
+                        | "values"
+                        | "items"
+                        | "get"
+                        | "copy"
+                        | "pop"
+                        | "popitem"
+                        | "clear"
+                        | "update"
+                        | "setdefault"
+                        | "fromkeys"
+                )
+            }
+            "Sequence" | "MutableSequence" | "list" | "UserList" => matches!(
+                method_name,
+                "index"
+                    | "count"
+                    | "insert"
+                    | "append"
+                    | "clear"
+                    | "reverse"
+                    | "extend"
+                    | "pop"
+                    | "remove"
+                    | "copy"
+                    | "sort"
+            ),
+            "Set" | "AbstractSet" | "MutableSet" | "set" | "frozenset" => matches!(
+                method_name,
+                "add"
+                    | "discard"
+                    | "pop"
+                    | "clear"
+                    | "remove"
+                    | "isdisjoint"
+                    | "issubset"
+                    | "issuperset"
+                    | "union"
+                    | "intersection"
+                    | "difference"
+                    | "symmetric_difference"
+                    | "copy"
+                    | "update"
+            ),
+            "IO" | "TextIO" | "BinaryIO" | "IOBase" | "RawIOBase" | "BufferedIOBase"
+            | "TextIOBase" | "StringIO" | "BytesIO" | "FileIO" => matches!(
+                method_name,
+                "close"
+                    | "closed"
+                    | "fileno"
+                    | "flush"
+                    | "isatty"
+                    | "readable"
+                    | "readline"
+                    | "readlines"
+                    | "seek"
+                    | "seekable"
+                    | "tell"
+                    | "truncate"
+                    | "writable"
+                    | "writelines"
+                    | "read"
+                    | "read1"
+                    | "readall"
+                    | "readinto"
+                    | "readinto1"
+                    | "write"
+                    | "detach"
+                    | "encoding"
+                    | "errors"
+                    | "newlines"
+                    | "buffer"
+                    | "line_buffering"
+                    | "reconfigure"
+                    | "mode"
+                    | "name"
+            ),
+            "BaseException" | "Exception" => {
+                matches!(method_name, "add_note" | "with_traceback")
+            }
+            "Request" | "CookieJar" => matches!(
+                method_name,
+                "get_full_url"
+                    | "get_host"
+                    | "get_origin_req_host"
+                    | "get_type"
+                    | "get_header"
+                    | "has_header"
+                    | "add_header"
+                    | "add_unredirected_header"
+                    | "header_items"
+                    | "is_unverifiable"
+                    | "unverifiable"
+                    | "origin_req_host"
+                    | "host"
+                    | "type"
+            ),
+            "Handler" | "StreamHandler" | "FileHandler" | "NullHandler" | "Formatter" | "Filter" => {
+                matches!(
+                    method_name,
+                    "format"
+                        | "formatTime"
+                        | "formatException"
+                        | "formatStack"
+                        | "formatMessage"
+                        | "emit"
+                        | "handle"
+                        | "filter"
+                        | "flush"
+                        | "close"
+                        | "acquire"
+                        | "release"
+                        | "createLock"
+                        | "handleError"
+                )
+            }
+            "Thread" | "Process" => matches!(method_name, "run" | "start" | "join"),
+            "Structure" | "Union" | "BigEndianStructure" | "LittleEndianStructure"
+            | "_SimpleCData" => matches!(method_name, "from_param"),
+            "JSONEncoder" | "JSONDecoder" => {
+                matches!(method_name, "default" | "encode" | "iterencode" | "decode" | "raw_decode")
+            }
+            "HTMLParser" => matches!(
+                method_name,
+                "handle_starttag"
+                    | "handle_endtag"
+                    | "handle_startendtag"
+                    | "handle_data"
+                    | "handle_entityref"
+                    | "handle_charref"
+                    | "handle_comment"
+                    | "handle_decl"
+                    | "handle_pi"
+                    | "unknown_decl"
+                    | "error"
+            ),
+            "NodeVisitor" | "NodeTransformer" => {
+                matches!(method_name, "visit" | "generic_visit") || method_name.starts_with("visit_")
+            }
+            "TestCase" => matches!(
+                method_name,
+                "setUp"
+                    | "tearDown"
+                    | "setUpClass"
+                    | "tearDownClass"
+                    | "runTest"
+                    | "shortDescription"
+            ),
+            "Iterator" | "Iterable" | "Generator" | "Coroutine" | "AsyncGenerator"
+            | "AsyncIterator" | "Awaitable" => matches!(method_name, "send" | "throw" | "close"),
+            "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag" => {
+                matches!(method_name, "_generate_next_value_" | "_missing_")
+            }
+            "str" | "bytes" | "bytearray" | "int" | "float" | "bool" | "tuple" | "complex" => false,
+            other => {
+                // Exception subclasses (`*Error`, `*Warning`, `*Exception`) only inherit `add_note`/`with_traceback`
+                if other.ends_with("Error")
+                    || other.ends_with("Warning")
+                    || other.ends_with("Exception")
+                {
+                    matches!(method_name, "add_note" | "with_traceback")
+                } else {
+                    // For unknown third-party external bases (e.g. framework hooks), allow skipping
+                    // zero-caller `unused` entries, but NEVER drop custom methods from `test_only`!
+                    !is_test_only
+                }
+            }
+        }
+    };
+
+    let is_python_external_base_method =
+        |lines: &[String], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
+            if start_line_1 == 0 || lines.is_empty() {
+                return false;
+            }
+            let idx = (start_line_1 - 1).min(lines.len() - 1);
+            let method_indent = lines[idx].chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            for l in lines[..idx].iter().rev() {
+                let trimmed = l.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let indent = l.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                if indent < method_indent {
+                    if let Some(rest) = trimmed.strip_prefix("class ") {
+                        if let Some(open) = rest.find('(') {
+                            if let Some(close) = rest[open + 1..].rfind(')') {
+                                let bases_raw = &rest[open + 1..open + 1 + close];
+                                for part in bases_raw.split(',') {
+                                    let clean = part
+                                        .split('[')
+                                        .next()
+                                        .unwrap_or(part)
+                                        .split('=')
+                                        .next()
+                                        .unwrap_or(part)
+                                        .trim();
+                                    if clean.is_empty() || clean.contains(' ') {
+                                        continue;
+                                    }
+                                    let tail = clean.rsplit('.').next().unwrap_or(clean).trim();
+                                    if !tail.is_empty()
+                                        && !matches!(
+                                            tail,
+                                            "object"
+                                                | "ABC"
+                                                | "Generic"
+                                                | "Protocol"
+                                                | "NamedTuple"
+                                                | "TypedDict"
+                                        )
+                                        && !known_py_classes.contains(tail)
+                                        && py_external_base_defines_method(
+                                            tail,
+                                            method_name,
+                                            is_test_only,
+                                        )
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+            false
+        };
+
+    // Detect Python dynamic `getattr(self, ...)` f-string dispatch patterns across the full file
+    // (handles multi-line `getattr(\n self,\n f'{schema["type"]}_schema')` and indirect
+    // `name = f'{key}_schema'; getattr(self, name)`).
+    let extract_py_dynamic_getattr_patterns =
+        |lines: &[String]| -> Vec<(String, String)> {
+            let content = lines.join("\n");
+            if !content.contains("getattr(") || !content.contains("self") {
+                return Vec::new();
+            }
+            let mut pats: Vec<(String, String)> = Vec::new();
+            let bytes = content.as_bytes();
+            let mut i = 0;
+            while i + 2 < bytes.len() {
+                let is_f_prefix = (bytes[i] == b'f' || bytes[i] == b'F')
+                    && (bytes[i + 1] == b'\'' || bytes[i + 1] == b'"')
+                    && (i == 0
+                        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+                if !is_f_prefix {
+                    i += 1;
+                    continue;
+                }
+                let quote = bytes[i + 1];
+                if i + 3 < bytes.len() && bytes[i + 2] == quote && bytes[i + 3] == quote {
+                    i += 4;
+                    continue;
+                }
+                let start = i + 2;
+                let mut j = start;
+                let mut brace_depth = 0usize;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if b == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if b == b'{' {
+                        brace_depth += 1;
+                    } else if b == b'}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    } else if b == quote && brace_depth == 0 {
+                        break;
+                    } else if b == b'\n' && brace_depth == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == quote {
+                    let body = &content[start..j];
+                    if let (Some(open), Some(close)) = (body.find('{'), body.rfind('}')) {
+                        if close > open {
+                            let prefix = &body[..open];
+                            let suffix = &body[close + 1..];
+                            let valid = |s: &str| {
+                                s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            };
+                            let has_affix = (suffix.starts_with('_') && suffix.len() >= 4)
+                                || (prefix.ends_with('_') && prefix.len() >= 4);
+                            if has_affix && valid(prefix) && valid(suffix) {
+                                let pat = (prefix.to_string(), suffix.to_string());
+                                if !pats.contains(&pat) {
+                                    pats.push(pat);
+                                }
+                            }
+                        }
+                    }
+                    i = j + 1;
+                } else {
+                    i += 2;
+                }
+            }
+            pats
+        };
+
     let mut file_text_cache: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut py_getattr_cache: std::collections::HashMap<i64, Vec<(String, String)>> =
         std::collections::HashMap::new();
     let mut verified_unused = Vec::with_capacity(rep.unused.len());
     for entry in rep.unused.into_iter() {
@@ -2046,6 +2382,25 @@ pub fn run_dead_with_limit(
                     .unwrap_or_default()
             });
             if is_rust_trait_impl_method(own_lines, s.start_line) {
+                continue;
+            }
+        } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
+            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
+                std::fs::read_to_string(repo_root.join(&s.file_path))
+                    .map(|c| c.lines().map(|l| l.to_string()).collect())
+                    .unwrap_or_default()
+            });
+            if is_python_external_base_method(own_lines, s.start_line, &s.name, false) {
+                continue;
+            }
+            let dyn_pats = py_getattr_cache
+                .entry(s.file_id)
+                .or_insert_with(|| extract_py_dynamic_getattr_patterns(own_lines));
+            if dyn_pats.iter().any(|(pref, suff)| {
+                (pref.is_empty() || s.name.starts_with(pref.as_str()))
+                    && (suff.is_empty() || s.name.ends_with(suff.as_str()))
+                    && s.name.len() > pref.len() + suff.len()
+            }) {
                 continue;
             }
         }
@@ -2121,6 +2476,42 @@ pub fn run_dead_with_limit(
         }
     }
     rep.unused = verified_unused;
+    // Also filter Rust trait impl methods and Python external-base interface overrides
+    // (e.g. `NullFile(IO[str])`, `FileProxy(io.TextIOBase)`, `WindowsCoordinates(ctypes.Structure)`)
+    // out of `test_only`, matching `unused`!
+    rep.test_only.retain(|entry| {
+        let s = &entry.symbol;
+        if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
+            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
+                std::fs::read_to_string(repo_root.join(&s.file_path))
+                    .map(|c| c.lines().map(|l| l.to_string()).collect())
+                    .unwrap_or_default()
+            });
+            if is_rust_trait_impl_method(own_lines, s.start_line) {
+                return false;
+            }
+        } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
+            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
+                std::fs::read_to_string(repo_root.join(&s.file_path))
+                    .map(|c| c.lines().map(|l| l.to_string()).collect())
+                    .unwrap_or_default()
+            });
+            if is_python_external_base_method(own_lines, s.start_line, &s.name, true) {
+                return false;
+            }
+            let dyn_pats = py_getattr_cache
+                .entry(s.file_id)
+                .or_insert_with(|| extract_py_dynamic_getattr_patterns(own_lines));
+            if dyn_pats.iter().any(|(pref, suff)| {
+                (pref.is_empty() || s.name.starts_with(pref.as_str()))
+                    && (suff.is_empty() || s.name.ends_with(suff.as_str()))
+                    && s.name.len() > pref.len() + suff.len()
+            }) {
+                return false;
+            }
+        }
+        true
+    });
 
     if format == OutputFormat::Json {
         return Ok(serde_json::to_string_pretty(&rep)?);
@@ -2131,6 +2522,16 @@ pub fn run_dead_with_limit(
     let unused_trunc = rep.unused.len().saturating_sub(unused_shown);
     let test_shown = rep.test_only.len().min(eff_limit);
     let test_trunc = rep.test_only.len().saturating_sub(test_shown);
+
+    let dead_kind_label = |s: &crate::model::Symbol| -> &'static str {
+        if s.signature.starts_with("@setter ") {
+            "setter"
+        } else if s.signature.starts_with("@property ") {
+            "property"
+        } else {
+            s.kind.as_str()
+        }
+    };
 
     let mut out = String::new();
     if format == OutputFormat::Xml {
@@ -2161,7 +2562,7 @@ pub fn run_dead_with_limit(
                     s.start_line,
                     s.end_line,
                     s.qualified_name,
-                    s.kind.as_str()
+                    dead_kind_label(s)
                 ));
             }
             if unused_trunc > 0 {
@@ -2187,7 +2588,7 @@ pub fn run_dead_with_limit(
                     s.start_line,
                     s.end_line,
                     s.qualified_name,
-                    s.kind.as_str(),
+                    dead_kind_label(s),
                     item.test_callers.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
                 ));
             }
@@ -2222,7 +2623,7 @@ pub fn run_dead_with_limit(
                     s.start_line,
                     s.end_line,
                     s.qualified_name,
-                    s.kind.as_str()
+                    dead_kind_label(s)
                 ));
             }
             if unused_trunc > 0 {
@@ -2242,11 +2643,12 @@ pub fn run_dead_with_limit(
             for item in rep.test_only.iter().take(eff_limit) {
                 let s = &item.symbol;
                 out.push_str(&format!(
-                    "- `{}:L{}-{}` `{}` — tests: `{}`\n",
+                    "- `{}:L{}-{}` `{}` ({}) — tests: `{}`\n",
                     s.file_path,
                     s.start_line,
                     s.end_line,
                     s.qualified_name,
+                    dead_kind_label(s),
                     item.test_callers.iter().take(4).cloned().collect::<Vec<_>>().join("`, `")
                 ));
             }

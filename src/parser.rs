@@ -159,6 +159,7 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         language,
         file_is_test: is_test,
         in_test_depth: 0,
+        in_type_checking_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),
         calls: Vec::new(),
@@ -200,8 +201,24 @@ fn parse_markdown(
 ) -> ParsedFile {
     let lines: Vec<&str> = source.lines().collect();
     let mut headings: Vec<(usize, String, String)> = Vec::new();
+    let mut fence_char: Option<char> = None;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
+        // Skip `#` comments inside fenced Markdown code blocks (```python ... ``` or ~~~ ... ~~~)
+        if let Some(fc) = fence_char {
+            let closes = (fc == '`' && trimmed.starts_with("```"))
+                || (fc == '~' && trimmed.starts_with("~~~"));
+            if closes {
+                fence_char = None;
+            }
+            continue;
+        } else if trimmed.starts_with("```") {
+            fence_char = Some('`');
+            continue;
+        } else if trimmed.starts_with("~~~") {
+            fence_char = Some('~');
+            continue;
+        }
         if trimmed.starts_with('#') {
             let level = trimmed.chars().take_while(|c| *c == '#').count();
             if (1..=4).contains(&level) {
@@ -797,6 +814,7 @@ struct ExtractCtx<'a> {
     language: Language,
     file_is_test: bool,
     in_test_depth: usize,
+    in_type_checking_depth: usize,
     symbols: Vec<ParsedSymbol>,
     imports: Vec<ParsedImport>,
     calls: Vec<ParsedCall>,
@@ -826,6 +844,31 @@ impl<'a> ExtractCtx<'a> {
             self.local_bindings
                 .push((self.current_caller(), var.to_string(), ty));
         }
+    }
+
+    fn lookup_local_type(&self, var: &str) -> Option<String> {
+        let cur = self.current_caller();
+        if let Some((_, _, ty)) = self
+            .local_bindings
+            .iter()
+            .rev()
+            .find(|(scope, v, _)| scope == &cur && v == var)
+        {
+            return Some(ty.clone());
+        }
+        let mut parent = cur.as_str();
+        while let Some((p, _)) = parent.rsplit_once("::") {
+            if let Some((_, _, ty)) = self
+                .local_bindings
+                .iter()
+                .rev()
+                .find(|(scope, v, _)| scope == p && v == var)
+            {
+                return Some(ty.clone());
+            }
+            parent = p;
+        }
+        None
     }
 
     fn qualify(&self, name: &str) -> String {
@@ -888,9 +931,36 @@ impl<'a> ExtractCtx<'a> {
             }
         }
         if self.language == Language::Python {
-            if let Some(first_line) = raw.lines().next() {
+            // Capture the full Python header up to `body` (handles multi-line signatures like
+            // `def _transport_for_url(\n    self, url: URL\n) -> BaseTransport:`)
+            if let Some(body) = node.child_by_field_name("body") {
+                let hdr_len = body.start_byte().saturating_sub(node.start_byte());
+                let raw_hdr = &raw[..hdr_len.min(raw.len())];
+                let no_comments: String = raw_hdr
+                    .lines()
+                    .map(|l| l.split('#').next().unwrap_or(l))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                sig = no_comments.trim().trim_end_matches(':').trim().to_string();
+            } else if let Some(first_line) = raw.lines().next() {
                 sig = first_line.trim_end_matches(':').to_string();
             }
+            let collapsed = sig.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.len() > 180 {
+                if let Some(rt) = node.child_by_field_name("return_type") {
+                    let ret_txt = self
+                        .text(rt)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !ret_txt.is_empty() && ret_txt.len() <= 60 {
+                        let suffix = format!(" -> {}", ret_txt);
+                        let head_cap = 180usize.saturating_sub(suffix.len());
+                        return format!("{}{}", truncate_str(&collapsed, head_cap), suffix);
+                    }
+                }
+            }
+            return truncate_str(&collapsed, 180);
         }
         let collapsed: Vec<&str> = sig.split_whitespace().collect();
         truncate_str(&collapsed.join(" "), 180)
@@ -903,6 +973,7 @@ enum WalkEvent<'tree> {
         pushed_fn: bool,
         pushed_scope: bool,
         entered_test_mod: bool,
+        entered_type_checking: bool,
     },
 }
 
@@ -917,6 +988,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                 pushed_fn,
                 pushed_scope,
                 entered_test_mod,
+                entered_type_checking,
             } => {
                 if pushed_fn {
                     ctx.active_fn_stack.pop();
@@ -926,6 +998,9 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                 }
                 if entered_test_mod {
                     ctx.in_test_depth = ctx.in_test_depth.saturating_sub(1);
+                }
+                if entered_type_checking {
+                    ctx.in_type_checking_depth = ctx.in_type_checking_depth.saturating_sub(1);
                 }
                 continue;
             }
@@ -955,6 +1030,9 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
         }
         (Language::Python, "import_statement" | "import_from_statement") => {
             extract_py_import(node, ctx);
+        }
+        (Language::Python, "assignment") => {
+            extract_py_dynamic_imports(node, ctx);
         }
         (Language::Rust, "use_declaration") => {
             extract_rust_use(node, ctx);
@@ -1121,6 +1199,11 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
         }
         Language::Python => {
             extract_py_type_ref(node, ctx);
+            if kind == "attribute" {
+                extract_py_property_read(node, ctx);
+            } else if kind == "decorator" {
+                extract_py_decorator_call(node, ctx);
+            }
         }
         Language::Go => {
             extract_go_type_ref(node, ctx);
@@ -1131,6 +1214,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
     // 5. Track Rust inline `#[cfg(test)] mod tests { ... }` and `#[cfg(test)] impl ...` blocks
     //    so unit tests and test helper methods inside `src/*.rs` are accurately marked `is_test = true`.
     let mut entered_test_mod = false;
+    let mut entered_type_checking = false;
     if ctx.language == Language::Rust
         && ((kind == "mod_item" && node.child_by_field_name("body").is_some())
             || kind == "impl_item")
@@ -1138,6 +1222,14 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
     {
         ctx.in_test_depth += 1;
         entered_test_mod = true;
+    } else if ctx.language == Language::Python && kind == "if_statement" {
+        if let Some(cond) = node.child_by_field_name("condition") {
+            let ct = ctx.text(cond).trim();
+            if ct == "TYPE_CHECKING" || ct.ends_with(".TYPE_CHECKING") {
+                ctx.in_type_checking_depth += 1;
+                entered_type_checking = true;
+            }
+        }
     }
 
     // 6. Capture symbols and manage lexical scopes
@@ -1223,11 +1315,12 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
         }
     }
 
-        if pushed_fn || pushed_scope || entered_test_mod {
+        if pushed_fn || pushed_scope || entered_test_mod || entered_type_checking {
             stack.push(WalkEvent::Exit {
                 pushed_fn,
                 pushed_scope,
                 entered_test_mod,
+                entered_type_checking,
             });
         }
 
@@ -1439,24 +1532,97 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
         },
         Language::Python => match kind {
             "function_definition" => {
+                let is_type_checking_stub = ctx.in_type_checking_depth > 0;
                 let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
-                let sym_kind = if ctx.scope_stack.is_empty() {
-                    SymbolKind::Function
-                } else {
+                // Distinguish a true nested function inside another function/method
+                // (`class A: def m: def inner:`) from a method of a class nested inside a function
+                // (`def test_x(): class Model(BaseModel): def foo(self):`).
+                let mut enclosing_def_kind = "";
+                let mut cur_p = node.parent();
+                while let Some(p) = cur_p {
+                    let pk = p.kind();
+                    if pk == "class_definition" || pk == "function_definition" {
+                        enclosing_def_kind = pk;
+                        break;
+                    }
+                    cur_p = p.parent();
+                }
+                let is_nested_fn = enclosing_def_kind == "function_definition";
+                let sym_kind = if enclosing_def_kind == "class_definition" {
                     SymbolKind::Method
+                } else {
+                    SymbolKind::Function
                 };
-                let exported = !name.starts_with('_');
-                // Include leading `@decorator` lines (`decorated_definition` wrapper) in symbol span
-                let eff_start = node
+                let exported = !is_type_checking_stub
+                    && !is_nested_fn
+                    && ctx.active_fn_stack.is_empty()
+                    && !name.starts_with('_');
+                // Include leading `@decorator` lines (`decorated_definition` wrapper) in symbol span,
+                // and mark `@property` / `@cached_property` getters in signature so attribute reads
+                // (`client.is_closed`, `response.text`) resolve as property references!
+                let dec_parent = node
                     .parent()
-                    .filter(|p| p.kind() == "decorated_definition")
+                    .filter(|p| p.kind() == "decorated_definition");
+                // Skip `@overload` / `@typing.overload` type-stub declarations in `.py` files so
+                // they never duplicate the real implementation symbol and make calls ambiguous.
+                let is_py_overload = dec_parent
+                    .map(|p| {
+                        let ptxt = ctx.text(p);
+                        let head = ptxt.split("def ").next().unwrap_or("");
+                        head.lines().any(|l| {
+                            let lt = l.trim();
+                            lt == "@overload" || (lt.starts_with('@') && lt.ends_with(".overload"))
+                        })
+                    })
+                    .unwrap_or(false);
+                if is_py_overload {
+                    return None;
+                }
+                let eff_start = dec_parent
                     .map(|p| p.start_position().row + 1)
                     .unwrap_or(start_line);
+                let is_py_property = dec_parent
+                    .map(|p| {
+                        let ptxt = ctx.text(p);
+                        let head = ptxt.split("def ").next().unwrap_or("");
+                        head.lines().any(|l| {
+                            let lt = l.trim();
+                            lt == "@property"
+                                || lt == "@cached_property"
+                                || lt.ends_with(".cached_property")
+                        })
+                    })
+                    .unwrap_or(false);
+                let is_py_setter = !is_py_property
+                    && dec_parent
+                        .map(|p| {
+                            let ptxt = ctx.text(p);
+                            let head = ptxt.split("def ").next().unwrap_or("");
+                            head.lines().any(|l| {
+                                let lt = l.trim();
+                                lt.starts_with('@')
+                                    && (lt.ends_with(".setter") || lt.ends_with(".deleter"))
+                            })
+                        })
+                        .unwrap_or(false);
                 let mut sym = make_sym(name, sym_kind, eff_start, end_line, exported, Vec::new(), node, ctx);
-                // Qualify nested Python closures (`convert_exception_to_response::inner`) without
-                // polluting `scope_stack` (which tracks class scopes for `self.attr` resolution).
-                if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
-                    sym.qualified_name = format!("{}::{}", enclosing_fn, name);
+                if is_type_checking_stub {
+                    sym.signature = format!("@type_checking {}", sym.signature);
+                } else if is_py_property && !sym.signature.starts_with("@property ") {
+                    sym.signature = format!("@property {}", sym.signature);
+                } else if is_py_setter && !sym.signature.starts_with("@setter ") {
+                    sym.signature = format!("@setter {}", sym.signature);
+                }
+                // Qualify nested Python closures (`convert_exception_to_response::inner`) AND
+                // methods of classes nested inside functions (`test_x::Model::foo`).
+                if is_nested_fn {
+                    if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
+                        sym.qualified_name = format!("{}::{}", enclosing_fn, name);
+                    }
+                } else if enclosing_def_kind == "class_definition" && !ctx.active_fn_stack.is_empty() {
+                    if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
+                        sym.qualified_name = format!("{}::{}", enclosing_fn, sym.qualified_name);
+                    }
                 }
                 Some((sym, false, true))
             }
@@ -1465,22 +1631,46 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                 let mut supertypes = Vec::new();
                 if let Some(sup) = node.child_by_field_name("superclasses") {
                     for part in ctx.text(sup).trim_matches(|c| c == '(' || c == ')').split(',') {
-                        let c = clean_type_name(part);
-                        if !c.is_empty() {
-                            supertypes.push(c);
+                        let trimmed = part.split('=').next().unwrap_or("").trim();
+                        if part.contains('=') {
+                            continue; // skip keyword args like `metaclass=ModelMetaclass`
+                        }
+                        let base_no_gen = trimmed.split('[').next().unwrap_or(trimmed).trim();
+                        // Preserve qualified `pkg.BaseModel` so resolver can follow module barrels!
+                        let dotted_ok = base_no_gen.contains('.')
+                            && base_no_gen.split('.').all(is_ident);
+                        if dotted_ok {
+                            supertypes.push(base_no_gen.to_string());
+                        } else {
+                            let c = clean_type_name(part);
+                            if !c.is_empty() {
+                                supertypes.push(c);
+                            }
                         }
                     }
                 }
+                let is_nested_cls = !ctx.active_fn_stack.is_empty();
                 let eff_start = node
                     .parent()
                     .filter(|p| p.kind() == "decorated_definition")
                     .map(|p| p.start_position().row + 1)
                     .unwrap_or(start_line);
-                Some((
-                    make_sym(name, SymbolKind::Class, eff_start, end_line, !name.starts_with('_'), supertypes, node, ctx),
-                    true,
-                    false,
-                ))
+                let mut sym = make_sym(
+                    name,
+                    SymbolKind::Class,
+                    eff_start,
+                    end_line,
+                    !is_nested_cls && !name.starts_with('_'),
+                    supertypes,
+                    node,
+                    ctx,
+                );
+                // Qualify classes defined inside functions (e.g. `def test_x(): class Model(BaseModel):`)
+                // so multiple test functions defining `class Model(BaseModel)` don't collide!
+                if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
+                    sym.qualified_name = format!("{}::{}", enclosing_fn, name);
+                }
+                Some((sym, true, false))
             }
             "assignment" => {
                 // Capture module-level Python constants (`DEFAULT_DB_ALIAS = "default"`) and
@@ -2084,11 +2274,30 @@ fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
 
 fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
     let line = node.start_position().row + 1;
-    let txt = ctx.text(node).trim();
+    let raw_txt = ctx.text(node);
+    // Strip inline `# ...` comments in multi-line parenthesized Python imports
+    let cleaned: String = raw_txt
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let txt = cleaned.trim();
+    let in_module_getattr = ctx
+        .active_fn_stack
+        .last()
+        .map(|f| f == "__getattr__")
+        .unwrap_or(false);
+    let mod_prefix = if ctx.in_type_checking_depth > 0 || in_module_getattr {
+        "@type_only:"
+    } else if !ctx.active_fn_stack.is_empty() {
+        "@lazy:"
+    } else {
+        ""
+    };
     if let Some(rest) = txt.strip_prefix("from ") {
         if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
-            let raw_module = mod_part.trim().to_string();
-            for item in imp_part.trim_matches(|c| c == '(' || c == ')').split(',') {
+            let raw_module = format!("{}{}", mod_prefix, mod_part.trim());
+            for item in imp_part.trim().trim_matches(|c| c == '(' || c == ')').split(',') {
                 let p = item.trim();
                 if p.is_empty() {
                     continue;
@@ -2101,9 +2310,14 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
                     None
                 };
                 if !name.is_empty() {
+                    let eff_imported = if in_module_getattr && name != "*" {
+                        format!("__reexport__:{}", name)
+                    } else {
+                        name.to_string()
+                    };
                     ctx.imports.push(ParsedImport {
                         raw_module: raw_module.clone(),
-                        imported_name: Some(name.to_string()),
+                        imported_name: Some(eff_imported),
                         alias,
                         line,
                     });
@@ -2121,7 +2335,7 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
             };
             if !module.is_empty() {
                 ctx.imports.push(ParsedImport {
-                    raw_module: module.to_string(),
+                    raw_module: format!("{}{}", mod_prefix, module),
                     imported_name: None,
                     alias,
                     line,
@@ -2533,19 +2747,47 @@ fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
             }
         }
         // Python class attribute types (`self.resolver: URLResolver = ...`, `self.router = ConnectionRouter()`,
-        // or class-body typed fields `default_router: ConnectionRouter`)
+        // `self.highlighter = highlighter or ReprHighlighter()`, or class-body typed fields `default_router: ConnectionRouter`)
         (Language::Python, "assignment") => {
             let Some(lhs) = node.child_by_field_name("left") else {
                 return;
             };
-            let inferred_ty = node
+            let ann_ty = node
                 .child_by_field_name("type")
                 .map(|t| clean_type_name(ctx.text(t)))
-                .filter(|t| !t.is_empty())
-                .or_else(|| {
-                    node.child_by_field_name("right")
-                        .and_then(|rhs| extract_py_ctor_type(rhs, ctx))
-                });
+                .filter(|t| !t.is_empty());
+            let rhs_node = node.child_by_field_name("right");
+            let rhs_ctor = rhs_node.and_then(|rhs| extract_py_ctor_type(rhs, ctx));
+            let is_alias_ann = |t: &str| {
+                matches!(t, "Callable" | "Any" | "object" | "Optional")
+                    || t.ends_with("Type")
+                    || t.ends_with("Callable")
+                    || t.ends_with("Callback")
+            };
+            let inferred_ty = match (ann_ty, rhs_ctor) {
+                (Some(a), Some(c)) if is_alias_ann(&a) => Some(c),
+                (Some(a), _) => Some(a),
+                (None, Some(c)) => Some(c),
+                (None, None) => rhs_node.and_then(|rhs| {
+                    if rhs.kind() == "identifier" {
+                        ctx.lookup_local_type(ctx.text(rhs).trim())
+                            .filter(|t| !t.starts_with('@'))
+                    } else if rhs.kind() == "boolean_operator" {
+                        rhs.child_by_field_name("left")
+                            .filter(|n| n.kind() == "identifier")
+                            .and_then(|n| ctx.lookup_local_type(ctx.text(n).trim()))
+                            .filter(|t| !t.starts_with('@'))
+                            .or_else(|| {
+                                rhs.child_by_field_name("right")
+                                    .filter(|n| n.kind() == "identifier")
+                                    .and_then(|n| ctx.lookup_local_type(ctx.text(n).trim()))
+                                    .filter(|t| !t.starts_with('@'))
+                            })
+                    } else {
+                        None
+                    }
+                }),
+            };
             let Some(fty) = inferred_ty else {
                 return;
             };
@@ -2600,25 +2842,208 @@ fn extract_js_rhs_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
 }
 
 fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
-    if val.kind() != "call" {
-        return None;
+    let is_pascal_type = |s: &str| -> bool {
+        !s.is_empty()
+            && s.chars()
+                .next()
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false)
+            && !s.contains('_')
+            && (s.len() == 1 || s.chars().any(|c| c.is_ascii_lowercase()) || s.len() <= 5)
+    };
+    let unwrap_py_subscript = |sub_node: Node| -> Option<String> {
+        let value = sub_node.child_by_field_name("value")?;
+        let base_raw = strip_trailing_call_args(ctx.text(value).trim());
+        let base_tail = base_raw.rsplit('.').next().unwrap_or(base_raw).trim();
+        // Transparent typing wrappers: `Annotated[Model, Field(...)]`, `Optional[Model]`, etc. -> `Model`
+        if matches!(
+            base_tail,
+            "Annotated" | "Optional" | "Final" | "ClassVar" | "Required" | "NotRequired" | "Type"
+        ) {
+            if let Some(arg) = sub_node.child_by_field_name("subscript") {
+                let first_arg = ctx.text(arg).split(',').next().unwrap_or("").trim();
+                let inner = clean_type_name(first_arg);
+                if is_pascal_type(&inner) {
+                    return Some(inner);
+                }
+            }
+            return None;
+        }
+        let clean = clean_type_name(base_tail);
+        if is_pascal_type(&clean) {
+            Some(clean)
+        } else {
+            None
+        }
+    };
+
+    match val.kind() {
+        "call" => {
+            let func = val.child_by_field_name("function")?;
+            if func.kind() == "subscript" {
+                return unwrap_py_subscript(func);
+            }
+            let raw = strip_trailing_call_args(ctx.text(func).trim());
+            let tail = raw.rsplit('.').next().unwrap_or(raw).trim();
+            // Bounded `TypeVar('ErrorDataT', bound=ErrorDetails)` (including aliased
+            // `TypingExtensionsTypeVar('ErrorDataT', bound=ErrorDetails)`) -> bind to `ErrorDetails`
+            if tail == "TypeVar" || tail.ends_with("TypeVar") {
+                if let Some(args) = val.child_by_field_name("arguments") {
+                    let mut cursor = args.walk();
+                    for ch in args.named_children(&mut cursor) {
+                        if ch.kind() == "keyword_argument" {
+                            let k = ch
+                                .child_by_field_name("name")
+                                .map(|n| ctx.text(n).trim())
+                                .unwrap_or("");
+                            if k == "bound" {
+                                if let Some(bv) = ch.child_by_field_name("value") {
+                                    let bty = clean_type_name(ctx.text(bv));
+                                    if is_pascal_type(&bty) {
+                                        return Some(bty);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            let clean = clean_type_name(tail);
+            if is_pascal_type(&clean) {
+                Some(clean)
+            } else {
+                None
+            }
+        }
+        "subscript" => unwrap_py_subscript(val),
+        "conditional_expression" => {
+            // `highlighter = JSONHighlighter() if highlight else NullHighlighter()`
+            val.named_child(0)
+                .and_then(|c| extract_py_ctor_type(c, ctx))
+                .or_else(|| {
+                    val.named_child(2)
+                        .and_then(|c| extract_py_ctor_type(c, ctx))
+                })
+        }
+        "boolean_operator" => {
+            // `self.highlighter = highlighter or ReprHighlighter()`
+            val.child_by_field_name("left")
+                .and_then(|c| extract_py_ctor_type(c, ctx))
+                .or_else(|| {
+                    val.child_by_field_name("right")
+                        .and_then(|c| extract_py_ctor_type(c, ctx))
+                })
+        }
+        "parenthesized_expression" => val
+            .named_child(0)
+            .and_then(|c| extract_py_ctor_type(c, ctx)),
+        _ => None,
     }
-    let func = val.child_by_field_name("function")?;
-    let raw = ctx.text(func).trim();
-    let tail = raw.rsplit('.').next().unwrap_or(raw).trim();
-    let clean = clean_type_name(tail);
-    if clean.len() >= 2
-        && clean
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_uppercase())
-            .unwrap_or(false)
-        && clean.chars().any(|c| c.is_ascii_lowercase())
-    {
-        Some(clean)
-    } else {
-        None
+}
+
+fn extract_py_rhs_binding(val: Node, ctx: &ExtractCtx) -> Option<String> {
+    let inner = match val.kind() {
+        "await" | "parenthesized_expression" => val.named_child(0)?,
+        _ => val,
+    };
+    if let Some(ctor) = extract_py_ctor_type(inner, ctx) {
+        return Some(ctor);
     }
+    if inner.kind() == "boolean_operator" {
+        return inner
+            .child_by_field_name("left")
+            .and_then(|c| extract_py_rhs_binding(c, ctx))
+            .or_else(|| {
+                inner
+                    .child_by_field_name("right")
+                    .and_then(|c| extract_py_rhs_binding(c, ctx))
+            });
+    }
+    if inner.kind() == "conditional_expression" {
+        return inner
+            .named_child(0)
+            .and_then(|c| extract_py_rhs_binding(c, ctx))
+            .or_else(|| {
+                inner
+                    .named_child(2)
+                    .and_then(|c| extract_py_rhs_binding(c, ctx))
+            });
+    }
+    if inner.kind() == "attribute" {
+        let raw = ctx.text(inner).trim();
+        if let Some(attr) = raw.strip_prefix("self.") {
+            if is_ident(attr) {
+                return Some(format!("@field:{}", attr));
+            }
+        }
+    }
+    if inner.kind() == "identifier" {
+        let ident = ctx.text(inner).trim();
+        if is_ident(ident) {
+            if let Some(ty) = ctx.lookup_local_type(ident) {
+                return Some(ty);
+            }
+        }
+    }
+    if inner.kind() == "call" {
+        let func = inner.child_by_field_name("function")?;
+        let raw = ctx.text(func).trim();
+        let tail = raw.rsplit('.').next().unwrap_or(raw).trim();
+        if is_ident(tail)
+            && !matches!(
+                tail,
+                "str"
+                    | "int"
+                    | "float"
+                    | "bool"
+                    | "bytes"
+                    | "bytearray"
+                    | "list"
+                    | "dict"
+                    | "set"
+                    | "frozenset"
+                    | "tuple"
+                    | "len"
+                    | "range"
+                    | "open"
+                    | "print"
+                    | "type"
+                    | "isinstance"
+                    | "issubclass"
+                    | "getattr"
+                    | "setattr"
+                    | "hasattr"
+                    | "super"
+                    | "next"
+                    | "iter"
+                    | "zip"
+                    | "map"
+                    | "filter"
+                    | "enumerate"
+                    | "sorted"
+                    | "reversed"
+                    | "any"
+                    | "all"
+                    | "min"
+                    | "max"
+                    | "sum"
+                    | "abs"
+                    | "round"
+                    | "format"
+                    | "repr"
+                    | "id"
+                    | "hash"
+                    | "callable"
+                    | "vars"
+                    | "dir"
+                    | "object"
+            )
+        {
+            return Some(format!("@ret:{}", tail));
+        }
+    }
+    None
 }
 
 fn has_ts_param_property_modifier(node: Node, ctx: &ExtractCtx) -> bool {
@@ -2688,6 +3113,23 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                 ctx.bind_local(&var, ty);
             }
         }
+        // Python untyped default parameter (`def __init__(self, highlighter=ReprHighlighter())`)
+        (Language::Python, "default_parameter") => {
+            if ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            if let (Some(n), Some(v)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            ) {
+                let var = ctx.text(n).trim();
+                if is_ident(var) {
+                    if let Some(ctor) = extract_py_ctor_type(v, ctx) {
+                        ctx.bind_local(var, ctor);
+                    }
+                }
+            }
+        }
         // Rust / Python / Go / Java / C# typed parameters (`svc: AuthService`, `req: HttpRequest = None`)
         (_, "parameter" | "typed_parameter" | "typed_default_parameter") => {
             if ctx.active_fn_stack.is_empty() {
@@ -2700,9 +3142,37 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                     .trim_start_matches("mut ")
                     .trim_end_matches('?')
                     .trim();
-                let ty = clean_type_name(rhs.split('=').next().unwrap_or(rhs));
+                let mut ty = clean_type_name(rhs.split('=').next().unwrap_or(rhs));
+                if ctx.language == Language::Python
+                    && kind == "typed_default_parameter"
+                    && (matches!(ty.as_str(), "Callable" | "Any" | "object" | "Optional")
+                        || ty.ends_with("Type")
+                        || ty.ends_with("Callable")
+                        || ty.ends_with("Callback"))
+                {
+                    if let Some(val_node) = node.child_by_field_name("value") {
+                        if let Some(ctor) = extract_py_ctor_type(val_node, ctx) {
+                            ty = ctor;
+                        }
+                    }
+                }
                 if is_ident(var) && !ty.is_empty() {
                     ctx.bind_local(var, ty);
+                }
+            }
+        }
+        // Python `with Client(...) as client:` / `async with httpx.AsyncClient(...) as client:`
+        (Language::Python, "as_pattern") => {
+            if let Some(target) = node.child_by_field_name("alias") {
+                let var = ctx.text(target).trim();
+                if is_ident(var) {
+                    if let Some(expr) = node.named_child(0) {
+                        if expr.id() != target.id() {
+                            if let Some(t) = extract_py_rhs_binding(expr, ctx) {
+                                ctx.bind_local(var, t);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2718,17 +3188,24 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
             if !is_ident(var) {
                 return;
             }
-            if let Some(ty) = node.child_by_field_name("type") {
-                let t = clean_type_name(ctx.text(ty));
-                if !t.is_empty() {
-                    ctx.bind_local(var, t);
-                    return;
-                }
-            }
-            if let Some(rhs) = node.child_by_field_name("right") {
-                if let Some(t) = extract_py_ctor_type(rhs, ctx) {
-                    ctx.bind_local(var, t);
-                }
+            let ann_ty = node
+                .child_by_field_name("type")
+                .map(|ty| clean_type_name(ctx.text(ty)))
+                .filter(|t| !t.is_empty());
+            let rhs_ty = node
+                .child_by_field_name("right")
+                .and_then(|rhs| extract_py_rhs_binding(rhs, ctx));
+            let is_alias_ann = |t: &str| {
+                matches!(t, "Callable" | "Any" | "object" | "Optional")
+                    || t.ends_with("Type")
+                    || t.ends_with("Callable")
+                    || t.ends_with("Callback")
+            };
+            match (ann_ty, rhs_ty) {
+                (Some(a), Some(r)) if is_alias_ann(&a) => ctx.bind_local(var, r),
+                (Some(a), _) => ctx.bind_local(var, a),
+                (None, Some(r)) => ctx.bind_local(var, r),
+                (None, None) => {}
             }
         }
         // Rust `let svc: AuthService = ...`, `let svc = crate::AuthService::new()`,
@@ -3596,6 +4073,270 @@ fn extract_py_type_ref(node: Node, ctx: &mut ExtractCtx) {
     }
 }
 
+/// Extract PEP 562 lazy export lookup tables (`_dynamic_imports = {'BaseModel': (__spec__.parent, '.main')}`,
+/// `_LAZY = {'make': '.impl'}`, `{'Public': ('.impl', 'Orig')}`) as `@type_only:` barrel re-exports
+/// so `from pkg import X`, `pkg.X(...)`, and `class Y(pkg.Base)` resolve cleanly without creating `cycles`.
+fn extract_py_dynamic_imports(node: Node, ctx: &mut ExtractCtx) {
+    let in_top_or_getattr = ctx.active_fn_stack.is_empty()
+        || ctx
+            .active_fn_stack
+            .last()
+            .map(|f| f == "__getattr__")
+            .unwrap_or(false);
+    if !in_top_or_getattr {
+        return;
+    }
+    let Some(lhs) = node.child_by_field_name("left") else {
+        return;
+    };
+    let Some(rhs) = node.child_by_field_name("right") else {
+        return;
+    };
+    if rhs.kind() != "dictionary" {
+        return;
+    }
+    let lhs_l = ctx.text(lhs).trim().to_ascii_lowercase();
+    let looks_like_import_table = lhs_l.contains("import")
+        || lhs_l.contains("export")
+        || lhs_l.contains("lazy")
+        || lhs_l.contains("dynamic")
+        || lhs_l.contains("attr")
+        || ctx.source.contains("def __getattr__");
+    if !looks_like_import_table {
+        return;
+    }
+    let unquote = |raw: &str| -> Option<String> {
+        let t = raw.trim();
+        let body = t
+            .strip_prefix("'''")
+            .and_then(|s| s.strip_suffix("'''"))
+            .or_else(|| t.strip_prefix("\"\"\"").and_then(|s| s.strip_suffix("\"\"\"")))
+            .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .or_else(|| t.strip_prefix('"').and_then(|s| s.strip_suffix('"')))?;
+        Some(body.to_string())
+    };
+    let looks_like_mod = |s: &str| -> bool {
+        !s.is_empty()
+            && !s.contains(char::is_whitespace)
+            && !s.contains('/')
+            && !s.contains('\\')
+            && (s.starts_with('.')
+                || s.contains('.')
+                || (ctx.source.contains("def __getattr__") && is_ident(s)))
+    };
+
+    let mut cursor = rhs.walk();
+    for pair in rhs.named_children(&mut cursor) {
+        if pair.kind() != "pair" {
+            continue;
+        }
+        let Some(k_node) = pair.child_by_field_name("key") else {
+            continue;
+        };
+        let Some(v_node) = pair.child_by_field_name("value") else {
+            continue;
+        };
+        if k_node.kind() != "string" {
+            continue;
+        }
+        let Some(sym_name) = unquote(ctx.text(k_node)) else {
+            continue;
+        };
+        if !is_ident(&sym_name) {
+            continue;
+        }
+        let line = pair.start_position().row + 1;
+        let mut parsed: Option<(String, String)> = None;
+        if v_node.kind() == "string" {
+            if let Some(m) = unquote(ctx.text(v_node)) {
+                if looks_like_mod(&m) {
+                    parsed = Some((m, sym_name.clone()));
+                }
+            }
+        } else if v_node.kind() == "tuple" {
+            let mut tc = v_node.walk();
+            let elems: Vec<Node> = v_node.named_children(&mut tc).collect();
+            if elems.len() == 2 {
+                let s0 = if elems[0].kind() == "string" {
+                    unquote(ctx.text(elems[0]))
+                } else {
+                    None
+                };
+                let s1 = if elems[1].kind() == "string" {
+                    unquote(ctx.text(elems[1]))
+                } else {
+                    None
+                };
+                match (s0, s1) {
+                    (Some(a), Some(b)) => {
+                        if looks_like_mod(&a) && is_ident(&b) {
+                            parsed = Some((a, b));
+                        } else if looks_like_mod(&b) && is_ident(&a) {
+                            parsed = Some((b, a));
+                        }
+                    }
+                    (None, Some(b)) if looks_like_mod(&b) => {
+                        // Pydantic style: `'BaseModel': (__spec__.parent, '.main')`
+                        parsed = Some((b, sym_name.clone()));
+                    }
+                    (Some(a), None) if looks_like_mod(&a) => {
+                        parsed = Some((a, sym_name.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((mod_path, orig_name)) = parsed {
+            ctx.imports.push(ParsedImport {
+                raw_module: format!("@type_only:{}", mod_path),
+                imported_name: Some(format!("__reexport__:{}", orig_name)),
+                alias: Some(sym_name),
+                line,
+            });
+        }
+    }
+}
+
+/// Extract bare Python decorators (`@plain`, `@deco.wrapper`) as calls; `@with_args("x")`
+/// is already captured by `extract_call` because its child is a `call` node.
+fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
+    let Some(expr) = node.named_child(0) else {
+        return;
+    };
+    let line = node.start_position().row + 1;
+    let is_builtin_decorator = |name: &str| {
+        matches!(
+            name,
+            "property"
+                | "staticmethod"
+                | "classmethod"
+                | "overload"
+                | "abstractmethod"
+                | "cached_property"
+                | "dataclass"
+                | "final"
+                | "override"
+                | "setter"
+                | "deleter"
+                | "getter"
+                | "lru_cache"
+                | "cache"
+                | "contextmanager"
+                | "asynccontextmanager"
+                | "wraps"
+                | "singledispatch"
+                | "total_ordering"
+        )
+    };
+    match expr.kind() {
+        "identifier" => {
+            let name = ctx.text(expr).trim();
+            if is_ident(name) && !is_builtin_decorator(name) {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: None,
+                    callee_name: name.to_string(),
+                    line,
+                });
+            }
+        }
+        "attribute" => {
+            let Some(obj_node) = expr.child_by_field_name("object") else {
+                return;
+            };
+            let Some(attr_node) = expr.child_by_field_name("attribute") else {
+                return;
+            };
+            let attr = ctx.text(attr_node).trim();
+            let obj = clean_receiver(ctx.text(obj_node));
+            if is_ident(attr) && !obj.is_empty() && !is_builtin_decorator(attr) {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: Some(obj),
+                    callee_name: attr.to_string(),
+                    line,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract Python `@property` attribute reads (`client.is_closed`, `response.text`, `self.base_url`)
+/// as `@prop:<receiver>` and LHS attribute writes (`self.base_url = ...`, `self.is_closed = False`)
+/// as `@prop_set:<receiver>` so resolver.rs can link getters/setters AND distinguish plain attributes
+/// (`Response.is_closed`) from `@property` getters (`BaseClient.is_closed`).
+fn extract_py_property_read(node: Node, ctx: &mut ExtractCtx) {
+    let mut is_lhs_write = false;
+    if let Some(parent) = node.parent() {
+        let pk = parent.kind();
+        // Skip `obj.method(...)` — already captured by `extract_call`
+        if pk == "call"
+            && parent
+                .child_by_field_name("function")
+                .map(|n| n.id() == node.id())
+                .unwrap_or(false)
+        {
+            return;
+        }
+        // Tag LHS attribute writes (`self._closed = True`, `self.base_url = url`) as `@prop_set:`
+        if matches!(pk, "assignment" | "augmented_assignment")
+            && parent
+                .child_by_field_name("left")
+                .map(|n| n.id() == node.id())
+                .unwrap_or(false)
+        {
+            is_lhs_write = true;
+        }
+        if matches!(
+            pk,
+            "import_statement"
+                | "import_from_statement"
+                | "dotted_name"
+                | "aliased_import"
+                | "decorator"
+                | "type"
+        ) {
+            return;
+        }
+    }
+    let Some(obj_node) = node.child_by_field_name("object") else {
+        return;
+    };
+    let Some(attr_node) = node.child_by_field_name("attribute") else {
+        return;
+    };
+    let attr = ctx.text(attr_node).trim();
+    if attr.len() < 2 || !is_ident(attr) || attr.starts_with("__") || is_noise_call(attr) {
+        return;
+    }
+    // Skip ALL_CAPS constants and UpperCamelCase class accesses (`httpx.Client`)
+    if attr
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_uppercase())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let obj_raw = ctx.text(obj_node).trim();
+    let obj = if obj_raw == "self" || obj_raw == "cls" {
+        obj_raw.to_string()
+    } else {
+        clean_receiver(obj_raw)
+    };
+    if obj.is_empty() {
+        return;
+    }
+    let prefix = if is_lhs_write { "@prop_set:" } else { "@prop:" };
+    ctx.calls.push(ParsedCall {
+        caller_qualified_name: ctx.current_caller(),
+        receiver: Some(format!("{}{}", prefix, obj)),
+        callee_name: attr.to_string(),
+        line: node.start_position().row + 1,
+    });
+}
+
 /// Extract Go struct/interface type references (`cfg Config`, `Server{...}`) as `@type` references.
 fn extract_go_type_ref(node: Node, ctx: &mut ExtractCtx) {
     let kind = node.kind();
@@ -3784,6 +4525,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         language: Language::Rust,
         file_is_test: ctx.file_is_test,
         in_test_depth: ctx.in_test_depth,
+        in_type_checking_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),
         calls: Vec::new(),
@@ -3833,24 +4575,27 @@ fn is_rust_keyword(s: &str) -> bool {
 fn strip_trailing_call_args(mut s: &str) -> &str {
     loop {
         let t = s.trim().trim_end_matches('?').trim_end_matches('!').trim();
-        if !t.ends_with(')') {
+        let (open_ch, close_ch) = if t.ends_with(')') {
+            (b'(', b')')
+        } else if t.ends_with(']') {
+            (b'[', b']')
+        } else {
             return t;
-        }
-        // Find matching '(' for the trailing ')'
+        };
+        // Find matching '(' or '[' for the trailing ')' or ']'
+        // Handles `GenericModel[list[T]](x=1)` -> `GenericModel` and `RootModel[Model](m)` -> `RootModel`.
         let bytes = t.as_bytes();
         let mut depth = 0i32;
         let mut open_idx = None;
         for i in (0..bytes.len()).rev() {
-            match bytes[i] {
-                b')' => depth += 1,
-                b'(' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        open_idx = Some(i);
-                        break;
-                    }
+            if bytes[i] == close_ch {
+                depth += 1;
+            } else if bytes[i] == open_ch {
+                depth -= 1;
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
                 }
-                _ => {}
             }
         }
         match open_idx {
@@ -3939,7 +4684,25 @@ fn clean_type_name(raw: &str) -> String {
     {
         return String::new();
     }
-    let s = trimmed
+    let mut unwrapped_py = trimmed
+        .trim_start_matches("typing.")
+        .trim_start_matches("typing_extensions.")
+        .trim_start_matches("t.");
+    for py_wrap in [
+        "Annotated[",
+        "Optional[",
+        "Final[",
+        "ClassVar[",
+        "Required[",
+        "NotRequired[",
+        "Type[",
+    ] {
+        if let Some(inner) = unwrapped_py.strip_prefix(py_wrap) {
+            unwrapped_py = inner.split(',').next().unwrap_or(inner).trim();
+            break;
+        }
+    }
+    let s = unwrapped_py
         .trim_start_matches('&')
         .trim_start_matches("mut ")
         .trim_start_matches("readonly ")
@@ -3956,6 +4719,9 @@ fn clean_type_name(raw: &str) -> String {
         .split('<')
         .next()
         .unwrap_or("")
+        .split('[')
+        .next()
+        .unwrap_or("")
         .split('|')
         .next()
         .unwrap_or("")
@@ -3964,7 +4730,7 @@ fn clean_type_name(raw: &str) -> String {
         .unwrap_or("")
         .trim()
         .trim_end_matches("[]")
-        .trim_end_matches(|c| c == '>' || c == '?' || c == ';' || c == ',')
+        .trim_end_matches(|c| c == '>' || c == ']' || c == '?' || c == ';' || c == ',')
         .trim();
     let base = s
         .rsplit("::")
@@ -4012,20 +4778,11 @@ fn is_noise_call(name: &str) -> bool {
             | "None"
             | "Ok"
             | "Err"
-            | "log"
-            | "info"
-            | "warn"
-            | "error"
-            | "debug"
-            | "print"
             | "println"
-            | "format"
             | "join"
             | "split"
             | "trim"
             | "slice"
-            | "get"
-            | "set"
             | "has"
             | "keys"
             | "values"

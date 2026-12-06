@@ -568,15 +568,45 @@ impl CodeGraph {
 
             let qname_dot_l = qname_l.replace("::", ".");
             // Exact code-identifier match (supports camelCase <-> snake_case and Class.method <-> Class::method).
-            // On targeted lookups (<= 5 tokens) keep a strong +65.0 floor; on long natural-language
-            // issue descriptions (>= 6 tokens), moderate single-identifier exact hits (+26.0) so a
-            // boilerplate identifier (e.g. `show_versions`) never hijacks 5+ domain terms in the true target!
+            // On targeted lookups (<= 5 tokens) give exact `Class.method` (+140.0) and exact whole-symbol
+            // code-shaped matches (+110.0, e.g. `model_validate`, `model_dump`, or single-word `DigestAuth`)
+            // enough weight to decisively outrank partial-word BM25 matches in other crates/langs
+            // (e.g. `BaseModel.model_validate` vs Rust `ModelValidator::validate`).
+            // Never give a substring match (`"validate"` inside `"model_validate"`) or a multi-word prose
+            // token (`"digest"` in `"digest auth"`) the full exact-identifier bonus!
             let long_nl_query = tokens.len() >= 6;
+            let raw_words_lower: HashSet<&str> = task_lower
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|w| !w.is_empty())
+                .collect();
+            let is_nested_local_fn =
+                s.kind == SymbolKind::Function && !s.exported && s.qualified_name.contains("::");
+            let is_exact_whole_query_name =
+                name_l == task_lower.trim() || name_canon == canonical_ident(task.trim());
+            let is_code_shaped_query = task.split_whitespace().any(|raw_w| {
+                let w = raw_w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '.');
+                w.contains('_')
+                    || w.contains("::")
+                    || (w.chars().any(|c| c.is_ascii_lowercase())
+                        && w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+            });
             if !dotted_code_words.is_empty() && dotted_code_words.contains(&qname_dot_l) {
-                score += if long_nl_query { 45.0 } else { 65.0 };
+                score += if long_nl_query { 55.0 } else { 140.0 };
                 matched_terms += 2;
                 exact_hit = true;
-            } else if name_canon.len() >= 5 && code_shaped_words.contains(&name_canon) {
+            } else if dotted_code_words.is_empty()
+                && !is_nested_local_fn
+                && name_canon.len() >= 5
+                && (is_exact_whole_query_name
+                    || (is_code_shaped_query && code_shaped_words.contains(&name_canon)))
+            {
+                score += if long_nl_query { 26.0 } else { 110.0 };
+                matched_terms += 2;
+                exact_hit = true;
+            } else if dotted_code_words.is_empty()
+                && name_canon.len() >= 5
+                && code_shaped_words.contains(&name_canon)
+            {
                 score += if long_nl_query { 26.0 } else { 65.0 };
                 matched_terms += 2;
                 exact_hit = true;
@@ -584,11 +614,15 @@ impl CodeGraph {
                 && (qname_l.contains("::") || qname_l.contains('.') || qname_l.contains('_'))
                 && (task_lower.contains(&qname_l) || task_lower.contains(&qname_dot_l))
             {
-                score += if long_nl_query { 24.0 } else { 58.0 };
+                score += if long_nl_query { 24.0 } else { 65.0 };
                 matched_terms += 2;
                 exact_hit = true;
-            } else if is_short_lookup && name_l.len() >= 4 && task_lower.contains(&name_l) {
-                score += 42.0;
+            } else if is_short_lookup
+                && dotted_code_words.is_empty()
+                && name_l.len() >= 4
+                && raw_words_lower.contains(name_l.as_str())
+            {
+                score += 48.0;
                 matched_terms += 2;
                 exact_hit = true;
             }
@@ -660,6 +694,16 @@ impl CodeGraph {
             if score > 0.0 {
                 if s.exported {
                     score *= 1.05;
+                }
+                if s.kind == SymbolKind::Function && !s.exported && s.qualified_name.contains("::") {
+                    // Nested local helpers/closures inside another function or method
+                    // (e.g. `DigestAuth::_build_auth_header::digest`) shouldn't outrank top-level
+                    // exported classes/methods (`DigestAuth`) for concept queries.
+                    score *= 0.55;
+                }
+                if s.signature.starts_with("@type_checking ") {
+                    // `if TYPE_CHECKING:` method stubs shouldn't outrank real runtime methods.
+                    score *= 0.45;
                 }
                 if s.kind == SymbolKind::Heading {
                     score *= if asks_docs { 0.85 } else { 0.22 };
@@ -1375,6 +1419,44 @@ impl CodeGraph {
         } else {
             (None, q.to_string(), q_lower.clone())
         };
+
+        // Support `path:line` / `path:Lline` / `path:start-end` (e.g. `httpx/_models.py:607`)
+        // so `impact` and `path` can target setters, overloads, or any symbol directly by line number.
+        if let Some(ref pf) = path_filter {
+            let line_str = orig_sym_query
+                .trim()
+                .trim_start_matches(['L', 'l'])
+                .split('-')
+                .next()
+                .unwrap_or("");
+            if !line_str.is_empty() && line_str.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(target_line) = line_str.parse::<usize>() {
+                    let mut line_hits: Vec<(bool, usize, usize, &Symbol)> = Vec::new();
+                    for s in self.symbols.values() {
+                        let fp_l = s.file_path.to_ascii_lowercase();
+                        let exact_path = fp_l == *pf || fp_l.ends_with(&format!("/{}", pf));
+                        if !exact_path && !fp_l.contains(pf) {
+                            continue;
+                        }
+                        if s.start_line <= target_line && target_line <= s.end_line {
+                            let span = s.end_line.saturating_sub(s.start_line);
+                            let dist = target_line.saturating_sub(s.start_line);
+                            line_hits.push((!exact_path, span, dist, s));
+                        }
+                    }
+                    if !line_hits.is_empty() {
+                        // Prefer exact file path match, then narrowest enclosing symbol (method/setter over class)
+                        line_hits.sort_by(|a, b| {
+                            a.0.cmp(&b.0)
+                                .then_with(|| a.1.cmp(&b.1))
+                                .then_with(|| a.2.cmp(&b.2))
+                                .then_with(|| a.3.file_path.cmp(&b.3.file_path))
+                        });
+                        return line_hits.into_iter().map(|(_, _, _, s)| s.clone()).collect();
+                    }
+                }
+            }
+        }
         let orig_sym_query_norm = orig_sym_query.replace("::", ".");
         let sym_query_norm = sym_query.replace("::", ".");
         let sym_query_canon = canonical_ident(&sym_query_norm);
@@ -1441,6 +1523,11 @@ impl CodeGraph {
 
             if s.exported {
                 rank += 5;
+            }
+            if s.signature.starts_with("@property ") {
+                rank += 6;
+            } else if s.signature.starts_with("@setter ") {
+                rank -= 4;
             }
             if s.kind == SymbolKind::Heading {
                 rank -= 30;
@@ -1910,11 +1997,17 @@ impl CodeGraph {
         // When `target` is a class/struct method (`Class::method`), scope unresolved hits to files that
         // import `target.file_id`, equal `target.file_id`, or use a receiver mentioning the owning type
         // so generic method names like `create`/`get`/`run` don't flood `<unresolved_same_name>` with 80+ noise sites!
-        let mut resolved_call_sites: HashSet<(i64, usize)> = HashSet::new();
+        let mut resolved_call_names_at_line: HashSet<(i64, usize, &str)> = HashSet::new();
         for e in &self.edges {
-            if e.kind == EdgeKind::Calls {
-                if let Some(ln) = e.line {
-                    resolved_call_sites.insert((e.src_file_id, ln));
+            if e.kind == EdgeKind::Calls || e.kind == EdgeKind::References {
+                if let (Some(ln), Some(dst_id)) = (e.line, e.dst_symbol_id) {
+                    if let Some(dst_sym) = self.symbols.get(&dst_id) {
+                        resolved_call_names_at_line.insert((
+                            e.src_file_id,
+                            ln,
+                            dst_sym.name.as_str(),
+                        ));
+                    }
                 }
             }
         }
@@ -1950,6 +2043,22 @@ impl CodeGraph {
         if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
             for (fid, caller_qname, recv, line) in raw_list {
                 if recv.as_deref() == Some("@type") {
+                    continue;
+                }
+                let is_py_prop_raw = recv
+                    .as_deref()
+                    .map(|r| r.starts_with("@prop:"))
+                    .unwrap_or(false);
+                let is_py_prop_set_raw = recv
+                    .as_deref()
+                    .map(|r| r.starts_with("@prop_set:"))
+                    .unwrap_or(false);
+                let target_is_py_prop = target.signature.starts_with("@property ");
+                let target_is_py_setter = target.signature.starts_with("@setter ");
+                if is_py_prop_raw && !target_is_py_prop {
+                    continue;
+                }
+                if is_py_prop_set_raw && !target_is_py_setter {
                     continue;
                 }
                 // Skip obvious Rust stdlib module calls (`std::fs::remove_file`, `fs::remove_file`, `io::...`)
@@ -1988,7 +2097,7 @@ impl CodeGraph {
                         continue;
                     }
                 }
-                if resolved_call_sites.contains(&(*fid, *line)) {
+                if resolved_call_names_at_line.contains(&(*fid, *line, target.name.as_str())) {
                     continue;
                 }
                 // Never flag recursive self-calls or internal calls inside the target symbol's own body
@@ -2020,6 +2129,40 @@ impl CodeGraph {
                 // like `self.clean_unused_images(cx)` or `meta.is_file()` in Rust (which cannot invoke
                 // a bare free function) and `self.`/`this.`/`super.` method calls in any language.
                 if owner_type_lower.is_none() && target.kind == SymbolKind::Function {
+                    if recv.is_none()
+                        && src_lang == Some(crate::model::Language::Python)
+                        && matches!(
+                            target.name.as_str(),
+                            "print"
+                                | "format"
+                                | "open"
+                                | "set"
+                                | "list"
+                                | "dict"
+                                | "type"
+                                | "id"
+                                | "dir"
+                                | "min"
+                                | "max"
+                                | "sum"
+                                | "all"
+                                | "any"
+                                | "next"
+                                | "iter"
+                                | "len"
+                                | "str"
+                                | "int"
+                                | "repr"
+                                | "hash"
+                                | "input"
+                                | "range"
+                                | "zip"
+                                | "map"
+                                | "filter"
+                        )
+                    {
+                        continue;
+                    }
                     if let Some(r) = recv.as_deref() {
                         let rt = r.trim();
                         if matches!(rt, "self" | "this" | "Self" | "cls" | "super")
@@ -2042,11 +2185,21 @@ impl CodeGraph {
                     }
                 }
                 if let Some(ref owner_l) = owner_type_lower {
+                    // A bare call (`print("hi")`, `format(...)`) with NO receiver cannot invoke
+                    // a class/struct method (`Console::print`) unless it is inside the same class
+                    // or imported as a bound method.
+                    if recv.is_none() && target.kind == SymbolKind::Method {
+                        continue;
+                    }
                     // When target is a scoped `Type::method` (e.g. `SearcherBuilder::new`, `Store::clean_unused_images`),
                     // skip `self.`/`this.` calls from a DIFFERENT enclosing `impl OtherType` AND skip calls
                     // with an explicit DIFFERENT UpperCamelCase type receiver (`LineBufferBuilder::new`).
                     if let Some(r) = recv.as_deref() {
-                        let rt = r.trim();
+                        let rt = r
+                            .strip_prefix("@prop:")
+                            .or_else(|| r.strip_prefix("@prop_set:"))
+                            .unwrap_or(r)
+                            .trim();
                         if matches!(rt, "self" | "this" | "Self" | "cls") {
                             if let Some((caller_owner, _)) = caller_qname
                                 .rsplit_once("::")
@@ -2153,6 +2306,72 @@ impl CodeGraph {
                 }
                 if let Some(f) = self.files.get(fid) {
                     unres_by_file.entry(f.path.clone()).or_default().push(*line);
+                }
+            }
+        }
+        // For Python `__call__` targets (e.g. `Highlighter::__call__`), ambiguous callable-alias
+        // invocations like `highlighter(text)` or `self._highlighter(text)` have callee name
+        // `highlighter` rather than `__call__`. Surface unresolved calls whose lowercase/underscore
+        // callee name mentions the owning class name in files that import the target module so
+        // `coverage` honestly reports `partial` instead of silently saying `exact`!
+        if target.name == "__call__" {
+            if let Some(ref owner_l) = owner_type_lower {
+                if owner_l.len() >= 4
+                    && self
+                        .files
+                        .get(&target.file_id)
+                        .map(|f| f.language == crate::model::Language::Python)
+                        .unwrap_or(false)
+                {
+                    for (callee_k, raw_list) in &self.raw_calls_by_callee {
+                        if callee_k == "__call__" {
+                            continue;
+                        }
+                        let starts_var = callee_k
+                            .chars()
+                            .next()
+                            .map(|c| c.is_ascii_lowercase() || c == '_')
+                            .unwrap_or(false);
+                        if !starts_var || !callee_k.to_ascii_lowercase().contains(owner_l.as_str()) {
+                            continue;
+                        }
+                        for (fid, _caller_qname, recv, line) in raw_list {
+                            if !importing_files.contains(fid) {
+                                continue;
+                            }
+                            if recv
+                                .as_deref()
+                                .map(|r| {
+                                    r == "@type"
+                                        || r.starts_with("@prop:")
+                                        || r.starts_with("@prop_set:")
+                                })
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            if resolved_call_names_at_line.contains(&(*fid, *line, "__call__"))
+                                || resolved_call_names_at_line.contains(&(
+                                    *fid,
+                                    *line,
+                                    callee_k.as_str(),
+                                ))
+                            {
+                                continue;
+                            }
+                            if *fid == target.file_id
+                                && *line >= target.start_line
+                                && *line <= target.end_line
+                            {
+                                continue;
+                            }
+                            if let Some(f) = self.files.get(fid) {
+                                if f.language == crate::model::Language::Python {
+                                    unres_by_file.entry(f.path.clone()).or_default().push(*line);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3100,6 +3319,19 @@ impl CodeGraph {
             ) else {
                 continue;
             };
+            // In Python, circular dependencies are top-level runtime import cycles:
+            // `if TYPE_CHECKING:` imports, lazy in-function imports, and runtime method calls on
+            // duck-typed/type-annotated parameters never cause import-time circular dependencies!
+            if sf.language == crate::model::Language::Python
+                && df.language == crate::model::Language::Python
+            {
+                if e.kind != EdgeKind::Imports
+                    || e.detail.starts_with("type_checking:")
+                    || e.detail.starts_with("lazy_import:")
+                {
+                    continue;
+                }
+            }
             // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
             // and barrel `reexport:` facades (`lib.rs`/`mod.rs`/`index.ts`/`__init__.py`) re-export
             // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
@@ -3203,6 +3435,19 @@ impl CodeGraph {
             ) else {
                 continue;
             };
+            // In Python, circular dependencies are top-level runtime import cycles:
+            // `if TYPE_CHECKING:` imports, lazy in-function imports, and runtime method calls on
+            // duck-typed/type-annotated parameters never cause import-time circular dependencies!
+            if sf.language == crate::model::Language::Python
+                && df.language == crate::model::Language::Python
+            {
+                if e.kind != EdgeKind::Imports
+                    || e.detail.starts_with("type_checking:")
+                    || e.detail.starts_with("lazy_import:")
+                {
+                    continue;
+                }
+            }
             // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
             // and barrel `reexport:` facades (`lib.rs`/`mod.rs`/`index.ts`/`__init__.py`) re-export
             // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
@@ -3668,6 +3913,36 @@ impl CodeGraph {
                     | "render"
             ) {
                 return true;
+            }
+            // Skip Python `if TYPE_CHECKING:` typing-only method stubs (`RootModel.model_dump`)
+            if s.signature.starts_with("@type_checking ") {
+                return true;
+            }
+            // Skip all Python dunder protocol methods (`__lt__`, `__new__`, `__aenter__`, etc.)
+            // and stdlib `urllib.request`/`http.cookiejar` duck-typed adapter hooks.
+            if s.file_path.ends_with(".py") {
+                if s.name.starts_with("__") && s.name.ends_with("__") && s.name.len() > 4 {
+                    return true;
+                }
+                if matches!(
+                    nl.as_str(),
+                    "add_unredirected_header"
+                        | "get_full_url"
+                        | "get_header"
+                        | "has_header"
+                        | "header_items"
+                        | "is_unverifiable"
+                        | "origin_req_host"
+                        | "get_origin_req_host"
+                        | "get_type"
+                        | "get_host"
+                        | "unverifiable"
+                        | "info"
+                        | "get_all"
+                        | "from_param"
+                ) {
+                    return true;
+                }
             }
             // Skip `lib.rs` / `index.ts` / `__init__.py` top-level exported API symbols unless `--include-exported`
             if s.exported

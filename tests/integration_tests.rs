@@ -5384,3 +5384,1932 @@ END;
         q_ident
     );
 }
+
+#[test]
+fn v0123_python_httpx_field_review_barrels_type_checking_properties_with_external_overrides_and_md_fences() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Package barrel `httpx/__init__.py` re-exporting `_api` via star import + explicit classes
+    write_test_file(
+        &tmp,
+        "httpx/__init__.py",
+        r#"from ._api import *
+from ._auth import DigestAuth
+from ._client import AsyncClient, BaseClient, Client
+from ._models import Request, Response
+from ._status_codes import codes
+from ._transports.asgi import ASGITransport
+from ._transports.base import AsyncBaseTransport, BaseTransport
+from ._transports.default import HTTPTransport
+from ._transports.mock import MockTransport
+from ._transports.wsgi import WSGITransport
+"#,
+    );
+
+    // 2. `_api.py`: `get(...)`, `stream(...)` using `with Client(...) as client:`
+    write_test_file(
+        &tmp,
+        "httpx/_api.py",
+        r#"from ._client import Client
+from ._models import Response
+
+def get(url: str) -> Response:
+    with Client() as client:
+        return client.get(url)
+
+def stream(method: str, url: str) -> Response:
+    with Client() as client:
+        return client.stream(method, url)
+"#,
+    );
+
+    // 3. `_models.py`: `if TYPE_CHECKING:` + lazy in-function import + `@property def text(self)` + `_CookieCompatRequest`
+    write_test_file(
+        &tmp,
+        "httpx/_models.py",
+        r#"import typing
+import urllib.request
+
+if typing.TYPE_CHECKING:
+    from ._client import Client
+    from ._transports.base import BaseTransport
+
+class Request:
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+class Response:
+    def __init__(self, raw: bytes) -> None:
+        self._raw = raw
+        self._request = None
+        self.is_closed = False
+
+    @property
+    def text(self) -> str:
+        return self._raw.decode("utf-8")
+
+    @property
+    def request(self) -> Request:
+        return self._request
+
+    @request.setter
+    def request(self, value: Request) -> None:
+        self._request = value
+
+    def read_via_lazy(self) -> str:
+        from ._client import BaseClient
+        return BaseClient.__name__
+
+class _CookieCompatRequest(urllib.request.Request):
+    def add_unredirected_header(self, key: str, value: str) -> None:
+        pass
+"#,
+    );
+
+    // 4. `_client.py`: `BaseClient` (`@property is_closed`), `Client`, `AsyncClient`, `_send_single_request`
+    write_test_file(
+        &tmp,
+        "httpx/_client.py",
+        r#"from ._models import Request, Response
+from ._transports.base import AsyncBaseTransport, BaseTransport
+
+class BaseClient:
+    def __init__(self, base_url: str = "") -> None:
+        self._closed = False
+        self._base_url = ""
+        self.base_url = base_url
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    @base_url.setter
+    def base_url(self, url: str) -> None:
+        self._base_url = url
+
+    @property
+    def timeout(self) -> float:
+        return 5.0
+
+    @timeout.setter
+    def timeout(self, value: float) -> None:
+        pass
+
+    def _merge_url(self, url: str) -> str:
+        return self.base_url + url
+
+class Client(BaseClient):
+    def __init__(self, transport: BaseTransport | None = None) -> None:
+        super().__init__()
+        self._transport = transport
+
+    def _transport_for_url(
+        self, url: str
+    ) -> BaseTransport:
+        return self._transport
+
+    def get(self, url: str) -> Response:
+        req = Request(self._merge_url(url))
+        return self._send_single_request(req)
+
+    def stream(self, method: str, url: str) -> Response:
+        req = Request(url)
+        return self._send_single_request(req)
+
+    def _send_single_request(self, request: Request) -> Response:
+        transport = self._transport_for_url(request.url)
+        response = transport.handle_request(request)
+        response.request = request
+        return response
+
+class AsyncClient(BaseClient):
+    def __init__(self, transport: AsyncBaseTransport | None = None) -> None:
+        super().__init__()
+        self._transport = transport
+
+    def _transport_for_url(
+        self, url: str
+    ) -> AsyncBaseTransport:
+        return self._transport
+
+    async def stream(self, method: str, url: str) -> Response:
+        req = Request(url)
+        return await self._send_single_request(req)
+
+    async def _send_single_request(self, request: Request) -> Response:
+        transport = self._transport_for_url(request.url)
+        return await transport.handle_async_request(request)
+"#,
+    );
+
+    // 5. Transports: base + default (`httpcore.ConnectionPool` external attr!) + mock + wsgi + asgi (nested `send`)
+    write_test_file(
+        &tmp,
+        "httpx/_transports/__init__.py",
+        "",
+    );
+    write_test_file(
+        &tmp,
+        "httpx/_transports/base.py",
+        r#"from .._models import Request, Response
+
+class BaseTransport:
+    def handle_request(self, request: Request) -> Response:
+        raise NotImplementedError()
+
+class AsyncBaseTransport:
+    async def handle_async_request(self, request: Request) -> Response:
+        raise NotImplementedError()
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "httpx/_transports/default.py",
+        r#"import httpcore
+from .._models import Request, Response
+from .base import BaseTransport
+
+class HTTPTransport(BaseTransport):
+    def __init__(self) -> None:
+        self._pool = httpcore.ConnectionPool()
+
+    def handle_request(self, request: Request) -> Response:
+        # External package call on `httpcore.ConnectionPool` must NOT link to `BaseTransport.handle_request`!
+        raw = self._pool.handle_request(request)
+        return Response(raw)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "httpx/_transports/mock.py",
+        r#"from .._models import Request, Response
+from .base import AsyncBaseTransport, BaseTransport
+
+class MockTransport(AsyncBaseTransport, BaseTransport):
+    def handle_request(self, request: Request) -> Response:
+        return Response(b"mock")
+
+    async def handle_async_request(self, request: Request) -> Response:
+        return Response(b"mock-async")
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "httpx/_transports/wsgi.py",
+        r#"from .._models import Request, Response
+from .base import BaseTransport
+
+class WSGITransport(BaseTransport):
+    def handle_request(self, request: Request) -> Response:
+        return Response(b"wsgi")
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "httpx/_transports/asgi.py",
+        r#"from .._models import Request, Response
+from .base import AsyncBaseTransport
+
+class ASGITransport(AsyncBaseTransport):
+    async def handle_async_request(self, request: Request) -> Response:
+        async def send(message: dict) -> None:
+            pass
+        return Response(b"asgi")
+"#,
+    );
+
+    // 6. Auth & status codes & URLPattern: nested helper `digest`, dunders `__lt__`/`__new__`, `IntEnum`
+    write_test_file(
+        &tmp,
+        "httpx/_auth.py",
+        r#"class DigestAuth:
+    def __init__(self, username: str, password: str) -> None:
+        self.username = username
+        self.password = password
+
+    def _build_auth_header(self, nonce: str) -> str:
+        def digest(val: bytes) -> str:
+            return val.hex()
+        return digest(nonce.encode("utf-8"))
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "httpx/_status_codes.py",
+        r#"from enum import IntEnum
+
+class codes(IntEnum):
+    OK = 200
+
+    def __new__(cls, value: int, phrase: str = ""):
+        obj = int.__new__(cls, value)
+        obj._value_ = value
+        return obj
+
+class URLPattern:
+    def __init__(self, pattern: str) -> None:
+        self.pattern = pattern
+
+    def __lt__(self, other: "URLPattern") -> bool:
+        return self.pattern < other.pattern
+
+def truly_dead_python_helper() -> int:
+    return 42
+"#,
+    );
+
+    // 7. Markdown with `#` Python comments inside fenced code block
+    write_test_file(
+        &tmp,
+        "docs/timeouts.md",
+        r#"# Timeouts
+
+Configure timeouts carefully.
+
+```python
+# Using the top-level API:
+httpx.get("https://example.org", timeout=10.0)
+```
+
+## Fine-grained configuration
+
+Use `httpx.Timeout(...)`.
+"#,
+    );
+
+    // 8. Tests calling via package re-export (`import httpx; httpx.get(...)`), `with httpx.Client() as client:`, `@property` reads
+    write_test_file(
+        &tmp,
+        "tests/test_api.py",
+        r#"import httpx
+
+def test_top_level_get():
+    resp = httpx.get("https://example.org")
+    assert resp.text == "ok"
+
+def test_client_with_and_properties():
+    with httpx.Client() as client:
+        client.timeout = 10.0
+        assert not client.is_closed
+        r = client.stream("GET", "https://example.org")
+        assert r.text == "ok"
+    assert client.is_closed
+
+async def test_async_client_stream():
+    async with httpx.AsyncClient() as aclient:
+        await aclient.stream("GET", "https://example.org")
+
+def test_plain_attr_is_closed_on_untyped_response(exc, pickle_response):
+    assert exc.response.is_closed
+    assert pickle_response.is_closed
+"#,
+    );
+
+    // A: Package re-export `import httpx; httpx.get(...)` MUST resolve to `httpx/_api.py:get`!
+    let imp_get = ripgraph::run_impact(
+        tmp.path(),
+        "httpx/_api.py:get",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_get.contains("tests/test_api.py"),
+        "Expected `httpx.get(...)` via `__init__.py` star re-export to link to `_api.py:get`:\n{}",
+        imp_get
+    );
+
+    // B: `cycles --level file` must report ZERO fake cycles despite `if TYPE_CHECKING:` and lazy in-function imports!
+    let file_cyc = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(
+        file_cyc.contains("count=\"0\""),
+        "Expected zero Python file cycles (TYPE_CHECKING + lazy imports ignored):\n{}",
+        file_cyc
+    );
+
+    // C: `@property` reads (`client.is_closed`, `self.base_url` with `@base_url.setter`, and `resp.text`)
+    //    MUST register as callers, while untyped plain attributes (`exc.response.is_closed`, `pickle_response.is_closed`)
+    //    must NOT falsely link to `BaseClient::is_closed`!
+    let imp_closed = ripgraph::run_impact(
+        tmp.path(),
+        "BaseClient::is_closed",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let closed_callers = imp_closed
+        .split("<all_caller_files")
+        .nth(1)
+        .and_then(|s| s.split("</all_caller_files>").next())
+        .unwrap_or("");
+    assert!(
+        closed_callers.contains("test_client_with_and_properties")
+            && !closed_callers.contains("test_plain_attr_is_closed_on_untyped_response"),
+        "Expected typed `client.is_closed` to link to `BaseClient::is_closed` while untyped plain attrs do NOT:\n{}",
+        imp_closed
+    );
+    let imp_base_url = ripgraph::run_impact(
+        tmp.path(),
+        "BaseClient::base_url",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_base_url.contains("BaseClient::_merge_url"),
+        "Expected `self.base_url` read inside class (even with `@base_url.setter`) to link to `@property BaseClient::base_url`:\n{}",
+        imp_base_url
+    );
+    let imp_text = ripgraph::run_impact(
+        tmp.path(),
+        "Response::text",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_text.contains("tests/test_api.py"),
+        "Expected `resp.text` property reads to link to `Response::text`:\n{}",
+        imp_text
+    );
+
+    // D: `with Client() as client:` resolves strictly to `Client::stream`, NOT `AsyncClient::stream`!
+    let imp_sync_stream = ripgraph::run_impact(
+        tmp.path(),
+        "Client::stream",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_sync_stream.contains("httpx/_api.py") && imp_sync_stream.contains("tests/test_api.py"),
+        "Expected `with Client() as client: client.stream(...)` to link to `Client::stream`:\n{}",
+        imp_sync_stream
+    );
+    let imp_async_stream = ripgraph::run_impact(
+        tmp.path(),
+        "AsyncClient::stream",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !imp_async_stream.contains("httpx/_api.py")
+            && imp_async_stream.contains("test_async_client_stream"),
+        "Expected `with Client() as client:` in `_api.py` NOT to guess `AsyncClient::stream`:\n{}",
+        imp_async_stream
+    );
+
+    // E: External attr `self._pool = httpcore.ConnectionPool(); self._pool.handle_request(...)`
+    //    must NOT falsely link to `BaseTransport::handle_request`!
+    let imp_base_handle = ripgraph::run_impact(
+        tmp.path(),
+        "BaseTransport::handle_request",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let callers_section = imp_base_handle
+        .split("<all_caller_files")
+        .nth(1)
+        .and_then(|s| s.split("</all_caller_files>").next())
+        .unwrap_or("");
+    assert!(
+        imp_base_handle.contains("prod_hop1=\"1\"")
+            && callers_section.contains("_send_single_request")
+            && !callers_section.contains("httpx/_transports/default.py"),
+        "Expected `self._pool.handle_request` (httpcore.ConnectionPool) NOT to link to `BaseTransport::handle_request`:\n{}",
+        imp_base_handle
+    );
+
+    // F: Polymorphic subclass overrides (`MockTransport::handle_request`, `WSGITransport::handle_request`)
+    //    MUST receive `Client::_send_single_request` as a caller!
+    let imp_mock = ripgraph::run_impact(
+        tmp.path(),
+        "MockTransport::handle_request",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_mock.contains("_send_single_request"),
+        "Expected polymorphic base call to propagate to `MockTransport::handle_request`:\n{}",
+        imp_mock
+    );
+    let imp_wsgi = ripgraph::run_impact(
+        tmp.path(),
+        "WSGITransport::handle_request",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_wsgi.contains("_send_single_request"),
+        "Expected polymorphic base call to propagate to `WSGITransport::handle_request`:\n{}",
+        imp_wsgi
+    );
+    let imp_asgi = ripgraph::run_impact(
+        tmp.path(),
+        "ASGITransport::handle_async_request",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_asgi.contains("_send_single_request"),
+        "Expected async polymorphic base call (`transport = self._transport_for_url(...)`) to propagate to `ASGITransport::handle_async_request`:\n{}",
+        imp_asgi
+    );
+
+    // Query ranking: `"digest auth"` must rank `DigestAuth` class above nested helper `digest`!
+    let q_digest = ripgraph::run_query(
+        tmp.path(),
+        "digest auth",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let pos_class = q_digest.find("name=\"DigestAuth\"").unwrap_or(usize::MAX);
+    let pos_nested = q_digest
+        .find("name=\"DigestAuth::_build_auth_header::digest\"")
+        .unwrap_or(usize::MAX);
+    assert!(
+        pos_class < pos_nested,
+        "Expected `DigestAuth` to rank ahead of nested helper `digest` for `digest auth`:\n{}",
+        q_digest
+    );
+
+    // G: `dead` excludes dunders (`__lt__`, `__new__`), stdlib adapter hooks (`add_unredirected_header`),
+    //    and nested functions are `kind="function"` (not `method`) and `exported="false"`!
+    let dead_xml = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        dead_xml.contains("truly_dead_python_helper")
+            && !dead_xml.contains("__lt__")
+            && !dead_xml.contains("__new__")
+            && !dead_xml.contains("add_unredirected_header")
+            && !dead_xml.contains("Response::request (setter)")
+            && dead_xml.contains("BaseClient::timeout (setter)"),
+        "Expected `dead` to report real unused helper, distinguish `(setter)`, exclude prod-called `Response::request` setter, and skip Python dunders/urllib hooks:\n{}",
+        dead_xml
+    );
+
+    let find_send = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: None,
+            path_prefix: Some("httpx/_transports/asgi.py"),
+            name_contains: Some("send"),
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 50,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_send.contains("ASGITransport::handle_async_request::send")
+            && !find_send.contains("kind=\"method\" name=\"ASGITransport::handle_async_request::send\""),
+        "Expected nested `send` to be `kind=\"function\"`, not `method`:\n{}",
+        find_send
+    );
+    // Verify nested function `exported=false` directly via GraphStore
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let all_syms = store.all_symbols().unwrap();
+    let nested_send = all_syms
+        .iter()
+        .find(|s| s.qualified_name == "ASGITransport::handle_async_request::send")
+        .expect("nested send symbol must exist");
+    assert_eq!(nested_send.kind, ripgraph::model::SymbolKind::Function);
+    assert!(!nested_send.exported, "nested Python function must have exported=false");
+
+    // Verify `impact file:line` targets a `@<name>.setter` directly by line number
+    let req_setter = all_syms
+        .iter()
+        .find(|s| s.qualified_name == "Response::request" && s.signature.starts_with("@setter "))
+        .expect("Response::request setter must exist");
+    let imp_setter_by_line = ripgraph::run_impact(
+        tmp.path(),
+        &format!("httpx/_models.py:{}", req_setter.start_line),
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_setter_by_line.contains("@request.setter")
+            && imp_setter_by_line.contains("_send_single_request"),
+        "Expected `impact file:line` to target `@request.setter` directly and show its caller:\n{}",
+        imp_setter_by_line
+    );
+
+    // H: Markdown code-fence `# Using the top-level API:` must NOT become a Heading symbol!
+    assert!(
+        !all_syms
+            .iter()
+            .any(|s| s.name.contains("Using the top-level API")),
+        "Markdown comment inside ```python code fence must NOT be parsed as a Heading symbol!"
+    );
+    assert!(
+        all_syms.iter().any(|s| s.name == "Timeouts" && s.kind == ripgraph::model::SymbolKind::Heading)
+            && all_syms.iter().any(|s| s.name == "Fine-grained configuration" && s.kind == ripgraph::model::SymbolKind::Heading),
+        "Real Markdown headings outside code fences must still be indexed"
+    );
+}
+
+#[test]
+fn v0123_python_pydantic_field_review_type_checking_getattr_overloads_overrides_decorators_getattr_dead_and_exact_query() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Package barrel exporting via BOTH `if TYPE_CHECKING:` AND `_dynamic_imports` + `__getattr__`
+    write_test_file(
+        &tmp,
+        "pydantic/__init__.py",
+        r#"import typing
+
+if typing.TYPE_CHECKING:
+    from .main import BaseModel, create_model
+    from .root_model import RootModel
+    from .decorators import plain_deco
+
+_dynamic_imports: 'dict[str, tuple[str, str]]' = {
+    'BaseModel': (__spec__.parent, '.main'),
+    'create_model': (__spec__.parent, '.main'),
+    'RootModel': (__spec__.parent, '.root_model'),
+    'plain_deco': (__spec__.parent, '.decorators'),
+}
+
+def __getattr__(attr_name: str):
+    return None
+"#,
+    );
+
+    // Pure PEP 562 `__getattr__` package WITHOUT any `if TYPE_CHECKING:` block (Finding 5 repro)
+    write_test_file(
+        &tmp,
+        "lazy/__init__.py",
+        r#"_LAZY_EXPORTS = {
+    'make': '.impl',
+    'LazyBase': '.impl',
+}
+
+def __getattr__(name: str):
+    return None
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "lazy/impl.py",
+        r#"class LazyBase:
+    pass
+
+def make(x: int) -> int:
+    return x + 1
+"#,
+    );
+
+    // 2. `pydantic/main.py`: `BaseModel` + `@overload` stubs for `create_model` (Finding 2)
+    write_test_file(
+        &tmp,
+        "pydantic/main.py",
+        r#"from typing import Any, overload
+
+class BaseModel:
+    @classmethod
+    def model_validate(cls, obj: Any) -> "BaseModel":
+        return cls()
+
+    def model_dump(self) -> dict[str, Any]:
+        return {}
+
+@overload
+def create_model(model_name: str) -> type[BaseModel]: ...
+
+@overload
+def create_model(model_name: str, *, base: type[BaseModel]) -> type[BaseModel]: ...
+
+def create_model(model_name: str, *, base: type[BaseModel] = BaseModel) -> type[BaseModel]:
+    return base
+"#,
+    );
+
+    // 3. `pydantic/root_model.py`: `RootModel(BaseModel)` overriding `model_dump` (Finding 3)
+    //    plus an `if TYPE_CHECKING:` typing-only stub (searchable via `find`, ignored by calls & `dead`).
+    write_test_file(
+        &tmp,
+        "pydantic/root_model.py",
+        r#"import typing
+from .main import BaseModel
+
+class RootModel(BaseModel):
+    def model_dump(self) -> dict:
+        return {"root": True}
+
+    if typing.TYPE_CHECKING:
+        def model_dump_stub(self) -> dict: ...
+"#,
+    );
+
+    // 4. `pydantic/decorators.py`: bare decorators `@plain_deco` and `@deco.wrapper` (Finding 4)
+    write_test_file(
+        &tmp,
+        "pydantic/decorators.py",
+        r#"def plain_deco(fn):
+    return fn
+
+def wrapper(fn):
+    return fn
+"#,
+    );
+
+    // 5. `pydantic/json_schema.py`: multi-line + nested-quote dynamic `getattr(self, ...)` dispatch (Finding 6)
+    write_test_file(
+        &tmp,
+        "pydantic/json_schema.py",
+        r#"class GenerateJsonSchema:
+    def generate_inner(self, schema: dict) -> dict:
+        handler = getattr(
+            self,
+            f"{schema['type']}_schema",
+        )
+        return handler()
+
+    def str_schema(self) -> dict:
+        return {"type": "string"}
+
+    def int_schema(self) -> dict:
+        return {"type": "integer"}
+
+    def genuinely_dead_helper(self) -> None:
+        pass
+"#,
+    );
+
+    // Round 2 Repro A (`other/models.py`): `import lazy` + local `class Base` + `class Thing(Base)`
+    // Bare `Base` MUST link to local `other/models.py:Base`, NEVER `lazy/impl.py:Base`!
+    write_test_file(
+        &tmp,
+        "lazy/main.py",
+        r#"class Base:
+    def dump(self) -> str:
+        return "lazy-base"
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "tc/base.py",
+        r#"class Model:
+    def dump(self) -> str:
+        return "unrelated-tc-model"
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "other/models.py",
+        r#"import lazy
+
+class Base:
+    pass
+
+class Thing(Base):
+    pass
+"#,
+    );
+    // Round 2 Repro B (`use_lazy.py`): defines `class Model(Base)`, calls `m = Model(); m.dump()`
+    // MUST link to `lazy/main.py:Base.dump`, NEVER to `tc/base.py:Model.dump`!
+    write_test_file(
+        &tmp,
+        "use_lazy.py",
+        r#"from lazy.main import Base
+
+class Model(Base):
+    pass
+
+def run_use_lazy():
+    m = Model()
+    return m.dump()
+"#,
+    );
+    // Round 2 Repro C: `tests/test_root.py` defines `class Model(RootModel)` while `tests/test_main.py`
+    // defines `class Model(BaseModel)` with `self.model_dump()` — they MUST NOT cross-wire!
+    write_test_file(
+        &tmp,
+        "tests/test_root.py",
+        r#"from pydantic import RootModel
+
+def test_root():
+    class Model(RootModel):
+        pass
+    r = Model()
+    r.model_dump()
+"#,
+    );
+
+    // 6. Competing Rust crate (`pydantic-core`) with `ModelValidator::validate` (Finding 7)
+    write_test_file(
+        &tmp,
+        "pydantic-core/src/validators/model.rs",
+        r#"pub struct ModelValidator;
+impl ModelValidator {
+    /// Validate a model payload using model validate logic for model validation.
+    pub fn validate(&self) -> bool {
+        let model = true;
+        model
+    }
+}
+"#,
+    );
+
+    // 7. Competing vendored `BaseModel` copies in tests/benchmarks/corpus (Finding 1)
+    for idx in 1..=4 {
+        write_test_file(
+            &tmp,
+            &format!("tests/benchmarks/corpus/sdk_{}/models.py", idx),
+            "class BaseModel:\n    def model_dump(self):\n        return {}\n",
+        );
+    }
+
+    // 8. Production consumer using bare decorators, lazy package namespace calls & inheritance
+    write_test_file(
+        &tmp,
+        "app/usage.py",
+        r#"import lazy
+import pydantic
+from pydantic import BaseModel, create_model, plain_deco
+from pydantic import decorators as deco
+
+class UserModel(pydantic.BaseModel):
+    pass
+
+class LazyChild(lazy.LazyBase):
+    pass
+
+@plain_deco
+def decorated_one():
+    return lazy.make(1)
+
+@deco.wrapper
+def decorated_two():
+    return create_model("Dyn")
+
+def run_direct():
+    u = UserModel()
+    return u.model_dump()
+"#,
+    );
+
+    // 9. Tests with multiple nested `class Model(BaseModel)` inside separate test functions (Finding 1 & 3)
+    write_test_file(
+        &tmp,
+        "tests/test_main.py",
+        r#"from pydantic import BaseModel, create_model
+
+def test_one():
+    class Model(BaseModel):
+        pass
+    m = Model()
+    m.model_dump()
+    create_model("M1")
+
+def test_two():
+    class Model(BaseModel):
+        pass
+    m = Model()
+    m.model_dump()
+    create_model("M2")
+
+def test_generics():
+    class InnerModel(BaseModel):
+        pass
+    ConcreteInner = InnerModel[int, float]
+    ConcreteInner().model_dump()
+    InnerModel[list[int]]().model_dump()
+
+def test_annotated_and_bound_typevar():
+    from typing import Annotated, TypeVar
+    class ErrorDetails(BaseModel):
+        pass
+    ErrorDataT = TypeVar('ErrorDataT', bound=ErrorDetails)
+    class SampleError:
+        details: ErrorDataT
+    class LocalModel(BaseModel):
+        pass
+    AnnotatedModel = Annotated[LocalModel, "meta"]
+    AnnotatedModel(one=1).model_dump()
+    err = SampleError()
+    err.details.model_dump()
+"#,
+    );
+
+    // Finding 1 & 5: `BaseModel` impact links `UserModel(pydantic.BaseModel)` AND both nested `Model(BaseModel)` tests,
+    // without creating fake `cycles`!
+    let imp_bm = ripgraph::run_impact(
+        tmp.path(),
+        "pydantic/main.py:BaseModel",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_bm.contains("app/usage.py")
+            && imp_bm.contains("tests/test_main.py")
+            && imp_bm.contains("test_one::Model")
+            && imp_bm.contains("test_two::Model"),
+        "Expected `BaseModel` impact to link `pydantic.BaseModel` and both nested test subclasses:\n{}",
+        imp_bm
+    );
+    let cyc = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(
+        cyc.contains("count=\"0\""),
+        "Expected zero file cycles despite `if TYPE_CHECKING:` and `_dynamic_imports`:\n{}",
+        cyc
+    );
+
+    // Finding 5: Pure `__getattr__` package (`lazy.make(...)` and `class LazyChild(lazy.LazyBase)`)
+    let imp_lazy_make = ripgraph::run_impact(
+        tmp.path(),
+        "lazy/impl.py:make",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_lazy_make.contains("app/usage.py"),
+        "Expected `lazy.make(...)` via PEP 562 `__getattr__` table to resolve:\n{}",
+        imp_lazy_make
+    );
+    let imp_lazy_base = ripgraph::run_impact(
+        tmp.path(),
+        "lazy/impl.py:LazyBase",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_lazy_base.contains("app/usage.py") && imp_lazy_base.contains("LazyChild"),
+        "Expected `class LazyChild(lazy.LazyBase)` via PEP 562 `__getattr__` table to resolve:\n{}",
+        imp_lazy_base
+    );
+
+    // Finding 2: `@overload` stubs must NOT duplicate `create_model` or block its calls!
+    let imp_create = ripgraph::run_impact(
+        tmp.path(),
+        "pydantic/main.py:create_model",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_create.contains("app/usage.py")
+            && imp_create.contains("tests/test_main.py")
+            && imp_create.contains("prod_hop1=\"1\""),
+        "Expected `create_model` (with 2 `@overload` stubs) to resolve all prod and test calls:\n{}",
+        imp_create
+    );
+
+    // Finding 3 + Round 2 Repro C: `UserModel(BaseModel).model_dump()` and `test_main.py`'s `Model(BaseModel).model_dump()`
+    // must link to `BaseModel::model_dump`, NOT sibling `RootModel::model_dump` (which should ONLY get `test_root.py`)!
+    let imp_root_dump = ripgraph::run_impact(
+        tmp.path(),
+        "RootModel::model_dump",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_root_dump.contains("prod_hop1=\"0\"")
+            && imp_root_dump.contains("tests/test_root.py")
+            && !imp_root_dump.contains("tests/test_main.py")
+            && !imp_root_dump.contains("app/usage.py"),
+        "Expected `RootModel::model_dump` to ONLY get `test_root.py` (never `test_main.py` or `app/usage.py`):\n{}",
+        imp_root_dump
+    );
+
+    // Round 2 Repro A: `other/models.py` local `Base` MUST get `Thing(Base)`, NOT `lazy`!
+    let imp_local_base = ripgraph::run_impact(
+        tmp.path(),
+        "other/models.py:Base",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_local_base.contains("other/models.py") && imp_local_base.contains("Thing"),
+        "Expected `class Thing(Base)` in `other/models.py` to inherit from same-file `Base`:\n{}",
+        imp_local_base
+    );
+
+    // Round 2 Repro B: `use_lazy.py` `class Model(Base); m = Model(); m.dump()` MUST link to
+    // `lazy/main.py:Base::dump` and NEVER to `tc/base.py:Model::dump`!
+    let imp_tc_dump = ripgraph::run_impact(
+        tmp.path(),
+        "tc/base.py:Model::dump",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !imp_tc_dump.contains("use_lazy.py"),
+        "Expected `use_lazy.py` `Model(Base).dump()` NOT to link to unrelated `tc/base.py:Model::dump`:\n{}",
+        imp_tc_dump
+    );
+    let imp_lazy_dump = ripgraph::run_impact(
+        tmp.path(),
+        "lazy/main.py:Base::dump",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_lazy_dump.contains("use_lazy.py"),
+        "Expected `use_lazy.py` `Model(Base).dump()` to link to inherited `lazy/main.py:Base::dump`:\n{}",
+        imp_lazy_dump
+    );
+    let imp_base_dump = ripgraph::run_impact(
+        tmp.path(),
+        "BaseModel::model_dump",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_base_dump.contains("app/usage.py")
+            && imp_base_dump.contains("tests/test_main.py")
+            && imp_base_dump.contains("test_generics")
+            && imp_base_dump.contains("test_annotated_and_bound_typevar"),
+        "Expected `BaseModel::model_dump` to get `UserModel`, `Model`, generic subscript/alias, `Annotated[Model, ...]`, and bounded `TypeVar` callers:\n{}",
+        imp_base_dump
+    );
+
+    // `if TYPE_CHECKING:` method stub is still findable via `find` (not dropped) and skipped in `dead`!
+    let find_tc_stub = ripgraph::run_find(
+        tmp.path(),
+        &ripgraph::graph::FindFilter {
+            kind: None,
+            path_prefix: Some("pydantic/root_model.py"),
+            name_contains: Some("model_dump_stub"),
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests: false,
+            limit: 10,
+        },
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        find_tc_stub.contains("RootModel::model_dump_stub"),
+        "Expected `if TYPE_CHECKING:` method stub to remain searchable via `find`:\n{}",
+        find_tc_stub
+    );
+    let dead_root = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        Some("pydantic/root_model.py"),
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !dead_root.contains("model_dump_stub"),
+        "Expected `if TYPE_CHECKING:` method stub NOT to be flagged by `dead`:\n{}",
+        dead_root
+    );
+
+    // Finding 4: Bare decorators `@plain_deco` and `@deco.wrapper` must count as callers!
+    let imp_plain = ripgraph::run_impact(
+        tmp.path(),
+        "pydantic/decorators.py:plain_deco",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_plain.contains("app/usage.py"),
+        "Expected bare `@plain_deco` decorator to count as a caller:\n{}",
+        imp_plain
+    );
+    let imp_wrapper = ripgraph::run_impact(
+        tmp.path(),
+        "pydantic/decorators.py:wrapper",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_wrapper.contains("app/usage.py"),
+        "Expected dotted `@deco.wrapper` decorator to count as a caller:\n{}",
+        imp_wrapper
+    );
+
+    // Finding 6: `dead` must exclude `*_schema` methods dispatched via `getattr(self, f'{schema_type}_schema')`
+    // while still reporting `genuinely_dead_non_schema`!
+    let dead_xml = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        Some("pydantic/json_schema.py"),
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        dead_xml.contains("genuinely_dead_helper")
+            && !dead_xml.contains("str_schema")
+            && !dead_xml.contains("int_schema"),
+        "Expected `dead` to exclude `getattr(self, f'..._schema')` methods and keep truly dead ones:\n{}",
+        dead_xml
+    );
+
+    // Finding 7: Exact-name queries (`BaseModel.model_validate`, `model_validate`, `model_dump`)
+    // must put Python `BaseModel::model_validate` / `BaseModel::model_dump` FIRST ahead of Rust `validate` / `RootModel`!
+    let q_dotted = ripgraph::run_query(
+        tmp.path(),
+        "BaseModel.model_validate",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let pos_bm_val = q_dotted.find("name=\"BaseModel::model_validate\"").unwrap_or(usize::MAX);
+    let pos_rs_val = q_dotted.find("name=\"ModelValidator::validate\"").unwrap_or(usize::MAX);
+    assert!(
+        pos_bm_val < pos_rs_val,
+        "Expected `BaseModel.model_validate` query to rank `BaseModel::model_validate` ahead of Rust `validate`:\n{}",
+        q_dotted
+    );
+    let q_bare = ripgraph::run_query(
+        tmp.path(),
+        "model_validate",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let pos_bm_val2 = q_bare.find("name=\"BaseModel::model_validate\"").unwrap_or(usize::MAX);
+    let pos_rs_val2 = q_bare.find("name=\"ModelValidator::validate\"").unwrap_or(usize::MAX);
+    assert!(
+        pos_bm_val2 < pos_rs_val2,
+        "Expected `model_validate` query to rank `BaseModel::model_validate` ahead of Rust `validate`:\n{}",
+        q_bare
+    );
+    let q_dump = ripgraph::run_query(
+        tmp.path(),
+        "model_dump",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    let pos_bm_dump = q_dump.find("name=\"BaseModel::model_dump\"").unwrap_or(usize::MAX);
+    let pos_rm_dump = q_dump.find("name=\"RootModel::model_dump\"").unwrap_or(usize::MAX);
+    assert!(
+        pos_bm_dump < pos_rm_dump,
+        "Expected `model_dump` query to rank `BaseModel::model_dump` ahead of `RootModel::model_dump`:\n{}",
+        q_dump
+    );
+}
+
+#[test]
+fn v0123_python_rich_field_review_print_dunder_call_external_test_only_and_typevar_alias() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. `rich/__init__.py` exporting `print` + `rich/console.py` defining `Console.print`
+    write_test_file(
+        &tmp,
+        "rich/__init__.py",
+        r#"from .console import Console
+
+def print(*objects) -> None:
+    console = Console()
+    console.print(*objects)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/console.py",
+        r#"class Console:
+    def print(self, *objects) -> None:
+        pass
+"#,
+    );
+
+    // 2. `rich/highlighter.py` + `rich/json.py` + `rich/layout.py`: `__call__` on instances,
+    //    conditional constructor `JSONHighlighter() if highlight else NullHighlighter()`, and `self.highlighter(title)`!
+    write_test_file(
+        &tmp,
+        "rich/highlighter.py",
+        r#"class Highlighter:
+    def __call__(self, text: str) -> str:
+        return self.highlight(text)
+
+    def highlight(self, text: str) -> str:
+        return text
+
+class JSONHighlighter(Highlighter):
+    def highlight(self, text: str) -> str:
+        return text
+
+class NullHighlighter(Highlighter):
+    pass
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/json.py",
+        r#"from .highlighter import JSONHighlighter, NullHighlighter
+
+def render_json(raw: str, highlight: bool = True) -> str:
+    highlighter = JSONHighlighter() if highlight else NullHighlighter()
+    return highlighter(raw)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/layout.py",
+        r#"from .highlighter import JSONHighlighter
+
+class Layout:
+    def __init__(self) -> None:
+        self.highlighter = JSONHighlighter()
+
+    def render_title(self, title: str) -> str:
+        return self.highlighter(title)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/traceback.py",
+        r#"from .highlighter import JSONHighlighter
+
+class Traceback:
+    def render(self, text: str) -> str:
+        highlighter = JSONHighlighter()
+        def render_stack(s: str) -> str:
+            return highlighter(s)
+        return render_stack(text)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/_inspect.py",
+        r#"from .highlighter import JSONHighlighter
+
+class Inspect:
+    def __init__(self) -> None:
+        self.highlighter = JSONHighlighter()
+
+    def render(self, doc: str) -> str:
+        highlighter = self.highlighter
+        return highlighter(doc)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/pretty.py",
+        r#"from typing import Optional
+from .highlighter import JSONHighlighter
+
+class Pretty:
+    def __init__(self, highlighter: Optional[object] = None) -> None:
+        self.highlighter = highlighter or JSONHighlighter()
+
+    def render(self, val: str) -> str:
+        return self.highlighter(val)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/align.py",
+        r#"from .highlighter import JSONHighlighter
+
+if __name__ == "__main__":
+    top = JSONHighlighter()
+    top("aligned")
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/console_alias.py",
+        r#"from typing import Callable, Optional
+from .highlighter import Highlighter
+
+HighlighterType = Callable[[str], str]
+
+def append_text(s: str) -> str:
+    return s
+
+def render_with_alias(text: str, _highlighter: Optional[HighlighterType] = None) -> str:
+    if _highlighter is not None:
+        out = _highlighter(text)
+        return append_text(_highlighter(str(out)))
+    return text
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/short_cls.py",
+        r#"class H:
+    def __call__(self, x: int) -> int:
+        return x + 1
+
+class Holder:
+    def __init__(self) -> None:
+        self.h = H()
+
+    def run(self) -> int:
+        return self.h(3)
+"#,
+    );
+
+    // 3. External-interface classes (`NullFile(IO[str])`, `FileProxy(io.TextIOBase)`,
+    //    `Headers(MutableMapping)` with both interface `copy` and custom `encoding` setter,
+    //    `HTTPError(Exception)` with custom `request` method), plus `Style.on` and aliased `TypingExtensionsTypeVar`
+    write_test_file(
+        &tmp,
+        "rich/_null_file.py",
+        r#"from typing import IO, MutableMapping
+
+class NullFile(IO[str]):
+    def close(self) -> None:
+        pass
+
+    def flush(self) -> None:
+        pass
+
+class Headers(MutableMapping[str, str]):
+    def copy(self) -> "Headers":
+        return self
+
+    @property
+    def encoding(self) -> str:
+        return "utf-8"
+
+    @encoding.setter
+    def encoding(self, value: str) -> None:
+        self._encoding = value
+
+class HTTPError(Exception):
+    def request(self) -> str:
+        return "req"
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/file_proxy.py",
+        r#"import io
+
+class FileProxy(io.TextIOBase):
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def isatty(self) -> bool:
+        return False
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "rich/style.py",
+        r#"class Style:
+    def on(self) -> "Style":
+        return self
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "tests/test_rich.py",
+        r#"import rich
+from rich.console import Console
+from rich._null_file import NullFile, Headers, HTTPError
+from rich.file_proxy import FileProxy
+from rich.style import Style
+from typing_extensions import TypeVar as TypingExtensionsTypeVar
+
+def test_console_print():
+    c = Console()
+    c.print("hello")
+    rich.print("world")
+    print("builtin noise should NOT link to Console.print or rich.print")
+
+def test_external_io_and_style():
+    nf = NullFile()
+    nf.close()
+    nf.flush()
+    fp = FileProxy()
+    fp.write("hi")
+    fp.isatty()
+    h = Headers()
+    h.copy()
+    h.encoding = "ascii"
+    err = HTTPError()
+    err.request()
+    s = Style()
+    s.on()
+
+def test_aliased_bound_typevar():
+    class BaseDetail:
+        def dump_detail(self) -> str:
+            return "ok"
+    DataT = TypingExtensionsTypeVar("DataT", bound=BaseDetail)
+    class Wrapper:
+        details: DataT
+    w = Wrapper()
+    w.details.dump_detail()
+"#,
+    );
+
+    // Finding 1: `Console.print` gets BOTH prod (`rich/__init__.py`) and test (`tests/test_rich.py`) callers,
+    // and `rich.print` gets `tests/test_rich.py`, while bare builtin `print(...)` does NOT pollute!
+    let imp_con_print = ripgraph::run_impact(
+        tmp.path(),
+        "Console::print",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_con_print.contains("rich/__init__.py")
+            && imp_con_print.contains("tests/test_rich.py")
+            && imp_con_print.contains("prod_hop1=\"1\"")
+            && imp_con_print.contains("test_hop1=\"1\""),
+        "Expected `Console::print` to link `console.print(...)` and `c.print(...)` without builtin noise:\n{}",
+        imp_con_print
+    );
+    let imp_rich_print = ripgraph::run_impact(
+        tmp.path(),
+        "rich/__init__.py:print",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_rich_print.contains("tests/test_rich.py") && imp_rich_print.contains("test_hop1=\"1\""),
+        "Expected `rich.print(...)` to link to `rich/__init__.py:print`:\n{}",
+        imp_rich_print
+    );
+
+    // Finding 2: All callable-instance `__call__` forms resolve (conditional, self.attr, closure,
+    // local copy of self.attr, `or` expression, `if __name__ == "__main__":` top-level var)
+    // AND ambiguous `HighlighterType` alias appears under `<unresolved_same_name>` (`coverage="partial"`)!
+    let imp_dunder_call = ripgraph::run_impact(
+        tmp.path(),
+        "Highlighter::__call__",
+        None,
+        2,
+        4000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_dunder_call.contains("rich/json.py")
+            && imp_dunder_call.contains("rich/layout.py")
+            && imp_dunder_call.contains("rich/traceback.py")
+            && imp_dunder_call.contains("rich/_inspect.py")
+            && imp_dunder_call.contains("rich/pretty.py")
+            && imp_dunder_call.contains("rich/align.py")
+            && imp_dunder_call.contains("coverage=\"partial\"")
+            && imp_dunder_call.contains("rich/console_alias.py")
+            && imp_dunder_call.contains("L11")
+            && imp_dunder_call.contains("L12"),
+        "Expected all 6 callable-instance forms to resolve and BOTH ambiguous HighlighterType alias lines (incl. same-line sibling call) in unresolved:\n{}",
+        imp_dunder_call
+    );
+
+    // One-letter class `H` with `__call__` (`self.h = H(); self.h(3)`) resolves cleanly!
+    let imp_short_h = ripgraph::run_impact(
+        tmp.path(),
+        "H::__call__",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_short_h.contains("rich/short_cls.py") && imp_short_h.contains("Holder::run"),
+        "Expected 1-letter class `H::__call__` to resolve `self.h(3)`:\n{}",
+        imp_short_h
+    );
+
+    // Finding 4 (narrowed): `dead` `test_only` excludes real external interface overrides
+    // (`NullFile::close/flush`, `FileProxy::write/isatty`, `Headers::copy`)
+    // while KEEPING custom methods on external subclasses (`Headers::encoding` setter, `HTTPError::request`, `Style::on`)!
+    let dead_xml = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        dead_xml.contains("Style::on")
+            && dead_xml.contains("Headers::encoding")
+            && dead_xml.contains("HTTPError::request")
+            && !dead_xml.contains("Headers::copy")
+            && !dead_xml.contains("NullFile::close")
+            && !dead_xml.contains("NullFile::flush")
+            && !dead_xml.contains("FileProxy::write")
+            && !dead_xml.contains("FileProxy::isatty"),
+        "Expected narrowed `dead` test_only to skip only base-defined interface overrides and keep custom methods:\n{}",
+        dead_xml
+    );
+
+    // Pydantic leftover: aliased `TypingExtensionsTypeVar(..., bound=BaseDetail)` resolves `w.details.dump_detail()`!
+    let imp_detail = ripgraph::run_impact(
+        tmp.path(),
+        "dump_detail",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_detail.contains("tests/test_rich.py") && imp_detail.contains("test_aliased_bound_typevar"),
+        "Expected aliased `TypingExtensionsTypeVar(..., bound=BaseDetail)` to resolve `w.details.dump_detail()`:\n{}",
+        imp_detail
+    );
+}
+
+#[test]
+fn v0123_python_pyproject_source_roots_and_unresolved_import_guard() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Maturin-style subpackage (`my-core/python/mycore`), initially WITHOUT `pyproject.toml`
+    //    so we can verify that adding `pyproject.toml` triggers edge re-resolution automatically!
+    write_test_file(&tmp, "my-core/python/mycore/__init__.py", "from . import schema\n");
+    write_test_file(
+        &tmp,
+        "my-core/python/mycore/schema.py",
+        r#"def int_schema() -> dict:
+    return {"type": "int"}
+
+def invalid_schema() -> dict:
+    return {"type": "invalid"}
+"#,
+    );
+
+    // 2. Setuptools-style subpackage (`setpkg/pyproject.toml` with `where` and `package-dir`)
+    //    plus `cfgpkg/setup.cfg` (`[options.packages.find] where = py_cfg`) added later
+    write_test_file(
+        &tmp,
+        "setpkg/pyproject.toml",
+        r#"[tool.setuptools.packages.find]
+where = ["py_where"]
+
+[tool.setuptools.package-dir]
+"" = "py_pkgdir"
+"#,
+    );
+    write_test_file(&tmp, "setpkg/py_where/wherepkg/__init__.py", "");
+    write_test_file(
+        &tmp,
+        "setpkg/py_where/wherepkg/ops.py",
+        "def compute_where() -> int:\n    return 1\n",
+    );
+    write_test_file(&tmp, "setpkg/py_pkgdir/dirpkg/__init__.py", "");
+    write_test_file(
+        &tmp,
+        "setpkg/py_pkgdir/dirpkg/ops.py",
+        "def compute_dir() -> int:\n    return 2\n",
+    );
+    write_test_file(&tmp, "cfgpkg/py_cfg/cfgmod/__init__.py", "");
+    write_test_file(
+        &tmp,
+        "cfgpkg/py_cfg/cfgmod/ops.py",
+        "def compute_cfg() -> int:\n    return 3\n",
+    );
+
+    // 3. Unrelated same-named method & function that MUST NOT steal calls from mycore or unknown imports,
+    //    plus `getattr(self, f'{key}_schema')` dispatch on `union_schema` (which ALSO has a direct test call!)
+    write_test_file(
+        &tmp,
+        "flat/json_schema.py",
+        r#"class GenerateJsonSchema:
+    def dispatch(self, key: str) -> dict:
+        fn = getattr(self, f'{key}_schema')
+        return fn()
+
+    def int_schema(self) -> dict:
+        return {}
+
+    def invalid_schema(self) -> dict:
+        return {}
+
+    def union_schema(self) -> dict:
+        return {}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "flat/fschema.py",
+        "def ghost_only_fn() -> int:\n    return 42\n",
+    );
+
+    // 4. Production caller using maturin `mycore`, setuptools `wherepkg`/`dirpkg`/`cfgmod`, and an unresolved external module
+    write_test_file(
+        &tmp,
+        "app/use_schemas.py",
+        r#"from mycore import schema
+from wherepkg import ops as wops
+from dirpkg import ops as dops
+from cfgmod import ops as cops
+from missing_pkg import ghost_mod
+
+def build_all():
+    a = schema.int_schema()
+    b = wops.compute_where()
+    c = dops.compute_dir()
+    e = cops.compute_cfg()
+    d = ghost_mod.ghost_only_fn()
+    return (a, b, c, d, e)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "my-core/tests/test_schema.py",
+        r#"from mycore import schema
+from flat.json_schema import GenerateJsonSchema
+
+def test_invalid():
+    schema.invalid_schema()
+    gen = GenerateJsonSchema()
+    gen.union_schema()
+"#,
+    );
+
+    // Step A: Index BEFORE adding `my-core/pyproject.toml` and `cfgpkg/setup.cfg` ->
+    // `mycore/schema.py:int_schema` must stay honestly unresolved (0 callers, coverage="partial")!
+    let imp_before = ripgraph::run_impact(
+        tmp.path(),
+        "my-core/python/mycore/schema.py:int_schema",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        true,
+    )
+    .unwrap();
+    assert!(
+        imp_before.contains("prod_hop1=\"0\"") && imp_before.contains("coverage=\"partial\""),
+        "Expected `mycore/schema.py:int_schema` to be unresolved before adding `pyproject.toml`:\n{}",
+        imp_before
+    );
+
+    // Step B: Now add `my-core/pyproject.toml` AND `cfgpkg/setup.cfg` WITHOUT deleting `.ripgraph`!
+    // Auto-sync (`auto_sync = true`) / `index_repo(..., false)` must detect the config change and re-resolve edges!
+    write_test_file(
+        &tmp,
+        "my-core/pyproject.toml",
+        r#"[tool.maturin]
+python-source = "python"
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "cfgpkg/setup.cfg",
+        r#"[options.packages.find]
+where = py_cfg
+"#,
+    );
+
+    // `mycore/schema.py:int_schema` now resolves `schema.int_schema()` automatically on next auto-sync!
+    let imp_mycore_int = ripgraph::run_impact(
+        tmp.path(),
+        "my-core/python/mycore/schema.py:int_schema",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        true,
+    )
+    .unwrap();
+    assert!(
+        imp_mycore_int.contains("app/use_schemas.py")
+            && imp_mycore_int.contains("prod_hop1=\"1\""),
+        "Expected adding `pyproject.toml` to auto-re-resolve `schema.int_schema()` without deleting .ripgraph:\n{}",
+        imp_mycore_int
+    );
+    let imp_cfg = ripgraph::run_impact(
+        tmp.path(),
+        "compute_cfg",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_cfg.contains("app/use_schemas.py") && imp_cfg.contains("prod_hop1=\"1\""),
+        "Expected adding `setup.cfg` to auto-re-resolve `cops.compute_cfg()`:\n{}",
+        imp_cfg
+    );
+
+    // `GenerateJsonSchema::int_schema` and `invalid_schema` must NOT receive `mycore`'s calls!
+    let imp_gen_int = ripgraph::run_impact(
+        tmp.path(),
+        "GenerateJsonSchema::int_schema",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_gen_int.contains("prod_hop1=\"0\"")
+            && imp_gen_int.contains("test_hop1=\"0\"")
+            && !imp_gen_int.contains("app/use_schemas.py"),
+        "Expected `GenerateJsonSchema::int_schema` to have 0 callers:\n{}",
+        imp_gen_int
+    );
+
+    // Setuptools `where` and `package-dir` resolve cleanly!
+    let imp_where = ripgraph::run_impact(
+        tmp.path(),
+        "compute_where",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_where.contains("app/use_schemas.py") && imp_where.contains("prod_hop1=\"1\""),
+        "Expected setuptools `where` to resolve `wops.compute_where()`:\n{}",
+        imp_where
+    );
+    let imp_dir = ripgraph::run_impact(
+        tmp.path(),
+        "compute_dir",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_dir.contains("app/use_schemas.py") && imp_dir.contains("prod_hop1=\"1\""),
+        "Expected setuptools `package-dir` to resolve `dops.compute_dir()`:\n{}",
+        imp_dir
+    );
+
+    // Unresolved Python import `from missing_pkg import ghost_mod; ghost_mod.ghost_only_fn()`
+    // MUST NOT falsely link to `flat/fschema.py:ghost_only_fn` and must stay unresolved (`partial`)!
+    let imp_ghost = ripgraph::run_impact(
+        tmp.path(),
+        "flat/fschema.py:ghost_only_fn",
+        None,
+        2,
+        3000,
+        0,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_ghost.contains("prod_hop1=\"0\"")
+            && imp_ghost.contains("coverage=\"partial\"")
+            && imp_ghost.contains("app/use_schemas.py"),
+        "Expected unresolved external module call `ghost_mod.ghost_only_fn()` to stay unresolved instead of hijacking `flat/fschema.py:ghost_only_fn`:\n{}",
+        imp_ghost
+    );
+
+    // Dynamic `getattr(self, f'{key}_schema')` dispatch rule must ALSO exclude `union_schema`
+    // from `dead` `test_only` even when `union_schema` has a direct test call (`gen.union_schema()`)!
+    let dead_xml = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        Some("flat/"),
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !dead_xml.contains("union_schema")
+            && !dead_xml.contains("int_schema")
+            && !dead_xml.contains("invalid_schema"),
+        "Expected dynamic `getattr(self, f'{{key}}_schema')` dispatch to keep `union_schema` off `dead` unused AND test_only:\n{}",
+        dead_xml
+    );
+}

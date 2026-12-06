@@ -8,6 +8,15 @@ use std::path::Path;
 const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "new",
     "default",
+    "get",
+    "set",
+    "print",
+    "log",
+    "info",
+    "warn",
+    "error",
+    "debug",
+    "format",
     "clone",
     "from",
     "into",
@@ -923,6 +932,440 @@ fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph {
     }
 }
 
+/// Compute a fast deterministic BLAKE3 fingerprint of packaging/import configuration files
+/// (`pyproject.toml`, `setup.cfg`, `tsconfig.json`, `Cargo.toml`, `go.mod`) at the repo root,
+/// 1-level non-test subdirectories, and standard monorepo folders (`crates/*`, `packages/*`,
+/// `libs/*`, `apps/*`, `modules/*`, `python/*`). When any of these files is added, edited, or
+/// removed, `index`/`sync`/auto-sync re-resolves edges without requiring a manual `.ripgraph` wipe.
+pub fn config_fingerprint(repo_root: &Path) -> String {
+    let skip_dir = |name: &str| {
+        matches!(
+            name,
+            "target"
+                | ".git"
+                | ".ripgraph"
+                | ".venv"
+                | "venv"
+                | "node_modules"
+                | "tests"
+                | "test"
+                | "docs"
+                | "build"
+                | "dist"
+                | "__pycache__"
+        ) || name.starts_with('.')
+    };
+
+    let mut candidate_dirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+    candidate_dirs.push((repo_root.to_path_buf(), String::new()));
+
+    if let Ok(entries) = fs::read_dir(repo_root) {
+        let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
+                    if !skip_dir(&fname) {
+                        subdirs.push((p, fname));
+                    }
+                }
+            }
+        }
+        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+        candidate_dirs.extend(subdirs);
+    }
+
+    for parent in ["crates", "packages", "libs", "apps", "modules", "python"] {
+        let dir_path = repo_root.join(parent);
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
+                    if !skip_dir(&fname) {
+                        let rel = format!("{}/{}", parent, fname);
+                        subdirs.push((p, rel));
+                    }
+                }
+            }
+        }
+        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+        candidate_dirs.extend(subdirs);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    let cfg_names = ["pyproject.toml", "setup.cfg", "tsconfig.json", "Cargo.toml", "go.mod"];
+    for (dir_path, rel_prefix) in candidate_dirs {
+        for cname in cfg_names {
+            let p = dir_path.join(cname);
+            if let Ok(bytes) = fs::read(&p) {
+                if !rel_prefix.is_empty() {
+                    hasher.update(rel_prefix.as_bytes());
+                    hasher.update(b"/");
+                }
+                hasher.update(cname.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&bytes);
+                hasher.update(b"\0");
+            }
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Discover Python package source roots from `pyproject.toml` and `setup.cfg` (root, 1-level non-test subdirs,
+/// and standard monorepo folders `crates/*`, `packages/*`, `libs/*`, `apps/*`, `modules/*`, `python/*`)
+/// plus baseline `"src"` and `"python"` roots.
+/// Supports:
+/// - maturin: `[tool.maturin] python-source = "python"`
+/// - setuptools: `[tool.setuptools.packages.find] where = ["src", "python"]`
+/// - setuptools: `[tool.setuptools] package-dir = {"" = "python"}` and `[tool.setuptools.package-dir]`
+/// - setup.cfg: `[options] package_dir = = python` and `[options.packages.find] where = python`
+/// - poetry: `[[tool.poetry.packages]] from = "src"`
+/// - hatch: `[tool.hatch.build.targets.wheel] packages = ["src/pkg"]`
+fn load_python_source_roots(repo_root: &Path) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut push_root = |r: String| {
+        let clean = r
+            .replace('\\', "/")
+            .trim()
+            .trim_start_matches("./")
+            .trim_matches('/')
+            .to_string();
+        if !clean.is_empty() && clean != "." && !roots.contains(&clean) {
+            roots.push(clean);
+        }
+    };
+
+    fn strip_toml_comment(line: &str) -> &str {
+        let mut in_squote = false;
+        let mut in_dquote = false;
+        let bytes = line.as_bytes();
+        for i in 0..bytes.len() {
+            match bytes[i] {
+                b'\'' if !in_dquote => in_squote = !in_squote,
+                b'"' if !in_squote && (i == 0 || bytes[i - 1] != b'\\') => in_dquote = !in_dquote,
+                b'#' if !in_squote && !in_dquote => return &line[..i],
+                _ => {}
+            }
+        }
+        line
+    }
+
+    let extract_quoted = |s: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '"' || chars[i] == '\'' {
+                let q = chars[i];
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != q {
+                    if q == '"' && chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(chars[start..i].iter().collect());
+                if i < chars.len() {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    };
+
+    let join_rel = |prefix: &str, sub: &str| -> String {
+        let s = sub
+            .replace('\\', "/")
+            .trim()
+            .trim_start_matches("./")
+            .trim_matches('/')
+            .to_string();
+        if prefix.is_empty() {
+            s
+        } else if s.is_empty() || s == "." {
+            prefix.to_string()
+        } else {
+            format!("{}/{}", prefix, s)
+        }
+    };
+
+    let mut candidate_dirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+    candidate_dirs.push((repo_root.to_path_buf(), String::new()));
+
+    let skip_dir = |name: &str| {
+        matches!(
+            name,
+            "target"
+                | ".git"
+                | ".ripgraph"
+                | ".venv"
+                | "venv"
+                | "node_modules"
+                | "tests"
+                | "test"
+                | "docs"
+                | "build"
+                | "dist"
+                | "__pycache__"
+        ) || name.starts_with('.')
+    };
+
+    if let Ok(entries) = fs::read_dir(repo_root) {
+        let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
+                    if !skip_dir(&fname) {
+                        subdirs.push((p, fname));
+                    }
+                }
+            }
+        }
+        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+        candidate_dirs.extend(subdirs);
+    }
+
+    for parent in ["crates", "packages", "libs", "apps", "modules", "python"] {
+        let dir_path = repo_root.join(parent);
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
+                    if !skip_dir(&fname) {
+                        let rel = format!("{}/{}", parent, fname);
+                        subdirs.push((p, rel));
+                    }
+                }
+            }
+        }
+        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+        candidate_dirs.extend(subdirs);
+    }
+
+    for (dir_path, rel_prefix) in candidate_dirs {
+        let mut found_explicit = false;
+        let mut has_py_cfg = false;
+
+        let handle_pkg_dir_pair = |k: &str, v: &str, rel_prefix: &str| -> Option<String> {
+            let clean_k = k.trim();
+            let clean_v = v.replace('\\', "/").trim().trim_matches('/').to_string();
+            if clean_k.is_empty() {
+                Some(join_rel(rel_prefix, &clean_v))
+            } else {
+                let suffix = format!("/{}", clean_k);
+                if let Some(parent_v) = clean_v.strip_suffix(&suffix) {
+                    Some(join_rel(rel_prefix, parent_v))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let pyproject = dir_path.join("pyproject.toml");
+        if let Ok(raw) = fs::read_to_string(&pyproject) {
+            has_py_cfg = true;
+            let mut section = String::new();
+            let mut in_where_array = false;
+            let mut in_hatch_packages = false;
+
+            for line in raw.lines() {
+                let t = strip_toml_comment(line).trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.starts_with('[') && !in_where_array && !in_hatch_packages {
+                    section = t
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .trim()
+                        .to_string();
+                    continue;
+                }
+
+                if in_where_array {
+                    for q in extract_quoted(t) {
+                        push_root(join_rel(&rel_prefix, &q));
+                        found_explicit = true;
+                    }
+                    if t.contains(']') {
+                        in_where_array = false;
+                    }
+                    continue;
+                }
+                if in_hatch_packages {
+                    for q in extract_quoted(t) {
+                        let norm = q.replace('\\', "/").trim().trim_matches('/').to_string();
+                        if let Some((parent_v, _)) = norm.rsplit_once('/') {
+                            push_root(join_rel(&rel_prefix, parent_v));
+                            found_explicit = true;
+                        }
+                    }
+                    if t.contains(']') {
+                        in_hatch_packages = false;
+                    }
+                    continue;
+                }
+
+                let Some((raw_k, raw_v)) = t.split_once('=') else {
+                    continue;
+                };
+                let key = raw_k.trim().trim_matches('"').trim_matches('\'');
+                let val = raw_v.trim();
+
+                match section.as_str() {
+                    "tool.maturin" => {
+                        if matches!(key, "python-source" | "python_source") {
+                            if let Some(q) = extract_quoted(val).into_iter().next() {
+                                push_root(join_rel(&rel_prefix, &q));
+                                found_explicit = true;
+                            }
+                        }
+                    }
+                    "tool.setuptools.packages.find" => {
+                        if key == "where" {
+                            for q in extract_quoted(val) {
+                                push_root(join_rel(&rel_prefix, &q));
+                                found_explicit = true;
+                            }
+                            if val.contains('[') && !val.contains(']') {
+                                in_where_array = true;
+                            }
+                        }
+                    }
+                    "tool.setuptools.package-dir" | "tool.setuptools.package_dir" => {
+                        if let Some(q) = extract_quoted(val).into_iter().next() {
+                            if let Some(r) = handle_pkg_dir_pair(key, &q, &rel_prefix) {
+                                push_root(r);
+                                found_explicit = true;
+                            }
+                        }
+                    }
+                    "tool.setuptools" => {
+                        if matches!(key, "package-dir" | "package_dir") {
+                            let inner = val.trim_start_matches('{').trim_end_matches('}');
+                            for pair in inner.split(',') {
+                                if let Some((pk, pv)) = pair.split_once('=') {
+                                    let pk_c = pk.trim().trim_matches('"').trim_matches('\'');
+                                    if let Some(pv_c) = extract_quoted(pv).into_iter().next() {
+                                        if let Some(r) = handle_pkg_dir_pair(pk_c, &pv_c, &rel_prefix) {
+                                            push_root(r);
+                                            found_explicit = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "tool.poetry.packages" => {
+                        if key == "from" {
+                            if let Some(q) = extract_quoted(val).into_iter().next() {
+                                push_root(join_rel(&rel_prefix, &q));
+                                found_explicit = true;
+                            }
+                        }
+                    }
+                    "tool.hatch.build.targets.wheel" => {
+                        if key == "packages" {
+                            for q in extract_quoted(val) {
+                                let norm = q.replace('\\', "/").trim().trim_matches('/').to_string();
+                                if let Some((parent_v, _)) = norm.rsplit_once('/') {
+                                    push_root(join_rel(&rel_prefix, parent_v));
+                                    found_explicit = true;
+                                }
+                            }
+                            if val.contains('[') && !val.contains(']') {
+                                in_hatch_packages = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Also parse setuptools `setup.cfg` (`[options] package_dir = = python`, `[options.packages.find] where = python`)
+        let setup_cfg = dir_path.join("setup.cfg");
+        if let Ok(raw) = fs::read_to_string(&setup_cfg) {
+            has_py_cfg = true;
+            let mut section = String::new();
+            let mut in_pkg_dir_block = false;
+            for line in raw.lines() {
+                let is_indented = line.starts_with(' ') || line.starts_with('\t');
+                let t = strip_toml_comment(line).trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.starts_with('[') && t.ends_with(']') {
+                    section = t[1..t.len() - 1].trim().to_string();
+                    in_pkg_dir_block = false;
+                    continue;
+                }
+                if in_pkg_dir_block && is_indented {
+                    if let Some((pk, pv)) = t.split_once('=') {
+                        if let Some(r) = handle_pkg_dir_pair(pk.trim(), pv.trim(), &rel_prefix) {
+                            push_root(r);
+                            found_explicit = true;
+                        }
+                    }
+                    continue;
+                }
+                in_pkg_dir_block = false;
+                let Some((raw_k, raw_v)) = t.split_once('=') else {
+                    continue;
+                };
+                let key = raw_k.trim();
+                let val = raw_v.trim();
+                match section.as_str() {
+                    "options" if key == "package_dir" => {
+                        if val.is_empty() {
+                            in_pkg_dir_block = true;
+                        } else if let Some((pk, pv)) = val.split_once('=') {
+                            if let Some(r) = handle_pkg_dir_pair(pk.trim(), pv.trim(), &rel_prefix) {
+                                push_root(r);
+                                found_explicit = true;
+                            }
+                        }
+                    }
+                    "options.packages.find" if key == "where" => {
+                        for part in val.split([',', ' ']).filter(|s| !s.is_empty()) {
+                            push_root(join_rel(&rel_prefix, part));
+                            found_explicit = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if has_py_cfg && !rel_prefix.is_empty() {
+            if dir_path.join("src").is_dir() {
+                push_root(format!("{}/src", rel_prefix));
+            }
+            if !found_explicit {
+                push_root(rel_prefix);
+            }
+        }
+    }
+
+    push_root("src".to_string());
+    push_root("python".to_string());
+    roots
+}
+
 fn resolve_module_to_file(
     src_file: &FileRecord,
     raw_module: &str,
@@ -930,6 +1373,7 @@ fn resolve_module_to_file(
     stem_to_ids: &HashMap<String, Vec<i64>>,
     tsconfig: &TsConfigPaths,
     rust_crates: &HashMap<String, String>,
+    py_roots: &[String],
 ) -> Option<i64> {
     let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
     if raw.is_empty() {
@@ -1153,14 +1597,22 @@ fn resolve_module_to_file(
             if let Some(id) = try_match_file(&as_path, path_to_id) {
                 return Some(id);
             }
-            // Try with src/ prefix or suffix matching
-            if let Some(id) = try_match_file(&format!("src/{}", as_path), path_to_id) {
-                return Some(id);
+            // Try configured Python source roots (`pyproject.toml` `python-source`, `where`, `package-dir`, `src/`, `python/`)
+            for root in py_roots {
+                if let Some(id) = try_match_file(&format!("{}/{}", root, as_path), path_to_id) {
+                    return Some(id);
+                }
             }
             // Try dropping last segment (in case it's a symbol)
             if let Some(idx) = as_path.rfind('/') {
-                if let Some(id) = try_match_file(&as_path[..idx], path_to_id) {
+                let parent_mod = &as_path[..idx];
+                if let Some(id) = try_match_file(parent_mod, path_to_id) {
                     return Some(id);
+                }
+                for root in py_roots {
+                    if let Some(id) = try_match_file(&format!("{}/{}", root, parent_mod), path_to_id) {
+                        return Some(id);
+                    }
                 }
             }
             None
@@ -1197,11 +1649,34 @@ pub fn resolve_all_edges(
     let raw_literals = store.raw_literals()?;
     let raw_supertypes = store.raw_supertypes()?;
 
+    let known_class_names: HashSet<&str> = symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface | SymbolKind::Trait
+            )
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+
     // Index struct/class field types: `(owner_type, field_name) -> field_type` and `field_name -> Vec<(file_id, field_type)>`
+    // Prefer concrete known classes over non-class type aliases (e.g. `ReprHighlighter` over `HighlighterType`).
     let mut field_type_by_owner: HashMap<(String, String), String> = HashMap::new();
     let mut field_types_by_name: HashMap<String, Vec<(i64, String)>> = HashMap::new();
     for (fid, owner, fname, fty) in &raw_field_types {
-        field_type_by_owner.insert((owner.clone(), fname.clone()), fty.clone());
+        let key = (owner.clone(), fname.clone());
+        let should_insert = match field_type_by_owner.get(&key) {
+            Some(prev) => {
+                let prev_is_cls = known_class_names.contains(prev.as_str());
+                let new_is_cls = known_class_names.contains(fty.as_str());
+                !prev_is_cls || new_is_cls
+            }
+            None => true,
+        };
+        if should_insert {
+            field_type_by_owner.insert(key, fty.clone());
+        }
         field_types_by_name
             .entry(fname.clone())
             .or_default()
@@ -1212,6 +1687,7 @@ pub fn resolve_all_edges(
     let go_module_path = load_go_module_path(repo_root);
     let rust_ws = load_rust_workspace_graph(repo_root);
     let rust_crates = &rust_ws.crates;
+    let py_roots = load_python_source_roots(repo_root);
     let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
 
     let mut file_by_id: HashMap<i64, &FileRecord> = HashMap::new();
@@ -1249,7 +1725,21 @@ pub fn resolve_all_edges(
 
     for s in &symbols {
         syms_by_file.entry(s.file_id).or_default().push(s);
-        sym_by_file_qname.insert((s.file_id, s.qualified_name.clone()), s);
+        // Keep `if TYPE_CHECKING:` method/function stubs searchable in SQLite (`find`/`slice`),
+        // but never link runtime calls, overrides, or properties to them.
+        if s.signature.starts_with("@type_checking ") {
+            continue;
+        }
+        // Never let a Python `@<name>.setter` overwrite its `@property` getter in `sym_by_file_qname`
+        let qkey = (s.file_id, s.qualified_name.clone());
+        let skip_overwrite = s.signature.starts_with("@setter ")
+            && sym_by_file_qname
+                .get(&qkey)
+                .map(|prev| prev.signature.starts_with("@property "))
+                .unwrap_or(false);
+        if !skip_overwrite {
+            sym_by_file_qname.insert(qkey, s);
+        }
         syms_by_file_name
             .entry((s.file_id, s.name.clone()))
             .or_default()
@@ -1288,7 +1778,16 @@ pub fn resolve_all_edges(
     // Rust module-level re-exports (`pub mod saved;`, `pub use other::saved;`, `pub use other::saved as s;`)
     // so `use crate::spaces::{BAR_WIDTH, ..., saved};` resolves `saved` even when `spaces` re-exports it!
     let mut rust_mod_reexports: HashMap<(i64, String), i64> = HashMap::new();
-    for (file_id, raw_module, imported_name, alias, _line) in &raw_imports {
+    for (file_id, raw_module_orig, imported_name, alias, _line) in &raw_imports {
+        // Keep `@type_only:` imports (`if TYPE_CHECKING:` and PEP 562 `__getattr__` / `_dynamic_imports`
+        // tables) in Pass 1a so package re-exports (`pydantic/__init__.py`) resolve cleanly, while
+        // still skipping them in `cycles`. Only skip `@lazy:` in-function imports here.
+        if raw_module_orig.starts_with("@lazy:") {
+            continue;
+        }
+        let raw_module = raw_module_orig
+            .strip_prefix("@type_only:")
+            .unwrap_or(raw_module_orig.as_str());
         let Some(iname) = imported_name.as_deref() else {
             continue;
         };
@@ -1303,6 +1802,7 @@ pub fn resolve_all_edges(
                 &stem_to_ids,
                 &tsconfig,
                 &rust_crates,
+                &py_roots,
             ) {
                 if mod_fid != *file_id {
                     let key = alias.as_deref().unwrap_or(raw_module);
@@ -1331,7 +1831,7 @@ pub fn resolve_all_edges(
             }
         }
         let dst_file_id = if is_py_init && iname != "*" {
-            resolve_py_submodule(src_file, raw_module, iname, &path_to_id).or_else(|| {
+            resolve_py_submodule(src_file, raw_module, iname, &path_to_id, &py_roots).or_else(|| {
                 resolve_module_to_file(
                     src_file,
                     raw_module,
@@ -1339,6 +1839,7 @@ pub fn resolve_all_edges(
                     &stem_to_ids,
                     &tsconfig,
                     &rust_crates,
+                    &py_roots,
                 )
             })
         } else {
@@ -1349,6 +1850,7 @@ pub fn resolve_all_edges(
                 &stem_to_ids,
                 &tsconfig,
                 &rust_crates,
+                &py_roots,
             )
         };
         let Some(dst_file_id) = dst_file_id else {
@@ -1377,6 +1879,8 @@ pub fn resolve_all_edges(
 
     // file_id -> set of imported dst_file_ids
     let mut imported_files: HashMap<i64, HashSet<i64>> = HashMap::new();
+    // file_id -> dst_file_ids explicitly imported via wildcard (`from pkg import *` / `use pkg::*`)
+    let mut star_imported_files: HashMap<i64, Vec<i64>> = HashMap::new();
     // file_id -> local_name_or_alias -> (dst_file_id, original_imported_name_or_none_for_namespace)
     let mut import_bindings: HashMap<i64, HashMap<String, (i64, Option<String>)>> = HashMap::new();
     // Go package-directory bindings: file_id -> local_pkg_alias -> Vec<dst_file_id> in imported Go package dir
@@ -1387,6 +1891,10 @@ pub fn resolve_all_edges(
     // Rust stdlib / external-crate bindings (`use std::fs;`, `use std::fs::remove_file;`, `use tokio::fs;`):
     // prevents `fs::remove_file(...)` from falsely hitting Priority 5 `unique_global` on a local `remove_file`!
     let mut rust_external_bindings: HashMap<i64, HashSet<String>> = HashMap::new();
+    // Python unresolved / external module & symbol imports (`from external_pkg import schema`, `import os`):
+    // prevents `schema.int_schema()` from falsely falling through to Priority 2d/5 and linking to an unrelated
+    // function/method with the same name!
+    let mut py_external_bindings: HashMap<i64, HashSet<String>> = HashMap::new();
 
     // Every Go file implicitly sees all non-test sibling `.go` files in the same package directory
     for f in &files {
@@ -1418,10 +1926,19 @@ pub fn resolve_all_edges(
         }
     }
 
-    for (file_id, raw_module, imported_name, alias, line) in &raw_imports {
+    for (file_id, raw_module_orig, imported_name, alias, line) in &raw_imports {
         let Some(src_file) = file_by_id.get(file_id) else {
             continue;
         };
+        let (is_py_type_only, is_py_lazy, clean_raw_mod) =
+            if let Some(m) = raw_module_orig.strip_prefix("@type_only:") {
+                (true, false, m.to_string())
+            } else if let Some(m) = raw_module_orig.strip_prefix("@lazy:") {
+                (false, true, m.to_string())
+            } else {
+                (false, false, raw_module_orig.clone())
+            };
+        let raw_module = &clean_raw_mod;
 
         // Go package-directory import resolution via `go.mod` module prefix or directory suffix match
         if src_file.language == Language::Go {
@@ -1504,7 +2021,7 @@ pub fn resolve_all_edges(
             imported_name
                 .as_deref()
                 .filter(|s| *s != "*")
-                .and_then(|iname| resolve_py_submodule(src_file, raw_module, iname, &path_to_id))
+                .and_then(|iname| resolve_py_submodule(src_file, raw_module, iname, &path_to_id, &py_roots))
         } else if src_file.language == Language::Rust && !is_reexport && !is_rust_mod_decl {
             imported_name
                 .as_deref()
@@ -1528,6 +2045,7 @@ pub fn resolve_all_edges(
                                 &stem_to_ids,
                                 &tsconfig,
                                 &rust_crates,
+                                &py_roots,
                             )?;
                             let mut visited = HashSet::new();
                             let mut queue = std::collections::VecDeque::new();
@@ -1576,6 +2094,7 @@ pub fn resolve_all_edges(
                 &stem_to_ids,
                 &tsconfig,
                 &rust_crates,
+                &py_roots,
             )
         }) else {
             // Record unresolved Rust stdlib / third-party crate imports (e.g. `use std::fs;`,
@@ -1603,6 +2122,26 @@ pub fn resolve_all_edges(
                         }
                     }
                 }
+            } else if src_file.language == Language::Python && !is_reexport {
+                let local_sym = alias
+                    .clone()
+                    .or_else(|| imported_name.clone().filter(|n| n != "*"))
+                    .or_else(|| {
+                        raw_module
+                            .trim_start_matches('.')
+                            .split('.')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                    });
+                if let Some(k) = local_sym {
+                    if k != "*" && !k.is_empty() {
+                        py_external_bindings
+                            .entry(*file_id)
+                            .or_default()
+                            .insert(k);
+                    }
+                }
             }
             continue;
         };
@@ -1614,12 +2153,20 @@ pub fn resolve_all_edges(
             // Keep barrel-to-target file/symbol edge so `dead` & `impact` know re-exported symbols are public API
             let mut reexp_dst_fid = dst_file_id;
             let mut reexp_dst_sid: Option<i64> = None;
-            let mut detail = format!("reexport:{}", raw_module);
+            let mut detail = if is_py_type_only {
+                format!("type_checking:reexport:{}", raw_module)
+            } else {
+                format!("reexport:{}", raw_module)
+            };
             if let Some(orig) = imported_name
                 .as_deref()
                 .and_then(|s| s.strip_prefix("__reexport__:"))
             {
-                detail = format!("reexport:{}", orig);
+                detail = if is_py_type_only {
+                    format!("type_checking:reexport:{}", orig)
+                } else {
+                    format!("reexport:{}", orig)
+                };
                 if let Some((rfid, rsid)) = resolve_through_barrels(
                     dst_file_id,
                     orig,
@@ -1653,6 +2200,12 @@ pub fn resolve_all_edges(
             .entry(*file_id)
             .or_default()
             .insert(dst_file_id);
+        if imported_name.as_deref() == Some("*") {
+            let entry = star_imported_files.entry(*file_id).or_default();
+            if !entry.contains(&dst_file_id) {
+                entry.push(dst_file_id);
+            }
+        }
 
         // Determine if this import links to a specific symbol in dst_file_id (or through barrel re-exports)
         let effective_imported = if submod_fid.is_some() || is_rust_mod_decl {
@@ -1690,6 +2243,10 @@ pub fn resolve_all_edges(
 
         let imp_detail = if is_rust_mod_decl {
             format!("mod_decl:{}", raw_module)
+        } else if is_py_type_only {
+            format!("type_checking:{}", raw_module)
+        } else if is_py_lazy {
+            format!("lazy_import:{}", raw_module)
         } else {
             raw_module.clone()
         };
@@ -1748,7 +2305,245 @@ pub fn resolve_all_edges(
         }
     }
 
-    // Build inheritance lookup for ancestor traversal (`self.method()`, `cls.method()`, `super().method()`)
+    let sym_by_id: HashMap<i64, &Symbol> = symbols.iter().map(|s| (s.id, s)).collect();
+    let is_class_like = |s: &Symbol| -> bool {
+        matches!(
+            s.kind,
+            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface | SymbolKind::Trait
+        )
+    };
+    // Exact per-class-symbol method map: `(class_sym_id, method_name) -> Vec<&Symbol>`
+    // so same-named classes in different files/functions (e.g. `Model(BaseModel)` vs `Model(RootModel)`)
+    // NEVER leak methods or bases across each other!
+    let mut methods_by_class_id: HashMap<(i64, String), Vec<&Symbol>> = HashMap::new();
+    for s in &symbols {
+        if s.signature.starts_with("@type_checking ") {
+            continue;
+        }
+        if let Some((owner_qname, _)) = s
+            .qualified_name
+            .rsplit_once("::")
+            .or_else(|| s.qualified_name.rsplit_once('.'))
+        {
+            if let Some(cls) = sym_by_file_qname.get(&(s.file_id, owner_qname.to_string())) {
+                if is_class_like(cls) {
+                    methods_by_class_id
+                        .entry((cls.id, s.name.clone()))
+                        .or_default()
+                        .push(s);
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // LAYER 1B (formerly 3A): Exact Lexical Inheritance / Trait Resolution
+    // Runs BEFORE Layer 2 so `self.method()`, `m.method()`, and polymorphic overrides
+    // walk the EXACT resolved `sym_id` inheritance graph (enclosing fn -> same file ->
+    // explicit import -> star import -> fallback) instead of merging same-named classes globally!
+    // =========================================================================
+    let mut resolved_bases_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut resolved_subs_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (file_id, sym_qname, supertype_name) in &raw_supertypes {
+        let src_sym = sym_by_file_qname.get(&(*file_id, sym_qname.clone())).copied();
+        let src_sym_id = src_sym.map(|s| s.id);
+        let src_line = src_sym.map(|s| s.start_line);
+        let short_sup = supertype_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(supertype_name)
+            .rsplit('.')
+            .next()
+            .unwrap_or(supertype_name);
+        let src_file_opt = file_by_id.get(file_id).copied();
+        let src_is_t = src_file_opt.map(|f| f.is_test).unwrap_or(false)
+            || src_sym.map(|s| s.is_test).unwrap_or(false);
+        let file_imps = imported_files.get(file_id);
+        let file_imp_binds = import_bindings.get(file_id);
+
+        let mut scoped_chosen: Vec<&Symbol> = Vec::new();
+        if let Some((ns_part, cls_part)) = supertype_name.rsplit_once('.') {
+            // Dotted base (`pydantic.BaseModel`, `lazy.Base`): follow module namespace binding + barrel
+            let ns_tail = ns_part.rsplit('.').next().unwrap_or(ns_part);
+            if let Some((dst_fid, _)) = file_imp_binds.and_then(|m| m.get(ns_tail)) {
+                if let Some((_rfid, rsid)) = resolve_through_barrels(
+                    *dst_fid,
+                    cls_part,
+                    &syms_by_file_name,
+                    &barrel_star,
+                    &barrel_named,
+                    &mut barrel_cache,
+                ) {
+                    if let Some(dst) = sym_by_id.get(&rsid) {
+                        if is_class_like(dst) {
+                            scoped_chosen.push(*dst);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Bare base (`class Thing(Base):`): exact Python/lexical resolution order:
+            // 1. Enclosing function scope (`fn_name::Base`)
+            if let Some((enclosing_prefix, _)) = sym_qname.rsplit_once("::") {
+                let fn_base_qname = format!("{}::{}", enclosing_prefix, short_sup);
+                if let Some(dst) = sym_by_file_qname.get(&(*file_id, fn_base_qname)) {
+                    if Some(dst.id) != src_sym_id && is_class_like(dst) {
+                        scoped_chosen.push(*dst);
+                    }
+                }
+            }
+            // 2. Same-file class definition (e.g. `class Base` defined 4 lines above `class Thing(Base)`
+            //    even when the file also has `import lazy`!)
+            if scoped_chosen.is_empty() {
+                if let Some(list) = syms_by_file_name.get(&(*file_id, short_sup.to_string())) {
+                    let same_file_classes: Vec<&Symbol> = list
+                        .iter()
+                        .copied()
+                        .filter(|s| Some(s.id) != src_sym_id && is_class_like(s))
+                        .collect();
+                    let top_level: Vec<&Symbol> = same_file_classes
+                        .iter()
+                        .copied()
+                        .filter(|s| s.qualified_name == short_sup)
+                        .collect();
+                    if !top_level.is_empty() {
+                        scoped_chosen = top_level;
+                    } else if same_file_classes.len() == 1 {
+                        scoped_chosen = same_file_classes;
+                    }
+                }
+            }
+            // 3. Explicit import binding (`from pydantic import BaseModel`, `from lazy import Base`)
+            if scoped_chosen.is_empty() {
+                if let Some((dst_fid, orig_name)) = file_imp_binds.and_then(|m| m.get(short_sup)) {
+                    let lookup_name = orig_name.as_deref().unwrap_or(short_sup);
+                    if let Some((_rfid, rsid)) = resolve_through_barrels(
+                        *dst_fid,
+                        lookup_name,
+                        &syms_by_file_name,
+                        &barrel_star,
+                        &barrel_named,
+                        &mut barrel_cache,
+                    ) {
+                        if let Some(dst) = sym_by_id.get(&rsid) {
+                            if is_class_like(dst) {
+                                scoped_chosen.push(*dst);
+                            }
+                        }
+                    }
+                }
+            }
+            // 4. Wildcard star imports ONLY (`from pkg import *`, NEVER plain `import lazy`)
+            if scoped_chosen.is_empty() {
+                if let Some(stars) = star_imported_files.get(file_id) {
+                    let mut hits: Vec<&Symbol> = Vec::new();
+                    for &star_fid in stars {
+                        if let Some((_rfid, rsid)) = resolve_through_barrels(
+                            star_fid,
+                            short_sup,
+                            &syms_by_file_name,
+                            &barrel_star,
+                            &barrel_named,
+                            &mut barrel_cache,
+                        ) {
+                            if let Some(dst) = sym_by_id.get(&rsid) {
+                                if is_class_like(dst) && !hits.iter().any(|h| h.id == dst.id) {
+                                    hits.push(*dst);
+                                }
+                            }
+                        }
+                    }
+                    if hits.len() == 1 {
+                        scoped_chosen = hits;
+                    }
+                }
+            }
+        }
+
+        let (chosen, inh_weight) = if !scoped_chosen.is_empty() {
+            (scoped_chosen, 0.94)
+        } else if let Some(targets) = syms_by_name.get(short_sup) {
+            let compat_targets: Vec<&Symbol> = targets
+                .iter()
+                .copied()
+                .filter(|s| {
+                    is_class_like(s)
+                        && match (src_file_opt, file_by_id.get(&s.file_id)) {
+                            (Some(sf), Some(df)) => {
+                                languages_compatible(sf.language, df.language)
+                                    && (sf.language != Language::Rust
+                                        || rust_ws.can_reach(&sf.path, &df.path, src_is_t))
+                            }
+                            _ => false,
+                        }
+                })
+                .collect();
+            let preferred: Vec<&Symbol> = compat_targets
+                .iter()
+                .copied()
+                .filter(|s| {
+                    s.file_id == *file_id
+                        || file_imps.map(|m| m.contains(&s.file_id)).unwrap_or(false)
+                })
+                .collect();
+            if !preferred.is_empty() {
+                (preferred, 0.90)
+            } else if compat_targets.len() <= 2 {
+                // Unimported global fallback: keep below `cycles` 0.80 gate
+                (compat_targets, 0.72)
+            } else {
+                (Vec::new(), 0.72)
+            }
+        } else {
+            (Vec::new(), 0.72)
+        };
+        for dst in chosen {
+            if Some(dst.id) == src_sym_id {
+                continue;
+            }
+            if let Some(sid) = src_sym_id {
+                let b_entry = resolved_bases_by_sym_id.entry(sid).or_default();
+                if !b_entry.contains(&dst.id) {
+                    b_entry.push(dst.id);
+                }
+                let s_entry = resolved_subs_by_sym_id.entry(dst.id).or_default();
+                if !s_entry.contains(&sid) {
+                    s_entry.push(sid);
+                }
+            }
+            edges.push(GraphEdge {
+                src_file_id: *file_id,
+                dst_file_id: dst.file_id,
+                src_symbol_id: src_sym_id,
+                dst_symbol_id: Some(dst.id),
+                kind: EdgeKind::Inherits,
+                weight: inh_weight,
+                line: src_line,
+                detail: supertype_name.clone(),
+            });
+            if src_is_t {
+                let dst_is_test = dst.is_test
+                    || file_by_id
+                        .get(&dst.file_id)
+                        .map(|f| f.is_test)
+                        .unwrap_or(false);
+                if !dst_is_test {
+                    edges.push(GraphEdge {
+                        src_file_id: *file_id,
+                        dst_file_id: dst.file_id,
+                        src_symbol_id: src_sym_id,
+                        dst_symbol_id: Some(dst.id),
+                        kind: EdgeKind::TestOf,
+                        weight: 0.90,
+                        line: src_line,
+                        detail: "test_inherits".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Build inheritance lookup for legacy fallback traversal when no exact `sym_id` is available
     let mut supertypes_by_class: HashMap<String, Vec<String>> = HashMap::new();
     for (_fid, sym_qname, supertype_name) in &raw_supertypes {
         let child_short = sym_qname
@@ -1778,6 +2573,7 @@ pub fn resolve_all_edges(
     // Build function/method return-type lookup from parsed signatures (`-> &MyType`, `-> Result<MyType, E>`,
     // `: Promise<MyType>`) so chained getter calls (`self.record().fields()`, `local_record().fields()`) resolve cleanly.
     let mut fn_return_types_by_name: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    let mut fn_return_type_by_owner: HashMap<(String, String), String> = HashMap::new();
     for s in &symbols {
         if !matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
             continue;
@@ -1804,9 +2600,105 @@ pub fn resolve_all_edges(
                     continue;
                 }
             }
+            if let Some((owner, _)) = s
+                .qualified_name
+                .rsplit_once("::")
+                .or_else(|| s.qualified_name.rsplit_once('.'))
+            {
+                let owner_short = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                if !owner_short.is_empty() {
+                    fn_return_type_by_owner
+                        .entry((owner_short, s.name.clone()))
+                        .or_insert_with(|| rty.clone());
+                }
+            }
             let entry = fn_return_types_by_name.entry(s.name.clone()).or_default();
             if !entry.iter().any(|(fid, t)| *fid == s.file_id && *t == rty) {
                 entry.push((s.file_id, rty));
+            }
+        }
+    }
+
+    // Reverse inheritance map (`BaseClass -> [SubClass1, SubClass2, ...]`) for fallback polymorphic dispatch
+    let mut subclasses_by_base: HashMap<String, Vec<String>> = HashMap::new();
+    for (child, bases) in &supertypes_by_class {
+        for base in bases {
+            let entry = subclasses_by_base.entry(base.clone()).or_default();
+            if !entry.contains(child) {
+                entry.push(child.clone());
+            }
+        }
+    }
+    // Python `@property` getters and `@<name>.setter` setters, plus plain attribute names
+    // assigned via `self.<attr> = ...` on classes WITHOUT a setter (e.g. `Response.is_closed`),
+    // so untyped reads (`exc.response.is_closed`) never falsely match a same-named `@property`!
+    let mut py_property_ids: HashSet<i64> = HashSet::new();
+    let mut py_property_names: HashSet<String> = HashSet::new();
+    let mut py_setter_ids: HashSet<i64> = HashSet::new();
+    let mut py_setter_names: HashSet<String> = HashSet::new();
+    let mut py_setter_owners: HashSet<(String, String)> = HashSet::new();
+    for s in &symbols {
+        if s.signature.starts_with("@property ") {
+            py_property_ids.insert(s.id);
+            py_property_names.insert(s.name.clone());
+        } else if s.signature.starts_with("@setter ") {
+            py_setter_ids.insert(s.id);
+            py_setter_names.insert(s.name.clone());
+            if let Some((owner, _)) = s
+                .qualified_name
+                .rsplit_once("::")
+                .or_else(|| s.qualified_name.rsplit_once('.'))
+            {
+                let owner_short = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                if !owner_short.is_empty() {
+                    py_setter_owners.insert((owner_short, s.name.clone()));
+                }
+            }
+        }
+    }
+    let mut py_plain_attr_names: HashSet<String> = HashSet::new();
+    for (_fid, caller_qname, receiver, callee_name, _line) in &raw_calls {
+        if matches!(receiver.as_deref(), Some("@prop_set:self") | Some("@prop_set:cls")) {
+            let owner_opt = caller_qname
+                .split("::")
+                .next()
+                .filter(|_| caller_qname.contains("::"))
+                .or_else(|| caller_qname.rsplit_once('.').map(|(o, _)| o));
+            let has_setter_on_owner_or_base = if let Some(owner) = owner_opt {
+                if py_setter_owners.contains(&(owner.to_string(), callee_name.clone())) {
+                    true
+                } else {
+                    let mut found = false;
+                    let mut visited = HashSet::new();
+                    let mut q = std::collections::VecDeque::new();
+                    visited.insert(owner.to_string());
+                    q.push_back((owner.to_string(), 0usize));
+                    while let Some((cur, depth)) = q.pop_front() {
+                        if depth >= 6 {
+                            continue;
+                        }
+                        if let Some(bases) = supertypes_by_class.get(&cur) {
+                            for b in bases {
+                                if py_setter_owners.contains(&(b.clone(), callee_name.clone())) {
+                                    found = true;
+                                    break;
+                                }
+                                if visited.insert(b.clone()) {
+                                    q.push_back((b.clone(), depth + 1));
+                                }
+                            }
+                        }
+                        if found {
+                            break;
+                        }
+                    }
+                    found
+                }
+            } else {
+                false
+            };
+            if !has_setter_on_owner_or_base {
+                py_plain_attr_names.insert(callee_name.clone());
             }
         }
     }
@@ -1823,9 +2715,26 @@ pub fn resolve_all_edges(
         let src_is_test = src_file.is_test || src_sym.map(|s| s.is_test).unwrap_or(false);
         let file_imports = imported_files.get(file_id);
         let file_imp_binds = import_bindings.get(file_id);
-        // Per-function scoped bindings first, falling back to module-level bindings in the same file
+        // Per-function scoped bindings first, walking up enclosing `::` scopes (Python closures/nested fns),
+        // then falling back to module-level bindings in the same file.
         let fn_local_binds = raw_bindings.get(&(*file_id, caller_qname.clone()));
         let mod_local_binds = raw_bindings.get(&(*file_id, "<module>".to_string()));
+        let lookup_local_bind = |var: &str| -> Option<String> {
+            if let Some(v) = fn_local_binds.and_then(|m| m.get(var)) {
+                return Some(v.clone());
+            }
+            let mut cur: &str = caller_qname.as_str();
+            while let Some((parent, _)) = cur.rsplit_once("::") {
+                if let Some(v) = raw_bindings
+                    .get(&(*file_id, parent.to_string()))
+                    .and_then(|m| m.get(var))
+                {
+                    return Some(v.clone());
+                }
+                cur = parent;
+            }
+            mod_local_binds.and_then(|m| m.get(var)).cloned()
+        };
 
         // Dedicated path for `@type` references (Rust struct literals, enum/variant patterns,
         // type annotations, GPUI action handlers) -> resolve ONLY against type/const definitions
@@ -1963,8 +2872,491 @@ pub fn resolve_all_edges(
             continue;
         }
 
+        // Dedicated path for Python `@property` / `@cached_property` attribute reads (`@prop:<recv>`)
+        // and `@<name>.setter` writes (`@prop_set:<recv>`).
+        // Emits `EdgeKind::References` (never polluting normal function/method calls).
+        if let Some(prop_recv_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@prop:")) {
+            if !py_property_names.contains(callee_name) {
+                continue;
+            }
+            let prop_recv = prop_recv_raw
+                .trim()
+                .trim_start_matches("self.")
+                .trim_start_matches("cls.");
+            let prop_tail = prop_recv.rsplit('.').next().unwrap_or(prop_recv);
+            let mut prop_hits: Vec<(&Symbol, f64, &'static str)> = Vec::new();
+            let mut prop_known_external = false;
+
+            let caller_owner = caller_qname
+                .split("::")
+                .next()
+                .filter(|_| caller_qname.contains("::"))
+                .or_else(|| caller_qname.rsplit_once('.').map(|(o, _)| o))
+                .map(|o| o.to_string());
+
+            if prop_recv_raw == "self" || prop_recv_raw == "cls" {
+                if let Some(owner) = caller_owner.as_deref() {
+                    // Use `syms_by_type_method` (multi-value) so a `@<name>.setter` with the same
+                    // qualified name never masks the `@property` getter!
+                    if let Some(list) =
+                        syms_by_type_method.get(&(owner.to_string(), callee_name.clone()))
+                    {
+                        for dst in list {
+                            if dst.file_id == *file_id && py_property_ids.contains(&dst.id) {
+                                prop_hits.push((*dst, 0.96, "py_property_self"));
+                            }
+                        }
+                    }
+                    if prop_hits.is_empty() {
+                        for dst in resolve_in_ancestors(
+                            owner,
+                            callee_name,
+                            *file_id,
+                            file_imports,
+                            &supertypes_by_class,
+                            &syms_by_type_method,
+                            &file_by_id,
+                        ) {
+                            if py_property_ids.contains(&dst.id) {
+                                prop_hits.push((dst, 0.92, "py_property_inherited_self"));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let resolve_fn_ret = |fname: &str| -> Option<String> {
+                    if let Some(o) = caller_owner.as_ref() {
+                        if let Some(t) =
+                            fn_return_type_by_owner.get(&(o.clone(), fname.to_string()))
+                        {
+                            return Some(t.clone());
+                        }
+                    }
+                    let cands = fn_return_types_by_name.get(fname)?;
+                    let mut uniq_types: HashSet<&str> = HashSet::new();
+                    let mut scoped_types: HashSet<&str> = HashSet::new();
+                    for (fid, rty) in cands {
+                        uniq_types.insert(rty.as_str());
+                        if *fid == *file_id
+                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                        {
+                            scoped_types.insert(rty.as_str());
+                        }
+                    }
+                    if scoped_types.len() == 1 {
+                        return scoped_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    if uniq_types.len() == 1 {
+                        return uniq_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    None
+                };
+                let resolve_field_ty = |fname: &str| -> Option<String> {
+                    if let Some(o) = caller_owner.as_ref() {
+                        if let Some(t) = field_type_by_owner.get(&(o.clone(), fname.to_string())) {
+                            return Some(t.clone());
+                        }
+                    }
+                    let cands = field_types_by_name.get(fname)?;
+                    let mut uniq_types: HashSet<&str> = HashSet::new();
+                    let mut scoped_types: HashSet<&str> = HashSet::new();
+                    for (fid, fty) in cands {
+                        uniq_types.insert(fty.as_str());
+                        if *fid == *file_id
+                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                        {
+                            scoped_types.insert(fty.as_str());
+                        }
+                    }
+                    if scoped_types.len() == 1 {
+                        return scoped_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    if uniq_types.len() == 1 {
+                        return uniq_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    None
+                };
+                let raw_local_bind = lookup_local_bind(prop_tail);
+                let resolved_local_bind = match raw_local_bind {
+                    Some(ref s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
+                    Some(ref s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
+                    other => other,
+                };
+                let inferred_type = resolved_local_bind
+                    .or_else(|| resolve_field_ty(prop_tail))
+                    .or_else(|| resolve_fn_ret(prop_tail));
+                if let Some(type_name) = inferred_type {
+                    let clean_type = type_name
+                        .split('<')
+                        .next()
+                        .unwrap_or(&type_name)
+                        .trim()
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&type_name)
+                        .to_string();
+                    if let Some(list) =
+                        syms_by_type_method.get(&(clean_type.clone(), callee_name.clone()))
+                    {
+                        for dst in list {
+                            if py_property_ids.contains(&dst.id) {
+                                prop_hits.push((*dst, 0.94, "py_property_typed"));
+                            }
+                        }
+                    }
+                    if prop_hits.is_empty() {
+                        for dst in resolve_in_ancestors(
+                            &clean_type,
+                            callee_name,
+                            *file_id,
+                            file_imports,
+                            &supertypes_by_class,
+                            &syms_by_type_method,
+                            &file_by_id,
+                        ) {
+                            if py_property_ids.contains(&dst.id) {
+                                prop_hits.push((dst, 0.90, "py_property_typed_inherited"));
+                            }
+                        }
+                    }
+                    if prop_hits.is_empty()
+                        && clean_type
+                            .chars()
+                            .next()
+                            .map(|c| c.is_ascii_uppercase())
+                            .unwrap_or(false)
+                    {
+                        prop_known_external = true;
+                    }
+                }
+                // Fallback for untyped receivers: NEVER guess by name alone when `self.<attr> = ...`
+                // exists as a plain attribute anywhere in the repo (e.g. `Response.is_closed` vs
+                // `BaseClient.is_closed`)!
+                let is_plain_attr = py_plain_attr_names.contains(callee_name);
+                if prop_hits.is_empty() && !prop_known_external && !is_plain_attr {
+                    if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
+                        let same_props: Vec<&Symbol> = list
+                            .iter()
+                            .copied()
+                            .filter(|s| py_property_ids.contains(&s.id) && Some(s.id) != src_sym_id)
+                            .collect();
+                        if same_props.len() == 1 {
+                            prop_hits.push((same_props[0], 0.78, "py_property_same_file"));
+                        }
+                    }
+                }
+                if prop_hits.is_empty() && !prop_known_external && !is_plain_attr {
+                    if let Some(imps) = file_imports {
+                        let mut imp_props: Vec<&Symbol> = Vec::new();
+                        for dst_fid in imps {
+                            if let Some(list) =
+                                syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
+                            {
+                                imp_props.extend(
+                                    list.iter()
+                                        .copied()
+                                        .filter(|s| py_property_ids.contains(&s.id)),
+                                );
+                            }
+                        }
+                        if imp_props.len() == 1 {
+                            prop_hits.push((imp_props[0], 0.72, "py_property_imported"));
+                        }
+                    }
+                }
+                if prop_hits.is_empty()
+                    && !prop_known_external
+                    && !is_plain_attr
+                    && ((callee_name.contains('_') && callee_name.len() >= 7)
+                        || callee_name.len() >= 10)
+                {
+                    if let Some(all_hits) = syms_by_name.get(callee_name) {
+                        let prod_props: Vec<&Symbol> = all_hits
+                            .iter()
+                            .copied()
+                            .filter(|s| {
+                                py_property_ids.contains(&s.id)
+                                    && Some(s.id) != src_sym_id
+                                    && !s.is_test
+                                    && file_by_id
+                                        .get(&s.file_id)
+                                        .map(|f| !f.is_test && f.language == Language::Python)
+                                        .unwrap_or(false)
+                            })
+                            .collect();
+                        if prod_props.len() == 1 {
+                            prop_hits.push((prod_props[0], 0.55, "py_property_unique_global"));
+                        }
+                    }
+                }
+            }
+
+            for (dst, weight, reason) in prop_hits {
+                if Some(dst.id) == src_sym_id {
+                    continue;
+                }
+                edges.push(GraphEdge {
+                    src_file_id: *file_id,
+                    dst_file_id: dst.file_id,
+                    src_symbol_id: src_sym_id,
+                    dst_symbol_id: Some(dst.id),
+                    kind: EdgeKind::References,
+                    weight,
+                    line: Some(*line),
+                    detail: reason.to_string(),
+                });
+                if src_is_test {
+                    let dst_is_test = dst.is_test
+                        || file_by_id
+                            .get(&dst.file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false);
+                    if !dst_is_test {
+                        edges.push(GraphEdge {
+                            src_file_id: *file_id,
+                            dst_file_id: dst.file_id,
+                            src_symbol_id: src_sym_id,
+                            dst_symbol_id: Some(dst.id),
+                            kind: EdgeKind::TestOf,
+                            weight: 0.90,
+                            line: Some(*line),
+                            detail: "test_property_read".to_string(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(set_recv_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@prop_set:")) {
+            if !py_setter_names.contains(callee_name) {
+                continue;
+            }
+            let set_recv = set_recv_raw
+                .trim()
+                .trim_start_matches("self.")
+                .trim_start_matches("cls.");
+            let set_tail = set_recv.rsplit('.').next().unwrap_or(set_recv);
+            let mut set_hits: Vec<(&Symbol, f64, &'static str)> = Vec::new();
+            let caller_owner = caller_qname
+                .split("::")
+                .next()
+                .filter(|_| caller_qname.contains("::"))
+                .or_else(|| caller_qname.rsplit_once('.').map(|(o, _)| o))
+                .map(|o| o.to_string());
+
+            if set_recv_raw == "self" || set_recv_raw == "cls" {
+                if let Some(owner) = caller_owner.as_deref() {
+                    if let Some(list) =
+                        syms_by_type_method.get(&(owner.to_string(), callee_name.clone()))
+                    {
+                        for dst in list {
+                            if dst.file_id == *file_id && py_setter_ids.contains(&dst.id) {
+                                set_hits.push((*dst, 0.96, "py_property_setter_self"));
+                            }
+                        }
+                    }
+                    if set_hits.is_empty() {
+                        for dst in resolve_in_ancestors(
+                            owner,
+                            callee_name,
+                            *file_id,
+                            file_imports,
+                            &supertypes_by_class,
+                            &syms_by_type_method,
+                            &file_by_id,
+                        ) {
+                            if py_setter_ids.contains(&dst.id) {
+                                set_hits.push((dst, 0.92, "py_property_setter_inherited_self"));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let resolve_fn_ret = |fname: &str| -> Option<String> {
+                    if let Some(o) = caller_owner.as_ref() {
+                        if let Some(t) =
+                            fn_return_type_by_owner.get(&(o.clone(), fname.to_string()))
+                        {
+                            return Some(t.clone());
+                        }
+                    }
+                    let cands = fn_return_types_by_name.get(fname)?;
+                    let mut uniq_types: HashSet<&str> = HashSet::new();
+                    let mut scoped_types: HashSet<&str> = HashSet::new();
+                    for (fid, rty) in cands {
+                        uniq_types.insert(rty.as_str());
+                        if *fid == *file_id
+                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                        {
+                            scoped_types.insert(rty.as_str());
+                        }
+                    }
+                    if scoped_types.len() == 1 {
+                        return scoped_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    if uniq_types.len() == 1 {
+                        return uniq_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    None
+                };
+                let resolve_field_ty = |fname: &str| -> Option<String> {
+                    if let Some(o) = caller_owner.as_ref() {
+                        if let Some(t) = field_type_by_owner.get(&(o.clone(), fname.to_string())) {
+                            return Some(t.clone());
+                        }
+                    }
+                    let cands = field_types_by_name.get(fname)?;
+                    let mut uniq_types: HashSet<&str> = HashSet::new();
+                    let mut scoped_types: HashSet<&str> = HashSet::new();
+                    for (fid, fty) in cands {
+                        uniq_types.insert(fty.as_str());
+                        if *fid == *file_id
+                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                        {
+                            scoped_types.insert(fty.as_str());
+                        }
+                    }
+                    if scoped_types.len() == 1 {
+                        return scoped_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    if uniq_types.len() == 1 {
+                        return uniq_types.into_iter().next().map(|s| s.to_string());
+                    }
+                    None
+                };
+                let raw_local_bind = lookup_local_bind(set_tail);
+                let resolved_local_bind = match raw_local_bind {
+                    Some(ref s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
+                    Some(ref s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
+                    other => other,
+                };
+                let inferred_type = resolved_local_bind
+                    .or_else(|| resolve_field_ty(set_tail))
+                    .or_else(|| resolve_fn_ret(set_tail));
+                if let Some(type_name) = inferred_type {
+                    let clean_type = type_name
+                        .split('<')
+                        .next()
+                        .unwrap_or(&type_name)
+                        .trim()
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&type_name)
+                        .to_string();
+                    if let Some(list) =
+                        syms_by_type_method.get(&(clean_type.clone(), callee_name.clone()))
+                    {
+                        for dst in list {
+                            if py_setter_ids.contains(&dst.id) {
+                                set_hits.push((*dst, 0.94, "py_property_setter_typed"));
+                            }
+                        }
+                    }
+                    if set_hits.is_empty() {
+                        for dst in resolve_in_ancestors(
+                            &clean_type,
+                            callee_name,
+                            *file_id,
+                            file_imports,
+                            &supertypes_by_class,
+                            &syms_by_type_method,
+                            &file_by_id,
+                        ) {
+                            if py_setter_ids.contains(&dst.id) {
+                                set_hits.push((dst, 0.90, "py_property_setter_typed_inherited"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (dst, weight, reason) in set_hits {
+                if Some(dst.id) == src_sym_id {
+                    continue;
+                }
+                edges.push(GraphEdge {
+                    src_file_id: *file_id,
+                    dst_file_id: dst.file_id,
+                    src_symbol_id: src_sym_id,
+                    dst_symbol_id: Some(dst.id),
+                    kind: EdgeKind::References,
+                    weight,
+                    line: Some(*line),
+                    detail: reason.to_string(),
+                });
+                if src_is_test {
+                    let dst_is_test = dst.is_test
+                        || file_by_id
+                            .get(&dst.file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false);
+                    if !dst_is_test {
+                        edges.push(GraphEdge {
+                            src_file_id: *file_id,
+                            dst_file_id: dst.file_id,
+                            src_symbol_id: src_sym_id,
+                            dst_symbol_id: Some(dst.id),
+                            kind: EdgeKind::TestOf,
+                            weight: 0.90,
+                            line: Some(*line),
+                            detail: "test_property_write".to_string(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
         let mut resolved: Vec<(&Symbol, f64, &'static str)> = Vec::new();
         let mut is_self_recv_call = false;
+        let mut has_known_external_type = false;
+        // Track the static receiver type `T` (exact `sym_id` when lexically resolved, plus short name)
+        // so inherited method lookup and polymorphic override dispatch stay strictly scoped to `T`!
+        let mut dispatch_type: Option<String> = None;
+        let mut dispatch_class_id: Option<i64> = None;
+
+        // Walk exact resolved base `sym_id`s (BFS up to depth 6, returning matches at first matching depth)
+        let resolve_method_in_base_ids = |start_cls_id: i64, meth_name: &str| -> Vec<&Symbol> {
+            let mut visited: HashSet<i64> = HashSet::new();
+            let mut queue: std::collections::VecDeque<(i64, usize)> =
+                std::collections::VecDeque::new();
+            visited.insert(start_cls_id);
+            queue.push_back((start_cls_id, 0));
+            let mut found: Vec<&Symbol> = Vec::new();
+            let mut found_depth: Option<usize> = None;
+            while let Some((cur_id, depth)) = queue.pop_front() {
+                if let Some(fd) = found_depth {
+                    if depth > fd {
+                        break;
+                    }
+                }
+                if depth >= 6 {
+                    continue;
+                }
+                if let Some(bases) = resolved_bases_by_sym_id.get(&cur_id) {
+                    for &base_id in bases {
+                        if !visited.insert(base_id) {
+                            continue;
+                        }
+                        if let Some(mlist) =
+                            methods_by_class_id.get(&(base_id, meth_name.to_string()))
+                        {
+                            for m in mlist {
+                                if !found.iter().any(|x| x.id == m.id) {
+                                    found.push(*m);
+                                    found_depth = Some(depth + 1);
+                                }
+                            }
+                        }
+                        if found_depth.is_none() {
+                            queue.push_back((base_id, depth + 1));
+                        }
+                    }
+                }
+            }
+            found
+        };
 
         if let Some(recv_raw) = receiver {
             let recv = recv_raw
@@ -1989,6 +3381,21 @@ pub fn resolve_all_edges(
                     .or_else(|| caller_qname.rsplit_once('.'))
                     .map(|(o, _)| o);
                 if let Some(owner) = enclosing_owner {
+                    let owner_short = owner
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(owner)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(owner);
+                    dispatch_type = Some(owner_short.to_string());
+                    let self_cls = sym_by_file_qname
+                        .get(&(*file_id, owner.to_string()))
+                        .copied()
+                        .filter(|s| is_class_like(s));
+                    if let Some(cls) = self_cls {
+                        dispatch_class_id = Some(cls.id);
+                    }
                     let candidate_qname_colon = format!("{}::{}", owner, callee_name);
                     let candidate_qname_dot = format!("{}.{}", owner, callee_name);
                     if let Some(dst) = sym_by_file_qname
@@ -1997,68 +3404,74 @@ pub fn resolve_all_edges(
                     {
                         resolved.push((*dst, 0.96, "self_method"));
                     } else {
-                        // Split-file `impl MyType` blocks (common in Rust UI/workspace crates):
-                        // resolve `self.method()` to `MyType::method` in a sibling file of the same language/crate!
-                        let owner_short = owner
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or(owner)
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(owner);
-                        if let Some(list) =
-                            syms_by_type_method.get(&(owner_short.to_string(), callee_name.clone()))
-                        {
-                            let src_crate = rust_crate_prefix(&src_file.path);
-                            let same_lang: Vec<&&Symbol> = list
-                                .iter()
-                                .filter(|s| {
-                                    Some(s.id) != src_sym_id
-                                        && file_by_id
-                                            .get(&s.file_id)
-                                            .map(|f| {
-                                                languages_compatible(src_file.language, f.language)
-                                                    && (src_file.language != Language::Rust
+                        // Split-file `impl MyType` blocks ONLY in languages that support split impl/partial classes
+                        // (Rust, Go, C#); Python/TS/Java classes cannot split methods across unrelated files!
+                        if matches!(
+                            src_file.language,
+                            Language::Rust | Language::Go | Language::CSharp
+                        ) {
+                            if let Some(list) = syms_by_type_method
+                                .get(&(owner_short.to_string(), callee_name.clone()))
+                            {
+                                let src_crate = rust_crate_prefix(&src_file.path);
+                                let same_lang: Vec<&&Symbol> = list
+                                    .iter()
+                                    .filter(|s| {
+                                        Some(s.id) != src_sym_id
+                                            && file_by_id
+                                                .get(&s.file_id)
+                                                .map(|f| {
+                                                    languages_compatible(
+                                                        src_file.language,
+                                                        f.language,
+                                                    ) && (src_file.language != Language::Rust
                                                         || rust_ws.can_reach(
                                                             &src_file.path,
                                                             &f.path,
                                                             src_is_test,
                                                         ))
-                                            })
-                                            .unwrap_or(false)
-                                })
-                                .collect();
-                            let same_crate: Vec<&&Symbol> = if let Some(sc) = src_crate {
-                                same_lang
-                                    .iter()
-                                    .copied()
-                                    .filter(|s| rust_crate_prefix(&s.file_path) == Some(sc))
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            let chosen: &[&&Symbol] = if !same_crate.is_empty() {
-                                &same_crate
-                            } else {
-                                &same_lang
-                            };
-                            if !chosen.is_empty() && chosen.len() <= 3 {
-                                for dst in chosen {
-                                    resolved.push((**dst, 0.95, "split_impl_self_method"));
+                                                })
+                                                .unwrap_or(false)
+                                    })
+                                    .collect();
+                                let same_crate: Vec<&&Symbol> = if let Some(sc) = src_crate {
+                                    same_lang
+                                        .iter()
+                                        .copied()
+                                        .filter(|s| rust_crate_prefix(&s.file_path) == Some(sc))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let chosen: &[&&Symbol] = if !same_crate.is_empty() {
+                                    &same_crate
+                                } else {
+                                    &same_lang
+                                };
+                                if !chosen.is_empty() && chosen.len() <= 3 {
+                                    for dst in chosen {
+                                        resolved.push((**dst, 0.95, "split_impl_self_method"));
+                                    }
                                 }
                             }
                         }
                         if resolved.is_empty() {
-                            for dst in resolve_in_ancestors(
-                                owner,
-                                callee_name,
-                                *file_id,
-                                file_imports,
-                                &supertypes_by_class,
-                                &syms_by_type_method,
-                                &file_by_id,
-                            ) {
-                                resolved.push((dst, 0.94, "inherited_self_method"));
+                            if let Some(cls) = self_cls {
+                                for dst in resolve_method_in_base_ids(cls.id, callee_name) {
+                                    resolved.push((dst, 0.94, "inherited_self_method"));
+                                }
+                            } else {
+                                for dst in resolve_in_ancestors(
+                                    owner,
+                                    callee_name,
+                                    *file_id,
+                                    file_imports,
+                                    &supertypes_by_class,
+                                    &syms_by_type_method,
+                                    &file_by_id,
+                                ) {
+                                    resolved.push((dst, 0.94, "inherited_self_method"));
+                                }
                             }
                         }
                     }
@@ -2086,6 +3499,30 @@ pub fn resolve_all_edges(
                     ) {
                         resolved.push((dst, 0.95, "super_method"));
                     }
+                }
+            }
+
+            // 2a-ter: Python unresolved / external module guard (`from unknown_pkg import schema; schema.int_schema()`):
+            // when the receiver before the dot is an imported module/symbol whose target file could not be resolved
+            // in the repo, leave the call unresolved instead of letting it fall through to Priority 2d/5 and match
+            // an unrelated same-named function or method!
+            if resolved.is_empty()
+                && !is_super_recv
+                && !is_self_recv_call
+                && src_file.language == Language::Python
+            {
+                let first_seg = recv_raw.trim().split('.').next().unwrap_or("");
+                let is_py_ext = py_external_bindings
+                    .get(file_id)
+                    .map(|s| s.contains(first_seg) || s.contains(recv_tail))
+                    .unwrap_or(false);
+                let has_local_shadow = file_imp_binds
+                    .and_then(|m| m.get(first_seg).or_else(|| m.get(recv_tail)))
+                    .is_some()
+                    || lookup_local_bind(first_seg).is_some()
+                    || lookup_local_bind(recv_tail).is_some();
+                if is_py_ext && !has_local_shadow {
+                    continue;
                 }
             }
 
@@ -2196,6 +3633,7 @@ pub fn resolve_all_edges(
                             &stem_to_ids,
                             &tsconfig,
                             &rust_crates,
+                            &py_roots,
                         )
                     };
                     if let Some(dst_fid) = inline_dst_fid {
@@ -2346,20 +3784,33 @@ pub fn resolve_all_edges(
                             }
                         }
                         if resolved.is_empty() {
+                            let is_rust_mod_ns = src_file.language == Language::Rust
+                                && recv_tail
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.is_ascii_lowercase() || c == '_')
+                                    .unwrap_or(false);
                             if let Some(list) =
                                 syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
                             {
-                                let is_rust_mod_ns = src_file.language == Language::Rust
-                                    && recv_tail
-                                        .chars()
-                                        .next()
-                                        .map(|c| c.is_ascii_lowercase() || c == '_')
-                                        .unwrap_or(false);
                                 for dst in list {
                                     if is_rust_mod_ns && dst.kind == SymbolKind::Method {
                                         continue;
                                     }
                                     resolved.push((*dst, 0.96, "imported_ns_call"));
+                                }
+                            } else if let Some((_real_fid, real_sid)) = resolve_through_barrels(
+                                *dst_fid,
+                                callee_name,
+                                &syms_by_file_name,
+                                &barrel_star,
+                                &barrel_named,
+                                &mut barrel_cache,
+                            ) {
+                                if let Some(dst) = sym_by_id.get(&real_sid) {
+                                    if !(is_rust_mod_ns && dst.kind == SymbolKind::Method) {
+                                        resolved.push((*dst, 0.96, "imported_ns_barrel"));
+                                    }
                                 }
                             }
                         }
@@ -2377,6 +3828,13 @@ pub fn resolve_all_edges(
                     .map(|(o, _)| o.to_string());
 
                 let resolve_fn_ret = |fname: &str| -> Option<String> {
+                    if let Some(o) = caller_owner.as_ref() {
+                        if let Some(t) =
+                            fn_return_type_by_owner.get(&(o.clone(), fname.to_string()))
+                        {
+                            return Some(t.clone());
+                        }
+                    }
                     let cands = fn_return_types_by_name.get(fname)?;
                     let mut uniq_types: HashSet<&str> = HashSet::new();
                     let mut scoped_types: HashSet<&str> = HashSet::new();
@@ -2422,9 +3880,7 @@ pub fn resolve_all_edges(
                     None
                 };
 
-                let raw_local_bind = fn_local_binds
-                    .and_then(|m| m.get(recv_tail).cloned())
-                    .or_else(|| mod_local_binds.and_then(|m| m.get(recv_tail).cloned()));
+                let raw_local_bind = lookup_local_bind(recv_tail);
 
                 let resolved_local_bind: Option<String> = match raw_local_bind {
                     Some(ref s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
@@ -2449,7 +3905,7 @@ pub fn resolve_all_edges(
                     });
 
                 if let Some(type_name) = inferred_type {
-                    let clean_type = type_name
+                    let mut clean_type = type_name
                         .split('<')
                         .next()
                         .unwrap_or(&type_name)
@@ -2460,84 +3916,238 @@ pub fn resolve_all_edges(
                         .next()
                         .unwrap_or(&type_name)
                         .to_string();
-
-                    if let Some(list) =
-                        syms_by_type_method.get(&(clean_type.clone(), callee_name.clone()))
+                    // Follow 1-hop Python generic type aliases: `Concrete = InnerModel[int]; c = Concrete(); c.model_dump()`
+                    if let Some(aliased) = fn_local_binds
+                        .and_then(|m| m.get(&clean_type))
+                        .or_else(|| mod_local_binds.and_then(|m| m.get(&clean_type)))
                     {
-                        // Prefer methods in imported files or same file
-                        let scoped: Vec<&&Symbol> = list
-                            .iter()
-                            .filter(|s| {
-                                s.file_id == *file_id
-                                    || file_imports
-                                        .map(|imps| imps.contains(&s.file_id))
-                                        .unwrap_or(false)
-                            })
-                            .collect();
-                        if !scoped.is_empty() {
-                            for dst in scoped {
-                                resolved.push((*dst, 0.96, "typed_recv_scoped"));
+                        if !aliased.starts_with('@') && aliased != &clean_type {
+                            clean_type = aliased.clone();
+                        }
+                    }
+                    dispatch_type = Some(clean_type.clone());
+
+                    // Resolve the exact class symbol `T` in lexical scope BEFORE falling back to
+                    // global short-name lookup: enclosing fn -> same file -> explicit import -> star import.
+                    // Prevents `class Model(Base)` in `use_lazy.py` from colliding with `tc/base.py:Model`
+                    // or `tests/test_aliases.py:test_x::Model(BaseModel)` from colliding with `Model(RootModel)`!
+                    let mut lex_cls: Option<&Symbol> = None;
+                    if caller_qname != "<module>" {
+                        let fn_cls_qname = format!("{}::{}", caller_qname, clean_type);
+                        if let Some(c) = sym_by_file_qname.get(&(*file_id, fn_cls_qname)) {
+                            if is_class_like(c) {
+                                lex_cls = Some(*c);
                             }
-                        } else {
-                            // Prefer exported (`pub`) production definitions over crate-internal helpers
-                            // when multiple same-name types exist across modules (e.g. `runtime::Handle::current`
-                            // vs internal `scheduler::Handle::current` / `time::Handle::current`).
-                            let prod_list: Vec<&&Symbol> = list
-                                .iter()
-                                .filter(|s| {
-                                    !s.is_test
-                                        && file_by_id
-                                            .get(&s.file_id)
-                                            .map(|f| {
-                                                !f.is_test
-                                                    && languages_compatible(src_file.language, f.language)
-                                                    && (src_file.language != Language::Rust
-                                                        || rust_ws.can_reach(
-                                                            &src_file.path,
-                                                            &f.path,
-                                                            src_is_test,
-                                                        ))
-                                            })
-                                            .unwrap_or(false)
-                                })
-                                .collect();
-                            let exported_prod: Vec<&&Symbol> = prod_list
+                        }
+                    }
+                    if lex_cls.is_none() {
+                        if let Some(list) = syms_by_file_name.get(&(*file_id, clean_type.clone())) {
+                            let same_cls: Vec<&Symbol> = list
                                 .iter()
                                 .copied()
-                                .filter(|s| s.exported)
+                                .filter(|s| is_class_like(s))
                                 .collect();
-                            let chosen: &[&&Symbol] =
-                                if !exported_prod.is_empty() && exported_prod.len() <= 3 {
-                                    &exported_prod
-                                } else if !prod_list.is_empty() {
-                                    &prod_list
-                                } else {
-                                    &[]
-                                };
-                            if !chosen.is_empty() && chosen.len() <= 3 {
-                                for dst in chosen {
-                                    resolved.push((**dst, 0.88, "typed_recv_global"));
-                                }
-                            } else if list.len() <= 3 && src_file.language != Language::Rust {
-                                for dst in list {
-                                    resolved.push((*dst, 0.88, "typed_recv_global"));
+                            if let Some(top) =
+                                same_cls.iter().copied().find(|s| s.qualified_name == clean_type)
+                            {
+                                lex_cls = Some(top);
+                            } else if same_cls.len() == 1 {
+                                lex_cls = Some(same_cls[0]);
+                            }
+                        }
+                    }
+                    if lex_cls.is_none() {
+                        if let Some((dst_fid, orig_name)) =
+                            file_imp_binds.and_then(|m| m.get(&clean_type))
+                        {
+                            let lookup_name = orig_name.as_deref().unwrap_or(&clean_type);
+                            if let Some((_rfid, rsid)) = resolve_through_barrels(
+                                *dst_fid,
+                                lookup_name,
+                                &syms_by_file_name,
+                                &barrel_star,
+                                &barrel_named,
+                                &mut barrel_cache,
+                            ) {
+                                if let Some(c) = sym_by_id.get(&rsid) {
+                                    if is_class_like(c) {
+                                        lex_cls = Some(*c);
+                                    }
                                 }
                             }
                         }
                     }
-                    // Also traverse embedded structs / superclasses (`s.BaseMethod()`, `child.inherited()`)
-                    if resolved.is_empty() {
-                        for dst in resolve_in_ancestors(
-                            &clean_type,
-                            callee_name,
-                            *file_id,
-                            file_imports,
-                            &supertypes_by_class,
-                            &syms_by_type_method,
-                            &file_by_id,
-                        ) {
-                            resolved.push((dst, 0.92, "typed_recv_inherited"));
+                    if lex_cls.is_none() {
+                        if let Some(stars) = star_imported_files.get(file_id) {
+                            let mut hits: Vec<&Symbol> = Vec::new();
+                            for &star_fid in stars {
+                                if let Some((_rfid, rsid)) = resolve_through_barrels(
+                                    star_fid,
+                                    &clean_type,
+                                    &syms_by_file_name,
+                                    &barrel_star,
+                                    &barrel_named,
+                                    &mut barrel_cache,
+                                ) {
+                                    if let Some(c) = sym_by_id.get(&rsid) {
+                                        if is_class_like(c) && !hits.iter().any(|h| h.id == c.id) {
+                                            hits.push(*c);
+                                        }
+                                    }
+                                }
+                            }
+                            if hits.len() == 1 {
+                                lex_cls = Some(hits[0]);
+                            }
                         }
+                    }
+
+                    if let Some(cls) = lex_cls {
+                        dispatch_class_id = Some(cls.id);
+                        if let Some(mlist) =
+                            methods_by_class_id.get(&(cls.id, callee_name.clone()))
+                        {
+                            for dst in mlist {
+                                resolved.push((*dst, 0.96, "typed_recv_scoped"));
+                            }
+                        }
+                        // Allow split-file `impl Type` / Go package methods when the class is defined
+                        // in Rust/Go/C# and its method lives in another file of the same crate/package.
+                        if resolved.is_empty()
+                            && matches!(
+                                src_file.language,
+                                Language::Rust | Language::Go | Language::CSharp
+                            )
+                        {
+                            if let Some(list) =
+                                syms_by_type_method.get(&(clean_type.clone(), callee_name.clone()))
+                            {
+                                let same_scope: Vec<&&Symbol> = list
+                                    .iter()
+                                    .filter(|s| {
+                                        s.file_id == cls.file_id
+                                            || (src_file.language == Language::Rust
+                                                && rust_ws.crate_prefix_of(&s.file_path)
+                                                    == rust_ws.crate_prefix_of(&cls.file_path))
+                                            || (src_file.language == Language::Go
+                                                && parent_dir(&s.file_path)
+                                                    == parent_dir(&cls.file_path))
+                                    })
+                                    .collect();
+                                if !same_scope.is_empty() && same_scope.len() <= 3 {
+                                    for dst in same_scope {
+                                        resolved.push((*dst, 0.94, "typed_recv_scoped"));
+                                    }
+                                }
+                            }
+                        }
+                        // Walk ONLY this exact class's resolved base `sym_id`s (never another file's `Model`!)
+                        if resolved.is_empty() {
+                            for dst in resolve_method_in_base_ids(cls.id, callee_name) {
+                                resolved.push((dst, 0.92, "typed_recv_inherited"));
+                            }
+                        }
+                        // Since `clean_type` resolved to a concrete local/imported class `cls` that
+                        // does NOT have `callee_name`, block Priority 2d/5 from guessing an unrelated method!
+                        if resolved.is_empty() {
+                            has_known_external_type = true;
+                        }
+                    } else {
+                        if let Some(list) =
+                            syms_by_type_method.get(&(clean_type.clone(), callee_name.clone()))
+                        {
+                            // Prefer methods in imported files or same file
+                            let scoped: Vec<&&Symbol> = list
+                                .iter()
+                                .filter(|s| {
+                                    s.file_id == *file_id
+                                        || file_imports
+                                            .map(|imps| imps.contains(&s.file_id))
+                                            .unwrap_or(false)
+                                })
+                                .collect();
+                            if !scoped.is_empty() {
+                                for dst in scoped {
+                                    resolved.push((*dst, 0.96, "typed_recv_scoped"));
+                                }
+                            } else {
+                                // Prefer exported (`pub`) production definitions over crate-internal helpers
+                                // when multiple same-name types exist across modules (e.g. `runtime::Handle::current`
+                                // vs internal `scheduler::Handle::current` / `time::Handle::current`).
+                                let prod_list: Vec<&&Symbol> = list
+                                    .iter()
+                                    .filter(|s| {
+                                        !s.is_test
+                                            && file_by_id
+                                                .get(&s.file_id)
+                                                .map(|f| {
+                                                    !f.is_test
+                                                        && languages_compatible(
+                                                            src_file.language,
+                                                            f.language,
+                                                        )
+                                                        && (src_file.language != Language::Rust
+                                                            || rust_ws.can_reach(
+                                                                &src_file.path,
+                                                                &f.path,
+                                                                src_is_test,
+                                                            ))
+                                                })
+                                                .unwrap_or(false)
+                                    })
+                                    .collect();
+                                let exported_prod: Vec<&&Symbol> = prod_list
+                                    .iter()
+                                    .copied()
+                                    .filter(|s| s.exported)
+                                    .collect();
+                                let chosen: &[&&Symbol] =
+                                    if !exported_prod.is_empty() && exported_prod.len() <= 3 {
+                                        &exported_prod
+                                    } else if !prod_list.is_empty() {
+                                        &prod_list
+                                    } else {
+                                        &[]
+                                    };
+                                if !chosen.is_empty() && chosen.len() <= 3 {
+                                    for dst in chosen {
+                                        resolved.push((**dst, 0.88, "typed_recv_global"));
+                                    }
+                                } else if list.len() <= 3 && src_file.language != Language::Rust {
+                                    for dst in list {
+                                        resolved.push((*dst, 0.88, "typed_recv_global"));
+                                    }
+                                }
+                            }
+                        }
+                        // Also traverse embedded structs / superclasses (`s.BaseMethod()`, `child.inherited()`)
+                        if resolved.is_empty() {
+                            for dst in resolve_in_ancestors(
+                                &clean_type,
+                                callee_name,
+                                *file_id,
+                                file_imports,
+                                &supertypes_by_class,
+                                &syms_by_type_method,
+                                &file_by_id,
+                            ) {
+                                resolved.push((dst, 0.92, "typed_recv_inherited"));
+                            }
+                        }
+                    }
+                    // If the receiver has a known UpperCamelCase type that does NOT exist in this repo
+                    // (e.g. `self._pool = httpcore.ConnectionPool(...)`, `Generator`, `Vec`, `Context`),
+                    // never fall through to untyped Priority 2d or Priority 5 and match an unrelated repo method!
+                    if resolved.is_empty()
+                        && clean_type
+                            .chars()
+                            .next()
+                            .map(|c| c.is_ascii_uppercase())
+                            .unwrap_or(false)
+                        && !syms_by_name.contains_key(&clean_type)
+                        && !supertypes_by_class.contains_key(&clean_type)
+                    {
+                        has_known_external_type = true;
                     }
                 }
             }
@@ -2588,6 +4198,7 @@ pub fn resolve_all_edges(
                 && !is_super_recv
                 && !is_self_recv_call
                 && !recv_tail_is_type
+                && !has_known_external_type
                 && !is_generic_ctor_or_stdlib
             {
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
@@ -2611,6 +4222,7 @@ pub fn resolve_all_edges(
                 && !is_super_recv
                 && !is_self_recv_call
                 && !recv_tail_is_type
+                && !has_known_external_type
                 && !is_generic_ctor_or_stdlib
             {
                 if let Some(imps) = file_imports {
@@ -2675,6 +4287,17 @@ pub fn resolve_all_edges(
             {
                 continue;
             }
+            if src_file.language == Language::Python
+                && py_external_bindings
+                    .get(file_id)
+                    .map(|s| s.contains(callee_name))
+                    .unwrap_or(false)
+                && file_imp_binds.and_then(|m| m.get(callee_name)).is_none()
+                && !syms_by_file_name.contains_key(&(*file_id, callee_name.clone()))
+                && lookup_local_bind(callee_name).is_none()
+            {
+                continue;
+            }
             // 1a: Explicit imported symbol binding
             if let Some(binds) = file_imp_binds {
                 if let Some((dst_fid, orig_name)) = binds.get(callee_name) {
@@ -2683,7 +4306,9 @@ pub fn resolve_all_edges(
                         syms_by_file_name.get(&(*dst_fid, target_name.to_string()))
                     {
                         for dst in list {
-                            if src_file.language == Language::Rust && dst.kind == SymbolKind::Method {
+                            if matches!(src_file.language, Language::Rust | Language::Python)
+                                && dst.kind == SymbolKind::Method
+                            {
                                 continue;
                             }
                             resolved.push((*dst, 1.0, "imported_symbol"));
@@ -2697,7 +4322,9 @@ pub fn resolve_all_edges(
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
                     for dst in list {
                         if Some(dst.id) != src_sym_id {
-                            if src_file.language == Language::Rust && dst.kind == SymbolKind::Method {
+                            if matches!(src_file.language, Language::Rust | Language::Python)
+                                && dst.kind == SymbolKind::Method
+                            {
                                 continue;
                             }
                             resolved.push((*dst, 0.92, "same_file"));
@@ -2728,7 +4355,39 @@ pub fn resolve_all_edges(
             }
 
             // 1c: Wildcard/file-level imported symbol
-            if resolved.is_empty() {
+            // In Python, `import rich` or `from rich.console import Console` does NOT bring
+            // `rich.print` or `Console.print` into bare local scope — ONLY explicit `from mod import *`
+            // (`star_imported_files`) does!
+            if resolved.is_empty() && src_file.language == Language::Python {
+                if let Some(star_fids) = star_imported_files.get(file_id) {
+                    let mut star_hits: Vec<&Symbol> = Vec::new();
+                    let mut seen_sids: HashSet<i64> = HashSet::new();
+                    for &dst_fid in star_fids {
+                        if let Some((_rfid, rsid)) = resolve_through_barrels(
+                            dst_fid,
+                            callee_name,
+                            &syms_by_file_name,
+                            &barrel_star,
+                            &barrel_named,
+                            &mut barrel_cache,
+                        ) {
+                            if let Some(dst) = sym_by_id.get(&rsid) {
+                                if dst.kind != SymbolKind::Method && seen_sids.insert(dst.id) {
+                                    star_hits.push(*dst);
+                                }
+                            }
+                        }
+                    }
+                    if !star_hits.is_empty() && star_hits.len() <= 3 {
+                        for dst in star_hits {
+                            resolved.push((dst, 0.85, "imported_file"));
+                        }
+                    }
+                }
+            } else if resolved.is_empty()
+                && !ignored_calls.contains(callee_name.as_str())
+                && !ignored_calls.contains(callee_name.to_ascii_lowercase().as_str())
+            {
                 if let Some(imps) = file_imports {
                     let mut imp_hits: Vec<&Symbol> = Vec::new();
                     for dst_fid in imps {
@@ -2770,6 +4429,242 @@ pub fn resolve_all_edges(
                         for dst in tauri_hits {
                             resolved.push((dst, 0.95, "tauri_ipc"));
                         }
+                    }
+                }
+            }
+        }
+
+        // Python callable-instance invocation (`highlighter(text)`, `self.highlighter(title)`, `c(4)`,
+        // closure `highlighter(...)`, local copy `h = self.h; h(...)`, module-level `top = Marker(); top(5)`):
+        // when calling a variable or attribute whose inferred type is a class with `__call__`
+        // (directly or inherited), link directly to that class's `__call__` method!
+        // Note: also run when Priority 1b only matched a module-level `SymbolKind::Constant` singleton
+        // (e.g. `top = Marker()` under `if __name__ == "__main__":`).
+        let only_const_matches = !resolved.is_empty()
+            && resolved
+                .iter()
+                .all(|(s, _, _)| s.kind == SymbolKind::Constant);
+        if src_file.language == Language::Python && (resolved.is_empty() || only_const_matches) {
+            let caller_owner_short = caller_qname
+                .split("::")
+                .next()
+                .filter(|_| caller_qname.contains("::"))
+                .or_else(|| caller_qname.rsplit_once('.').map(|(o, _)| o))
+                .map(|o| o.to_string());
+
+            let lookup_owner_field_ty = |owner: &str, fname: &str| -> Option<String> {
+                if let Some(t) = field_type_by_owner.get(&(owner.to_string(), fname.to_string())) {
+                    return Some(t.clone());
+                }
+                let mut visited: HashSet<String> = HashSet::new();
+                let mut q: std::collections::VecDeque<(String, usize)> =
+                    std::collections::VecDeque::new();
+                visited.insert(owner.to_string());
+                q.push_back((owner.to_string(), 0));
+                while let Some((cur, depth)) = q.pop_front() {
+                    if depth >= 6 {
+                        continue;
+                    }
+                    if let Some(bases) = supertypes_by_class.get(&cur) {
+                        for b in bases {
+                            if let Some(t) =
+                                field_type_by_owner.get(&(b.clone(), fname.to_string()))
+                            {
+                                return Some(t.clone());
+                            }
+                            if visited.insert(b.clone()) {
+                                q.push_back((b.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+                None
+            };
+
+            let inferred_callable_ty: Option<String> = if receiver.is_none() {
+                let raw_bind = lookup_local_bind(callee_name);
+                match raw_bind {
+                    Some(ref s) if s.starts_with("@ret:") => {
+                        let fname = &s[5..];
+                        caller_owner_short
+                            .as_ref()
+                            .and_then(|o| fn_return_type_by_owner.get(&(o.clone(), fname.to_string())).cloned())
+                            .or_else(|| {
+                                let cands = fn_return_types_by_name.get(fname)?;
+                                let uniq: HashSet<&str> = cands.iter().map(|(_, t)| t.as_str()).collect();
+                                if uniq.len() == 1 {
+                                    uniq.into_iter().next().map(|x| x.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                    }
+                    Some(ref s) if s.starts_with("@field:") => {
+                        let fname = &s[7..];
+                        caller_owner_short
+                            .as_deref()
+                            .and_then(|o| lookup_owner_field_ty(o, fname))
+                            .or_else(|| {
+                                let cands = field_types_by_name.get(fname)?;
+                                let scoped: HashSet<&str> = cands
+                                    .iter()
+                                    .filter(|(fid, _)| {
+                                        *fid == *file_id
+                                            || file_imports
+                                                .map(|imps| imps.contains(fid))
+                                                .unwrap_or(false)
+                                    })
+                                    .map(|(_, t)| t.as_str())
+                                    .collect();
+                                if scoped.len() == 1 {
+                                    scoped.into_iter().next().map(|x| x.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                    }
+                    other => other,
+                }
+            } else if let Some(recv_raw) = receiver.as_deref() {
+                if recv_raw == "self" || recv_raw == "cls" {
+                    caller_owner_short
+                        .as_deref()
+                        .and_then(|o| lookup_owner_field_ty(o, callee_name))
+                        .or_else(|| {
+                            let cands = field_types_by_name.get(callee_name)?;
+                            let scoped: HashSet<&str> = cands
+                                .iter()
+                                .filter(|(fid, _)| {
+                                    *fid == *file_id
+                                        || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
+                                })
+                                .map(|(_, t)| t.as_str())
+                                .collect();
+                            if scoped.len() == 1 {
+                                scoped.into_iter().next().map(|x| x.to_string())
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    let rtail = recv_raw.rsplit('.').next().unwrap_or(recv_raw);
+                    let r_ty = lookup_local_bind(rtail).filter(|s| !s.starts_with('@'));
+                    r_ty.as_deref().and_then(|o| lookup_owner_field_ty(o, callee_name))
+                }
+            } else {
+                None
+            };
+
+            if let Some(mut ty_name) = inferred_callable_ty {
+                if let Some(aliased) = lookup_local_bind(&ty_name) {
+                    if !aliased.starts_with('@') && aliased != ty_name {
+                        ty_name = aliased;
+                    }
+                }
+                let clean_ty = ty_name
+                    .split(['<', '['])
+                    .next()
+                    .unwrap_or(&ty_name)
+                    .trim()
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&ty_name)
+                    .to_string();
+                if clean_ty
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false)
+                {
+                    dispatch_type = Some(clean_ty.clone());
+                    let mut lex_cls: Option<&Symbol> = None;
+                    if caller_qname != "<module>" {
+                        let fn_cls_qname = format!("{}::{}", caller_qname, clean_ty);
+                        if let Some(c) = sym_by_file_qname.get(&(*file_id, fn_cls_qname)) {
+                            if is_class_like(c) {
+                                lex_cls = Some(*c);
+                            }
+                        }
+                    }
+                    if lex_cls.is_none() {
+                        if let Some(list) = syms_by_file_name.get(&(*file_id, clean_ty.clone())) {
+                            if let Some(c) = list
+                                .iter()
+                                .copied()
+                                .find(|s| is_class_like(s) && s.qualified_name == clean_ty)
+                                .or_else(|| list.iter().copied().find(|s| is_class_like(s)))
+                            {
+                                lex_cls = Some(c);
+                            }
+                        }
+                    }
+                    if lex_cls.is_none() {
+                        if let Some((dst_fid, orig_name)) =
+                            file_imp_binds.and_then(|m| m.get(&clean_ty))
+                        {
+                            let lookup_name = orig_name.as_deref().unwrap_or(&clean_ty);
+                            if let Some((_rfid, rsid)) = resolve_through_barrels(
+                                *dst_fid,
+                                lookup_name,
+                                &syms_by_file_name,
+                                &barrel_star,
+                                &barrel_named,
+                                &mut barrel_cache,
+                            ) {
+                                if let Some(c) = sym_by_id.get(&rsid) {
+                                    if is_class_like(c) {
+                                        lex_cls = Some(*c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let reason_label = if receiver.is_some() {
+                        "py_field_dunder_call"
+                    } else {
+                        "py_dunder_call"
+                    };
+                    let mut call_targets: Vec<(&Symbol, f64, &'static str)> = Vec::new();
+                    if let Some(cls) = lex_cls {
+                        dispatch_class_id = Some(cls.id);
+                        if let Some(mlist) =
+                            methods_by_class_id.get(&(cls.id, "__call__".to_string()))
+                        {
+                            for dst in mlist {
+                                call_targets.push((*dst, 0.94, reason_label));
+                            }
+                        }
+                        if call_targets.is_empty() {
+                            for dst in resolve_method_in_base_ids(cls.id, "__call__") {
+                                call_targets.push((dst, 0.92, reason_label));
+                            }
+                        }
+                    } else if clean_ty.len() >= 2 {
+                        if let Some(list) =
+                            syms_by_type_method.get(&(clean_ty.clone(), "__call__".to_string()))
+                        {
+                            if list.len() <= 2 {
+                                for dst in list {
+                                    call_targets.push((*dst, 0.88, reason_label));
+                                }
+                            }
+                        }
+                        if call_targets.is_empty() {
+                            for dst in resolve_in_ancestors(
+                                &clean_ty,
+                                "__call__",
+                                *file_id,
+                                file_imports,
+                                &supertypes_by_class,
+                                &syms_by_type_method,
+                                &file_by_id,
+                            ) {
+                                call_targets.push((dst, 0.88, reason_label));
+                            }
+                        }
+                    }
+                    if !call_targets.is_empty() {
+                        resolved.extend(call_targets);
                     }
                 }
             }
@@ -2818,6 +4713,7 @@ pub fn resolve_all_edges(
         if resolved.is_empty()
             && !is_self_recv_call
             && !is_explicit_type_recv
+            && !has_known_external_type
             && (!is_dot_instance_call || dot_name_is_distinctive)
             && callee_name.len() >= 4
             && !ignored_calls.contains(callee_name.as_str())
@@ -2907,6 +4803,140 @@ pub fn resolve_all_edges(
             }
         }
 
+        // Polymorphic dispatch: when a call resolves to a base-class method (e.g.
+        // `transport.handle_request(...)` -> `BaseTransport::handle_request`), also link to
+        // subclass overrides (`MockTransport::handle_request`, `WSGITransport::handle_request`, ...)
+        // at weight 0.78 (< 0.80 cycle gate so cycles stays cycle-free while impact/dead see overrides).
+        if !resolved.is_empty() {
+            let mut poly_overrides: Vec<&Symbol> = Vec::new();
+            let mut existing_ids: HashSet<i64> = resolved.iter().map(|(s, _, _)| s.id).collect();
+            for (dst, _w, reason) in &resolved {
+                if dst.kind != SymbolKind::Method
+                    || !matches!(
+                        *reason,
+                        "typed_recv_scoped"
+                            | "typed_recv_global"
+                            | "typed_recv_inherited"
+                            | "self_method"
+                            | "inherited_self_method"
+                            | "imported_file_method"
+                            | "same_file_method"
+                            | "py_dunder_call"
+                            | "py_field_dunder_call"
+                    )
+                {
+                    continue;
+                }
+                let Some((base_owner, _)) = dst
+                    .qualified_name
+                    .rsplit_once("::")
+                    .or_else(|| dst.qualified_name.rsplit_once('.'))
+                else {
+                    continue;
+                };
+                // Rule: for an object of static type `T`, link to the method `T` inherits plus
+                // overrides in subclasses of `T` ONLY — never sibling subclasses of `T`'s base!
+                // Prefer exact `dispatch_class_id` traversal over `resolved_subs_by_sym_id` so
+                // same-named test classes (`Model`) never inherit subclasses from unrelated files.
+                let mut found_for_base: Vec<&Symbol> = Vec::new();
+                if let Some(root_cls_id) = dispatch_class_id {
+                    let mut visited_ids: HashSet<i64> = HashSet::new();
+                    let mut id_q: std::collections::VecDeque<(i64, usize)> =
+                        std::collections::VecDeque::new();
+                    visited_ids.insert(root_cls_id);
+                    id_q.push_back((root_cls_id, 0));
+                    while let Some((cur_id, depth)) = id_q.pop_front() {
+                        if depth >= 4 {
+                            continue;
+                        }
+                        if let Some(subs) = resolved_subs_by_sym_id.get(&cur_id) {
+                            for &sub_id in subs {
+                                if !visited_ids.insert(sub_id) {
+                                    continue;
+                                }
+                                if let Some(ov_list) =
+                                    methods_by_class_id.get(&(sub_id, dst.name.clone()))
+                                {
+                                    for ov in ov_list {
+                                        if existing_ids.contains(&ov.id)
+                                            || Some(ov.id) == src_sym_id
+                                        {
+                                            continue;
+                                        }
+                                        let Some(df) = file_by_id.get(&ov.file_id) else {
+                                            continue;
+                                        };
+                                        if !languages_compatible(src_file.language, df.language) {
+                                            continue;
+                                        }
+                                        if !src_is_test && (ov.is_test || df.is_test) {
+                                            continue;
+                                        }
+                                        found_for_base.push(*ov);
+                                    }
+                                }
+                                id_q.push_back((sub_id, depth + 1));
+                            }
+                        }
+                    }
+                } else {
+                    let root_type = dispatch_type.as_deref().unwrap_or(base_owner);
+                    if !subclasses_by_base.contains_key(root_type) {
+                        continue;
+                    }
+                    let mut visited_subs: HashSet<String> = HashSet::new();
+                    let mut sub_q: std::collections::VecDeque<(String, usize)> =
+                        std::collections::VecDeque::new();
+                    visited_subs.insert(root_type.to_string());
+                    sub_q.push_back((root_type.to_string(), 0));
+                    while let Some((cur, depth)) = sub_q.pop_front() {
+                        if depth >= 4 {
+                            continue;
+                        }
+                        if let Some(subs) = subclasses_by_base.get(&cur) {
+                            for sub in subs {
+                                if !visited_subs.insert(sub.clone()) {
+                                    continue;
+                                }
+                                if let Some(ov_list) =
+                                    syms_by_type_method.get(&(sub.clone(), dst.name.clone()))
+                                {
+                                    for ov in ov_list {
+                                        if existing_ids.contains(&ov.id)
+                                            || Some(ov.id) == src_sym_id
+                                        {
+                                            continue;
+                                        }
+                                        let Some(df) = file_by_id.get(&ov.file_id) else {
+                                            continue;
+                                        };
+                                        if !languages_compatible(src_file.language, df.language) {
+                                            continue;
+                                        }
+                                        if !src_is_test && (ov.is_test || df.is_test) {
+                                            continue;
+                                        }
+                                        found_for_base.push(*ov);
+                                    }
+                                }
+                                sub_q.push_back((sub.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+                if !found_for_base.is_empty() && found_for_base.len() <= 10 {
+                    for ov in found_for_base {
+                        if existing_ids.insert(ov.id) {
+                            poly_overrides.push(ov);
+                        }
+                    }
+                }
+            }
+            for ov in poly_overrides {
+                resolved.push((ov, 0.78, "polymorphic_override"));
+            }
+        }
+
         for (dst, weight, reason) in resolved {
             if Some(dst.id) == src_sym_id {
                 continue;
@@ -2940,78 +4970,6 @@ pub fn resolve_all_edges(
                         detail: "test_call".to_string(),
                     });
                 }
-            }
-        }
-    }
-
-    // =========================================================================
-    // LAYER 3A: Inheritance / Trait Implementations
-    // =========================================================================
-    for (file_id, sym_qname, supertype_name) in &raw_supertypes {
-        let src_sym_id = sym_by_file_qname
-            .get(&(*file_id, sym_qname.clone()))
-            .map(|s| s.id);
-        let short_sup = supertype_name
-            .rsplit("::")
-            .next()
-            .unwrap_or(supertype_name)
-            .rsplit('.')
-            .next()
-            .unwrap_or(supertype_name);
-        if let Some(targets) = syms_by_name.get(short_sup) {
-            let src_file_opt = file_by_id.get(file_id).copied();
-            let src_is_t = src_file_opt.map(|f| f.is_test).unwrap_or(false);
-            let file_imps = imported_files.get(file_id);
-            let compat_targets: Vec<&Symbol> = targets
-                .iter()
-                .copied()
-                .filter(|s| {
-                    matches!(
-                        s.kind,
-                        SymbolKind::Class
-                            | SymbolKind::Struct
-                            | SymbolKind::Interface
-                            | SymbolKind::Trait
-                    ) && match (src_file_opt, file_by_id.get(&s.file_id)) {
-                        (Some(sf), Some(df)) => {
-                            languages_compatible(sf.language, df.language)
-                                && (sf.language != Language::Rust
-                                    || rust_ws.can_reach(&sf.path, &df.path, src_is_t))
-                        }
-                        _ => false,
-                    }
-                })
-                .collect();
-            let preferred: Vec<&Symbol> = compat_targets
-                .iter()
-                .copied()
-                .filter(|s| {
-                    s.file_id == *file_id
-                        || file_imps.map(|m| m.contains(&s.file_id)).unwrap_or(false)
-                })
-                .collect();
-            let (chosen, inh_weight) = if !preferred.is_empty() {
-                (preferred, 0.90)
-            } else if compat_targets.len() <= 2 {
-                // Unimported global fallback: keep below `cycles` 0.80 gate
-                (compat_targets, 0.72)
-            } else {
-                (Vec::new(), 0.72)
-            };
-            for dst in chosen {
-                if Some(dst.id) == src_sym_id {
-                    continue;
-                }
-                edges.push(GraphEdge {
-                    src_file_id: *file_id,
-                    dst_file_id: dst.file_id,
-                    src_symbol_id: src_sym_id,
-                    dst_symbol_id: Some(dst.id),
-                    kind: EdgeKind::Inherits,
-                    weight: inh_weight,
-                    line: None,
-                    detail: supertype_name.clone(),
-                });
             }
         }
     }
@@ -3345,6 +5303,7 @@ fn resolve_py_submodule(
     raw_module: &str,
     imported_name: &str,
     path_to_id: &HashMap<String, i64>,
+    py_roots: &[String],
 ) -> Option<i64> {
     let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
     if raw.is_empty() || imported_name.is_empty() || imported_name == "*" {
@@ -3367,8 +5326,15 @@ fn resolve_py_submodule(
         return try_match_file(&joined, path_to_id);
     }
     let base = format!("{}/{}", raw.replace('.', "/"), imported_name);
-    try_match_file(&base, path_to_id)
-        .or_else(|| try_match_file(&format!("src/{}", base), path_to_id))
+    if let Some(id) = try_match_file(&base, path_to_id) {
+        return Some(id);
+    }
+    for root in py_roots {
+        if let Some(id) = try_match_file(&format!("{}/{}", root, base), path_to_id) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 /// Walk class inheritance ancestors (`supertypes_by_class`) via BFS up to depth 6 to resolve
