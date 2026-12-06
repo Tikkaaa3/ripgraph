@@ -506,6 +506,88 @@ impl GraphStore {
         Ok(out)
     }
 
+    pub fn file_count(&self) -> Result<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Fast distinct `file_id` lookup for a set of symbol IDs (used by lazy `query` subgraph loading).
+    pub fn file_ids_for_symbol_ids(&self, symbol_ids: &[i64]) -> Result<Vec<i64>> {
+        if symbol_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in symbol_ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!("SELECT DISTINCT file_id FROM symbols WHERE id IN ({})", ph);
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.get::<_, i64>(0))?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Fast case-insensitive exact symbol-name lookup returning owning `file_id`s.
+    pub fn file_ids_for_exact_names(&self, names_lower: &[String]) -> Result<Vec<i64>> {
+        if names_lower.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ph = vec!["?"; names_lower.len()].join(",");
+        let sql = format!(
+            "SELECT DISTINCT file_id FROM symbols WHERE LOWER(name) IN ({}) LIMIT 80",
+            ph
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(names_lower.iter()), |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Fast subgraph edge loader for lazy `query`: loads edges originating from or targeting `file_ids`.
+    pub fn edges_for_file_ids(&self, file_ids: &[i64], limit: usize) -> Result<Vec<GraphEdge>> {
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chunk = &file_ids[..file_ids.len().min(200)];
+        let ph = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail
+             FROM edges
+             WHERE src_file_id IN ({ph}) OR dst_file_id IN ({ph})
+             LIMIT {limit}",
+            ph = ph,
+            limit = limit
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let iter = chunk.iter().chain(chunk.iter());
+        let rows = stmt.query_map(rusqlite::params_from_iter(iter), |r| {
+            Ok(GraphEdge {
+                src_file_id: r.get(0)?,
+                dst_file_id: r.get(1)?,
+                src_symbol_id: r.get(2)?,
+                dst_symbol_id: r.get(3)?,
+                kind: EdgeKind::from_str(&r.get::<_, String>(4)?),
+                weight: r.get(5)?,
+                line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
+                detail: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Fast file-scoped symbol loader for `slice` and `slice --outline` (avoids loading all 46K+ symbols!).
     pub fn symbols_for_file_ids(&self, file_ids: &[i64]) -> Result<Vec<Symbol>> {
         if file_ids.is_empty() {
@@ -929,6 +1011,51 @@ impl GraphStore {
         let mut out: Vec<(i64, f64)> = merged.into_iter().collect();
         out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Exact phrase search in `files_fts` for hyphenated flags / error codes / snake_case idioms
+    /// (e.g. `unused-import` -> `"unused import"`, `ignore-paths` -> `"ignore paths"`).
+    pub fn fts_search_file_phrases(&self, phrases: &[String], limit: usize) -> Result<Vec<(i64, f64)>> {
+        let mut fts_phrases: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in phrases {
+            let words: Vec<String> = raw
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| w.len() >= 2)
+                .map(|w| w.to_ascii_lowercase())
+                .collect();
+            if words.len() >= 2 && words.len() <= 5 {
+                let expr = format!("\"{}\"", words.join(" "));
+                if seen.insert(expr.clone()) {
+                    fts_phrases.push(expr);
+                    if fts_phrases.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        if fts_phrases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let match_expr = fts_phrases.join(" OR ");
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id, bm25(files_fts, 0.0, 6.0, 2.5) AS rank
+             FROM files_fts
+             WHERE files_fts MATCH ?1
+             ORDER BY rank ASC
+             LIMIT ?2",
+        )?;
+        let mut out: Vec<(i64, f64)> = Vec::new();
+        if let Ok(rows) = stmt.query_map(params![match_expr, limit as i64], |r| {
+            let fid: i64 = r.get(0)?;
+            let rank: f64 = r.get(1)?;
+            Ok((fid, (-rank).max(0.01)))
+        }) {
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
         Ok(out)
     }
 }

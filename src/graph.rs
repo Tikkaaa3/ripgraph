@@ -308,6 +308,28 @@ impl CodeGraph {
         depth: usize,
         max_candidates: usize,
     ) -> (Vec<RankedSymbol>, Vec<String>, bool) {
+        self.retrieve_query_candidates_with_signals(
+            task,
+            fts_hits,
+            file_fts_hits,
+            &[],
+            depth,
+            max_candidates,
+        )
+    }
+
+    /// Full multi-signal hybrid retrieval fusing `symbols_fts`, whole-file `files_fts`,
+    /// in-file line-to-symbol density (`line_sym_hits`, `(symbol_id, raw_score, distinct_terms)`),
+    /// exact identifiers, and capped PPR neighborhood expansion.
+    pub fn retrieve_query_candidates_with_signals(
+        &self,
+        task: &str,
+        fts_hits: &[(i64, f64)],
+        file_fts_hits: &[(i64, f64)],
+        line_sym_hits: &[(i64, f64, usize)],
+        depth: usize,
+        max_candidates: usize,
+    ) -> (Vec<RankedSymbol>, Vec<String>, bool) {
         let tokens = tokenize_query(task);
         let task_words: Vec<&str> = task.split_whitespace().collect();
         let is_short_lookup = task_words.len() <= 4;
@@ -721,6 +743,54 @@ impl CodeGraph {
             }
         }
 
+        // 1a. Fuse exact in-file line-to-symbol hit density (`line_sym_hits`) for top `files_fts` files!
+        //     Maps whole-file matches directly onto the exact enclosing function/method whose lines
+        //     actually contain the query terms & hyphenated phrases, lifting Function Recall@5 and
+        //     rewarding files where multiple query terms cluster inside a single function.
+        if !line_sym_hits.is_empty() {
+            let mut per_file_max: HashMap<i64, f64> = HashMap::new();
+            for &(sid, raw, _) in line_sym_hits {
+                if let Some(s) = self.symbols.get(&sid) {
+                    per_file_max
+                        .entry(s.file_id)
+                        .and_modify(|m| {
+                            if raw > *m {
+                                *m = raw;
+                            }
+                        })
+                        .or_insert(raw);
+                }
+            }
+            for &(sid, raw, distinct_terms) in line_sym_hits {
+                let Some(s) = self.symbols.get(&sid) else {
+                    continue;
+                };
+                if !mentions_test && (s.is_test || is_file_test(s.file_id)) {
+                    continue;
+                }
+                let fval = file_fts_norm.get(&s.file_id).copied().unwrap_or(0.0);
+                if fval <= 0.05 {
+                    continue;
+                }
+                let fmax = per_file_max.get(&s.file_id).copied().unwrap_or(1.0).max(1e-9);
+                let local_norm = (raw / fmax).clamp(0.0, 1.0);
+                // Reward exact in-function term clustering (`>= 2` distinct terms inside one function)
+                let cluster_bonus = if distinct_terms >= 3 {
+                    12.0
+                } else if distinct_terms == 2 {
+                    6.0
+                } else {
+                    0.0
+                };
+                let add = (34.0 * local_norm + cluster_bonus) * fval;
+                *sym_scores.entry(sid).or_insert(0.0) += add;
+                sym_reasons
+                    .entry(sid)
+                    .or_insert_with(|| "line_body_match".to_string());
+                file_top_scores.entry(s.file_id).or_default().push(add);
+            }
+        }
+
         // 1b. Fuse whole-file Okapi BM25 (`files_fts`) into symbol ranking and file PageRank seeds!
         //     Boosts the top 2 highest-scoring symbols inside top-ranked BM25 files (preserving exact
         //     function-level localization), and seeds the best symbol of any high-BM25 file that had
@@ -752,7 +822,7 @@ impl CodeGraph {
                 } else {
                     1.0
                 };
-                let boost = 82.0 * fval * file_w;
+                let boost = 58.0 * fval * file_w;
 
                 if let Some(list) = syms_per_file.get_mut(&fid) {
                     list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));

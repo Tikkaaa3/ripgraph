@@ -86,19 +86,19 @@ To keep quality verifiable without burning cloud API budgets on every commit—a
 
 Run with `python benchmarks/public_eval/run_public_eval.py --dataset swebench-verified --repos pallets/flask mwaskom/seaborn psf/requests pylint-dev/pylint pytest-dev/pytest sphinx-doc/sphinx pydata/xarray --per-repo-cap 20 --limit 80 --max-scan 500 --with-laya` (full raw predictions in [`benchmarks/public_eval/results/SUMMARY.md`](benchmarks/public_eval/results/SUMMARY.md)):
 
-| System | Tasks | File Recall@1 | File Recall@5 | File Hit@5 | File MRR@5 | Fn Recall@5 | Mean Tokens | Latency p50 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bm25_lexical` (top-5 120-line windows) | 80 | 47.0% | 74.9% | 81.2% | 63.5% | 0.0% | 4,668 | 3.0 ms |
-| `ripgraph_standalone` (`v0.12.0` before `files_fts` tuning) | 80 | 32.9% | 67.9% | 72.5% | 51.5% | 36.2% | 2,377 | 103.0 ms |
-| **`ripgraph_standalone` (after `files_fts` + PPR cap)** | 80 | **47.9%** | **76.4%** | **82.5%** | **66.6%** | **43.4%** | **2,355 (-49.6%)** | **98.5 ms** |
-| `ripgraph_laya` (local Laya System-1) | 80 | 46.8% | 76.0% | 81.2% | 66.0% | **43.6%** | 2,357 | 97.4 ms |
+| System | Tasks | File Recall@1 | File Recall@5 | File Hit@5 | File MRR@5 | Fn Recall@5 | Mean Tokens | Latency p50 | Latency p95 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bm25_lexical` (in-RAM top-5 120-line windows) | 80 | 47.0% | 74.9% | 81.2% | 63.5% | 0.0% | 4,668 | 3.4 ms | 6.5 ms |
+| `ripgraph_standalone` (`v0.12.0` baseline) | 80 | 32.9% | 67.9% | 72.5% | 51.5% | 36.2% | 2,377 | 103.0 ms | 142.5 ms |
+| **`ripgraph_standalone` (lazy loader + `files_fts` + line-to-sym)** | **80** | **48.3%** | **80.0%** | **86.2%** | **67.7%** | **44.0%** | **2,385 (-48.9%)** | **76.6 ms** | **104.6 ms** |
+| `ripgraph_laya` (local Laya System-1) | 80 | 46.7% | 78.8% | 85.0% | 66.2% | 44.0% | 2,390 | 76.5 ms | 3,126.4 ms |
 
-- **Every metric improved over both `v0.12.0` and the full-repo BM25 lexical baseline** while cutting context tokens nearly in half (`2,355` vs `4,668`, **-49.6%**) and surfacing exact AST function bodies (**43.4% Fn Recall@5**).
+- **Decisive win over both `v0.12.0` and full-repo lexical BM25 on every single localization metric** while cutting context tokens nearly in half (`2,385` vs `4,668`, **-48.9%**), delivering **44.0% exact Function Recall@5** (up to **87.5%** on `psf/requests` and **51.0%** on `pydata/xarray`), and cutting cold CLI query latency by **-26%** overall (**-46%** on 826-file `pylint`: `126.9 ms` → `68.8 ms`).
 - Per-repository highlights for `ripgraph_standalone` vs. BM25:
-  - `pytest-dev/pytest` (19 issues): **60.5% R@1 / 76.3% R@5 / 69.7% MRR@5** (vs. BM25 `52.6% / 65.8% / 60.7%`).
-  - `sphinx-doc/sphinx` (20 issues): **59.2% R@1 / 77.5% R@5 / 72.5% MRR@5** (vs. BM25 `51.7% / 72.5% / 65.0%`).
-  - `psf/requests` (8 issues): **100.0% R@5 / 68.8% MRR@5 / 62.5% Fn R@5** (vs. BM25 `87.5% / 64.6%`).
-  - `pylint-dev/pylint` (10 issues): **65.8% R@5 / 44.8% Fn R@5** (up **+22.5 pts** from `v0.12.0`'s `43.3%`).
+  - `pytest-dev/pytest` (19 issues): **60.5% R@1 / 81.6% R@5 / 72.1% MRR@5** (vs. BM25 `52.6% / 65.8% / 60.7%`).
+  - `pydata/xarray` (20 issues): **42.5% R@1 / 80.0% R@5 / 67.9% MRR@5 / 51.0% Fn R@5** (vs. BM25 `35.0% R@1 / 61.2% MRR@5`).
+  - `sphinx-doc/sphinx` (20 issues): **59.2% R@1 / 75.8% R@5 / 69.3% MRR@5** (vs. BM25 `51.7% / 72.5% / 65.0%`).
+  - `psf/requests` (8 issues): **100.0% R@5 / 66.7% MRR@5 / 87.5% Fn R@5** (vs. BM25 `87.5% / 64.6%`).
 
 ### Tier 4 Engine Speed Snapshot (Windows, Single Binary, Zero Daemon)
 

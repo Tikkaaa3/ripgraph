@@ -267,7 +267,22 @@ pub fn rerank_query_candidates(
         return "structural".to_string();
     }
     let task_lower = task.to_ascii_lowercase();
-    let mentions_test = task_lower.contains("test") || task_lower.contains("spec");
+    let mentions_test = task.split_whitespace().any(|w| {
+        let wl = w
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '.' && c != '/')
+            .to_ascii_lowercase();
+        matches!(
+            wl.as_str(),
+            "tests" | "e2e" | "specs" | "test_suite" | "testsuite"
+        ) || wl.starts_with("tests/")
+            || wl.starts_with("testing/")
+            || wl.contains(".test.")
+            || wl.contains("_test.")
+    }) || task_lower.contains("unit test")
+        || task_lower.contains("integration test")
+        || task_lower.contains("test suite")
+        || task_lower.contains("test file")
+        || task_lower.contains("spec file");
     let ident_tokens = extract_code_identifiers(task);
     let word_count = task
         .split_whitespace()
@@ -383,15 +398,42 @@ pub fn rerank_query_candidates(
         ),
     ];
 
+    let q_needles: Vec<String> = task_lower
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| w.len() >= 4)
+        .map(|w| w.to_string())
+        .collect();
+
     for &idx in &chosen_indices {
         let c = &candidates[idx];
-        let win = read_line_window(
-            repo_root,
-            &c.symbol.file_path,
-            c.symbol.start_line + 3,
-            4,
-            300,
-        );
+        // Center Laya's code window on the best query-matching line inside the symbol's body
+        // rather than blindly showing only the first 8 lines of a long method.
+        let mut center_line = c.symbol.start_line + 3;
+        if !q_needles.is_empty() && c.symbol.end_line > c.symbol.start_line + 6 {
+            if let Ok(src) = fs::read_to_string(repo_root.join(&c.symbol.file_path)) {
+                let mut best_hits = 0usize;
+                for (i0, ln) in src
+                    .lines()
+                    .enumerate()
+                    .skip(c.symbol.start_line.saturating_sub(1))
+                    .take(
+                        c.symbol
+                            .end_line
+                            .saturating_sub(c.symbol.start_line)
+                            .min(180)
+                            + 1,
+                    )
+                {
+                    let ll = ln.to_ascii_lowercase();
+                    let hits = q_needles.iter().filter(|n| ll.contains(n.as_str())).count();
+                    if hits > best_hits {
+                        best_hits = hits;
+                        center_line = i0 + 1;
+                    }
+                }
+            }
+        }
+        let win = read_line_window(repo_root, &c.symbol.file_path, center_line, 4, 340);
         let body_or_doc = if !c.symbol.doc.is_empty() && !win.is_empty() {
             format!(
                 "Doc: {}\nSnippet:\n{}",
@@ -446,13 +488,22 @@ pub fn rerank_query_candidates(
         .fold(f64::NEG_INFINITY, f64::max);
     let spread = max_p - min_p;
 
-    // Damped contrast scaling (`spread.max(0.25)`): prevents tiny 0.04-0.07 encoder jitter from
-    // scrambling strong structural hits while still letting genuine semantic gaps (>= 0.25) jump to #1!
-    let laya_weight = if is_conceptual_intent { 0.42 } else { 0.32 };
+    // Adaptive Laya weight driven by Laya's own conviction (`spread`):
+    // - When Laya sees a decisive semantic gap (`spread >= 0.25`) on a zero-identifier conceptual
+    //   query, trust it (`0.48`) so true intent hits (e.g. `dedup_guard`) rise to the top.
+    // - When Laya's probability spread is narrow/uncertain (`< 0.25`), keep weight conservative
+    //   (`0.20`) so small encoder jitter never flips a strong whole-file BM25 winner.
+    let laya_weight = if is_conceptual_intent && spread >= 0.25 {
+        0.48
+    } else if is_conceptual_intent && spread >= 0.14 {
+        0.30
+    } else {
+        0.18
+    };
     let struct_weight = 1.0 - laya_weight;
 
     for (idx, p) in raw_probs {
-        let norm_p = if spread >= 0.04 {
+        let norm_p = if spread >= 0.08 {
             let rel_scaled = ((p - min_p) / spread.max(0.25)).clamp(0.0, 1.0);
             (0.65 * rel_scaled + 0.35 * p).clamp(0.0, 1.0)
         } else {

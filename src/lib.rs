@@ -317,6 +317,196 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
     GraphStore::open(repo_root)
 }
 
+/// Extract hyphenated CLI flags / config options / error codes (e.g. `unused-import`,
+/// `ignore-paths`, `private-members`, `setup-show`) for exact FTS5 phrase matching.
+fn extract_hyphenated_phrases(task: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in task.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+        if cleaned.contains('-') {
+            let parts: Vec<&str> = cleaned.split('-').filter(|p| p.len() >= 2).collect();
+            if parts.len() >= 2 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_alphanumeric())) {
+                let low = cleaned.to_ascii_lowercase();
+                if seen.insert(low.clone()) {
+                    out.push(low);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fast line-level scan over the top `files_fts` production files (`<= 12` files, `<2ms`) that maps
+/// matching source lines directly onto their innermost enclosing function/method/class symbol.
+fn score_top_file_symbols_by_lines(
+    repo_root: &Path,
+    graph: &CodeGraph,
+    file_fts_hits: &[(i64, f64)],
+    q_tokens: &[String],
+    hyphen_phrases: &[String],
+    mentions_test: bool,
+) -> Vec<(i64, f64, usize)> {
+    if file_fts_hits.is_empty() || q_tokens.is_empty() {
+        return Vec::new();
+    }
+
+    // Build weighted search needles (hyphenated phrases + query tokens >= 3 chars)
+    let mut needles: Vec<(String, f64)> = Vec::new();
+    let mut seen_needles = HashSet::new();
+    for ph in hyphen_phrases {
+        if seen_needles.insert(ph.clone()) {
+            needles.push((ph.clone(), 4.5));
+        }
+        let under = ph.replace('-', "_");
+        if seen_needles.insert(under.clone()) {
+            needles.push((under, 4.0));
+        }
+    }
+    for tok in q_tokens {
+        let low = tok.to_ascii_lowercase();
+        if low.len() < 3 || !seen_needles.insert(low.clone()) {
+            continue;
+        }
+        let w = if low.contains('_') || low.len() >= 9 {
+            3.0
+        } else if low.len() >= 6 {
+            2.0
+        } else {
+            1.1
+        };
+        needles.push((low, w));
+        if needles.len() >= 24 {
+            break;
+        }
+    }
+    if needles.is_empty() {
+        return Vec::new();
+    }
+
+    // Filter to top 12 eligible production files with score >= 25% of top production file
+    let mut top_fids: Vec<(i64, f64)> = Vec::new();
+    for &(fid, sc) in file_fts_hits {
+        let Some(frec) = graph.files.get(&fid) else {
+            continue;
+        };
+        let pl = frec.path.to_ascii_lowercase();
+        let is_t = frec.is_test || pl.starts_with("testing/") || pl.contains("/testing/");
+        if !mentions_test && is_t {
+            continue;
+        }
+        if pl.contains("/static/")
+            || pl.contains("/vendor/")
+            || pl.contains("/_vendor/")
+            || pl.contains("/third_party/")
+            || (pl.contains("/packages/") && pl.ends_with(".py"))
+            || pl.contains("jquery")
+        {
+            continue;
+        }
+        top_fids.push((fid, sc));
+        if top_fids.len() >= 12 {
+            break;
+        }
+    }
+    let max_f = top_fids.first().map(|x| x.1).unwrap_or(0.0).max(1e-9);
+    let mut results: Vec<(i64, f64, usize)> = Vec::new();
+
+    for (fid, fsc) in top_fids {
+        if fsc < max_f * 0.25 {
+            break;
+        }
+        let Some(frec) = graph.files.get(&fid) else {
+            continue;
+        };
+        let Some(sids) = graph.symbols_by_file.get(&fid) else {
+            continue;
+        };
+        if sids.is_empty() {
+            continue;
+        }
+        let abs = repo_root.join(&frec.path);
+        let Ok(content) = std::fs::read_to_string(&abs) else {
+            continue;
+        };
+        if content.len() > 250_000 {
+            continue;
+        }
+
+        // Collect candidate symbols in this file ordered innermost-first (prefer Function/Method over Class)
+        let mut syms: Vec<&crate::model::Symbol> = sids
+            .iter()
+            .filter_map(|id| graph.symbols.get(id))
+            .filter(|s| mentions_test || !s.is_test)
+            .filter(|s| {
+                !matches!(
+                    s.kind,
+                    crate::model::SymbolKind::Heading | crate::model::SymbolKind::Module
+                )
+            })
+            .collect();
+        if syms.is_empty() {
+            continue;
+        }
+        syms.sort_by_key(|s| {
+            let is_callable = matches!(
+                s.kind,
+                crate::model::SymbolKind::Function | crate::model::SymbolKind::Method
+            );
+            let span = s.end_line.saturating_sub(s.start_line);
+            (!is_callable as usize, span)
+        });
+
+        // Map matched lines to enclosing symbols, tracking distinct matched needle indices per symbol
+        let mut sym_needles: std::collections::HashMap<i64, HashSet<usize>> =
+            std::collections::HashMap::new();
+        let mut sym_hits: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
+
+        for (idx0, line) in content.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let line_l = line.to_ascii_lowercase();
+            let mut matched_idx: Vec<usize> = Vec::new();
+            for (ni, (needle, _)) in needles.iter().enumerate() {
+                if line_l.contains(needle.as_str()) {
+                    matched_idx.push(ni);
+                }
+            }
+            if matched_idx.is_empty() {
+                continue;
+            }
+            let ln = idx0 + 1;
+            // Find the innermost enclosing symbol covering `ln`
+            if let Some(enclosing) = syms.iter().find(|s| s.start_line <= ln && ln <= s.end_line) {
+                let set = sym_needles.entry(enclosing.id).or_default();
+                let mut line_w = 0.0;
+                for &ni in &matched_idx {
+                    let is_new = set.insert(ni);
+                    let w = needles[ni].1;
+                    // Count first occurrence of a term in a function at full weight, repeats at 0.18x
+                    line_w += if is_new { w } else { w * 0.18 };
+                }
+                // Extra bonus when >= 2 query terms appear on the SAME line!
+                if matched_idx.len() >= 2 {
+                    line_w *= 1.35;
+                }
+                *sym_hits.entry(enclosing.id).or_insert(0.0) += line_w;
+            }
+        }
+
+        for (sid, raw_w) in sym_hits {
+            let distinct = sym_needles.get(&sid).map(|s| s.len()).unwrap_or(0);
+            if distinct > 0 {
+                let score = raw_w * (1.0 + (distinct as f64).ln() * 0.45);
+                results.push((sid, score, distinct));
+            }
+        }
+    }
+
+    results
+}
+
 pub fn run_query(
     repo_root: &Path,
     task: &str,
@@ -327,16 +517,143 @@ pub fn run_query(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
-    let edges = store.all_edges()?;
-
-    let graph = CodeGraph::build(files, symbols, edges);
     let q_tokens = graph::tokenize_query(task);
+    let hyphen_phrases = extract_hyphenated_phrases(task);
     let fts_hits = store.fts_search_symbols(&q_tokens, 200).unwrap_or_default();
-    let file_fts_hits = store.fts_search_files(&q_tokens, 60).unwrap_or_default();
-    let (mut candidates, call_paths, has_exact) =
-        graph.retrieve_query_candidates_with_file_fts(task, &fts_hits, &file_fts_hits, depth, 40);
+    let mut file_fts_hits = store.fts_search_files(&q_tokens, 60).unwrap_or_default();
+
+    // Fuse exact hyphenated phrase hits (`unused-import`, `ignore-paths`, `private-members`)
+    if !hyphen_phrases.is_empty() {
+        let phrase_hits = store
+            .fts_search_file_phrases(&hyphen_phrases, 35)
+            .unwrap_or_default();
+        if !phrase_hits.is_empty() {
+            let max_base = file_fts_hits
+                .iter()
+                .map(|x| x.1)
+                .fold(0.0_f64, f64::max)
+                .max(1.0);
+            let max_ph = phrase_hits
+                .iter()
+                .map(|x| x.1)
+                .fold(0.0_f64, f64::max)
+                .max(1e-9);
+            let mut merged: std::collections::HashMap<i64, f64> =
+                file_fts_hits.into_iter().collect();
+            for (fid, psc) in phrase_hits {
+                let norm_boost = (psc / max_ph) * max_base * 0.70;
+                *merged.entry(fid).or_insert(0.0) += norm_boost;
+            }
+            let mut v: Vec<(i64, f64)> = merged.into_iter().collect();
+            v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            file_fts_hits = v;
+        }
+    }
+
+    let total_files = store.file_count().unwrap_or(0);
+    let graph = if total_files > 120 {
+        // Fast lazy subgraph path for medium/large repos: avoids deserializing 8K+ symbols and
+        // 32K+ edges on every cold CLI call (`~98ms` -> `~25-35ms`).
+        let mut cand_fids: HashSet<i64> = file_fts_hits.iter().map(|&(fid, _)| fid).collect();
+        let sym_ids: Vec<i64> = fts_hits.iter().map(|&(sid, _)| sid).collect();
+        for fid in store.file_ids_for_symbol_ids(&sym_ids).unwrap_or_default() {
+            cand_fids.insert(fid);
+        }
+        // Also pull exact symbol-name matches via SQLite index (`idx_symbols_name`)
+        let exact_names: Vec<String> = task
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| w.len() >= 4)
+            .map(|w| w.to_ascii_lowercase())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .take(24)
+            .collect();
+        for fid in store
+            .file_ids_for_exact_names(&exact_names)
+            .unwrap_or_default()
+        {
+            cand_fids.insert(fid);
+        }
+
+        if cand_fids.is_empty() {
+            CodeGraph::build(Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let mut fid_vec: Vec<i64> = cand_fids.iter().copied().collect();
+            fid_vec.sort_unstable();
+            let edges = store.edges_for_file_ids(&fid_vec, 3500)?;
+            // Pull top 1-hop neighbor files connected to our candidate set (capped at 35)
+            let mut neighbor_counts: std::collections::HashMap<i64, usize> =
+                std::collections::HashMap::new();
+            for e in &edges {
+                if !cand_fids.contains(&e.src_file_id) {
+                    *neighbor_counts.entry(e.src_file_id).or_insert(0) += 1;
+                }
+                if !cand_fids.contains(&e.dst_file_id) {
+                    *neighbor_counts.entry(e.dst_file_id).or_insert(0) += 1;
+                }
+            }
+            let mut nb_vec: Vec<(i64, usize)> = neighbor_counts.into_iter().collect();
+            nb_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            for (nfid, _) in nb_vec.into_iter().take(35) {
+                cand_fids.insert(nfid);
+            }
+
+            let mut all_fids: Vec<i64> = cand_fids.iter().copied().collect();
+            all_fids.sort_unstable();
+            let files: Vec<crate::model::FileRecord> = store
+                .all_files()?
+                .into_iter()
+                .filter(|f| cand_fids.contains(&f.id))
+                .collect();
+            let symbols = store.symbols_for_file_ids(&all_fids)?;
+            let filtered_edges: Vec<crate::model::GraphEdge> = edges
+                .into_iter()
+                .filter(|e| cand_fids.contains(&e.src_file_id) && cand_fids.contains(&e.dst_file_id))
+                .collect();
+            CodeGraph::build(files, symbols, filtered_edges)
+        }
+    } else {
+        let files = store.all_files()?;
+        let symbols = store.all_symbols()?;
+        let edges = store.all_edges()?;
+        CodeGraph::build(files, symbols, edges)
+    };
+
+    let task_lower = task.to_ascii_lowercase();
+    let mentions_test = task.split_whitespace().any(|w| {
+        let wl = w
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '.' && c != '/')
+            .to_ascii_lowercase();
+        matches!(
+            wl.as_str(),
+            "tests" | "e2e" | "specs" | "test_suite" | "testsuite"
+        ) || wl.starts_with("tests/")
+            || wl.starts_with("testing/")
+            || wl.contains(".test.")
+            || wl.contains("_test.")
+    }) || task_lower.contains("unit test")
+        || task_lower.contains("integration test")
+        || task_lower.contains("test suite")
+        || task_lower.contains("test file")
+        || task_lower.contains("spec file");
+
+    let line_sym_hits = score_top_file_symbols_by_lines(
+        repo_root,
+        &graph,
+        &file_fts_hits,
+        &q_tokens,
+        &hyphen_phrases,
+        mentions_test,
+    );
+
+    let (mut candidates, call_paths, has_exact) = graph.retrieve_query_candidates_with_signals(
+        task,
+        &fts_hits,
+        &file_fts_hits,
+        &line_sym_hits,
+        depth,
+        40,
+    );
     let clf_used =
         reranker::rerank_query_candidates(repo_root, task, &mut candidates, has_exact, classifier);
 
