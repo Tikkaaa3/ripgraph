@@ -273,6 +273,9 @@ enum Commands {
         /// Filter by symbol kind (function, method, struct, enum, trait, class, interface, type, const)
         #[arg(long)]
         kind: Option<String>,
+        /// Maximum items shown per section (0 = unlimited)
+        #[arg(long, default_value_t = 80)]
+        limit: usize,
         /// Output format: xml, md, json
         #[arg(long, default_value = "xml")]
         format: String,
@@ -1063,17 +1066,19 @@ fn run_cli() -> Result<()> {
             path_prefix,
             include_exported,
             kind,
+            limit,
             format,
             no_sync,
         } => {
             let (root, cwd) = resolve_repo_root(cli.repo)?;
             let norm_pref = path_prefix.map(|p| ripgraph::normalize_spec_from_cwd(&root, &cwd, &p));
             let kf = kind.as_deref().map(parse_symbol_kind_flag);
-            let out = ripgraph::run_dead(
+            let out = ripgraph::run_dead_with_limit(
                 &root,
                 norm_pref.as_deref(),
                 include_exported,
                 kf,
+                limit,
                 OutputFormat::from_str(&format),
                 !no_sync,
             )?;

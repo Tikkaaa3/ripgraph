@@ -1896,6 +1896,32 @@ pub fn run_arch_with_options(
     Ok(out)
 }
 
+/// Check if `ident` appears as a whole ASCII identifier in `line` (ignoring `//` and `#` comments).
+fn line_contains_whole_ident(line: &str, ident: &str) -> bool {
+    let code_part = line
+        .split("//")
+        .next()
+        .unwrap_or(line);
+    let bytes = code_part.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let is_id_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let left_ok = i == 0 || !is_id_byte(bytes[i - 1]);
+            let right_ok = i + needle.len() == bytes.len() || !is_id_byte(bytes[i + needle.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Audit unreferenced (`unused`) vs `test_only` symbols (`ripgraph dead`).
 pub fn run_dead(
     repo_root: &Path,
@@ -1905,27 +1931,146 @@ pub fn run_dead(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
+    run_dead_with_limit(
+        repo_root,
+        path_prefix,
+        include_exported,
+        kind_filter,
+        80,
+        format,
+        auto_sync,
+    )
+}
+
+/// Audit unreferenced (`unused`) vs `test_only` symbols with configurable output `--limit` (`0` = unlimited)
+/// and whole-word value/callback/re-export/macro reference verification against `files_fts`.
+pub fn run_dead_with_limit(
+    repo_root: &Path,
+    path_prefix: Option<&str>,
+    include_exported: bool,
+    kind_filter: Option<model::SymbolKind>,
+    limit: usize,
+    format: OutputFormat,
+    auto_sync: bool,
+) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
     let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?)
         .with_raw_calls(store.raw_calls()?);
-    let rep = graph.find_dead_symbols(path_prefix, include_exported, kind_filter);
+    let mut rep = graph.find_dead_symbols(path_prefix, include_exported, kind_filter);
+
+    // Filter out false positives where a function/symbol is referenced by value (e.g. `.map(group_json)`,
+    // window procedure `Some(close_requests)`, `pub use foo::canvas_file_name`, or `#[serde(default = "...")]`)
+    // by checking `files_fts` + exact whole-word non-comment occurrences outside the symbol's own lines!
+    let mut file_text_cache: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut verified_unused = Vec::with_capacity(rep.unused.len());
+    for entry in rep.unused.into_iter() {
+        let s = &entry.symbol;
+        let cand_fids = store
+            .fts_search_files_for_ident(&s.name, 24)
+            .unwrap_or_default();
+        let mut used_in_prod = false;
+        let mut test_ref_files: Vec<String> = Vec::new();
+
+        // Always include s.file_id itself so same-file `.map(group_json)` or callback refs are checked too
+        let mut check_fids: Vec<i64> = vec![s.file_id];
+        for fid in cand_fids {
+            if fid != s.file_id {
+                check_fids.push(fid);
+            }
+        }
+
+        for fid in check_fids {
+            let Some(frec) = graph.files.get(&fid) else {
+                continue;
+            };
+            if !frec.language.is_code() {
+                continue;
+            }
+            let lines = file_text_cache.entry(fid).or_insert_with(|| {
+                std::fs::read_to_string(repo_root.join(&frec.path))
+                    .map(|c| c.lines().map(|l| l.to_string()).collect())
+                    .unwrap_or_default()
+            });
+            let mut found_here = false;
+            for (idx0, line) in lines.iter().enumerate() {
+                let ln = idx0 + 1;
+                if fid == s.file_id && ln >= s.start_line && ln <= s.end_line {
+                    continue;
+                }
+                if line_contains_whole_ident(line, &s.name) {
+                    found_here = true;
+                    break;
+                }
+            }
+            if found_here {
+                let pl = frec.path.to_ascii_lowercase();
+                let is_t = frec.is_test || pl.starts_with("testing/") || pl.contains("/testing/");
+                if is_t {
+                    if !test_ref_files.contains(&frec.path) {
+                        test_ref_files.push(frec.path.clone());
+                    }
+                } else {
+                    used_in_prod = true;
+                    break;
+                }
+            }
+        }
+
+        if used_in_prod {
+            continue;
+        }
+        if !test_ref_files.is_empty() {
+            let nl = s.name.to_ascii_lowercase();
+            let is_test_helper = nl.starts_with("test_")
+                || nl.starts_with("mock_")
+                || nl.starts_with("stub_")
+                || nl.starts_with("fake_")
+                || nl.starts_with("fixture_");
+            if !is_test_helper {
+                rep.test_only.push(crate::graph::DeadSymbolEntry {
+                    symbol: entry.symbol,
+                    test_callers: test_ref_files,
+                });
+            }
+        } else {
+            verified_unused.push(entry);
+        }
+    }
+    rep.unused = verified_unused;
 
     if format == OutputFormat::Json {
         return Ok(serde_json::to_string_pretty(&rep)?);
     }
+
+    let eff_limit = if limit == 0 { usize::MAX } else { limit };
+    let unused_shown = rep.unused.len().min(eff_limit);
+    let unused_trunc = rep.unused.len().saturating_sub(unused_shown);
+    let test_shown = rep.test_only.len().min(eff_limit);
+    let test_trunc = rep.test_only.len().saturating_sub(test_shown);
+
     let mut out = String::new();
     if format == OutputFormat::Xml {
         out.push_str(&format!(
-            "<dead_code repo=\"{}\" scanned=\"{}\" unused=\"{}\" test_only=\"{}\" include_exported=\"{}\">\n",
+            "<dead_code repo=\"{}\" scanned=\"{}\" unused=\"{}\" unused_shown=\"{}\" unused_truncated=\"{}\" test_only=\"{}\" test_only_shown=\"{}\" test_only_truncated=\"{}\" include_exported=\"{}\">\n",
             repo_display_name(repo_root),
             rep.scanned_symbols,
             rep.unused.len(),
+            unused_shown,
+            unused_trunc,
             rep.test_only.len(),
+            test_shown,
+            test_trunc,
             include_exported
         ));
         if !rep.unused.is_empty() {
-            out.push_str("  <unused>\n");
-            for item in rep.unused.iter().take(80) {
+            out.push_str(&format!(
+                "  <unused shown=\"{}\" total=\"{}\" truncated=\"{}\">\n",
+                unused_shown,
+                rep.unused.len(),
+                unused_trunc
+            ));
+            for item in rep.unused.iter().take(eff_limit) {
                 let s = &item.symbol;
                 out.push_str(&format!(
                     "    {}:L{}-{} | {} ({})\n",
@@ -1936,11 +2081,22 @@ pub fn run_dead(
                     s.kind.as_str()
                 ));
             }
+            if unused_trunc > 0 {
+                out.push_str(&format!(
+                    "    <!-- ... (+{} more unused symbols omitted; pass --in <path>, --limit 0, or --format json to view all) -->\n",
+                    unused_trunc
+                ));
+            }
             out.push_str("  </unused>\n");
         }
         if !rep.test_only.is_empty() {
-            out.push_str("  <test_only>\n");
-            for item in rep.test_only.iter().take(80) {
+            out.push_str(&format!(
+                "  <test_only shown=\"{}\" total=\"{}\" truncated=\"{}\">\n",
+                test_shown,
+                rep.test_only.len(),
+                test_trunc
+            ));
+            for item in rep.test_only.iter().take(eff_limit) {
                 let s = &item.symbol;
                 out.push_str(&format!(
                     "    {}:L{}-{} | {} ({}) — tests: {}\n",
@@ -1950,6 +2106,12 @@ pub fn run_dead(
                     s.qualified_name,
                     s.kind.as_str(),
                     item.test_callers.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            if test_trunc > 0 {
+                out.push_str(&format!(
+                    "    <!-- ... (+{} more test-only symbols omitted; pass --in <path>, --limit 0, or --format json to view all) -->\n",
+                    test_trunc
                 ));
             }
             out.push_str("  </test_only>\n");
@@ -1964,8 +2126,12 @@ pub fn run_dead(
             rep.test_only.len()
         ));
         if !rep.unused.is_empty() {
-            out.push_str("### Unreferenced Symbols\n");
-            for item in rep.unused.iter().take(80) {
+            out.push_str(&format!(
+                "### Unreferenced Symbols (showing {}/{})\n",
+                unused_shown,
+                rep.unused.len()
+            ));
+            for item in rep.unused.iter().take(eff_limit) {
                 let s = &item.symbol;
                 out.push_str(&format!(
                     "- `{}:L{}-{}` `{}` ({})\n",
@@ -1976,11 +2142,21 @@ pub fn run_dead(
                     s.kind.as_str()
                 ));
             }
+            if unused_trunc > 0 {
+                out.push_str(&format!(
+                    "\n_... +{} more omitted (pass `--in <path>`, `--limit 0`, or `--format json` to view all)_\n",
+                    unused_trunc
+                ));
+            }
             out.push('\n');
         }
         if !rep.test_only.is_empty() {
-            out.push_str("### Test-Only Symbols\n");
-            for item in rep.test_only.iter().take(80) {
+            out.push_str(&format!(
+                "### Test-Only Symbols (showing {}/{})\n",
+                test_shown,
+                rep.test_only.len()
+            ));
+            for item in rep.test_only.iter().take(eff_limit) {
                 let s = &item.symbol;
                 out.push_str(&format!(
                     "- `{}:L{}-{}` `{}` — tests: `{}`\n",
@@ -1989,6 +2165,12 @@ pub fn run_dead(
                     s.end_line,
                     s.qualified_name,
                     item.test_callers.iter().take(4).cloned().collect::<Vec<_>>().join("`, `")
+                ));
+            }
+            if test_trunc > 0 {
+                out.push_str(&format!(
+                    "\n_... +{} more omitted (pass `--in <path>`, `--limit 0`, or `--format json` to view all)_\n",
+                    test_trunc
                 ));
             }
         }

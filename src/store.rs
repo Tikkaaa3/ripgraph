@@ -1058,6 +1058,31 @@ impl GraphStore {
         }
         Ok(out)
     }
+
+    /// Find candidate files in `files_fts` whose content contains the exact identifier `ident`
+    /// (properly splitting `snake_case` into an FTS5 adjacent phrase `"a b c"` so underscores
+    /// match SQLite's `unicode61` tokenizer). Used by `dead` to detect value/callback/re-export refs.
+    pub fn fts_search_files_for_ident(&self, ident: &str, limit: usize) -> Result<Vec<i64>> {
+        let parts: Vec<String> = ident
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expr = format!("content_text : \"{}\"", parts.join(" "));
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id FROM files_fts WHERE files_fts MATCH ?1 LIMIT ?2",
+        )?;
+        let mut out = Vec::new();
+        if let Ok(rows) = stmt.query_map(params![expr, limit as i64], |r| r.get::<_, i64>(0)) {
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Expand camelCase, PascalCase, snake_case, and path delimiters into space-separated tokens

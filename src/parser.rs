@@ -45,8 +45,14 @@ pub fn detect_is_test(rel_path: &str) -> bool {
         || lower.contains("_specs.")
         || file_name == "tests.py"
         || file_name == "test.py"
+        || file_name == "testutils.rs"
+        || file_name == "test_utils.rs"
+        || file_name == "test_helpers.rs"
+        || file_name == "test_support.rs"
         || file_name.starts_with("test_")
         || file_name.starts_with("tests_")
+        || file_name.ends_with("_test_helpers.rs")
+        || file_name.ends_with("_test_utils.rs")
 }
 
 fn build_file_fts_text(source: &str, is_test: bool) -> String {
@@ -1122,12 +1128,12 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
         _ => {}
     }
 
-    // 5. Track Rust inline `#[cfg(test)] mod tests { ... }` blocks so unit tests inside `src/*.rs`
-    //    are accurately marked `is_test = true` and never pollute production blast-radius metrics.
+    // 5. Track Rust inline `#[cfg(test)] mod tests { ... }` and `#[cfg(test)] impl ...` blocks
+    //    so unit tests and test helper methods inside `src/*.rs` are accurately marked `is_test = true`.
     let mut entered_test_mod = false;
     if ctx.language == Language::Rust
-        && kind == "mod_item"
-        && node.child_by_field_name("body").is_some()
+        && ((kind == "mod_item" && node.child_by_field_name("body").is_some())
+            || kind == "impl_item")
         && has_rust_cfg_test_attr(node, ctx)
     {
         ctx.in_test_depth += 1;
@@ -1841,7 +1847,9 @@ fn has_rust_cfg_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
     while let Some(sib) = prev {
         if sib.kind() == "attribute_item" {
             let txt = ctx.text(sib).replace(' ', "");
-            if txt.contains("cfg(test)") {
+            if txt.contains("cfg(test)")
+                || (txt.contains("cfg(") && (txt.contains("(test,") || txt.contains(",test)") || txt.contains(",test,")))
+            {
                 return true;
             }
             prev = sib.prev_sibling();
@@ -1862,7 +1870,12 @@ fn has_rust_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
     while let Some(sib) = prev {
         if sib.kind() == "attribute_item" {
             let txt = ctx.text(sib).replace(' ', "");
-            if txt == "#[test]" || txt.contains("::test]") || txt.contains("rstest") || txt.contains("cfg(test)") {
+            if txt == "#[test]"
+                || txt.contains("::test]")
+                || txt.contains("rstest")
+                || txt.contains("cfg(test)")
+                || (txt.contains("cfg(") && (txt.contains("(test,") || txt.contains(",test)") || txt.contains(",test,")))
+            {
                 return true;
             }
             prev = sib.prev_sibling();
@@ -2838,7 +2851,21 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
     } else if let Some((lhs, rhs)) = raw.rsplit_once('.') {
         (Some(clean_receiver(lhs)), rhs.trim())
     } else if let Some((lhs, rhs)) = raw.rsplit_once("::") {
-        (Some(clean_receiver(lhs)), rhs.trim())
+        // Preserve multi-segment scoped module/crate paths (`app_core::store`, `crate::images`,
+        // `std::fs`, `super::util`) so Rust resolver can resolve cross-crate / inline module calls
+        // and reject `std::*` / `core::*` / `alloc::*` stdlib paths accurately.
+        let lhs_trim = lhs.trim();
+        let trimmed_leading = lhs_trim.trim_start_matches("::");
+        let is_clean_scoped_path = trimmed_leading.contains("::")
+            && trimmed_leading
+                .split("::")
+                .all(|seg| !seg.is_empty() && is_ident(seg));
+        let recv_str = if is_clean_scoped_path {
+            trimmed_leading.to_string()
+        } else {
+            clean_receiver(lhs)
+        };
+        (Some(recv_str), rhs.trim())
     } else {
         (None, raw)
     };

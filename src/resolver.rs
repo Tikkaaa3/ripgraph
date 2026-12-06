@@ -12,11 +12,99 @@ const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "from",
     "into",
     "unwrap",
+    "unwrap_or",
+    "unwrap_or_else",
+    "unwrap_or_default",
     "expect",
     "ok",
+    "ok_or",
+    "ok_or_else",
     "err",
+    "map_err",
+    "and_then",
+    "or_else",
     "some",
     "none",
+    "is_some",
+    "is_none",
+    "is_ok",
+    "is_err",
+    "is_file",
+    "is_dir",
+    "exists",
+    "metadata",
+    "canonicalize",
+    "parent",
+    "file_name",
+    "extension",
+    "with_extension",
+    "to_path_buf",
+    "as_path",
+    "as_str",
+    "as_bytes",
+    "as_ref",
+    "as_mut",
+    "as_deref",
+    "starts_with",
+    "ends_with",
+    "trim_start",
+    "trim_end",
+    "strip_prefix",
+    "strip_suffix",
+    "to_owned",
+    "to_vec",
+    "to_lowercase",
+    "to_uppercase",
+    "to_ascii_lowercase",
+    "to_ascii_uppercase",
+    "push_str",
+    "take",
+    "swap",
+    "lock",
+    "try_lock",
+    "borrow",
+    "borrow_mut",
+    "retain",
+    "drain",
+    "dedup",
+    "sort_by",
+    "sort_unstable",
+    "truncate",
+    "reverse",
+    "chars",
+    "bytes",
+    "lines",
+    "chunks",
+    "windows",
+    "copied",
+    "cloned",
+    "flatten",
+    "flat_map",
+    "fold",
+    "any",
+    "all",
+    "position",
+    "count",
+    "first",
+    "last",
+    "nth",
+    "skip",
+    "chain",
+    "rev",
+    "peek",
+    "read_to_string",
+    "create_dir_all",
+    "remove_file",
+    "remove_dir_all",
+    "flush",
+    "display",
+    "into_bytes",
+    "isFile",
+    "isDirectory",
+    "existsSync",
+    "readFileSync",
+    "writeFileSync",
+    "statSync",
     "len",
     "is_empty",
     "push",
@@ -177,6 +265,27 @@ const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "errorf",
     "fprintf",
 ];
+
+/// Whether two source files can directly invoke each other's symbols via call resolution.
+/// Prevents JS/TS `.mjs` scripts from falsely linking to Rust `.rs` symbols via `unique_global`.
+fn languages_compatible(a: Language, b: Language) -> bool {
+    if a == b {
+        return true;
+    }
+    let is_js = |l: Language| matches!(l, Language::TypeScript | Language::Tsx | Language::JavaScript);
+    let is_c = |l: Language| matches!(l, Language::C | Language::Cpp);
+    (is_js(a) && is_js(b)) || (is_c(a) && is_c(b))
+}
+
+/// Extract the top-level crate root prefix (`crates/<name>/`) for a Rust file path when present.
+fn rust_crate_prefix(path: &str) -> Option<&str> {
+    if let Some(rest) = path.strip_prefix("crates/") {
+        if let Some((crate_dir, _)) = rest.split_once('/') {
+            return Some(&path[.."crates/".len() + crate_dir.len()]);
+        }
+    }
+    None
+}
 
 #[derive(Default)]
 struct TsConfigPaths {
@@ -1038,16 +1147,40 @@ pub fn resolve_all_edges(
         }
 
         if is_reexport {
-            // Keep barrel-to-target file edge for PageRank without polluting import_bindings
+            // Keep barrel-to-target file/symbol edge so `dead` & `impact` know re-exported symbols are public API
+            let mut reexp_dst_fid = dst_file_id;
+            let mut reexp_dst_sid: Option<i64> = None;
+            let mut detail = format!("reexport:{}", raw_module);
+            if let Some(orig) = imported_name
+                .as_deref()
+                .and_then(|s| s.strip_prefix("__reexport__:"))
+            {
+                detail = format!("reexport:{}", orig);
+                if let Some((rfid, rsid)) = resolve_through_barrels(
+                    dst_file_id,
+                    orig,
+                    &syms_by_file_name,
+                    &barrel_star,
+                    &barrel_named,
+                    &mut barrel_cache,
+                ) {
+                    reexp_dst_fid = rfid;
+                    reexp_dst_sid = Some(rsid);
+                } else if let Some(list) = syms_by_file_name.get(&(dst_file_id, orig.to_string())) {
+                    if let Some(sym) = list.first() {
+                        reexp_dst_sid = Some(sym.id);
+                    }
+                }
+            }
             edges.push(GraphEdge {
                 src_file_id: *file_id,
-                dst_file_id,
+                dst_file_id: reexp_dst_fid,
                 src_symbol_id: None,
-                dst_symbol_id: None,
+                dst_symbol_id: reexp_dst_sid,
                 kind: EdgeKind::Imports,
-                weight: 0.7,
+                weight: 1.0,
                 line: Some(*line),
-                detail: raw_module.clone(),
+                detail,
             });
             continue;
         }
@@ -1357,6 +1490,7 @@ pub fn resolve_all_edges(
         }
 
         let mut resolved: Vec<(&Symbol, f64, &'static str)> = Vec::new();
+        let mut is_self_recv_call = false;
 
         if let Some(recv_raw) = receiver {
             let recv = recv_raw
@@ -1374,6 +1508,7 @@ pub fn resolve_all_edges(
             // 2a: `self.method()`, `this.method()`, `cls.method()`, or `super().method()`
             let is_super_recv = recv_raw == "super" || recv_raw.starts_with("super(");
             if recv_raw == "self" || recv_raw == "this" || recv_raw == "Self" || recv_raw == "cls" {
+                is_self_recv_call = true;
                 let enclosing_owner = caller_qname
                     .rsplit_once("::")
                     .or_else(|| caller_qname.rsplit_once('.'))
@@ -1387,16 +1522,61 @@ pub fn resolve_all_edges(
                     {
                         resolved.push((*dst, 0.96, "self_method"));
                     } else {
-                        for dst in resolve_in_ancestors(
-                            owner,
-                            callee_name,
-                            *file_id,
-                            file_imports,
-                            &supertypes_by_class,
-                            &syms_by_type_method,
-                            &file_by_id,
-                        ) {
-                            resolved.push((dst, 0.94, "inherited_self_method"));
+                        // Split-file `impl MyType` blocks (common in Rust UI/workspace crates):
+                        // resolve `self.method()` to `MyType::method` in a sibling file of the same language/crate!
+                        let owner_short = owner
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(owner)
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(owner);
+                        if let Some(list) =
+                            syms_by_type_method.get(&(owner_short.to_string(), callee_name.clone()))
+                        {
+                            let src_crate = rust_crate_prefix(&src_file.path);
+                            let same_lang: Vec<&&Symbol> = list
+                                .iter()
+                                .filter(|s| {
+                                    Some(s.id) != src_sym_id
+                                        && file_by_id
+                                            .get(&s.file_id)
+                                            .map(|f| languages_compatible(src_file.language, f.language))
+                                            .unwrap_or(false)
+                                })
+                                .collect();
+                            let same_crate: Vec<&&Symbol> = if let Some(sc) = src_crate {
+                                same_lang
+                                    .iter()
+                                    .copied()
+                                    .filter(|s| rust_crate_prefix(&s.file_path) == Some(sc))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let chosen: &[&&Symbol] = if !same_crate.is_empty() {
+                                &same_crate
+                            } else {
+                                &same_lang
+                            };
+                            if !chosen.is_empty() && chosen.len() <= 3 {
+                                for dst in chosen {
+                                    resolved.push((**dst, 0.95, "split_impl_self_method"));
+                                }
+                            }
+                        }
+                        if resolved.is_empty() {
+                            for dst in resolve_in_ancestors(
+                                owner,
+                                callee_name,
+                                *file_id,
+                                file_imports,
+                                &supertypes_by_class,
+                                &syms_by_type_method,
+                                &file_by_id,
+                            ) {
+                                resolved.push((dst, 0.94, "inherited_self_method"));
+                            }
                         }
                     }
                 } else if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
@@ -1517,8 +1697,27 @@ pub fn resolve_all_edges(
                         } else if let Some(list) =
                             syms_by_file_name.get(&(dst_fid, callee_name.clone()))
                         {
-                            for dst in list {
-                                resolved.push((*dst, 0.97, "rust_inline_mod_call"));
+                            let tail_is_type = recv_tail
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_uppercase())
+                                .unwrap_or(false);
+                            let type_suffix = format!("{}::{}", recv_tail, callee_name);
+                            let mut matched_typed = false;
+                            if tail_is_type {
+                                for dst in list {
+                                    if dst.qualified_name == type_suffix
+                                        || dst.qualified_name.ends_with(&format!("::{}", type_suffix))
+                                    {
+                                        resolved.push((*dst, 0.98, "rust_inline_mod_call"));
+                                        matched_typed = true;
+                                    }
+                                }
+                            }
+                            if !matched_typed {
+                                for dst in list {
+                                    resolved.push((*dst, 0.97, "rust_inline_mod_call"));
+                                }
                             }
                         }
                     }
@@ -1785,13 +1984,24 @@ pub fn resolve_all_edges(
             }
 
             // 2d: Receiver is unknown, check if an imported file defines `callee_name`
-            if resolved.is_empty() && !is_super_recv {
+            // Never run this for `self.`/`this.` calls (an unresolved `self.foo()` is a trait/deref
+            // method, never an unrelated imported free function!).
+            if resolved.is_empty() && !is_super_recv && !is_self_recv_call {
                 if let Some(imps) = file_imports {
                     let mut imp_hits: Vec<&Symbol> = Vec::new();
                     for dst_fid in imps {
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.clone()))
                         {
-                            imp_hits.extend(list.iter().copied());
+                            for dst in list {
+                                // In Rust, a dot-method call `x.foo()` cannot invoke a bare free function
+                                if src_file.language == Language::Rust
+                                    && !recv_raw.contains("::")
+                                    && dst.kind == SymbolKind::Function
+                                {
+                                    continue;
+                                }
+                                imp_hits.push(*dst);
+                            }
                         }
                     }
                     if imp_hits.len() == 1 {
@@ -1905,11 +2115,22 @@ pub fn resolve_all_edges(
             }
         }
 
-        // Priority 5: Conservative global name fallback ONLY if unambiguous & not a noisy builtin.
-        // For receiver-qualified calls (`x.encode_canonical()`), ONLY allow a unique global match
-        // (never ambiguous multi-crate matches that create bogus cross-crate call paths!).
+        // Priority 5: Conservative global name fallback ONLY if unambiguous, same language family,
+        // non-`self.` receiver, and kind-compatible (instance method `meta.is_file()` NEVER matches
+        // an unrelated free function `fn is_file(...)` or a different language like `.mjs` -> `.rs`!).
         let callee_lower = callee_name.to_ascii_lowercase();
+        let is_dot_instance_call = receiver
+            .as_deref()
+            .map(|r| {
+                !r.contains("::")
+                    && r.chars()
+                        .next()
+                        .map(|c| c.is_ascii_lowercase() || c == '_')
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
         if resolved.is_empty()
+            && !is_self_recv_call
             && callee_name.len() >= 4
             && !ignored_calls.contains(callee_name.as_str())
             && !ignored_calls.contains(callee_lower.as_str())
@@ -1918,7 +2139,24 @@ pub fn resolve_all_edges(
                 let code_hits: Vec<&Symbol> = all_hits
                     .iter()
                     .copied()
-                    .filter(|s| s.kind != SymbolKind::Heading && Some(s.id) != src_sym_id)
+                    .filter(|s| {
+                        if s.kind == SymbolKind::Heading || Some(s.id) == src_sym_id {
+                            return false;
+                        }
+                        let lang_ok = file_by_id
+                            .get(&s.file_id)
+                            .map(|df| languages_compatible(src_file.language, df.language))
+                            .unwrap_or(false);
+                        if !lang_ok {
+                            return false;
+                        }
+                        // A lowercase dot-receiver call (`meta.is_file()`, `x.foo()`) must NEVER
+                        // match a bare free function (`SymbolKind::Function`) via global fallback!
+                        if is_dot_instance_call && s.kind == SymbolKind::Function {
+                            return false;
+                        }
+                        true
+                    })
                     .collect();
                 let prod_hits: Vec<&Symbol> = code_hits
                     .iter()
@@ -2192,7 +2430,11 @@ pub fn resolve_all_edges(
             e.line,
         );
         match best.get(&key) {
-            Some(prev) if prev.weight >= e.weight => {}
+            Some(prev)
+                if prev.weight > e.weight
+                    || (prev.weight == e.weight
+                        && (prev.detail.starts_with("reexport:")
+                            || !e.detail.starts_with("reexport:"))) => {}
             _ => {
                 best.insert(key, e);
             }

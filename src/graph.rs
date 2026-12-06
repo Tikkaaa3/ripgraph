@@ -1927,7 +1927,7 @@ impl CodeGraph {
 
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
         if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
-            for (fid, _caller, recv, line) in raw_list {
+            for (fid, caller_qname, recv, line) in raw_list {
                 if recv.as_deref() == Some("@type") {
                     continue;
                 }
@@ -1975,10 +1975,75 @@ impl CodeGraph {
                 if *fid == target.file_id && *line >= target.start_line && *line <= target.end_line {
                     continue;
                 }
-                if let Some(ref owner_l) = owner_type_lower {
-                    // When target is a scoped `Type::method` (e.g. `SearcherBuilder::new`, `Handle::current`),
-                    // skip calls with an explicit DIFFERENT UpperCamelCase type receiver (`LineBufferBuilder::new`).
+                // Skip raw calls in incompatible languages (e.g. `.mjs` script vs `.rs` target)
+                let src_lang = self.files.get(fid).map(|f| f.language);
+                let tgt_lang = self.files.get(&target.file_id).map(|f| f.language);
+                if let (Some(sl), Some(tl)) = (src_lang, tgt_lang) {
+                    let is_js = |l: crate::model::Language| {
+                        matches!(
+                            l,
+                            crate::model::Language::TypeScript
+                                | crate::model::Language::Tsx
+                                | crate::model::Language::JavaScript
+                        )
+                    };
+                    let is_c = |l: crate::model::Language| {
+                        matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
+                    };
+                    let compat = sl == tl || (is_js(sl) && is_js(tl)) || (is_c(sl) && is_c(tl));
+                    if !compat {
+                        continue;
+                    }
+                }
+                // When targeting a free function (no enclosing struct/class), exclude dot-method calls
+                // like `self.clean_unused_images(cx)` or `meta.is_file()` in Rust (which cannot invoke
+                // a bare free function) and `self.`/`this.`/`super.` method calls in any language.
+                if owner_type_lower.is_none() && target.kind == SymbolKind::Function {
                     if let Some(r) = recv.as_deref() {
+                        let rt = r.trim();
+                        if matches!(rt, "self" | "this" | "Self" | "cls" | "super")
+                            || rt.starts_with("self.")
+                            || rt.starts_with("this.")
+                            || rt.starts_with("super(")
+                        {
+                            continue;
+                        }
+                        if src_lang == Some(crate::model::Language::Rust)
+                            && !rt.contains("::")
+                            && rt
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_lowercase() || c == '_')
+                                .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(ref owner_l) = owner_type_lower {
+                    // When target is a scoped `Type::method` (e.g. `SearcherBuilder::new`, `Store::clean_unused_images`),
+                    // skip `self.`/`this.` calls from a DIFFERENT enclosing `impl OtherType` AND skip calls
+                    // with an explicit DIFFERENT UpperCamelCase type receiver (`LineBufferBuilder::new`).
+                    if let Some(r) = recv.as_deref() {
+                        let rt = r.trim();
+                        if matches!(rt, "self" | "this" | "Self" | "cls") {
+                            if let Some((caller_owner, _)) = caller_qname
+                                .rsplit_once("::")
+                                .or_else(|| caller_qname.rsplit_once('.'))
+                            {
+                                let co_short = caller_owner
+                                    .rsplit("::")
+                                    .next()
+                                    .unwrap_or(caller_owner)
+                                    .rsplit('.')
+                                    .next()
+                                    .unwrap_or(caller_owner)
+                                    .to_ascii_lowercase();
+                                if !co_short.is_empty() && co_short != *owner_l {
+                                    continue;
+                                }
+                            }
+                        }
                         let r_tail = r
                             .rsplit("::")
                             .next()
@@ -2948,6 +3013,35 @@ impl CodeGraph {
             ) {
                 continue;
             }
+            // Only traverse high-confidence structural edges (`weight >= 0.80`) within compatible
+            // language families so heuristic `unique_global` (0.55) / `low_conf_global` (0.35) guesses
+            // or cross-language `.mjs` <-> `.rs` collisions never collapse workspaces into giant fake cycles!
+            if e.weight < 0.80 {
+                continue;
+            }
+            let (Some(sf), Some(df)) = (
+                self.files.get(&e.src_file_id),
+                self.files.get(&e.dst_file_id),
+            ) else {
+                continue;
+            };
+            let is_js = |l: crate::model::Language| {
+                matches!(
+                    l,
+                    crate::model::Language::TypeScript
+                        | crate::model::Language::Tsx
+                        | crate::model::Language::JavaScript
+                )
+            };
+            let is_c = |l: crate::model::Language| {
+                matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
+            };
+            let lang_ok = sf.language == df.language
+                || (is_js(sf.language) && is_js(df.language))
+                || (is_c(sf.language) && is_c(df.language));
+            if !lang_ok {
+                continue;
+            }
             if node_set.contains(&e.src_file_id) && node_set.contains(&e.dst_file_id) {
                 adj.entry(e.src_file_id).or_default().push(e.dst_file_id);
             }
@@ -3008,6 +3102,9 @@ impl CodeGraph {
             ) {
                 continue;
             }
+            if e.weight < 0.80 {
+                continue;
+            }
             let (Some(sf), Some(df)) = (
                 self.files.get(&e.src_file_id),
                 self.files.get(&e.dst_file_id),
@@ -3015,6 +3112,23 @@ impl CodeGraph {
                 continue;
             };
             if sf.is_test || df.is_test || !sf.language.is_code() || !df.language.is_code() {
+                continue;
+            }
+            let is_js = |l: crate::model::Language| {
+                matches!(
+                    l,
+                    crate::model::Language::TypeScript
+                        | crate::model::Language::Tsx
+                        | crate::model::Language::JavaScript
+                )
+            };
+            let is_c = |l: crate::model::Language| {
+                matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
+            };
+            if !(sf.language == df.language
+                || (is_js(sf.language) && is_js(df.language))
+                || (is_c(sf.language) && is_c(df.language)))
+            {
                 continue;
             }
             let sm = mod_of(&sf.path);
@@ -3349,10 +3463,13 @@ impl CodeGraph {
                 if e.src_symbol_id == Some(s.id) {
                     continue;
                 }
+                let is_reexport_edge = e.kind == EdgeKind::Imports
+                    && e.detail.starts_with("reexport:");
                 let relevant = matches!(
                     e.kind,
                     EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                ) || (is_type_or_const && e.kind == EdgeKind::Imports);
+                ) || is_reexport_edge
+                    || (is_type_or_const && e.kind == EdgeKind::Imports);
                 if !relevant {
                     continue;
                 }
@@ -3504,10 +3621,24 @@ impl CodeGraph {
             let (prod, test, test_callers) = self.symbol_caller_counts(s);
             if prod == 0 {
                 if test > 0 {
-                    test_only.push(DeadSymbolEntry {
-                        symbol: s.clone(),
-                        test_callers,
-                    });
+                    // Exclude dedicated test-helper functions (`test_*`, `mock_*`, `stub_*`, `fake_*`, `fixture_*`)
+                    let nl = s.name.to_ascii_lowercase();
+                    let is_test_helper_name = nl.starts_with("test_")
+                        || nl.starts_with("mock_")
+                        || nl.starts_with("stub_")
+                        || nl.starts_with("fake_")
+                        || nl.starts_with("fixture_")
+                        || nl.starts_with("make_test_")
+                        || nl.starts_with("create_test_")
+                        || nl.starts_with("setup_test_")
+                        || nl.ends_with("_for_test")
+                        || nl.ends_with("_for_tests");
+                    if !is_test_helper_name {
+                        test_only.push(DeadSymbolEntry {
+                            symbol: s.clone(),
+                            test_callers,
+                        });
+                    }
                 } else {
                     // Check if any raw unresolved call matches `s.name` (avoid false positives on dynamic/callback calls)
                     let has_raw = self

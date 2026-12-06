@@ -4078,9 +4078,9 @@ func DefaultConfig() ServerConfig {
     // 1. `ripgraph dead` separates truly `unused` vs `test_only` internal functions cleanly
     let dead_xml = ripgraph::run_dead(tmp.path(), None, false, None, OutputFormat::Xml, false).unwrap();
     assert!(
-        dead_xml.contains("<unused>")
+        dead_xml.contains("<unused ")
             && dead_xml.contains("totally_unused_helper")
-            && dead_xml.contains("<test_only>")
+            && dead_xml.contains("<test_only ")
             && dead_xml.contains("only_tested_helper")
             && dead_xml.contains("tests_internal_helper")
             && !dead_xml.contains("live_helper"),
@@ -4344,5 +4344,310 @@ fn v0120_phase2_ui_overview_clusters_cycles_and_privacy_export() {
         !html.contains(live_root),
         "Exported static HTML must never leak local filesystem path: {}",
         live_root
+    );
+}
+
+#[test]
+fn v0121_field_review_self_methods_cycles_dead_callbacks_reexports_and_sql_border_hex() {
+    let tmp = TempDir::new().unwrap();
+
+    // Workspace with `core` crate, `ui` crate, `mcp` crate, `spikes/` binary, `.mjs` bench script, and SQL migration
+    write_test_file(
+        &tmp,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"app-core\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/ui/Cargo.toml",
+        "[package]\nname = \"app-ui\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/mcp/Cargo.toml",
+        "[package]\nname = \"app-mcp\"\nversion = \"0.1.0\"\n",
+    );
+
+    // 0. Workspace Cargo.toml + crate manifests so `app_core::store::clean_unused_images` resolves cross-crate
+    write_test_file(
+        &tmp,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core\", \"crates/mcp\", \"crates/ui\"]\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"app-core\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/mcp/Cargo.toml",
+        "[package]\nname = \"app-mcp\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "crates/ui/Cargo.toml",
+        "[package]\nname = \"app-ui\"\nversion = \"0.1.0\"\n",
+    );
+
+    // 1. `core`: store free fn `clean_unused_images`, re-exported helpers, and Rust SQL string mentioning `border_hex`
+    write_test_file(
+        &tmp,
+        "crates/core/src/lib.rs",
+        r#"
+pub mod store;
+pub mod names;
+pub use names::{canvas_file_name, cards_tsv_file_name};
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/src/names.rs",
+        r#"
+pub fn canvas_file_name(id: &str) -> String { format!("{}.canvas", id) }
+pub fn cards_tsv_file_name(id: &str) -> String { format!("{}.tsv", id) }
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/core/src/store.rs",
+        r#"
+pub struct Id(pub [u8; 8]);
+impl Id {
+    pub fn to_bytes(&self) -> [u8; 8] { self.0 }
+}
+
+pub fn clean_unused_images(dir: &str) -> usize {
+    let meta = std::fs::metadata(dir).unwrap();
+    if meta.is_file() { 0 } else { 1 }
+}
+
+pub fn execute_border_update(val: &str) -> String {
+    format!("UPDATE notes SET border_hex = '{}'", val)
+}
+
+#[cfg(test)]
+impl Id {
+    fn make_test_id() -> Self { Id([0; 8]) }
+}
+
+fn make_test_helper_fn() -> usize { 42 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_helper() {
+        let _ = Id::make_test_id();
+        assert_eq!(make_test_helper_fn(), 42);
+    }
+}
+"#,
+    );
+
+    // 2. `mcp`: unrelated free fn `is_file` — `meta.is_file()` in `store.rs` must NEVER link here!
+    write_test_file(
+        &tmp,
+        "crates/mcp/src/clients.rs",
+        r#"
+fn is_file(p: &str) -> bool { !p.is_empty() }
+fn group_json(item: &str) -> String { item.to_string() }
+fn close_requests() -> bool { true }
+fn register_handlers(items: Vec<&str>) -> (Option<fn() -> bool>, Vec<String>) {
+    let mapped = items.into_iter().map(group_json).collect();
+    (Some(close_requests), mapped)
+}
+pub fn boot_mcp() {
+    let _ = is_file("a");
+    let _ = register_handlers(vec!["x"]);
+}
+// 4 genuinely dead functions to verify `--limit 2` truncation disclosure
+fn truly_dead_one() -> i32 { 1 }
+fn truly_dead_two() -> i32 { 2 }
+fn truly_dead_three() -> i32 { 3 }
+fn truly_dead_four() -> i32 { 4 }
+"#,
+    );
+
+    // 3. `ui`: split-file `impl NotesPage` (`notes_page.rs` + `trash_folders.rs`)
+    write_test_file(
+        &tmp,
+        "crates/ui/src/notes_page.rs",
+        r#"
+pub struct NotesPage;
+impl NotesPage {
+    pub fn clean_unused_images(&mut self, _cx: &str) -> usize {
+        app_core::store::clean_unused_images("vault")
+    }
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "crates/ui/src/trash_folders.rs",
+        r#"
+use crate::notes_page::NotesPage;
+impl NotesPage {
+    pub fn empty_trash(&mut self, cx: &str) -> usize {
+        self.clean_unused_images(cx)
+    }
+}
+"#,
+    );
+
+    // 4. Unrelated `spikes/` binary and `.mjs` bench script calling same-name functions
+    write_test_file(
+        &tmp,
+        "spikes/probe.rs",
+        "fn main() { let x = \"a\"; let _ = x.is_file(); }\n",
+    );
+    write_test_file(
+        &tmp,
+        "scripts/bench.mjs",
+        "export function runBench(meta) { return meta.is_file() + clean_unused_images(); }\n",
+    );
+
+    // 5. SQL migration containing `border_hex`
+    write_test_file(
+        &tmp,
+        "migrations/0042_exact_border.sql",
+        "-- Add border_hex column\nALTER TABLE notes ADD COLUMN border_hex TEXT;\n",
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // A: `impact crates/mcp/src/clients.rs:is_file` must NOT include `store.rs` or `spikes/probe.rs` or `bench.mjs`!
+    let imp_is_file = ripgraph::run_impact(
+        tmp.path(),
+        "crates/mcp/src/clients.rs:is_file",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !imp_is_file.contains("store.rs")
+            && !imp_is_file.contains("spikes/probe.rs")
+            && !imp_is_file.contains("bench.mjs"),
+        "meta.is_file() / bench.mjs must NOT link to mcp/clients.rs:is_file:\n{}",
+        imp_is_file
+    );
+
+    // B: `impact crates/core/src/store.rs:clean_unused_images` must NOT flag `trash_folders.rs` (`self.clean_unused_images(cx)`)
+    //    as an unresolved caller — `trash_folders.rs` resolves cleanly to `NotesPage::clean_unused_images`!
+    let imp_store = ripgraph::run_impact(
+        tmp.path(),
+        "crates/core/src/store.rs:clean_unused_images",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_store.contains("coverage=\"exact\"")
+            && imp_store.contains("crates/ui/src/notes_page.rs")
+            && !imp_store.contains("unresolved_same_name"),
+        "self.clean_unused_images(cx) in trash_folders.rs must resolve to NotesPage::clean_unused_images, not pollute store::clean_unused_images:\n{}",
+        imp_store
+    );
+    // And `impact crates/ui/src/notes_page.rs:clean_unused_images` MUST resolve `trash_folders.rs::empty_trash`!
+    let imp_page = ripgraph::run_impact(
+        tmp.path(),
+        "crates/ui/src/notes_page.rs:clean_unused_images",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_page.contains("crates/ui/src/trash_folders.rs") && imp_page.contains("empty_trash"),
+        "split-file `impl NotesPage` self.clean_unused_images(cx) must resolve to NotesPage::clean_unused_images:\n{}",
+        imp_page
+    );
+
+    // C: `ripgraph cycles` must report ZERO fake cycles across crates, `spikes/`, and `.mjs`!
+    let cyc = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(
+        cyc.contains("count=\"0\"")
+            && !cyc.contains("bench.mjs")
+            && !cyc.contains("spikes/probe.rs"),
+        "Expected zero fake cross-crate / .mjs cycles:\n{}",
+        cyc
+    );
+
+    // D: `ripgraph dead --include-exported --limit 0` (unlimited) and `--limit 2` (capped):
+    //    - Must NOT flag value/callback fns (`close_requests`, `group_json`)
+    //    - Must NOT flag `pub use` re-exports (`canvas_file_name`, `cards_tsv_file_name`)
+    //    - Must NOT leak `#[cfg(test)] impl` (`| Id::make_test_id`) or `make_test_helper_fn` as dead/test_only symbols
+    //    - `--limit 0` shows all 4 `truly_dead_*` fns; `--limit 2` explicitly discloses truncation!
+    let dead_all = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !dead_all.contains("close_requests")
+            && !dead_all.contains("group_json")
+            && !dead_all.contains("canvas_file_name")
+            && !dead_all.contains("cards_tsv_file_name")
+            && !dead_all.contains("| Id::make_test_id")
+            && !dead_all.contains("make_test_helper_fn")
+            && dead_all.contains("truly_dead_one")
+            && dead_all.contains("truly_dead_four")
+            && dead_all.contains("unused_truncated=\"0\""),
+        "dead --limit 0 must exclude callbacks, re-exports, and test helpers while showing all dead fns:\n{}",
+        dead_all
+    );
+    let dead = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        2,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        dead.contains("unused_shown=\"2\"")
+            && dead.contains("unused_truncated=\"")
+            && !dead.contains("unused_truncated=\"0\"")
+            && dead.contains("more unused symbols omitted"),
+        "dead must explicitly disclose truncation when capped by --limit:\n{}",
+        dead
+    );
+
+    // E: `ripgraph query border_hex` must surface `migrations/0042_exact_border.sql`!
+    let q_border = ripgraph::run_query(
+        tmp.path(),
+        "border_hex",
+        2500,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q_border.contains("migrations/0042_exact_border.sql"),
+        "query border_hex must surface migrations/0042_exact_border.sql:\n{}",
+        q_border
     );
 }
