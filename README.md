@@ -114,10 +114,11 @@ Note the `coverage` attribute: `ripgraph` is explicit about static certainty (`e
 # Search by concept, topic, or symbol (FTS5 BM25 + PageRank + optional Laya intent search)
 ripgraph query "how does connection pooling handle timeouts" --budget 2500
 
-# Blast-radius impact analysis: callers (default), forward callees, or exact file:line targeting
+# Blast-radius impact analysis: callers (default), forward callees, batch JSONL, or exact file:line targeting
 ripgraph impact AuthService::save --task "add tenant_id parameter" --depth 3 --budget 3500
 ripgraph impact src/models.py:607      # targets the enclosing symbol (e.g. a @property setter vs getter)
 ripgraph impact ASGIHandler::handle --direction callees --depth 3
+printf "src/a.ts:foo\nsrc/b.py:bar\n" | ripgraph --timings impact --stdin --format json --budget-per-symbol
 
 # Batch-read exact symbols, multi-target shorthand (`file:Sym1,Sym2`), line ranges, or file outlines
 ripgraph slice src/orders.rs:create_order,cancel_order src/types.rs:10-45 --budget 3000
@@ -213,7 +214,7 @@ I evaluated `ripgraph` (`v0.8.8`, before the `v0.9.0` Laya upgrade) across **12 
 - **\*Accuracy footnote:** `ripgraph` scored `140/144` perfect `8/8` runs (the highest perfect-run rate of all 4 tools). One single run (`cli/cli`) scored `1/8` due to a Claude Code runner quirk where a backgrounded `rg` timed out at 120s and overwrote the completed `8/8` final message with a 2-sentence status note. Excluding that runner overwrite, `ripgraph` accuracy was **99.5 ± 3.3%**.
 - **\*\*Wall time footnote:** One `fastapi` run experienced a `283s` Anthropic API retry stall (tool time was `3.9s`); excluding that API stall, `ripgraph` wall time was **52.7 ± 16.2s** (lowest variance across all 4 tools).
 - **Why CLI adoption mattered:** Agents called `ripgraph` in **99.3%** of runs (`143/144`, `6.2` calls/run), cutting turns by **~55%** (`11.2` vs `24.1–25.5`) and cache-normalized token cost by **~31%** vs baseline (`$0.0748` vs `$0.1079`). By contrast, Claude Haiku skipped CBM's MCP tools in `101/144` runs (`70.1%` zero-tool rate) and fell back to `Grep`/`Read`.
-- **Public zero-cost SWE-bench Verified eval & 4-tier test suite:** In addition to the 576-run agentic study above, I maintain a reproducible 4-tier benchmark stack (`44/44` deterministic CI + precision/recall/fuzz tests, a zero-cost SWE-bench Verified / LocBench retrieval harness in [`benchmarks/public_eval/`](benchmarks/public_eval/README.md) where `ripgraph` standalone beats full-repo lexical BM25 across 80 stratified issues on **File Recall@1 (`48.3%` vs `47.0%`)**, **File Recall@5 (`80.0%` vs `74.9%`)**, **File Hit@5 (`86.2%` vs `81.2%`)**, **File MRR@5 (`67.7%` vs `63.5%`)**, and **Function Recall@5 (`44.0%`)** at **-48.9% fewer tokens** (`2,385` vs `4,668`) and `76.6 ms` p50 cold CLI latency, and an engine speed benchmark in [`benchmarks/speed_bench.py`](benchmarks/speed_bench.py)). See [BENCHMARKING.md](BENCHMARKING.md) for full methodology and numbers.
+- **Public zero-cost SWE-bench Verified eval & 4-tier test suite:** In addition to the 576-run agentic study above, I maintain a reproducible 4-tier benchmark stack (`49/49` deterministic CI + precision/recall/fuzz tests, a zero-cost SWE-bench Verified / LocBench retrieval harness in [`benchmarks/public_eval/`](benchmarks/public_eval/README.md) where `ripgraph` standalone beats full-repo lexical BM25 across 80 stratified issues on **File Recall@1 (`48.3%` vs `47.0%`)**, **File Recall@5 (`80.0%` vs `74.9%`)**, **File Hit@5 (`86.2%` vs `81.2%`)**, **File MRR@5 (`67.7%` vs `63.5%`)**, and **Function Recall@5 (`44.0%`)** at **-48.9% fewer tokens** (`2,385` vs `4,668`) and `76.6 ms` p50 cold CLI latency, and an engine speed benchmark in [`benchmarks/speed_bench.py`](benchmarks/speed_bench.py)). See [BENCHMARKING.md](BENCHMARKING.md) for full methodology and numbers.
 
 ---
 
@@ -234,9 +235,9 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 | Language | Extensions | Highlights |
 | :--- | :--- | :--- |
 | **Rust** | `.rs` | `impl` methods, `pub` vs `pub(crate)`, struct/enum/type & GPUI `actions!` references, Cargo workspaces & `tests/`, `cfg_*!` / `pin_project!` re-parsing, `#[cfg(test)]` isolation |
-| **TypeScript / TSX** | `.ts`, `.mts`, `.cts`, `.tsx` | `tsconfig.json` aliases, monorepo workspaces, barrels, JSX & compound components, handler props, abstract/interface/overload folding, getters, DI constructor properties, type-only import elision, Jest/Vitest blocks |
+| **TypeScript / TSX** | `.ts`, `.mts`, `.cts`, `.tsx` | Nested `tsconfig.json`/`jsconfig.json` aliases + `"extends"` + JSONC trailing commas, monorepo workspaces, barrels, JSX & compound components, handler props, abstract/interface/overload folding, getters, DI constructor properties, type-only import elision, Jest/Vitest blocks |
 | **JavaScript / JSX** | `.js`, `.mjs`, `.cjs`, `.jsx` | ES/CommonJS imports, barrels, object-literal namespaces, test blocks |
-| **Python** | `.py`, `.pyi` | `__init__.py` barrels, `self.*`/`cls.*`/`super().*` inheritance resolution, decorators, closures, module singletons |
+| **Python** | `.py`, `.pyi` | Monorepo `pyproject.toml`/`src/` roots, `__init__.py` & facade barrels, `self.*`/`cls.*`/`super().*` inheritance, callbacks/default params/value refs, Celery `.delay()`/`.apply_async()`, static class refs, framework-aware `dead` decorators |
 | **Go** | `.go` | Receiver methods, `go.mod` module prefixes, same-package sibling visibility, embedded struct fields, sentinels |
 | **C / C++** | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `#include`, pointer/reference declarators, namespaces, `Class::method`, `ptr->method()` calls |
 | **C# / Java** | `.cs`, `.java` | Classes, records, structs, interfaces, enums, `using`/`import`, method invocations |

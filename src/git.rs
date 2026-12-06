@@ -247,8 +247,8 @@ pub fn git_head(repo_root: &Path) -> Option<String> {
 }
 
 /// Fast working-tree dirty check via `git status --porcelain -uall` (~25ms even on 3,000+ file repos).
-/// Returns `Some(vec)` of modified/untracked/deleted supported-language relative paths, or `None` if not a git repo.
-pub fn dirty_supported_files(repo_root: &Path) -> Option<Vec<String>> {
+/// Returns `Some((dirty_supported_files, any_config_dirty))`, or `None` if not a git repo.
+pub fn dirty_working_tree_status(repo_root: &Path) -> Option<(Vec<String>, bool)> {
     if !repo_root.join(".git").exists() {
         return None;
     }
@@ -265,6 +265,7 @@ pub fn dirty_supported_files(repo_root: &Path) -> Option<Vec<String>> {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut dirty = Vec::new();
+    let mut any_config_dirty = false;
     for line in stdout.lines() {
         if line.len() < 4 {
             continue;
@@ -283,6 +284,20 @@ pub fn dirty_supported_files(repo_root: &Path) -> Option<Vec<String>> {
             {
                 continue;
             }
+            let fname = norm.rsplit('/').next().unwrap_or(&norm);
+            if matches!(
+                fname,
+                "tsconfig.json"
+                    | "jsconfig.json"
+                    | "package.json"
+                    | "pyproject.toml"
+                    | "setup.cfg"
+                    | "Cargo.toml"
+                    | "go.mod"
+            ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
+            {
+                any_config_dirty = true;
+            }
             let ext = Path::new(&norm)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -294,7 +309,13 @@ pub fn dirty_supported_files(repo_root: &Path) -> Option<Vec<String>> {
     }
     dirty.sort();
     dirty.dedup();
-    Some(dirty)
+    Some((dirty, any_config_dirty))
+}
+
+/// Fast working-tree dirty check via `git status --porcelain -uall` (~25ms even on 3,000+ file repos).
+/// Returns `Some(vec)` of modified/untracked/deleted supported-language relative paths, or `None` if not a git repo.
+pub fn dirty_supported_files(repo_root: &Path) -> Option<Vec<String>> {
+    dirty_working_tree_status(repo_root).map(|(files, _)| files)
 }
 
 /// Parse `git diff --unified=0` hunks into `(rel_path, changed_new_lines)` for `ripgraph diff`.

@@ -11,7 +11,7 @@ pub mod store;
 pub mod ui;
 
 use crate::graph::{apply_impact_caps, CodeGraph};
-use crate::model::{EdgeKind, ImpactDirection, ParsedFile};
+use crate::model::{EdgeKind, ImpactDirection};
 use crate::packer::OutputFormat;
 use crate::reranker::ClassifierBackend;
 use crate::store::GraphStore;
@@ -31,6 +31,73 @@ pub struct IndexStats {
     pub edges_total: usize,
     pub cochange_pairs: usize,
     pub elapsed_ms: u128,
+}
+
+pub fn timings_enabled() -> bool {
+    std::env::var("RIPGRAPH_TIMINGS")
+        .map(|v| {
+            let vl = v.trim().to_ascii_lowercase();
+            matches!(vl.as_str(), "1" | "true" | "yes" | "on")
+        })
+        .unwrap_or(false)
+}
+
+fn dirty_files_fingerprint(repo_root: &Path, dirty: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for rel in dirty {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let abs = repo_root.join(rel);
+        match fs::metadata(&abs) {
+            Ok(m) => {
+                hasher.update(&m.len().to_le_bytes());
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                hasher.update(&mt.to_le_bytes());
+            }
+            Err(_) => {
+                hasher.update(b"MISSING");
+            }
+        }
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn save_dirty_tree_state(store: &GraphStore, repo_root: &Path, dirty: &[String]) {
+    let dfp = dirty_files_fingerprint(repo_root, dirty);
+    let _ = store.set_meta("dirty_tree_fp", &dfp);
+    let mut sorted = dirty.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let _ = store.set_meta("dirty_files_list", &sorted.join("\n"));
+}
+
+fn load_prev_dirty_files(store: &GraphStore) -> Vec<String> {
+    store
+        .get_meta("dirty_files_list")
+        .ok()
+        .flatten()
+        .map(|raw| {
+            raw.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn union_dirty_paths(cur_dirty: &[String], prev_dirty: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::with_capacity(cur_dirty.len() + prev_dirty.len());
+    all.extend(cur_dirty.iter().cloned());
+    all.extend(prev_dirty.iter().cloned());
+    all.sort();
+    all.dedup();
+    all
 }
 
 fn file_mtime(path: &Path) -> i64 {
@@ -134,6 +201,9 @@ fn repo_display_name(repo_root: &Path) -> String {
 pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<IndexStats> {
     let t0 = Instant::now();
     let mut store = GraphStore::open(repo_root)?;
+    if force {
+        store.clear_all_data()?;
+    }
     let existing = if force {
         HashMap::new()
     } else {
@@ -141,8 +211,12 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     };
 
     let repo_files = git::list_repo_files(repo_root)?;
-    let keep_paths: HashSet<String> = repo_files.iter().map(|(_, rel)| rel.clone()).collect();
-    let files_removed = store.remove_missing_files(&keep_paths)?;
+    let files_removed = if force {
+        0
+    } else {
+        let keep_paths: HashSet<String> = repo_files.iter().map(|(_, rel)| rel.clone()).collect();
+        store.remove_missing_files(&keep_paths)?
+    };
 
     let to_parse: Vec<(PathBuf, String)> = repo_files
         .iter()
@@ -170,14 +244,31 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         .cloned()
         .collect();
 
-    let parsed: Vec<ParsedFile> = to_parse
-        .par_iter()
-        .filter_map(|(abs, rel)| parser::parse_file(repo_root, abs, rel).ok().flatten())
-        .collect();
-
-    let files_parsed = parsed.len();
-    if !parsed.is_empty() {
-        store.upsert_parsed_files(&parsed)?;
+    // Process parsing + FTS tokenization in parallel batches of 512 files so peak RAM stays
+    // bounded even on 20k+ file monorepos, and the SQLite writer thread does zero tokenization.
+    // On bulk empty/`--force` ingestion, defer secondary table indexes until after all inserts.
+    let defer_indexes = (force || existing.is_empty()) && to_parse.len() >= 500;
+    if defer_indexes {
+        store.drop_ingest_indexes()?;
+    }
+    let mut files_parsed = 0usize;
+    for chunk in to_parse.chunks(512) {
+        let prepared: Vec<store::PreparedParsedFile> = chunk
+            .par_iter()
+            .filter_map(|(abs, rel)| {
+                parser::parse_file(repo_root, abs, rel)
+                    .ok()
+                    .flatten()
+                    .map(store::prepare_parsed_file)
+            })
+            .collect();
+        files_parsed += prepared.len();
+        if !prepared.is_empty() {
+            store.upsert_prepared_files(&prepared)?;
+        }
+    }
+    if defer_indexes {
+        store.create_ingest_indexes()?;
     }
 
     let cfg_fp = resolver::config_fingerprint(repo_root);
@@ -186,7 +277,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         || files_parsed > 0
         || files_removed > 0
         || config_changed
-        || store.all_edges()?.is_empty();
+        || store.edge_count()? == 0;
     let mut cochange_count = 0usize;
     if need_edges {
         let cochanges = git::extract_git_cochanges(repo_root, max_commits);
@@ -201,11 +292,12 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
 
     if let Some(head) = git::git_head(repo_root) {
         let _ = store.set_meta("git_head", &head);
+        if let Some((dirty, _)) = git::dirty_working_tree_status(repo_root) {
+            save_dirty_tree_state(&store, repo_root, &dirty);
+        }
     }
 
-    let files_total = store.all_files()?.len();
-    let symbols_total = store.all_symbols()?.len();
-    let edges_total = store.all_edges()?.len();
+    let (files_total, symbols_total, edges_total) = store.counts()?;
 
     Ok(IndexStats {
         files_total,
@@ -221,6 +313,60 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
 /// Fast incremental sync for specific modified file paths (or all dirty files if `paths` is empty).
 pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
     if paths.is_empty() {
+        let t0 = Instant::now();
+        let db_path = store::resolve_db_path(repo_root);
+        if db_path.exists() {
+            if let Ok(store) = GraphStore::open(repo_root) {
+                let (files_total, symbols_total, edges_total) = store.counts()?;
+                if files_total > 0
+                    && store.get_meta("config_fingerprint").ok().flatten().is_some()
+                {
+                    if let (Some(cur_head), Some(stored_head)) = (
+                        git::git_head(repo_root),
+                        store.get_meta("git_head").ok().flatten(),
+                    ) {
+                        if cur_head == stored_head {
+                            if let Some((dirty, any_config_dirty)) =
+                                git::dirty_working_tree_status(repo_root)
+                            {
+                                if !any_config_dirty {
+                                    let cur_dfp = dirty_files_fingerprint(repo_root, &dirty);
+                                    let stored_dfp =
+                                        store.get_meta("dirty_tree_fp").ok().flatten();
+                                    let prev_dirty = load_prev_dirty_files(&store);
+                                    let unchanged = match stored_dfp.as_deref() {
+                                        Some(s) => s == cur_dfp.as_str(),
+                                        None => dirty.is_empty() && prev_dirty.is_empty(),
+                                    };
+                                    if unchanged {
+                                        let cochange_pairs = store
+                                            .get_meta("cochange_pairs")
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|v| v.parse().ok())
+                                            .unwrap_or(0);
+                                        return Ok(IndexStats {
+                                            files_total,
+                                            files_parsed: 0,
+                                            files_removed: 0,
+                                            symbols_total,
+                                            edges_total,
+                                            cochange_pairs,
+                                            elapsed_ms: t0.elapsed().as_millis(),
+                                        });
+                                    }
+                                    let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
+                                    if !sync_targets.is_empty() {
+                                        drop(store);
+                                        return sync_files(repo_root, &sync_targets);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return index_repo(repo_root, 300, false);
     }
 
@@ -279,12 +425,18 @@ pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
         store.set_meta("config_fingerprint", &cfg_fp)?;
     }
 
+    if let Some((dirty, _)) = git::dirty_working_tree_status(repo_root) {
+        save_dirty_tree_state(&store, repo_root, &dirty);
+    }
+
+    let (files_total, symbols_total, edges_total) = store.counts()?;
+
     Ok(IndexStats {
-        files_total: store.all_files()?.len(),
+        files_total,
         files_parsed,
         files_removed: removed,
-        symbols_total: store.all_symbols()?.len(),
-        edges_total: store.all_edges()?.len(),
+        symbols_total,
+        edges_total,
         cochange_pairs: cochange_count,
         elapsed_ms: t0.elapsed().as_millis(),
     })
@@ -300,17 +452,47 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
         let store = GraphStore::open(repo_root)?;
         // After a schema upgrade (or interrupted first build), the DB file exists but `files` is empty:
         // always rebuild automatically so upgrades never require a manual `ripgraph index`.
-        if store.all_files()?.is_empty() {
+        if store.counts()?.0 == 0 {
             drop(store);
             let _ = index_repo(repo_root, 400, false)?;
             return GraphStore::open(repo_root);
         }
-        // Fast path on git repos: if HEAD matches last indexed commit AND packaging/import config
-        // (`pyproject.toml`, `setup.cfg`, `tsconfig.json`, `Cargo.toml`, `go.mod`) is unchanged,
-        // only sync dirty files (~25ms vs full walk)
+        // Fast path on git repos: if HEAD matches last indexed commit AND `git status` reports
+        // zero dirty config files, avoid walking the full repo tree for `config_fingerprint`.
+        let stored_cfg_fp = store.get_meta("config_fingerprint").ok().flatten();
+        if stored_cfg_fp.is_some() {
+            if let (Some(cur_head), Some(stored_head)) = (
+                git::git_head(repo_root),
+                store.get_meta("git_head").ok().flatten(),
+            ) {
+                if cur_head == stored_head {
+                    if let Some((dirty, any_config_dirty)) =
+                        git::dirty_working_tree_status(repo_root)
+                    {
+                        if !any_config_dirty {
+                            let cur_dfp = dirty_files_fingerprint(repo_root, &dirty);
+                            let stored_dfp = store.get_meta("dirty_tree_fp").ok().flatten();
+                            let prev_dirty = load_prev_dirty_files(&store);
+                            let unchanged = match stored_dfp.as_deref() {
+                                Some(s) => s == cur_dfp.as_str(),
+                                None => dirty.is_empty() && prev_dirty.is_empty(),
+                            };
+                            if unchanged {
+                                return Ok(store);
+                            }
+                            let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
+                            if !sync_targets.is_empty() {
+                                drop(store);
+                                let _ = sync_files(repo_root, &sync_targets)?;
+                                return GraphStore::open(repo_root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let cfg_fp = resolver::config_fingerprint(repo_root);
-        let config_changed =
-            store.get_meta("config_fingerprint").ok().flatten().as_deref() != Some(cfg_fp.as_str());
+        let config_changed = stored_cfg_fp.as_deref() != Some(cfg_fp.as_str());
         if !config_changed {
             if let (Some(cur_head), Some(stored_head)) = (
                 git::git_head(repo_root),
@@ -318,12 +500,22 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
             ) {
                 if cur_head == stored_head {
                     if let Some(dirty) = git::dirty_supported_files(repo_root) {
-                        if dirty.is_empty() {
+                        let prev_dirty = load_prev_dirty_files(&store);
+                        let cur_dfp = dirty_files_fingerprint(repo_root, &dirty);
+                        let stored_dfp = store.get_meta("dirty_tree_fp").ok().flatten();
+                        let unchanged = match stored_dfp.as_deref() {
+                            Some(s) => s == cur_dfp.as_str(),
+                            None => dirty.is_empty() && prev_dirty.is_empty(),
+                        };
+                        if unchanged {
                             return Ok(store);
                         }
-                        drop(store);
-                        let _ = sync_files(repo_root, &dirty)?;
-                        return GraphStore::open(repo_root);
+                        let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
+                        if !sync_targets.is_empty() {
+                            drop(store);
+                            let _ = sync_files(repo_root, &sync_targets)?;
+                            return GraphStore::open(repo_root);
+                        }
                     }
                 }
             }
@@ -725,23 +917,71 @@ pub fn run_multi_impact(
     include_tests: bool,
     direction: ImpactDirection,
 ) -> Result<String> {
-    let store = ensure_synced(repo_root, auto_sync)?;
-    let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
-    let edges = store.all_edges()?;
-    let raw_calls = store.raw_calls()?;
+    run_multi_impact_with_options(
+        repo_root,
+        symbol_queries,
+        task_hint,
+        depth,
+        hub_cap,
+        budget_tokens,
+        false,
+        classifier,
+        format,
+        auto_sync,
+        include_tests,
+        direction,
+    )
+}
 
-    let graph = CodeGraph::build(files, symbols, edges).with_raw_calls(raw_calls);
-    let test_paths = graph.test_file_paths();
-    let per_budget = (budget_tokens / symbol_queries.len().max(1)).max(500);
+pub fn run_multi_impact_with_options(
+    repo_root: &Path,
+    symbol_queries: &[String],
+    task_hint: Option<&str>,
+    depth: usize,
+    hub_cap: usize,
+    budget_tokens: usize,
+    budget_per_symbol: bool,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+    include_tests: bool,
+    direction: ImpactDirection,
+) -> Result<String> {
+    let t_total = Instant::now();
+    let t_sync = Instant::now();
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let sync_ms = t_sync.elapsed().as_millis();
+
+    let per_budget = if budget_per_symbol {
+        budget_tokens.max(500)
+    } else {
+        (budget_tokens / symbol_queries.len().max(1)).max(500)
+    };
 
     let mut chunks = Vec::new();
     let mut seen_target_ids: HashSet<i64> = HashSet::new();
+    let mut load_ms = 0u128;
+    let mut query_ms = 0u128;
+    let mut pack_ms = 0u128;
+    let mut sub_files_sum = 0usize;
+    let mut sub_syms_sum = 0usize;
+    let mut sub_edges_sum = 0usize;
+
     for q in symbol_queries {
+        let t_load = Instant::now();
+        let graph = store.load_impact_subgraph(q, depth, direction)?;
+        load_ms += t_load.elapsed().as_millis();
+        sub_files_sum += graph.files.len();
+        sub_syms_sum += graph.symbols.len();
+        sub_edges_sum += graph.edges.len();
+
+        let t_q = Instant::now();
         let mut report = graph.compute_impact(q, depth)?;
         if !seen_target_ids.insert(report.target.id) {
+            query_ms += t_q.elapsed().as_millis();
             continue;
         }
+        let test_paths = graph.test_file_paths();
         let clf_used = if direction == ImpactDirection::Callees {
             "structural(callees)".to_string()
         } else {
@@ -783,6 +1023,9 @@ pub fn run_multi_impact(
         };
 
         apply_impact_caps(&mut report, hub_cap, hub_cap + 6);
+        query_ms += t_q.elapsed().as_millis();
+
+        let t_pack = Instant::now();
         chunks.push(packer::pack_impact_result(
             repo_root,
             &report,
@@ -792,20 +1035,182 @@ pub fn run_multi_impact(
             include_tests,
             direction,
         ));
+        pack_ms += t_pack.elapsed().as_millis();
+    }
+
+    if timings_enabled() {
+        eprintln!(
+            "[ripgraph timings] cmd=impact count={} sync={}ms load={}ms query={}ms pack={}ms total={}ms (sub_files={} sub_syms={} sub_edges={})",
+            symbol_queries.len(),
+            sync_ms,
+            load_ms,
+            query_ms,
+            pack_ms,
+            t_total.elapsed().as_millis(),
+            sub_files_sum,
+            sub_syms_sum,
+            sub_edges_sum
+        );
     }
 
     if chunks.len() == 1 {
         Ok(chunks.into_iter().next().unwrap())
     } else if format == OutputFormat::Xml {
+        let total_b = if budget_per_symbol {
+            per_budget * chunks.len()
+        } else {
+            budget_tokens
+        };
         Ok(format!(
             "<multi_impact_pack count=\"{}\" total_budget=\"{}\">\n{}</multi_impact_pack>\n",
             chunks.len(),
-            budget_tokens,
+            total_b,
             chunks.join("\n")
         ))
     } else {
         Ok(chunks.join("\n---\n\n"))
     }
+}
+
+/// Streaming batch impact mode (`ripgraph impact --stdin`): opens SQLite ONCE and answers each
+/// target symbol via indexed SQLite subgraph lookups. Emits compact JSON Lines (`--format json`)
+/// or per-symbol XML/Markdown packs without aborting the batch on individual misses.
+pub fn run_impact_stream<W: std::io::Write>(
+    repo_root: &Path,
+    symbol_queries: &[String],
+    task_hint: Option<&str>,
+    depth: usize,
+    hub_cap: usize,
+    budget_per_sym: usize,
+    classifier: ClassifierBackend,
+    format: OutputFormat,
+    auto_sync: bool,
+    include_tests: bool,
+    direction: ImpactDirection,
+    writer: &mut W,
+) -> Result<()> {
+    let t_total = Instant::now();
+    let t_sync = Instant::now();
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let sync_ms = t_sync.elapsed().as_millis();
+
+    let eff_budget = budget_per_sym.max(500);
+    let mut load_ms = 0u128;
+    let mut query_ms = 0u128;
+    let mut pack_ms = 0u128;
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+
+    for q in symbol_queries {
+        let t_load = Instant::now();
+        let graph = store.load_impact_subgraph(q, depth, direction)?;
+        load_ms += t_load.elapsed().as_millis();
+
+        let t_q = Instant::now();
+        let mut report = match graph.compute_impact(q, depth) {
+            Ok(r) => r,
+            Err(err) => {
+                err_count += 1;
+                if format == OutputFormat::Json {
+                    let line = serde_json::to_string(&serde_json::json!({
+                        "query": q,
+                        "error": err.to_string(),
+                    }))?;
+                    writeln!(writer, "{}", line)?;
+                } else {
+                    writeln!(writer, "<!-- ripgraph error for {}: {} -->", q, err)?;
+                }
+                writer.flush()?;
+                continue;
+            }
+        };
+        let test_paths = graph.test_file_paths();
+        let clf_used = if direction == ImpactDirection::Callees {
+            "structural(callees)".to_string()
+        } else {
+            let mut clf_label = if let Some(t) = task_hint {
+                let (name, triage) = reranker::triage_impact_callers(
+                    repo_root,
+                    t,
+                    &report.target,
+                    &mut report.hop1_callers,
+                    report.prod_hop1_count,
+                    hub_cap,
+                    &test_paths,
+                    classifier,
+                );
+                report.risk_triage = triage;
+                name
+            } else {
+                "structural(auto-fit)".to_string()
+            };
+
+            if !report.unresolved_same_name.is_empty() {
+                let verdicts = reranker::disambiguate_unresolved_calls(
+                    repo_root,
+                    &report.target,
+                    &report.unresolved_same_name,
+                    classifier,
+                );
+                if !verdicts.is_empty() {
+                    if verdicts.iter().all(|v| !v.likely_match) {
+                        report.coverage = "semantic-verified".to_string();
+                    }
+                    report.unresolved_verdicts = verdicts;
+                    if !clf_label.starts_with("laya") && !clf_label.starts_with("clef") {
+                        clf_label = "laya(disambig)".to_string();
+                    }
+                }
+            }
+            clf_label
+        };
+
+        apply_impact_caps(&mut report, hub_cap, hub_cap + 6);
+        query_ms += t_q.elapsed().as_millis();
+
+        let t_pack = Instant::now();
+        if format == OutputFormat::Json {
+            let line = serde_json::to_string(&serde_json::json!({
+                "query": q,
+                "classifier": clf_used,
+                "budget_tokens": eff_budget,
+                "report": report,
+            }))?;
+            writeln!(writer, "{}", line)?;
+        } else {
+            let packed = packer::pack_impact_result(
+                repo_root,
+                &report,
+                &clf_used,
+                eff_budget,
+                format,
+                include_tests,
+                direction,
+            );
+            write!(writer, "{}", packed)?;
+            if !packed.ends_with('\n') {
+                writeln!(writer)?;
+            }
+        }
+        writer.flush()?;
+        pack_ms += t_pack.elapsed().as_millis();
+        ok_count += 1;
+    }
+
+    if timings_enabled() {
+        eprintln!(
+            "[ripgraph timings] cmd=impact(--stdin) ok={} err={} sync={}ms load={}ms query={}ms pack={}ms total={}ms",
+            ok_count,
+            err_count,
+            sync_ms,
+            load_ms,
+            query_ms,
+            pack_ms,
+            t_total.elapsed().as_millis()
+        );
+    }
+
+    Ok(())
 }
 
 fn match_file_ids_for_paths(files: &[model::FileRecord], paths: &[String]) -> Vec<i64> {

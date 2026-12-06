@@ -1291,6 +1291,23 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
             } else if kind == "decorator" {
                 extract_py_decorator_call(node, ctx);
             }
+            if ctx.in_type_checking_depth == 0
+                && matches!(
+                    kind,
+                    "call"
+                        | "return_statement"
+                        | "assignment"
+                        | "pair"
+                        | "list"
+                        | "tuple"
+                        | "set"
+                        | "default_parameter"
+                        | "typed_default_parameter"
+                        | "comparison_operator"
+                )
+            {
+                extract_py_value_ref(node, ctx);
+            }
         }
         Language::Go => {
             extract_go_type_ref(node, ctx);
@@ -2070,13 +2087,109 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                             })
                         })
                         .unwrap_or(false);
+                let is_py_registered = dec_parent
+                    .map(|p| {
+                        let ptxt = ctx.text(p);
+                        let head = ptxt.split("def ").next().unwrap_or("");
+                        head.lines().any(|l| {
+                            let lt = l.trim();
+                            let Some(after_at) = lt.strip_prefix('@') else {
+                                return false;
+                            };
+                            let deco_path = after_at
+                                .split(['(', ' ', '\t', '#'])
+                                .next()
+                                .unwrap_or("")
+                                .trim();
+                            if deco_path.is_empty() {
+                                return false;
+                            }
+                            let has_dot = deco_path.contains('.');
+                            let leaf = deco_path.rsplit('.').next().unwrap_or(deco_path);
+                            matches!(
+                                leaf,
+                                "field_validator"
+                                    | "model_validator"
+                                    | "validator"
+                                    | "root_validator"
+                                    | "computed_field"
+                                    | "field_serializer"
+                                    | "model_serializer"
+                                    | "errorhandler"
+                                    | "exception_handler"
+                                    | "after_request"
+                                    | "after_this_request"
+                                    | "after_app_request"
+                                    | "before_request"
+                                    | "before_app_request"
+                                    | "before_first_request"
+                                    | "teardown_request"
+                                    | "teardown_app_request"
+                                    | "teardown_appcontext"
+                                    | "context_processor"
+                                    | "app_errorhandler"
+                                    | "app_context_processor"
+                                    | "url_value_preprocessor"
+                                    | "url_defaults"
+                                    | "route"
+                                    | "api_route"
+                                    | "websocket"
+                                    | "websocket_route"
+                                    | "middleware"
+                                    | "on_event"
+                                    | "lifespan"
+                                    | "reconstructor"
+                                    | "validates"
+                                    | "listens_for"
+                                    | "fixture"
+                                    | "shared_task"
+                                    | "receiver"
+                                    | "hookimpl"
+                                    | "command"
+                                    | "callback"
+                                    | "override"
+                            ) || leaf.starts_with("register_")
+                                || (has_dot
+                                && matches!(
+                                    leaf,
+                                    "get"
+                                        | "post"
+                                        | "put"
+                                        | "delete"
+                                        | "patch"
+                                        | "options"
+                                        | "head"
+                                        | "trace"
+                                        | "task"
+                                        | "connect"
+                                        | "resource"
+                                        | "group"
+                                        | "subcommand"
+                                        | "listener"
+                                        | "on"
+                                        | "subscribe"
+                                        | "register"
+                                ))
+                        })
+                    })
+                    .unwrap_or(false);
                 let mut sym = make_sym(name, sym_kind, eff_start, end_line, exported, Vec::new(), node, ctx);
                 if is_type_checking_stub {
                     sym.signature = format!("@type_checking {}", sym.signature);
                 } else if is_py_property && !sym.signature.starts_with("@property ") {
-                    sym.signature = format!("@property {}", sym.signature);
+                    if is_py_registered {
+                        sym.signature = format!("@property @registered {}", sym.signature);
+                    } else {
+                        sym.signature = format!("@property {}", sym.signature);
+                    }
                 } else if is_py_setter && !sym.signature.starts_with("@setter ") {
-                    sym.signature = format!("@setter {}", sym.signature);
+                    if is_py_registered {
+                        sym.signature = format!("@setter @registered {}", sym.signature);
+                    } else {
+                        sym.signature = format!("@setter {}", sym.signature);
+                    }
+                } else if is_py_registered {
+                    sym.signature = format!("@registered {}", sym.signature);
                 }
                 // Qualify nested Python closures (`convert_exception_to_response::inner`) AND
                 // methods of classes nested inside functions (`test_x::Model::foo`).
@@ -2898,14 +3011,6 @@ fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
 
 fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
     let line = node.start_position().row + 1;
-    let raw_txt = ctx.text(node);
-    // Strip inline `# ...` comments in multi-line parenthesized Python imports
-    let cleaned: String = raw_txt
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or(l))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let txt = cleaned.trim();
     let in_module_getattr = ctx
         .active_fn_stack
         .last()
@@ -2918,54 +3023,117 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
     } else {
         ""
     };
-    if let Some(rest) = txt.strip_prefix("from ") {
-        if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
-            let raw_module = format!("{}{}", mod_prefix, mod_part.trim());
-            for item in imp_part.trim().trim_matches(|c| c == '(' || c == ')').split(',') {
-                let p = item.trim();
-                if p.is_empty() {
+
+    match node.kind() {
+        "import_from_statement" => {
+            let Some(mod_node) = node.child_by_field_name("module_name") else {
+                return;
+            };
+            let mod_clean: String = ctx
+                .text(mod_node)
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '\\')
+                .collect();
+            if mod_clean.is_empty() {
+                return;
+            }
+            let raw_module = format!("{}{}", mod_prefix, mod_clean);
+
+            let mut cursor = node.walk();
+            for ch in node.named_children(&mut cursor) {
+                if ch.id() == mod_node.id() {
                     continue;
                 }
-                let mut sp = p.split_whitespace();
-                let name = sp.next().unwrap_or("");
-                let alias = if sp.next() == Some("as") {
-                    sp.next().map(|s| s.to_string())
-                } else {
-                    None
-                };
-                if !name.is_empty() {
-                    let eff_imported = if in_module_getattr && name != "*" {
-                        format!("__reexport__:{}", name)
-                    } else {
-                        name.to_string()
-                    };
-                    ctx.imports.push(ParsedImport {
-                        raw_module: raw_module.clone(),
-                        imported_name: Some(eff_imported),
-                        alias,
-                        line,
-                    });
+                match ch.kind() {
+                    "wildcard_import" => {
+                        ctx.imports.push(ParsedImport {
+                            raw_module: raw_module.clone(),
+                            imported_name: Some("*".to_string()),
+                            alias: None,
+                            line,
+                        });
+                    }
+                    "dotted_name" | "identifier" => {
+                        let name = ctx.text(ch).trim();
+                        if !name.is_empty() {
+                            let eff_imported = if in_module_getattr && name != "*" {
+                                format!("__reexport__:{}", name)
+                            } else {
+                                name.to_string()
+                            };
+                            ctx.imports.push(ParsedImport {
+                                raw_module: raw_module.clone(),
+                                imported_name: Some(eff_imported),
+                                alias: None,
+                                line,
+                            });
+                        }
+                    }
+                    "aliased_import" => {
+                        let name = ch
+                            .child_by_field_name("name")
+                            .map(|n| ctx.text(n).trim())
+                            .unwrap_or("");
+                        let alias = ch
+                            .child_by_field_name("alias")
+                            .map(|n| ctx.text(n).trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if !name.is_empty() {
+                            let eff_imported = if in_module_getattr && name != "*" {
+                                format!("__reexport__:{}", name)
+                            } else {
+                                name.to_string()
+                            };
+                            ctx.imports.push(ParsedImport {
+                                raw_module: raw_module.clone(),
+                                imported_name: Some(eff_imported),
+                                alias,
+                                line,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-    } else if let Some(rest) = txt.strip_prefix("import ") {
-        for item in rest.split(',') {
-            let mut sp = item.trim().split_whitespace();
-            let module = sp.next().unwrap_or("");
-            let alias = if sp.next() == Some("as") {
-                sp.next().map(|s| s.to_string())
-            } else {
-                None
-            };
-            if !module.is_empty() {
-                ctx.imports.push(ParsedImport {
-                    raw_module: format!("{}{}", mod_prefix, module),
-                    imported_name: None,
-                    alias,
-                    line,
-                });
+        "import_statement" => {
+            let mut cursor = node.walk();
+            for ch in node.named_children(&mut cursor) {
+                match ch.kind() {
+                    "dotted_name" | "identifier" => {
+                        let module = ctx.text(ch).trim();
+                        if !module.is_empty() {
+                            ctx.imports.push(ParsedImport {
+                                raw_module: format!("{}{}", mod_prefix, module),
+                                imported_name: None,
+                                alias: None,
+                                line,
+                            });
+                        }
+                    }
+                    "aliased_import" => {
+                        let module = ch
+                            .child_by_field_name("name")
+                            .map(|n| ctx.text(n).trim())
+                            .unwrap_or("");
+                        let alias = ch
+                            .child_by_field_name("alias")
+                            .map(|n| ctx.text(n).trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if !module.is_empty() {
+                            ctx.imports.push(ParsedImport {
+                                raw_module: format!("{}{}", mod_prefix, module),
+                                imported_name: None,
+                                alias,
+                                line,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+        _ => {}
     }
 }
 
@@ -4380,6 +4548,59 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
 
     let Some(fn_node) = fn_node else { return };
 
+    // Python Celery task invocations (`my_task.delay(...)`, `my_task.apply_async(...)`,
+    // `my_task.s(...)`, `my_task.si(...)`, `tasks.my_task.delay(...)`): emit a dedicated
+    // `@py_task` / `@py_task:<mod>` call so the resolver links directly to the task function
+    // without interfering with normal `.delay()` methods on classes.
+    if ctx.language == Language::Python && fn_node.kind() == "attribute" {
+        if let (Some(obj_node), Some(attr_node)) = (
+            fn_node.child_by_field_name("object"),
+            fn_node.child_by_field_name("attribute"),
+        ) {
+            let attr = ctx.text(attr_node).trim();
+            if matches!(attr, "delay" | "apply_async" | "s" | "si" | "subtask" | "run") {
+                match obj_node.kind() {
+                    "identifier" => {
+                        let task_name = ctx.text(obj_node).trim();
+                        if task_name.len() >= 2
+                            && is_ident(task_name)
+                            && !is_noise_call(task_name)
+                        {
+                            ctx.calls.push(ParsedCall {
+                                caller_qualified_name: ctx.current_caller(),
+                                receiver: Some("@py_task".to_string()),
+                                callee_name: task_name.to_string(),
+                                line,
+                            });
+                        }
+                    }
+                    "attribute" => {
+                        if let (Some(mod_obj), Some(task_attr)) = (
+                            obj_node.child_by_field_name("object"),
+                            obj_node.child_by_field_name("attribute"),
+                        ) {
+                            let task_name = ctx.text(task_attr).trim();
+                            let recv_mod = clean_receiver(ctx.text(mod_obj).trim());
+                            if task_name.len() >= 2
+                                && is_ident(task_name)
+                                && !is_noise_call(task_name)
+                                && !recv_mod.is_empty()
+                            {
+                                ctx.calls.push(ParsedCall {
+                                    caller_qualified_name: ctx.current_caller(),
+                                    receiver: Some(format!("@py_task:{}", recv_mod)),
+                                    callee_name: task_name.to_string(),
+                                    line,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // In Rust, capture `::`-scoped function pointers passed by value as call arguments —
     // e.g. `opt.and_then(saved::from_json)`, `items.map(Tabs::from_json)`, `Some(mod::handler)`!
     // Must run BEFORE `is_noise_call(callee)` because `.map`/`.filter`/`Some` are filtered as noise.
@@ -5312,6 +5533,190 @@ fn extract_ts_value_ref(node: Node, ctx: &mut ExtractCtx) {
 
 /// Extract Python type annotations (`x: UserModel -> ResultModel`), `except CustomError:`,
 /// and `raise CustomError(...)` references as `@type` references.
+fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
+    if depth > 4 {
+        return;
+    }
+    let line = expr.start_position().row + 1;
+    match expr.kind() {
+        "identifier" => {
+            let name = ctx.text(expr).trim();
+            if name.len() >= 2
+                && is_ident(name)
+                && !matches!(
+                    name,
+                    "True"
+                        | "False"
+                        | "None"
+                        | "self"
+                        | "cls"
+                        | "super"
+                        | "int"
+                        | "str"
+                        | "float"
+                        | "bool"
+                        | "bytes"
+                        | "list"
+                        | "dict"
+                        | "set"
+                        | "tuple"
+                        | "object"
+                        | "type"
+                        | "Exception"
+                        | "BaseException"
+                        | "ValueError"
+                        | "TypeError"
+                        | "KeyError"
+                        | "RuntimeError"
+                        | "NotImplementedError"
+                        | "len"
+                        | "range"
+                        | "print"
+                        | "open"
+                        | "id"
+                        | "any"
+                        | "all"
+                        | "min"
+                        | "max"
+                        | "sum"
+                        | "zip"
+                        | "map"
+                        | "filter"
+                        | "sorted"
+                        | "enumerate"
+                        | "isinstance"
+                        | "issubclass"
+                        | "getattr"
+                        | "setattr"
+                        | "hasattr"
+                        | "callable"
+                        | "property"
+                        | "staticmethod"
+                        | "classmethod"
+                )
+            {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: Some("@val".to_string()),
+                    callee_name: name.to_string(),
+                    line,
+                });
+            }
+        }
+        "attribute" => {
+            if let (Some(obj_node), Some(attr_node)) = (
+                expr.child_by_field_name("object"),
+                expr.child_by_field_name("attribute"),
+            ) {
+                let attr = ctx.text(attr_node).trim();
+                let obj_raw = ctx.text(obj_node).trim();
+                let obj = if obj_raw == "self" || obj_raw == "cls" {
+                    obj_raw.to_string()
+                } else {
+                    clean_receiver(obj_raw)
+                };
+                if attr.len() >= 2 && is_ident(attr) && !obj.is_empty() && !is_noise_call(attr) {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some(format!("@val:{}", obj)),
+                        callee_name: attr.to_string(),
+                        line,
+                    });
+                }
+            }
+        }
+        "parenthesized_expression" => {
+            if let Some(inner) = expr.named_child(0) {
+                emit_py_value_expr(inner, ctx, depth + 1);
+            }
+        }
+        "boolean_operator" => {
+            if let Some(l) = expr.child_by_field_name("left") {
+                emit_py_value_expr(l, ctx, depth + 1);
+            }
+            if let Some(r) = expr.child_by_field_name("right") {
+                emit_py_value_expr(r, ctx, depth + 1);
+            }
+        }
+        "conditional_expression" => {
+            if let Some(c) = expr.named_child(0) {
+                emit_py_value_expr(c, ctx, depth + 1);
+            }
+            if let Some(a) = expr.named_child(2) {
+                emit_py_value_expr(a, ctx, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract Python functions/methods/classes passed by value as call arguments, keyword values,
+/// returns, assignments, or collection entries (e.g. `asyncio.to_thread(generate_pdf_response, ...)`,
+/// `tasks.add_task(fn)`, `Depends(get_db)`, `HANDLERS = [fn]`, `return fn`) using strict `@val` /
+/// `@val:<recv>` tags resolved ONLY against lexical imports & same-file symbols.
+fn extract_py_value_ref(node: Node, ctx: &mut ExtractCtx) {
+    match node.kind() {
+        "call" => {
+            if let Some(args) = node.child_by_field_name("arguments") {
+                let mut cursor = args.walk();
+                for ch in args.named_children(&mut cursor) {
+                    match ch.kind() {
+                        "keyword_argument" => {
+                            if let Some(val) = ch.child_by_field_name("value") {
+                                emit_py_value_expr(val, ctx, 0);
+                            }
+                        }
+                        "list_splat" | "dictionary_splat" => {
+                            if let Some(inner) = ch.named_child(0) {
+                                emit_py_value_expr(inner, ctx, 0);
+                            }
+                        }
+                        _ => emit_py_value_expr(ch, ctx, 0),
+                    }
+                }
+            }
+        }
+        "return_statement" => {
+            let mut cursor = node.walk();
+            for ch in node.named_children(&mut cursor) {
+                emit_py_value_expr(ch, ctx, 0);
+            }
+        }
+        "assignment" => {
+            if let Some(rhs) = node.child_by_field_name("right") {
+                emit_py_value_expr(rhs, ctx, 0);
+            }
+        }
+        "pair" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                emit_py_value_expr(val, ctx, 0);
+            }
+        }
+        "list" | "tuple" | "set" => {
+            let mut cursor = node.walk();
+            for ch in node.named_children(&mut cursor) {
+                emit_py_value_expr(ch, ctx, 0);
+            }
+        }
+        "default_parameter" | "typed_default_parameter" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                emit_py_value_expr(val, ctx, 0);
+            }
+        }
+        "comparison_operator" => {
+            // Capture identity/equality checks against function values (`assert svc._now is naive_utc_now`)
+            let txt = ctx.text(node);
+            if txt.contains(" is ") || txt.contains(" == ") || txt.contains(" != ") {
+                let mut cursor = node.walk();
+                for ch in node.named_children(&mut cursor) {
+                    emit_py_value_expr(ch, ctx, 0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_py_type_ref(node: Node, ctx: &mut ExtractCtx) {
     let kind = node.kind();
     let line = node.start_position().row + 1;

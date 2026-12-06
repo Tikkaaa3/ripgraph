@@ -1,9 +1,11 @@
 use crate::model::{EdgeKind, FileRecord, GraphEdge, Language, Symbol, SymbolKind};
 use crate::store::GraphStore;
 use anyhow::Result;
+use ignore::WalkBuilder;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "new",
@@ -347,15 +349,28 @@ fn rust_sig_has_self_param(sig: &str) -> bool {
     }
 }
 
-#[derive(Default)]
-struct TsConfigPaths {
+#[derive(Default, Clone)]
+struct DirTsConfig {
+    /// Repo-relative normalized baseUrl (if set in this config or its `extends` chain).
+    /// Empty string `""` means repo root; `Some("apps/web")` means `apps/web`.
     base_url: Option<String>,
-    /// alias prefix (without trailing `*`) -> list of target prefixes (without trailing `*`)
+    /// alias prefix (without trailing `*`) -> list of repo-relative target prefixes (without trailing `*`),
+    /// sorted longest-prefix-first.
     paths: Vec<(String, Vec<String>)>,
 }
 
+#[derive(Default)]
+struct TsConfigPaths {
+    /// Config directory (repo-relative, `""` for repo root) -> resolved `DirTsConfig`
+    by_dir: HashMap<String, DirTsConfig>,
+    /// Monorepo workspace package aliases `(prefix, Vec<target_prefix>)`, longest-prefix-first
+    workspace_paths: Vec<(String, Vec<String>)>,
+}
+
+/// Strip `//` and `/* */` comments AND trailing commas outside string literals so JSONC
+/// `tsconfig.json` / `jsconfig.json` files parse reliably with `serde_json`.
 fn strip_json_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut no_comments = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     let mut in_str = false;
@@ -363,7 +378,7 @@ fn strip_json_comments(input: &str) -> String {
     while i < chars.len() {
         let c = chars[i];
         if in_str {
-            out.push(c);
+            no_comments.push(c);
             if escape {
                 escape = false;
             } else if c == '\\' {
@@ -376,7 +391,7 @@ fn strip_json_comments(input: &str) -> String {
         }
         if c == '"' {
             in_str = true;
-            out.push(c);
+            no_comments.push(c);
             i += 1;
             continue;
         }
@@ -395,103 +410,543 @@ fn strip_json_comments(input: &str) -> String {
             i = (i + 2).min(chars.len());
             continue;
         }
-        out.push(c);
+        no_comments.push(c);
         i += 1;
+    }
+
+    // Second pass: strip trailing commas before `}` or `]` outside strings.
+    let chars2: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    let mut in_str2 = false;
+    let mut escape2 = false;
+    while j < chars2.len() {
+        let c = chars2[j];
+        if in_str2 {
+            out.push(c);
+            if escape2 {
+                escape2 = false;
+            } else if c == '\\' {
+                escape2 = true;
+            } else if c == '"' {
+                in_str2 = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str2 = true;
+            out.push(c);
+            j += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut k = j + 1;
+            while k < chars2.len() && chars2[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < chars2.len() && (chars2[k] == '}' || chars2[k] == ']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        j += 1;
     }
     out
 }
 
-fn load_tsconfig_paths(repo_root: &Path) -> TsConfigPaths {
-    let mut cfg = TsConfigPaths::default();
-    for candidate in ["tsconfig.json", "jsconfig.json"] {
-        let p = repo_root.join(candidate);
-        if !p.exists() {
+const CONFIG_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".ripgraph",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "vendor",
+    "coverage",
+    ".turbo",
+    ".cache",
+];
+
+fn walk_repo_config_files(repo_root: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let walker = WalkBuilder::new(repo_root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                return !CONFIG_SKIP_DIRS.iter().any(|s| *s == name.as_ref());
+            }
+            true
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&p) else {
+        let Some(fname) = entry.file_name().to_str() else {
             continue;
         };
-        let cleaned = strip_json_comments(&raw);
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+        let is_cfg = matches!(
+            fname,
+            "tsconfig.json"
+                | "jsconfig.json"
+                | "package.json"
+                | "pyproject.toml"
+                | "setup.cfg"
+                | "Cargo.toml"
+                | "go.mod"
+        ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"));
+        if !is_cfg {
             continue;
-        };
-        if let Some(co) = val.get("compilerOptions") {
-            if let Some(base) = co.get("baseUrl").and_then(|v| v.as_str()) {
-                let norm = base.trim_start_matches("./").trim_end_matches('/').to_string();
-                if !norm.is_empty() && norm != "." {
-                    cfg.base_url = Some(norm);
+        }
+        let abs = entry.path().to_path_buf();
+        if let Ok(rel) = abs.strip_prefix(repo_root) {
+            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+            if !rel_norm.is_empty() {
+                out.push((abs, rel_norm));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+/// Join a repo-relative directory (`""` or `"apps/web"`) with a tsconfig target prefix (`"./*"`, `"./src/*"`,
+/// `"../shared/*"`, `"./src/index.ts"`), preserving trailing `/` when present.
+fn join_ts_target_prefix(base_dir: &str, raw_target: &str) -> String {
+    let t = raw_target.trim().trim_end_matches('*');
+    let had_trailing_slash = t.ends_with('/') || t == "." || t == "./";
+    let combined = if base_dir.is_empty() {
+        t.to_string()
+    } else if t.is_empty() || t == "." || t == "./" {
+        base_dir.to_string()
+    } else {
+        format!("{}/{}", base_dir, t)
+    };
+    let norm = normalize_rel_path(&combined);
+    if had_trailing_slash && !norm.is_empty() && !norm.ends_with('/') {
+        format!("{}/", norm)
+    } else {
+        norm
+    }
+}
+
+/// Collect preferred source entrypoints (`.ts`/`.tsx` preferred over `.js`/`.jsx`, skipping `dist/`)
+/// from a `package.json` `"exports"` value (recursively handling conditional export objects).
+fn collect_pkg_export_targets(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !trimmed.ends_with(".d.ts") && !trimmed.ends_with(".css") {
+                out.push(trimmed.to_string());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_pkg_export_targets(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            // Prefer source/development/import/default conditions over generic keys
+            let mut ts_first = Vec::new();
+            let mut others = Vec::new();
+            for (k, v) in map {
+                if k == "types" {
+                    continue;
+                }
+                let mut tmp = Vec::new();
+                collect_pkg_export_targets(v, &mut tmp);
+                for t in tmp {
+                    if t.ends_with(".ts") || t.ends_with(".tsx") || k.contains("source") {
+                        ts_first.push(t);
+                    } else {
+                        others.push(t);
+                    }
                 }
             }
-            if let Some(paths_obj) = co.get("paths").and_then(|v| v.as_object()) {
-                for (k, v) in paths_obj {
-                    let prefix = k.trim_end_matches('*').to_string();
-                    let targets: Vec<String> = v
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str())
-                                .map(|s| s.trim_start_matches("./").trim_end_matches('*').to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !targets.is_empty() {
-                        cfg.paths.push((prefix, targets));
+            out.extend(ts_first);
+            out.extend(others);
+        }
+        _ => {}
+    }
+}
+
+fn common_dir_prefix_len(a: &str, b: &str) -> usize {
+    let mut matched = 0usize;
+    for (sa, sb) in a.split('/').zip(b.split('/')) {
+        if sa == sb {
+            matched += 1;
+        } else {
+            break;
+        }
+    }
+    matched
+}
+
+/// Parse a `tsconfig.json` / `jsconfig.json` with recursive `"extends"` support (string or array,
+/// relative paths and workspace package specifiers like `"@dify/tsconfig/nextjs.json"`).
+/// Returns `(raw_base_url: Option<(base_url_str, defining_dir)>, merged_paths: HashMap<prefix, (Vec<raw_target>, defining_dir)>)`.
+fn parse_tsconfig_chain(
+    repo_root: &Path,
+    cfg_abs: &Path,
+    pkg_dir_by_name: &HashMap<String, Vec<String>>,
+    visited: &mut HashSet<PathBuf>,
+) -> Option<(Option<(String, String)>, HashMap<String, (Vec<String>, String)>)> {
+    let canon = fs::canonicalize(cfg_abs).unwrap_or_else(|_| cfg_abs.to_path_buf());
+    if !visited.insert(canon) {
+        return None;
+    }
+    let raw = fs::read_to_string(cfg_abs).ok()?;
+    let cleaned = strip_json_comments(&raw);
+    let val = serde_json::from_str::<serde_json::Value>(&cleaned).ok()?;
+
+    let cfg_dir_abs = cfg_abs.parent().unwrap_or(repo_root);
+    let cfg_dir_rel = cfg_dir_abs
+        .strip_prefix(repo_root)
+        .map(|p| normalize_rel_path(&p.to_string_lossy()))
+        .unwrap_or_default();
+
+    let mut base_url_info: Option<(String, String)> = None;
+    let mut paths_map: HashMap<String, (Vec<String>, String)> = HashMap::new();
+
+    // 1. Resolve `extends` first (parent values loaded first, child overrides below).
+    let mut extends_specs: Vec<String> = Vec::new();
+    if let Some(ext_val) = val.get("extends") {
+        match ext_val {
+            serde_json::Value::String(s) => extends_specs.push(s.clone()),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        extends_specs.push(s.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let resolve_extends_path = |spec: &str| -> Option<PathBuf> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if s.starts_with('.') {
+            let p = cfg_dir_abs.join(s);
+            candidates.push(p.clone());
+            if !s.ends_with(".json") {
+                candidates.push(cfg_dir_abs.join(format!("{}.json", s)));
+                candidates.push(p.join("tsconfig.json"));
+            }
+        } else {
+            // Try workspace package extends (e.g. `@dify/tsconfig/nextjs.json` or `@org/tsconfig`)
+            for (pkg_name, dirs) in pkg_dir_by_name {
+                if let Some(rest) = s.strip_prefix(pkg_name.as_str()) {
+                    if rest.is_empty() || rest.starts_with('/') {
+                        let tail = rest.trim_start_matches('/');
+                        for d in dirs {
+                            let base = repo_root.join(d);
+                            if tail.is_empty() {
+                                candidates.push(base.join("tsconfig.json"));
+                            } else {
+                                candidates.push(base.join(tail));
+                                if !tail.ends_with(".json") {
+                                    candidates.push(base.join(format!("{}.json", tail)));
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        break;
-    }
+        candidates.into_iter().find(|p| p.is_file())
+    };
 
-    // Also discover monorepo workspace packages (`packages/*/package.json`, `libs/*/package.json`, `apps/*/package.json`)
-    let existing_prefixes: HashSet<String> = cfg.paths.iter().map(|(k, _)| k.clone()).collect();
-    for ws_dir in ["packages", "libs", "apps", "modules"] {
-        let dir_path = repo_root.join(ws_dir);
-        let Ok(entries) = fs::read_dir(&dir_path) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let pkg_dir = entry.path();
-            if !pkg_dir.is_dir() {
-                continue;
-            }
-            let pkg_json = pkg_dir.join("package.json");
-            let Ok(raw) = fs::read_to_string(&pkg_json) else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
-            };
-            let Some(pkg_name) = val.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(folder_name) = pkg_dir.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let rel_base = format!("{}/{}", ws_dir, folder_name);
-            let sub_prefix = format!("{}/", pkg_name);
-            if !existing_prefixes.contains(&sub_prefix) {
-                cfg.paths.push((
-                    sub_prefix,
-                    vec![format!("{}/src/", rel_base), format!("{}/", rel_base)],
-                ));
-            }
-            if !existing_prefixes.contains(pkg_name) {
-                cfg.paths.push((
-                    pkg_name.to_string(),
-                    vec![
-                        format!("{}/src/index", rel_base),
-                        format!("{}/index", rel_base),
-                        format!("{}/src", rel_base),
-                        rel_base,
-                    ],
-                ));
+    for spec in extends_specs {
+        if let Some(parent_abs) = resolve_extends_path(&spec) {
+            if let Some((p_bu, p_paths)) =
+                parse_tsconfig_chain(repo_root, &parent_abs, pkg_dir_by_name, visited)
+            {
+                if p_bu.is_some() {
+                    base_url_info = p_bu;
+                }
+                for (k, v) in p_paths {
+                    paths_map.insert(k, v);
+                }
             }
         }
     }
 
-    // Longest prefix first so `@nestjs/common/` matches before `@nestjs/common`
-    cfg.paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    // 2. Apply this file's `compilerOptions`.
+    if let Some(co) = val.get("compilerOptions") {
+        if let Some(base) = co.get("baseUrl").and_then(|v| v.as_str()) {
+            base_url_info = Some((base.to_string(), cfg_dir_rel.clone()));
+        }
+        if let Some(paths_obj) = co.get("paths").and_then(|v| v.as_object()) {
+            for (k, v) in paths_obj {
+                let prefix = k.trim_end_matches('*').to_string();
+                let targets: Vec<String> = v
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(|s| s.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !targets.is_empty() {
+                    paths_map.insert(prefix, (targets, cfg_dir_rel.clone()));
+                }
+            }
+        }
+    }
+
+    // 3. Vite/TS project-references pattern: if a solution-style `tsconfig.json` has no `paths` and
+    // no `baseUrl`, inspect local `"references"` (preferring `tsconfig.app.json` / non-node refs).
+    if base_url_info.is_none() && paths_map.is_empty() {
+        if let Some(refs) = val.get("references").and_then(|v| v.as_array()) {
+            for r in refs {
+                let Some(rp) = r.get("path").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if rp.contains("node") || rp.contains("test") || rp.contains("spec") {
+                    continue;
+                }
+                let cand = cfg_dir_abs.join(rp);
+                let ref_file = if cand.is_file() {
+                    Some(cand)
+                } else if cand.is_dir() && cand.join("tsconfig.json").is_file() {
+                    Some(cand.join("tsconfig.json"))
+                } else if !rp.ends_with(".json") && cfg_dir_abs.join(format!("{}.json", rp)).is_file() {
+                    Some(cfg_dir_abs.join(format!("{}.json", rp)))
+                } else {
+                    None
+                };
+                if let Some(rf) = ref_file {
+                    if rf.parent() == Some(cfg_dir_abs) {
+                        if let Some((r_bu, r_paths)) =
+                            parse_tsconfig_chain(repo_root, &rf, pkg_dir_by_name, visited)
+                        {
+                            if base_url_info.is_none() {
+                                base_url_info = r_bu;
+                            }
+                            for (k, v) in r_paths {
+                                paths_map.entry(k).or_insert(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some((base_url_info, paths_map))
+}
+
+fn load_tsconfig_paths(repo_root: &Path) -> TsConfigPaths {
+    let mut cfg = TsConfigPaths::default();
+    let cfg_files = walk_repo_config_files(repo_root);
+
+    // 1. Discover ALL workspace `package.json` files across the repo (handles root workspaces,
+    // nested monorepo folders like `_migration/*/package.json`, `services/*/package.json`, etc.).
+    let mut pkg_dir_by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ws_prefix_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut push_ws = |prefix: String, target: String| {
+        let entry = ws_prefix_map.entry(prefix).or_default();
+        if !entry.contains(&target) {
+            entry.push(target);
+        }
+    };
+
+    for (abs, rel) in &cfg_files {
+        if !rel.ends_with("package.json") {
+            continue;
+        }
+        let rel_base = parent_dir(rel);
+        if rel_base.is_empty() {
+            continue; // skip root workspace manifest itself
+        }
+        let lower_dir = format!("/{}/", rel_base.to_ascii_lowercase());
+        if lower_dir.contains("/fixtures/")
+            || lower_dir.contains("/__fixtures__/")
+            || lower_dir.contains("/testdata/")
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(abs) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(pkg_name) = val.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let pkg_name = pkg_name.trim();
+        if pkg_name.is_empty() {
+            continue;
+        }
+        pkg_dir_by_name
+            .entry(pkg_name.to_string())
+            .or_default()
+            .push(rel_base.to_string());
+
+        // Inspect `exports` for exact root (`.`) and subpath (`./*`, `./foo`, `./foo/*`) mappings
+        if let Some(exports) = val.get("exports") {
+            match exports {
+                serde_json::Value::String(s) => {
+                    let t = join_ts_target_prefix(rel_base, s);
+                    if !t.is_empty() {
+                        push_ws(pkg_name.to_string(), t);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    let has_subpath_keys = map.keys().any(|k| k == "." || k.starts_with("./"));
+                    if !has_subpath_keys {
+                        let mut targets = Vec::new();
+                        collect_pkg_export_targets(exports, &mut targets);
+                        for raw_t in targets {
+                            let t = join_ts_target_prefix(rel_base, &raw_t);
+                            if !t.is_empty() {
+                                push_ws(pkg_name.to_string(), t);
+                            }
+                        }
+                    } else {
+                        for (ek, ev) in map {
+                            let mut targets = Vec::new();
+                            collect_pkg_export_targets(ev, &mut targets);
+                            if ek == "." {
+                                for raw_t in targets {
+                                    let t = join_ts_target_prefix(rel_base, &raw_t);
+                                    if !t.is_empty() {
+                                        push_ws(pkg_name.to_string(), t);
+                                    }
+                                }
+                            } else if let Some(sub) = ek.strip_prefix("./") {
+                                let prefix = format!("{}/{}", pkg_name, sub.trim_end_matches('*'));
+                                for raw_t in targets {
+                                    let t = join_ts_target_prefix(rel_base, &raw_t);
+                                    if !t.is_empty() {
+                                        push_ws(prefix.clone(), t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Also check `main` / `module` when pointing to source files (non-dist)
+        for field in ["source", "module", "main"] {
+            if let Some(m) = val.get(field).and_then(|v| v.as_str()) {
+                let norm_m = m.trim().trim_start_matches("./");
+                if !norm_m.is_empty() && !norm_m.starts_with("dist/") && !norm_m.starts_with("build/") {
+                    let t = join_ts_target_prefix(rel_base, norm_m);
+                    if !t.is_empty() {
+                        push_ws(pkg_name.to_string(), t);
+                    }
+                }
+            }
+        }
+
+        // Standard fallbacks (`pkg/src/...`, `pkg/...`, `pkg/src/index`, `pkg/index`)
+        let sub_prefix = format!("{}/", pkg_name);
+        push_ws(sub_prefix.clone(), format!("{}/src/", rel_base));
+        push_ws(sub_prefix, format!("{}/", rel_base));
+        push_ws(pkg_name.to_string(), format!("{}/src/index", rel_base));
+        push_ws(pkg_name.to_string(), format!("{}/index", rel_base));
+        push_ws(pkg_name.to_string(), format!("{}/src", rel_base));
+        push_ws(pkg_name.to_string(), rel_base.to_string());
+    }
+
+    cfg.workspace_paths = ws_prefix_map.into_iter().collect();
+    cfg.workspace_paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    // 2. Discover and resolve ALL `tsconfig.json` and `jsconfig.json` files (preferring
+    // `tsconfig.json` over `jsconfig.json` when both live in the same directory).
+    let mut dir_configs: HashMap<String, PathBuf> = HashMap::new();
+    for (abs, rel) in &cfg_files {
+        let fname = rel.rsplit('/').next().unwrap_or(rel);
+        if fname != "tsconfig.json" && fname != "jsconfig.json" {
+            continue;
+        }
+        let dir_rel = parent_dir(rel).to_string();
+        if fname == "tsconfig.json" || !dir_configs.contains_key(&dir_rel) {
+            dir_configs.insert(dir_rel, abs.clone());
+        }
+    }
+
+    for (dir_rel, cfg_abs) in dir_configs {
+        let mut visited = HashSet::new();
+        let Some((base_url_info, raw_paths)) =
+            parse_tsconfig_chain(repo_root, &cfg_abs, &pkg_dir_by_name, &mut visited)
+        else {
+            continue;
+        };
+
+        let resolved_base_url = base_url_info.as_ref().map(|(bu, bu_dir)| {
+            let joined = if bu_dir.is_empty() {
+                normalize_rel_path(bu)
+            } else {
+                normalize_rel_path(&format!("{}/{}", bu_dir, bu))
+            };
+            joined
+        });
+
+        let mut dir_cfg = DirTsConfig {
+            base_url: resolved_base_url.clone().filter(|b| !b.is_empty()),
+            paths: Vec::new(),
+        };
+
+        for (prefix, (raw_targets, defining_dir)) in raw_paths {
+            let mut resolved_targets: Vec<String> = Vec::new();
+            let mut push_t = |t: String| {
+                if !resolved_targets.contains(&t) {
+                    resolved_targets.push(t);
+                }
+            };
+            for rt in &raw_targets {
+                // In TS, `paths` targets resolve relative to `baseUrl` if set, or relative to
+                // the directory of the `tsconfig.json` that defines `paths` (TS 4.1+).
+                if let Some(ref bu) = resolved_base_url {
+                    let from_bu = join_ts_target_prefix(bu, rt);
+                    push_t(from_bu);
+                }
+                let from_def = join_ts_target_prefix(&defining_dir, rt);
+                push_t(from_def);
+                // Also support relative to the leaf config's directory when `paths` was inherited
+                // from a shared base config (e.g. `tsconfig.base.json` with `"@/*": ["./src/*"]`).
+                if dir_rel != defining_dir {
+                    let from_leaf = join_ts_target_prefix(&dir_rel, rt);
+                    push_t(from_leaf);
+                }
+            }
+            if !resolved_targets.is_empty() {
+                dir_cfg.paths.push((prefix, resolved_targets));
+            }
+        }
+        // Longest prefix first so `@nestjs/common/` matches before `@nestjs/common`
+        dir_cfg.paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        if dir_cfg.base_url.is_some() || !dir_cfg.paths.is_empty() {
+            cfg.by_dir.insert(dir_rel, dir_cfg);
+        }
+    }
+
     cfg
 }
 
@@ -933,84 +1388,18 @@ fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph {
 }
 
 /// Compute a fast deterministic BLAKE3 fingerprint of packaging/import configuration files
-/// (`pyproject.toml`, `setup.cfg`, `tsconfig.json`, `Cargo.toml`, `go.mod`) at the repo root,
-/// 1-level non-test subdirectories, and standard monorepo folders (`crates/*`, `packages/*`,
-/// `libs/*`, `apps/*`, `modules/*`, `python/*`). When any of these files is added, edited, or
-/// removed, `index`/`sync`/auto-sync re-resolves edges without requiring a manual `.ripgraph` wipe.
+/// (`pyproject.toml`, `setup.cfg`, `tsconfig*.json`, `jsconfig.json`, `package.json`, `Cargo.toml`,
+/// `go.mod`) across the repo (respecting `.gitignore` and skipping `node_modules`/build dirs).
+/// When any of these files is added, edited, or removed, `index`/`sync`/auto-sync re-resolves edges
+/// without requiring a manual `.ripgraph` wipe.
 pub fn config_fingerprint(repo_root: &Path) -> String {
-    let skip_dir = |name: &str| {
-        matches!(
-            name,
-            "target"
-                | ".git"
-                | ".ripgraph"
-                | ".venv"
-                | "venv"
-                | "node_modules"
-                | "tests"
-                | "test"
-                | "docs"
-                | "build"
-                | "dist"
-                | "__pycache__"
-        ) || name.starts_with('.')
-    };
-
-    let mut candidate_dirs: Vec<(std::path::PathBuf, String)> = Vec::new();
-    candidate_dirs.push((repo_root.to_path_buf(), String::new()));
-
-    if let Ok(entries) = fs::read_dir(repo_root) {
-        let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
-                    if !skip_dir(&fname) {
-                        subdirs.push((p, fname));
-                    }
-                }
-            }
-        }
-        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
-        candidate_dirs.extend(subdirs);
-    }
-
-    for parent in ["crates", "packages", "libs", "apps", "modules", "python"] {
-        let dir_path = repo_root.join(parent);
-        let Ok(entries) = fs::read_dir(&dir_path) else {
-            continue;
-        };
-        let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
-                    if !skip_dir(&fname) {
-                        let rel = format!("{}/{}", parent, fname);
-                        subdirs.push((p, rel));
-                    }
-                }
-            }
-        }
-        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
-        candidate_dirs.extend(subdirs);
-    }
-
     let mut hasher = blake3::Hasher::new();
-    let cfg_names = ["pyproject.toml", "setup.cfg", "tsconfig.json", "Cargo.toml", "go.mod"];
-    for (dir_path, rel_prefix) in candidate_dirs {
-        for cname in cfg_names {
-            let p = dir_path.join(cname);
-            if let Ok(bytes) = fs::read(&p) {
-                if !rel_prefix.is_empty() {
-                    hasher.update(rel_prefix.as_bytes());
-                    hasher.update(b"/");
-                }
-                hasher.update(cname.as_bytes());
-                hasher.update(b"\0");
-                hasher.update(&bytes);
-                hasher.update(b"\0");
-            }
+    for (abs, rel) in walk_repo_config_files(repo_root) {
+        if let Ok(bytes) = fs::read(&abs) {
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+            hasher.update(b"\0");
         }
     }
     hasher.finalize().to_hex().to_string()
@@ -1099,61 +1488,32 @@ fn load_python_source_roots(repo_root: &Path) -> Vec<String> {
     };
 
     let mut candidate_dirs: Vec<(std::path::PathBuf, String)> = Vec::new();
-    candidate_dirs.push((repo_root.to_path_buf(), String::new()));
-
-    let skip_dir = |name: &str| {
-        matches!(
-            name,
-            "target"
-                | ".git"
-                | ".ripgraph"
-                | ".venv"
-                | "venv"
-                | "node_modules"
-                | "tests"
-                | "test"
-                | "docs"
-                | "build"
-                | "dist"
-                | "__pycache__"
-        ) || name.starts_with('.')
+    let mut seen_cand_dirs: HashSet<String> = HashSet::new();
+    let mut push_cand = |dir: std::path::PathBuf, rel: String| {
+        if seen_cand_dirs.insert(rel.clone()) {
+            candidate_dirs.push((dir, rel));
+        }
     };
+    push_cand(repo_root.to_path_buf(), String::new());
 
-    if let Ok(entries) = fs::read_dir(repo_root) {
-        let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
-                    if !skip_dir(&fname) {
-                        subdirs.push((p, fname));
-                    }
-                }
-            }
-        }
-        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
-        candidate_dirs.extend(subdirs);
-    }
-
-    for parent in ["crates", "packages", "libs", "apps", "modules", "python"] {
-        let dir_path = repo_root.join(parent);
-        let Ok(entries) = fs::read_dir(&dir_path) else {
+    // Discover ALL nested `pyproject.toml` and `setup.cfg` directories across the repo
+    // (covers multi-service monorepos like `api/`, `services/*`, `sdks/*`, `_migration/*`, etc.).
+    for (abs, rel) in walk_repo_config_files(repo_root) {
+        let fname = rel.rsplit('/').next().unwrap_or(&rel);
+        if fname != "pyproject.toml" && fname != "setup.cfg" {
             continue;
-        };
-        let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
-                    if !skip_dir(&fname) {
-                        let rel = format!("{}/{}", parent, fname);
-                        subdirs.push((p, rel));
-                    }
-                }
-            }
         }
-        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
-        candidate_dirs.extend(subdirs);
+        let rel_dir = parent_dir(&rel).to_string();
+        let lower_dir = format!("/{}/", rel_dir.to_ascii_lowercase());
+        if lower_dir.contains("/fixtures/")
+            || lower_dir.contains("/__fixtures__/")
+            || lower_dir.contains("/testdata/")
+        {
+            continue;
+        }
+        if let Some(p) = abs.parent() {
+            push_cand(p.to_path_buf(), rel_dir);
+        }
     }
 
     for (dir_path, rel_prefix) in candidate_dirs {
@@ -1392,39 +1752,76 @@ fn resolve_module_to_file(
                 };
                 return try_match_file(&joined, path_to_id);
             }
-            // Check tsconfig path aliases & monorepo workspace packages
-            for (prefix, targets) in &tsconfig.paths {
-                if let Some(rest) = raw.strip_prefix(prefix) {
-                    // For exact prefixes (without trailing `/`), avoid matching `@pkg-other` against `@pkg`
-                    if !prefix.ends_with('/') && !rest.is_empty() && !rest.starts_with('/') {
-                        continue;
-                    }
-                    for target in targets {
-                        let base = match &tsconfig.base_url {
-                            Some(bu) if !target.starts_with(bu) => {
-                                format!("{}/{}{}", bu, target, rest)
+            // 1. Walk up ancestor directories to resolve against the nearest enclosing
+            // `tsconfig.json` / `jsconfig.json` first (so `apps/web` and `_migration/web`
+            // each resolve `@/*` against their own `./src/*` without colliding!).
+            let mut cur_dir = src_dir;
+            loop {
+                if let Some(dir_cfg) = tsconfig.by_dir.get(cur_dir) {
+                    for (prefix, targets) in &dir_cfg.paths {
+                        if let Some(rest) = raw.strip_prefix(prefix) {
+                            if !prefix.ends_with('/')
+                                && !rest.is_empty()
+                                && !rest.starts_with('/')
+                            {
+                                continue;
                             }
-                            _ => format!("{}{}", target, rest),
-                        };
+                            for target in targets {
+                                let cand = format!("{}{}", target, rest);
+                                if let Some(id) = try_match_file(&cand, path_to_id) {
+                                    return Some(id);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(bu) = &dir_cfg.base_url {
+                        let base = format!("{}/{}", bu, raw);
                         if let Some(id) = try_match_file(&base, path_to_id) {
                             return Some(id);
                         }
-                        if tsconfig.base_url.is_some() {
-                            let direct = format!("{}{}", target, rest);
-                            if let Some(id) = try_match_file(&direct, path_to_id) {
+                    }
+                }
+                if cur_dir.is_empty() {
+                    break;
+                }
+                cur_dir = parent_dir(cur_dir);
+            }
+
+            // 2. Check monorepo workspace packages, preferring targets sharing the longest
+            // common directory prefix with `src_file.path` when duplicate packages exist.
+            for (prefix, targets) in &tsconfig.workspace_paths {
+                if let Some(rest) = raw.strip_prefix(prefix) {
+                    if !prefix.ends_with('/') && !rest.is_empty() && !rest.starts_with('/') {
+                        continue;
+                    }
+                    if targets.len() <= 1 {
+                        for target in targets {
+                            let cand = format!("{}{}", target, rest);
+                            if let Some(id) = try_match_file(&cand, path_to_id) {
+                                return Some(id);
+                            }
+                        }
+                    } else {
+                        let mut ranked: Vec<&String> = targets.iter().collect();
+                        ranked.sort_by(|a, b| {
+                            common_dir_prefix_len(&src_file.path, b)
+                                .cmp(&common_dir_prefix_len(&src_file.path, a))
+                                .then_with(|| a.starts_with('_').cmp(&b.starts_with('_')))
+                                .then_with(|| {
+                                    a.matches('/').count().cmp(&b.matches('/').count())
+                                })
+                        });
+                        for target in ranked {
+                            let cand = format!("{}{}", target, rest);
+                            if let Some(id) = try_match_file(&cand, path_to_id) {
                                 return Some(id);
                             }
                         }
                     }
                 }
             }
-            if let Some(bu) = &tsconfig.base_url {
-                let base = format!("{}/{}", bu, raw);
-                if let Some(id) = try_match_file(&base, path_to_id) {
-                    return Some(id);
-                }
-            }
-            // Try direct repo-relative path (e.g. "src/auth/service")
+
+            // 3. Try direct repo-relative path (e.g. "src/auth/service")
             try_match_file(raw, path_to_id)
         }
         Language::Rust => {
@@ -1594,25 +1991,86 @@ fn resolve_module_to_file(
                 return try_match_file(&joined, path_to_id);
             }
             let as_path = raw.replace('.', "/");
-            if let Some(id) = try_match_file(&as_path, path_to_id) {
-                return Some(id);
-            }
-            // Try configured Python source roots (`pyproject.toml` `python-source`, `where`, `package-dir`, `src/`, `python/`)
-            for root in py_roots {
-                if let Some(id) = try_match_file(&format!("{}/{}", root, as_path), path_to_id) {
+            let first_seg = raw.split('.').next().unwrap_or(raw);
+            let is_stdlib = is_python_stdlib_top_module(first_seg);
+
+            // Helper: try nearest-first Python service roots (`py_roots` sorted by longest common
+            // directory prefix with `src_file.path`, then enclosing ancestor dirs + `src_dir`).
+            let try_py_path = |mod_path: &str| -> Option<i64> {
+                // 1. Configured `py_roots` that are ancestors of `src_file.path` (nearest service root first!)
+                let mut anc_roots: Vec<&String> = py_roots
+                    .iter()
+                    .filter(|r| {
+                        src_file.path.starts_with(r.as_str())
+                            && src_file.path.as_bytes().get(r.len()) == Some(&b'/')
+                    })
+                    .collect();
+                anc_roots.sort_by(|a, b| b.len().cmp(&a.len()));
+                for root in anc_roots {
+                    if let Some(id) = try_match_file(&format!("{}/{}", root, mod_path), path_to_id)
+                    {
+                        return Some(id);
+                    }
+                }
+
+                // 2. Walk enclosing ancestor directories of `src_file` (handles multi-service monorepos
+                // without `pyproject.toml`, e.g. `services/rfi/rfi.selfcheck.py` doing `from app.severity import ...`
+                // or `from severity import ...` on `sys.path[0]`). Guard single-segment stdlib names so
+                // `import logging` / `import types` never hijack a local `logging.py` / `types.py`.
+                let is_multi_seg = mod_path.contains('/');
+                if !is_stdlib || is_multi_seg {
+                    let mut cur = src_dir;
+                    while !cur.is_empty() {
+                        // For single-segment imports, allow `src_dir` (script dir) or `anc/src`,
+                        // and allow ancestor dirs for multi-segment package imports (`app.severity`).
+                        if is_multi_seg || cur == src_dir {
+                            if let Some(id) =
+                                try_match_file(&format!("{}/{}", cur, mod_path), path_to_id)
+                            {
+                                if id != src_file.id {
+                                    return Some(id);
+                                }
+                            }
+                        }
+                        if let Some(id) =
+                            try_match_file(&format!("{}/src/{}", cur, mod_path), path_to_id)
+                        {
+                            if id != src_file.id {
+                                return Some(id);
+                            }
+                        }
+                        cur = parent_dir(cur);
+                    }
+                }
+
+                // 3. Direct repo-relative path
+                if let Some(id) = try_match_file(mod_path, path_to_id) {
                     return Some(id);
                 }
+
+                // 4. Remaining configured `py_roots` (cross-package monorepo imports, closest prefix first)
+                let mut other_roots: Vec<&String> = py_roots.iter().collect();
+                other_roots.sort_by(|a, b| {
+                    common_dir_prefix_len(&src_file.path, b)
+                        .cmp(&common_dir_prefix_len(&src_file.path, a))
+                });
+                for root in other_roots {
+                    if let Some(id) = try_match_file(&format!("{}/{}", root, mod_path), path_to_id)
+                    {
+                        return Some(id);
+                    }
+                }
+                None
+            };
+
+            if let Some(id) = try_py_path(&as_path) {
+                return Some(id);
             }
             // Try dropping last segment (in case it's a symbol)
             if let Some(idx) = as_path.rfind('/') {
                 let parent_mod = &as_path[..idx];
-                if let Some(id) = try_match_file(parent_mod, path_to_id) {
+                if let Some(id) = try_py_path(parent_mod) {
                     return Some(id);
-                }
-                for root in py_roots {
-                    if let Some(id) = try_match_file(&format!("{}/{}", root, parent_mod), path_to_id) {
-                        return Some(id);
-                    }
                 }
             }
             None
@@ -1687,7 +2145,33 @@ pub fn resolve_all_edges(
     let go_module_path = load_go_module_path(repo_root);
     let rust_ws = load_rust_workspace_graph(repo_root);
     let rust_crates = &rust_ws.crates;
-    let py_roots = load_python_source_roots(repo_root);
+    let mut py_roots = load_python_source_roots(repo_root);
+    // Also discover any nested `.../src` Python source roots from indexed `.py` files
+    // (covers nested `src/` packages in monorepos even without a per-package `pyproject.toml`).
+    {
+        let mut seen_py_roots: HashSet<String> = py_roots.iter().cloned().collect();
+        for f in &files {
+            if f.language != Language::Python || f.is_test {
+                continue;
+            }
+            let lower = format!("/{}/", f.path.to_ascii_lowercase());
+            if lower.contains("/fixtures/")
+                || lower.contains("/__fixtures__/")
+                || lower.contains("/testdata/")
+            {
+                continue;
+            }
+            let mut search_from = 0usize;
+            while let Some(rel_idx) = f.path[search_from..].find("/src/") {
+                let end = search_from + rel_idx + "/src".len();
+                let root = f.path[..end].to_string();
+                if seen_py_roots.insert(root.clone()) {
+                    py_roots.push(root);
+                }
+                search_from = end + 1;
+            }
+        }
+    }
     let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
 
     let mut file_by_id: HashMap<i64, &FileRecord> = HashMap::new();
@@ -1815,7 +2299,16 @@ pub fn resolve_all_edges(
         let is_ts_reexport = iname.starts_with("__reexport__");
         let is_py_init = src_file.language == Language::Python
             && (src_file.path == "__init__.py" || src_file.path.ends_with("/__init__.py"));
-        if !is_ts_reexport && !is_py_init {
+        // Also follow re-exports through non-`__init__.py` Python facade/shim modules
+        // (`facade.py` doing `from .impl import fn_a` without defining `fn_a` locally).
+        let is_py_module_reexport = src_file.language == Language::Python
+            && !is_py_init
+            && iname != "*"
+            && !syms_by_file_name.contains_key(&(
+                *file_id,
+                alias.as_deref().unwrap_or(iname).to_string(),
+            ));
+        if !is_ts_reexport && !is_py_init && !is_py_module_reexport {
             continue;
         }
         if src_file.language == Language::Rust {
@@ -1831,7 +2324,7 @@ pub fn resolve_all_edges(
                 }
             }
         }
-        let dst_file_id = if is_py_init && iname != "*" {
+        let dst_file_id = if (is_py_init || is_py_module_reexport) && iname != "*" {
             resolve_py_submodule(src_file, raw_module, iname, &path_to_id, &py_roots).or_else(|| {
                 resolve_module_to_file(
                     src_file,
@@ -1868,7 +2361,7 @@ pub fn resolve_all_edges(
                 (*file_id, exported_as.to_string()),
                 (dst_file_id, orig.to_string()),
             );
-        } else if is_py_init {
+        } else if is_py_init || is_py_module_reexport {
             let exported_as = alias.as_deref().unwrap_or(iname);
             barrel_named.insert(
                 (*file_id, exported_as.to_string()),
@@ -2865,9 +3358,14 @@ pub fn resolve_all_edges(
     }
 
     // =========================================================================
-    // LAYER 2: Scoped Call Resolution
+    // LAYER 2: Scoped Call Resolution (Parallelized across chunks with deterministic order)
     // =========================================================================
-    for (file_id, caller_qname, receiver, callee_name, line) in &raw_calls {
+    let layer2_chunks: Vec<Vec<GraphEdge>> = raw_calls
+        .par_chunks(1024)
+        .map(|chunk| {
+            let mut edges: Vec<GraphEdge> = Vec::with_capacity(chunk.len());
+            let mut barrel_cache: HashMap<(i64, String), Option<(i64, i64)>> = HashMap::new();
+            for (file_id, caller_qname, receiver, callee_name, line) in chunk {
         let Some(src_file) = file_by_id.get(file_id) else {
             continue;
         };
@@ -3532,21 +4030,27 @@ pub fn resolve_all_edges(
                 None
             };
             if let Some(val_recv_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@val:")) {
-                let val_recv = val_recv_raw.trim().trim_start_matches("this.");
+                let val_recv = val_recv_raw
+                    .trim()
+                    .trim_start_matches("this.")
+                    .trim_start_matches("self.");
                 let val_tail = val_recv.rsplit('.').next().unwrap_or(val_recv);
                 let caller_owner = caller_qname
                     .rsplit_once("::")
                     .or_else(|| caller_qname.rsplit_once('.'))
                     .map(|(o, _)| o.to_string());
-                if val_recv_raw == "this" {
+                if matches!(val_recv_raw, "this" | "self" | "cls") {
                     if let Some(owner) = caller_owner.as_deref() {
                         if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner.to_string())) {
                             if let Some(mlist) =
                                 methods_by_class_id.get(&(cls.id, callee_name.clone()))
                             {
                                 for dst in mlist {
-                                    if Some(dst.id) != src_sym_id {
-                                        val_hits.push((*dst, 0.78, "ts_bound_method_ref"));
+                                    if Some(dst.id) != src_sym_id
+                                        && !(src_file.language == Language::Python
+                                            && py_property_ids.contains(&dst.id))
+                                    {
+                                        val_hits.push((*dst, 0.78, "bound_method_ref"));
                                     }
                                 }
                             }
@@ -3561,8 +4065,11 @@ pub fn resolve_all_edges(
                                 &syms_by_type_method,
                                 &file_by_id,
                             ) {
-                                if Some(dst.id) != src_sym_id {
-                                    val_hits.push((dst, 0.78, "ts_bound_method_ref"));
+                                if Some(dst.id) != src_sym_id
+                                    && !(src_file.language == Language::Python
+                                        && py_property_ids.contains(&dst.id))
+                                {
+                                    val_hits.push((dst, 0.78, "bound_method_ref"));
                                 }
                             }
                         }
@@ -3695,6 +4202,22 @@ pub fn resolve_all_edges(
                                     val_hits.push((*dst, 0.78, "ts_value_ref"));
                                 }
                             }
+                        } else if let Some((_rfid, rsid)) = resolve_through_barrels(
+                            *dst_fid,
+                            target_name,
+                            &syms_by_file_name,
+                            &barrel_star,
+                            &barrel_named,
+                            &mut barrel_cache,
+                        ) {
+                            if let Some(dst) = sym_by_id.get(&rsid) {
+                                if matches!(
+                                    dst.kind,
+                                    SymbolKind::Function | SymbolKind::Class | SymbolKind::Constant
+                                ) {
+                                    val_hits.push((*dst, 0.78, "ts_value_ref"));
+                                }
+                            }
                         }
                     }
                     if val_hits.is_empty() {
@@ -3745,6 +4268,112 @@ pub fn resolve_all_edges(
                             weight: 0.90,
                             line: Some(*line),
                             detail: "test_value_ref".to_string(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Dedicated lexical-only path for Python Celery task invocations (`task.delay(...)`,
+        // `task.apply_async(...)`, `task.s(...)`, `task.si(...)`, `tasks_mod.task.delay(...)`).
+        // Links strictly to imported or same-file `Function` symbols so regular `.delay()` methods
+        // on class instances are unaffected.
+        if receiver.as_deref() == Some("@py_task")
+            || receiver
+                .as_deref()
+                .map(|r| r.starts_with("@py_task:"))
+                .unwrap_or(false)
+        {
+            let mut task_hits: Vec<&Symbol> = Vec::new();
+            if let Some(mod_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@py_task:")) {
+                let mod_tail = mod_raw.trim().rsplit('.').next().unwrap_or(mod_raw.trim());
+                if let Some((dst_fid, _)) = file_imp_binds.and_then(|m| m.get(mod_tail)) {
+                    if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.clone())) {
+                        for dst in list {
+                            if dst.kind == SymbolKind::Function && Some(dst.id) != src_sym_id {
+                                task_hits.push(*dst);
+                            }
+                        }
+                    } else if let Some((_rfid, rsid)) = resolve_through_barrels(
+                        *dst_fid,
+                        callee_name,
+                        &syms_by_file_name,
+                        &barrel_star,
+                        &barrel_named,
+                        &mut barrel_cache,
+                    ) {
+                        if let Some(dst) = sym_by_id.get(&rsid) {
+                            if dst.kind == SymbolKind::Function && Some(dst.id) != src_sym_id {
+                                task_hits.push(*dst);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let Some((dst_fid, orig_name)) = file_imp_binds.and_then(|m| m.get(callee_name))
+                {
+                    let target_name = orig_name.as_deref().unwrap_or(callee_name);
+                    if let Some(list) = syms_by_file_name.get(&(*dst_fid, target_name.to_string()))
+                    {
+                        for dst in list {
+                            if dst.kind == SymbolKind::Function && Some(dst.id) != src_sym_id {
+                                task_hits.push(*dst);
+                            }
+                        }
+                    } else if let Some((_rfid, rsid)) = resolve_through_barrels(
+                        *dst_fid,
+                        target_name,
+                        &syms_by_file_name,
+                        &barrel_star,
+                        &barrel_named,
+                        &mut barrel_cache,
+                    ) {
+                        if let Some(dst) = sym_by_id.get(&rsid) {
+                            if dst.kind == SymbolKind::Function && Some(dst.id) != src_sym_id {
+                                task_hits.push(*dst);
+                            }
+                        }
+                    }
+                }
+                if task_hits.is_empty() {
+                    if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.clone())) {
+                        for dst in list {
+                            if dst.kind == SymbolKind::Function && Some(dst.id) != src_sym_id {
+                                task_hits.push(*dst);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for dst in task_hits {
+                edges.push(GraphEdge {
+                    src_file_id: *file_id,
+                    dst_file_id: dst.file_id,
+                    src_symbol_id: src_sym_id,
+                    dst_symbol_id: Some(dst.id),
+                    kind: EdgeKind::Calls,
+                    weight: 0.96,
+                    line: Some(*line),
+                    detail: "celery_task_call".to_string(),
+                });
+                if src_is_test {
+                    let dst_is_test = dst.is_test
+                        || file_by_id
+                            .get(&dst.file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false);
+                    if !dst_is_test {
+                        edges.push(GraphEdge {
+                            src_file_id: *file_id,
+                            dst_file_id: dst.file_id,
+                            src_symbol_id: src_sym_id,
+                            dst_symbol_id: Some(dst.id),
+                            kind: EdgeKind::TestOf,
+                            weight: 0.92,
+                            line: Some(*line),
+                            detail: "test_celery_task_call".to_string(),
                         });
                     }
                 }
@@ -5678,6 +6307,7 @@ pub fn resolve_all_edges(
             }
         }
 
+        let mut emitted_static_class_refs: HashSet<i64> = HashSet::new();
         for (dst, weight, reason) in resolved {
             if Some(dst.id) == src_sym_id {
                 continue;
@@ -5692,6 +6322,75 @@ pub fn resolve_all_edges(
                 line: Some(*line),
                 detail: reason.to_string(),
             });
+
+            // When a call explicitly names a class/struct (`TidbService.method(...)`, `MyType::new(...)`),
+            // also emit a `References` edge to the owner Class/Struct symbol so `impact TidbService`
+            // surfaces static/class method call sites without affecting instance calls (`svc.method()`).
+            if is_explicit_type_recv
+                && dst.kind == SymbolKind::Method
+                && reason != "polymorphic_override"
+            {
+                let owner_cls: Option<&Symbol> = dispatch_class_id
+                    .and_then(|cid| sym_by_id.get(&cid).copied())
+                    .or_else(|| {
+                        dst.qualified_name
+                            .rsplit_once("::")
+                            .and_then(|(owner_q, _)| {
+                                sym_by_file_qname.get(&(dst.file_id, owner_q.to_string())).copied()
+                            })
+                    })
+                    .filter(|c| {
+                        matches!(
+                            c.kind,
+                            SymbolKind::Class
+                                | SymbolKind::Struct
+                                | SymbolKind::Interface
+                                | SymbolKind::Trait
+                        )
+                    });
+                if let Some(cls) = owner_cls {
+                    let is_same_owner = *file_id == cls.file_id
+                        && caller_qname
+                            .rsplit_once("::")
+                            .or_else(|| caller_qname.rsplit_once('.'))
+                            .map(|(o, _)| o == cls.qualified_name || o == cls.name)
+                            .unwrap_or(false);
+                    if Some(cls.id) != src_sym_id
+                        && !is_same_owner
+                        && emitted_static_class_refs.insert(cls.id)
+                    {
+                        edges.push(GraphEdge {
+                            src_file_id: *file_id,
+                            dst_file_id: cls.file_id,
+                            src_symbol_id: src_sym_id,
+                            dst_symbol_id: Some(cls.id),
+                            kind: EdgeKind::References,
+                            weight: 0.78,
+                            line: Some(*line),
+                            detail: "static_class_ref".to_string(),
+                        });
+                        if src_is_test {
+                            let cls_is_test = cls.is_test
+                                || file_by_id
+                                    .get(&cls.file_id)
+                                    .map(|f| f.is_test)
+                                    .unwrap_or(false);
+                            if !cls_is_test {
+                                edges.push(GraphEdge {
+                                    src_file_id: *file_id,
+                                    dst_file_id: cls.file_id,
+                                    src_symbol_id: src_sym_id,
+                                    dst_symbol_id: Some(cls.id),
+                                    kind: EdgeKind::TestOf,
+                                    weight: 0.90,
+                                    line: Some(*line),
+                                    detail: "test_static_class_ref".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
 
             if src_is_test {
                 let dst_is_test = dst.is_test
@@ -5713,6 +6412,12 @@ pub fn resolve_all_edges(
                 }
             }
         }
+            }
+            edges
+        })
+        .collect();
+    for chunk_edges in layer2_chunks {
+        edges.extend(chunk_edges);
     }
 
     // =========================================================================
@@ -6076,6 +6781,113 @@ fn resolve_through_barrels(
     found
 }
 
+fn is_python_stdlib_top_module(name: &str) -> bool {
+    matches!(
+        name,
+        "abc"
+            | "argparse"
+            | "array"
+            | "ast"
+            | "asyncio"
+            | "base64"
+            | "bisect"
+            | "builtins"
+            | "calendar"
+            | "cmath"
+            | "codecs"
+            | "collections"
+            | "concurrent"
+            | "configparser"
+            | "contextlib"
+            | "contextvars"
+            | "copy"
+            | "csv"
+            | "ctypes"
+            | "dataclasses"
+            | "datetime"
+            | "decimal"
+            | "difflib"
+            | "dis"
+            | "doctest"
+            | "email"
+            | "enum"
+            | "errno"
+            | "fnmatch"
+            | "fractions"
+            | "functools"
+            | "gc"
+            | "glob"
+            | "gzip"
+            | "hashlib"
+            | "heapq"
+            | "hmac"
+            | "html"
+            | "http"
+            | "importlib"
+            | "inspect"
+            | "io"
+            | "ipaddress"
+            | "itertools"
+            | "json"
+            | "linecache"
+            | "locale"
+            | "logging"
+            | "math"
+            | "mimetypes"
+            | "multiprocessing"
+            | "numbers"
+            | "operator"
+            | "os"
+            | "pathlib"
+            | "pdb"
+            | "pickle"
+            | "pkgutil"
+            | "platform"
+            | "pprint"
+            | "queue"
+            | "random"
+            | "re"
+            | "reprlib"
+            | "runpy"
+            | "sched"
+            | "secrets"
+            | "selectors"
+            | "shlex"
+            | "shutil"
+            | "signal"
+            | "site"
+            | "socket"
+            | "sqlite3"
+            | "ssl"
+            | "stat"
+            | "statistics"
+            | "string"
+            | "struct"
+            | "subprocess"
+            | "sys"
+            | "tarfile"
+            | "tempfile"
+            | "textwrap"
+            | "threading"
+            | "time"
+            | "timeit"
+            | "tokenize"
+            | "tomllib"
+            | "traceback"
+            | "types"
+            | "typing"
+            | "unittest"
+            | "urllib"
+            | "uuid"
+            | "warnings"
+            | "weakref"
+            | "xml"
+            | "zipfile"
+            | "zlib"
+            | "zoneinfo"
+    )
+}
+
 /// Resolve Python `from pkg import submod` / `from . import submod` to an actual submodule file
 /// (`pkg/submod.py` or `pkg/submod/__init__.py`) when one exists in the repo.
 fn resolve_py_submodule(
@@ -6106,10 +6918,39 @@ fn resolve_py_submodule(
         return try_match_file(&joined, path_to_id);
     }
     let base = format!("{}/{}", raw.replace('.', "/"), imported_name);
+    // Nearest enclosing py_roots first
+    let mut anc_roots: Vec<&String> = py_roots
+        .iter()
+        .filter(|r| {
+            src_file.path.starts_with(r.as_str())
+                && src_file.path.as_bytes().get(r.len()) == Some(&b'/')
+        })
+        .collect();
+    anc_roots.sort_by(|a, b| b.len().cmp(&a.len()));
+    for root in anc_roots {
+        if let Some(id) = try_match_file(&format!("{}/{}", root, base), path_to_id) {
+            return Some(id);
+        }
+    }
+    // Walk up ancestor directories of `src_file`
+    let mut cur = src_dir;
+    while !cur.is_empty() {
+        if let Some(id) = try_match_file(&format!("{}/{}", cur, base), path_to_id) {
+            return Some(id);
+        }
+        if let Some(id) = try_match_file(&format!("{}/src/{}", cur, base), path_to_id) {
+            return Some(id);
+        }
+        cur = parent_dir(cur);
+    }
     if let Some(id) = try_match_file(&base, path_to_id) {
         return Some(id);
     }
-    for root in py_roots {
+    let mut other_roots: Vec<&String> = py_roots.iter().collect();
+    other_roots.sort_by(|a, b| {
+        common_dir_prefix_len(&src_file.path, b).cmp(&common_dir_prefix_len(&src_file.path, a))
+    });
+    for root in other_roots {
         if let Some(id) = try_match_file(&format!("{}/{}", root, base), path_to_id) {
             return Some(id);
         }

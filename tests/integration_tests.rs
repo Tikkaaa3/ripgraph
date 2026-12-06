@@ -8999,3 +8999,1107 @@ def test_close_and_error():
         imp_overload
     );
 }
+
+#[test]
+fn v0125_monorepo_tsconfig_extends_jsonc_workspaces_and_python_local_imports() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Nested tsconfig.json + extends + JSONC trailing commas + per-app `@/*` isolation
+    write_test_file(
+        &tmp,
+        "tsconfig.base.json",
+        r#"{
+  // Shared base config with trailing comma
+  "compilerOptions": {
+    "target": "ES2022",
+    "paths": {
+      "@shared/*": ["./packages/shared/src/*"],
+    },
+  },
+}"#,
+    );
+    write_test_file(
+        &tmp,
+        "packages/tsconfig/package.json",
+        r#"{ "name": "@org/tsconfig" }"#,
+    );
+    write_test_file(
+        &tmp,
+        "packages/tsconfig/nextjs.json",
+        r#"{ "compilerOptions": { "jsx": "preserve" } }"#,
+    );
+    // Dify-style `web/tsconfig.json`: extends workspace package, `@/*` -> `./*` with NO `baseUrl`
+    write_test_file(
+        &tmp,
+        "web/tsconfig.json",
+        r#"{
+  "extends": "@org/tsconfig/nextjs.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./*"],
+      "~@/*": ["./*"],
+    },
+  },
+}"#,
+    );
+    // Legacy nested app `_migration/legacy-web-app/tsconfig.json`: extends root base + own `@/*` -> `./src/*`
+    write_test_file(
+        &tmp,
+        "_migration/legacy-web-app/tsconfig.json",
+        r#"{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    /* JSONC comment + trailing comma */
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+    },
+  },
+}"#,
+    );
+
+    // Two distinct copies of `useCompany` (one in `web/`, one in `_migration/legacy-web-app/`)
+    write_test_file(
+        &tmp,
+        "web/hooks/useCompany.ts",
+        "export function useCompany() { return 'live'; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "web/pages/Dashboard.tsx",
+        r#"import { useCompany } from '@/hooks/useCompany';
+export function Dashboard() {
+  return useCompany();
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "_migration/legacy-web-app/src/hooks/useCompany.ts",
+        "export function useCompany() { return 'migration'; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "_migration/legacy-web-app/src/pages/LegacyPage.tsx",
+        r#"import { useCompany } from '@/hooks/useCompany';
+import { formatShared } from '@shared/fmt';
+export function LegacyPage() {
+  return formatShared(useCompany());
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "packages/shared/src/fmt.ts",
+        "export function formatShared(s: string) { return s.trim(); }\n",
+    );
+
+    // Duplicate workspace packages (`packages/sdk` vs `_migration/packages/sdk`) sharing `@acme/sdk`
+    write_test_file(
+        &tmp,
+        "packages/sdk/package.json",
+        r#"{ "name": "@acme/sdk", "exports": { ".": { "source": "./src/index.ts", "import": "./dist/index.js" } } }"#,
+    );
+    write_test_file(
+        &tmp,
+        "packages/sdk/src/index.ts",
+        "export function useProjectMembers() { return ['live']; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "_migration/packages/sdk/package.json",
+        r#"{ "name": "@acme/sdk", "exports": { ".": "./src/index.ts" } }"#,
+    );
+    write_test_file(
+        &tmp,
+        "_migration/packages/sdk/src/index.ts",
+        "export function useProjectMembers() { return ['mig']; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "web/pages/Members.tsx",
+        r#"import { useProjectMembers } from '@acme/sdk';
+export function LiveMembers() { return useProjectMembers(); }
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "_migration/legacy-web-app/src/pages/Members.tsx",
+        r#"import { useProjectMembers } from '@acme/sdk';
+export function LegacyMembers() { return useProjectMembers(); }
+"#,
+    );
+
+    // 2. Nested Python services (without `pyproject.toml` AND with nested `pyproject.toml`) + `*.selfcheck.py`
+    write_test_file(
+        &tmp,
+        "services/rfi/app/severity.py",
+        "def normalize_rfi_severity_level(v: str) -> str:\n    return v.lower()\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/rfi/app/handler.py",
+        "from .severity import normalize_rfi_severity_level\n\ndef handle(v):\n    return normalize_rfi_severity_level(v)\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/rfi/rfi.selfcheck.py",
+        "from app.severity import normalize_rfi_severity_level\n\ndef main():\n    assert normalize_rfi_severity_level('HIGH') == 'high'\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/rfi/app/sibling.selfcheck.py",
+        "from severity import normalize_rfi_severity_level\n\ndef check():\n    return normalize_rfi_severity_level('LOW')\n",
+    );
+
+    // Service-root isolation: two services both define `app/utils.py:svc_helper`
+    write_test_file(
+        &tmp,
+        "services/rfi/app/utils.py",
+        "def svc_helper():\n    return 'rfi'\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/rfi/app/use_util.py",
+        "from app.utils import svc_helper\n\ndef run_rfi():\n    return svc_helper()\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/intel/pyproject.toml",
+        "[project]\nname = \"intel\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/intel/app/utils.py",
+        "def svc_helper():\n    return 'intel'\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/intel/app/use_util.py",
+        "from app.utils import svc_helper\n\ndef run_intel():\n    return svc_helper()\n",
+    );
+
+    // 3. Python function-local imports: backslash, no-space parens, non-__init__ facade re-export, & value-passed fn
+    write_test_file(
+        &tmp,
+        "services/intel/app/pdf_impl.py",
+        "def generate_pdf_response(data):\n    return b'pdf'\n",
+    );
+    // Decoy copy in another service so global fallback cannot mask broken imports
+    write_test_file(
+        &tmp,
+        "services/other/app/pdf_impl.py",
+        "def generate_pdf_response(data):\n    return b'other'\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/intel/app/pdf_facade.py",
+        "from .pdf_impl import generate_pdf_response\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/intel/app/c_backslash.py",
+        "def run_bs():\n    from .pdf_impl import \\\n        generate_pdf_response\n    return generate_pdf_response({})\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/intel/app/c_nospace.py",
+        "def run_ns():\n    from .pdf_impl import(generate_pdf_response)\n    return generate_pdf_response({})\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/intel/app/c_facade_alias.py",
+        "def run_fa():\n    from .pdf_facade import generate_pdf_response as make_pdf\n    return make_pdf({})\n",
+    );
+    write_test_file(
+        &tmp,
+        "services/intel/app/c_to_thread.py",
+        "import asyncio\n\nasync def run_async(data):\n    from .pdf_impl import generate_pdf_response\n    return await asyncio.to_thread(generate_pdf_response, data)\n",
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // Verify per-app `@/*` isolation (live vs migration) + inherited `@shared/*` from `extends`
+    let imp_live_co = ripgraph::run_impact(
+        tmp.path(),
+        "web/hooks/useCompany.ts:useCompany",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_live_co.contains("coverage=\"exact\"")
+            && imp_live_co.contains("prod_hop1=\"1\"")
+            && imp_live_co.contains("web/pages/Dashboard.tsx")
+            && !imp_live_co.contains("LegacyPage.tsx"),
+        "Live web/hooks/useCompany.ts should link ONLY to web/pages/Dashboard.tsx:\n{}",
+        imp_live_co
+    );
+
+    let imp_mig_co = ripgraph::run_impact(
+        tmp.path(),
+        "_migration/legacy-web-app/src/hooks/useCompany.ts:useCompany",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_mig_co.contains("coverage=\"exact\"")
+            && imp_mig_co.contains("prod_hop1=\"1\"")
+            && imp_mig_co.contains("_migration/legacy-web-app/src/pages/LegacyPage.tsx")
+            && !imp_mig_co.contains("Dashboard.tsx"),
+        "Migration useCompany should link ONLY to _migration/legacy-web-app/src/pages/LegacyPage.tsx:\n{}",
+        imp_mig_co
+    );
+
+    let imp_shared = ripgraph::run_impact(
+        tmp.path(),
+        "formatShared",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_shared.contains("coverage=\"exact\"")
+            && imp_shared.contains("prod_hop1=\"1\"")
+            && imp_shared.contains("_migration/legacy-web-app/src/pages/LegacyPage.tsx"),
+        "Inherited `@shared/*` from `tsconfig.base.json` via `extends` should resolve:\n{}",
+        imp_shared
+    );
+
+    // Verify duplicate workspace packages bind to their nearest copy
+    let imp_live_sdk = ripgraph::run_impact(
+        tmp.path(),
+        "packages/sdk/src/index.ts:useProjectMembers",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_live_sdk.contains("web/pages/Members.tsx") && !imp_live_sdk.contains("LegacyMembers"),
+        "packages/sdk should link to web/pages/Members.tsx, not migration:\n{}",
+        imp_live_sdk
+    );
+    let imp_mig_sdk = ripgraph::run_impact(
+        tmp.path(),
+        "_migration/packages/sdk/src/index.ts:useProjectMembers",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_mig_sdk.contains("_migration/legacy-web-app/src/pages/Members.tsx")
+            && !imp_mig_sdk.contains("LiveMembers"),
+        "_migration/packages/sdk should link to _migration/legacy-web-app/src/pages/Members.tsx:\n{}",
+        imp_mig_sdk
+    );
+
+    // Verify `*.selfcheck.py` (both `from app.severity` and sibling `from severity`) link cleanly
+    let imp_sev = ripgraph::run_impact(
+        tmp.path(),
+        "normalize_rfi_severity_level",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_sev.contains("coverage=\"exact\"")
+            && imp_sev.contains("prod_hop1=\"3\"")
+            && imp_sev.contains("services/rfi/app/handler.py")
+            && imp_sev.contains("services/rfi/rfi.selfcheck.py")
+            && imp_sev.contains("services/rfi/app/sibling.selfcheck.py"),
+        "Expected all 3 callers (handler + both *.selfcheck.py) to link with exact coverage:\n{}",
+        imp_sev
+    );
+
+    // Verify Python service-root isolation (`services/rfi` vs `services/intel` both having `app/utils.py`)
+    let imp_intel_util = ripgraph::run_impact(
+        tmp.path(),
+        "services/intel/app/utils.py:svc_helper",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_intel_util.contains("services/intel/app/use_util.py")
+            && !imp_intel_util.contains("services/rfi/app/use_util.py"),
+        "services/intel/app/utils.py must link ONLY to services/intel/app/use_util.py:\n{}",
+        imp_intel_util
+    );
+
+    // Verify all 4 Python function-local import callers (backslash, no-space paren, non-__init__ facade alias, asyncio.to_thread value ref)
+    let imp_pdf = ripgraph::run_impact(
+        tmp.path(),
+        "services/intel/app/pdf_impl.py:generate_pdf_response",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_pdf.contains("coverage=\"exact\"")
+            && imp_pdf.contains("prod_hop1=\"4\"")
+            && imp_pdf.contains("services/intel/app/c_backslash.py")
+            && imp_pdf.contains("services/intel/app/c_nospace.py")
+            && imp_pdf.contains("services/intel/app/c_facade_alias.py")
+            && imp_pdf.contains("services/intel/app/c_to_thread.py"),
+        "Expected all 4 Python function-local import callers (including facade alias & asyncio.to_thread value ref):\n{}",
+        imp_pdf
+    );
+
+    // Decoy copy in `services/other` must have 0 callers (no low_conf_global leak!)
+    let imp_other_pdf = ripgraph::run_impact(
+        tmp.path(),
+        "services/other/app/pdf_impl.py:generate_pdf_response",
+        None,
+        2,
+        10,
+        3000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_other_pdf.contains("prod_hop1=\"0\""),
+        "Decoy copy services/other/app/pdf_impl.py:generate_pdf_response must have 0 callers:\n{}",
+        imp_other_pdf
+    );
+
+    // Verify config_fingerprint detects edits to nested tsconfig.json
+    let fp_before = ripgraph::resolver::config_fingerprint(tmp.path());
+    write_test_file(
+        &tmp,
+        "_migration/legacy-web-app/tsconfig.json",
+        r#"{ "extends": "../../tsconfig.base.json", "compilerOptions": { "paths": { "@/*": ["./src/*"], "@alt/*": ["./src/*"] } } }"#,
+    );
+    let fp_after = ripgraph::resolver::config_fingerprint(tmp.path());
+    assert_ne!(
+        fp_before, fp_after,
+        "config_fingerprint must change when nested tsconfig.json is edited"
+    );
+}
+
+#[test]
+fn v0125_batch3_sqlite_subgraph_parity_stdin_jsonl_and_budget_per_symbol() {
+    let tmp = TempDir::new().unwrap();
+
+    // Create a 4-hop chain plus 50 unrelated decoy files to prove SQLite subgraph loading
+    // does NOT load the whole repo while preserving 100% parity with full-graph `impact`.
+    write_test_file(
+        &tmp,
+        "src/core.ts",
+        "export interface CoreResult { ok: boolean; }\nexport function normalizeEmail(raw: string): CoreResult { return { ok: raw.includes('@') }; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/service.ts",
+        "import { normalizeEmail } from './core';\nexport function registerUser(e: string) { return normalizeEmail(e); }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/controller.ts",
+        "import { registerUser } from './service';\nexport function handleSignup(e: string) { return registerUser(e); }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/entrypoint.ts",
+        "import { handleSignup } from './controller';\nexport function bootServer() { return handleSignup('a@b.com'); }\n",
+    );
+    for i in 0..50 {
+        write_test_file(
+            &tmp,
+            &format!("src/decoy_{:02}.ts", i),
+            &format!(
+                "export function decoyFn{}(x: number) {{ return x + {}; }}\n",
+                i, i
+            ),
+        );
+    }
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // 1. Subgraph size vs full DB + 100% parity with full-graph `compute_impact`
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let (total_files, total_syms, _) = store.counts().unwrap();
+    assert!(total_files >= 54 && total_syms >= 55);
+
+    let full_graph = CodeGraph::build(
+        store.all_files().unwrap(),
+        store.all_symbols().unwrap(),
+        store.all_edges().unwrap(),
+    )
+    .with_raw_calls(store.raw_calls().unwrap());
+    let sub_graph = store
+        .load_impact_subgraph("normalizeemail", 3, ImpactDirection::Callers)
+        .unwrap();
+
+    assert!(
+        sub_graph.files.len() <= 8 && sub_graph.symbols.len() <= 12,
+        "Subgraph must load only reachable neighborhood, got {} files / {} symbols out of {}/{}",
+        sub_graph.files.len(),
+        sub_graph.symbols.len(),
+        total_files,
+        total_syms
+    );
+
+    let full_rep = full_graph.compute_impact("normalizeemail", 3).unwrap();
+    let sub_rep = sub_graph.compute_impact("normalizeemail", 3).unwrap();
+    assert_eq!(sub_rep.target.id, full_rep.target.id);
+    assert_eq!(sub_rep.prod_hop1_count, full_rep.prod_hop1_count);
+    assert_eq!(sub_rep.hop1_callers.len(), full_rep.hop1_callers.len());
+    assert_eq!(sub_rep.hop2_callers.len(), full_rep.hop2_callers.len());
+    assert_eq!(sub_rep.hop3_callers.len(), full_rep.hop3_callers.len());
+    assert_eq!(sub_rep.coverage, full_rep.coverage);
+    assert_eq!(sub_rep.related_types.len(), full_rep.related_types.len());
+
+    // 2. Streaming batch mode (`--stdin` JSONL): handles missing symbol cleanly without aborting batch
+    let mut buf: Vec<u8> = Vec::new();
+    let batch_queries = vec![
+        "src/core.ts:normalizeEmail".to_string(),
+        "nonexistentSymbolXYZ".to_string(),
+        "src/service.ts:registerUser".to_string(),
+    ];
+    ripgraph::run_impact_stream(
+        tmp.path(),
+        &batch_queries,
+        None,
+        2,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Json,
+        false,
+        false,
+        ImpactDirection::Callers,
+        &mut buf,
+    )
+    .unwrap();
+    let jsonl = String::from_utf8(buf).unwrap();
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 3, "Expected 3 JSONL lines, got:\n{}", jsonl);
+    let v0: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let v1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(v0["report"]["target"]["name"], "normalizeEmail");
+    assert_eq!(v0["report"]["prod_hop1_count"], 1);
+    assert!(v1["error"].as_str().unwrap_or("").contains("No symbol matching"));
+    assert_eq!(v2["report"]["target"]["name"], "registerUser");
+    assert_eq!(v2["report"]["prod_hop1_count"], 1);
+
+    // 3. `--budget-per-symbol` gives each symbol its full budget instead of dividing
+    let multi_xml = ripgraph::run_multi_impact_with_options(
+        tmp.path(),
+        &[
+            "src/core.ts:normalizeEmail".to_string(),
+            "src/service.ts:registerUser".to_string(),
+        ],
+        None,
+        2,
+        10,
+        3500,
+        true,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+        false,
+        ImpactDirection::Callers,
+    )
+    .unwrap();
+    assert!(
+        multi_xml.contains("total_budget=\"7000\"") && multi_xml.contains("budget=\"3500\""),
+        "Expected budget_per_symbol=true to allocate 3500 per symbol (total 7000):\n{}",
+        multi_xml
+    );
+}
+
+#[test]
+fn v0125_batch4_force_reindex_celery_default_params_and_nested_src() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Barrel-reexported Python clock helper used as default parameter value + typed default parameter
+    write_test_file(
+        &tmp,
+        "api/libs/clock/time_utils.py",
+        "def naive_utc_now():\n    return 'now'\n",
+    );
+    write_test_file(
+        &tmp,
+        "api/libs/clock/__init__.py",
+        "from .time_utils import naive_utc_now\n__all__ = ['naive_utc_now']\n",
+    );
+    write_test_file(
+        &tmp,
+        "api/models/record.py",
+        r#"from libs.clock import naive_utc_now
+
+def make_record(clock=naive_utc_now):
+    return clock()
+
+def make_typed_record(clock: object = naive_utc_now):
+    return clock()
+"#,
+    );
+
+    // 2. Celery tasks invoked via `.delay(...)`, `.apply_async(...)`, `.s(...)`, and `mod.task.delay(...)`
+    //    plus a regular class `Timer.delay()` that must NOT be misclassified as a Celery task.
+    write_test_file(
+        &tmp,
+        "api/tasks/mail.py",
+        r#"def send_report(user_id: int):
+    return user_id
+
+class Timer:
+    def delay(self, ms: int):
+        return ms
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "api/services/notifier.py",
+        r#"from tasks.mail import send_report, Timer
+from tasks import mail
+
+def notify_direct(uid: int):
+    send_report.delay(uid)
+
+def notify_async(uid: int):
+    send_report.apply_async(args=[uid], countdown=5)
+
+def notify_sig(uid: int):
+    return send_report.s(uid)
+
+def notify_mod(uid: int):
+    mail.send_report.delay(uid)
+
+def sleep_timer():
+    t = Timer()
+    t.delay(10)
+"#,
+    );
+
+    // 3. Python method passed by value (`executor.submit(self.process_item, item)`)
+    write_test_file(
+        &tmp,
+        "api/services/worker.py",
+        r#"class Worker:
+    def process_item(self, item):
+        return item
+
+    def run_all(self, executor, items):
+        return [executor.submit(self.process_item, it) for it in items]
+"#,
+    );
+
+    // 4. Nested `src/` Python package WITHOUT a per-package `pyproject.toml`, imported by `api/`
+    //    and constructed via `WorkflowEngine()`.
+    write_test_file(
+        &tmp,
+        "packages/graph-core/src/graph_core/__init__.py",
+        "from .engine import WorkflowEngine\n",
+    );
+    write_test_file(
+        &tmp,
+        "packages/graph-core/src/graph_core/engine.py",
+        "class WorkflowEngine:\n    def run(self):\n        return True\n",
+    );
+    write_test_file(
+        &tmp,
+        "api/services/runner.py",
+        r#"from graph_core.engine import WorkflowEngine
+
+def execute_graph():
+    eng = WorkflowEngine()
+    return eng.run()
+"#,
+    );
+
+    // Clean index followed by `--force` re-index over existing DB (must produce identical counts cleanly!)
+    let stats_clean = ripgraph::index_repo(tmp.path(), 50, false).unwrap();
+    let stats_force = ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+    assert_eq!(stats_force.files_total, stats_clean.files_total);
+    assert_eq!(stats_force.symbols_total, stats_clean.symbols_total);
+    assert_eq!(stats_force.edges_total, stats_clean.edges_total);
+
+    // A: Default parameter & typed default parameter value refs (through barrel) link to `naive_utc_now`
+    let imp_clock = ripgraph::run_impact(
+        tmp.path(),
+        "api/libs/clock/time_utils.py:naive_utc_now",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_clock.contains("make_record") && imp_clock.contains("make_typed_record"),
+        "Default and typed-default Python param refs must link to naive_utc_now:\n{}",
+        imp_clock
+    );
+
+    // B: Celery `.delay()`, `.apply_async()`, `.s()`, and `mail.send_report.delay()` all link to `send_report`
+    let imp_celery = ripgraph::run_impact(
+        tmp.path(),
+        "api/tasks/mail.py:send_report",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_celery.contains("notify_direct")
+            && imp_celery.contains("notify_async")
+            && imp_celery.contains("notify_sig")
+            && imp_celery.contains("notify_mod")
+            && imp_celery.contains("coverage=\"exact\""),
+        "All Celery task dispatch forms must resolve cleanly to send_report:\n{}",
+        imp_celery
+    );
+
+    // Regular `Timer.delay` still resolves normally to `sleep_timer`
+    let imp_timer = ripgraph::run_impact(
+        tmp.path(),
+        "api/tasks/mail.py:delay",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_timer.contains("sleep_timer"),
+        "Regular Timer.delay() must still link to sleep_timer:\n{}",
+        imp_timer
+    );
+
+    // C: `executor.submit(self.process_item, it)` links to `Worker::process_item`
+    let imp_meth = ripgraph::run_impact(
+        tmp.path(),
+        "api/services/worker.py:process_item",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_meth.contains("run_all"),
+        "self.process_item passed to executor.submit must link to Worker::process_item:\n{}",
+        imp_meth
+    );
+
+    // D: Constructor call `WorkflowEngine()` from nested `packages/graph-core/src/` resolves cleanly
+    let imp_ctor = ripgraph::run_impact(
+        tmp.path(),
+        "packages/graph-core/src/graph_core/engine.py:WorkflowEngine",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_ctor.contains("execute_graph") && imp_ctor.contains("coverage=\"exact\""),
+        "Constructor call on class from nested src/ package must resolve cleanly:\n{}",
+        imp_ctor
+    );
+}
+
+#[test]
+fn v0125_batch5_static_class_impact_py_decorators_dead_and_go_same_pkg_cycles() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Python static/class method calls (`TidbService.create_tidb()`, `TidbService.delete_tidb()`)
+    //    must show up when running `impact TidbService`!
+    write_test_file(
+        &tmp,
+        "api/services/tidb_service.py",
+        r#"class TidbService:
+    @staticmethod
+    def create_tidb(name: str):
+        return name
+
+    @classmethod
+    def delete_tidb(cls, name: str):
+        return cls.create_tidb(name)
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "api/controllers/cluster.py",
+        r#"from services.tidb_service import TidbService
+
+def handle_create():
+    return TidbService.create_tidb("main")
+
+def handle_delete():
+    return TidbService.delete_tidb("main")
+"#,
+    );
+
+    // 2. Python framework-registered callbacks must NOT be flagged by `dead`, while truly dead
+    //    helpers (`_truly_dead_helper`) MUST still be reported.
+    write_test_file(
+        &tmp,
+        "api/app/handlers.py",
+        r#"class UserSchema:
+    @field_validator("email")
+    def validate_email(cls, v):
+        return v
+
+    @model_validator(mode="after")
+    def check_model(self):
+        return self
+
+    @computed_field
+    @property
+    def display_name(self):
+        return "user"
+
+@app.errorhandler(404)
+def handle_not_found(err):
+    return err
+
+@app.after_request
+def attach_headers(resp):
+    return resp
+
+@router.get("/health")
+def health_check():
+    return {"ok": True}
+
+@event.listens_for(UserSchema, "load")
+def on_load_event(target, ctx):
+    return target
+
+@pytest.fixture(autouse=True)
+def auto_setup():
+    pass
+
+def _truly_dead_helper():
+    return 42
+"#,
+    );
+
+    // 3. Go sibling files in the same package (`pkg/server/a.go` <-> `pkg/server/b.go`) must NOT
+    //    be flagged as a file-level circular dependency!
+    write_test_file(&tmp, "go.mod", "module example.com/demo\n\ngo 1.22\n");
+    write_test_file(
+        &tmp,
+        "pkg/server/a.go",
+        r#"package server
+
+func StartServer() string {
+    return buildConfig()
+}
+
+func serverVersion() string {
+    return "1.0"
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "pkg/server/b.go",
+        r#"package server
+
+func buildConfig() string {
+    return serverVersion()
+}
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, false).unwrap();
+
+    // A: `impact TidbService` must surface both `handle_create` and `handle_delete` (static/class method callers)
+    let imp_cls = ripgraph::run_impact(
+        tmp.path(),
+        "api/services/tidb_service.py:TidbService",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_cls.contains("handle_create")
+            && imp_cls.contains("handle_delete")
+            && imp_cls.contains("api/controllers/cluster.py"),
+        "impact on a class must include explicit static/class method callers (TidbService.method()):\n{}",
+        imp_cls
+    );
+
+    // B: `dead` must skip all framework-registered Python callbacks while still catching `_truly_dead_helper`
+    let dead = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !dead.contains("validate_email")
+            && !dead.contains("check_model")
+            && !dead.contains("display_name")
+            && !dead.contains("handle_not_found")
+            && !dead.contains("attach_headers")
+            && !dead.contains("health_check")
+            && !dead.contains("on_load_event")
+            && !dead.contains("auto_setup")
+            && dead.contains("_truly_dead_helper"),
+        "dead must exclude framework-registered Python callbacks while keeping truly unused helpers:\n{}",
+        dead
+    );
+
+    // C: `cycles` at file level must NOT report same-package Go files as a cycle
+    let cyc = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(
+        cyc.contains("count=\"0\"") && !cyc.contains("pkg/server/a.go"),
+        "Same-package Go sibling files must never be flagged as a file-level cycle:\n{}",
+        cyc
+    );
+}
+
+#[test]
+fn v0125_batch6_sync_restored_file_py_override_hooks_and_comparison_refs() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(
+        &tmp,
+        "api/clock.py",
+        "def naive_utc_now():\n    return 'now'\n",
+    );
+    write_test_file(
+        &tmp,
+        "api/tasks.py",
+        "def send_report(payload):\n    return payload\n",
+    );
+    write_test_file(
+        &tmp,
+        "api/hooks.py",
+        r#"from typing import override
+from clock import naive_utc_now
+import tasks as task_mod
+
+class CustomClient:
+    @override
+    def _set_http_client(self, client):
+        return client
+
+def build_view():
+    @after_this_request
+    def add_cookie(resp):
+        return resp
+    return add_cookie
+
+@bp.after_app_request
+def track_response(resp):
+    return resp
+
+@register_handler(ValueError)
+def handle_value_err(err):
+    return err
+
+def check_refs(svc):
+    assert svc._now is naive_utc_now
+    return task_mod.send_report.run({"ok": True})
+
+def _truly_unused_fn():
+    return 1
+"#,
+    );
+
+    // Initialize a real git repo and commit baseline files
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+
+    ripgraph::index_repo(tmp.path(), 50, false).unwrap();
+
+    // 1. Add a temporary function, sync it in, then restore the file via `git checkout --`
+    //    and verify `sync` re-reads the restored file and removes the deleted function!
+    let clock_path = tmp.path().join("api/clock.py");
+    std::fs::write(
+        &clock_path,
+        "def naive_utc_now():\n    return 'now'\n\ndef temp_phantom_fn():\n    return 999\n",
+    )
+    .unwrap();
+    let st_dirty = ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(st_dirty.files_parsed, 1, "Dirty edit must be parsed by sync");
+    let q_dirty = ripgraph::run_query(
+        tmp.path(),
+        "temp_phantom_fn",
+        1500,
+        1,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q_dirty.contains("name=\"temp_phantom_fn\""),
+        "temp_phantom_fn should be indexed after dirty sync:\n{}",
+        q_dirty
+    );
+
+    run_git(&["checkout", "--", "api/clock.py"]);
+    let st_restored = ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(
+        st_restored.files_parsed, 1,
+        "Restoring file via git checkout must be detected and re-parsed by sync"
+    );
+    let q_restored = ripgraph::run_query(
+        tmp.path(),
+        "temp_phantom_fn",
+        1500,
+        1,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !q_restored.contains("name=\"temp_phantom_fn\""),
+        "temp_phantom_fn must disappear from index after git checkout + sync:\n{}",
+        q_restored
+    );
+
+    // Subsequent clean no-op sync parses 0 files
+    let st_noop = ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(st_noop.files_parsed, 0);
+
+    // 2. `@override`, `@after_this_request`, `@bp.after_app_request`, `@register_handler`
+    //    must be excluded from `dead`, while `_truly_unused_fn` is still reported!
+    let dead = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        0,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !dead.contains("_set_http_client")
+            && !dead.contains("add_cookie")
+            && !dead.contains("track_response")
+            && !dead.contains("handle_value_err")
+            && dead.contains("_truly_unused_fn"),
+        "dead must exclude @override/@after_this_request/@after_app_request/@register_handler:\n{}",
+        dead
+    );
+
+    // 3. `assert svc._now is naive_utc_now` and `task_mod.send_report.run(...)` link cleanly!
+    let imp_clock = ripgraph::run_impact(
+        tmp.path(),
+        "api/clock.py:naive_utc_now",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_clock.contains("check_refs"),
+        "assert svc._now is naive_utc_now must link to naive_utc_now:\n{}",
+        imp_clock
+    );
+
+    let imp_task = ripgraph::run_impact(
+        tmp.path(),
+        "api/tasks.py:send_report",
+        None,
+        2,
+        10,
+        2500,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(
+        imp_task.contains("check_refs"),
+        "task_mod.send_report.run(...) must link to send_report:\n{}",
+        imp_task
+    );
+}

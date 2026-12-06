@@ -176,6 +176,43 @@ impl CodeGraph {
         self
     }
 
+    /// Incrementally populate `raw_calls_by_callee` from indexed SQLite lookups (used by `impact`
+    /// so we only fetch raw calls matching the target symbol instead of loading 1M+ rows).
+    pub fn insert_raw_calls(
+        &mut self,
+        raw_calls: Vec<(i64, String, Option<String>, String, usize)>,
+    ) {
+        for (fid, caller, recv, callee, line) in raw_calls {
+            let entry = self.raw_calls_by_callee.entry(callee).or_default();
+            let item = (fid, caller, recv, line);
+            if !entry.contains(&item) {
+                entry.push(item);
+            }
+        }
+    }
+
+    /// Return file IDs that import `file_id` (plus `file_id` itself).
+    pub fn importing_file_ids_for(&self, file_id: i64) -> Vec<i64> {
+        let mut set: HashSet<i64> = self
+            .file_in
+            .get(&file_id)
+            .map(|idxs| {
+                idxs.iter()
+                    .filter_map(|&i| {
+                        let e = &self.edges[i];
+                        if e.kind == EdgeKind::Imports {
+                            Some(e.src_file_id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        set.insert(file_id);
+        set.into_iter().collect()
+    }
+
     pub fn test_file_paths(&self) -> HashSet<String> {
         self.files
             .values()
@@ -1580,6 +1617,15 @@ impl CodeGraph {
             if s.name == orig_sym_query || qname_orig_norm == orig_sym_query_norm {
                 rank += 15;
             }
+            // Exact path filter preference so `packages/sdk/src/index.ts:foo` always beats
+            // `_migration/packages/sdk/src/index.ts:foo` (which only matches as a suffix/substring).
+            if let Some(ref pf) = path_filter {
+                if fp_lower_pre == *pf {
+                    rank += 40;
+                } else if fp_lower_pre.ends_with(&format!("/{}", pf)) {
+                    rank += 15;
+                }
+            }
 
             if s.exported {
                 rank += 5;
@@ -2146,9 +2192,10 @@ impl CodeGraph {
             for (fid, caller_qname, recv, line) in raw_list {
                 if recv.as_deref() == Some("@type")
                     || recv.as_deref() == Some("@val")
+                    || recv.as_deref() == Some("@py_task")
                     || recv
                         .as_deref()
-                        .map(|r| r.starts_with("@val:"))
+                        .map(|r| r.starts_with("@val:") || r.starts_with("@py_task:"))
                         .unwrap_or(false)
                 {
                     continue;
@@ -3464,6 +3511,17 @@ impl CodeGraph {
                     continue;
                 }
             }
+            // In Go, all `.go` files in the same directory belong to a single Go package
+            // (one compilation unit), so cross-file references within the same directory are never cycles.
+            if sf.language == crate::model::Language::Go
+                && df.language == crate::model::Language::Go
+            {
+                let sp = sf.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let dp = df.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if sp == dp {
+                    continue;
+                }
+            }
             // In Rust, `mod foo;` (`mod_decl:`) in `lib.rs`/`mod.rs` is module-tree ownership,
             // and Rust/Python barrel `reexport:` facades (`lib.rs`/`mod.rs`/`__init__.py`) re-export
             // child modules — neither is a circular runtime dependency when a child writes `use crate::...`!
@@ -3592,6 +3650,17 @@ impl CodeGraph {
                         && (e.detail.starts_with("type_checking:")
                             || e.detail.starts_with("type_only:")))
                 {
+                    continue;
+                }
+            }
+            // In Go, all `.go` files in the same directory belong to a single Go package
+            // (one compilation unit), so cross-file references within the same directory are never cycles.
+            if sf.language == crate::model::Language::Go
+                && df.language == crate::model::Language::Go
+            {
+                let sp = sf.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let dp = df.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if sp == dp {
                     continue;
                 }
             }
@@ -4085,9 +4154,10 @@ impl CodeGraph {
             for (fid, caller_qname, recv, line) in raw_list {
                 if recv.as_deref() == Some("@type")
                     || recv.as_deref() == Some("@val")
+                    || recv.as_deref() == Some("@py_task")
                     || recv
                         .as_deref()
-                        .map(|r| r.starts_with("@val:"))
+                        .map(|r| r.starts_with("@val:") || r.starts_with("@py_task:"))
                         .unwrap_or(false)
                 {
                     continue;
@@ -4261,6 +4331,7 @@ impl CodeGraph {
             // computed runtime method names (`[self.staticMethodKey]`, `[Symbol.iterator]`),
             // throwaway `_` names (`type _ = Assert<...>`), and interface method signatures.
             if s.signature.starts_with("@type_checking ")
+                || s.signature.contains("@registered ")
                 || s.signature.starts_with("declare ")
                 || s.signature.starts_with("export declare ")
                 || s.file_path.ends_with(".d.ts")

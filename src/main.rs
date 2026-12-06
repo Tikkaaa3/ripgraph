@@ -20,6 +20,10 @@ struct Cli {
     #[arg(long, global = true)]
     global: bool,
 
+    /// Print stage timing breakdown (sync/load/query/pack) to stderr (or set RIPGRAPH_TIMINGS=1)
+    #[arg(long, global = true)]
+    timings: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -74,8 +78,14 @@ enum Commands {
     /// Trace adaptive Hop 0 / Hop 1 / Hop 2 / Hop 3+ blast radius for one or more symbols
     Impact {
         /// One or more symbol names, Type::method, or file:symbol
-        #[arg(required = true)]
+        #[arg(required_unless_present = "stdin")]
         symbols: Vec<String>,
+        /// Read one target symbol (`file:symbol` or `symbol`) per line from stdin (JSONL with `--format json`)
+        #[arg(long)]
+        stdin: bool,
+        /// Give each symbol its own full `--budget` instead of splitting `--budget` across all symbols
+        #[arg(long)]
+        budget_per_symbol: bool,
         /// Optional description of the planned change (used by Laya to prioritize production hubs)
         #[arg(long)]
         task: Option<String>,
@@ -776,6 +786,9 @@ fn run_cli() -> Result<()> {
     if cli.global {
         std::env::set_var("RIPGRAPH_STORAGE", "global");
     }
+    if cli.timings {
+        std::env::set_var("RIPGRAPH_TIMINGS", "1");
+    }
 
     match cli.command {
         Commands::Index {
@@ -865,6 +878,8 @@ fn run_cli() -> Result<()> {
         }
         Commands::Impact {
             symbols,
+            stdin,
+            budget_per_symbol,
             task,
             depth,
             hub_cap,
@@ -876,24 +891,58 @@ fn run_cli() -> Result<()> {
             direction,
         } => {
             let (root, cwd) = resolve_repo_root(cli.repo)?;
-            let norm_symbols: Vec<String> = symbols
-                .iter()
-                .map(|s| ripgraph::normalize_spec_from_cwd(&root, &cwd, s))
-                .collect();
-            let out = ripgraph::run_multi_impact(
-                &root,
-                &norm_symbols,
-                task.as_deref(),
-                depth,
-                hub_cap,
-                budget,
-                ClassifierBackend::from_str(&classifier),
-                OutputFormat::from_str(&format),
-                !no_sync,
-                include_tests,
-                ImpactDirection::from_str(&direction),
-            )?;
-            print!("{}", out);
+            if stdin {
+                use std::io::BufRead;
+                let mut queries: Vec<String> = symbols
+                    .iter()
+                    .map(|s| ripgraph::normalize_spec_from_cwd(&root, &cwd, s))
+                    .collect();
+                let stdin_handle = std::io::stdin();
+                for line in stdin_handle.lock().lines() {
+                    let line = line?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    queries.push(ripgraph::normalize_spec_from_cwd(&root, &cwd, trimmed));
+                }
+                let stdout = std::io::stdout();
+                let mut out_lock = std::io::BufWriter::new(stdout.lock());
+                ripgraph::run_impact_stream(
+                    &root,
+                    &queries,
+                    task.as_deref(),
+                    depth,
+                    hub_cap,
+                    budget,
+                    ClassifierBackend::from_str(&classifier),
+                    OutputFormat::from_str(&format),
+                    !no_sync,
+                    include_tests,
+                    ImpactDirection::from_str(&direction),
+                    &mut out_lock,
+                )?;
+            } else {
+                let norm_symbols: Vec<String> = symbols
+                    .iter()
+                    .map(|s| ripgraph::normalize_spec_from_cwd(&root, &cwd, s))
+                    .collect();
+                let out = ripgraph::run_multi_impact_with_options(
+                    &root,
+                    &norm_symbols,
+                    task.as_deref(),
+                    depth,
+                    hub_cap,
+                    budget,
+                    budget_per_symbol,
+                    ClassifierBackend::from_str(&classifier),
+                    OutputFormat::from_str(&format),
+                    !no_sync,
+                    include_tests,
+                    ImpactDirection::from_str(&direction),
+                )?;
+                print!("{}", out);
+            }
         }
         Commands::Slice {
             specs,
