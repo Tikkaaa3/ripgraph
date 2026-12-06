@@ -333,9 +333,10 @@ pub fn run_query(
 
     let graph = CodeGraph::build(files, symbols, edges);
     let q_tokens = graph::tokenize_query(task);
-    let fts_hits = store.fts_search_symbols(&q_tokens, 160).unwrap_or_default();
+    let fts_hits = store.fts_search_symbols(&q_tokens, 200).unwrap_or_default();
+    let file_fts_hits = store.fts_search_files(&q_tokens, 60).unwrap_or_default();
     let (mut candidates, call_paths, has_exact) =
-        graph.retrieve_query_candidates_with_fts(task, &fts_hits, depth, 40);
+        graph.retrieve_query_candidates_with_file_fts(task, &fts_hits, &file_fts_hits, depth, 40);
     let clf_used =
         reranker::rerank_query_candidates(repo_root, task, &mut candidates, has_exact, classifier);
 

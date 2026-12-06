@@ -90,10 +90,12 @@ def fetch_hf_rows(
     repos: list[str] | None,
     limit: int,
     max_scan: int = 500,
+    per_repo_cap: int | None = None,
 ) -> list[dict[str, Any]]:
     ds, cfg, split = HF_DATASETS[dataset_key]
     repo_set = {r.lower() for r in repos} if repos else None
     collected: list[dict[str, Any]] = []
+    repo_counts: collections.Counter[str] = collections.Counter()
     offset = 0
     page_size = 100
 
@@ -118,8 +120,12 @@ def fetch_hf_rows(
             break
         for r in rows:
             row = r.get("row", {})
-            if repo_set and row.get("repo", "").lower() not in repo_set:
+            rk = row.get("repo", "").lower()
+            if repo_set and rk not in repo_set:
                 continue
+            if per_repo_cap and repo_counts[rk] >= per_repo_cap:
+                continue
+            repo_counts[rk] += 1
             collected.append(row)
             if len(collected) >= limit:
                 break
@@ -593,6 +599,7 @@ def main() -> int:
     ap.add_argument("--input", type=Path, help="Local JSONL path when --dataset local")
     ap.add_argument("--repos", nargs="*", help="Filter to specific owner/repo slugs (e.g. pallets/flask psf/requests)")
     ap.add_argument("--limit", type=int, default=20, help="Max tasks to evaluate (default: 20)")
+    ap.add_argument("--per-repo-cap", type=int, default=None, help="Max tasks per repo for stratified sampling")
     ap.add_argument("--max-scan", type=int, default=500, help="Max HF dataset rows to scan when filtering repos")
     ap.add_argument("--budget", type=int, default=2500, help="ripgraph query token budget (default: 2500)")
     ap.add_argument("--query-mode", choices=["keywords", "raw"], default="keywords")
@@ -614,7 +621,7 @@ def main() -> int:
         tasks = load_local_jsonl(args.input, args.repos, args.limit)
         ds_label = args.input.name
     else:
-        tasks = fetch_hf_rows(args.dataset, args.repos, args.limit, args.max_scan)
+        tasks = fetch_hf_rows(args.dataset, args.repos, args.limit, args.max_scan, args.per_repo_cap)
         ds_label = args.dataset
 
     if not tasks:
@@ -710,7 +717,8 @@ def main() -> int:
                     task_results.append(row)
                     print(
                         f"     {iid:<36} | BM25 R@5={bm_sc['recall_at_5']*100:5.1f}% ({bm_toks:4d}t) "
-                        f"| ripgraph R@5={rg_sc['recall_at_5']*100:5.1f}% Fn={rg_sc['fn_recall_at_5']*100:5.1f}% ({rg_toks:4d}t, {rg_ms:5.0f}ms)"
+                        f"| ripgraph R@5={rg_sc['recall_at_5']*100:5.1f}% Fn={rg_sc['fn_recall_at_5']*100:5.1f}% ({rg_toks:4d}t, {rg_ms:5.0f}ms)",
+                        flush=True,
                     )
 
             if repo_dir and not args.keep_clones:

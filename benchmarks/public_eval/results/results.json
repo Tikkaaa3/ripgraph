@@ -1,32 +1,44 @@
 {
   "dataset": "swebench-verified",
-  "ripgraph_version": "ripgraph 0.11.0",
+  "ripgraph_version": "ripgraph 0.12.0",
   "budget": 2500,
   "query_mode": "keywords",
   "aggregate": {
     "bm25_lexical": {
-      "n": 25,
-      "recall_at_1": 48.0,
-      "recall_at_5": 76.0,
-      "hit_at_5": 76.0,
-      "mrr_at_5": 59.6,
+      "n": 80,
+      "recall_at_1": 47.0,
+      "recall_at_5": 74.9,
+      "hit_at_5": 81.2,
+      "mrr_at_5": 63.5,
       "fn_recall_at_5": 0.0,
-      "mean_tokens": 4673.0,
-      "median_tokens": 4717,
-      "p50_ms": 1.5,
-      "p95_ms": 2.9
+      "mean_tokens": 4668.0,
+      "median_tokens": 4702.0,
+      "p50_ms": 3.0,
+      "p95_ms": 6.0
     },
     "ripgraph_standalone": {
-      "n": 25,
-      "recall_at_1": 44.0,
+      "n": 80,
+      "recall_at_1": 47.9,
+      "recall_at_5": 76.4,
+      "hit_at_5": 82.5,
+      "mrr_at_5": 66.6,
+      "fn_recall_at_5": 43.4,
+      "mean_tokens": 2355.0,
+      "median_tokens": 2465.0,
+      "p50_ms": 98.5,
+      "p95_ms": 140.7
+    },
+    "ripgraph_laya": {
+      "n": 80,
+      "recall_at_1": 46.8,
       "recall_at_5": 76.0,
-      "hit_at_5": 76.0,
-      "mrr_at_5": 57.0,
-      "fn_recall_at_5": 40.7,
-      "mean_tokens": 2405.0,
-      "median_tokens": 2474,
-      "p50_ms": 69.3,
-      "p95_ms": 103.7
+      "hit_at_5": 81.2,
+      "mrr_at_5": 66.0,
+      "fn_recall_at_5": 43.6,
+      "mean_tokens": 2357.0,
+      "median_tokens": 2470.0,
+      "p50_ms": 97.4,
+      "p95_ms": 3095.7
     }
   },
   "speed": [
@@ -34,49 +46,85 @@
       "files_total": 156,
       "symbols_total": 2694,
       "edges_total": 11509,
-      "cold_index_ms": 618.7,
-      "db_size_kb": 5952.0,
-      "sync_noop_ms": 39.7,
-      "cycles_ms": 27.3,
-      "dead_ms": 39.1,
-      "arch_clusters_ms": 31.0,
+      "cold_index_ms": 682.5,
+      "db_size_kb": 7680.0,
+      "sync_noop_ms": 36.8,
+      "cycles_ms": 24.2,
+      "dead_ms": 33.7,
+      "arch_clusters_ms": 35.8,
       "repo": "mwaskom/seaborn"
     },
     {
       "files_total": 88,
       "symbols_total": 1645,
       "edges_total": 3413,
-      "cold_index_ms": 456.4,
-      "db_size_kb": 2260.0,
-      "sync_noop_ms": 28.6,
-      "cycles_ms": 16.5,
-      "dead_ms": 22.5,
-      "arch_clusters_ms": 21.5,
+      "cold_index_ms": 275.3,
+      "db_size_kb": 2884.0,
+      "sync_noop_ms": 27.7,
+      "cycles_ms": 15.6,
+      "dead_ms": 17.4,
+      "arch_clusters_ms": 17.7,
       "repo": "pallets/flask"
     },
     {
       "files_total": 70,
       "symbols_total": 595,
       "edges_total": 949,
-      "cold_index_ms": 247.5,
-      "db_size_kb": 952.0,
-      "sync_noop_ms": 21.8,
-      "cycles_ms": 13.5,
-      "dead_ms": 14.5,
-      "arch_clusters_ms": 14.4,
+      "cold_index_ms": 287.1,
+      "db_size_kb": 2168.0,
+      "sync_noop_ms": 21.3,
+      "cycles_ms": 14.0,
+      "dead_ms": 16.7,
+      "arch_clusters_ms": 14.2,
       "repo": "psf/requests"
+    },
+    {
+      "files_total": 161,
+      "symbols_total": 5167,
+      "edges_total": 31913,
+      "cold_index_ms": 1126.5,
+      "db_size_kb": 14748.0,
+      "sync_noop_ms": 51.8,
+      "cycles_ms": 36.2,
+      "dead_ms": 60.3,
+      "arch_clusters_ms": 47.2,
+      "repo": "pydata/xarray"
+    },
+    {
+      "files_total": 826,
+      "symbols_total": 6578,
+      "edges_total": 9588,
+      "cold_index_ms": 1189.9,
+      "db_size_kb": 10896.0,
+      "sync_noop_ms": 71.0,
+      "cycles_ms": 30.4,
+      "dead_ms": 39.2,
+      "arch_clusters_ms": 34.1,
+      "repo": "pylint-dev/pylint"
     },
     {
       "files_total": 257,
       "symbols_total": 5517,
       "edges_total": 26238,
-      "cold_index_ms": 953.6,
-      "db_size_kb": 10924.0,
-      "sync_noop_ms": 61.1,
-      "cycles_ms": 40.1,
-      "dead_ms": 48.1,
+      "cold_index_ms": 1046.6,
+      "db_size_kb": 12792.0,
+      "sync_noop_ms": 63.6,
+      "cycles_ms": 36.4,
+      "dead_ms": 50.2,
       "arch_clusters_ms": 45.0,
       "repo": "pytest-dev/pytest"
+    },
+    {
+      "files_total": 612,
+      "symbols_total": 7983,
+      "edges_total": 23158,
+      "cold_index_ms": 2233.6,
+      "db_size_kb": 19084.0,
+      "sync_noop_ms": 115.9,
+      "cycles_ms": 40.6,
+      "dead_ms": 61.5,
+      "arch_clusters_ms": 47.8,
+      "repo": "sphinx-doc/sphinx"
     }
   ],
   "tasks": [
@@ -99,7 +147,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4908,
-        "latency_ms": 1.9,
+        "latency_ms": 2.4,
         "pred_files": [
           "seaborn/_core/plot.py",
           "seaborn/_core/properties.py",
@@ -113,15 +161,27 @@
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
         "mrr_at_5": 1.0,
-        "fn_recall_at_5": 1.0,
-        "tokens": 2479,
-        "latency_ms": 48.5,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2197,
+        "latency_ms": 51.6,
         "pred_files": [
           "seaborn/_core/plot.py",
-          "seaborn/_core/scales.py",
           "seaborn/categorical.py",
-          "seaborn/_compat.py",
-          "seaborn/rcmod.py"
+          "seaborn/_core/scales.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2197,
+        "latency_ms": 50.4,
+        "pred_files": [
+          "seaborn/_core/plot.py",
+          "seaborn/categorical.py",
+          "seaborn/_core/scales.py"
         ]
       }
     },
@@ -155,19 +215,35 @@
         ]
       },
       "ripgraph_standalone": {
-        "recall_at_1": 0.0,
-        "recall_at_5": 0.0,
-        "hit_at_5": 0.0,
-        "mrr_at_5": 0.0,
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
-        "tokens": 2474,
-        "latency_ms": 54.9,
+        "tokens": 2470,
+        "latency_ms": 55.9,
         "pred_files": [
-          "seaborn/_statistics.py",
-          "seaborn/_stats/counting.py",
-          "seaborn/_testing.py",
-          "seaborn/_stats/base.py",
-          "seaborn/matrix.py"
+          "seaborn/utils.py",
+          "seaborn/_core/scales.py",
+          "seaborn/rcmod.py",
+          "seaborn/regression.py",
+          "seaborn/_stats/counting.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2470,
+        "latency_ms": 56.2,
+        "pred_files": [
+          "seaborn/utils.py",
+          "seaborn/_core/scales.py",
+          "seaborn/rcmod.py",
+          "seaborn/regression.py",
+          "seaborn/_stats/counting.py"
         ]
       }
     },
@@ -189,7 +265,7 @@
         "mrr_at_5": 0.2,
         "fn_recall_at_5": 0.0,
         "tokens": 5406,
-        "latency_ms": 1.4,
+        "latency_ms": 1.0,
         "pred_files": [
           "src/flask/app.py",
           "src/flask/debughelpers.py",
@@ -199,18 +275,34 @@
         ]
       },
       "ripgraph_standalone": {
-        "recall_at_1": 1.0,
+        "recall_at_1": 0.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
-        "mrr_at_5": 1.0,
-        "fn_recall_at_5": 0.0,
-        "tokens": 2474,
-        "latency_ms": 33.8,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2475,
+        "latency_ms": 34.5,
         "pred_files": [
-          "src/flask/blueprints.py",
           "src/flask/wrappers.py",
-          "src/flask/app.py",
           "src/flask/helpers.py",
+          "src/flask/app.py",
+          "src/flask/blueprints.py",
+          "src/flask/cli.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2475,
+        "latency_ms": 32.7,
+        "pred_files": [
+          "src/flask/wrappers.py",
+          "src/flask/helpers.py",
+          "src/flask/app.py",
+          "src/flask/blueprints.py",
           "src/flask/cli.py"
         ]
       }
@@ -233,7 +325,7 @@
         "mrr_at_5": 0.5,
         "fn_recall_at_5": 0.0,
         "tokens": 5365,
-        "latency_ms": 1.1,
+        "latency_ms": 0.9,
         "pred_files": [
           "requests/packages/urllib3/request.py",
           "requests/models.py",
@@ -249,12 +341,28 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 2470,
-        "latency_ms": 22.5,
+        "latency_ms": 26.5,
         "pred_files": [
           "requests/models.py",
-          "requests/packages/urllib3/request.py",
-          "requests/packages/urllib3/packages/six.py",
-          "requests/packages/urllib3/util.py",
+          "requests/adapters.py",
+          "requests/utils.py",
+          "requests/sessions.py",
+          "requests/cookies.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2470,
+        "latency_ms": 23.0,
+        "pred_files": [
+          "requests/models.py",
+          "requests/adapters.py",
+          "requests/utils.py",
+          "requests/sessions.py",
           "requests/cookies.py"
         ]
       }
@@ -277,7 +385,7 @@
         "mrr_at_5": 0.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4978,
-        "latency_ms": 2.2,
+        "latency_ms": 1.1,
         "pred_files": [
           "requests/models.py",
           "requests/packages/urllib3/fields.py",
@@ -290,16 +398,32 @@
         "recall_at_1": 0.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
-        "mrr_at_5": 0.3333333333333333,
+        "mrr_at_5": 0.5,
         "fn_recall_at_5": 1.0,
-        "tokens": 2470,
-        "latency_ms": 25.0,
+        "tokens": 2479,
+        "latency_ms": 29.6,
         "pred_files": [
           "requests/utils.py",
-          "requests/models.py",
           "requests/sessions.py",
-          "requests/packages/urllib3/response.py",
-          "requests/packages/urllib3/exceptions.py"
+          "requests/models.py",
+          "requests/api.py",
+          "requests/cookies.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2479,
+        "latency_ms": 27.5,
+        "pred_files": [
+          "requests/utils.py",
+          "requests/sessions.py",
+          "requests/models.py",
+          "requests/api.py",
+          "requests/cookies.py"
         ]
       }
     },
@@ -321,7 +445,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4347,
-        "latency_ms": 1.2,
+        "latency_ms": 0.8,
         "pred_files": [
           "requests/auth.py",
           "requests/utils.py",
@@ -334,15 +458,31 @@
         "recall_at_1": 0.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
-        "mrr_at_5": 0.3333333333333333,
+        "mrr_at_5": 0.5,
         "fn_recall_at_5": 1.0,
-        "tokens": 2474,
-        "latency_ms": 25.9,
+        "tokens": 2484,
+        "latency_ms": 31.4,
         "pred_files": [
           "requests/sessions.py",
-          "requests/api.py",
           "requests/auth.py",
           "requests/utils.py",
+          "requests/api.py",
+          "requests/models.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2484,
+        "latency_ms": 27.7,
+        "pred_files": [
+          "requests/sessions.py",
+          "requests/auth.py",
+          "requests/utils.py",
+          "requests/api.py",
           "requests/models.py"
         ]
       }
@@ -365,7 +505,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 5117,
-        "latency_ms": 1.0,
+        "latency_ms": 1.7,
         "pred_files": [
           "requests/sessions.py",
           "requests/cookies.py",
@@ -380,14 +520,30 @@
         "hit_at_5": 1.0,
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 1.0,
-        "tokens": 2498,
-        "latency_ms": 26.7,
+        "tokens": 2345,
+        "latency_ms": 25.8,
         "pred_files": [
           "requests/sessions.py",
-          "requests/utils.py",
-          "requests/structures.py",
           "requests/adapters.py",
-          "requests/packages/urllib3/util.py"
+          "requests/utils.py",
+          "requests/models.py",
+          "requests/cookies.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2344,
+        "latency_ms": 27.8,
+        "pred_files": [
+          "requests/sessions.py",
+          "requests/adapters.py",
+          "requests/utils.py",
+          "requests/models.py",
+          "requests/cookies.py"
         ]
       }
     },
@@ -409,7 +565,7 @@
         "mrr_at_5": 0.3333333333333333,
         "fn_recall_at_5": 0.0,
         "tokens": 4119,
-        "latency_ms": 1.2,
+        "latency_ms": 1.3,
         "pred_files": [
           "requests/models.py",
           "requests/utils.py",
@@ -419,17 +575,31 @@
         ]
       },
       "ripgraph_standalone": {
-        "recall_at_1": 1.0,
+        "recall_at_1": 0.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
-        "mrr_at_5": 1.0,
+        "mrr_at_5": 0.5,
         "fn_recall_at_5": 0.0,
-        "tokens": 2034,
-        "latency_ms": 29.2,
+        "tokens": 1770,
+        "latency_ms": 36.2,
         "pred_files": [
+          "requests/utils.py",
           "requests/sessions.py",
-          "requests/packages/urllib3/filepost.py",
-          "requests/packages/urllib3/request.py"
+          "requests/models.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 1770,
+        "latency_ms": 31.3,
+        "pred_files": [
+          "requests/utils.py",
+          "requests/sessions.py",
+          "requests/models.py"
         ]
       }
     },
@@ -452,7 +622,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4418,
-        "latency_ms": 1.3,
+        "latency_ms": 1.2,
         "pred_files": [
           "requests/models.py",
           "requests/auth.py",
@@ -465,16 +635,32 @@
         "recall_at_1": 0.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
-        "mrr_at_5": 0.3333333333333333,
+        "mrr_at_5": 0.5,
         "fn_recall_at_5": 1.0,
-        "tokens": 2493,
-        "latency_ms": 28.6,
+        "tokens": 2098,
+        "latency_ms": 31.5,
         "pred_files": [
           "requests/utils.py",
-          "requests/sessions.py",
           "requests/models.py",
-          "requests/exceptions.py",
-          "requests/auth.py"
+          "requests/auth.py",
+          "requests/sessions.py",
+          "requests/cookies.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2098,
+        "latency_ms": 31.4,
+        "pred_files": [
+          "requests/utils.py",
+          "requests/models.py",
+          "requests/auth.py",
+          "requests/sessions.py",
+          "requests/cookies.py"
         ]
       }
     },
@@ -496,7 +682,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4737,
-        "latency_ms": 1.2,
+        "latency_ms": 1.0,
         "pred_files": [
           "requests/models.py",
           "requests/utils.py",
@@ -511,14 +697,30 @@
         "hit_at_5": 1.0,
         "mrr_at_5": 0.5,
         "fn_recall_at_5": 1.0,
-        "tokens": 2487,
-        "latency_ms": 27.8,
+        "tokens": 2481,
+        "latency_ms": 26.4,
         "pred_files": [
           "requests/exceptions.py",
           "requests/models.py",
           "requests/_internal_utils.py",
-          "requests/utils.py",
-          "requests/adapters.py"
+          "requests/adapters.py",
+          "requests/sessions.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2481,
+        "latency_ms": 27.0,
+        "pred_files": [
+          "requests/exceptions.py",
+          "requests/models.py",
+          "requests/_internal_utils.py",
+          "requests/adapters.py",
+          "requests/sessions.py"
         ]
       }
     },
@@ -540,7 +742,7 @@
         "mrr_at_5": 0.3333333333333333,
         "fn_recall_at_5": 0.0,
         "tokens": 5186,
-        "latency_ms": 1.5,
+        "latency_ms": 0.8,
         "pred_files": [
           "requests/sessions.py",
           "requests/status_codes.py",
@@ -555,14 +757,1833 @@
         "hit_at_5": 1.0,
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
-        "tokens": 2472,
-        "latency_ms": 23.4,
+        "tokens": 2474,
+        "latency_ms": 24.3,
         "pred_files": [
           "requests/utils.py",
-          "requests/adapters.py",
-          "requests/exceptions.py",
           "requests/sessions.py",
-          "requests/models.py"
+          "requests/exceptions.py",
+          "requests/auth.py",
+          "requests/adapters.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2474,
+        "latency_ms": 24.3,
+        "pred_files": [
+          "requests/utils.py",
+          "requests/sessions.py",
+          "requests/exceptions.py",
+          "requests/auth.py",
+          "requests/adapters.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-2905",
+      "repo": "pydata/xarray",
+      "base_commit": "7c4e2ac83f7b",
+      "query": "dtype object ModelResult lmfit Dataset DataArray xr show_versions Variable __setitem__ coercing types on objects property Minimal",
+      "gold_files": [
+        "xarray/core/variable.py"
+      ],
+      "gold_symbols": [
+        "as_compatible_data"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4072,
+        "latency_ms": 2.0,
+        "pred_files": [
+          "xarray/core/merge.py",
+          "xarray/__init__.py",
+          "xarray/core/variable.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/concat.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2477,
+        "latency_ms": 98.2,
+        "pred_files": [
+          "xarray/util/print_versions.py",
+          "xarray/core/variable.py",
+          "xarray/core/dataset.py",
+          "xarray/core/utils.py",
+          "xarray/core/dataarray.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2467,
+        "latency_ms": 98.3,
+        "pred_files": [
+          "xarray/util/print_versions.py",
+          "xarray/core/variable.py",
+          "xarray/core/dataset.py",
+          "xarray/core/utils.py",
+          "xarray/core/dataarray.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-3095",
+      "repo": "pydata/xarray",
+      "base_commit": "1757dffac2fa",
+      "query": "REGRESSION copy deep casts unicode indices to object DataArray IndexVariable Dataset accidentally cast dtype applies deepcopy",
+      "gold_files": [
+        "xarray/core/indexing.py",
+        "xarray/core/variable.py"
+      ],
+      "gold_symbols": [
+        "__array__",
+        "__getitem__",
+        "__init__",
+        "copy",
+        "transpose"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5325,
+        "latency_ms": 2.0,
+        "pred_files": [
+          "xarray/core/variable.py",
+          "xarray/core/groupby.py",
+          "xarray/core/dataset.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/alignment.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2479,
+        "latency_ms": 85.2,
+        "pred_files": [
+          "xarray/core/variable.py",
+          "xarray/core/alignment.py",
+          "xarray/core/dataarray.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2479,
+        "latency_ms": 84.4,
+        "pred_files": [
+          "xarray/core/variable.py",
+          "xarray/core/alignment.py",
+          "xarray/core/dataarray.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-3151",
+      "repo": "pydata/xarray",
+      "base_commit": "118f4d996e77",
+      "query": "combine_by_coords yCoord xr show_versions raises ValueError if identical coordinates non-monotonic MCVE Sample order maintainers efficiently understand",
+      "gold_files": [
+        "xarray/core/combine.py"
+      ],
+      "gold_symbols": [
+        "combine_by_coords"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4666,
+        "latency_ms": 1.7,
+        "pred_files": [
+          "xarray/core/combine.py",
+          "xarray/__init__.py",
+          "xarray/core/merge.py",
+          "xarray/coding/cftimeindex.py",
+          "xarray/core/dataset.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2488,
+        "latency_ms": 84.5,
+        "pred_files": [
+          "xarray/core/combine.py",
+          "xarray/core/coordinates.py",
+          "xarray/util/print_versions.py",
+          "xarray/core/dataarray.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2488,
+        "latency_ms": 84.2,
+        "pred_files": [
+          "xarray/core/combine.py",
+          "xarray/core/coordinates.py",
+          "xarray/util/print_versions.py",
+          "xarray/core/dataarray.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-3305",
+      "repo": "pydata/xarray",
+      "base_commit": "69c7e01e5167",
+      "query": "keep_attrs xr show_versions DataArray quantile honor MCVE Sample order maintainers efficiently understand prioritize issues post Minimal",
+      "gold_files": [
+        "xarray/core/dataset.py",
+        "xarray/core/variable.py"
+      ],
+      "gold_symbols": [
+        "no_conflicts",
+        "quantile"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4128,
+        "latency_ms": 2.5,
+        "pred_files": [
+          "xarray/core/groupby.py",
+          "xarray/core/dataset.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/common.py",
+          "xarray/core/variable.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2482,
+        "latency_ms": 105.5,
+        "pred_files": [
+          "xarray/util/print_versions.py",
+          "xarray/core/options.py",
+          "xarray/core/groupby.py",
+          "xarray/core/dataset.py",
+          "xarray/core/dataarray.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2482,
+        "latency_ms": 95.1,
+        "pred_files": [
+          "xarray/util/print_versions.py",
+          "xarray/core/options.py",
+          "xarray/core/groupby.py",
+          "xarray/core/dataset.py",
+          "xarray/core/dataarray.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-3677",
+      "repo": "pydata/xarray",
+      "base_commit": "ef6e6a7b86f8",
+      "query": "merge ds Merging dataArray dataset method fails possible object level function thing Output",
+      "gold_files": [
+        "xarray/core/dataset.py"
+      ],
+      "gold_symbols": [
+        "merge"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.2,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4148,
+        "latency_ms": 4.4,
+        "pred_files": [
+          "xarray/core/computation.py",
+          "xarray/core/combine.py",
+          "xarray/core/merge.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2461,
+        "latency_ms": 87.3,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py",
+          "xarray/core/merge.py",
+          "xarray/core/duck_array_ops.py",
+          "xarray/core/coordinates.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2461,
+        "latency_ms": 92.2,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py",
+          "xarray/core/merge.py",
+          "xarray/core/duck_array_ops.py",
+          "xarray/core/coordinates.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-3993",
+      "repo": "pydata/xarray",
+      "base_commit": "8cc34cb412ba",
+      "query": "coord DataArray integrate dim arg Dataset minor gripe think syntax inconsistent definitely doesn sense differentiate over",
+      "gold_files": [
+        "xarray/core/dataarray.py",
+        "xarray/core/dataset.py"
+      ],
+      "gold_symbols": [
+        "differentiate",
+        "integrate"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4188,
+        "latency_ms": 5.2,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/core/computation.py",
+          "xarray/core/dataset.py",
+          "xarray/core/concat.py",
+          "xarray/core/common.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 1854,
+        "latency_ms": 99.9,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 1854,
+        "latency_ms": 104.1,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-4075",
+      "repo": "pydata/xarray",
+      "base_commit": "19b088636eb7",
+      "query": "weights sum_of_weights passing boolean to weighted mean show_versions short summary appropriate MCVE Sample order maintainers efficiently",
+      "gold_files": [
+        "xarray/core/weighted.py"
+      ],
+      "gold_symbols": [
+        "_sum_of_weights"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4348,
+        "latency_ms": 2.0,
+        "pred_files": [
+          "xarray/core/weighted.py",
+          "xarray/core/common.py",
+          "xarray/util/print_versions.py",
+          "xarray/__init__.py",
+          "xarray/core/formatting.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2499,
+        "latency_ms": 88.4,
+        "pred_files": [
+          "xarray/core/weighted.py",
+          "xarray/util/print_versions.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/common.py",
+          "xarray/core/dataset.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2499,
+        "latency_ms": 87.3,
+        "pred_files": [
+          "xarray/core/weighted.py",
+          "xarray/util/print_versions.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/common.py",
+          "xarray/core/dataset.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-4094",
+      "repo": "pydata/xarray",
+      "base_commit": "a64cf2d5476e",
+      "query": "to_unstacked_dataset broken single-dim variables show_versions short summary appropriate MCVE Sample Output roundtrip Description need stack bunch",
+      "gold_files": [
+        "xarray/core/dataarray.py"
+      ],
+      "gold_symbols": [
+        "to_unstacked_dataset"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.2,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4217,
+        "latency_ms": 4.5,
+        "pred_files": [
+          "xarray/core/formatting_html.py",
+          "doc/conf.py",
+          "xarray/core/formatting.py",
+          "xarray/core/dataset.py",
+          "xarray/core/dataarray.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 1788,
+        "latency_ms": 98.7,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/util/print_versions.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 1788,
+        "latency_ms": 94.0,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/util/print_versions.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-4356",
+      "repo": "pydata/xarray",
+      "base_commit": "e05fddea852d",
+      "query": "sum min_count mask shape axis np take prod is available reduction one dimensions your feature request",
+      "gold_files": [
+        "xarray/core/nanops.py"
+      ],
+      "gold_symbols": [
+        "_maybe_null_out"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4769,
+        "latency_ms": 2.3,
+        "pred_files": [
+          "xarray/core/nanops.py",
+          "xarray/core/rolling.py",
+          "xarray/core/ops.py",
+          "xarray/core/duck_array_ops.py",
+          "xarray/core/dask_array_ops.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2025,
+        "latency_ms": 94.2,
+        "pred_files": [
+          "xarray/core/duck_array_ops.py",
+          "xarray/core/nanops.py",
+          "xarray/core/variable.py",
+          "xarray/core/indexing.py",
+          "xarray/core/dataset.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2025,
+        "latency_ms": 86.9,
+        "pred_files": [
+          "xarray/core/duck_array_ops.py",
+          "xarray/core/nanops.py",
+          "xarray/core/variable.py",
+          "xarray/core/indexing.py",
+          "xarray/core/dataset.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-4629",
+      "repo": "pydata/xarray",
+      "base_commit": "a41edc7bf530",
+      "query": "variable_attrs dict merge combine_attrs override copy attrs references first object show_versions include contained pastable generates possible",
+      "gold_files": [
+        "xarray/core/merge.py"
+      ],
+      "gold_symbols": [
+        "merge_attrs"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4408,
+        "latency_ms": 2.7,
+        "pred_files": [
+          "xarray/core/merge.py",
+          "xarray/core/concat.py",
+          "xarray/core/combine.py",
+          "xarray/__init__.py",
+          "xarray/backends/api.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2475,
+        "latency_ms": 94.5,
+        "pred_files": [
+          "xarray/core/merge.py",
+          "xarray/util/print_versions.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py",
+          "xarray/core/concat.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2487,
+        "latency_ms": 95.4,
+        "pred_files": [
+          "xarray/core/merge.py",
+          "xarray/util/print_versions.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py",
+          "xarray/core/concat.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-4687",
+      "repo": "pydata/xarray",
+      "base_commit": "d3b6aa6d8b99",
+      "query": "xr apply_ufunc keep_attrs foo bar preserving attributes DataArray show_versions include contained copy pastable generates possible concise",
+      "gold_files": [
+        "xarray/core/computation.py"
+      ],
+      "gold_symbols": [
+        "dot",
+        "where"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 3755,
+        "latency_ms": 5.7,
+        "pred_files": [
+          "xarray/core/common.py",
+          "xarray/core/computation.py",
+          "xarray/__init__.py",
+          "xarray/core/dataset.py",
+          "xarray/core/variable.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2459,
+        "latency_ms": 134.1,
+        "pred_files": [
+          "xarray/core/computation.py",
+          "xarray/util/print_versions.py",
+          "xarray/core/options.py",
+          "xarray/core/variable.py",
+          "xarray/core/rolling.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2459,
+        "latency_ms": 128.8,
+        "pred_files": [
+          "xarray/core/computation.py",
+          "xarray/util/print_versions.py",
+          "xarray/core/options.py",
+          "xarray/core/variable.py",
+          "xarray/core/rolling.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-4695",
+      "repo": "pydata/xarray",
+      "base_commit": "51ef2a66c4e0",
+      "query": "dims xr show_versions Naming dimension method throws calling loc Sample copy pastable possible description name irrelevant",
+      "gold_files": [
+        "xarray/core/dataarray.py"
+      ],
+      "gold_symbols": [
+        "__getitem__"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4054,
+        "latency_ms": 5.7,
+        "pred_files": [
+          "xarray/coding/cftimeindex.py",
+          "xarray/core/dataarray.py",
+          "xarray/__init__.py",
+          "xarray/core/dataset.py",
+          "xarray/util/print_versions.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2066,
+        "latency_ms": 88.4,
+        "pred_files": [
+          "xarray/util/print_versions.py",
+          "xarray/core/dataset.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2066,
+        "latency_ms": 93.4,
+        "pred_files": [
+          "xarray/util/print_versions.py",
+          "xarray/core/dataset.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-4966",
+      "repo": "pydata/xarray",
+      "base_commit": "37522e991a32",
+      "query": "_Unsigned if kind unsigned engine netcdf4 pydap xarray Handling of signed bytes OPeNDAP via netCDF3 knows",
+      "gold_files": [
+        "xarray/coding/variables.py"
+      ],
+      "gold_symbols": [
+        "decode"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4411,
+        "latency_ms": 2.2,
+        "pred_files": [
+          "xarray/backends/api.py",
+          "xarray/backends/apiv2.py",
+          "xarray/backends/netCDF4_.py",
+          "xarray/coding/variables.py",
+          "xarray/backends/scipy_.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2464,
+        "latency_ms": 100.9,
+        "pred_files": [
+          "xarray/backends/netCDF4_.py",
+          "xarray/coding/variables.py",
+          "xarray/backends/api.py",
+          "xarray/backends/pydap_.py",
+          "xarray/backends/netcdf3.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2458,
+        "latency_ms": 96.3,
+        "pred_files": [
+          "xarray/backends/netCDF4_.py",
+          "xarray/coding/variables.py",
+          "xarray/backends/api.py",
+          "xarray/backends/pydap_.py",
+          "xarray/backends/netcdf3.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-6461",
+      "repo": "pydata/xarray",
+      "base_commit": "851dadeb0338",
+      "query": "DataArray Dataset keep_attrs xr scalar as second argument fails happened workaround pass expect happen response_ Minimal",
+      "gold_files": [
+        "xarray/core/computation.py"
+      ],
+      "gold_symbols": [
+        "where"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4320,
+        "latency_ms": 6.1,
+        "pred_files": [
+          "xarray/core/common.py",
+          "xarray/core/computation.py",
+          "xarray/core/variable.py",
+          "xarray/core/rolling.py",
+          "xarray/core/dataarray.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2494,
+        "latency_ms": 127.3,
+        "pred_files": [
+          "xarray/core/options.py",
+          "xarray/core/variable.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/rolling.py",
+          "xarray/core/duck_array_ops.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2491,
+        "latency_ms": 137.1,
+        "pred_files": [
+          "xarray/core/options.py",
+          "xarray/core/variable.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/rolling.py",
+          "xarray/core/duck_array_ops.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-6599",
+      "repo": "pydata/xarray",
+      "base_commit": "6bb2b855498b",
+      "query": "polyval xarray main commit bb2b855498b5c68d7cca8cceb710365d58e604 timedelta64 coordinates produces wrong results GitHub happened sure breaking change able",
+      "gold_files": [
+        "xarray/core/computation.py"
+      ],
+      "gold_symbols": [
+        "_ensure_numeric",
+        "to_floatable"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4270,
+        "latency_ms": 7.7,
+        "pred_files": [
+          "xarray/util/print_versions.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/alignment.py",
+          "xarray/core/dataset.py",
+          "xarray/core/variable.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 1949,
+        "latency_ms": 116.7,
+        "pred_files": [
+          "xarray/core/coordinates.py",
+          "xarray/core/indexing.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 1949,
+        "latency_ms": 120.7,
+        "pred_files": [
+          "xarray/core/coordinates.py",
+          "xarray/core/indexing.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-6721",
+      "repo": "pydata/xarray",
+      "base_commit": "cc183652bf6e",
+      "query": "chunks encoding Accessing on zarr backed xarray seems to load entire array memory DataArrays happened running",
+      "gold_files": [
+        "xarray/core/common.py"
+      ],
+      "gold_symbols": [
+        "get_chunksizes"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 3976,
+        "latency_ms": 5.9,
+        "pred_files": [
+          "xarray/backends/api.py",
+          "xarray/core/parallel.py",
+          "xarray/core/dataset.py",
+          "xarray/backends/zarr.py",
+          "xarray/__init__.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2499,
+        "latency_ms": 130.9,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/backends/zarr.py",
+          "xarray/backends/api.py",
+          "xarray/core/dataset.py",
+          "xarray/core/computation.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2499,
+        "latency_ms": 124.5,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/backends/zarr.py",
+          "xarray/backends/api.py",
+          "xarray/core/dataset.py",
+          "xarray/core/computation.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-6744",
+      "repo": "pydata/xarray",
+      "base_commit": "7cc6cc991e58",
+      "query": "center kwarg ignored manually iterating over DataArrayRolling Discussed type discussions text Originally posted ckingdon95 June Hello",
+      "gold_files": [
+        "xarray/core/rolling.py"
+      ],
+      "gold_symbols": [
+        "__init__"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4006,
+        "latency_ms": 4.9,
+        "pred_files": [
+          "xarray/core/rolling.py",
+          "xarray/core/dataarray.py",
+          "xarray/util/generate_reductions.py",
+          "xarray/plot/utils.py",
+          "xarray/core/variable.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2497,
+        "latency_ms": 123.7,
+        "pred_files": [
+          "xarray/core/rolling.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/variable.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2497,
+        "latency_ms": 129.1,
+        "pred_files": [
+          "xarray/core/rolling.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/variable.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-6938",
+      "repo": "pydata/xarray",
+      "base_commit": "c4e40d991c28",
+      "query": "swap_dims dims ds2 lev modify original object GitHub happened kind convoluted something appears certain cases data",
+      "gold_files": [
+        "xarray/core/dataset.py",
+        "xarray/core/variable.py"
+      ],
+      "gold_symbols": [
+        "_data_equals",
+        "equals",
+        "get_level_variable",
+        "swap_dims",
+        "to_index",
+        "values"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4014,
+        "latency_ms": 7.4,
+        "pred_files": [
+          "xarray/core/dataset.py",
+          "xarray/core/utils.py",
+          "xarray/core/dataarray.py",
+          "xarray/backends/api.py",
+          "xarray/core/groupby.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.16666666666666666,
+        "tokens": 2361,
+        "latency_ms": 127.7,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.16666666666666666,
+        "tokens": 2361,
+        "latency_ms": 130.0,
+        "pred_files": [
+          "xarray/core/dataarray.py",
+          "xarray/core/dataset.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-6992",
+      "repo": "pydata/xarray",
+      "base_commit": "45c0a114e2b7",
+      "query": "_coord_names _variables dataset DataVariables _dataset index refactor on GitHub happened core assumes everything variables coord_names data",
+      "gold_files": [
+        "xarray/core/dataset.py",
+        "xarray/core/indexes.py"
+      ],
+      "gold_symbols": [
+        "keep_levels",
+        "reset_index",
+        "set_index"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4885,
+        "latency_ms": 5.3,
+        "pred_files": [
+          "xarray/core/dataset.py",
+          "xarray/core/coordinates.py",
+          "xarray/testing.py",
+          "xarray/conventions.py",
+          "xarray/core/concat.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2452,
+        "latency_ms": 132.8,
+        "pred_files": [
+          "xarray/core/dataset.py",
+          "xarray/core/indexes.py",
+          "xarray/core/variable.py",
+          "xarray/conventions.py",
+          "xarray/backends/api.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2452,
+        "latency_ms": 133.6,
+        "pred_files": [
+          "xarray/core/dataset.py",
+          "xarray/core/indexes.py",
+          "xarray/core/variable.py",
+          "xarray/conventions.py",
+          "xarray/backends/api.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pydata__xarray-7229",
+      "repo": "pydata/xarray",
+      "base_commit": "3aa75c8d00a4",
+      "query": "xr keep_attrs lambda overwrites coordinate attributes GitHub happened unintended consequences getting overwritten variable guess broken expect",
+      "gold_files": [
+        "xarray/core/computation.py"
+      ],
+      "gold_symbols": [
+        "where"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4196,
+        "latency_ms": 5.8,
+        "pred_files": [
+          "xarray/core/common.py",
+          "xarray/core/variable.py",
+          "xarray/core/dataarray.py",
+          "xarray/core/computation.py",
+          "xarray/core/groupby.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2190,
+        "latency_ms": 125.3,
+        "pred_files": [
+          "xarray/core/options.py",
+          "xarray/core/rolling.py",
+          "xarray/conventions.py",
+          "xarray/backends/zarr.py",
+          "xarray/core/variable.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2190,
+        "latency_ms": 131.6,
+        "pred_files": [
+          "xarray/core/options.py",
+          "xarray/core/rolling.py",
+          "xarray/conventions.py",
+          "xarray/backends/zarr.py",
+          "xarray/core/variable.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-4551",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "99589b08de8c",
+      "query": "String Python type hints UML generation classes_test seems pyreverse read defined help default Current behavior Output",
+      "gold_files": [
+        "pylint/pyreverse/diagrams.py",
+        "pylint/pyreverse/inspector.py",
+        "pylint/pyreverse/utils.py",
+        "pylint/pyreverse/writer.py"
+      ],
+      "gold_symbols": [
+        "class_names",
+        "get_values",
+        "handle_assignattr_type",
+        "visit",
+        "visit_assignname"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5453,
+        "latency_ms": 4.1,
+        "pred_files": [
+          "pylint/pyreverse/main.py",
+          "pylint/pyreverse/diadefslib.py",
+          "pylint/lint/pylinter.py",
+          "pylint/lint/run.py",
+          "pylint/checkers/base.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.25,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.2,
+        "fn_recall_at_5": 0.2,
+        "tokens": 2031,
+        "latency_ms": 97.7,
+        "pred_files": [
+          "pylint/extensions/bad_builtin.py",
+          "pylint/checkers/classes.py",
+          "pylint/checkers/utils.py",
+          "pylint/config/option_manager_mixin.py",
+          "pylint/pyreverse/utils.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.2,
+        "tokens": 2474,
+        "latency_ms": 3087.8,
+        "pred_files": [
+          "pylint/extensions/bad_builtin.py",
+          "pylint/pyreverse/main.py",
+          "pylint/extensions/typing.py",
+          "pylint/checkers/typecheck.py",
+          "pylint/checkers/classes.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-4604",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "1e55ae64624d",
+      "query": "unused-import pylint positive module in type comment Steps reproduce Current behavior unused emitted output Result follow",
+      "gold_files": [
+        "pylint/checkers/variables.py",
+        "pylint/constants.py"
+      ],
+      "gold_symbols": [
+        "_store_type_annotation_node"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4841,
+        "latency_ms": 4.0,
+        "pred_files": [
+          "pylint/lint/pylinter.py",
+          "pylint/checkers/classes.py",
+          "pylint/checkers/variables.py",
+          "pylint/utils/utils.py",
+          "pylint/testutils/reporter_for_tests.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2261,
+        "latency_ms": 91.0,
+        "pred_files": [
+          "pylint/reporters/base_reporter.py",
+          "pylint/reporters/multi_reporter.py",
+          "pylint/lint/pylinter.py",
+          "pylint/extensions/empty_comment.py",
+          "pylint/reporters/text.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2261,
+        "latency_ms": 92.7,
+        "pred_files": [
+          "pylint/reporters/base_reporter.py",
+          "pylint/reporters/multi_reporter.py",
+          "pylint/lint/pylinter.py",
+          "pylint/extensions/empty_comment.py",
+          "pylint/reporters/text.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-4661",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "1d1619ef913b",
+      "query": "pylint local share PROGRAM_NAME HOME cache config XDG Base Directory Specification compliant really annoying folder tell",
+      "gold_files": [
+        "pylint/config/__init__.py",
+        "setup.cfg"
+      ],
+      "gold_symbols": [],
+      "bm25_lexical": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4805,
+        "latency_ms": 4.1,
+        "pred_files": [
+          "pylint/config/__init__.py",
+          "pylint/pyreverse/utils.py",
+          "pylint/config/find_default_config_files.py",
+          "pylint/pyreverse/main.py",
+          "pylint/checkers/imports.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2466,
+        "latency_ms": 92.2,
+        "pred_files": [
+          "pylint/config/__init__.py",
+          "pylint/config/find_default_config_files.py",
+          "pylint/checkers/base.py",
+          "pylint/checkers/base_checker.py",
+          "pylint/config/option_manager_mixin.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2475,
+        "latency_ms": 92.3,
+        "pred_files": [
+          "pylint/config/__init__.py",
+          "pylint/config/find_default_config_files.py",
+          "pylint/checkers/base.py",
+          "pylint/checkers/base_checker.py",
+          "pylint/config/option_manager_mixin.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-4970",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "40cc2ffd7887",
+      "query": "min-similarity-lines R0801 Setting to stop pylint checking duplicate Current similarity rcfile doesn disable treats raises many",
+      "gold_files": [
+        "pylint/checkers/similar.py"
+      ],
+      "gold_symbols": [
+        "append_stream"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 6132,
+        "latency_ms": 4.3,
+        "pred_files": [
+          "pylint/checkers/similar.py",
+          "pylint/checkers/base.py",
+          "pylint/checkers/refactoring/refactoring_checker.py",
+          "pylint/checkers/exceptions.py",
+          "pylint/checkers/typecheck.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2218,
+        "latency_ms": 102.7,
+        "pred_files": [
+          "pylint/checkers/similar.py",
+          "pylint/message/message_id_store.py",
+          "pylint/message/message_handler_mix_in.py",
+          "pylint/reporters/multi_reporter.py",
+          "pylint/checkers/format.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2230,
+        "latency_ms": 96.6,
+        "pred_files": [
+          "pylint/checkers/similar.py",
+          "pylint/message/message_id_store.py",
+          "pylint/message/message_handler_mix_in.py",
+          "pylint/reporters/multi_reporter.py",
+          "pylint/checkers/format.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-6386",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "754b487f4d89",
+      "query": "verbose pylint mytest py Argument short option description expects help message suggests provided long doesn expect",
+      "gold_files": [
+        "pylint/config/argument.py",
+        "pylint/config/arguments_manager.py",
+        "pylint/config/utils.py",
+        "pylint/lint/base_options.py"
+      ],
+      "gold_symbols": [
+        "__init__",
+        "_add_parser_option",
+        "_convert_option_to_argument",
+        "_enable_all_extensions",
+        "_make_run_options",
+        "_preprocess_options"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.25,
+        "recall_at_5": 0.75,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4885,
+        "latency_ms": 3.3,
+        "pred_files": [
+          "pylint/config/utils.py",
+          "pylint/config/arguments_manager.py",
+          "pylint/config/option_manager_mixin.py",
+          "pylint/lint/base_options.py",
+          "pylint/config/callback_actions.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2473,
+        "latency_ms": 133.8,
+        "pred_files": [
+          "pylint/config/help_formatter.py",
+          "pylint/config/arguments_manager.py",
+          "pylint/message/message_definition.py",
+          "pylint/config/option_parser.py",
+          "pylint/config/utils.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.25,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2464,
+        "latency_ms": 2863.7,
+        "pred_files": [
+          "pylint/config/arguments_manager.py",
+          "pylint/config/option_manager_mixin.py",
+          "pylint/config/option_parser.py",
+          "pylint/message/message_definition.py",
+          "pylint/config/utils.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-6528",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "273a8b256204",
+      "query": "recursive ignore ignore-paths ignore-patterns foo py pylint help respect ignores in mode description paths patterns setting",
+      "gold_files": [
+        "pylint/lint/expand_modules.py",
+        "pylint/lint/pylinter.py"
+      ],
+      "gold_symbols": [
+        "_discover_files",
+        "_is_in_ignore_list_re",
+        "expand_modules",
+        "initialize"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4731,
+        "latency_ms": 3.5,
+        "pred_files": [
+          "pylint/lint/base_options.py",
+          "pylint/pyreverse/main.py",
+          "pylint/config/argument.py",
+          "doc/conf.py",
+          "pylint/config/option.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2093,
+        "latency_ms": 140.7,
+        "pred_files": [
+          "pylint/lint/expand_modules.py",
+          "pylint/utils/utils.py",
+          "pylint/typing.py",
+          "pylint/lint/pylinter.py",
+          "pylint/config/help_formatter.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2031,
+        "latency_ms": 2893.5,
+        "pred_files": [
+          "pylint/utils/utils.py",
+          "pylint/config/arguments_manager.py",
+          "pylint/typing.py",
+          "pylint/lint/expand_modules.py",
+          "pylint/lint/pylinter.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-6903",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "ca80f03a43bc",
+      "query": "jobs int or Running pylint in Kubernetes Pod fails cfs_quota_us cfs_period_us description multiple parallel stages Jenkins",
+      "gold_files": [
+        "pylint/lint/run.py"
+      ],
+      "gold_symbols": [
+        "_query_cpu"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5045,
+        "latency_ms": 4.9,
+        "pred_files": [
+          "pylint/lint/run.py",
+          "pylint/lint/parallel.py",
+          "pylint/config/option.py",
+          "pylint/message/message_definition.py",
+          "pylint/extensions/_check_docs_utils.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2464,
+        "latency_ms": 129.6,
+        "pred_files": [
+          "pylint/lint/parallel.py",
+          "pylint/lint/run.py",
+          "pylint/lint/pylinter.py",
+          "pylint/checkers/unicode.py",
+          "pylint/config/help_formatter.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2464,
+        "latency_ms": 125.4,
+        "pred_files": [
+          "pylint/lint/parallel.py",
+          "pylint/lint/run.py",
+          "pylint/lint/pylinter.py",
+          "pylint/checkers/unicode.py",
+          "pylint/config/help_formatter.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-7080",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "3c5eca2ded3d",
+      "query": "recursive ignore-paths ignores description running recursively seems ignore paths settings pyproject toml completely ignored Configuration Command",
+      "gold_files": [
+        "pylint/lint/expand_modules.py"
+      ],
+      "gold_symbols": [
+        "_is_ignored_file"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4413,
+        "latency_ms": 5.5,
+        "pred_files": [
+          "pylint/lint/expand_modules.py",
+          "pylint/lint/base_options.py",
+          "pylint/config/arguments_manager.py",
+          "pylint/config/_pylint_config/generate_command.py",
+          "pylint/pyreverse/main.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2497,
+        "latency_ms": 120.4,
+        "pred_files": [
+          "pylint/lint/pylinter.py",
+          "pylint/utils/file_state.py",
+          "pylint/lint/expand_modules.py",
+          "pylint/extensions/docparams.py",
+          "pylint/checkers/typecheck.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2497,
+        "latency_ms": 112.0,
+        "pred_files": [
+          "pylint/lint/pylinter.py",
+          "pylint/utils/file_state.py",
+          "pylint/lint/expand_modules.py",
+          "pylint/extensions/docparams.py",
+          "pylint/checkers/typecheck.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-7277",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "684a1d6aa0a6",
+      "query": "pylint sys path runpy os getcwd removes first item running description removed think check ensure removing",
+      "gold_files": [
+        "pylint/__init__.py"
+      ],
+      "gold_symbols": [
+        "modify_sys_path"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4787,
+        "latency_ms": 4.2,
+        "pred_files": [
+          "pylint/__init__.py",
+          "pylint/lint/expand_modules.py",
+          "pylint/testutils/utils.py",
+          "pylint/epylint.py",
+          "pylint/lint/parallel.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2460,
+        "latency_ms": 118.8,
+        "pred_files": [
+          "pylint/__init__.py",
+          "pylint/checkers/similar.py",
+          "pylint/checkers/unicode.py",
+          "pylint/checkers/format.py",
+          "pylint/lint/pylinter.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2489,
+        "latency_ms": 2967.9,
+        "pred_files": [
+          "pylint/checkers/similar.py",
+          "pylint/__init__.py",
+          "pylint/lint/pylinter.py",
+          "pylint/checkers/format.py",
+          "pylint/checkers/unicode.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pylint-dev__pylint-8898",
+      "repo": "pylint-dev/pylint",
+      "base_commit": "1f8c4d9eb185",
+      "query": "bad-names-rgxs mangles regular expressions commas description pylint splits option taking list strings expression result mangled parsed",
+      "gold_files": [
+        "pylint/config/argument.py",
+        "pylint/utils/__init__.py",
+        "pylint/utils/utils.py"
+      ],
+      "gold_symbols": [
+        "_check_csv",
+        "_regex_transformer",
+        "_regexp_csv_transfomer"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.6666666666666666,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4258,
+        "latency_ms": 6.0,
+        "pred_files": [
+          "pylint/config/deprecation_actions.py",
+          "pylint/config/arguments_manager.py",
+          "pylint/config/argument.py",
+          "pylint/config/callback_actions.py",
+          "pylint/utils/utils.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.3333333333333333,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2499,
+        "latency_ms": 169.4,
+        "pred_files": [
+          "pylint/checkers/utils.py",
+          "pylint/utils/utils.py",
+          "pylint/checkers/base/name_checker/checker.py",
+          "pylint/checkers/strings.py",
+          "pylint/checkers/base/name_checker/naming_style.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.3333333333333333,
+        "recall_at_5": 0.3333333333333333,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2481,
+        "latency_ms": 3316.2,
+        "pred_files": [
+          "pylint/utils/utils.py",
+          "pylint/checkers/utils.py",
+          "pylint/checkers/base/name_checker/checker.py",
+          "pylint/checkers/base/name_checker/naming_style.py",
+          "pylint/checkers/strings.py"
         ]
       }
     },
@@ -585,7 +2606,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4739,
-        "latency_ms": 1.5,
+        "latency_ms": 2.4,
         "pred_files": [
           "src/_pytest/logging.py",
           "src/_pytest/config/argparsing.py",
@@ -600,14 +2621,30 @@
         "hit_at_5": 1.0,
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
-        "tokens": 2074,
-        "latency_ms": 77.5,
+        "tokens": 2042,
+        "latency_ms": 86.2,
         "pred_files": [
           "src/_pytest/logging.py",
-          "src/_pytest/pytester.py",
           "src/_pytest/recwarn.py",
-          "src/_pytest/capture.py",
-          "src/_pytest/cacheprovider.py"
+          "src/_pytest/pytester.py",
+          "src/_pytest/cacheprovider.py",
+          "src/_pytest/junitxml.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2042,
+        "latency_ms": 84.5,
+        "pred_files": [
+          "src/_pytest/logging.py",
+          "src/_pytest/recwarn.py",
+          "src/_pytest/pytester.py",
+          "src/_pytest/cacheprovider.py",
+          "src/_pytest/junitxml.py"
         ]
       }
     },
@@ -629,7 +2666,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4781,
-        "latency_ms": 1.7,
+        "latency_ms": 3.6,
         "pred_files": [
           "src/_pytest/unittest.py",
           "src/_pytest/hookspec.py",
@@ -639,19 +2676,35 @@
         ]
       },
       "ripgraph_standalone": {
-        "recall_at_1": 0.0,
+        "recall_at_1": 1.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
-        "mrr_at_5": 0.5,
+        "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
-        "tokens": 2450,
-        "latency_ms": 103.7,
+        "tokens": 2490,
+        "latency_ms": 108.1,
         "pred_files": [
-          "src/_pytest/pytester.py",
           "src/_pytest/unittest.py",
-          "src/_pytest/monkeypatch.py",
-          "testing/example_scripts/unittest/test_unittest_asynctest.py",
-          "src/_pytest/nodes.py"
+          "src/_pytest/nodes.py",
+          "src/_pytest/assertion/util.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/hookspec.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2490,
+        "latency_ms": 99.4,
+        "pred_files": [
+          "src/_pytest/unittest.py",
+          "src/_pytest/nodes.py",
+          "src/_pytest/assertion/util.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/hookspec.py"
         ]
       }
     },
@@ -674,7 +2727,7 @@
         "mrr_at_5": 0.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4478,
-        "latency_ms": 3.9,
+        "latency_ms": 2.2,
         "pred_files": [
           "src/_pytest/config/__init__.py",
           "testing/python/metafunc.py",
@@ -684,19 +2737,35 @@
         ]
       },
       "ripgraph_standalone": {
-        "recall_at_1": 0.0,
+        "recall_at_1": 1.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
-        "mrr_at_5": 0.5,
+        "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
-        "tokens": 2485,
-        "latency_ms": 104.9,
+        "tokens": 2478,
+        "latency_ms": 100.4,
         "pred_files": [
-          "src/_pytest/pytester.py",
           "src/_pytest/mark/structures.py",
           "src/_pytest/nodes.py",
-          "testing/test_collection.py",
-          "testing/test_mark.py"
+          "src/_pytest/capture.py",
+          "src/_pytest/mark/expression.py",
+          "src/_pytest/config/__init__.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2038,
+        "latency_ms": 109.0,
+        "pred_files": [
+          "src/_pytest/mark/structures.py",
+          "src/_pytest/capture.py",
+          "src/_pytest/mark/expression.py",
+          "src/_pytest/config/__init__.py",
+          "src/_pytest/nodes.py"
         ]
       }
     },
@@ -718,7 +2787,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4441,
-        "latency_ms": 1.5,
+        "latency_ms": 2.2,
         "pred_files": [
           "src/_pytest/capture.py",
           "src/_pytest/pastebin.py",
@@ -733,14 +2802,30 @@
         "hit_at_5": 1.0,
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
-        "tokens": 2215,
-        "latency_ms": 77.8,
+        "tokens": 2465,
+        "latency_ms": 81.0,
         "pred_files": [
           "src/_pytest/capture.py",
-          "testing/test_capture.py",
           "src/_pytest/pytester.py",
-          "testing/test_mark.py",
-          "testing/test_cacheprovider.py"
+          "src/_pytest/junitxml.py",
+          "src/_pytest/pastebin.py",
+          "src/_pytest/compat.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2469,
+        "latency_ms": 77.9,
+        "pred_files": [
+          "src/_pytest/capture.py",
+          "src/_pytest/pytester.py",
+          "src/_pytest/junitxml.py",
+          "src/_pytest/pastebin.py",
+          "src/_pytest/compat.py"
         ]
       }
     },
@@ -762,7 +2847,7 @@
         "mrr_at_5": 0.3333333333333333,
         "fn_recall_at_5": 0.0,
         "tokens": 3589,
-        "latency_ms": 1.1,
+        "latency_ms": 1.6,
         "pred_files": [
           "src/_pytest/python_api.py",
           "testing/python/integration.py",
@@ -775,16 +2860,32 @@
         "recall_at_1": 0.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
-        "mrr_at_5": 0.25,
+        "mrr_at_5": 0.5,
         "fn_recall_at_5": 1.0,
-        "tokens": 2476,
-        "latency_ms": 75.0,
+        "tokens": 2471,
+        "latency_ms": 79.8,
         "pred_files": [
           "src/_pytest/pytester.py",
-          "testing/python/fixtures.py",
-          "testing/test_assertrewrite.py",
           "src/_pytest/compat.py",
-          "testing/test_junitxml.py"
+          "src/_pytest/doctest.py",
+          "src/_pytest/python_api.py",
+          "src/_pytest/monkeypatch.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2471,
+        "latency_ms": 74.9,
+        "pred_files": [
+          "src/_pytest/pytester.py",
+          "src/_pytest/compat.py",
+          "src/_pytest/doctest.py",
+          "src/_pytest/python_api.py",
+          "src/_pytest/monkeypatch.py"
         ]
       }
     },
@@ -808,7 +2909,7 @@
         "mrr_at_5": 0.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4583,
-        "latency_ms": 1.4,
+        "latency_ms": 2.6,
         "pred_files": [
           "src/_pytest/terminal.py",
           "src/_pytest/debugging.py",
@@ -822,15 +2923,31 @@
         "recall_at_5": 0.0,
         "hit_at_5": 0.0,
         "mrr_at_5": 0.0,
-        "fn_recall_at_5": 0.0,
-        "tokens": 2176,
-        "latency_ms": 68.9,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2392,
+        "latency_ms": 67.5,
         "pred_files": [
-          "src/_pytest/assertion/rewrite.py",
           "src/_pytest/_code/code.py",
-          "src/_pytest/cacheprovider.py",
-          "src/_pytest/freeze_support.py",
-          "src/_pytest/setuponly.py"
+          "src/_pytest/assertion/rewrite.py",
+          "src/_pytest/nodes.py",
+          "src/_pytest/terminal.py",
+          "src/_pytest/cacheprovider.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2472,
+        "latency_ms": 2782.7,
+        "pred_files": [
+          "src/_pytest/_code/code.py",
+          "src/_pytest/assertion/rewrite.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/nodes.py",
+          "src/_pytest/python.py"
         ]
       }
     },
@@ -867,14 +2984,30 @@
         "hit_at_5": 1.0,
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 1.0,
-        "tokens": 2495,
-        "latency_ms": 77.7,
+        "tokens": 2186,
+        "latency_ms": 76.9,
         "pred_files": [
           "src/_pytest/pastebin.py",
-          "testing/test_pastebin.py",
-          "testing/test_runner.py",
+          "src/_pytest/cacheprovider.py",
           "src/_pytest/hookspec.py",
-          "src/_pytest/cacheprovider.py"
+          "src/_pytest/terminal.py",
+          "src/_pytest/logging.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2186,
+        "latency_ms": 75.0,
+        "pred_files": [
+          "src/_pytest/pastebin.py",
+          "src/_pytest/cacheprovider.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/terminal.py",
+          "src/_pytest/logging.py"
         ]
       }
     },
@@ -913,18 +3046,34 @@
       },
       "ripgraph_standalone": {
         "recall_at_1": 0.0,
-        "recall_at_5": 0.0,
-        "hit_at_5": 0.0,
-        "mrr_at_5": 0.0,
-        "fn_recall_at_5": 0.16666666666666666,
-        "tokens": 2488,
-        "latency_ms": 69.3,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2497,
+        "latency_ms": 65.5,
         "pred_files": [
-          "src/_pytest/pytester.py",
           "src/_pytest/capture.py",
-          "testing/test_capture.py",
-          "src/_pytest/monkeypatch.py",
-          "testing/test_config.py"
+          "src/_pytest/config/__init__.py",
+          "src/_pytest/pathlib.py",
+          "src/_pytest/unittest.py",
+          "extra/get_issues.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2497,
+        "latency_ms": 65.5,
+        "pred_files": [
+          "src/_pytest/capture.py",
+          "src/_pytest/config/__init__.py",
+          "src/_pytest/pathlib.py",
+          "src/_pytest/unittest.py",
+          "extra/get_issues.py"
         ]
       }
     },
@@ -949,7 +3098,7 @@
         "mrr_at_5": 0.2,
         "fn_recall_at_5": 0.0,
         "tokens": 4546,
-        "latency_ms": 1.9,
+        "latency_ms": 1.6,
         "pred_files": [
           "src/_pytest/pytester.py",
           "src/_pytest/main.py",
@@ -964,14 +3113,30 @@
         "hit_at_5": 0.0,
         "mrr_at_5": 0.0,
         "fn_recall_at_5": 0.0,
-        "tokens": 2486,
-        "latency_ms": 83.7,
+        "tokens": 2458,
+        "latency_ms": 80.8,
         "pred_files": [
-          "src/_pytest/terminal.py",
-          "testing/test_terminal.py",
           "src/_pytest/config/__init__.py",
-          "testing/test_junitxml.py",
-          "src/_pytest/_code/code.py"
+          "src/_pytest/nodes.py",
+          "src/_pytest/capture.py",
+          "src/_pytest/main.py",
+          "src/_pytest/pytester.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2489,
+        "latency_ms": 83.5,
+        "pred_files": [
+          "src/_pytest/config/__init__.py",
+          "src/_pytest/nodes.py",
+          "src/_pytest/capture.py",
+          "src/_pytest/main.py",
+          "src/_pytest/pytester.py"
         ]
       }
     },
@@ -993,7 +3158,7 @@
         "mrr_at_5": 0.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4619,
-        "latency_ms": 2.9,
+        "latency_ms": 1.2,
         "pred_files": [
           "src/_pytest/nodes.py",
           "src/_pytest/terminal.py",
@@ -1008,14 +3173,30 @@
         "hit_at_5": 1.0,
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 1.0,
-        "tokens": 2437,
-        "latency_ms": 87.2,
+        "tokens": 2202,
+        "latency_ms": 82.2,
         "pred_files": [
           "src/_pytest/python.py",
-          "testing/test_collection.py",
+          "src/_pytest/nodes.py",
           "src/_pytest/terminal.py",
-          "testing/test_junitxml.py",
-          "src/_pytest/pytester.py"
+          "src/_pytest/doctest.py",
+          "src/_pytest/reports.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2201,
+        "latency_ms": 77.5,
+        "pred_files": [
+          "src/_pytest/python.py",
+          "src/_pytest/nodes.py",
+          "src/_pytest/terminal.py",
+          "src/_pytest/doctest.py",
+          "src/_pytest/reports.py"
         ]
       }
     },
@@ -1037,7 +3218,7 @@
         "mrr_at_5": 0.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4349,
-        "latency_ms": 2.4,
+        "latency_ms": 1.5,
         "pred_files": [
           "src/_pytest/compat.py",
           "src/_pytest/python.py",
@@ -1052,14 +3233,30 @@
         "hit_at_5": 0.0,
         "mrr_at_5": 0.0,
         "fn_recall_at_5": 0.0,
-        "tokens": 2481,
-        "latency_ms": 84.3,
+        "tokens": 2098,
+        "latency_ms": 81.8,
         "pred_files": [
-          "src/_pytest/_io/saferepr.py",
-          "src/_pytest/python.py",
           "src/_pytest/compat.py",
-          "testing/python/metafunc.py",
-          "testing/test_capture.py"
+          "src/_pytest/python.py",
+          "src/_pytest/_io/saferepr.py",
+          "src/_pytest/doctest.py",
+          "src/_pytest/warning_types.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2105,
+        "latency_ms": 83.0,
+        "pred_files": [
+          "src/_pytest/compat.py",
+          "src/_pytest/python.py",
+          "src/_pytest/_io/saferepr.py",
+          "src/_pytest/doctest.py",
+          "src/_pytest/warning_types.py"
         ]
       }
     },
@@ -1084,7 +3281,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4753,
-        "latency_ms": 2.6,
+        "latency_ms": 1.4,
         "pred_files": [
           "src/_pytest/unittest.py",
           "src/_pytest/hookspec.py",
@@ -1098,15 +3295,31 @@
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
         "mrr_at_5": 1.0,
-        "fn_recall_at_5": 0.0,
-        "tokens": 2074,
-        "latency_ms": 90.9,
+        "fn_recall_at_5": 0.25,
+        "tokens": 2457,
+        "latency_ms": 91.2,
         "pred_files": [
           "src/_pytest/unittest.py",
-          "testing/example_scripts/unittest/test_unittest_asynctest.py",
-          "src/_pytest/pytester.py",
           "src/_pytest/nodes.py",
-          "testing/code/test_source.py"
+          "src/_pytest/capture.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/hookspec.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.25,
+        "tokens": 2498,
+        "latency_ms": 88.1,
+        "pred_files": [
+          "src/_pytest/unittest.py",
+          "src/_pytest/assertion/truncate.py",
+          "src/_pytest/nodes.py",
+          "src/_pytest/capture.py",
+          "src/_pytest/runner.py"
         ]
       }
     },
@@ -1130,7 +3343,7 @@
         "mrr_at_5": 0.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4717,
-        "latency_ms": 1.3,
+        "latency_ms": 1.2,
         "pred_files": [
           "scripts/release-on-comment.py",
           "src/_pytest/faulthandler.py",
@@ -1144,15 +3357,31 @@
         "recall_at_5": 0.0,
         "hit_at_5": 0.0,
         "mrr_at_5": 0.0,
-        "fn_recall_at_5": 0.0,
-        "tokens": 2492,
-        "latency_ms": 73.8,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2283,
+        "latency_ms": 76.3,
         "pred_files": [
-          "src/_pytest/pytester.py",
+          "src/_pytest/reports.py",
           "src/_pytest/terminal.py",
-          "testing/test_terminal.py",
-          "testing/test_capture.py",
-          "src/_pytest/monkeypatch.py"
+          "src/_pytest/faulthandler.py",
+          "src/_pytest/debugging.py",
+          "src/_pytest/config/argparsing.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2280,
+        "latency_ms": 76.7,
+        "pred_files": [
+          "src/_pytest/reports.py",
+          "src/_pytest/terminal.py",
+          "src/_pytest/faulthandler.py",
+          "src/_pytest/debugging.py",
+          "src/_pytest/config/argparsing.py"
         ]
       }
     },
@@ -1174,7 +3403,7 @@
         "mrr_at_5": 1.0,
         "fn_recall_at_5": 0.0,
         "tokens": 4945,
-        "latency_ms": 2.5,
+        "latency_ms": 1.3,
         "pred_files": [
           "src/_pytest/skipping.py",
           "src/_pytest/runner.py",
@@ -1184,19 +3413,1549 @@
         ]
       },
       "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2493,
+        "latency_ms": 88.0,
+        "pred_files": [
+          "src/_pytest/skipping.py",
+          "src/_pytest/unittest.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/terminal.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2493,
+        "latency_ms": 91.4,
+        "pred_files": [
+          "src/_pytest/skipping.py",
+          "src/_pytest/unittest.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/terminal.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7490",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "7f7a36478abe",
+      "query": "request node add_marker mark xfail Pytest Dynamically adding marker in no longer ignores failure MacOS submitting",
+      "gold_files": [
+        "src/_pytest/skipping.py"
+      ],
+      "gold_symbols": [
+        "evaluate_xfail_marks",
+        "pytest_runtest_call"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4674,
+        "latency_ms": 1.6,
+        "pred_files": [
+          "src/_pytest/nodes.py",
+          "src/_pytest/fixtures.py",
+          "src/_pytest/mark/__init__.py",
+          "src/_pytest/junitxml.py",
+          "src/_pytest/python.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2452,
+        "latency_ms": 88.4,
+        "pred_files": [
+          "src/_pytest/nodes.py",
+          "src/_pytest/fixtures.py",
+          "src/_pytest/mark/structures.py",
+          "src/_pytest/skipping.py",
+          "src/_pytest/outcomes.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2456,
+        "latency_ms": 83.5,
+        "pred_files": [
+          "src/_pytest/nodes.py",
+          "src/_pytest/fixtures.py",
+          "src/_pytest/mark/structures.py",
+          "src/_pytest/skipping.py",
+          "src/_pytest/outcomes.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7521",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "41d211c24a67",
+      "query": "pytest rc1 capfd readouterr converts to testing Fedora packages first failure borgbackup distilled reproducer Python original",
+      "gold_files": [
+        "src/_pytest/capture.py"
+      ],
+      "gold_symbols": [
+        "__init__"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4696,
+        "latency_ms": 1.6,
+        "pred_files": [
+          "src/_pytest/capture.py",
+          "src/_pytest/pathlib.py",
+          "src/_pytest/main.py",
+          "src/_pytest/python.py",
+          "src/_pytest/hookspec.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2496,
+        "latency_ms": 91.1,
+        "pred_files": [
+          "src/_pytest/capture.py",
+          "src/_pytest/python.py",
+          "scripts/publish-gh-release-notes.py",
+          "src/_pytest/main.py",
+          "src/_pytest/config/__init__.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2491,
+        "latency_ms": 95.4,
+        "pred_files": [
+          "src/_pytest/capture.py",
+          "src/_pytest/python.py",
+          "scripts/publish-gh-release-notes.py",
+          "src/_pytest/main.py",
+          "src/_pytest/config/__init__.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7571",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "422685d0bdc1",
+      "query": "caplog fixture doesn restore log level documentation levels restored automatically work looks broken release Minimal reproduce",
+      "gold_files": [
+        "src/_pytest/logging.py"
+      ],
+      "gold_symbols": [
+        "__init__",
+        "_finalize",
+        "set_level"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4670,
+        "latency_ms": 1.7,
+        "pred_files": [
+          "src/_pytest/logging.py",
+          "doc/en/conf.py",
+          "src/_pytest/junitxml.py",
+          "src/_pytest/pytester.py",
+          "src/_pytest/capture.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.6666666666666666,
+        "tokens": 2491,
+        "latency_ms": 77.1,
+        "pred_files": [
+          "src/_pytest/logging.py",
+          "src/_pytest/reports.py",
+          "src/_pytest/pytester.py",
+          "doc/en/conf.py",
+          "src/_pytest/fixtures.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.6666666666666666,
+        "tokens": 2492,
+        "latency_ms": 77.7,
+        "pred_files": [
+          "src/_pytest/logging.py",
+          "src/_pytest/reports.py",
+          "src/_pytest/pytester.py",
+          "doc/en/conf.py",
+          "src/_pytest/fixtures.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7982",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "a7e38c5c6192",
+      "query": "follow_symlinks Symlinked directories collected pytest symlink directory skipped over followed usual regressed b473e515bc57ff1133fe650f1e7e6d7e2 e5d841 included reason",
+      "gold_files": [
+        "src/_pytest/pathlib.py"
+      ],
+      "gold_symbols": [
+        "visit"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4448,
+        "latency_ms": 1.7,
+        "pred_files": [
+          "src/_pytest/pathlib.py",
+          "src/_pytest/cacheprovider.py",
+          "src/_pytest/junitxml.py",
+          "src/_pytest/terminal.py",
+          "src/_pytest/outcomes.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2336,
+        "latency_ms": 97.3,
+        "pred_files": [
+          "src/_pytest/pathlib.py",
+          "src/_pytest/outcomes.py",
+          "src/_pytest/config/__init__.py",
+          "src/_pytest/junitxml.py",
+          "src/_pytest/terminal.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2336,
+        "latency_ms": 91.8,
+        "pred_files": [
+          "src/_pytest/pathlib.py",
+          "src/_pytest/outcomes.py",
+          "src/_pytest/config/__init__.py",
+          "src/_pytest/junitxml.py",
+          "src/_pytest/terminal.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-8399",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "6e7dc8bac831",
+      "query": "Starting v6 unittest setUpClass fixtures no longer private submitting Quick check list reporting bugs Minimal previously",
+      "gold_files": [
+        "src/_pytest/python.py",
+        "src/_pytest/unittest.py"
+      ],
+      "gold_symbols": [
+        "_inject_setup_class_fixture",
+        "_inject_setup_function_fixture",
+        "_inject_setup_method_fixture",
+        "_inject_setup_module_fixture",
+        "cleanup"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4773,
+        "latency_ms": 1.4,
+        "pred_files": [
+          "src/_pytest/unittest.py",
+          "src/_pytest/cacheprovider.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/fixtures.py",
+          "src/_pytest/hookspec.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.2,
+        "tokens": 2493,
+        "latency_ms": 85.4,
+        "pred_files": [
+          "src/_pytest/unittest.py",
+          "src/_pytest/fixtures.py",
+          "src/_pytest/deprecated.py",
+          "src/_pytest/compat.py",
+          "src/_pytest/cacheprovider.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.2,
+        "tokens": 2493,
+        "latency_ms": 82.1,
+        "pred_files": [
+          "src/_pytest/unittest.py",
+          "src/_pytest/fixtures.py",
+          "src/_pytest/deprecated.py",
+          "src/_pytest/compat.py",
+          "src/_pytest/cacheprovider.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-10323",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "31eba1a76dd4",
+      "query": "prepend append plugin index rst pom xml dedent of literalinclude results in incorrect indent formatting eamples",
+      "gold_files": [
+        "sphinx/directives/code.py"
+      ],
+      "gold_symbols": [
+        "read"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4599,
+        "latency_ms": 2.7,
+        "pred_files": [
+          "sphinx/directives/code.py",
+          "sphinx/pycode/parser.py",
+          "setup.py",
+          "sphinx/ext/napoleon/docstring.py",
+          "sphinx/util/rst.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2494,
+        "latency_ms": 99.5,
+        "pred_files": [
+          "sphinx/directives/code.py",
+          "sphinx/util/rst.py",
+          "sphinx/ext/napoleon/docstring.py",
+          "sphinx/pycode/parser.py",
+          "sphinx/domains/std.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2478,
+        "latency_ms": 3194.5,
+        "pred_files": [
+          "sphinx/directives/code.py",
+          "sphinx/util/rst.py",
+          "sphinx/pycode/parser.py",
+          "sphinx/domains/rst.py",
+          "sphinx/writers/xml.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-10435",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "f1061c012e21",
+      "query": "foo abc pass index rst latexpdf tex LaTeX new Inline highlighting adds whitespace at start end",
+      "gold_files": [
+        "sphinx/writers/latex.py"
+      ],
+      "gold_symbols": [
+        "visit_literal"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4928,
+        "latency_ms": 4.6,
+        "pred_files": [
+          "sphinx/writers/latex.py",
+          "sphinx/builders/latex/__init__.py",
+          "sphinx/util/texescape.py",
+          "sphinx/ext/imgmath.py",
+          "sphinx/writers/texinfo.py"
+        ]
+      },
+      "ripgraph_standalone": {
         "recall_at_1": 0.0,
         "recall_at_5": 1.0,
         "hit_at_5": 1.0,
         "mrr_at_5": 0.5,
-        "fn_recall_at_5": 1.0,
-        "tokens": 2483,
-        "latency_ms": 96.2,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2142,
+        "latency_ms": 108.4,
         "pred_files": [
-          "src/_pytest/nodes.py",
-          "src/_pytest/skipping.py",
-          "src/_pytest/runner.py",
-          "src/_pytest/unittest.py",
-          "src/_pytest/hookspec.py"
+          "sphinx/util/template.py",
+          "sphinx/writers/latex.py",
+          "sphinx/builders/latex/__init__.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2142,
+        "latency_ms": 104.8,
+        "pred_files": [
+          "sphinx/util/template.py",
+          "sphinx/writers/latex.py",
+          "sphinx/builders/latex/__init__.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-10449",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "36367765fe78",
+      "query": "autodoc_typehints description autoclass __init__ py index rst toctree genindex modindex causes to put type sample_package Describe",
+      "gold_files": [
+        "sphinx/ext/autodoc/typehints.py"
+      ],
+      "gold_symbols": [
+        "insert_field_list",
+        "merge_typehints",
+        "modify_field_list"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5151,
+        "latency_ms": 5.0,
+        "pred_files": [
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autodoc/typehints.py",
+          "sphinx/domains/std.py",
+          "sphinx/ext/autosummary/__init__.py",
+          "doc/conf.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2496,
+        "latency_ms": 146.0,
+        "pred_files": [
+          "sphinx/ext/autodoc/typehints.py",
+          "sphinx/builders/html/__init__.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autosummary/__init__.py",
+          "sphinx/application.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2496,
+        "latency_ms": 138.5,
+        "pred_files": [
+          "sphinx/ext/autodoc/typehints.py",
+          "sphinx/builders/html/__init__.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autosummary/__init__.py",
+          "sphinx/application.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-10466",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "cab2d93076d0",
+      "query": "clean gettext PoFileParser _process_comme nt Message __init__ blender_manual pot hair rst locations duplicate unnecessary Describe running",
+      "gold_files": [
+        "sphinx/builders/gettext.py"
+      ],
+      "gold_symbols": [
+        "add"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5376,
+        "latency_ms": 3.3,
+        "pred_files": [
+          "sphinx/builders/gettext.py",
+          "utils/babel_runner.py",
+          "sphinx/cmd/make_mode.py",
+          "doc/conf.py",
+          "sphinx/locale/__init__.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2456,
+        "latency_ms": 119.6,
+        "pred_files": [
+          "sphinx/builders/gettext.py",
+          "sphinx/locale/__init__.py",
+          "sphinx/builders/__init__.py",
+          "sphinx/domains/std.py",
+          "sphinx/transforms/i18n.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2456,
+        "latency_ms": 128.3,
+        "pred_files": [
+          "sphinx/builders/gettext.py",
+          "sphinx/locale/__init__.py",
+          "sphinx/builders/__init__.py",
+          "sphinx/domains/std.py",
+          "sphinx/transforms/i18n.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-10614",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "ac2b7599d212",
+      "query": "ext inheritance_diagram pip install sphinx sphinx-build html docs_source docs_build http inheritance-diagram links SVG sphix_svg_bug Describe created",
+      "gold_files": [
+        "sphinx/ext/inheritance_diagram.py"
+      ],
+      "gold_symbols": [
+        "html_visit_inheritance_diagram"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4389,
+        "latency_ms": 4.0,
+        "pred_files": [
+          "sphinx/ext/inheritance_diagram.py",
+          "doc/conf.py",
+          "sphinx/builders/_epub_base.py",
+          "sphinx/application.py",
+          "sphinx/ext/imgmath.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2462,
+        "latency_ms": 130.7,
+        "pred_files": [
+          "sphinx/ext/inheritance_diagram.py",
+          "sphinx/ext/graphviz.py",
+          "sphinx/ext/mathjax.py",
+          "sphinx/ext/autosummary/__init__.py",
+          "sphinx/ext/extlinks.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2462,
+        "latency_ms": 131.9,
+        "pred_files": [
+          "sphinx/ext/inheritance_diagram.py",
+          "sphinx/ext/graphviz.py",
+          "sphinx/ext/mathjax.py",
+          "sphinx/ext/autosummary/__init__.py",
+          "sphinx/ext/extlinks.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-10673",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "f35d2a6cc726",
+      "query": "genindex modindex search toctree contains reference to nonexisting document your feature request related describe users links",
+      "gold_files": [
+        "sphinx/directives/other.py",
+        "sphinx/environment/adapters/toctree.py",
+        "sphinx/environment/collectors/toctree.py"
+      ],
+      "gold_symbols": [
+        "_entries_from_toctree",
+        "_walk_doctree",
+        "_walk_toctree",
+        "parse_content",
+        "register_fignumber",
+        "resolve",
+        "run"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.6666666666666666,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5261,
+        "latency_ms": 5.1,
+        "pred_files": [
+          "sphinx/builders/html/__init__.py",
+          "sphinx/builders/_epub_base.py",
+          "sphinx/domains/std.py",
+          "sphinx/directives/other.py",
+          "sphinx/environment/adapters/toctree.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2057,
+        "latency_ms": 108.5,
+        "pred_files": [
+          "sphinx/builders/_epub_base.py",
+          "sphinx/builders/linkcheck.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.14285714285714285,
+        "tokens": 2494,
+        "latency_ms": 3095.7,
+        "pred_files": [
+          "sphinx/ext/extlinks.py",
+          ".github/PULL_REQUEST_TEMPLATE.md",
+          "sphinx/config.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/builders/html/__init__.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-11445",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "71db08c05197",
+      "query": "rst_prolog mod mypackage rst mypackage2 index removes top level headings containing domain directive Describe documents contain",
+      "gold_files": [
+        "sphinx/util/rst.py"
+      ],
+      "gold_symbols": [
+        "prepend_prolog"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4587,
+        "latency_ms": 3.6,
+        "pred_files": [
+          "sphinx/util/rst.py",
+          "sphinx/application.py",
+          "sphinx/transforms/i18n.py",
+          "sphinx/addnodes.py",
+          "sphinx/writers/texinfo.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2465,
+        "latency_ms": 112.8,
+        "pred_files": [
+          "sphinx/util/rst.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/domains/index.py",
+          "sphinx/domains/__init__.py",
+          "sphinx/registry.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2465,
+        "latency_ms": 109.0,
+        "pred_files": [
+          "sphinx/util/rst.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/domains/index.py",
+          "sphinx/domains/__init__.py",
+          "sphinx/registry.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-11510",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "6cb783c0024a",
+      "query": "index html source-read event modify include files source Describe Yocto documentation custom extension search replace literal",
+      "gold_files": [
+        "sphinx/directives/other.py"
+      ],
+      "gold_symbols": [
+        "Include"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4979,
+        "latency_ms": 2.9,
+        "pred_files": [
+          "sphinx/application.py",
+          "doc/conf.py",
+          "sphinx/environment/__init__.py",
+          "sphinx/cmd/quickstart.py",
+          "sphinx/ext/napoleon/__init__.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2466,
+        "latency_ms": 97.5,
+        "pred_files": [
+          "sphinx/builders/html/__init__.py",
+          "sphinx/application.py",
+          "sphinx/directives/code.py",
+          "sphinx/io.py",
+          "sphinx/transforms/__init__.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2499,
+        "latency_ms": 3121.9,
+        "pred_files": [
+          "sphinx/builders/html/__init__.py",
+          "sphinx/application.py",
+          "sphinx/transforms/__init__.py",
+          "sphinx/directives/code.py",
+          "sphinx/ext/viewcode.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7440",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "9bb204dcabe6",
+      "query": "glossary duplicate term different case MySQL Describe Reproduce Steps behavior travis L168 right Your project Environment",
+      "gold_files": [
+        "sphinx/domains/std.py"
+      ],
+      "gold_symbols": [
+        "StandardDomain",
+        "make_glossary_term"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5020,
+        "latency_ms": 3.1,
+        "pred_files": [
+          "sphinx/domains/std.py",
+          "sphinx/addnodes.py",
+          "sphinx/domains/c.py",
+          "sphinx/domains/cpp.py",
+          "sphinx/themes/basic/static/searchtools.js"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.5,
+        "tokens": 1629,
+        "latency_ms": 100.5,
+        "pred_files": [
+          "sphinx/domains/std.py",
+          "sphinx/transforms/i18n.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.5,
+        "tokens": 1629,
+        "latency_ms": 111.7,
+        "pred_files": [
+          "sphinx/domains/std.py",
+          "sphinx/transforms/i18n.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7454",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "aca3f825f2e4",
+      "query": "autodoc_typehints description signature f2 int f1 Inconsistent handling of by Describe function generates clickable link documentation",
+      "gold_files": [
+        "sphinx/domains/python.py"
+      ],
+      "gold_symbols": [
+        "_parse_annotation"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5210,
+        "latency_ms": 5.5,
+        "pred_files": [
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autodoc/typehints.py",
+          "sphinx/domains/c.py",
+          "sphinx/domains/cpp.py",
+          "sphinx/ext/autosummary/__init__.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2481,
+        "latency_ms": 117.0,
+        "pred_files": [
+          "sphinx/ext/autodoc/typehints.py",
+          "sphinx/ext/autosummary/__init__.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/graphviz.py",
+          "sphinx/util/inspect.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2481,
+        "latency_ms": 102.5,
+        "pred_files": [
+          "sphinx/ext/autodoc/typehints.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autosummary/__init__.py",
+          "sphinx/ext/graphviz.py",
+          "sphinx/util/inspect.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7462",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "b3e26a6c8511",
+      "query": "IndexError pop empty list requirements txt foo ext autodoc viewcode tuple type annotation Describe notation mypy",
+      "gold_files": [
+        "sphinx/domains/python.py",
+        "sphinx/pycode/ast.py"
+      ],
+      "gold_symbols": [
+        "unparse"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4709,
+        "latency_ms": 4.2,
+        "pred_files": [
+          "sphinx/ext/autosummary/__init__.py",
+          "sphinx/writers/texinfo.py",
+          "sphinx/application.py",
+          "sphinx/domains/python.py",
+          "sphinx/transforms/i18n.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2455,
+        "latency_ms": 113.3,
+        "pred_files": [
+          "sphinx/ext/autodoc/type_comment.py",
+          "sphinx/domains/python.py",
+          "sphinx/ext/autodoc/importer.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autodoc/typehints.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.5,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2455,
+        "latency_ms": 108.5,
+        "pred_files": [
+          "sphinx/ext/autodoc/type_comment.py",
+          "sphinx/domains/python.py",
+          "sphinx/ext/autodoc/importer.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autodoc/typehints.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7590",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "2e506c5ab457",
+      "query": "User Defined Literals supported causes According Sphinx seems features UDLs",
+      "gold_files": [
+        "sphinx/domains/c.py",
+        "sphinx/domains/cpp.py",
+        "sphinx/util/cfamily.py"
+      ],
+      "gold_symbols": [
+        "_parse_literal",
+        "_stringify",
+        "describe_signature"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.3333333333333333,
+        "recall_at_5": 0.3333333333333333,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4487,
+        "latency_ms": 3.1,
+        "pred_files": [
+          "sphinx/util/cfamily.py",
+          "sphinx/locale/ko/LC_MESSAGES/sphinx.js",
+          "sphinx/ext/apidoc.py",
+          "sphinx/themes/bizstyle/static/css3-mediaqueries_src.js",
+          "sphinx/application.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.3333333333333333,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2497,
+        "latency_ms": 113.9,
+        "pred_files": [
+          "sphinx/util/cfamily.py",
+          "sphinx/domains/cpp.py",
+          "sphinx/application.py",
+          "sphinx/domains/c.py",
+          "sphinx/directives/code.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.3333333333333333,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 2495,
+        "latency_ms": 110.9,
+        "pred_files": [
+          "sphinx/util/cfamily.py",
+          "sphinx/domains/cpp.py",
+          "sphinx/application.py",
+          "sphinx/domains/c.py",
+          "sphinx/directives/code.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7748",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "9988d5ce267b",
+      "query": "autodoc_docstring_signature overloaded methods swig wrap classes python believe convention place signatures start docstring pick first nice",
+      "gold_files": [
+        "sphinx/ext/autodoc/__init__.py"
+      ],
+      "gold_symbols": [
+        "DocstringSignatureMixin",
+        "format_signature",
+        "get_doc"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4618,
+        "latency_ms": 4.5,
+        "pred_files": [
+          "sphinx/ext/autodoc/__init__.py",
+          "doc/usage/extensions/example_google.py",
+          "doc/usage/extensions/example_numpy.py",
+          "sphinx/ext/autosummary/__init__.py",
+          "sphinx/pycode/parser.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 1931,
+        "latency_ms": 116.7,
+        "pred_files": [
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/util/inspect.py",
+          "sphinx/ext/inheritance_diagram.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.3333333333333333,
+        "tokens": 1931,
+        "latency_ms": 114.9,
+        "pred_files": [
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/util/inspect.py",
+          "sphinx/ext/inheritance_diagram.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7757",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "212fd67b9f0b",
+      "query": "default positional argument vanished Describe Reproduce Build document Result width behavior shown Your project Environment info",
+      "gold_files": [
+        "sphinx/util/inspect.py"
+      ],
+      "gold_symbols": [
+        "signature_from_str"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5019,
+        "latency_ms": 4.5,
+        "pred_files": [
+          "sphinx/cmd/quickstart.py",
+          "sphinx/application.py",
+          "sphinx/directives/__init__.py",
+          "sphinx/domains/cpp.py",
+          "sphinx/environment/__init__.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2500,
+        "latency_ms": 99.1,
+        "pred_files": [
+          "sphinx/environment/__init__.py",
+          "sphinx/builders/texinfo.py",
+          "sphinx/builders/latex/__init__.py",
+          "sphinx/domains/std.py",
+          "sphinx/roles.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2500,
+        "latency_ms": 101.9,
+        "pred_files": [
+          "sphinx/environment/__init__.py",
+          "sphinx/builders/texinfo.py",
+          "sphinx/builders/latex/__init__.py",
+          "sphinx/domains/std.py",
+          "sphinx/roles.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7889",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "ec9af606c6cf",
+      "query": "mock _make_subclass str TypeVar Autodoc extension throws TypeError generic-typed classes Describe building docs generically typed thrown",
+      "gold_files": [
+        "sphinx/ext/autodoc/mock.py"
+      ],
+      "gold_symbols": [
+        "__iter__",
+        "__mro_entries__"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4783,
+        "latency_ms": 4.9,
+        "pred_files": [
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autodoc/mock.py",
+          "sphinx/application.py",
+          "sphinx/ext/napoleon/__init__.py",
+          "sphinx/ext/autosummary/__init__.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2486,
+        "latency_ms": 123.8,
+        "pred_files": [
+          "sphinx/ext/autodoc/mock.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/application.py",
+          "sphinx/ext/inheritance_diagram.py",
+          "sphinx/util/typing.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2486,
+        "latency_ms": 123.2,
+        "pred_files": [
+          "sphinx/ext/autodoc/mock.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/application.py",
+          "sphinx/ext/inheritance_diagram.py",
+          "sphinx/util/typing.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7910",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "27ac10de0469",
+      "query": "napoleon_include_init_with_doc __init__ functools wraps __doc__ obj __globals__ cls_is_owner Decorated doesn show up in docs ArchLinux Subject",
+      "gold_files": [
+        "sphinx/ext/napoleon/__init__.py"
+      ],
+      "gold_symbols": [
+        "_skip_member"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4976,
+        "latency_ms": 5.1,
+        "pred_files": [
+          "sphinx/ext/napoleon/__init__.py",
+          "sphinx/util/inspect.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/util/__init__.py",
+          "sphinx/builders/html/__init__.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2496,
+        "latency_ms": 125.5,
+        "pred_files": [
+          "sphinx/ext/napoleon/__init__.py",
+          "sphinx/util/inspect.py",
+          "sphinx/ext/napoleon/docstring.py",
+          "sphinx/builders/html/__init__.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2456,
+        "latency_ms": 123.6,
+        "pred_files": [
+          "sphinx/ext/napoleon/__init__.py",
+          "sphinx/util/inspect.py",
+          "sphinx/ext/napoleon/docstring.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7985",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "f30284ef926e",
+      "query": "linkcheck check local internal links Subject doesn useful Important list issues Sphinx forum post question move",
+      "gold_files": [
+        "sphinx/builders/linkcheck.py"
+      ],
+      "gold_symbols": [
+        "check_uri"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5116,
+        "latency_ms": 3.7,
+        "pred_files": [
+          "sphinx/builders/linkcheck.py",
+          "sphinx/util/inspect.py",
+          "sphinx/ext/intersphinx.py",
+          "sphinx/cmd/quickstart.py",
+          "sphinx/environment/adapters/toctree.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2482,
+        "latency_ms": 128.2,
+        "pred_files": [
+          "sphinx/builders/linkcheck.py",
+          "sphinx/application.py",
+          "sphinx/cmd/quickstart.py",
+          "sphinx/builders/_epub_base.py",
+          "sphinx/transforms/post_transforms/__init__.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2482,
+        "latency_ms": 119.0,
+        "pred_files": [
+          "sphinx/builders/linkcheck.py",
+          "sphinx/application.py",
+          "sphinx/cmd/quickstart.py",
+          "sphinx/builders/_epub_base.py",
+          "sphinx/transforms/post_transforms/__init__.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-8035",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "5e6da19f0e44",
+      "query": "private-members members autoattribute Support defining specific autodoc your feature request related describe private option allow specification",
+      "gold_files": [
+        "sphinx/ext/autodoc/__init__.py"
+      ],
+      "gold_symbols": [
+        "ClassDocumenter",
+        "ModuleDocumenter",
+        "bool_option",
+        "is_filtered_inherited_member",
+        "merge_special_members_option"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4780,
+        "latency_ms": 5.8,
+        "pred_files": [
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/napoleon/__init__.py",
+          "sphinx/ext/autodoc/directive.py",
+          "sphinx/ext/apidoc.py",
+          "sphinx/themes/basic/static/jquery-3.5.1.js"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2500,
+        "latency_ms": 104.8,
+        "pred_files": [
+          "sphinx/ext/autodoc/importer.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autodoc/directive.py",
+          "sphinx/ext/autosummary/generate.py",
+          ".github/PULL_REQUEST_TEMPLATE.md"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2500,
+        "latency_ms": 100.7,
+        "pred_files": [
+          "sphinx/ext/autodoc/importer.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/ext/autodoc/directive.py",
+          "sphinx/ext/autosummary/generate.py",
+          ".github/PULL_REQUEST_TEMPLATE.md"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-8056",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "e188d56ed124",
+      "query": "x1 x2 Render combining multiple input parameters in docstring Describe Reproduce team writing function Python contains",
+      "gold_files": [
+        "sphinx/ext/napoleon/docstring.py"
+      ],
+      "gold_symbols": [
+        "_consume_field",
+        "_parse_other_parameters_section"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4955,
+        "latency_ms": 2.8,
+        "pred_files": [
+          "doc/usage/extensions/example_numpy.py",
+          "doc/usage/extensions/example_google.py",
+          "sphinx/ext/autosummary/generate.py",
+          "doc/conf.py",
+          "sphinx/ext/napoleon/__init__.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2456,
+        "latency_ms": 103.5,
+        "pred_files": [
+          "sphinx/ext/napoleon/docstring.py",
+          "sphinx/util/inspect.py",
+          "sphinx/ext/autodoc/__init__.py",
+          "sphinx/domains/c.py",
+          "doc/usage/extensions/example_numpy.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.5,
+        "tokens": 2113,
+        "latency_ms": 3053.0,
+        "pred_files": [
+          "sphinx/ext/napoleon/docstring.py",
+          "sphinx/util/inspect.py",
+          "sphinx/config.py",
+          "sphinx/domains/c.py",
+          "sphinx/ext/autodoc/__init__.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-8120",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "795747bdb6b8",
+      "query": "locale language sphinx mo to source dir as Makefile po LC_MESSAGES translation ignored gettext_auto_build Describe read",
+      "gold_files": [
+        "sphinx/application.py",
+        "sphinx/locale/__init__.py"
+      ],
+      "gold_symbols": [
+        "__repr__",
+        "_init_i18n"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4907,
+        "latency_ms": 3.6,
+        "pred_files": [
+          "sphinx/util/i18n.py",
+          "sphinx/locale/__init__.py",
+          "sphinx/builders/gettext.py",
+          "sphinx/builders/__init__.py",
+          "sphinx/application.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2471,
+        "latency_ms": 142.3,
+        "pred_files": [
+          "sphinx/locale/__init__.py",
+          "sphinx/util/i18n.py",
+          "sphinx/builders/gettext.py",
+          "sphinx/application.py",
+          "sphinx/util/nodes.py"
+        ]
+      },
+      "ripgraph_laya": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2471,
+        "latency_ms": 129.5,
+        "pred_files": [
+          "sphinx/locale/__init__.py",
+          "sphinx/util/i18n.py",
+          "sphinx/builders/gettext.py",
+          "sphinx/application.py",
+          "sphinx/util/nodes.py"
         ]
       }
     }

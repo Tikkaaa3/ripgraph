@@ -473,8 +473,8 @@ fn tier1_fuzz_multibyte_utf8_malformed_syntax_path_norm_and_schema_upgrades() {
         "greet_emoji"
     );
 
-    // 4. Multi-version SQLite schema auto-upgrade (v5, v6, v7, v8 -> current)
-    for old_ver in ["5", "6", "7", "8"] {
+    // 4. Multi-version SQLite schema auto-upgrade (v5..v9 -> v10)
+    for old_ver in ["5", "6", "7", "8", "9"] {
         {
             let st = GraphStore::open(tmp.path()).unwrap();
             st.set_meta("schema_version", old_ver).unwrap();
@@ -498,4 +498,91 @@ fn tier1_fuzz_multibyte_utf8_malformed_syntax_path_norm_and_schema_upgrades() {
             upgraded
         );
     }
+}
+
+#[test]
+fn tier1_whole_file_fts5_no_test_leak_on_pytest_or_specific_and_vendor_dampening() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Long production method (>2,500 chars before the domain tokens `ScalarFormatter` / `offset_threshold`)
+    let mut long_scales = String::from("class ContinuousScale:\n    def setup(self, data):\n");
+    for i in 0..90 {
+        long_scales.push_str(&format!("        step_{i} = data.get('key_{i}', {i})\n"));
+    }
+    long_scales.push_str("        formatter = ScalarFormatter(useOffset=True)\n");
+    long_scales.push_str("        return formatter, offset_threshold\n");
+    write_file(&tmp, "pkg/scales.py", &long_scales);
+
+    // 2. Production directive vs vendored jquery decoy
+    write_file(
+        &tmp,
+        "pkg/directives/code.py",
+        "class LiteralInclude:\n    def dedent_filter(self, lines, prepend, append):\n        return lines\n",
+    );
+    write_file(
+        &tmp,
+        "pkg/themes/basic/static/jquery-3.5.1.js",
+        "function prepend(el) { return el; }\nfunction append(el) { return el; }\n",
+    );
+
+    // 3. Production module vs `testing/` decoy queried with `"pytest"` and `"specific"` (must NOT set mentions_test!)
+    write_file(
+        &tmp,
+        "src/_pkg/skipping.py",
+        "def evaluate_skip_marker(runxfail, skipif):\n    return runxfail or skipif\n",
+    );
+    write_file(
+        &tmp,
+        "testing/test_skipping.py",
+        "def test_pytest_specific_skipif_runxfail():\n    assert True\n",
+    );
+
+    ripgraph::index_repo(tmp.path(), 10, true).unwrap();
+
+    // A: Whole-file FTS5 + expanded body snippet locates `ScalarFormatter` deep inside a long method
+    let q_long = ripgraph::run_query(
+        tmp.path(),
+        "ScalarFormatter offset_threshold formatter legend",
+        2000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Json,
+        false,
+    )
+    .unwrap();
+    let v_long: Value = serde_json::from_str(&q_long).unwrap();
+    let top_file_long = v_long["items"][0]["path"].as_str().unwrap_or("");
+    assert_eq!(top_file_long, "pkg/scales.py", "Whole-file FTS5 must rank pkg/scales.py #1: {}", q_long);
+
+    // B: Vendored `/static/jquery-3.5.1.js` must NOT outrank `pkg/directives/code.py`
+    let q_vendor = ripgraph::run_query(
+        tmp.path(),
+        "prepend append dedent literalinclude",
+        2000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Json,
+        false,
+    )
+    .unwrap();
+    let v_vendor: Value = serde_json::from_str(&q_vendor).unwrap();
+    let top_file_vendor = v_vendor["items"][0]["path"].as_str().unwrap_or("");
+    assert_eq!(top_file_vendor, "pkg/directives/code.py", "Vendored jquery must not beat directives/code.py: {}", q_vendor);
+
+    // C: Words `"pytest"` and `"specific"` must NOT trigger `mentions_test` and leak `testing/test_skipping.py`
+    let q_pytest = ripgraph::run_query(
+        tmp.path(),
+        "pytest specific skipif runxfail location reporting",
+        2000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Json,
+        false,
+    )
+    .unwrap();
+    assert!(
+        q_pytest.contains("src/_pkg/skipping.py") && !q_pytest.contains("testing/test_skipping.py"),
+        "pytest/specific query must not leak testing/test_skipping.py:\n{}",
+        q_pytest
+    );
 }

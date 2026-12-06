@@ -295,8 +295,84 @@ impl CodeGraph {
         depth: usize,
         max_candidates: usize,
     ) -> (Vec<RankedSymbol>, Vec<String>, bool) {
+        self.retrieve_query_candidates_with_file_fts(task, fts_hits, &[], depth, max_candidates)
+    }
+
+    /// Hybrid whole-file FTS5 BM25 (`files_fts`) + symbol FTS5 BM25 (`symbols_fts`)
+    /// + exact identifier + Personalized PageRank + Hop-1..depth call-graph retrieval.
+    pub fn retrieve_query_candidates_with_file_fts(
+        &self,
+        task: &str,
+        fts_hits: &[(i64, f64)],
+        file_fts_hits: &[(i64, f64)],
+        depth: usize,
+        max_candidates: usize,
+    ) -> (Vec<RankedSymbol>, Vec<String>, bool) {
+        let tokens = tokenize_query(task);
+        let task_words: Vec<&str> = task.split_whitespace().collect();
+        let is_short_lookup = task_words.len() <= 4;
+        let task_lower = task.to_ascii_lowercase();
+        // Explicit test-search intent only: avoid false positives on substrings inside
+        // `"pytest"`, `"unittest"`, `"conftest"`, `"latest"`, `"specific"`, `"inspect"`, `"respect"`.
+        let mentions_test = task_words.iter().any(|w| {
+            let wl = w
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '.' && c != '/')
+                .to_ascii_lowercase();
+            matches!(
+                wl.as_str(),
+                "tests" | "e2e" | "specs" | "test_suite" | "testsuite"
+            ) || wl.starts_with("tests/")
+                || wl.starts_with("testing/")
+                || wl.contains(".test.")
+                || wl.contains("_test.")
+        }) || task_lower.contains("unit test")
+            || task_lower.contains("integration test")
+            || task_lower.contains("test suite")
+            || task_lower.contains("test file")
+            || task_lower.contains("spec file");
+
+        let is_file_test = |fid: i64| -> bool {
+            self.files
+                .get(&fid)
+                .map(|f| {
+                    let pl = f.path.to_ascii_lowercase();
+                    f.is_test || pl.starts_with("testing/") || pl.contains("/testing/")
+                })
+                .unwrap_or(false)
+        };
+        let is_vendored_static = |path_l: &str| -> bool {
+            path_l.contains("/static/")
+                || path_l.contains("/vendor/")
+                || path_l.contains("/_vendor/")
+                || path_l.contains("/vendored/")
+                || path_l.contains("/third_party/")
+                || path_l.contains("/node_modules/")
+                || (path_l.contains("/packages/") && path_l.ends_with(".py"))
+                || path_l.contains("jquery")
+                || path_l.ends_with(".min.js")
+                || path_l.ends_with(".bundle.js")
+        };
+        let asks_static = task_lower.contains("static")
+            || task_lower.contains("jquery")
+            || task_lower.contains("vendor");
+
+        // Normalize FTS5 scores over eligible production candidates when `!mentions_test`
+        // so verbose test fixtures or vendored JS bundles never squash production BM25 scores.
         let max_fts = fts_hits
             .iter()
+            .filter(|&&(sid, _)| {
+                mentions_test
+                    || self
+                        .symbols
+                        .get(&sid)
+                        .map(|s| {
+                            let pl = s.file_path.to_ascii_lowercase();
+                            !s.is_test
+                                && !is_file_test(s.file_id)
+                                && (asks_static || !is_vendored_static(&pl))
+                        })
+                        .unwrap_or(false)
+            })
             .map(|(_, s)| *s)
             .fold(0.0_f64, f64::max)
             .max(1e-9);
@@ -305,9 +381,25 @@ impl CodeGraph {
             .map(|&(sid, s)| (sid, (s / max_fts).clamp(0.0, 1.0)))
             .collect();
 
-        let tokens = tokenize_query(task);
-        let task_words: Vec<&str> = task.split_whitespace().collect();
-        let is_short_lookup = task_words.len() <= 4;
+        let max_file_fts = file_fts_hits
+            .iter()
+            .filter(|&&(fid, _)| {
+                mentions_test
+                    || (!is_file_test(fid)
+                        && self
+                            .files
+                            .get(&fid)
+                            .map(|f| asks_static || !is_vendored_static(&f.path.to_ascii_lowercase()))
+                            .unwrap_or(false))
+            })
+            .map(|(_, s)| *s)
+            .fold(0.0_f64, f64::max)
+            .max(1e-9);
+        let file_fts_norm: HashMap<i64, f64> = file_fts_hits
+            .iter()
+            .map(|&(fid, s)| (fid, (s / max_file_fts).clamp(0.0, 1.0)))
+            .collect();
+
         // Only treat a query term as an "exact code symbol hit" if the user typed an actual
         // code-shaped identifier (snake_case, camelCase, Type::method) OR a short <=4-word lookup.
         // Long natural-language questions containing plain English words like "challenge" or
@@ -345,8 +437,6 @@ impl CodeGraph {
             })
             .collect();
 
-        let task_lower = task.to_ascii_lowercase();
-        let mentions_test = task_lower.contains("test") || task_lower.contains("spec");
         let asks_docs = task_lower.contains("readme")
             || task_lower.contains("doc")
             || task_lower.contains("guide")
@@ -443,20 +533,24 @@ impl CodeGraph {
             let mut matched_toks: Vec<&str> = Vec::new();
 
             let qname_dot_l = qname_l.replace("::", ".");
-            // Exact code-identifier match (supports camelCase <-> snake_case and Class.method <-> Class::method)
-            // Use a strong floor (65.0) so single-word named symbols (`Apps.populate`, `WSGIHandler`) stay
-            // competitive alongside multi-word named symbols (`lazy_model_operation`) in multi-symbol queries!
-            if (!dotted_code_words.is_empty() && dotted_code_words.contains(&qname_dot_l))
-                || (name_canon.len() >= 5 && code_shaped_words.contains(&name_canon))
-            {
-                score += 65.0;
+            // Exact code-identifier match (supports camelCase <-> snake_case and Class.method <-> Class::method).
+            // On targeted lookups (<= 5 tokens) keep a strong +65.0 floor; on long natural-language
+            // issue descriptions (>= 6 tokens), moderate single-identifier exact hits (+26.0) so a
+            // boilerplate identifier (e.g. `show_versions`) never hijacks 5+ domain terms in the true target!
+            let long_nl_query = tokens.len() >= 6;
+            if !dotted_code_words.is_empty() && dotted_code_words.contains(&qname_dot_l) {
+                score += if long_nl_query { 45.0 } else { 65.0 };
+                matched_terms += 2;
+                exact_hit = true;
+            } else if name_canon.len() >= 5 && code_shaped_words.contains(&name_canon) {
+                score += if long_nl_query { 26.0 } else { 65.0 };
                 matched_terms += 2;
                 exact_hit = true;
             } else if qname_l.len() >= 6
                 && (qname_l.contains("::") || qname_l.contains('.') || qname_l.contains('_'))
                 && (task_lower.contains(&qname_l) || task_lower.contains(&qname_dot_l))
             {
-                score += 58.0;
+                score += if long_nl_query { 24.0 } else { 58.0 };
                 matched_terms += 2;
                 exact_hit = true;
             } else if is_short_lookup && name_l.len() >= 4 && task_lower.contains(&name_l) {
@@ -589,6 +683,9 @@ impl CodeGraph {
                 if is_test && !mentions_test {
                     score *= 0.08;
                 }
+                if !asks_static && is_vendored_static(&path_l) {
+                    score *= 0.12;
+                }
                 if matched_terms >= 2 {
                     score *= 1.0 + (1.0 + matched_terms.min(8) as f64).ln() * 0.32;
                 }
@@ -621,6 +718,82 @@ impl CodeGraph {
                     },
                 );
                 file_top_scores.entry(s.file_id).or_default().push(score);
+            }
+        }
+
+        // 1b. Fuse whole-file Okapi BM25 (`files_fts`) into symbol ranking and file PageRank seeds!
+        //     Boosts the top 2 highest-scoring symbols inside top-ranked BM25 files (preserving exact
+        //     function-level localization), and seeds the best symbol of any high-BM25 file that had
+        //     zero symbol-level hits (e.g. module-level code or beyond body_snippet cap).
+        if !file_fts_norm.is_empty() {
+            let mut syms_per_file: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
+            for (&sid, &sc) in &sym_scores {
+                if let Some(s) = self.symbols.get(&sid) {
+                    syms_per_file.entry(s.file_id).or_default().push((sid, sc));
+                }
+            }
+            for (&fid, &fval) in &file_fts_norm {
+                if fval <= 0.05 {
+                    continue;
+                }
+                if !mentions_test && is_file_test(fid) {
+                    continue;
+                }
+                let Some(frec) = self.files.get(&fid) else {
+                    continue;
+                };
+                let fp_l = frec.path.to_ascii_lowercase();
+                if !asks_static && is_vendored_static(&fp_l) {
+                    continue;
+                }
+                // Dampen markdown docs in whole-file BM25 unless user asked for docs
+                let file_w = if frec.language == crate::model::Language::Markdown && !asks_docs {
+                    0.20
+                } else {
+                    1.0
+                };
+                let boost = 82.0 * fval * file_w;
+
+                if let Some(list) = syms_per_file.get_mut(&fid) {
+                    list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    for (rank_idx, &(sid, _)) in list.iter().enumerate() {
+                        let mult = match rank_idx {
+                            0 => 1.0,
+                            1 => 0.68,
+                            _ => 0.20,
+                        };
+                        if let Some(sc) = sym_scores.get_mut(&sid) {
+                            *sc += boost * mult;
+                        }
+                    }
+                    file_top_scores.entry(fid).or_default().push(boost);
+                } else if fval >= 0.25 {
+                    // File matched strongly in whole-file BM25 but had 0 symbol hits:
+                    // pick its best non-test callable/type symbol so the file still surfaces!
+                    if let Some(sids) = self.symbols_by_file.get(&fid) {
+                        let best_sid = sids
+                            .iter()
+                            .filter_map(|sid| self.symbols.get(sid))
+                            .filter(|s| mentions_test || !s.is_test)
+                            .max_by_key(|s| {
+                                let kind_prio: usize = match s.kind {
+                                    SymbolKind::Function | SymbolKind::Method => 3,
+                                    SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface => 2,
+                                    SymbolKind::Module => 2,
+                                    _ => 1,
+                                };
+                                let span = s.end_line.saturating_sub(s.start_line);
+                                (kind_prio, s.exported as usize, span.min(200))
+                            })
+                            .map(|s| s.id);
+                        if let Some(sid) = best_sid {
+                            let seed_sc = boost * 0.94;
+                            sym_scores.insert(sid, seed_sc);
+                            sym_reasons.insert(sid, "fts5_file_match".to_string());
+                            file_top_scores.entry(fid).or_default().push(seed_sc);
+                        }
+                    }
+                }
             }
         }
 
@@ -749,6 +922,14 @@ impl CodeGraph {
             }
         }
 
+        let pre_ppr_max = sym_scores
+            .values()
+            .copied()
+            .fold(0.0_f64, f64::max)
+            .max(1e-9);
+        let mut ppr_added: HashMap<i64, f64> = HashMap::new();
+        let ppr_cap = pre_ppr_max * 0.32;
+
         let mut call_paths: Vec<String> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
         let mut frontier: Vec<(i64, f64)> = seed_list;
@@ -803,7 +984,13 @@ impl CodeGraph {
                                 };
                                 let contrib = seed_score * decay * e.weight * cross_factor;
                                 *next_frontier.entry(dst_sid).or_insert(0.0) += contrib;
-                                *sym_scores.entry(dst_sid).or_insert(0.0) += contrib;
+                                let prev_added = ppr_added.get(&dst_sid).copied().unwrap_or(0.0);
+                                let room = (ppr_cap - prev_added).max(0.0);
+                                let eff = contrib.min(room);
+                                if eff > 0.0 {
+                                    *ppr_added.entry(dst_sid).or_insert(0.0) += eff;
+                                    *sym_scores.entry(dst_sid).or_insert(0.0) += eff;
+                                }
                                 sym_reasons.entry(dst_sid).or_insert_with(|| {
                                     format!("hop{}_callee_of:{}", hop, src_sym.name)
                                 });
@@ -853,7 +1040,13 @@ impl CodeGraph {
                                     };
                                     let contrib = seed_score * decay * e.weight * cross_factor;
                                     *next_frontier.entry(caller_sid).or_insert(0.0) += contrib;
-                                    *sym_scores.entry(caller_sid).or_insert(0.0) += contrib;
+                                    let prev_added = ppr_added.get(&caller_sid).copied().unwrap_or(0.0);
+                                    let room = (ppr_cap - prev_added).max(0.0);
+                                    let eff = contrib.min(room);
+                                    if eff > 0.0 {
+                                        *ppr_added.entry(caller_sid).or_insert(0.0) += eff;
+                                        *sym_scores.entry(caller_sid).or_insert(0.0) += eff;
+                                    }
                                     sym_reasons.entry(caller_sid).or_insert_with(|| {
                                         format!("hop{}_caller_of:{}", hop, src_sym.name)
                                     });

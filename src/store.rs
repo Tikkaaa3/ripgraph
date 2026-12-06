@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "9";
+const SCHEMA_VERSION: &str = "10";
 
 pub struct GraphStore {
     conn: Connection,
@@ -106,6 +106,7 @@ impl GraphStore {
                 DROP TABLE IF EXISTS calls_raw;
                 DROP TABLE IF EXISTS imports;
                 DROP TABLE IF EXISTS symbols_fts;
+                DROP TABLE IF EXISTS files_fts;
                 DROP TABLE IF EXISTS symbols;
                 DROP TABLE IF EXISTS files;
                 DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs');
@@ -224,6 +225,13 @@ impl GraphStore {
                 tokenize = 'porter unicode61'
             );
 
+            CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+                file_id UNINDEXED,
+                path_text,
+                content_text,
+                tokenize = 'porter unicode61'
+            );
+
             CREATE TABLE IF NOT EXISTS file_roles (
                 file_path TEXT PRIMARY KEY,
                 file_hash TEXT NOT NULL,
@@ -270,6 +278,7 @@ impl GraphStore {
                     "DELETE FROM symbols_fts WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
                     params![id],
                 )?;
+                tx.execute("DELETE FROM files_fts WHERE file_id = ?1", params![id])?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
                 removed += 1;
             }
@@ -293,6 +302,7 @@ impl GraphStore {
                     "DELETE FROM symbols_fts WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?1)",
                     params![id],
                 )?;
+                tx.execute("DELETE FROM files_fts WHERE file_id = ?1", params![id])?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
             }
 
@@ -322,6 +332,11 @@ impl GraphStore {
                     "INSERT INTO supertypes (file_id, symbol_qname, supertype_name) VALUES (?1, ?2, ?3)",
                 )?;
                 let path_tokens = split_code_tokens(&pf.rel_path);
+                let file_content_tokens = split_code_tokens(&pf.file_fts_text);
+                tx.execute(
+                    "INSERT INTO files_fts (file_id, path_text, content_text) VALUES (?1, ?2, ?3)",
+                    params![file_id, &path_tokens, &file_content_tokens],
+                )?;
                 for s in &pf.symbols {
                     sym_stmt.execute(params![
                         file_id,
@@ -831,6 +846,77 @@ impl GraphStore {
             for (sid, sc) in rows.flatten() {
                 merged
                     .entry(sid)
+                    .and_modify(|prev| {
+                        if sc > *prev {
+                            *prev = sc;
+                        }
+                    })
+                    .or_insert(sc);
+            }
+        }
+
+        let mut out: Vec<(i64, f64)> = merged.into_iter().collect();
+        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Run whole-file weighted SQLite FTS5 BM25 search across file paths and full file source
+    /// (`files_fts`, Porter-stemmed with camelCase/snake_case expansion).
+    /// Closes truncation blind spots for long methods, module-level constants, and multi-function
+    /// term co-occurrence inside the same file.
+    pub fn fts_search_files(&self, tokens: &[String], limit: usize) -> Result<Vec<(i64, f64)>> {
+        let mut clean_terms: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for tok in tokens {
+            let cleaned: String = tok
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if cleaned.len() >= 2 && seen.insert(cleaned.clone()) {
+                clean_terms.push(format!("\"{}\"", cleaned));
+                if clean_terms.len() >= 28 {
+                    break;
+                }
+            }
+        }
+        if clean_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Column weights: file_id=0, path=5.0, content=1.5
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id, bm25(files_fts, 0.0, 5.0, 1.5) AS rank
+             FROM files_fts
+             WHERE files_fts MATCH ?1
+             ORDER BY rank ASC
+             LIMIT ?2",
+        )?;
+
+        let mut merged: HashMap<i64, f64> = HashMap::new();
+        if clean_terms.len() >= 2 && clean_terms.len() <= 4 {
+            let and_expr = clean_terms.join(" AND ");
+            if let Ok(rows) = stmt.query_map(params![and_expr, (limit / 2).max(25) as i64], |r| {
+                let fid: i64 = r.get(0)?;
+                let rank: f64 = r.get(1)?;
+                Ok((fid, (-rank).max(0.01) * 1.35))
+            }) {
+                for r in rows.flatten() {
+                    merged.insert(r.0, r.1);
+                }
+            }
+        }
+
+        let or_expr = clean_terms.join(" OR ");
+        if let Ok(rows) = stmt.query_map(params![or_expr, limit as i64], |r| {
+            let fid: i64 = r.get(0)?;
+            let rank: f64 = r.get(1)?;
+            Ok((fid, (-rank).max(0.01)))
+        }) {
+            for (fid, sc) in rows.flatten() {
+                merged
+                    .entry(fid)
                     .and_modify(|prev| {
                         if sc > *prev {
                             *prev = sc;

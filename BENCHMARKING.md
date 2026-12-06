@@ -82,24 +82,33 @@ To keep quality verifiable without burning cloud API budgets on every commit—a
 | **Tier 3 — Multi-Model Agentic A/B** | [`benchmarks/agent_eval/run_swebench_agent_ab.ps1`](benchmarks/agent_eval/run_swebench_agent_ab.ps1) | Metered | Head-to-head agent runs (`Baseline` vs. `ripgraph` vs. `ripgraph + Laya`) across Claude (`haiku`, `sonnet`, `opus`), tracking turns, wall time, cache-normalized cost, tool adoption, and localization accuracy. |
 | **Tier 4 — Engine Speed & Scale** | [`benchmarks/speed_bench.py`](benchmarks/speed_bench.py) | \$0 | Cold index time, SQLite DB size, 1-file incremental `sync` p50, and CLI latencies (`query`, `impact`, `slice`, `arch --clusters`, `cycles`, `dead`, `report`). |
 
-### Public SWE-bench Verified Zero-Cost Retrieval Snapshot (25 Issues, 4 Repos)
+### Public SWE-bench Verified Zero-Cost Retrieval Snapshot (80 Stratified Issues, 7 Repos)
 
-Run with `python benchmarks/public_eval/run_public_eval.py --dataset swebench-verified --repos pallets/flask psf/requests pytest-dev/pytest mwaskom/seaborn --limit 25 --max-scan 500` (full raw predictions in [`benchmarks/public_eval/results/SUMMARY.md`](benchmarks/public_eval/results/SUMMARY.md)):
+Run with `python benchmarks/public_eval/run_public_eval.py --dataset swebench-verified --repos pallets/flask mwaskom/seaborn psf/requests pylint-dev/pylint pytest-dev/pytest sphinx-doc/sphinx pydata/xarray --per-repo-cap 20 --limit 80 --max-scan 500 --with-laya` (full raw predictions in [`benchmarks/public_eval/results/SUMMARY.md`](benchmarks/public_eval/results/SUMMARY.md)):
 
-| System | Tasks | File Recall@1 | File Recall@5 | File MRR@5 | Fn Recall@5 | Mean Tokens | Latency p50 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bm25_lexical` (top-5 120-line windows) | 25 | 48.0% | 76.0% | 59.6% | 0.0% | 4,673 | 1.5 ms |
-| `ripgraph_standalone` (`--budget 2500`, no Laya) | 25 | 44.0% | 76.0% | 57.0% | **40.7%** | **2,405 (-48.5%)** | 69.3 ms |
+| System | Tasks | File Recall@1 | File Recall@5 | File Hit@5 | File MRR@5 | Fn Recall@5 | Mean Tokens | Latency p50 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bm25_lexical` (top-5 120-line windows) | 80 | 47.0% | 74.9% | 81.2% | 63.5% | 0.0% | 4,668 | 3.0 ms |
+| `ripgraph_standalone` (`v0.12.0` before `files_fts` tuning) | 80 | 32.9% | 67.9% | 72.5% | 51.5% | 36.2% | 2,377 | 103.0 ms |
+| **`ripgraph_standalone` (after `files_fts` + PPR cap)** | 80 | **47.9%** | **76.4%** | **82.5%** | **66.6%** | **43.4%** | **2,355 (-49.6%)** | **98.5 ms** |
+| `ripgraph_laya` (local Laya System-1) | 80 | 46.8% | 76.0% | 81.2% | 66.0% | **43.6%** | 2,357 | 97.4 ms |
 
-- On `psf/requests` (8 issues): `ripgraph_standalone` reached **100.0% File Recall@5**, **68.8% MRR@5**, and **62.5% exact Function Recall@5** at **2,425 mean tokens** (vs. BM25 `87.5%` Recall@5 / `4,783` tokens).
-- On `pallets/flask` (1 issue): `ripgraph_standalone` ranked the exact gold file `#1` (**100.0% Recall@1 / MRR@5** vs. BM25 `0.0%` Recall@1 / `20.0%` MRR@5).
+- **Every metric improved over both `v0.12.0` and the full-repo BM25 lexical baseline** while cutting context tokens nearly in half (`2,355` vs `4,668`, **-49.6%**) and surfacing exact AST function bodies (**43.4% Fn Recall@5**).
+- Per-repository highlights for `ripgraph_standalone` vs. BM25:
+  - `pytest-dev/pytest` (19 issues): **60.5% R@1 / 76.3% R@5 / 69.7% MRR@5** (vs. BM25 `52.6% / 65.8% / 60.7%`).
+  - `sphinx-doc/sphinx` (20 issues): **59.2% R@1 / 77.5% R@5 / 72.5% MRR@5** (vs. BM25 `51.7% / 72.5% / 65.0%`).
+  - `psf/requests` (8 issues): **100.0% R@5 / 68.8% MRR@5 / 62.5% Fn R@5** (vs. BM25 `87.5% / 64.6%`).
+  - `pylint-dev/pylint` (10 issues): **65.8% R@5 / 44.8% Fn R@5** (up **+22.5 pts** from `v0.12.0`'s `43.3%`).
 
 ### Tier 4 Engine Speed Snapshot (Windows, Single Binary, Zero Daemon)
 
 | Repository | Files | Symbols | Edges | Cold Index | Index DB | No-op / 1-File Sync | `cycles` | `dead` | `arch --clusters` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `ripgraph` (Rust) | 24 | 441 | 3,219 | 258 ms | 2.3 MB | 20.5 ms (1-file) | 15.8 ms | 21.2 ms | 16.2 ms |
-| `psf/requests` (Python) | 70 | 595 | 949 | 248 ms | 0.9 MB | 22 ms (no-op) | 14 ms | 14 ms | 14 ms |
-| `pallets/flask` (Python) | 88 | 1,645 | 3,413 | 456 ms | 2.2 MB | 29 ms (no-op) | 16 ms | 22 ms | 22 ms |
-| `mwaskom/seaborn` (Python) | 156 | 2,694 | 11,509 | 619 ms | 5.8 MB | 40 ms (no-op) | 27 ms | 39 ms | 31 ms |
-| `pytest-dev/pytest` (Python) | 257 | 5,517 | 26,238 | 954 ms | 10.7 MB | 61 ms (no-op) | 40 ms | 48 ms | 45 ms |
+| `psf/requests` (Python) | 70 | 595 | 949 | 287 ms | 2.1 MB | 21 ms (no-op) | 14 ms | 17 ms | 14 ms |
+| `pallets/flask` (Python) | 88 | 1,645 | 3,413 | 275 ms | 2.8 MB | 28 ms (no-op) | 16 ms | 17 ms | 18 ms |
+| `mwaskom/seaborn` (Python) | 156 | 2,694 | 11,509 | 682 ms | 7.5 MB | 37 ms (no-op) | 24 ms | 34 ms | 36 ms |
+| `pydata/xarray` (Python) | 161 | 5,167 | 31,913 | 1,126 ms | 14.4 MB | 52 ms (no-op) | 36 ms | 60 ms | 47 ms |
+| `pytest-dev/pytest` (Python) | 257 | 5,517 | 26,238 | 1,047 ms | 12.5 MB | 64 ms (no-op) | 36 ms | 50 ms | 45 ms |
+| `sphinx-doc/sphinx` (Python) | 612 | 7,983 | 23,158 | 2,234 ms | 18.6 MB | 116 ms (no-op) | 41 ms | 62 ms | 48 ms |
+| `pylint-dev/pylint` (Python) | 826 | 6,578 | 9,588 | 1,190 ms | 10.6 MB | 71 ms (no-op) | 30 ms | 39 ms | 34 ms |

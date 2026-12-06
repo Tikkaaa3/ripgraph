@@ -262,6 +262,8 @@ pub struct ParsedFile {
     pub field_types: Vec<(String, String, String)>,
     /// Route or event string literals (e.g. `"/api/billing/checkout"`, `"order.created"`)
     pub literals: Vec<(String, usize)>,
+    /// Bounded full-file text indexed into `files_fts` for whole-file Okapi BM25 retrieval
+    pub file_fts_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

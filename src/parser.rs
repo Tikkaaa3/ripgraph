@@ -49,6 +49,27 @@ pub fn detect_is_test(rel_path: &str) -> bool {
         || file_name.starts_with("tests_")
 }
 
+fn build_file_fts_text(source: &str, is_test: bool) -> String {
+    let max_chars = if is_test { 4_096 } else { 120_000 };
+    let mut out = String::with_capacity(source.len().min(max_chars));
+    let mut prev_ws = true;
+    for ch in source.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+        if out.len() >= max_chars {
+            break;
+        }
+    }
+    out
+}
+
 pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<Option<ParsedFile>> {
     let ext = abs_path
         .extension()
@@ -161,6 +182,7 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         local_bindings: ctx.local_bindings,
         field_types: ctx.field_types,
         literals: ctx.literals,
+        file_fts_text: build_file_fts_text(&source, is_test),
     }))
 }
 
@@ -231,6 +253,7 @@ fn parse_markdown(
         local_bindings: Vec::new(),
         field_types: Vec::new(),
         literals: Vec::new(),
+        file_fts_text: build_file_fts_text(source, is_test),
     }
 }
 
@@ -443,6 +466,7 @@ fn parse_powershell(
         local_bindings: Vec::new(),
         field_types: Vec::new(),
         literals: Vec::new(),
+        file_fts_text: build_file_fts_text(source, is_test),
     }
 }
 
@@ -582,6 +606,7 @@ fn parse_shell(
         local_bindings: Vec::new(),
         field_types: Vec::new(),
         literals: Vec::new(),
+        file_fts_text: build_file_fts_text(source, is_test),
     }
 }
 
@@ -758,6 +783,7 @@ fn parse_sql(
         local_bindings: Vec::new(),
         field_types: Vec::new(),
         literals: Vec::new(),
+        file_fts_text: build_file_fts_text(source, is_test),
     }
 }
 
@@ -1870,13 +1896,13 @@ fn extract_body_snippet(
         320
     } else if is_large_container {
         // Only index class header + field declarations so we don't duplicate method bodies
-        600
+        900
     } else {
-        1800
+        4500
     };
     let collapsed: String = raw
         .split_whitespace()
-        .take(360)
+        .take(900)
         .collect::<Vec<_>>()
         .join(" ");
     truncate_str(&collapsed, max_chars)
