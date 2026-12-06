@@ -1,0 +1,1204 @@
+{
+  "dataset": "swebench-verified",
+  "ripgraph_version": "ripgraph 0.11.0",
+  "budget": 2500,
+  "query_mode": "keywords",
+  "aggregate": {
+    "bm25_lexical": {
+      "n": 25,
+      "recall_at_1": 48.0,
+      "recall_at_5": 76.0,
+      "hit_at_5": 76.0,
+      "mrr_at_5": 59.6,
+      "fn_recall_at_5": 0.0,
+      "mean_tokens": 4673.0,
+      "median_tokens": 4717,
+      "p50_ms": 1.5,
+      "p95_ms": 2.9
+    },
+    "ripgraph_standalone": {
+      "n": 25,
+      "recall_at_1": 44.0,
+      "recall_at_5": 76.0,
+      "hit_at_5": 76.0,
+      "mrr_at_5": 57.0,
+      "fn_recall_at_5": 40.7,
+      "mean_tokens": 2405.0,
+      "median_tokens": 2474,
+      "p50_ms": 69.3,
+      "p95_ms": 103.7
+    }
+  },
+  "speed": [
+    {
+      "files_total": 156,
+      "symbols_total": 2694,
+      "edges_total": 11509,
+      "cold_index_ms": 618.7,
+      "db_size_kb": 5952.0,
+      "sync_noop_ms": 39.7,
+      "cycles_ms": 27.3,
+      "dead_ms": 39.1,
+      "arch_clusters_ms": 31.0,
+      "repo": "mwaskom/seaborn"
+    },
+    {
+      "files_total": 88,
+      "symbols_total": 1645,
+      "edges_total": 3413,
+      "cold_index_ms": 456.4,
+      "db_size_kb": 2260.0,
+      "sync_noop_ms": 28.6,
+      "cycles_ms": 16.5,
+      "dead_ms": 22.5,
+      "arch_clusters_ms": 21.5,
+      "repo": "pallets/flask"
+    },
+    {
+      "files_total": 70,
+      "symbols_total": 595,
+      "edges_total": 949,
+      "cold_index_ms": 247.5,
+      "db_size_kb": 952.0,
+      "sync_noop_ms": 21.8,
+      "cycles_ms": 13.5,
+      "dead_ms": 14.5,
+      "arch_clusters_ms": 14.4,
+      "repo": "psf/requests"
+    },
+    {
+      "files_total": 257,
+      "symbols_total": 5517,
+      "edges_total": 26238,
+      "cold_index_ms": 953.6,
+      "db_size_kb": 10924.0,
+      "sync_noop_ms": 61.1,
+      "cycles_ms": 40.1,
+      "dead_ms": 48.1,
+      "arch_clusters_ms": 45.0,
+      "repo": "pytest-dev/pytest"
+    }
+  ],
+  "tasks": [
+    {
+      "instance_id": "mwaskom__seaborn-3069",
+      "repo": "mwaskom/seaborn",
+      "base_commit": "54cab15bdacf",
+      "query": "so Nominal Plotter _finalize_figure scale be drawn way as categorical scales Three distinctive things happen axis",
+      "gold_files": [
+        "seaborn/_core/plot.py"
+      ],
+      "gold_symbols": [
+        "_finalize_figure",
+        "_setup_scales"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4908,
+        "latency_ms": 1.9,
+        "pred_files": [
+          "seaborn/_core/plot.py",
+          "seaborn/_core/properties.py",
+          "seaborn/categorical.py",
+          "seaborn/_oldcore.py",
+          "seaborn/_core/scales.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2479,
+        "latency_ms": 48.5,
+        "pred_files": [
+          "seaborn/_core/plot.py",
+          "seaborn/_core/scales.py",
+          "seaborn/categorical.py",
+          "seaborn/_compat.py",
+          "seaborn/rcmod.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "mwaskom__seaborn-3187",
+      "repo": "mwaskom/seaborn",
+      "base_commit": "22cdfb0c93f8",
+      "query": "ScalarFormatter body_mass_mg scatterplot mpl rcParams formatter useoffset offset_threshold Wrong legend of large ranges legends describing numbers",
+      "gold_files": [
+        "seaborn/_core/scales.py",
+        "seaborn/utils.py"
+      ],
+      "gold_symbols": [
+        "get_view_interval",
+        "spacer"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4834,
+        "latency_ms": 1.6,
+        "pred_files": [
+          "seaborn/utils.py",
+          "seaborn/_core/scales.py",
+          "seaborn/_core/properties.py",
+          "seaborn/_marks/base.py",
+          "seaborn/categorical.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2474,
+        "latency_ms": 54.9,
+        "pred_files": [
+          "seaborn/_statistics.py",
+          "seaborn/_stats/counting.py",
+          "seaborn/_testing.py",
+          "seaborn/_stats/base.py",
+          "seaborn/matrix.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pallets__flask-5014",
+      "repo": "pallets/flask",
+      "base_commit": "7ee9ceb71e86",
+      "query": "ValueError Require non-empty name Blueprints Things work correctly Blueprint given empty helpful raised trying",
+      "gold_files": [
+        "src/flask/blueprints.py"
+      ],
+      "gold_symbols": [
+        "__init__"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.2,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5406,
+        "latency_ms": 1.4,
+        "pred_files": [
+          "src/flask/app.py",
+          "src/flask/debughelpers.py",
+          "src/flask/wrappers.py",
+          "src/flask/scaffold.py",
+          "src/flask/blueprints.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2474,
+        "latency_ms": 33.8,
+        "pred_files": [
+          "src/flask/blueprints.py",
+          "src/flask/wrappers.py",
+          "src/flask/app.py",
+          "src/flask/helpers.py",
+          "src/flask/cli.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "psf__requests-1142",
+      "repo": "psf/requests",
+      "base_commit": "22623bd8c265",
+      "query": "requests get is ALWAYS sending content length seems request adds header think right behavior automatically possibility",
+      "gold_files": [
+        "requests/models.py"
+      ],
+      "gold_symbols": [
+        "prepare_body"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5365,
+        "latency_ms": 1.1,
+        "pred_files": [
+          "requests/packages/urllib3/request.py",
+          "requests/models.py",
+          "requests/utils.py",
+          "requests/packages/charade/hebrewprober.py",
+          "requests/adapters.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2470,
+        "latency_ms": 22.5,
+        "pred_files": [
+          "requests/models.py",
+          "requests/packages/urllib3/request.py",
+          "requests/packages/urllib3/packages/six.py",
+          "requests/packages/urllib3/util.py",
+          "requests/cookies.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "psf__requests-1724",
+      "repo": "psf/requests",
+      "base_commit": "1ba83c47ce7b",
+      "query": "method POST sessions py upper Unicode names cause UnicodeDecodeError requests in Python fine produces guess infecting",
+      "gold_files": [
+        "requests/sessions.py"
+      ],
+      "gold_symbols": [
+        "request"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4978,
+        "latency_ms": 2.2,
+        "pred_files": [
+          "requests/models.py",
+          "requests/packages/urllib3/fields.py",
+          "requests/api.py",
+          "requests/utils.py",
+          "requests/packages/urllib3/request.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2470,
+        "latency_ms": 25.0,
+        "pred_files": [
+          "requests/utils.py",
+          "requests/models.py",
+          "requests/sessions.py",
+          "requests/packages/urllib3/response.py",
+          "requests/packages/urllib3/exceptions.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "psf__requests-1766",
+      "repo": "psf/requests",
+      "base_commit": "847735553aed",
+      "query": "quote qop options in Digest Auth Based RFC2617 directive quoted double quotes curl comamnd tool appends",
+      "gold_files": [
+        "requests/auth.py"
+      ],
+      "gold_symbols": [
+        "sha_utf8"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4347,
+        "latency_ms": 1.2,
+        "pred_files": [
+          "requests/auth.py",
+          "requests/utils.py",
+          "requests/sessions.py",
+          "requests/api.py",
+          "requests/compat.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2474,
+        "latency_ms": 25.9,
+        "pred_files": [
+          "requests/sessions.py",
+          "requests/api.py",
+          "requests/auth.py",
+          "requests/utils.py",
+          "requests/models.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "psf__requests-1921",
+      "repo": "psf/requests",
+      "base_commit": "3c88e520da24",
+      "query": "Removing default header of session docs prevent sending setting headers method arguments expect discussed work happens",
+      "gold_files": [
+        "requests/sessions.py"
+      ],
+      "gold_symbols": [
+        "merge_setting"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5117,
+        "latency_ms": 1.0,
+        "pred_files": [
+          "requests/sessions.py",
+          "requests/cookies.py",
+          "requests/models.py",
+          "requests/packages/urllib3/request.py",
+          "requests/api.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2498,
+        "latency_ms": 26.7,
+        "pred_files": [
+          "requests/sessions.py",
+          "requests/utils.py",
+          "requests/structures.py",
+          "requests/adapters.py",
+          "requests/packages/urllib3/util.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "psf__requests-2317",
+      "repo": "psf/requests",
+      "base_commit": "091991be0da1",
+      "query": "method builtin_str safe_encode_list requests sessions command Converts literal string longer binary tries gets Found response python3",
+      "gold_files": [
+        "requests/sessions.py"
+      ],
+      "gold_symbols": [
+        "request"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4119,
+        "latency_ms": 1.2,
+        "pred_files": [
+          "requests/models.py",
+          "requests/utils.py",
+          "requests/sessions.py",
+          "requests/compat.py",
+          "requests/auth.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2034,
+        "latency_ms": 29.2,
+        "pred_files": [
+          "requests/sessions.py",
+          "requests/packages/urllib3/filepost.py",
+          "requests/packages/urllib3/request.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "psf__requests-2931",
+      "repo": "psf/requests",
+      "base_commit": "5f7a3a74aab1",
+      "query": "Request binary payload fails due to calling to_native_string Introduced",
+      "gold_files": [
+        "requests/models.py"
+      ],
+      "gold_symbols": [
+        "_encode_params",
+        "prepare_url"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4418,
+        "latency_ms": 1.3,
+        "pred_files": [
+          "requests/models.py",
+          "requests/auth.py",
+          "requests/utils.py",
+          "requests/packages/urllib3/exceptions.py",
+          "requests/sessions.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2493,
+        "latency_ms": 28.6,
+        "pred_files": [
+          "requests/utils.py",
+          "requests/sessions.py",
+          "requests/models.py",
+          "requests/exceptions.py",
+          "requests/auth.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "psf__requests-5414",
+      "repo": "psf/requests",
+      "base_commit": "39d0fdd9096f",
+      "query": "http com UnicodeError InvalidUrl URL an invalid label Getting raises Attempting results seems intention raise hesitation",
+      "gold_files": [
+        "requests/models.py"
+      ],
+      "gold_symbols": [
+        "prepare_url"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4737,
+        "latency_ms": 1.2,
+        "pred_files": [
+          "requests/models.py",
+          "requests/utils.py",
+          "requests/exceptions.py",
+          "requests/adapters.py",
+          "requests/cookies.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2487,
+        "latency_ms": 27.8,
+        "pred_files": [
+          "requests/exceptions.py",
+          "requests/models.py",
+          "requests/_internal_utils.py",
+          "requests/utils.py",
+          "requests/adapters.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "psf__requests-6028",
+      "repo": "psf/requests",
+      "base_commit": "0192aac24123",
+      "query": "Proxy authentication Summary proxies python fine assuming status happened System Information",
+      "gold_files": [
+        "requests/utils.py"
+      ],
+      "gold_symbols": [
+        "prepend_scheme_if_needed"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 0.0,
+        "tokens": 5186,
+        "latency_ms": 1.5,
+        "pred_files": [
+          "requests/sessions.py",
+          "requests/status_codes.py",
+          "requests/utils.py",
+          "requests/adapters.py",
+          "requests/help.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2472,
+        "latency_ms": 23.4,
+        "pred_files": [
+          "requests/utils.py",
+          "requests/adapters.py",
+          "requests/exceptions.py",
+          "requests/sessions.py",
+          "requests/models.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-10051",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "aa55975c7d3f",
+      "query": "caplog get_records clear records conflict Description gets decoupled called result frozen cleared list latter replaced rather",
+      "gold_files": [
+        "src/_pytest/logging.py"
+      ],
+      "gold_symbols": [
+        "messages",
+        "reset"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4739,
+        "latency_ms": 1.5,
+        "pred_files": [
+          "src/_pytest/logging.py",
+          "src/_pytest/config/argparsing.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/config/__init__.py",
+          "src/_pytest/reports.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2074,
+        "latency_ms": 77.5,
+        "pred_files": [
+          "src/_pytest/logging.py",
+          "src/_pytest/pytester.py",
+          "src/_pytest/recwarn.py",
+          "src/_pytest/capture.py",
+          "src/_pytest/cacheprovider.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-10081",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "da9a2b584eb7",
+      "query": "unittest skip pip list pytest pdb tearDown TestCase test_repro_skip_class py executed classes marked running submitting Quick",
+      "gold_files": [
+        "src/_pytest/unittest.py"
+      ],
+      "gold_symbols": [
+        "runtest"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4781,
+        "latency_ms": 1.7,
+        "pred_files": [
+          "src/_pytest/unittest.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/fixtures.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/python.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2450,
+        "latency_ms": 103.7,
+        "pred_files": [
+          "src/_pytest/pytester.py",
+          "src/_pytest/unittest.py",
+          "src/_pytest/monkeypatch.py",
+          "testing/example_scripts/unittest/test_unittest_asynctest.py",
+          "src/_pytest/nodes.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-10356",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "3c1534944cbd",
+      "query": "Foo Bar test_dings Base closes XYZW to PR description or Consider MRO obtaining marks classes pytest",
+      "gold_files": [
+        "src/_pytest/mark/structures.py"
+      ],
+      "gold_symbols": [
+        "__call__",
+        "store_mark"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4478,
+        "latency_ms": 3.9,
+        "pred_files": [
+          "src/_pytest/config/__init__.py",
+          "testing/python/metafunc.py",
+          "testing/python/collect.py",
+          "scripts/prepare-release-pr.py",
+          "doc/en/conf.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2485,
+        "latency_ms": 104.9,
+        "pred_files": [
+          "src/_pytest/pytester.py",
+          "src/_pytest/mark/structures.py",
+          "src/_pytest/nodes.py",
+          "testing/test_collection.py",
+          "testing/test_mark.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-5262",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "58e6a09db49f",
+      "query": "in to decide whether writes or incorrectly advertises mode of _pytest capture EncodedFile include binary submitting",
+      "gold_files": [
+        "src/_pytest/capture.py"
+      ],
+      "gold_symbols": [
+        "name"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4441,
+        "latency_ms": 1.5,
+        "pred_files": [
+          "src/_pytest/capture.py",
+          "src/_pytest/pastebin.py",
+          "src/_pytest/compat.py",
+          "src/_pytest/pytester.py",
+          "src/_pytest/_code/code.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2215,
+        "latency_ms": 77.8,
+        "pred_files": [
+          "src/_pytest/capture.py",
+          "testing/test_capture.py",
+          "src/_pytest/pytester.py",
+          "testing/test_mark.py",
+          "testing/test_cacheprovider.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-5631",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "cb828ebe70b4",
+      "query": "ValueError collecting patch an array submitting quick checklist provide trying pytest contains unittest mock target XXXXXX",
+      "gold_files": [
+        "src/_pytest/compat.py"
+      ],
+      "gold_symbols": [
+        "num_mock_patch_args"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.3333333333333333,
+        "fn_recall_at_5": 0.0,
+        "tokens": 3589,
+        "latency_ms": 1.1,
+        "pred_files": [
+          "src/_pytest/python_api.py",
+          "testing/python/integration.py",
+          "src/_pytest/compat.py",
+          "testing/example_scripts/acceptance/fixture_mock_integration.py",
+          "scripts/release.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2476,
+        "latency_ms": 75.0,
+        "pred_files": [
+          "src/_pytest/pytester.py",
+          "testing/python/fixtures.py",
+          "testing/test_assertrewrite.py",
+          "src/_pytest/compat.py",
+          "testing/test_junitxml.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-5787",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "955e54221008",
+      "query": "auto exception serialization include chained exceptions given simple without xdist displays whole trace nicely last setup",
+      "gold_files": [
+        "src/_pytest/reports.py"
+      ],
+      "gold_symbols": [
+        "_from_json",
+        "_to_json",
+        "pytest_report_from_serializable"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4583,
+        "latency_ms": 1.4,
+        "pred_files": [
+          "src/_pytest/terminal.py",
+          "src/_pytest/debugging.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/python.py",
+          "src/_pytest/runner.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2176,
+        "latency_ms": 68.9,
+        "pred_files": [
+          "src/_pytest/assertion/rewrite.py",
+          "src/_pytest/_code/code.py",
+          "src/_pytest/cacheprovider.py",
+          "src/_pytest/freeze_support.py",
+          "src/_pytest/setuponly.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-5809",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "8aba863a634f",
+      "query": "pastebin pytest bpaste net lexer python3 contents text in feature causes HTTP errors in_fh option submits",
+      "gold_files": [
+        "src/_pytest/pastebin.py"
+      ],
+      "gold_symbols": [
+        "create_new_paste"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4372,
+        "latency_ms": 1.3,
+        "pred_files": [
+          "src/_pytest/pastebin.py",
+          "doc/en/conf.py",
+          "src/_pytest/doctest.py",
+          "src/_pytest/cacheprovider.py",
+          "scripts/publish_gh_release_notes.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2495,
+        "latency_ms": 77.7,
+        "pred_files": [
+          "src/_pytest/pastebin.py",
+          "testing/test_pastebin.py",
+          "testing/test_runner.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/cacheprovider.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-5840",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "73c5b7f4b11a",
+      "query": "ImportError loading conftest windows folder casing issues fine upgrade path converted lower case",
+      "gold_files": [
+        "src/_pytest/config/__init__.py",
+        "src/_pytest/pathlib.py"
+      ],
+      "gold_symbols": [
+        "_getconftestmodules",
+        "_importconftest",
+        "_rget_with_confmod",
+        "_set_initial_conftests",
+        "fnmatch_ex",
+        "parts"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.5,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4497,
+        "latency_ms": 1.3,
+        "pred_files": [
+          "src/_pytest/pathlib.py",
+          "src/_pytest/config/__init__.py",
+          "testing/python/collect.py",
+          "src/_pytest/monkeypatch.py",
+          "src/_pytest/capture.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.16666666666666666,
+        "tokens": 2488,
+        "latency_ms": 69.3,
+        "pred_files": [
+          "src/_pytest/pytester.py",
+          "src/_pytest/capture.py",
+          "testing/test_capture.py",
+          "src/_pytest/monkeypatch.py",
+          "testing/test_config.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-6197",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "e856638ba086",
+      "query": "__init__ py Regression in pytest tries to collect random files caught build server morning seems init__",
+      "gold_files": [
+        "src/_pytest/python.py"
+      ],
+      "gold_symbols": [
+        "Module",
+        "PyobjMixin",
+        "_genfunctions",
+        "isinitpath"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.2,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4546,
+        "latency_ms": 1.9,
+        "pred_files": [
+          "src/_pytest/pytester.py",
+          "src/_pytest/main.py",
+          "src/_pytest/nodes.py",
+          "testing/python/collect.py",
+          "src/_pytest/python.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2486,
+        "latency_ms": 83.7,
+        "pred_files": [
+          "src/_pytest/terminal.py",
+          "testing/test_terminal.py",
+          "src/_pytest/config/__init__.py",
+          "testing/test_junitxml.py",
+          "src/_pytest/_code/code.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-6202",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "3a668ea6ff24",
+      "query": "test_boo location reportinfo modpath getmodpath replace tox linting py37 replaced in headline shown of report long",
+      "gold_files": [
+        "src/_pytest/python.py"
+      ],
+      "gold_symbols": [
+        "getmodpath"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4619,
+        "latency_ms": 2.9,
+        "pred_files": [
+          "src/_pytest/nodes.py",
+          "src/_pytest/terminal.py",
+          "src/_pytest/config/argparsing.py",
+          "src/_pytest/reports.py",
+          "src/_pytest/debugging.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2437,
+        "latency_ms": 87.2,
+        "pred_files": [
+          "src/_pytest/python.py",
+          "testing/test_collection.py",
+          "src/_pytest/terminal.py",
+          "testing/test_junitxml.py",
+          "src/_pytest/pytester.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7205",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "5e7f1ab4bf58",
+      "query": "python3 bb pytest setup-show saferepr str BytesWarning bytes parameter ByteWarning Python latest master stacktraces running setup",
+      "gold_files": [
+        "src/_pytest/setuponly.py"
+      ],
+      "gold_symbols": [
+        "_show_fixture_action"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4349,
+        "latency_ms": 2.4,
+        "pred_files": [
+          "src/_pytest/compat.py",
+          "src/_pytest/python.py",
+          "src/_pytest/assertion/util.py",
+          "doc/en/conf.py",
+          "src/_pytest/terminal.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2481,
+        "latency_ms": 84.3,
+        "pred_files": [
+          "src/_pytest/_io/saferepr.py",
+          "src/_pytest/python.py",
+          "src/_pytest/compat.py",
+          "testing/python/metafunc.py",
+          "testing/test_capture.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7236",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "c98bc4cd3d68",
+      "query": "pdb pytest unittest TestCase tearDown executed on skipped running minimal properly seems even seem something changes",
+      "gold_files": [
+        "src/_pytest/unittest.py"
+      ],
+      "gold_symbols": [
+        "_make_xunit_fixture",
+        "check_testcase_implements_trial_reporter",
+        "collect",
+        "runtest"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4753,
+        "latency_ms": 2.6,
+        "pred_files": [
+          "src/_pytest/unittest.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/capture.py",
+          "src/_pytest/junitxml.py",
+          "src/_pytest/fixtures.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2074,
+        "latency_ms": 90.9,
+        "pred_files": [
+          "src/_pytest/unittest.py",
+          "testing/example_scripts/unittest/test_unittest_asynctest.py",
+          "src/_pytest/pytester.py",
+          "src/_pytest/nodes.py",
+          "testing/code/test_source.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7324",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "19ad5889353c",
+      "query": "Pytest crashes interpreter on debug build Short reproducer Related improvement behavior",
+      "gold_files": [
+        "src/_pytest/mark/expression.py"
+      ],
+      "gold_symbols": [
+        "__init__",
+        "not_expr",
+        "reject"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4717,
+        "latency_ms": 1.3,
+        "pred_files": [
+          "scripts/release-on-comment.py",
+          "src/_pytest/faulthandler.py",
+          "src/_pytest/debugging.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/python_api.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "hit_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 2492,
+        "latency_ms": 73.8,
+        "pred_files": [
+          "src/_pytest/pytester.py",
+          "src/_pytest/terminal.py",
+          "testing/test_terminal.py",
+          "testing/test_capture.py",
+          "src/_pytest/monkeypatch.py"
+        ]
+      }
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7432",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "e6e300e729dd",
+      "query": "mark skip skipif pytest rs runxfail skipping py pytest_runtest_makereport breaks location reporting versions current master marks",
+      "gold_files": [
+        "src/_pytest/skipping.py"
+      ],
+      "gold_symbols": [
+        "pytest_runtest_makereport"
+      ],
+      "bm25_lexical": {
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "fn_recall_at_5": 0.0,
+        "tokens": 4945,
+        "latency_ms": 2.5,
+        "pred_files": [
+          "src/_pytest/skipping.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/hookspec.py",
+          "src/_pytest/unittest.py",
+          "src/_pytest/mark/structures.py"
+        ]
+      },
+      "ripgraph_standalone": {
+        "recall_at_1": 0.0,
+        "recall_at_5": 1.0,
+        "hit_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "fn_recall_at_5": 1.0,
+        "tokens": 2483,
+        "latency_ms": 96.2,
+        "pred_files": [
+          "src/_pytest/nodes.py",
+          "src/_pytest/skipping.py",
+          "src/_pytest/runner.py",
+          "src/_pytest/unittest.py",
+          "src/_pytest/hookspec.py"
+        ]
+      }
+    }
+  ]
+}

@@ -9,7 +9,7 @@ repository = "https://github.com/Tikkaaa3/ripgraph"
 homepage = "https://github.com/Tikkaaa3/ripgraph"
 keywords = ["ast", "code-graph", "tree-sitter", "cli", "ai"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github/*", "install.sh", "install.ps1", "BENCHMARKING.md"]
+exclude = [".github/*", "install.sh", "install.ps1", "BENCHMARKING.md", "benchmarks/*"]
 
 [[bin]]
 name = "ripgraph"

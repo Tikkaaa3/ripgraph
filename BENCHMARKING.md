@@ -68,3 +68,38 @@ To avoid overfitting to one language or pretraining memorization, I maintain iso
    - Record wall-clock cold indexing time and on-disk index size for Graphify, `codebase-memory-mcp`, and `ripgraph` on every repo, and test incremental sync separately.
 6. **Report situation-by-situation and run forensic checks:**
    - Present per-repo and per-situation tables alongside the Grand Total table. Inspect outliers (runner quirks, API stalls, CLI errors) openly rather than sweeping them under averages.
+
+---
+
+## 5. The 4-Tier Public Benchmark & Verification Architecture
+
+To keep quality verifiable without burning cloud API budgets on every commit—and to provide independently reproducible public results beyond self-authored tasks—I maintain a 4-tier benchmark stack under [`tests/`](tests/) and [`benchmarks/`](benchmarks/):
+
+| Tier | Location | Cloud LLM Cost | What It Measures |
+| :--- | :--- | :---: | :--- |
+| **Tier 1 — CI Precision/Recall & Fuzz** | [`tests/precision_recall_tests.rs`](tests/precision_recall_tests.rs) | \$0 | Exact Hop-1 call-graph Precision/Recall/F1 (`>= 0.95`) across Rust/TS/Python/Go, `query` Recall@5/MRR@5 across code + scripts + SQL, multibyte UTF-8 & malformed AST fuzzing, and schema auto-upgrades (`< 1s` on every `cargo test`). |
+| **Tier 2 — Public Zero-Cost Retrieval** | [`benchmarks/public_eval/run_public_eval.py`](benchmarks/public_eval/run_public_eval.py) | \$0 | Evaluates `ripgraph query` (standalone and optional Laya) vs. a file-level lexical BM25 baseline on real public GitHub issues from **SWE-bench Verified**, **SWE-bench Lite**, or local **LocBench / MULocBench** JSONL datasets (`File Recall@1/5`, `MRR@5`, `Fn Recall@5`, tokens, p50/p95 latency). |
+| **Tier 3 — Multi-Model Agentic A/B** | [`benchmarks/agent_eval/run_swebench_agent_ab.ps1`](benchmarks/agent_eval/run_swebench_agent_ab.ps1) | Metered | Head-to-head agent runs (`Baseline` vs. `ripgraph` vs. `ripgraph + Laya`) across Claude (`haiku`, `sonnet`, `opus`), tracking turns, wall time, cache-normalized cost, tool adoption, and localization accuracy. |
+| **Tier 4 — Engine Speed & Scale** | [`benchmarks/speed_bench.py`](benchmarks/speed_bench.py) | \$0 | Cold index time, SQLite DB size, 1-file incremental `sync` p50, and CLI latencies (`query`, `impact`, `slice`, `arch --clusters`, `cycles`, `dead`, `report`). |
+
+### Public SWE-bench Verified Zero-Cost Retrieval Snapshot (25 Issues, 4 Repos)
+
+Run with `python benchmarks/public_eval/run_public_eval.py --dataset swebench-verified --repos pallets/flask psf/requests pytest-dev/pytest mwaskom/seaborn --limit 25 --max-scan 500` (full raw predictions in [`benchmarks/public_eval/results/SUMMARY.md`](benchmarks/public_eval/results/SUMMARY.md)):
+
+| System | Tasks | File Recall@1 | File Recall@5 | File MRR@5 | Fn Recall@5 | Mean Tokens | Latency p50 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bm25_lexical` (top-5 120-line windows) | 25 | 48.0% | 76.0% | 59.6% | 0.0% | 4,673 | 1.5 ms |
+| `ripgraph_standalone` (`--budget 2500`, no Laya) | 25 | 44.0% | 76.0% | 57.0% | **40.7%** | **2,405 (-48.5%)** | 69.3 ms |
+
+- On `psf/requests` (8 issues): `ripgraph_standalone` reached **100.0% File Recall@5**, **68.8% MRR@5**, and **62.5% exact Function Recall@5** at **2,425 mean tokens** (vs. BM25 `87.5%` Recall@5 / `4,783` tokens).
+- On `pallets/flask` (1 issue): `ripgraph_standalone` ranked the exact gold file `#1` (**100.0% Recall@1 / MRR@5** vs. BM25 `0.0%` Recall@1 / `20.0%` MRR@5).
+
+### Tier 4 Engine Speed Snapshot (Windows, Single Binary, Zero Daemon)
+
+| Repository | Files | Symbols | Edges | Cold Index | Index DB | No-op / 1-File Sync | `cycles` | `dead` | `arch --clusters` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ripgraph` (Rust) | 24 | 441 | 3,219 | 258 ms | 2.3 MB | 20.5 ms (1-file) | 15.8 ms | 21.2 ms | 16.2 ms |
+| `psf/requests` (Python) | 70 | 595 | 949 | 248 ms | 0.9 MB | 22 ms (no-op) | 14 ms | 14 ms | 14 ms |
+| `pallets/flask` (Python) | 88 | 1,645 | 3,413 | 456 ms | 2.2 MB | 29 ms (no-op) | 16 ms | 22 ms | 22 ms |
+| `mwaskom/seaborn` (Python) | 156 | 2,694 | 11,509 | 619 ms | 5.8 MB | 40 ms (no-op) | 27 ms | 39 ms | 31 ms |
+| `pytest-dev/pytest` (Python) | 257 | 5,517 | 26,238 | 954 ms | 10.7 MB | 61 ms (no-op) | 40 ms | 48 ms | 45 ms |

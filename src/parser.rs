@@ -867,8 +867,40 @@ impl<'a> ExtractCtx<'a> {
     }
 }
 
-fn walk_node(node: Node, ctx: &mut ExtractCtx) {
-    let kind = node.kind();
+enum WalkEvent<'tree> {
+    Enter(Node<'tree>),
+    Exit {
+        pushed_fn: bool,
+        pushed_scope: bool,
+        entered_test_mod: bool,
+    },
+}
+
+fn walk_node(root: Node, ctx: &mut ExtractCtx) {
+    let mut stack: Vec<WalkEvent> = Vec::with_capacity(64);
+    stack.push(WalkEvent::Enter(root));
+
+    while let Some(ev) = stack.pop() {
+        let node = match ev {
+            WalkEvent::Enter(n) => n,
+            WalkEvent::Exit {
+                pushed_fn,
+                pushed_scope,
+                entered_test_mod,
+            } => {
+                if pushed_fn {
+                    ctx.active_fn_stack.pop();
+                }
+                if pushed_scope {
+                    ctx.scope_stack.pop();
+                }
+                if entered_test_mod {
+                    ctx.in_test_depth = ctx.in_test_depth.saturating_sub(1);
+                }
+                continue;
+            }
+        };
+        let kind = node.kind();
 
     // 1. Capture route / event string literals (prod code only, never import/export specifiers)
     if !ctx.file_is_test
@@ -1038,7 +1070,7 @@ fn walk_node(node: Node, ctx: &mut ExtractCtx) {
             if kind == "macro_invocation" {
                 // Capture GPUI-style `actions!(namespace, [OpenNote, CloseTab, ...])` macro definitions
                 if ctx.active_fn_stack.is_empty() && extract_rust_actions_macro(node, ctx) {
-                    return;
+                    continue;
                 }
                 // Re-parse Rust item-wrapper macros (`cfg_coop! { ... }`, `cfg_rt! { ... }`, `pin_project! { ... }`)
                 // as real Rust AST items so wrapped functions/structs/impls (e.g. Tokio's `poll_proceed`) are indexed
@@ -1047,7 +1079,7 @@ fn walk_node(node: Node, ctx: &mut ExtractCtx) {
                     && ctx.macro_depth < 3
                     && try_reparse_rust_item_macro(node, ctx)
                 {
-                    return;
+                    continue;
                 }
                 extract_rust_macro_calls(node, ctx);
             }
@@ -1159,19 +1191,23 @@ fn walk_node(node: Node, ctx: &mut ExtractCtx) {
         }
     }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_node(child, ctx);
-    }
+        if pushed_fn || pushed_scope || entered_test_mod {
+            stack.push(WalkEvent::Exit {
+                pushed_fn,
+                pushed_scope,
+                entered_test_mod,
+            });
+        }
 
-    if pushed_fn {
-        ctx.active_fn_stack.pop();
-    }
-    if pushed_scope {
-        ctx.scope_stack.pop();
-    }
-    if entered_test_mod {
-        ctx.in_test_depth = ctx.in_test_depth.saturating_sub(1);
+        let child_count = node.child_count();
+        if child_count > 0 {
+            let mut cursor = node.walk();
+            let start_idx = stack.len();
+            for child in node.children(&mut cursor) {
+                stack.push(WalkEvent::Enter(child));
+            }
+            stack[start_idx..].reverse();
+        }
     }
 }
 
