@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "38";
+const SCHEMA_VERSION: &str = "39";
 
 pub const SYM_FLAG_TYPE_CHECKING: u8 = 1 << 0;
 pub const SYM_FLAG_PROPERTY: u8 = 1 << 1;
@@ -81,6 +81,7 @@ pub struct ResolvedEdge {
 
 pub struct EdgeBatchWriter<'conn> {
     tx: rusqlite::Transaction<'conn>,
+    kind_counts: HashMap<&'static str, usize>,
 }
 
 impl<'conn> EdgeBatchWriter<'conn> {
@@ -93,12 +94,14 @@ impl<'conn> EdgeBatchWriter<'conn> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for e in edges {
+            let ks = e.kind.as_str();
+            *self.kind_counts.entry(ks).or_insert(0) += 1;
             stmt.execute(params![
                 e.src_file_id,
                 e.dst_file_id,
                 e.src_symbol_id,
                 e.dst_symbol_id,
-                e.kind.as_str(),
+                ks,
                 e.weight,
                 e.line.map(|l| l as i64),
                 e.detail.as_ref()
@@ -296,7 +299,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS files_fts;
             DROP TABLE IF EXISTS symbols;
             DROP TABLE IF EXISTS files;
-            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'dirty_tree_fp', 'dirty_files_list');
+            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list');
             PRAGMA foreign_keys = ON;
             ",
         )?;
@@ -477,7 +480,7 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-            CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
+            CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind IN ('co_change','route_link');
             CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
             CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
 
@@ -957,6 +960,7 @@ impl GraphStore {
     }
 
     pub fn replace_edges(&mut self, edges: &[GraphEdge]) -> Result<()> {
+        let mut kind_counts: HashMap<&'static str, usize> = HashMap::new();
         let bulk = edges.len() >= 10_000;
         let tx = self.conn.transaction()?;
         if bulk {
@@ -967,6 +971,7 @@ impl GraphStore {
                 DROP INDEX IF EXISTS idx_edges_src_sym;
                 DROP INDEX IF EXISTS idx_edges_dst_sym;
                 DROP INDEX IF EXISTS idx_edges_kind;
+                DROP INDEX IF EXISTS idx_edges_kind_rare;
                 ",
             )?;
         }
@@ -977,12 +982,14 @@ impl GraphStore {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for e in edges {
+                let ks = e.kind.as_str();
+                *kind_counts.entry(ks).or_insert(0) += 1;
                 stmt.execute(params![
                     e.src_file_id,
                     e.dst_file_id,
                     e.src_symbol_id,
                     e.dst_symbol_id,
-                    e.kind.as_str(),
+                    ks,
                     e.weight,
                     e.line.map(|l| l as i64),
                     e.detail
@@ -996,8 +1003,15 @@ impl GraphStore {
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
+                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind IN ('co_change','route_link');
                 ",
+            )?;
+        }
+        if let Ok(json) = serde_json::to_string(&kind_counts) {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('edge_kind_counts', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
             )?;
         }
         tx.commit()?;
@@ -1025,11 +1039,15 @@ impl GraphStore {
                 DROP INDEX IF EXISTS idx_edges_src_sym;
                 DROP INDEX IF EXISTS idx_edges_dst_sym;
                 DROP INDEX IF EXISTS idx_edges_kind;
+                DROP INDEX IF EXISTS idx_edges_kind_rare;
                 ",
             )?;
         }
         tx.execute("DELETE FROM edges", [])?;
-        let mut writer = EdgeBatchWriter { tx };
+        let mut writer = EdgeBatchWriter {
+            tx,
+            kind_counts: HashMap::new(),
+        };
         f(&mut writer, timer)?;
         if drop_indexes {
             writer.tx.execute_batch(
@@ -1038,10 +1056,17 @@ impl GraphStore {
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
+                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind IN ('co_change','route_link');
                 ",
             )?;
             timer.mark("edge_indexes", &[]);
+        }
+        if let Ok(json) = serde_json::to_string(&writer.kind_counts) {
+            writer.tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('edge_kind_counts', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )?;
         }
         writer.tx.commit()?;
         timer.mark("edge_commit", &[]);
@@ -1083,7 +1108,11 @@ impl GraphStore {
             );
             tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
         }
-        let mut writer = EdgeBatchWriter { tx };
+        tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
+        let mut writer = EdgeBatchWriter {
+            tx,
+            kind_counts: HashMap::new(),
+        };
         f(&mut writer, timer)?;
         writer.tx.commit()?;
         timer.mark("edge_commit", &[]);
@@ -1094,8 +1123,14 @@ impl GraphStore {
     pub fn replace_cochange_edges(&mut self, edges: &[ResolvedEdge]) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM edges WHERE kind = 'co_change'", [])?;
-        let mut writer = EdgeBatchWriter { tx };
+        let mut writer = EdgeBatchWriter {
+            tx,
+            kind_counts: HashMap::new(),
+        };
         writer.write_edges(edges)?;
+        writer
+            .tx
+            .execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
         writer.tx.commit()?;
         Ok(())
     }
@@ -4288,6 +4323,17 @@ impl GraphStore {
         Ok((violations, fk_state))
     }
 
+    /// Run `EXPLAIN QUERY PLAN <sql>` and return each detail line (for index usage tests).
+    pub fn explain_query_plan(&self, sql: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!("EXPLAIN QUERY PLAN {}", sql))?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(3))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Fast SQLite `GROUP BY` summary for `ripgraph stats` (avoids loading all files/symbols/edges).
     pub fn stats_summary(
         &self,
@@ -4304,6 +4350,19 @@ impl GraphStore {
                 langs.insert(k, v);
             }
         }
+        let edge_kinds = if let Some(raw) = self.get_meta("edge_kind_counts")? {
+            if let Ok(parsed) = serde_json::from_str::<HashMap<String, usize>>(&raw) {
+                parsed
+            } else {
+                self.compute_and_cache_edge_kind_counts()?
+            }
+        } else {
+            self.compute_and_cache_edge_kind_counts()?
+        };
+        Ok((files_total, symbols_total, edges_total, langs, edge_kinds))
+    }
+
+    fn compute_and_cache_edge_kind_counts(&self) -> Result<HashMap<String, usize>> {
         let mut edge_kinds = HashMap::new();
         {
             let mut stmt = self
@@ -4315,7 +4374,10 @@ impl GraphStore {
                 edge_kinds.insert(k, v);
             }
         }
-        Ok((files_total, symbols_total, edges_total, langs, edge_kinds))
+        if let Ok(json) = serde_json::to_string(&edge_kinds) {
+            let _ = self.set_meta("edge_kind_counts", &json);
+        }
+        Ok(edge_kinds)
     }
 }
 

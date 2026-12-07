@@ -11954,3 +11954,49 @@ fn perf_p1_2_config_scan_persists_and_revalidates_on_new_tsconfig() {
         out
     );
 }
+
+#[test]
+fn perf_p1_5_partial_edge_kind_index_and_cached_stats() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/a.ts",
+        "export const ROUTE = '/api/v1/orders';\nexport function foo() { return 1; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/b.ts",
+        "import { foo } from './a';\nexport const ROUTE = '/api/v1/orders';\nexport function bar() { return foo(); }\n",
+    );
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+
+    // Verify EXPLAIN QUERY PLAN uses partial index `idx_edges_kind_rare`
+    let plan_co = store
+        .explain_query_plan("DELETE FROM edges WHERE kind = 'co_change'")
+        .unwrap();
+    assert!(
+        plan_co.iter().any(|l| l.contains("idx_edges_kind_rare")),
+        "DELETE WHERE kind = 'co_change' must use idx_edges_kind_rare: {:?}",
+        plan_co
+    );
+    let plan_route = store
+        .explain_query_plan("SELECT id FROM edges WHERE kind = 'route_link'")
+        .unwrap();
+    assert!(
+        plan_route.iter().any(|l| l.contains("idx_edges_kind_rare")),
+        "SELECT WHERE kind = 'route_link' must use idx_edges_kind_rare: {:?}",
+        plan_route
+    );
+
+    // Verify cached `edge_kind_counts` matches live `all_edges()` counts
+    assert!(store.get_meta("edge_kind_counts").unwrap().is_some());
+    let (_, _, edges_total, _, cached_kinds) = store.stats_summary().unwrap();
+    let all = store.all_edges().unwrap();
+    let mut expected: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in &all {
+        *expected.entry(e.kind.as_str().to_string()).or_insert(0) += 1;
+    }
+    assert_eq!(edges_total, all.len());
+    assert_eq!(cached_kinds, expected);
+}
