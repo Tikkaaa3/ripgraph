@@ -12416,6 +12416,7 @@ fn pagerank_is_bit_identical_under_any_edge_order() {
             mtime: 0,
             line_count: 10,
             is_test: false,
+            is_module: true,
         })
         .collect();
     // Irregular weights/kinds so float sums would round differently in another order.
@@ -12820,4 +12821,129 @@ fn prec_recursion_never_links_identical_functions_across_files() {
     // a method calling a same-named module function is NOT recursion
     prec_assert_present(&e, "k/m.ts", "Repo::persist", "k/m.ts", "persist", Some("same_file"));
     prec_assert_present(&e, "k/m.py", "Repo::persist", "k/m.py", "persist", Some("same_file"));
+}
+
+#[test]
+fn prec_es_module_visibility_gate() {
+    let (_t, e) = prec_index(&[
+        // non-exported function of an ES module: unreachable from other files by name
+        ("lib/hidden.ts", "function hiddenHelper() { return 1; }\nexport const useIt = () => hiddenHelper();\n"),
+        ("lib/hidden_imp.ts", "function importedHidden() { return 1; }\nexport const keep = () => importedHidden();\n"),
+        ("app/a.ts", "import { keep } from '../lib/hidden_imp';\nexport function a() { keep(); importedHidden(); return hiddenHelper(); }\n"),
+        // export forms keep their callers
+        ("g/list.ts", "function listed(x: number) { return x; }\nexport { listed };\n"),
+        ("g/dflt.ts", "function dflt() { return 1; }\nexport default dflt;\n"),
+        ("g/eq.ts", "function eqFn() { return 1; }\nexport = eqFn;\n"),
+        ("g/alias.ts", "function renamedFn() { return 1; }\nexport { renamedFn as aliasFn };\n"),
+        ("g/impl.ts", "export function barrelFn() { return 1; }\n"),
+        ("g/index.ts", "export * from './impl';\nexport { listed as relisted } from './list';\n"),
+        // TS script file (no import/export): its declarations are global
+        ("g/legacy.ts", "function scriptGlobal() { return 1; }\n"),
+        // CommonJS: module.exports leaves exported = 0 and must not be gated
+        ("g/cjs.js", "function cjsFn() { return 1; }\nmodule.exports = { cjsFn };\n"),
+        ("g/cjs_mixed.js", "import fs from 'fs';\nfunction mixedCjs() { return fs; }\nmodule.exports = { mixedCjs };\n"),
+        // .d.ts and declare global are never gated
+        ("g/globals.d.ts", "declare function dtsGlobal(): number;\n"),
+        ("g/aug.ts", "export {};\ndeclare global {\n  function augGlobal(): number;\n}\n"),
+        ("h/use.ts", "import { listed } from '../g/list';\nimport dflt from '../g/dflt';\nimport { barrelFn, relisted } from '../g/index';\nconst { cjsFn } = require('../g/cjs');\n\
+export function use() { listed(1); dflt(); barrelFn(); relisted(2); scriptGlobal(); cjsFn(); mixedCjs(); dtsGlobal(); augGlobal(); }\n"),
+        ("h/use2.ts", "import eqFn = require('../g/eq');\nexport function use2() { eqFn(); }\n"),
+        // gated candidates still count toward ambiguity: the gate removes edges, it never upgrades
+        // a surviving low_conf_global to unique_global
+        ("k/hid.ts", "function twinName() { return 1; }\nexport const k1 = () => twinName();\n"),
+        ("k/pub.ts", "export function twinName() { return 2; }\n"),
+        ("k/call.ts", "export function twinCaller() { return twinName(); }\n"),
+        // type references by bare name (global_type_ref) get the same gate
+        ("t/hidcls.ts", "class HiddenKlass { v = 1; }\nexport const mk = () => new HiddenKlass();\n"),
+        ("t/scriptcls.ts", "class ScriptKlass { v = 1; }\n"),
+        ("t/typeuse.ts", "export function typeUse(a: HiddenKlass, b: ScriptKlass) { return [a, b]; }\n"),
+        // a helper nested in another test file's callback is never a bare-name global
+        ("tests/one.test.tsx", "import { it } from 'vitest';\nfunction setup() {\n  function NestedOnly() { return 1; }\n  return NestedOnly();\n}\nit('a', () => { setup(); });\n"),
+        ("tests/two.test.tsx", "import { it } from 'vitest';\nit('b', () => { NestedOnly(); });\n"),
+    ]);
+    assert!(
+        prec_find(&e, "tests/two.test.tsx", "*", "tests/one.test.tsx", "NestedOnly").is_empty(),
+        "test-nested helper must not be reached by name from another file"
+    );
+    assert!(
+        !prec_find(&e, "tests/one.test.tsx", "setup", "tests/one.test.tsx", "NestedOnly").is_empty(),
+        "same-file call to the nested helper must stay"
+    );
+    prec_assert_absent(&e, "t/typeuse.ts", "typeUse", "t/hidcls.ts", "HiddenKlass");
+    prec_assert_present(&e, "t/typeuse.ts", "typeUse", "t/scriptcls.ts", "ScriptKlass", Some("global_type_ref"));
+    prec_assert_absent(&e, "k/call.ts", "twinCaller", "k/hid.ts", "twinName");
+    prec_assert_present(&e, "k/call.ts", "twinCaller", "k/pub.ts", "twinName", Some("low_conf_global"));
+    prec_assert_absent(&e, "app/a.ts", "a", "lib/hidden.ts", "hiddenHelper");
+    prec_assert_absent(&e, "app/a.ts", "a", "lib/hidden_imp.ts", "importedHidden");
+    prec_assert_present(&e, "app/a.ts", "a", "lib/hidden_imp.ts", "keep", Some("imported_symbol"));
+    prec_assert_present(&e, "lib/hidden.ts", "useIt", "lib/hidden.ts", "hiddenHelper", Some("same_file"));
+    prec_assert_present(&e, "h/use.ts", "use", "g/list.ts", "listed", Some("imported_symbol"));
+    prec_assert_present(&e, "h/use.ts", "use", "g/dflt.ts", "dflt", Some("imported_symbol"));
+    prec_assert_present(&e, "h/use.ts", "use", "g/impl.ts", "barrelFn", None);
+    prec_assert_present(&e, "h/use.ts", "use", "g/list.ts", "listed", None);
+    prec_assert_present(&e, "h/use.ts", "use", "g/legacy.ts", "scriptGlobal", Some("unique_global"));
+    prec_assert_present(&e, "h/use.ts", "use", "g/cjs.js", "cjsFn", Some("unique_global"));
+    prec_assert_present(&e, "h/use.ts", "use", "g/cjs_mixed.js", "mixedCjs", Some("unique_global"));
+    prec_assert_present(&e, "h/use2.ts", "use2", "g/eq.ts", "eqFn", None);
+
+    // `export =`, `export { a }`, `export { a as b }`, `export default a` all mark the declaration exported
+    let tmp_dir = _t;
+    let store = GraphStore::open(tmp_dir.path()).unwrap();
+    let syms = store.all_symbols().unwrap();
+    for (path, name) in [("g/eq.ts", "eqFn"), ("g/list.ts", "listed"), ("g/dflt.ts", "dflt"), ("g/alias.ts", "renamedFn")] {
+        let s = syms.iter().find(|s| s.file_path == path && s.name == name).unwrap();
+        assert!(s.exported, "{}:{} must be exported", path, name);
+    }
+    let hidden = syms.iter().find(|s| s.name == "hiddenHelper").unwrap();
+    assert!(!hidden.exported);
+}
+
+#[test]
+fn prec_module_script_flip_sync_matches_fresh_index() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(&tmp, "g/flip.ts", "function flipGlobal() { return 1; }\n");
+    write_test_file(&tmp, "u/user.ts", "export function flipUser() { return flipGlobal(); }\n");
+    write_test_file(&tmp, "g/exp.ts", "export function toggled() { return 1; }\n");
+    write_test_file(&tmp, "u/user2.ts", "export function toggledUser() { return toggled(); }\n");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(tmp.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["-c", "user.email=t@example.invalid", "-c", "user.name=t", "add", "."]);
+    run_git(&["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"]);
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let e0 = prec_edges(tmp.path());
+    prec_assert_present(&e0, "u/user.ts", "flipUser", "g/flip.ts", "flipGlobal", Some("unique_global"));
+    prec_assert_present(&e0, "u/user2.ts", "toggledUser", "g/exp.ts", "toggled", Some("unique_global"));
+
+    let fresh_edges = |dir: &std::path::Path| -> Vec<PrecEdge> {
+        let copy = TempDir::new().unwrap();
+        for rel in ["g/flip.ts", "u/user.ts", "g/exp.ts", "u/user2.ts"] {
+            let dst = copy.path().join(rel);
+            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            fs::copy(dir.join(rel), dst).unwrap();
+        }
+        ripgraph::index_repo(copy.path(), 0, true).unwrap();
+        prec_edges(copy.path())
+    };
+    let step = |rel: &str, content: &str| {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        write_test_file(&tmp, rel, content);
+        ripgraph::sync_files(tmp.path(), &[]).unwrap();
+        let synced = prec_edges(tmp.path());
+        assert_eq!(synced, fresh_edges(tmp.path()), "sync after editing {} must equal a fresh index", rel);
+        synced
+    };
+    // script -> module: flipGlobal is no longer visible to u/user.ts
+    let e1 = step("g/flip.ts", "function flipGlobal() { return 1; }\nexport {};\n");
+    prec_assert_absent(&e1, "u/user.ts", "*", "g/flip.ts", "flipGlobal");
+    // module -> script again
+    let e2 = step("g/flip.ts", "function flipGlobal() { return 1; }\n");
+    prec_assert_present(&e2, "u/user.ts", "flipUser", "g/flip.ts", "flipGlobal", Some("unique_global"));
+    // remove / re-add `export` on a function called by name from another file
+    let e3 = step("g/exp.ts", "function toggled() { return 1; }\nexport const other = 1;\n");
+    prec_assert_absent(&e3, "u/user2.ts", "*", "g/exp.ts", "toggled");
+    let e4 = step("g/exp.ts", "export function toggled() { return 1; }\nexport const other = 1;\n");
+    prec_assert_present(&e4, "u/user2.ts", "toggledUser", "g/exp.ts", "toggled", Some("unique_global"));
 }

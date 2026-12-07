@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "43";
+const SCHEMA_VERSION: &str = "44";
 
 /// Exact per-kind edge counts for `stats`, maintained by row triggers on edge writes/deletes
 /// (including `ON DELETE CASCADE` from files/symbols). Bulk writers suspend the triggers inside
@@ -94,14 +94,16 @@ fn apply_edge_kind_deltas(
     Ok(())
 }
 
-pub const SYM_FLAG_TYPE_CHECKING: u8 = 1 << 0;
-pub const SYM_FLAG_PROPERTY: u8 = 1 << 1;
-pub const SYM_FLAG_SETTER: u8 = 1 << 2;
-pub const SYM_FLAG_EXPORT_DEFAULT: u8 = 1 << 3;
-pub const SYM_FLAG_PUB_VIS: u8 = 1 << 4;
-pub const SYM_FLAG_RUST_SELF_PARAM: u8 = 1 << 5;
-pub const SYM_FLAG_NESTED_LOCAL: u8 = 1 << 6;
-pub const SYM_FLAG_ESCAPING: u8 = 1 << 7;
+pub const SYM_FLAG_TYPE_CHECKING: u16 = 1 << 0;
+pub const SYM_FLAG_PROPERTY: u16 = 1 << 1;
+pub const SYM_FLAG_SETTER: u16 = 1 << 2;
+pub const SYM_FLAG_EXPORT_DEFAULT: u16 = 1 << 3;
+pub const SYM_FLAG_PUB_VIS: u16 = 1 << 4;
+pub const SYM_FLAG_RUST_SELF_PARAM: u16 = 1 << 5;
+pub const SYM_FLAG_NESTED_LOCAL: u16 = 1 << 6;
+pub const SYM_FLAG_ESCAPING: u16 = 1 << 7;
+/// TS ambient declaration (`declare ...`, incl. members of `declare global {}` / `declare module`).
+pub const SYM_FLAG_AMBIENT: u16 = 1 << 8;
 
 /// Lightweight symbol representation for `resolver.rs` (omits `doc`, duplicated `file_path`,
 /// and full `signature` strings — cuts resolver symbol memory by ~70%).
@@ -115,7 +117,7 @@ pub struct ResolverSymbol {
     pub end_line: usize,
     pub exported: bool,
     pub is_test: bool,
-    pub flags: u8,
+    pub flags: u16,
 }
 
 impl ResolverSymbol {
@@ -134,6 +136,10 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_export_default(&self) -> bool {
         (self.flags & SYM_FLAG_EXPORT_DEFAULT) != 0
+    }
+    #[inline]
+    pub fn is_ambient(&self) -> bool {
+        (self.flags & SYM_FLAG_AMBIENT) != 0
     }
     #[inline]
     pub fn is_pub_vis(&self) -> bool {
@@ -770,7 +776,8 @@ impl GraphStore {
                 mtime_ns INTEGER NOT NULL DEFAULT 0,
                 size INTEGER NOT NULL DEFAULT 0,
                 line_count INTEGER NOT NULL,
-                is_test INTEGER NOT NULL DEFAULT 0
+                is_test INTEGER NOT NULL DEFAULT 0,
+                is_module INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS symbols (
@@ -1025,10 +1032,10 @@ impl GraphStore {
             let mut del_lit_stmt = tx.prepare("DELETE FROM literals WHERE file_id = ?1")?;
             let mut del_sup_stmt = tx.prepare("DELETE FROM supertypes WHERE file_id = ?1")?;
             let mut upd_file_stmt = tx.prepare(
-                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, mtime_ns = ?5, size = ?6, line_count = ?7, is_test = ?8 WHERE id = ?1",
+                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, mtime_ns = ?5, size = ?6, line_count = ?7, is_test = ?8, is_module = ?9 WHERE id = ?1",
             )?;
             let mut ins_file_stmt = tx.prepare(
-                "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             let mut file_fts_stmt = tx.prepare(
                 "INSERT INTO fts.files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
@@ -1106,7 +1113,8 @@ impl GraphStore {
                         pf.mtime_ns,
                         pf.file_size,
                         pf.line_count as i64,
-                        if pf.is_test { 1 } else { 0 }
+                        if pf.is_test { 1 } else { 0 },
+                        if pf.is_es_module { 1 } else { 0 }
                     ])?;
                     id
                 } else {
@@ -1118,7 +1126,8 @@ impl GraphStore {
                         pf.mtime_ns,
                         pf.file_size,
                         pf.line_count as i64,
-                        if pf.is_test { 1 } else { 0 }
+                        if pf.is_test { 1 } else { 0 },
+                        if pf.is_es_module { 1 } else { 0 }
                     ])?;
                     tx.last_insert_rowid()
                 };
@@ -1294,7 +1303,7 @@ impl GraphStore {
             let tx = fk_guard.conn.transaction()?;
             {
                 let mut ins_file_stmt = tx.prepare(
-                    "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 let mut sym_stmt = tx.prepare(
                     "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
@@ -1352,7 +1361,8 @@ impl GraphStore {
                         pf.mtime_ns,
                         pf.file_size,
                         pf.line_count as i64,
-                        if pf.is_test { 1 } else { 0 }
+                        if pf.is_test { 1 } else { 0 },
+                        if pf.is_es_module { 1 } else { 0 }
                     ])?;
                     let file_id = tx.last_insert_rowid();
 
@@ -1674,7 +1684,7 @@ impl GraphStore {
                 headings.push((file_id, id, start_line, name.clone(), doc));
             }
 
-            let mut flags = 0u8;
+            let mut flags = 0u16;
             if sig.starts_with("@type_checking ") {
                 flags |= SYM_FLAG_TYPE_CHECKING;
             }
@@ -1694,6 +1704,9 @@ impl GraphStore {
             }
             if sig.trim_start().starts_with("pub(") {
                 flags |= SYM_FLAG_PUB_VIS;
+            }
+            if sig.starts_with("declare ") {
+                flags |= SYM_FLAG_AMBIENT;
             }
             if matches!(kind, SymbolKind::Function | SymbolKind::Method) {
                 if crate::resolver::rust_sig_has_self_param(&sig) {
@@ -1989,8 +2002,13 @@ impl GraphStore {
                 continue;
             }
             let ph = vec!["?"; chunk.len()].join(",");
+            // The file's ES-module flag is folded into every fingerprint: a script <-> module flip
+            // changes cross-file visibility of ALL its top-level names without touching any symbol,
+            // so their callers must be re-resolved.
             let sql = format!(
-                "SELECT name, kind, exported, signature FROM symbols WHERE file_id IN ({}) AND signature NOT GLOB '@nested *' AND signature NOT GLOB '@escaping *'",
+                "SELECT s.name, s.kind, s.exported, CASE WHEN f.is_module != 0 THEN s.signature || ' @esm' ELSE s.signature END
+                 FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.file_id IN ({}) AND s.signature NOT GLOB '@nested *' AND s.signature NOT GLOB '@escaping *'",
                 ph
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -2188,7 +2206,7 @@ impl GraphStore {
 
     pub fn all_files(&self) -> Result<Vec<FileRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, path, language, hash, mtime, line_count, is_test FROM files ORDER BY path",
+            "SELECT id, path, language, hash, mtime, line_count, is_test, is_module FROM files ORDER BY path",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(FileRecord {
@@ -2199,6 +2217,7 @@ impl GraphStore {
                 mtime: r.get(4)?,
                 line_count: r.get::<_, i64>(5)? as usize,
                 is_test: r.get::<_, i64>(6)? != 0,
+                is_module: r.get::<_, i64>(7)? != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -2717,7 +2736,7 @@ impl GraphStore {
         for chunk in fid_vec.chunks(500) {
             let ph = vec!["?"; chunk.len()].join(",");
             let fsql = format!(
-                "SELECT id, path, language, hash, mtime, line_count, is_test
+                "SELECT id, path, language, hash, mtime, line_count, is_test, is_module
                  FROM files
                  WHERE id IN ({})",
                 ph
@@ -2732,6 +2751,7 @@ impl GraphStore {
                     mtime: r.get(4)?,
                     line_count: r.get::<_, i64>(5)? as usize,
                     is_test: r.get::<_, i64>(6)? != 0,
+                    is_module: r.get::<_, i64>(7)? != 0,
                 })
             })?;
             for fr in frows {
@@ -3482,6 +3502,8 @@ impl GraphStore {
             mtime: r.get(4)?,
             line_count: r.get::<_, i64>(5)? as usize,
             is_test: r.get::<_, i64>(6)? != 0,
+            // Subgraph queries select the first 7 columns only; `impact` never reads `is_module`.
+            is_module: r.get::<_, i64>(7).map(|v| v != 0).unwrap_or(false),
         })
     }
 
@@ -3523,7 +3545,7 @@ impl GraphStore {
             }
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT id, path, language, hash, mtime, line_count, is_test FROM files WHERE id IN ({})",
+                "SELECT id, path, language, hash, mtime, line_count, is_test, is_module FROM files WHERE id IN ({})",
                 placeholders
             );
             let mut stmt = self.conn.prepare(&sql)?;

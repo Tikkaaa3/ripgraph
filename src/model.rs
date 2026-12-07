@@ -204,6 +204,9 @@ pub struct FileRecord {
     pub mtime: i64,
     pub line_count: usize,
     pub is_test: bool,
+    /// TS/TSX/JS ES module (top-level `import` / `export`, not `.d.ts`, not CommonJS): its non-exported
+    /// top-level declarations are invisible to other files.
+    pub is_module: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +266,8 @@ pub struct ParsedFile {
     pub file_size: i64,
     pub line_count: usize,
     pub is_test: bool,
+    /// TS/TSX/JS file with a top-level `import` / `export` statement (see `FileRecord::is_module`).
+    pub is_es_module: bool,
     pub symbols: Vec<ParsedSymbol>,
     pub imports: Vec<ParsedImport>,
     pub calls: Vec<ParsedCall>,

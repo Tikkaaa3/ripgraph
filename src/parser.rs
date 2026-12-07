@@ -268,6 +268,10 @@ fn parse_file_from_bytes(
         None
     };
     walk_node(tree.root_node(), &mut ctx);
+    let is_es_module = matches!(
+        language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript
+    ) && ts_file_is_es_module(tree.root_node(), rel_path, &ctx);
     if let Some(tw) = t_walk {
         crate::WALK_CPU_NS.fetch_add(
             tw.elapsed().as_nanos() as u64,
@@ -417,6 +421,7 @@ fn parse_file_from_bytes(
         file_size,
         line_count,
         is_test,
+        is_es_module,
         symbols: ctx.symbols,
         imports: ctx.imports,
         calls: ctx.calls,
@@ -506,6 +511,7 @@ fn parse_markdown(
         file_size: 0,
         line_count,
         is_test,
+        is_es_module: false,
         symbols,
         imports: Vec::new(),
         calls: Vec::new(),
@@ -721,6 +727,7 @@ fn parse_powershell(
         file_size: 0,
         line_count,
         is_test,
+        is_es_module: false,
         symbols,
         imports: Vec::new(),
         calls,
@@ -863,6 +870,7 @@ fn parse_shell(
         file_size: 0,
         line_count,
         is_test,
+        is_es_module: false,
         symbols,
         imports: Vec::new(),
         calls,
@@ -1042,6 +1050,7 @@ fn parse_sql(
         file_size: 0,
         line_count,
         is_test,
+        is_es_module: false,
         symbols,
         imports: Vec::new(),
         calls: Vec::new(),
@@ -3584,6 +3593,18 @@ fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
                     }
                 }
                 let trimmed = txt.trim_start();
+                // `export = eqFn;` (TS export assignment) exports that declaration.
+                if trimmed
+                    .strip_prefix("export")
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+                {
+                    if let Some(val) = node.named_child(0).filter(|v| v.kind() == "identifier") {
+                        let ident = ctx.text(val).trim();
+                        if is_ident(ident) {
+                            ctx.local_reexports.insert(ident.to_string());
+                        }
+                    }
+                }
                 if trimmed.starts_with("export default ") {
                     if let Some(val) = node.child_by_field_name("value") {
                         if val.kind() == "identifier" {
@@ -4650,6 +4671,44 @@ fn extract_ts_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Strin
         return None;
     }
     Some((fname.to_string(), fty))
+}
+
+/// ES-module detection for the cross-file visibility gate: a TS/TSX/JS file with at least one
+/// top-level `import` / `export` statement (incl. `export {}`, `export default`, `export =`,
+/// `import x = require()`). Declaration files (`.d.ts`) and CommonJS files (`.cjs`, or any top-level
+/// `module.exports` / `exports.x =` assignment, whose exports keep `exported = 0`) never count:
+/// their top-level declarations stay visible to other files.
+fn ts_file_is_es_module(root: Node, rel_path: &str, ctx: &ExtractCtx) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".d.ts")
+        || lower.ends_with(".d.mts")
+        || lower.ends_with(".d.cts")
+        || lower.ends_with(".cjs")
+    {
+        return false;
+    }
+    let mut has_esm = false;
+    let mut c = root.walk();
+    for ch in root.named_children(&mut c) {
+        match ch.kind() {
+            "import_statement" | "export_statement" => has_esm = true,
+            "expression_statement" => {
+                let Some(e) = ch.named_child(0) else {
+                    continue;
+                };
+                if e.kind() == "assignment_expression" {
+                    if let Some(lhs) = e.child_by_field_name("left") {
+                        let l = ctx.text(lhs).trim();
+                        if l.starts_with("module.exports") || l.starts_with("exports.") {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    has_esm
 }
 
 /// `true` when a TS/JS destructuring source is a module load (`require('./x')`, `await import('./x')`,

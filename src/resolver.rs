@@ -2636,6 +2636,38 @@ fn resolve_and_store_edges_impl(
             })
             .unwrap_or_default()
     };
+    // ES-module visibility gate for the name-guessing tiers (1c `imported_file`, Priority-5 global):
+    // a TS/TSX/JS caller cannot reach a non-exported, non-escaping top-level function / constant /
+    // class of ANOTHER file that is an ES module. Script files, `.d.ts`, CommonJS, ambient
+    // (`declare`) symbols and other languages are never gated.
+    let invisible_to_ts_caller = |src: &FileRecord, s: &ResolverSymbol| -> bool {
+        matches!(
+            src.language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript
+        ) && s.file_id != src.id
+            && !s.exported
+            && !s.is_export_default()
+            && !s.is_nested_local()
+            && !s.is_ambient()
+            && matches!(
+                s.kind,
+                SymbolKind::Function | SymbolKind::Constant | SymbolKind::Class
+            )
+            && !s.qualified_name.contains("::")
+            && !test_nested_ids.contains(&s.id)
+            && file_by_id.get(&s.file_id).is_some_and(|f| f.is_module)
+    };
+    // The bare-name global tiers (Priority-5, `global_type_ref`) also never reach a function nested
+    // inside a test callback of another file: it is a local of that callback. (Tier 1c keeps them:
+    // there they stand in for escaping closures returned from an imported fixture factory.)
+    let hidden_from_global = |src: &FileRecord, s: &ResolverSymbol| -> bool {
+        invisible_to_ts_caller(src, s)
+            || (matches!(
+                src.language,
+                Language::TypeScript | Language::Tsx | Language::JavaScript
+            ) && s.file_id != src.id
+                && test_nested_ids.contains(&s.id))
+    };
     timer.mark("resolver_maps", &[]);
 
     // =========================================================================
@@ -4218,10 +4250,13 @@ fn resolve_and_store_edges_impl(
                         Vec::new()
                     };
                     for dst in chosen {
+                        // ES-module visibility gate (removal only, after the ambiguity choice):
+                        // a non-exported class of another ES module cannot be named here.
                         if Some(dst.id) != src_sym_id
                             && !(dst.file_id == *file_id
                                 && *line >= dst.start_line
                                 && *line <= dst.end_line)
+                            && !hidden_from_global(src_file, dst)
                         {
                             type_hits.push((dst, 0.72, "global_type_ref"));
                         }
@@ -6652,8 +6687,10 @@ fn resolve_and_store_edges_impl(
                     if esc_same.len() == 1 {
                         resolved.push((esc_same.remove(0), 0.88, "same_file"));
                     } else if !test_nested_same.is_empty() && test_nested_same.len() <= 3 {
+                        // Test-nested helpers sit in `syms_by_file_name`, so the plain
+                        // same-file tier would give them 0.92; keep that weight.
                         for dst in test_nested_same {
-                            resolved.push((dst, 0.88, "same_file"));
+                            resolved.push((dst, 0.92, "same_file"));
                         }
                     } else if !ignored_calls.contains(key)
                         && !ignored_calls.contains(key.to_ascii_lowercase().as_str())
@@ -6879,8 +6916,16 @@ fn resolve_and_store_edges_impl(
                         }
                     }
                     if !imp_hits.is_empty() && imp_hits.len() <= 3 {
+                        // ES-module visibility gate (counted above, filtered here: removal only).
+                        // When every hit is gated, stop: falling through to the global tier
+                        // could add an edge to a different same-named symbol.
                         for dst in imp_hits {
-                            resolved.push((dst, 0.85, "imported_file"));
+                            if !invisible_to_ts_caller(src_file, dst) {
+                                resolved.push((dst, 0.85, "imported_file"));
+                            }
+                        }
+                        if resolved.is_empty() {
+                            continue;
                         }
                     }
                 }
@@ -7303,8 +7348,13 @@ fn resolve_and_store_edges_impl(
                 } else {
                     0
                 };
+                // ES-module visibility gate: candidates still count toward the ambiguity caps above
+                // (a name declared in many files stays ambiguous), but an edge is never emitted to a
+                // non-exported top-level declaration of another ES module. The gate only removes edges.
                 if effective_hits.len() == 1 && nested_comp == 0 {
-                    resolved.push((effective_hits[0], 0.55, "unique_global"));
+                    if !hidden_from_global(src_file, effective_hits[0]) {
+                        resolved.push((effective_hits[0], 0.55, "unique_global"));
+                    }
                 } else if receiver.is_none() && effective_hits.len() + nested_comp <= 3 {
                     let exported: Vec<&ResolverSymbol> =
                         effective_hits.iter().copied().filter(|s| s.exported).collect();
@@ -7318,7 +7368,9 @@ fn resolve_and_store_edges_impl(
                         };
                     if chosen_total <= 2 {
                         for dst in chosen {
-                            resolved.push((dst, 0.35, "low_conf_global"));
+                            if !hidden_from_global(src_file, dst) {
+                                resolved.push((dst, 0.35, "low_conf_global"));
+                            }
                         }
                     }
                 }
