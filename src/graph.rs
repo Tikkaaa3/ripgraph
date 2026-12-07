@@ -4624,6 +4624,15 @@ impl CodeGraph {
 
     /// Ergonomic structural graph filter (`ripgraph find --kind ... --in ... --min-callers ...`).
     pub fn find_symbols_filtered(&self, filter: &FindFilter<'_>) -> Vec<FindResultItem> {
+        self.find_symbols_filtered_in(filter, None)
+    }
+
+    /// Filter symbols restricted to an optional SQL-prefiltered `candidate_ids` set (Phase 5.1).
+    pub fn find_symbols_filtered_in(
+        &self,
+        filter: &FindFilter<'_>,
+        candidate_ids: Option<&HashSet<i64>>,
+    ) -> Vec<FindResultItem> {
         let pref_l = filter
             .path_prefix
             .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
@@ -4635,6 +4644,11 @@ impl CodeGraph {
 
         let mut items = Vec::new();
         for s in self.symbols.values() {
+            if let Some(cands) = candidate_ids {
+                if !cands.contains(&s.id) {
+                    continue;
+                }
+            }
             if name_l.is_none() && crate::model::is_nested_sig(&s.signature) {
                 continue;
             }

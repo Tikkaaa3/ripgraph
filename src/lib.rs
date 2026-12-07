@@ -3869,8 +3869,12 @@ pub fn run_find(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
-    let items = graph.find_symbols_filtered(filter);
+    let items = if let Some((graph, cand_ids)) = store.load_find_subgraph(filter, 20_000)? {
+        graph.find_symbols_filtered_in(filter, Some(&cand_ids))
+    } else {
+        let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+        graph.find_symbols_filtered(filter)
+    };
 
     if format == OutputFormat::Json {
         return Ok(serde_json::to_string_pretty(&serde_json::json!({

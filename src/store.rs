@@ -2250,6 +2250,219 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// SQL-prefiltered subgraph loader for `ripgraph find` (Phase 5.1): avoids loading the full
+    /// graph when the prefiltered candidate set is <= `max_candidates`. Returns `Ok(None)` when
+    /// candidates exceed `max_candidates` so the caller can fall back to the full graph load.
+    pub fn load_find_subgraph(
+        &self,
+        filter: &crate::graph::FindFilter<'_>,
+        max_candidates: usize,
+    ) -> Result<Option<(crate::graph::CodeGraph, std::collections::HashSet<i64>)>> {
+        let escape_like = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '%' => out.push_str("\\%"),
+                    '_' => out.push_str("\\_"),
+                    _ => out.push(ch),
+                }
+            }
+            out
+        };
+
+        let pref_l = filter
+            .path_prefix
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let name_l = filter
+            .name_contains
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut sql = String::from(
+            "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             WHERE 1=1",
+        );
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(kf) = filter.kind {
+            sql.push_str(" AND s.kind = ?");
+            bind_vals.push(rusqlite::types::Value::Text(kf.as_str().to_string()));
+        }
+        if filter.exported_only {
+            sql.push_str(" AND s.exported = 1");
+        }
+        if !filter.include_tests {
+            sql.push_str(" AND s.is_test = 0 AND f.is_test = 0");
+        }
+        if let Some(ref pl) = pref_l {
+            sql.push_str(" AND lower(f.path) LIKE ? ESCAPE '\\'");
+            bind_vals.push(rusqlite::types::Value::Text(format!(
+                "%{}%",
+                escape_like(pl)
+            )));
+        }
+        if let Some(ref nl) = name_l {
+            let pat = format!("%{}%", escape_like(nl));
+            sql.push_str(
+                " AND (lower(s.name) LIKE ? ESCAPE '\\' OR lower(s.qualified_name) LIKE ? ESCAPE '\\')",
+            );
+            bind_vals.push(rusqlite::types::Value::Text(pat.clone()));
+            bind_vals.push(rusqlite::types::Value::Text(pat));
+        } else {
+            sql.push_str(
+                " AND s.signature NOT GLOB '@nested *' AND s.signature NOT GLOB '@escaping *'",
+            );
+        }
+        sql.push_str(" LIMIT ?");
+        bind_vals.push(rusqlite::types::Value::Integer((max_candidates + 1) as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
+            Ok(Symbol {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                file_path: r.get(2)?,
+                name: r.get(3)?,
+                qualified_name: r.get(4)?,
+                kind: SymbolKind::from_str(&r.get::<_, String>(5)?),
+                start_line: r.get::<_, i64>(6)? as usize,
+                end_line: r.get::<_, i64>(7)? as usize,
+                signature: r.get(8)?,
+                doc: r.get(9)?,
+                exported: r.get::<_, i64>(10)? != 0,
+                is_test: r.get::<_, i64>(11)? != 0,
+            })
+        })?;
+        let mut symbols: Vec<Symbol> = Vec::new();
+        for r in rows {
+            symbols.push(r?);
+            if symbols.len() > max_candidates {
+                return Ok(None);
+            }
+        }
+        if symbols.is_empty() {
+            return Ok(Some((
+                crate::graph::CodeGraph::build(Vec::new(), Vec::new(), Vec::new()),
+                std::collections::HashSet::new(),
+            )));
+        }
+
+        let mut cand_ids: std::collections::HashSet<i64> =
+            std::collections::HashSet::with_capacity(symbols.len());
+        let mut cand_vec: Vec<i64> = Vec::with_capacity(symbols.len());
+        let mut needed_fids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for s in &symbols {
+            cand_ids.insert(s.id);
+            cand_vec.push(s.id);
+            needed_fids.insert(s.file_id);
+        }
+
+        let mut edges: Vec<GraphEdge> = Vec::new();
+        let mut missing_src_sids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for chunk in cand_vec.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let esql = format!(
+                "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail
+                 FROM edges
+                 WHERE dst_symbol_id IN ({})",
+                ph
+            );
+            let mut estmt = self.conn.prepare(&esql)?;
+            let erows = estmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok(GraphEdge {
+                    src_file_id: r.get(0)?,
+                    dst_file_id: r.get(1)?,
+                    src_symbol_id: r.get(2)?,
+                    dst_symbol_id: r.get(3)?,
+                    kind: EdgeKind::from_str(&r.get::<_, String>(4)?),
+                    weight: r.get(5)?,
+                    line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
+                    detail: r.get(7)?,
+                })
+            })?;
+            for er in erows {
+                let e = er?;
+                needed_fids.insert(e.src_file_id);
+                needed_fids.insert(e.dst_file_id);
+                if let Some(ssid) = e.src_symbol_id {
+                    if !cand_ids.contains(&ssid) {
+                        missing_src_sids.insert(ssid);
+                    }
+                }
+                edges.push(e);
+            }
+        }
+
+        if !missing_src_sids.is_empty() {
+            let src_vec: Vec<i64> = missing_src_sids.into_iter().collect();
+            for chunk in src_vec.chunks(500) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let ssql = format!(
+                    "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+                     FROM symbols s
+                     JOIN files f ON f.id = s.file_id
+                     WHERE s.id IN ({})",
+                    ph
+                );
+                let mut sstmt = self.conn.prepare(&ssql)?;
+                let srows = sstmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok(Symbol {
+                        id: r.get(0)?,
+                        file_id: r.get(1)?,
+                        file_path: r.get(2)?,
+                        name: r.get(3)?,
+                        qualified_name: r.get(4)?,
+                        kind: SymbolKind::from_str(&r.get::<_, String>(5)?),
+                        start_line: r.get::<_, i64>(6)? as usize,
+                        end_line: r.get::<_, i64>(7)? as usize,
+                        signature: r.get(8)?,
+                        doc: r.get(9)?,
+                        exported: r.get::<_, i64>(10)? != 0,
+                        is_test: r.get::<_, i64>(11)? != 0,
+                    })
+                })?;
+                for sr in srows {
+                    let s = sr?;
+                    needed_fids.insert(s.file_id);
+                    symbols.push(s);
+                }
+            }
+        }
+
+        let mut files: Vec<FileRecord> = Vec::with_capacity(needed_fids.len());
+        let fid_vec: Vec<i64> = needed_fids.into_iter().collect();
+        for chunk in fid_vec.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let fsql = format!(
+                "SELECT id, path, language, hash, mtime, line_count, is_test
+                 FROM files
+                 WHERE id IN ({})",
+                ph
+            );
+            let mut fstmt = self.conn.prepare(&fsql)?;
+            let frows = fstmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok(FileRecord {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    language: Language::from_str(&r.get::<_, String>(2)?),
+                    hash: r.get(3)?,
+                    mtime: r.get(4)?,
+                    line_count: r.get::<_, i64>(5)? as usize,
+                    is_test: r.get::<_, i64>(6)? != 0,
+                })
+            })?;
+            for fr in frows {
+                files.push(fr?);
+            }
+        }
+
+        let graph = crate::graph::CodeGraph::build(files, symbols, edges);
+        Ok(Some((graph, cand_ids)))
+    }
+
     pub fn raw_imports(&self) -> Result<Vec<(i64, String, Option<String>, Option<String>, usize)>> {
         let mut stmt = self
             .conn
