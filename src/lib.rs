@@ -42,6 +42,85 @@ pub fn timings_enabled() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) static TIMINGS_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static PARSE_CPU_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WALK_CPU_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WRITER_WAIT_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn timings_active() -> bool {
+    TIMINGS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn reset_parse_timings() {
+    PARSE_CPU_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+    WALK_CPU_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+    WRITER_WAIT_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub struct StageTimer {
+    t0: Instant,
+    last: Instant,
+    enabled: bool,
+}
+
+impl StageTimer {
+    pub fn new() -> Self {
+        let enabled = timings_enabled();
+        TIMINGS_ACTIVE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+        let now = Instant::now();
+        Self {
+            t0: now,
+            last: now,
+            enabled,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        let now = Instant::now();
+        Self {
+            t0: now,
+            last: now,
+            enabled: false,
+        }
+    }
+
+    #[inline]
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn mark(&mut self, name: &str, extra: &[(&str, u128)]) {
+        if !self.enabled {
+            return;
+        }
+        let now = Instant::now();
+        let ms = now.duration_since(self.last).as_millis();
+        let total_ms = now.duration_since(self.t0).as_millis();
+        self.last = now;
+        if extra.is_empty() {
+            eprintln!(
+                "[ripgraph timings] stage={} ms={} total_ms={}",
+                name, ms, total_ms
+            );
+        } else {
+            let mut out = format!(
+                "[ripgraph timings] stage={} ms={} total_ms={}",
+                name, ms, total_ms
+            );
+            for (k, v) in extra {
+                use std::fmt::Write;
+                let _ = write!(&mut out, " {}={}", k, v);
+            }
+            eprintln!("{}", out);
+        }
+    }
+}
+
 fn dirty_files_fingerprint(repo_root: &Path, dirty: &[String]) -> String {
     let mut hasher = blake3::Hasher::new();
     for rel in dirty {
@@ -200,6 +279,8 @@ fn repo_display_name(repo_root: &Path) -> String {
 /// extracts git co-change history, resolves 3-layer edges, and writes to `.ripgraph/index.db`.
 pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<IndexStats> {
     let t0 = Instant::now();
+    let mut timer = StageTimer::new();
+    reset_parse_timings();
     let mut store = GraphStore::open(repo_root)?;
     if force {
         store.clear_all_data()?;
@@ -209,6 +290,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     } else {
         store.existing_file_hashes()?
     };
+    timer.mark("open", &[]);
 
     let repo_files = git::list_repo_files(repo_root)?;
     let files_removed = if force {
@@ -243,6 +325,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         })
         .cloned()
         .collect();
+    timer.mark("list_files", &[]);
 
     // Stream parsing + FTS tokenization across all CPU cores into ONE bulk SQLite transaction
     // via a bounded `sync_channel(512)` so parsing and DB writes overlap continuously while
@@ -273,7 +356,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                         }
                     });
                 });
-                let parsed_n = store.upsert_prepared_stream(is_bulk_empty, rx.iter())?;
+                let parsed_n = store.upsert_prepared_stream(is_bulk_empty, rx.iter(), &mut timer)?;
                 let cochanges = cochange_handle.and_then(|h| h.join().ok());
                 Ok((parsed_n, cochanges))
             })?
@@ -282,6 +365,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         };
         if defer_indexes {
             store.create_ingest_indexes()?;
+            timer.mark("ingest_indexes", &[]);
         }
 
         let cfg_fp = resolver::config_fingerprint(repo_root);
@@ -297,7 +381,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             let cochanges = precomputed_cochanges
                 .unwrap_or_else(|| git::extract_git_cochanges(repo_root, max_commits));
             cochange_count = cochanges.len();
-            resolver::resolve_and_store_all_edges(repo_root, &mut store, &cochanges)?;
+            resolver::resolve_and_store_all_edges(repo_root, &mut store, &cochanges, &mut timer)?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
             store.set_meta("config_fingerprint", &cfg_fp)?;
         } else if let Some(v) = store.get_meta("cochange_pairs")? {
@@ -318,6 +402,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     }
 
     let (files_total, symbols_total, edges_total) = store.counts()?;
+    timer.mark("meta", &[]);
 
     Ok(IndexStats {
         files_total,
@@ -339,6 +424,17 @@ fn sync_files_impl(
     repo_root: &Path,
     paths: &[String],
     known_cfg_unchanged: bool,
+) -> Result<IndexStats> {
+    let mut timer = StageTimer::new();
+    reset_parse_timings();
+    sync_files_with_timer(repo_root, paths, known_cfg_unchanged, &mut timer)
+}
+
+fn sync_files_with_timer(
+    repo_root: &Path,
+    paths: &[String],
+    known_cfg_unchanged: bool,
+    timer: &mut StageTimer,
 ) -> Result<IndexStats> {
     if paths.is_empty() {
         let t0 = Instant::now();
@@ -366,6 +462,7 @@ fn sync_files_impl(
                                         Some(s) => s == cur_dfp.as_str(),
                                         None => dirty.is_empty() && prev_dirty.is_empty(),
                                     };
+                                    timer.mark("git_status", &[]);
                                     if unchanged {
                                         let cochange_pairs = store
                                             .get_meta("cochange_pairs")
@@ -386,7 +483,12 @@ fn sync_files_impl(
                                     let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
                                     if !sync_targets.is_empty() {
                                         drop(store);
-                                        return sync_files_impl(repo_root, &sync_targets, true);
+                                        return sync_files_with_timer(
+                                            repo_root,
+                                            &sync_targets,
+                                            true,
+                                            timer,
+                                        );
                                     }
                                 }
                             }
@@ -397,6 +499,7 @@ fn sync_files_impl(
                             git::changed_files_between_commits(repo_root, &stored_head, &cur_head),
                             git::dirty_working_tree_status(repo_root),
                         ) {
+                            timer.mark("git_status", &[]);
                             if !any_commit_cfg && !any_config_dirty {
                                 let prev_dirty = load_prev_dirty_files(&store);
                                 let mut sync_targets = union_dirty_paths(&dirty, &prev_dirty);
@@ -424,7 +527,12 @@ fn sync_files_impl(
                                 }
                                 if sync_targets.len() <= 100 {
                                     drop(store);
-                                    return sync_files_impl(repo_root, &sync_targets, true);
+                                    return sync_files_with_timer(
+                                        repo_root,
+                                        &sync_targets,
+                                        true,
+                                        timer,
+                                    );
                                 }
                             }
                         }
@@ -546,6 +654,7 @@ fn sync_files_impl(
     if !parsed_vec.is_empty() {
         store.upsert_parsed_files(&parsed_vec)?;
     }
+    timer.mark("parse_upsert", &[("parsed", files_parsed as u128), ("removed", removed as u128)]);
 
     // Fast config check: if HEAD is unchanged and `git status` reports zero dirty config files
     // and none of `paths` is a config file, skip walking the entire repo tree for `config_fingerprint`!
@@ -569,6 +678,7 @@ fn sync_files_impl(
         let ch = stored_cfg_fp.as_deref() != Some(fp.as_str());
         (ch, Some(fp))
     };
+    timer.mark("git_status", &[]);
 
     let mut cochange_count: usize = store
         .get_meta("cochange_pairs")?
@@ -611,20 +721,26 @@ fn sync_files_impl(
                 }
             }
             affected_set.retain(|fid| !deleted_fid_set.contains(fid));
-            if timings_enabled() {
-                eprintln!(
-                    "[ripgraph timings] cmd=sync scoped={} affected_files={} changed_files={} delta_names={}",
-                    !affected_set.is_empty() && affected_set.len() <= 1500,
-                    affected_set.len(),
-                    new_fids.len(),
-                    delta_names.len(),
-                );
-            }
+            let will_scope = !affected_set.is_empty() && affected_set.len() <= 1500;
+            timer.mark(
+                "affected_set",
+                &[
+                    ("scoped", if will_scope { 1 } else { 0 }),
+                    ("affected_files", affected_set.len() as u128),
+                    ("changed_files", new_fids.len() as u128),
+                    ("delta_names", delta_names.len() as u128),
+                ],
+            );
 
-            if !affected_set.is_empty() && affected_set.len() <= 1500 {
+            if will_scope {
                 let mut affected_vec: Vec<i64> = affected_set.into_iter().collect();
                 affected_vec.sort_unstable();
-                resolver::resolve_and_store_scoped_edges(repo_root, &mut store, &affected_vec)?;
+                resolver::resolve_and_store_scoped_edges(
+                    repo_root,
+                    &mut store,
+                    &affected_vec,
+                    timer,
+                )?;
                 if !head_unchanged {
                     let cochanges = git::extract_git_cochanges(repo_root, 300);
                     cochange_count = cochanges.len();
@@ -642,7 +758,7 @@ fn sync_files_impl(
         if !did_scoped {
             let cochanges = git::extract_git_cochanges(repo_root, 300);
             cochange_count = cochanges.len();
-            resolver::resolve_and_store_all_edges(repo_root, &mut store, &cochanges)?;
+            resolver::resolve_and_store_all_edges(repo_root, &mut store, &cochanges, timer)?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
             if let Some(ref fp) = fresh_cfg_fp {
                 store.set_meta("config_fingerprint", fp)?;
@@ -664,6 +780,7 @@ fn sync_files_impl(
     }
 
     let (files_total, symbols_total, edges_total) = store.counts()?;
+    timer.mark("meta", &[]);
 
     Ok(IndexStats {
         files_total,

@@ -161,7 +161,16 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
                 v.insert(p)
             }
         };
-        Ok(parser.parse(&source, None))
+        let timed = crate::timings_active();
+        let t_parse = if timed { Some(std::time::Instant::now()) } else { None };
+        let parsed = parser.parse(&source, None);
+        if let Some(tp) = t_parse {
+            crate::PARSE_CPU_NS.fetch_add(
+                tp.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Ok(parsed)
     })?;
     let tree = match tree_opt {
         Some(t) => t,
@@ -197,7 +206,18 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         local_obj_return_idents: std::collections::HashMap::new(),
     };
 
+    let t_walk = if crate::timings_active() {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     walk_node(tree.root_node(), &mut ctx);
+    if let Some(tw) = t_walk {
+        crate::WALK_CPU_NS.fetch_add(
+            tw.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 
     // Promote `@nested ` closures that escape via their owner's `return` expression or
     // `Object.defineProperty`/`Object.defineProperties` to `@escaping ` so they remain reachable

@@ -535,7 +535,8 @@ impl GraphStore {
             .cloned()
             .map(prepare_parsed_file)
             .collect();
-        self.upsert_prepared_stream(false, prepared)?;
+        let mut no_timer = crate::StageTimer::disabled();
+        self.upsert_prepared_stream(false, prepared, &mut no_timer)?;
         Ok(())
     }
 
@@ -552,11 +553,13 @@ impl GraphStore {
         &mut self,
         is_bulk_empty: bool,
         prepared_iter: I,
+        timer: &mut crate::StageTimer,
     ) -> Result<usize>
     where
         I: IntoIterator<Item = PreparedParsedFile>,
     {
         let mut count = 0usize;
+        let timed = timer.enabled();
         let tx = self.conn.transaction()?;
         {
             let mut find_file_stmt = tx.prepare("SELECT id FROM files WHERE path = ?1")?;
@@ -606,7 +609,22 @@ impl GraphStore {
             let mut lit_stmt =
                 tx.prepare("INSERT INTO literals (file_id, value, line) VALUES (?1, ?2, ?3)")?;
 
-            for prep in prepared_iter {
+            let mut iter = prepared_iter.into_iter();
+            loop {
+                let next_item = if timed {
+                    let tw = std::time::Instant::now();
+                    let item = iter.next();
+                    crate::WRITER_WAIT_NS.fetch_add(
+                        tw.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    item
+                } else {
+                    iter.next()
+                };
+                let Some(prep) = next_item else {
+                    break;
+                };
                 count += 1;
                 let pf = &prep.parsed;
                 let file_id = if is_bulk_empty {
@@ -719,7 +737,25 @@ impl GraphStore {
                 }
             }
         }
+        if timed {
+            let parse_cpu_ms =
+                (crate::PARSE_CPU_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000) as u128;
+            let walk_cpu_ms =
+                (crate::WALK_CPU_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000) as u128;
+            let writer_wait_ms =
+                (crate::WRITER_WAIT_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000)
+                    as u128;
+            timer.mark(
+                "parse_write_stream",
+                &[
+                    ("parse_cpu_ms", parse_cpu_ms),
+                    ("walk_cpu_ms", walk_cpu_ms),
+                    ("writer_wait_ms", writer_wait_ms),
+                ],
+            );
+        }
         tx.commit()?;
+        timer.mark("ingest_commit", &[]);
         Ok(count)
     }
 
@@ -944,9 +980,14 @@ impl GraphStore {
 
     /// Stream edges directly into SQLite inside one transaction (optionally dropping/recreating
     /// all 5 secondary indexes on `edges` for bulk full-repo rebuilds).
-    pub fn with_bulk_edge_writer<F>(&mut self, drop_indexes: bool, f: F) -> Result<()>
+    pub fn with_bulk_edge_writer<F>(
+        &mut self,
+        drop_indexes: bool,
+        timer: &mut crate::StageTimer,
+        f: F,
+    ) -> Result<()>
     where
-        F: FnOnce(&mut EdgeBatchWriter<'_>) -> Result<()>,
+        F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
     {
         let tx = self.conn.transaction()?;
         if drop_indexes {
@@ -962,7 +1003,7 @@ impl GraphStore {
         }
         tx.execute("DELETE FROM edges", [])?;
         let mut writer = EdgeBatchWriter { tx };
-        f(&mut writer)?;
+        f(&mut writer, timer)?;
         if drop_indexes {
             writer.tx.execute_batch(
                 "
@@ -973,8 +1014,10 @@ impl GraphStore {
                 CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
                 ",
             )?;
+            timer.mark("edge_indexes", &[]);
         }
         writer.tx.commit()?;
+        timer.mark("edge_commit", &[]);
         Ok(())
     }
 
@@ -984,10 +1027,11 @@ impl GraphStore {
         &mut self,
         replace_src_fids: &[i64],
         clear_route_dst_fids: &[i64],
+        timer: &mut crate::StageTimer,
         f: F,
     ) -> Result<()>
     where
-        F: FnOnce(&mut EdgeBatchWriter<'_>) -> Result<()>,
+        F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
     {
         let tx = self.conn.transaction()?;
         for chunk in replace_src_fids.chunks(400) {
@@ -1013,8 +1057,9 @@ impl GraphStore {
             tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
         }
         let mut writer = EdgeBatchWriter { tx };
-        f(&mut writer)?;
+        f(&mut writer, timer)?;
         writer.tx.commit()?;
+        timer.mark("edge_commit", &[]);
         Ok(())
     }
 

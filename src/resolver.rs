@@ -2206,15 +2206,17 @@ pub fn resolve_and_store_all_edges(
     repo_root: &Path,
     store: &mut GraphStore,
     cochange_pairs: &[(String, String, f64)],
+    timer: &mut crate::StageTimer,
 ) -> Result<()> {
     let drop_indexes = store.file_count().unwrap_or(0) >= 200;
     let reader = store.open_readonly()?;
-    let res = store.with_bulk_edge_writer(drop_indexes, |writer| {
+    let res = store.with_bulk_edge_writer(drop_indexes, timer, |writer, timer| {
         resolve_and_store_edges_impl(
             repo_root,
             &reader,
             writer,
             ResolveScope::Full { cochange_pairs },
+            timer,
         )
     });
     drop(reader);
@@ -2227,17 +2229,19 @@ pub fn resolve_and_store_scoped_edges(
     repo_root: &Path,
     store: &mut GraphStore,
     target_fids: &[i64],
+    timer: &mut crate::StageTimer,
 ) -> Result<()> {
     if target_fids.is_empty() {
         return Ok(());
     }
     let reader = store.open_readonly()?;
-    let res = store.with_scoped_edge_writer(target_fids, target_fids, |writer| {
+    let res = store.with_scoped_edge_writer(target_fids, target_fids, timer, |writer, timer| {
         resolve_and_store_edges_impl(
             repo_root,
             &reader,
             writer,
             ResolveScope::Scoped { target_fids },
+            timer,
         )
     });
     drop(reader);
@@ -2249,6 +2253,7 @@ fn resolve_and_store_edges_impl(
     reader: &GraphStore,
     writer: &mut EdgeBatchWriter<'_>,
     scope: ResolveScope<'_>,
+    timer: &mut crate::StageTimer,
 ) -> Result<()> {
     let scoped_set: Option<HashSet<i64>> = match scope {
         ResolveScope::Full { .. } => None,
@@ -2261,6 +2266,7 @@ fn resolve_and_store_edges_impl(
     let (default_exports, member_bindings, module_bindings) = reader.raw_crossfile_bindings()?;
     let raw_field_types = reader.raw_field_types()?;
     let raw_supertypes = reader.raw_supertypes()?;
+    timer.mark("resolver_load", &[]);
 
     let known_class_names: HashSet<&str> = symbols
         .iter()
@@ -2325,6 +2331,7 @@ fn resolve_and_store_edges_impl(
         }
     }
     let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
+    timer.mark("resolver_configs", &[]);
 
     let mut file_by_id: HashMap<i64, &FileRecord> = HashMap::with_capacity(files.len());
     let mut path_to_id: HashMap<&str, i64> = HashMap::with_capacity(files.len());
@@ -2413,6 +2420,7 @@ fn resolve_and_store_edges_impl(
                 .push(s);
         }
     }
+    timer.mark("resolver_maps", &[]);
 
     // =========================================================================
     // LAYER 1: Parallel Imports & Transitive Barrel Re-Exports
@@ -2560,6 +2568,7 @@ fn resolve_and_store_edges_impl(
                 .or_insert((s.file_id, s.name.clone()));
         }
     }
+    timer.mark("layer1a", &[]);
 
     let mut imported_files: HashMap<i64, HashSet<i64>> = HashMap::new();
     let mut star_imported_files: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -3213,6 +3222,7 @@ fn resolve_and_store_edges_impl(
     // =========================================================================
     // LAYER 1B: Exact Lexical Inheritance / Trait Resolution
     // =========================================================================
+    timer.mark("layer1", &[]);
     let mut resolved_bases_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut resolved_subs_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     if let Some(ref sset) = scoped_set {
@@ -3583,6 +3593,7 @@ fn resolve_and_store_edges_impl(
     // =========================================================================
     // LAYER 2: Streamed Scoped Call Resolution (2,000-file slices in parallel -> SQLite)
     // =========================================================================
+    timer.mark("layer1b", &[]);
     let mut all_target_fids: Vec<i64> = match scope {
         ResolveScope::Full { .. } => files.iter().map(|f| f.id).collect(),
         ResolveScope::Scoped { target_fids } => target_fids.to_vec(),
@@ -3590,11 +3601,16 @@ fn resolve_and_store_edges_impl(
     all_target_fids.sort_unstable();
     all_target_fids.dedup();
     let is_full_mode = matches!(scope, ResolveScope::Full { .. });
+    let l2_timed = timer.enabled();
+    let mut l2_read_ns = 0u128;
+    let mut l2_resolve_ns = 0u128;
+    let mut l2_write_ns = 0u128;
 
     for fid_slice in all_target_fids.chunks(2000) {
         if fid_slice.is_empty() {
             continue;
         }
+        let t_read = if l2_timed { Some(std::time::Instant::now()) } else { None };
         let (slice_calls, slice_fn_bindings) = if is_full_mode {
             let min_fid = fid_slice[0];
             let max_fid = *fid_slice.last().unwrap();
@@ -3608,6 +3624,10 @@ fn resolve_and_store_edges_impl(
                 reader.raw_fn_bindings_for_files(fid_slice)?,
             )
         };
+        if let Some(tr) = t_read {
+            l2_read_ns += tr.elapsed().as_nanos();
+        }
+        let t_res = if l2_timed { Some(std::time::Instant::now()) } else { None };
         // Group calls by `file_id` so each parallel worker resolves and deduplicates whole files;
         // also include files that have `@nested` symbols even if they have zero raw calls so
         // guaranteed `nested_def` owner edges are always emitted.
@@ -6880,12 +6900,27 @@ fn resolve_and_store_edges_impl(
                 Some(dedup_resolved_edges(edges))
             })
             .collect();
+        if let Some(tr) = t_res {
+            l2_resolve_ns += tr.elapsed().as_nanos();
+        }
+        let t_wr = if l2_timed { Some(std::time::Instant::now()) } else { None };
         for file_edges in layer2_chunks {
             if !file_edges.is_empty() {
                 writer.write_edges(&file_edges)?;
             }
         }
+        if let Some(tw) = t_wr {
+            l2_write_ns += tw.elapsed().as_nanos();
+        }
     }
+    timer.mark(
+        "layer2",
+        &[
+            ("read_ms", l2_read_ns / 1_000_000),
+            ("resolve_ms", l2_resolve_ns / 1_000_000),
+            ("write_ms", l2_write_ns / 1_000_000),
+        ],
+    );
 
     // =========================================================================
     // LAYER 3B: Shared API Routes / Event String Literals (Dynamic Coupling)
@@ -7045,6 +7080,7 @@ fn resolve_and_store_edges_impl(
             }
         }
     }
+    timer.mark("layer3", &[]);
 
     let _ = file_stem_path;
     Ok(())
