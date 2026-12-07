@@ -204,15 +204,39 @@ fn path_mtime_ns_and_size(path: &Path) -> Option<(i64, i64)> {
     Some((mtime_ns, meta.len() as i64))
 }
 
-fn dir_mtime_ns(path: &Path) -> Option<i64> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_dir() {
-        return None;
+#[inline]
+fn hash_entry_name(name: &str) -> u64 {
+    // 64-bit FNV-1a with avalanche mix so XOR across directory entries is order-independent
+    // and collides with probability ~2^-64.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
     }
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64)
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+    h ^= h >> 33;
+    h
+}
+
+fn dir_entries_hash(abs_dir: &Path) -> Option<i64> {
+    let rd = fs::read_dir(abs_dir).ok()?;
+    let mut xor_acc: u64 = 0;
+    let mut count: u64 = 0;
+    for entry_res in rd.flatten() {
+        let Ok(name) = entry_res.file_name().into_string() else {
+            continue;
+        };
+        if git::SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        xor_acc ^= hash_entry_name(&name);
+        count += 1;
+    }
+    let combined = xor_acc ^ count.wrapping_mul(0x9e3779b97f4a7c15);
+    Some((combined as i64) | 1) // guarantee non-zero sentinel
 }
 
 fn save_config_file_stats(store: &GraphStore, cfg_files: &[(PathBuf, String)]) {
@@ -243,10 +267,8 @@ fn refresh_dir_stats_for_paths(store: &mut GraphStore, repo_root: &Path, rel_pat
         } else {
             repo_root.join(&d)
         };
-        if let Some(m) = dir_mtime_ns(&abs) {
-            if m > 0 {
-                updates.push((d, m));
-            }
+        if let Some(h) = dir_entries_hash(&abs) {
+            updates.push((d, h));
         }
     }
     let _ = store.upsert_dir_stats(&updates);
@@ -263,8 +285,10 @@ enum StatCacheCheck {
 }
 
 /// Parallel `rayon` stat-cache check for Phase 5.3 auto-sync (used when HEAD is unchanged):
-/// verifies all indexed files `(mtime_ns, size)`, tracked config files, and tracked `dir_stats`
-/// without spawning `git status` (~25-40 ms on 15k files vs ~115 ms for `git status`).
+/// runs ONE `fs::read_dir` per tracked directory so every file's `(mtime_ns, size)` comes straight
+/// from the directory scan (zero per-file `stat` syscalls on Windows `WIN32_FIND_DATAW`) AND
+/// order-independent `dir_entries_hash` catches creates/deletes/renames/new-subdirs reliably
+/// across NTFS/APFS/ext4 without relying on lazy parent dir mtime propagation.
 fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
     let Ok(file_stats) = store.file_stat_cache() else {
         return StatCacheCheck::Fallback;
@@ -291,44 +315,124 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
         }
     }
 
-    let (dirty_files_res, dirty_dirs_res): (Vec<(String, bool)>, Vec<(String, Option<i64>)>) =
-        rayon::join(
-            || {
-                file_stats
-                    .par_iter()
-                    .filter_map(|(rel, old_m, old_sz)| {
-                        if *old_m <= 0 {
-                            return Some((rel.clone(), true));
-                        }
-                        match path_mtime_ns_and_size(&repo_root.join(rel)) {
-                            Some((cur_m, cur_sz)) if cur_m == *old_m && cur_sz == *old_sz => None,
-                            _ => Some((rel.clone(), false)),
-                        }
-                    })
-                    .collect()
-            },
-            || {
-                dir_stats
-                    .par_iter()
-                    .filter_map(|(rel, old_m)| {
-                        let abs = if rel.is_empty() {
-                            repo_root.to_path_buf()
-                        } else {
-                            repo_root.join(rel)
-                        };
-                        match dir_mtime_ns(&abs) {
-                            Some(cur_m) if cur_m == *old_m => None,
-                            other => Some((rel.clone(), other)),
-                        }
-                    })
-                    .collect()
-            },
-        );
-
-    if dirty_files_res.iter().any(|(_, need_fb)| *need_fb) {
-        return StatCacheCheck::Fallback;
+    let mut files_by_dir: HashMap<&str, Vec<(&str, i64, i64)>> =
+        HashMap::with_capacity(dir_stats.len());
+    let mut known_dirs: HashSet<&str> = HashSet::with_capacity(dir_stats.len());
+    for (d, _) in &dir_stats {
+        known_dirs.insert(d.as_str());
     }
-    let mut dirty_files: Vec<String> = dirty_files_res.into_iter().map(|(p, _)| p).collect();
+    for (rel, old_m, old_sz) in &file_stats {
+        if *old_m <= 0 {
+            return StatCacheCheck::Fallback;
+        }
+        let (dir_rel, fname) = match rel.rsplit_once('/') {
+            Some((d, f)) => (d, f),
+            None => ("", rel.as_str()),
+        };
+        if !known_dirs.contains(dir_rel) {
+            return StatCacheCheck::Fallback;
+        }
+        files_by_dir
+            .entry(dir_rel)
+            .or_default()
+            .push((fname, *old_m, *old_sz));
+    }
+
+    let scan_results: Vec<(Vec<String>, Option<(String, Option<i64>)>)> = dir_stats
+        .par_iter()
+        .filter_map(|(dir_rel, old_dir_hash)| {
+            let exp_files = files_by_dir.get(dir_rel.as_str());
+            let abs_dir = if dir_rel.is_empty() {
+                repo_root.to_path_buf()
+            } else {
+                repo_root.join(dir_rel)
+            };
+            let rd = match fs::read_dir(&abs_dir) {
+                Ok(rd) => rd,
+                Err(_) => {
+                    let mut df = Vec::new();
+                    if let Some(ef) = exp_files {
+                        for (fname, _, _) in ef {
+                            df.push(if dir_rel.is_empty() {
+                                (*fname).to_string()
+                            } else {
+                                format!("{}/{}", dir_rel, fname)
+                            });
+                        }
+                    }
+                    return Some((df, Some((dir_rel.clone(), None))));
+                }
+            };
+
+            let mut xor_acc: u64 = 0;
+            let mut count: u64 = 0;
+            let want_files = exp_files.is_some();
+            let mut seen_files: HashMap<String, (i64, i64)> =
+                HashMap::with_capacity(exp_files.map(|v| v.len()).unwrap_or(0));
+
+            for entry_res in rd.flatten() {
+                let Ok(name) = entry_res.file_name().into_string() else {
+                    continue;
+                };
+                if git::SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                xor_acc ^= hash_entry_name(&name);
+                count += 1;
+                if want_files {
+                    if let Ok(meta) = entry_res.metadata() {
+                        if !meta.is_dir() {
+                            let mtime_ns = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos() as i64)
+                                .unwrap_or(0);
+                            seen_files.insert(name, (mtime_ns, meta.len() as i64));
+                        }
+                    }
+                }
+            }
+
+            let cur_dir_hash = ((xor_acc ^ count.wrapping_mul(0x9e3779b97f4a7c15)) as i64) | 1;
+            let dir_diff = if cur_dir_hash != *old_dir_hash {
+                Some((dir_rel.clone(), Some(cur_dir_hash)))
+            } else {
+                None
+            };
+
+            let mut d_files: Vec<String> = Vec::new();
+            if let Some(ef) = exp_files {
+                for (fname, old_m, old_sz) in ef {
+                    match seen_files.get(*fname) {
+                        Some(&(cm, csz)) if cm == *old_m && csz == *old_sz => {}
+                        _ => {
+                            d_files.push(if dir_rel.is_empty() {
+                                (*fname).to_string()
+                            } else {
+                                format!("{}/{}", dir_rel, fname)
+                            });
+                        }
+                    }
+                }
+            }
+
+            if d_files.is_empty() && dir_diff.is_none() {
+                None
+            } else {
+                Some((d_files, dir_diff))
+            }
+        })
+        .collect();
+
+    let mut dirty_files: Vec<String> = Vec::new();
+    let mut dirty_dirs_res: Vec<(String, Option<i64>)> = Vec::new();
+    for (df, dd) in scan_results {
+        dirty_files.extend(df);
+        if let Some(d) = dd {
+            dirty_dirs_res.push(d);
+        }
+    }
 
     if dirty_files.is_empty() && dirty_dirs_res.is_empty() {
         return StatCacheCheck::Clean;
@@ -617,7 +721,18 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             save_dirty_tree_state(&store, repo_root, &dirty);
         }
     }
-    let _ = store.replace_dir_stats(&repo_dirs);
+    let dir_hashes: Vec<(String, i64)> = repo_dirs
+        .par_iter()
+        .filter_map(|(rel, _)| {
+            let abs = if rel.is_empty() {
+                repo_root.to_path_buf()
+            } else {
+                repo_root.join(rel)
+            };
+            dir_entries_hash(&abs).map(|h| (rel.clone(), h))
+        })
+        .collect();
+    let _ = store.replace_dir_stats(&dir_hashes);
     save_config_file_stats(&store, &cfg_scan.files);
 
     let (files_total, symbols_total, edges_total) = store.counts()?;
@@ -4251,10 +4366,30 @@ pub fn run_find(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let items = if let Some((graph, cand_ids)) = store.load_find_subgraph(filter, 20_000)? {
-        graph.find_symbols_filtered_in(filter, Some(&cand_ids))
+    let has_selective_filter = filter
+        .name_contains
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || filter
+            .path_prefix
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        || (filter.kind.is_some() && filter.exported_only);
+    let items = if has_selective_filter {
+        if let Some((graph, cand_ids)) = store.load_find_subgraph(filter, 20_000)? {
+            graph.find_symbols_filtered_in(filter, Some(&cand_ids))
+        } else {
+            let files = store.all_files()?;
+            let symbols = store.all_symbols_lite(&files, true)?;
+            let edges = store.all_edges()?;
+            let graph = CodeGraph::build(files, symbols, edges);
+            graph.find_symbols_filtered(filter)
+        }
     } else {
-        let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+        let files = store.all_files()?;
+        let symbols = store.all_symbols_lite(&files, true)?;
+        let edges = store.all_edges()?;
+        let graph = CodeGraph::build(files, symbols, edges);
         graph.find_symbols_filtered(filter)
     };
 
