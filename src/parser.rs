@@ -90,47 +90,90 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         return Ok(None);
     }
 
-    let bytes = fs::read(abs_path)?;
-    // Skip very large generated/minified files (>1.5 MB)
-    if bytes.len() > 1_500_000 {
+    let mut file = fs::File::open(abs_path)?;
+    let meta = file.metadata()?;
+    // Skip very large generated/minified files (>1.5 MB) before reading
+    if meta.len() > 1_500_000 {
         return Ok(None);
     }
-    let source = String::from_utf8_lossy(&bytes).into_owned();
-    let hash = blake3::hash(source.as_bytes()).to_hex().to_string();
-    let mtime = fs::metadata(abs_path)
-        .and_then(|m| m.modified())
+    let mtime = meta
+        .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let line_count = source.lines().count().max(1);
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime)
+}
+
+pub fn parse_file_with_bytes(
+    repo_root: &Path,
+    abs_path: &Path,
+    rel_path: &str,
+    bytes: Vec<u8>,
+    mtime: i64,
+) -> Result<Option<ParsedFile>> {
+    let ext = abs_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let language = Language::from_extension(ext);
+    if language == Language::Unknown || bytes.len() > 1_500_000 {
+        return Ok(None);
+    }
+    parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime)
+}
+
+fn parse_file_from_bytes(
+    repo_root: &Path,
+    language: Language,
+    rel_path: &str,
+    bytes: Vec<u8>,
+    mtime: i64,
+) -> Result<Option<ParsedFile>> {
+    if bytes.len() > 1_500_000 {
+        return Ok(None);
+    }
+    let source = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    let hash = blake3::hash(source.as_bytes()).to_hex().to_string();
     let is_test = detect_is_test(rel_path);
 
     let _ = repo_root; // kept for future per-repo config hooks
 
     match language {
         Language::Markdown => {
+            let line_count = source.lines().count().max(1);
             return Ok(Some(parse_markdown(
                 rel_path, &source, hash, mtime, line_count, is_test,
             )));
         }
         Language::PowerShell => {
+            let line_count = source.lines().count().max(1);
             return Ok(Some(parse_powershell(
                 rel_path, &source, hash, mtime, line_count, is_test,
             )));
         }
         Language::Shell => {
+            let line_count = source.lines().count().max(1);
             return Ok(Some(parse_shell(
                 rel_path, &source, hash, mtime, line_count, is_test,
             )));
         }
         Language::Sql => {
+            let line_count = source.lines().count().max(1);
             return Ok(Some(parse_sql(
                 rel_path, &source, hash, mtime, line_count, is_test,
             )));
         }
         _ => {}
     }
+
+    let lines: Vec<&str> = source.lines().collect();
+    let line_count = lines.len().max(1);
 
     let tree_opt = TS_PARSER_POOL.with(|pool_cell| -> Result<Option<tree_sitter::Tree>> {
         let mut pool = pool_cell.borrow_mut();
@@ -179,7 +222,7 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
 
     let mut ctx = ExtractCtx {
         source: &source,
-        lines: source.lines().collect(),
+        lines,
         language,
         file_is_test: is_test,
         in_test_depth: 0,
@@ -191,6 +234,7 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         imports: Vec::new(),
         calls: Vec::new(),
         local_bindings: Vec::new(),
+        local_binding_index: std::collections::HashMap::new(),
         field_types: Vec::new(),
         literals: Vec::new(),
         scope_stack: Vec::new(),
@@ -204,6 +248,8 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         nested_spans: Vec::new(),
         returned_idents: std::collections::HashSet::new(),
         local_obj_return_idents: std::collections::HashMap::new(),
+        ts_method_last_idx: std::collections::HashMap::new(),
+        ts_class_body_methods: std::cell::RefCell::new(std::collections::HashMap::new()),
         ancestors: Vec::with_capacity(64),
     };
 
@@ -1010,6 +1056,7 @@ struct ExtractCtx<'a, 't> {
     imports: Vec<ParsedImport>,
     calls: Vec<ParsedCall>,
     local_bindings: Vec<(String, String, String)>,
+    local_binding_index: std::collections::HashMap<String, std::collections::HashMap<String, usize>>,
     field_types: Vec<(String, String, String)>,
     literals: Vec<(String, usize)>,
     scope_stack: Vec<String>,
@@ -1023,6 +1070,8 @@ struct ExtractCtx<'a, 't> {
     nested_spans: Vec<NestedSpan>,
     returned_idents: std::collections::HashSet<(String, String)>,
     local_obj_return_idents: std::collections::HashMap<(String, String), Vec<String>>,
+    ts_method_last_idx: std::collections::HashMap<String, usize>,
+    ts_class_body_methods: std::cell::RefCell<std::collections::HashMap<usize, std::collections::HashSet<String>>>,
     ancestors: Vec<(Node<'t>, usize)>,
 }
 
@@ -1099,32 +1148,36 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             .unwrap_or_else(|| "<module>".to_string())
     }
 
+    #[inline]
+    fn push_local_binding(&mut self, scope: String, var: String, ty: String) {
+        let idx = self.local_bindings.len();
+        self.local_binding_index
+            .entry(scope.clone())
+            .or_default()
+            .insert(var.clone(), idx);
+        self.local_bindings.push((scope, var, ty));
+    }
+
     fn bind_local(&mut self, var: &str, ty: String) {
         if is_ident(var) && !ty.is_empty() {
-            self.local_bindings
-                .push((self.current_caller(), var.to_string(), ty));
+            let scope = self.current_caller();
+            self.push_local_binding(scope, var.to_string(), ty);
         }
     }
 
     fn lookup_local_type(&self, var: &str) -> Option<String> {
-        let cur = self.current_caller();
-        if let Some((_, _, ty)) = self
-            .local_bindings
-            .iter()
-            .rev()
-            .find(|(scope, v, _)| scope == &cur && v == var)
-        {
-            return Some(ty.clone());
+        let cur = self
+            .active_fn_stack
+            .last()
+            .map(|s| s.as_str())
+            .unwrap_or("<module>");
+        if let Some(&idx) = self.local_binding_index.get(cur).and_then(|m| m.get(var)) {
+            return Some(self.local_bindings[idx].2.clone());
         }
-        let mut parent = cur.as_str();
+        let mut parent = cur;
         while let Some((p, _)) = parent.rsplit_once("::") {
-            if let Some((_, _, ty)) = self
-                .local_bindings
-                .iter()
-                .rev()
-                .find(|(scope, v, _)| scope == p && v == var)
-            {
-                return Some(ty.clone());
+            if let Some(&idx) = self.local_binding_index.get(p).and_then(|m| m.get(var)) {
+                return Some(self.local_bindings[idx].2.clone());
             }
             parent = p;
         }
@@ -1718,15 +1771,12 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         }
         // Fold consecutive/multiple bodyless TS overload signatures (`abstract resolve(...)` x5
         // or overloaded interface methods) into a single symbol spanning all overload lines.
+        let is_ts_method = sym.kind == SymbolKind::Method
+            && matches!(ctx.language, Language::TypeScript | Language::Tsx);
         let folded_ts_overload = !is_callable
-            && sym.kind == SymbolKind::Method
-            && matches!(ctx.language, Language::TypeScript | Language::Tsx)
-            && if let Some(prev) = ctx
-                .symbols
-                .iter_mut()
-                .rev()
-                .find(|p| p.qualified_name == sym.qualified_name && p.kind == SymbolKind::Method)
-            {
+            && is_ts_method
+            && if let Some(&prev_idx) = ctx.ts_method_last_idx.get(&sym.qualified_name) {
+                let prev = &mut ctx.symbols[prev_idx];
                 prev.end_line = prev.end_line.max(sym.end_line);
                 true
             } else {
@@ -1734,6 +1784,10 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             };
         if !folded_ts_overload {
             let sym_idx = ctx.symbols.len();
+            if is_ts_method {
+                ctx.ts_method_last_idx
+                    .insert(sym.qualified_name.clone(), sym_idx);
+            }
             ctx.symbols.push(sym);
             if is_nested_sym {
                 nested_span_idx = Some(ctx.nested_spans.len());
@@ -2103,14 +2157,24 @@ fn extract_symbol<'a, 't>(
                         match parent.kind() {
                             "interface_body" => {}
                             "class_body" => {
-                                let mut c = parent.walk();
-                                let has_impl_body = parent.children(&mut c).any(|sib| {
-                                    sib.kind() == "method_definition"
-                                        && sib
-                                            .child_by_field_name("name")
-                                            .map(|n| ctx.text(n).trim() == name)
-                                            .unwrap_or(false)
-                                });
+                                let has_impl_body = {
+                                    let mut map = ctx.ts_class_body_methods.borrow_mut();
+                                    let methods = map.entry(parent.id()).or_insert_with(|| {
+                                        let mut set = std::collections::HashSet::new();
+                                        let cc = parent.child_count();
+                                        for i in 0..cc {
+                                            if let Some(sib) = parent.child(i) {
+                                                if sib.kind() == "method_definition" {
+                                                    if let Some(n) = sib.child_by_field_name("name") {
+                                                        set.insert(ctx.text(n).trim().to_string());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        set
+                                    });
+                                    methods.contains(name)
+                                };
                                 if has_impl_body {
                                     return None;
                                 }
@@ -4093,6 +4157,22 @@ fn extract_go_rhs_hint(val: Node, ctx: &ExtractCtx) -> Option<String> {
 
 fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     if ctx.scope_stack.is_empty() {
+        return;
+    }
+    let relevant = matches!(
+        (ctx.language, kind),
+        (Language::Rust | Language::Go, "field_declaration")
+            | (
+                Language::TypeScript | Language::Tsx | Language::JavaScript,
+                "public_field_definition"
+                    | "property_signature"
+                    | "assignment_expression"
+                    | "required_parameter"
+                    | "optional_parameter"
+            )
+            | (Language::Python, "assignment")
+    );
+    if !relevant {
         return;
     }
     let owner = ctx.scope_stack.last().cloned().unwrap_or_default();
@@ -6883,6 +6963,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         imports: Vec::new(),
         calls: Vec::new(),
         local_bindings: Vec::new(),
+        local_binding_index: std::collections::HashMap::new(),
         field_types: Vec::new(),
         literals: Vec::new(),
         scope_stack: ctx.scope_stack.clone(),
@@ -6896,6 +6977,8 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         nested_spans: Vec::new(),
         returned_idents: std::collections::HashSet::new(),
         local_obj_return_idents: std::collections::HashMap::new(),
+        ts_method_last_idx: std::collections::HashMap::new(),
+        ts_class_body_methods: std::cell::RefCell::new(std::collections::HashMap::new()),
         ancestors: Vec::with_capacity(64),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);
@@ -6906,7 +6989,9 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
     ctx.symbols.extend(sub_ctx.symbols);
     ctx.imports.extend(sub_ctx.imports);
     ctx.calls.extend(sub_ctx.calls);
-    ctx.local_bindings.extend(sub_ctx.local_bindings);
+    for (scope, var, ty) in sub_ctx.local_bindings {
+        ctx.push_local_binding(scope, var, ty);
+    }
     ctx.field_types.extend(sub_ctx.field_types);
     ctx.literals.extend(sub_ctx.literals);
     true

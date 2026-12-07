@@ -303,30 +303,33 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         store.remove_missing_files(&keep_paths)?
     };
 
-    let to_parse: Vec<(PathBuf, String)> = repo_files
+    let to_parse: Vec<(PathBuf, String, Option<(Vec<u8>, i64)>)> = repo_files
         .iter()
-        .filter(|(abs, rel)| {
+        .filter_map(|(abs, rel)| {
             if force {
-                return true;
+                return Some((abs.clone(), rel.clone(), None));
             }
             match existing.get(rel) {
-                None => true,
+                None => Some((abs.clone(), rel.clone(), None)),
                 Some((_, old_hash, old_mtime)) => {
                     let cur_mtime = file_mtime(abs);
                     if cur_mtime == *old_mtime {
-                        return false;
+                        return None;
                     }
                     match fs::read(abs) {
                         Ok(bytes) => {
                             let h = blake3::hash(&bytes).to_hex().to_string();
-                            h != *old_hash
+                            if h != *old_hash {
+                                Some((abs.clone(), rel.clone(), Some((bytes, cur_mtime))))
+                            } else {
+                                None
+                            }
                         }
-                        Err(_) => true,
+                        Err(_) => Some((abs.clone(), rel.clone(), None)),
                     }
                 }
             }
         })
-        .cloned()
         .collect();
     timer.mark("list_files", &[]);
 
@@ -353,8 +356,14 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                     None
                 };
                 s.spawn(move || {
-                    to_parse.par_iter().for_each_with(tx, |tx, (abs, rel)| {
-                        if let Ok(Some(pf)) = parser::parse_file(repo_root, abs, rel) {
+                    to_parse.into_par_iter().for_each_with(tx, |tx, (abs, rel, preloaded)| {
+                        let parsed = match preloaded {
+                            Some((bytes, mtime)) => {
+                                parser::parse_file_with_bytes(repo_root, &abs, &rel, bytes, mtime)
+                            }
+                            None => parser::parse_file(repo_root, &abs, &rel),
+                        };
+                        if let Ok(Some(pf)) = parsed {
                             let prep = store::prepare_parsed_file(pf);
                             let _ = tx.send(prep);
                         }
