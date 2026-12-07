@@ -1811,6 +1811,7 @@ fn resolve_module_to_file(
     tsconfig: &TsConfigPaths,
     rust_crates: &HashMap<String, String>,
     py_roots: &[String],
+    all_path_segments: &HashSet<&str>,
 ) -> Option<i64> {
     let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
     if raw.is_empty() {
@@ -2067,23 +2068,21 @@ fn resolve_module_to_file(
                 };
                 return try_match_file(&joined, path_to_id);
             }
-            let as_path = raw.replace('.', "/");
             let first_seg = raw.split('.').next().unwrap_or(raw);
+            if !all_path_segments.contains(first_seg) {
+                return None;
+            }
+            let as_path = raw.replace('.', "/");
             let is_stdlib = is_python_stdlib_top_module(first_seg);
 
-            // Helper: try nearest-first Python service roots (`py_roots` sorted by longest common
-            // directory prefix with `src_file.path`, then enclosing ancestor dirs + `src_dir`).
+            // Helper: try nearest-first Python service roots (`py_roots` is pre-sorted by descending
+            // length so matching ancestor roots are already visited longest/nearest first!).
             let try_py_path = |mod_path: &str| -> Option<i64> {
                 // 1. Configured `py_roots` that are ancestors of `src_file.path` (nearest service root first!)
-                let mut anc_roots: Vec<&String> = py_roots
-                    .iter()
-                    .filter(|r| {
-                        src_file.path.starts_with(r.as_str())
-                            && src_file.path.as_bytes().get(r.len()) == Some(&b'/')
-                    })
-                    .collect();
-                anc_roots.sort_by(|a, b| b.len().cmp(&a.len()));
-                for root in anc_roots {
+                for root in py_roots.iter().filter(|r| {
+                    src_file.path.starts_with(r.as_str())
+                        && src_file.path.as_bytes().get(r.len()) == Some(&b'/')
+                }) {
                     if let Some(id) = try_match_file(&format!("{}/{}", root, mod_path), path_to_id)
                     {
                         return Some(id);
@@ -2422,6 +2421,7 @@ fn resolve_and_store_edges_impl(
             }
         }
     }
+    py_roots.sort_by(|a, b| b.len().cmp(&a.len()));
     let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
     timer.mark("resolver_configs", &[]);
 
@@ -2429,14 +2429,21 @@ fn resolve_and_store_edges_impl(
     let mut path_to_id: HashMap<&str, i64> = HashMap::with_capacity(files.len());
     let mut stem_to_ids: HashMap<&str, Vec<i64>> = HashMap::new();
     let mut go_pkg_files_by_dir: HashMap<&str, Vec<i64>> = HashMap::new();
+    let mut all_path_segments: HashSet<&str> = HashSet::with_capacity(files.len() * 2);
     for f in &files {
         file_by_id.insert(f.id, f);
         path_to_id.insert(f.path.as_str(), f.id);
+        for seg in f.path.split('/') {
+            if !seg.is_empty() {
+                all_path_segments.insert(seg);
+            }
+        }
         let stem = Path::new(&f.path)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if !stem.is_empty() {
+            all_path_segments.insert(stem);
             stem_to_ids.entry(stem).or_default().push(f.id);
         }
         if f.language == Language::Go && !f.is_test {
@@ -2517,6 +2524,120 @@ fn resolve_and_store_edges_impl(
     // =========================================================================
     // LAYER 1: Parallel Imports & Transitive Barrel Re-Exports
     // =========================================================================
+    // Pre-pass: memoize unique `(lang_bucket, scope_key, raw_module)` and Python submodule keys in
+    // parallel so Pass 1a and Layer 1 main share O(1) lookups instead of re-resolving identical imports.
+    fn lang_bucket_and_scope(src_file: &FileRecord) -> (u8, &str) {
+        match src_file.language {
+            Language::TypeScript | Language::Tsx | Language::JavaScript => {
+                (0, parent_dir(&src_file.path))
+            }
+            Language::Python => (1, parent_dir(&src_file.path)),
+            Language::Rust => (2, src_file.path.as_str()),
+            Language::Go => (3, ""),
+            Language::Java => (4, ""),
+            Language::CSharp => (5, ""),
+            _ => (6, parent_dir(&src_file.path)),
+        }
+    }
+    let (mod_resolve_cache, py_sub_resolve_cache) = {
+        let mut mod_keys: HashMap<(u8, &str, &str), &FileRecord> = HashMap::new();
+        let mut py_sub_keys: HashMap<(&str, &str, &str), &FileRecord> = HashMap::new();
+        for (file_id, raw_module_orig, imported_name, _, _) in &raw_imports {
+            let Some(&src_file) = file_by_id.get(file_id) else {
+                continue;
+            };
+            let raw_module = raw_module_orig
+                .strip_prefix("@type_only:")
+                .or_else(|| raw_module_orig.strip_prefix("@lazy:"))
+                .unwrap_or(raw_module_orig.as_str());
+            let (lb, sc) = lang_bucket_and_scope(src_file);
+            mod_keys.entry((lb, sc, raw_module)).or_insert(src_file);
+            if src_file.language == Language::Python {
+                if let Some(iname) = imported_name.as_deref() {
+                    if !iname.is_empty()
+                        && iname != "*"
+                        && !iname.starts_with("__reexport__")
+                        && all_path_segments.contains(iname)
+                    {
+                        py_sub_keys
+                            .entry((parent_dir(&src_file.path), raw_module, iname))
+                            .or_insert(src_file);
+                    }
+                }
+            }
+        }
+        let mod_vec: Vec<((u8, &str, &str), &FileRecord)> = mod_keys.into_iter().collect();
+        let mod_cache: HashMap<(u8, &str, &str), Option<i64>> = mod_vec
+            .par_iter()
+            .map(|&(k, src_file)| {
+                let res = resolve_module_to_file(
+                    src_file,
+                    k.2,
+                    &path_to_id,
+                    &stem_to_ids,
+                    &tsconfig,
+                    rust_crates,
+                    &py_roots,
+                    &all_path_segments,
+                );
+                (k, res)
+            })
+            .collect();
+        let py_sub_vec: Vec<((&str, &str, &str), &FileRecord)> = py_sub_keys.into_iter().collect();
+        let py_sub_cache: HashMap<(&str, &str, &str), Option<i64>> = py_sub_vec
+            .par_iter()
+            .map(|&(k, src_file)| {
+                let res = resolve_py_submodule(
+                    src_file,
+                    k.1,
+                    k.2,
+                    &path_to_id,
+                    &py_roots,
+                    &all_path_segments,
+                );
+                (k, res)
+            })
+            .collect();
+        (mod_cache, py_sub_cache)
+    };
+    let resolve_mod_cached = |src_file: &FileRecord, raw_module: &str| -> Option<i64> {
+        let (lb, sc) = lang_bucket_and_scope(src_file);
+        if let Some(&res) = mod_resolve_cache.get(&(lb, sc, raw_module)) {
+            if res != Some(src_file.id) {
+                return res;
+            }
+        }
+        resolve_module_to_file(
+            src_file,
+            raw_module,
+            &path_to_id,
+            &stem_to_ids,
+            &tsconfig,
+            rust_crates,
+            &py_roots,
+            &all_path_segments,
+        )
+    };
+    let resolve_py_sub_cached =
+        |src_file: &FileRecord, raw_module: &str, iname: &str| -> Option<i64> {
+            if !all_path_segments.contains(iname) {
+                return None;
+            }
+            if let Some(&res) =
+                py_sub_resolve_cache.get(&(parent_dir(&src_file.path), raw_module, iname))
+            {
+                return res;
+            }
+            resolve_py_submodule(
+                src_file,
+                raw_module,
+                iname,
+                &path_to_id,
+                &py_roots,
+                &all_path_segments,
+            )
+        };
+
     // Pass 1a: Collect barrel re-export graph in parallel across chunks of `raw_imports`
     let barrel_chunks: Vec<(
         Vec<(i64, i64)>,
@@ -2542,15 +2663,7 @@ fn resolve_and_store_edges_impl(
                     continue;
                 };
                 if src_file.language == Language::Rust && iname == "__rust_mod__" {
-                    if let Some(mod_fid) = resolve_module_to_file(
-                        src_file,
-                        raw_module,
-                        &path_to_id,
-                        &stem_to_ids,
-                        &tsconfig,
-                        &rust_crates,
-                        &py_roots,
-                    ) {
+                    if let Some(mod_fid) = resolve_mod_cached(src_file, raw_module) {
                         if mod_fid != *file_id {
                             let key = alias.as_deref().unwrap_or(raw_module);
                             rust_reexp.push(((*file_id, key.to_string()), mod_fid));
@@ -2585,28 +2698,10 @@ fn resolve_and_store_edges_impl(
                     }
                 }
                 let dst_file_id = if (is_py_init || is_py_module_reexport) && iname != "*" {
-                    resolve_py_submodule(src_file, raw_module, iname, &path_to_id, &py_roots)
-                        .or_else(|| {
-                            resolve_module_to_file(
-                                src_file,
-                                raw_module,
-                                &path_to_id,
-                                &stem_to_ids,
-                                &tsconfig,
-                                &rust_crates,
-                                &py_roots,
-                            )
-                        })
+                    resolve_py_sub_cached(src_file, raw_module, iname)
+                        .or_else(|| resolve_mod_cached(src_file, raw_module))
                 } else {
-                    resolve_module_to_file(
-                        src_file,
-                        raw_module,
-                        &path_to_id,
-                        &stem_to_ids,
-                        &tsconfig,
-                        &rust_crates,
-                        &py_roots,
-                    )
+                    resolve_mod_cached(src_file, raw_module)
                 };
                 let Some(dst_file_id) = dst_file_id else {
                     continue;
@@ -2724,6 +2819,8 @@ fn resolve_and_store_edges_impl(
         }
     }
     let imports_work: Vec<(i64, Vec<usize>)> = imports_by_file.into_iter().collect();
+    let imports_work_len = imports_work.len() as u128;
+    let member_binding_fids_len = member_binding_fids.len() as u128;
 
     struct FileLayer1Out {
         fid: i64,
@@ -2839,9 +2936,7 @@ fn resolve_and_store_edges_impl(
                     imported_name
                         .as_deref()
                         .filter(|s| *s != "*")
-                        .and_then(|iname| {
-                            resolve_py_submodule(src_file, raw_module, iname, &path_to_id, &py_roots)
-                        })
+                        .and_then(|iname| resolve_py_sub_cached(src_file, raw_module, iname))
                 } else if src_file.language == Language::Rust && !is_reexport && !is_rust_mod_decl {
                     imported_name
                         .as_deref()
@@ -2856,15 +2951,7 @@ fn resolve_and_store_edges_impl(
                             let joined = format!("{}::{}", raw_module.trim_end_matches("::"), iname);
                             resolve_rust_exact_submodule(src_file, &joined, &path_to_id, &rust_crates)
                                 .or_else(|| {
-                                    let parent_fid = resolve_module_to_file(
-                                        src_file,
-                                        raw_module,
-                                        &path_to_id,
-                                        &stem_to_ids,
-                                        &tsconfig,
-                                        &rust_crates,
-                                        &py_roots,
-                                    )?;
+                                    let parent_fid = resolve_mod_cached(src_file, raw_module)?;
                                     let mut visited = HashSet::new();
                                     let mut queue = std::collections::VecDeque::new();
                                     visited.insert(parent_fid);
@@ -2909,15 +2996,7 @@ fn resolve_and_store_edges_impl(
                 };
 
                 let Some(dst_file_id) = submod_fid.or_else(|| {
-                    resolve_module_to_file(
-                        src_file,
-                        raw_module,
-                        &path_to_id,
-                        &stem_to_ids,
-                        &tsconfig,
-                        &rust_crates,
-                        &py_roots,
-                    )
+                    resolve_mod_cached(src_file, raw_module)
                 }) else {
                     if src_file.language == Language::Rust && !is_reexport {
                         let first_seg = raw_module
@@ -3281,6 +3360,10 @@ fn resolve_and_store_edges_impl(
     }
     // Free Layer 1 raw import buffers before Layer 2!
     drop(imports_work);
+    drop(resolve_mod_cached);
+    drop(resolve_py_sub_cached);
+    drop(mod_resolve_cache);
+    drop(py_sub_resolve_cache);
     drop(raw_imports);
     drop(default_exports);
 
@@ -3314,7 +3397,13 @@ fn resolve_and_store_edges_impl(
     // =========================================================================
     // LAYER 1B: Exact Lexical Inheritance / Trait Resolution
     // =========================================================================
-    timer.mark("layer1", &[]);
+    timer.mark(
+        "layer1",
+        &[
+            ("imports_work", imports_work_len),
+            ("member_binding_fids", member_binding_fids_len),
+        ],
+    );
     let mut resolved_bases_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut resolved_subs_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     if let Some(ref sset) = scoped_set {
@@ -5143,6 +5232,7 @@ fn resolve_and_store_edges_impl(
                             &tsconfig,
                             &rust_crates,
                             &py_roots,
+                            &all_path_segments,
                         )
                     };
                     if let Some(dst_fid) = inline_dst_fid {
@@ -7473,9 +7563,14 @@ fn resolve_py_submodule(
     imported_name: &str,
     path_to_id: &HashMap<&str, i64>,
     py_roots: &[String],
+    all_path_segments: &HashSet<&str>,
 ) -> Option<i64> {
     let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
-    if raw.is_empty() || imported_name.is_empty() || imported_name == "*" {
+    if raw.is_empty()
+        || imported_name.is_empty()
+        || imported_name == "*"
+        || !all_path_segments.contains(imported_name)
+    {
         return None;
     }
     let src_dir = parent_dir(&src_file.path);
@@ -7494,17 +7589,16 @@ fn resolve_py_submodule(
         };
         return try_match_file(&joined, path_to_id);
     }
+    let first_seg = raw.split('.').next().unwrap_or(raw);
+    if !all_path_segments.contains(first_seg) {
+        return None;
+    }
     let base = format!("{}/{}", raw.replace('.', "/"), imported_name);
-    // Nearest enclosing py_roots first
-    let mut anc_roots: Vec<&String> = py_roots
-        .iter()
-        .filter(|r| {
-            src_file.path.starts_with(r.as_str())
-                && src_file.path.as_bytes().get(r.len()) == Some(&b'/')
-        })
-        .collect();
-    anc_roots.sort_by(|a, b| b.len().cmp(&a.len()));
-    for root in anc_roots {
+    // Nearest enclosing py_roots first (`py_roots` is pre-sorted by descending length!)
+    for root in py_roots.iter().filter(|r| {
+        src_file.path.starts_with(r.as_str())
+            && src_file.path.as_bytes().get(r.len()) == Some(&b'/')
+    }) {
         if let Some(id) = try_match_file(&format!("{}/{}", root, base), path_to_id) {
             return Some(id);
         }
