@@ -43,6 +43,60 @@ fn clef_url() -> String {
     env::var("RIPGRAPH_CLEF_URL").unwrap_or_else(|_| "http://127.0.0.1:8082".to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProbeEntry {
+    url: String,
+    ok: bool,
+    checked_at: u64,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ProbeCache {
+    laya: Option<ProbeEntry>,
+    clef: Option<ProbeEntry>,
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn probe_cache_path() -> std::path::PathBuf {
+    crate::laya::ripgraph_home_dir().join("classifier_probe.json")
+}
+
+fn load_probe_cache() -> ProbeCache {
+    fs::read_to_string(probe_cache_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_probe_cache(cache: &ProbeCache) {
+    let path = probe_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string(cache) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn cached_probe_result(entry: Option<&ProbeEntry>, url: &str, now: u64) -> Option<bool> {
+    let e = entry?;
+    if e.url != url {
+        return None;
+    }
+    let ttl = if e.ok { 600 } else { 60 };
+    if now.saturating_sub(e.checked_at) <= ttl {
+        Some(e.ok)
+    } else {
+        None
+    }
+}
+
 fn is_healthy(base_url: &str) -> bool {
     let url = format!("{}/health", base_url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
@@ -60,7 +114,22 @@ pub fn detect_classifier(preferred: ClassifierBackend) -> Option<ActiveClassifie
         ClassifierBackend::None => None,
         ClassifierBackend::Laya => {
             let url = laya_url();
-            if is_healthy(&url) {
+            let now = now_unix_secs();
+            let mut cache = load_probe_cache();
+            let ok = match cached_probe_result(cache.laya.as_ref(), &url, now) {
+                Some(v) => v,
+                None => {
+                    let v = is_healthy(&url);
+                    cache.laya = Some(ProbeEntry {
+                        url: url.clone(),
+                        ok: v,
+                        checked_at: now,
+                    });
+                    save_probe_cache(&cache);
+                    v
+                }
+            };
+            if ok {
                 Some(ActiveClassifier {
                     name: "laya",
                     model_id: "laya",
@@ -72,7 +141,22 @@ pub fn detect_classifier(preferred: ClassifierBackend) -> Option<ActiveClassifie
         }
         ClassifierBackend::Clef => {
             let url = clef_url();
-            if is_healthy(&url) {
+            let now = now_unix_secs();
+            let mut cache = load_probe_cache();
+            let ok = match cached_probe_result(cache.clef.as_ref(), &url, now) {
+                Some(v) => v,
+                None => {
+                    let v = is_healthy(&url);
+                    cache.clef = Some(ProbeEntry {
+                        url: url.clone(),
+                        ok: v,
+                        checked_at: now,
+                    });
+                    save_probe_cache(&cache);
+                    v
+                }
+            };
+            if ok {
                 Some(ActiveClassifier {
                     name: "clef-flash",
                     model_id: "clef-flash",
@@ -84,15 +168,76 @@ pub fn detect_classifier(preferred: ClassifierBackend) -> Option<ActiveClassifie
         }
         ClassifierBackend::Auto => {
             let laya = laya_url();
-            if is_healthy(&laya) {
+            let clef = clef_url();
+            let now = now_unix_secs();
+            let mut cache = load_probe_cache();
+            let laya_cached = cached_probe_result(cache.laya.as_ref(), &laya, now);
+            let clef_cached = cached_probe_result(cache.clef.as_ref(), &clef, now);
+
+            if laya_cached == Some(true) {
                 return Some(ActiveClassifier {
                     name: "laya",
                     model_id: "laya",
                     base_url: laya,
                 });
             }
-            let clef = clef_url();
-            if is_healthy(&clef) {
+
+            let mut dirty = false;
+            let (laya_ok, clef_ok) = match (laya_cached, clef_cached) {
+                (None, None) => {
+                    dirty = true;
+                    let l_url = laya.clone();
+                    let c_url = clef.clone();
+                    let t_l = thread::spawn(move || is_healthy(&l_url));
+                    let t_c = thread::spawn(move || is_healthy(&c_url));
+                    let l_ok = t_l.join().unwrap_or(false);
+                    let c_ok = t_c.join().unwrap_or(false);
+                    cache.laya = Some(ProbeEntry {
+                        url: laya.clone(),
+                        ok: l_ok,
+                        checked_at: now,
+                    });
+                    cache.clef = Some(ProbeEntry {
+                        url: clef.clone(),
+                        ok: c_ok,
+                        checked_at: now,
+                    });
+                    (l_ok, c_ok)
+                }
+                (None, Some(c_ok)) => {
+                    dirty = true;
+                    let l_ok = is_healthy(&laya);
+                    cache.laya = Some(ProbeEntry {
+                        url: laya.clone(),
+                        ok: l_ok,
+                        checked_at: now,
+                    });
+                    (l_ok, c_ok)
+                }
+                (Some(l_ok), None) => {
+                    dirty = true;
+                    let c_ok = is_healthy(&clef);
+                    cache.clef = Some(ProbeEntry {
+                        url: clef.clone(),
+                        ok: c_ok,
+                        checked_at: now,
+                    });
+                    (l_ok, c_ok)
+                }
+                (Some(l_ok), Some(c_ok)) => (l_ok, c_ok),
+            };
+            if dirty {
+                save_probe_cache(&cache);
+            }
+
+            if laya_ok {
+                return Some(ActiveClassifier {
+                    name: "laya",
+                    model_id: "laya",
+                    base_url: laya,
+                });
+            }
+            if clef_ok {
                 return Some(ActiveClassifier {
                     name: "clef-flash",
                     model_id: "clef-flash",

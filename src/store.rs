@@ -362,6 +362,11 @@ impl GraphStore {
     }
 
     fn init_schema(&self) -> Result<()> {
+        if let Ok(Some(ver)) = self.get_meta("schema_version") {
+            if ver == SCHEMA_VERSION {
+                return Ok(());
+            }
+        }
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
@@ -369,10 +374,9 @@ impl GraphStore {
         let cur_ver = self.get_meta("schema_version")?;
         if cur_ver.as_deref() != Some(SCHEMA_VERSION) {
             self.drop_data_tables()?;
+            self.create_data_tables()?;
+            self.set_meta("schema_version", SCHEMA_VERSION)?;
         }
-
-        self.create_data_tables()?;
-        self.set_meta("schema_version", SCHEMA_VERSION)?;
         Ok(())
     }
 
