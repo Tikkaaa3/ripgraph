@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "39";
+const SCHEMA_VERSION: &str = "40";
 
 pub const SYM_FLAG_TYPE_CHECKING: u8 = 1 << 0;
 pub const SYM_FLAG_PROPERTY: u8 = 1 << 1;
@@ -116,6 +116,10 @@ pub struct PreparedParsedFile {
     pub path_tokens: String,
     pub file_content_tokens: String,
     pub sym_tokens: Vec<(String, String, String)>,
+    pub call_blob: Vec<u8>,
+    pub n_calls: usize,
+    pub call_names: Vec<String>,
+    pub py_prop_sets: Vec<(String, String)>,
 }
 
 pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
@@ -136,11 +140,31 @@ pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
             }
         })
         .collect();
+    let n_calls = pf.calls.len();
+    let call_blob = crate::callblob::encode(&pf.calls);
+    let mut name_set: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(pf.calls.len().min(256));
+    let mut py_prop_sets: Vec<(String, String)> = Vec::new();
+    for c in &pf.calls {
+        name_set.insert(c.callee_name.as_str());
+        if matches!(
+            c.receiver.as_deref(),
+            Some("@prop_set:self") | Some("@prop_set:cls") | Some("@prop_set:this")
+        ) {
+            py_prop_sets.push((c.caller_qualified_name.clone(), c.callee_name.clone()));
+        }
+    }
+    let mut call_names: Vec<String> = name_set.into_iter().map(|s| s.to_string()).collect();
+    call_names.sort_unstable();
     PreparedParsedFile {
         parsed: pf,
         path_tokens,
         file_content_tokens,
         sym_tokens,
+        call_blob,
+        n_calls,
+        call_names,
+        py_prop_sets,
     }
 }
 
@@ -293,6 +317,9 @@ impl GraphStore {
             DROP TABLE IF EXISTS literals;
             DROP TABLE IF EXISTS field_types;
             DROP TABLE IF EXISTS bindings;
+            DROP TABLE IF EXISTS py_prop_sets;
+            DROP TABLE IF EXISTS call_names;
+            DROP TABLE IF EXISTS file_calls;
             DROP TABLE IF EXISTS calls_raw;
             DROP TABLE IF EXISTS imports;
             DROP TABLE IF EXISTS symbols_fts;
@@ -325,6 +352,9 @@ impl GraphStore {
             DROP INDEX IF EXISTS idx_symbols_qname;
             DROP INDEX IF EXISTS idx_symbols_qname_nocase;
             DROP INDEX IF EXISTS idx_imports_file;
+            DROP INDEX IF EXISTS idx_call_names_name;
+            DROP INDEX IF EXISTS idx_call_names_file;
+            DROP INDEX IF EXISTS idx_py_prop_sets_file;
             DROP INDEX IF EXISTS idx_calls_callee;
             DROP INDEX IF EXISTS idx_calls_file;
             DROP INDEX IF EXISTS idx_bindings_file_scope;
@@ -348,8 +378,9 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(qualified_name);
             CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
-            CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls_raw(callee_name);
-            CREATE INDEX IF NOT EXISTS idx_calls_file ON calls_raw(file_id);
+            CREATE INDEX IF NOT EXISTS idx_call_names_name ON call_names(callee_name);
+            CREATE INDEX IF NOT EXISTS idx_call_names_file ON call_names(file_id);
+            CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
             CREATE INDEX IF NOT EXISTS idx_bindings_file_scope ON bindings(file_id, scope_qname);
             CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
             CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
@@ -416,13 +447,21 @@ impl GraphStore {
                 line INTEGER NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS calls_raw (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+            CREATE TABLE IF NOT EXISTS file_calls (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                n_calls INTEGER NOT NULL,
+                blob BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS call_names (
+                file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                callee_name TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS py_prop_sets (
                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
                 caller_qname TEXT NOT NULL,
-                receiver TEXT,
-                callee_name TEXT NOT NULL,
-                line INTEGER NOT NULL
+                callee_name TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS bindings (
@@ -474,8 +513,9 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(qualified_name);
             CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
-            CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls_raw(callee_name);
-            CREATE INDEX IF NOT EXISTS idx_calls_file ON calls_raw(file_id);
+            CREATE INDEX IF NOT EXISTS idx_call_names_name ON call_names(callee_name);
+            CREATE INDEX IF NOT EXISTS idx_call_names_file ON call_names(file_id);
+            CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
             CREATE INDEX IF NOT EXISTS idx_bindings_file_scope ON bindings(file_id, scope_qname);
             CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
             CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
@@ -573,7 +613,8 @@ impl GraphStore {
     }
 
     pub fn upsert_prepared_files(&mut self, prepared_files: &[PreparedParsedFile]) -> Result<()> {
-        self.upsert_prepared_refs(false, prepared_files.iter())?;
+        let mut no_timer = crate::StageTimer::disabled();
+        self.upsert_prepared_impl(false, prepared_files.iter(), &mut no_timer)?;
         Ok(())
     }
 
@@ -590,6 +631,19 @@ impl GraphStore {
     where
         I: IntoIterator<Item = PreparedParsedFile>,
     {
+        self.upsert_prepared_impl(is_bulk_empty, prepared_iter, timer)
+    }
+
+    fn upsert_prepared_impl<I, B>(
+        &mut self,
+        is_bulk_empty: bool,
+        prepared_iter: I,
+        timer: &mut crate::StageTimer,
+    ) -> Result<usize>
+    where
+        I: IntoIterator<Item = B>,
+        B: std::borrow::Borrow<PreparedParsedFile>,
+    {
         let mut count = 0usize;
         let timed = timer.enabled();
         let fk_guard = FkOffGuard::new(&mut self.conn, is_bulk_empty)?;
@@ -602,7 +656,9 @@ impl GraphStore {
             let mut del_file_fts_stmt = tx.prepare("DELETE FROM files_fts WHERE rowid = ?1")?;
             let mut del_syms_stmt = tx.prepare("DELETE FROM symbols WHERE file_id = ?1")?;
             let mut del_imps_stmt = tx.prepare("DELETE FROM imports WHERE file_id = ?1")?;
-            let mut del_calls_stmt = tx.prepare("DELETE FROM calls_raw WHERE file_id = ?1")?;
+            let mut del_file_calls_stmt = tx.prepare("DELETE FROM file_calls WHERE file_id = ?1")?;
+            let mut del_call_names_stmt = tx.prepare("DELETE FROM call_names WHERE file_id = ?1")?;
+            let mut del_py_props_stmt = tx.prepare("DELETE FROM py_prop_sets WHERE file_id = ?1")?;
             let mut del_binds_stmt = tx.prepare("DELETE FROM bindings WHERE file_id = ?1")?;
             let mut del_ft_stmt = tx.prepare("DELETE FROM field_types WHERE file_id = ?1")?;
             let mut del_lit_stmt = tx.prepare("DELETE FROM literals WHERE file_id = ?1")?;
@@ -630,8 +686,13 @@ impl GraphStore {
             let mut imp_stmt = tx.prepare(
                 "INSERT INTO imports (file_id, raw_module, imported_name, alias, line) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            let mut call_stmt = tx.prepare(
-                "INSERT INTO calls_raw (file_id, caller_qname, receiver, callee_name, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+            let mut file_calls_stmt = tx.prepare(
+                "INSERT INTO file_calls (file_id, n_calls, blob) VALUES (?1, ?2, ?3)",
+            )?;
+            let mut call_names_stmt =
+                tx.prepare("INSERT INTO call_names (file_id, callee_name) VALUES (?1, ?2)")?;
+            let mut py_props_stmt = tx.prepare(
+                "INSERT INTO py_prop_sets (file_id, caller_qname, callee_name) VALUES (?1, ?2, ?3)",
             )?;
             let mut bind_stmt = tx.prepare(
                 "INSERT INTO bindings (file_id, scope_qname, var_name, type_hint) VALUES (?1, ?2, ?3, ?4)",
@@ -655,9 +716,10 @@ impl GraphStore {
                 } else {
                     iter.next()
                 };
-                let Some(prep) = next_item else {
+                let Some(item) = next_item else {
                     break;
                 };
+                let prep = item.borrow();
                 count += 1;
                 let pf = &prep.parsed;
                 let file_id = if is_bulk_empty {
@@ -679,7 +741,9 @@ impl GraphStore {
                         del_file_fts_stmt.execute(params![id])?;
                         del_syms_stmt.execute(params![id])?;
                         del_imps_stmt.execute(params![id])?;
-                        del_calls_stmt.execute(params![id])?;
+                        del_file_calls_stmt.execute(params![id])?;
+                        del_call_names_stmt.execute(params![id])?;
+                        del_py_props_stmt.execute(params![id])?;
                         del_binds_stmt.execute(params![id])?;
                         del_ft_stmt.execute(params![id])?;
                         del_lit_stmt.execute(params![id])?;
@@ -750,14 +814,18 @@ impl GraphStore {
                         imp.line as i64
                     ])?;
                 }
-                for c in &pf.calls {
-                    call_stmt.execute(params![
+                if prep.n_calls > 0 {
+                    file_calls_stmt.execute(params![
                         file_id,
-                        c.caller_qualified_name,
-                        c.receiver,
-                        c.callee_name,
-                        c.line as i64
+                        prep.n_calls as i64,
+                        prep.call_blob.as_slice()
                     ])?;
+                    for cn in &prep.call_names {
+                        call_names_stmt.execute(params![file_id, cn])?;
+                    }
+                    for (cq, cn) in &prep.py_prop_sets {
+                        py_props_stmt.execute(params![file_id, cq, cn])?;
+                    }
                 }
                 for (scope, k, v) in &pf.local_bindings {
                     bind_stmt.execute(params![file_id, scope, k, v])?;
@@ -768,6 +836,9 @@ impl GraphStore {
                 for (val, line) in &pf.literals {
                     lit_stmt.execute(params![file_id, val, *line as i64])?;
                 }
+            }
+            if !is_bulk_empty && count > 0 {
+                tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
             }
         }
         if timed {
@@ -789,177 +860,6 @@ impl GraphStore {
         }
         tx.commit()?;
         timer.mark("ingest_commit", &[]);
-        Ok(count)
-    }
-
-    fn upsert_prepared_refs<'a, I>(&mut self, is_bulk_empty: bool, iter: I) -> Result<usize>
-    where
-        I: IntoIterator<Item = &'a PreparedParsedFile>,
-    {
-        let mut count = 0usize;
-        let tx = self.conn.transaction()?;
-        {
-            let mut find_file_stmt = tx.prepare("SELECT id FROM files WHERE path = ?1")?;
-            let mut del_sym_fts_stmt = tx.prepare(
-                "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?1)",
-            )?;
-            let mut del_file_fts_stmt = tx.prepare("DELETE FROM files_fts WHERE rowid = ?1")?;
-            let mut del_syms_stmt = tx.prepare("DELETE FROM symbols WHERE file_id = ?1")?;
-            let mut del_imps_stmt = tx.prepare("DELETE FROM imports WHERE file_id = ?1")?;
-            let mut del_calls_stmt = tx.prepare("DELETE FROM calls_raw WHERE file_id = ?1")?;
-            let mut del_binds_stmt = tx.prepare("DELETE FROM bindings WHERE file_id = ?1")?;
-            let mut del_ft_stmt = tx.prepare("DELETE FROM field_types WHERE file_id = ?1")?;
-            let mut del_lit_stmt = tx.prepare("DELETE FROM literals WHERE file_id = ?1")?;
-            let mut del_sup_stmt = tx.prepare("DELETE FROM supertypes WHERE file_id = ?1")?;
-            let mut upd_file_stmt = tx.prepare(
-                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, line_count = ?5, is_test = ?6 WHERE id = ?1",
-            )?;
-            let mut ins_file_stmt = tx.prepare(
-                "INSERT INTO files (path, language, hash, mtime, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            let mut file_fts_stmt = tx.prepare(
-                "INSERT INTO files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
-            )?;
-            let mut sym_stmt = tx.prepare(
-                "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?;
-            let mut fts_stmt = tx.prepare(
-                "INSERT INTO symbols_fts (rowid, name_text, path_text, sig_text, doc_text, body_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            let mut sup_stmt = tx.prepare(
-                "INSERT INTO supertypes (file_id, symbol_qname, supertype_name) VALUES (?1, ?2, ?3)",
-            )?;
-            let mut imp_stmt = tx.prepare(
-                "INSERT INTO imports (file_id, raw_module, imported_name, alias, line) VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            let mut call_stmt = tx.prepare(
-                "INSERT INTO calls_raw (file_id, caller_qname, receiver, callee_name, line) VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            let mut bind_stmt = tx.prepare(
-                "INSERT INTO bindings (file_id, scope_qname, var_name, type_hint) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            let mut ft_stmt = tx.prepare(
-                "INSERT INTO field_types (file_id, owner_type, field_name, field_type) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            let mut lit_stmt =
-                tx.prepare("INSERT INTO literals (file_id, value, line) VALUES (?1, ?2, ?3)")?;
-
-            for prep in iter {
-                count += 1;
-                let pf = &prep.parsed;
-                let file_id = if is_bulk_empty {
-                    ins_file_stmt.execute(params![
-                        pf.rel_path,
-                        pf.language.as_str(),
-                        pf.hash,
-                        pf.mtime,
-                        pf.line_count as i64,
-                        if pf.is_test { 1 } else { 0 }
-                    ])?;
-                    tx.last_insert_rowid()
-                } else {
-                    let old_id: Option<i64> = find_file_stmt
-                        .query_row(params![pf.rel_path], |r| r.get(0))
-                        .optional()?;
-                    if let Some(id) = old_id {
-                        del_sym_fts_stmt.execute(params![id])?;
-                        del_file_fts_stmt.execute(params![id])?;
-                        del_syms_stmt.execute(params![id])?;
-                        del_imps_stmt.execute(params![id])?;
-                        del_calls_stmt.execute(params![id])?;
-                        del_binds_stmt.execute(params![id])?;
-                        del_ft_stmt.execute(params![id])?;
-                        del_lit_stmt.execute(params![id])?;
-                        del_sup_stmt.execute(params![id])?;
-                        upd_file_stmt.execute(params![
-                            id,
-                            pf.language.as_str(),
-                            pf.hash,
-                            pf.mtime,
-                            pf.line_count as i64,
-                            if pf.is_test { 1 } else { 0 }
-                        ])?;
-                        id
-                    } else {
-                        ins_file_stmt.execute(params![
-                            pf.rel_path,
-                            pf.language.as_str(),
-                            pf.hash,
-                            pf.mtime,
-                            pf.line_count as i64,
-                            if pf.is_test { 1 } else { 0 }
-                        ])?;
-                        tx.last_insert_rowid()
-                    }
-                };
-
-                file_fts_stmt.execute(params![
-                    file_id,
-                    &prep.path_tokens,
-                    &prep.file_content_tokens
-                ])?;
-                for (s, (name_tokens, sig_tokens, body_tokens)) in
-                    pf.symbols.iter().zip(prep.sym_tokens.iter())
-                {
-                    sym_stmt.execute(params![
-                        file_id,
-                        s.name,
-                        s.qualified_name,
-                        s.kind.as_str(),
-                        s.start_line as i64,
-                        s.end_line as i64,
-                        s.signature,
-                        s.doc,
-                        if s.exported { 1 } else { 0 },
-                        if s.is_test { 1 } else { 0 }
-                    ])?;
-                    let sym_id = tx.last_insert_rowid();
-                    if !crate::model::is_nested_sig(&s.signature) {
-                        fts_stmt.execute(params![
-                            sym_id,
-                            name_tokens,
-                            &prep.path_tokens,
-                            sig_tokens,
-                            &s.doc,
-                            body_tokens
-                        ])?;
-                    }
-                    for sup in &s.supertypes {
-                        sup_stmt.execute(params![file_id, s.qualified_name, sup])?;
-                    }
-                }
-                for imp in &pf.imports {
-                    imp_stmt.execute(params![
-                        file_id,
-                        imp.raw_module,
-                        imp.imported_name,
-                        imp.alias,
-                        imp.line as i64
-                    ])?;
-                }
-                for c in &pf.calls {
-                    call_stmt.execute(params![
-                        file_id,
-                        c.caller_qualified_name,
-                        c.receiver,
-                        c.callee_name,
-                        c.line as i64
-                    ])?;
-                }
-                for (scope, k, v) in &pf.local_bindings {
-                    bind_stmt.execute(params![file_id, scope, k, v])?;
-                }
-                for (owner, fname, fty) in &pf.field_types {
-                    ft_stmt.execute(params![file_id, owner, fname, fty])?;
-                }
-                for (val, line) in &pf.literals {
-                    lit_stmt.execute(params![file_id, val, *line as i64])?;
-                }
-            }
-        }
-        tx.commit()?;
         Ok(count)
     }
 
@@ -1262,13 +1162,11 @@ impl GraphStore {
         Ok((default_exports, member_bindings, module_bindings))
     }
 
-    /// Load ONLY `@prop_set:self/cls/this` rows from `calls_raw` for `py_plain_attr_names`
-    /// without materializing all 2M `calls_raw` rows into RAM.
+    /// Load ONLY `@prop_set:self/cls/this` rows from `py_prop_sets` in insertion order.
     pub fn raw_py_plain_prop_set_calls(&self) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT caller_qname, callee_name FROM calls_raw
-             WHERE receiver IN ('@prop_set:self', '@prop_set:cls', '@prop_set:this')",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT caller_qname, callee_name FROM py_prop_sets ORDER BY rowid")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1277,29 +1175,21 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Stream `calls_raw` for a contiguous `file_id` range (`idx_calls_file`).
+    /// Stream decoded calls for a contiguous `file_id` range from `file_calls` blobs.
     pub fn raw_calls_for_file_id_range(
         &self,
         min_fid: i64,
         max_fid: i64,
     ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT file_id, caller_qname, receiver, callee_name, line
-             FROM calls_raw
-             WHERE file_id BETWEEN ?1 AND ?2",
+            "SELECT file_id, blob FROM file_calls WHERE file_id BETWEEN ?1 AND ?2 ORDER BY file_id",
         )?;
-        let rows = stmt.query_map(params![min_fid, max_fid], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)? as usize,
-            ))
-        })?;
+        let mut rows = stmt.query(params![min_fid, max_fid])?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        while let Some(r) = rows.next()? {
+            let fid: i64 = r.get(0)?;
+            let blob = r.get_ref(1)?.as_blob()?;
+            crate::callblob::decode(blob, fid, &mut out)?;
         }
         Ok(out)
     }
@@ -1543,7 +1433,7 @@ impl GraphStore {
         for chunk in names.chunks(300) {
             let ph = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT DISTINCT file_id FROM calls_raw WHERE callee_name IN ({})",
+                "SELECT DISTINCT file_id FROM call_names WHERE callee_name IN ({})",
                 ph
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -1874,72 +1764,75 @@ impl GraphStore {
     pub fn raw_calls(&self) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT file_id, caller_qname, receiver, callee_name, line FROM calls_raw")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)? as usize,
-            ))
-        })?;
+            .prepare("SELECT file_id, blob FROM file_calls ORDER BY file_id")?;
+        let mut rows = stmt.query([])?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        while let Some(r) = rows.next()? {
+            let fid: i64 = r.get(0)?;
+            let blob = r.get_ref(1)?.as_blob()?;
+            crate::callblob::decode(blob, fid, &mut out)?;
         }
         Ok(out)
     }
 
-    /// Indexed `calls_raw` lookup by exact `callee_name` (uses `idx_calls_callee`) so `impact`
-    /// never loads 1M+ unrelated raw call rows on large monorepos.
+    /// Indexed `call_names` + `file_calls` lookup by exact `callee_name` (uses `idx_call_names_name`)
+    /// so `impact` never loads unrelated call blobs on large monorepos.
     pub fn raw_calls_for_callees(
         &self,
         callee_names: &[&str],
     ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT file_id, caller_qname, receiver, callee_name, line FROM calls_raw WHERE callee_name = ?1",
+        let mut name_stmt = self.conn.prepare_cached(
+            "SELECT file_id FROM call_names WHERE callee_name = ?1 ORDER BY file_id",
         )?;
-        for name in callee_names {
-            let rows = stmt.query_map(params![name], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)? as usize,
-                ))
-            })?;
-            for r in rows {
-                out.push(r?);
+        let mut blob_stmt = self
+            .conn
+            .prepare_cached("SELECT blob FROM file_calls WHERE file_id = ?1")?;
+        let mut blob_cache: HashMap<i64, Vec<u8>> = HashMap::new();
+        for &name in callee_names {
+            let fids: Vec<i64> = {
+                let rows = name_stmt.query_map(params![name], |r| r.get::<_, i64>(0))?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            };
+            for fid in fids {
+                if !blob_cache.contains_key(&fid) {
+                    if let Some(blob) = blob_stmt
+                        .query_row(params![fid], |r| r.get::<_, Vec<u8>>(0))
+                        .optional()?
+                    {
+                        blob_cache.insert(fid, blob);
+                    } else {
+                        blob_cache.insert(fid, Vec::new());
+                    }
+                }
+                if let Some(blob) = blob_cache.get(&fid) {
+                    if !blob.is_empty() {
+                        crate::callblob::decode_matching_callee(blob, fid, name, &mut out)?;
+                    }
+                }
             }
         }
         Ok(out)
     }
 
-    /// Indexed `calls_raw` lookup by `file_id` (uses `idx_calls_file`) for Python `__call__`
-    /// callable-alias diagnostics without loading the full `calls_raw` table.
+    /// Indexed `file_calls` lookup by `file_id` (PRIMARY KEY) in input order.
     pub fn raw_calls_for_files(
         &self,
         file_ids: &[i64],
     ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
         let mut out = Vec::new();
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT file_id, caller_qname, receiver, callee_name, line FROM calls_raw WHERE file_id = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT blob FROM file_calls WHERE file_id = ?1")?;
         for &fid in file_ids {
-            let rows = stmt.query_map(params![fid], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)? as usize,
-                ))
-            })?;
-            for r in rows {
-                out.push(r?);
+            let mut rows = stmt.query(params![fid])?;
+            if let Some(r) = rows.next()? {
+                let blob = r.get_ref(0)?.as_blob()?;
+                crate::callblob::decode(blob, fid, &mut out)?;
             }
         }
         Ok(out)

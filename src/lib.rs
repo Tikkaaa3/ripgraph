@@ -1,3 +1,4 @@
+pub mod callblob;
 pub mod git;
 pub mod graph;
 pub mod laya;
