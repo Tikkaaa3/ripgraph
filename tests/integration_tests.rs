@@ -12522,3 +12522,72 @@ fn fts_symbol_ties_at_limit_are_chosen_by_path() {
     let want: Vec<String> = (0..50).map(|i| format!("src/m{i:02}/w.ts")).collect();
     assert_eq!(got, want);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Local-binding precision (destructured / catch / for-of / parameter locals, recursion, ES-module
+// visibility, honest impact coverage).
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn prec_destructuring_pattern_locals_are_recorded() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "app/uses.ts",
+        "import { useCrud } from './useCrud';\n\
+const { loadConfig, k: renamedTop } = (globalThis as any).cfg;\n\
+const { cjsFn } = require('./cjs');\n\
+export function f({ newId, a: { deep } }: any, [first]: any[], ...rest: any[]) {\n\
+  const { mutate: deleteItem, setInputs, ...others } = useCrud();\n\
+  const [title, setTitle] = useState('');\n\
+  for (const { itemValue } of rest) itemValue();\n\
+  try { } catch (onErrorCb: any) { onErrorCb(); }\n\
+  const listener = () => 1;\n\
+  const { listener: _l, listener } = (globalThis as any).w;\n\
+  return import('./image').then(({ encodeMeta }) => encodeMeta());\n\
+}\n",
+    );
+    write_test_file(&tmp, "app/plain.js", "export function g({ onDone }, [x]) { onDone(x); }\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join(".ripgraph").join("index.db")).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.path, b.scope_qname, b.var_name, b.type_hint FROM bindings b JOIN files f ON f.id = b.file_id",
+        )
+        .unwrap();
+    let rows: Vec<(String, String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let tag = |path: &str, scope: &str, var: &str| -> Option<String> {
+        rows.iter()
+            .filter(|r| r.0 == path && r.1 == scope && r.2 == var)
+            .map(|r| r.3.clone())
+            .last()
+    };
+    let u = "app/uses.ts";
+    assert_eq!(tag(u, "<module>", "loadConfig").as_deref(), Some("@destr:loadConfig"));
+    assert_eq!(tag(u, "<module>", "renamedTop").as_deref(), Some("@destr:k"));
+    assert_eq!(tag(u, "<module>", "cjsFn"), None, "require() destructuring stays unbound");
+    assert_eq!(tag(u, "f", "newId").as_deref(), Some("@param:newId"));
+    assert_eq!(tag(u, "f", "deep").as_deref(), Some("@param:deep"));
+    assert_eq!(tag(u, "f", "first").as_deref(), Some("@local:pattern"));
+    assert_eq!(tag(u, "f", "rest").as_deref(), Some("@local:pattern"));
+    assert_eq!(tag(u, "f", "deleteItem").as_deref(), Some("@destr:mutate<-useCrud"));
+    assert_eq!(tag(u, "f", "setInputs").as_deref(), Some("@destr:setInputs<-useCrud"));
+    assert_eq!(tag(u, "f", "others").as_deref(), Some("@local:pattern"));
+    assert_eq!(tag(u, "f", "title").as_deref(), Some("@destr:title<-useState"));
+    assert_eq!(tag(u, "f", "setTitle").as_deref(), Some("@destr:setTitle<-useState"));
+    assert_eq!(tag(u, "f", "itemValue").as_deref(), Some("@local:pattern"));
+    assert_eq!(tag(u, "f", "onErrorCb").as_deref(), Some("@local:pattern"));
+    assert_eq!(tag(u, "f", "_l").as_deref(), Some("@destr:listener"));
+    assert!(
+        tag(u, "f", "listener").is_some_and(|t| t.starts_with("@fn:") || t == "@local"),
+        "a pattern never overrides an earlier binding in the same scope: {:?}",
+        tag(u, "f", "listener")
+    );
+    assert_eq!(tag(u, "f", "encodeMeta"), None, "import().then(({{ x }}) => ...) stays unbound");
+    assert_eq!(tag("app/plain.js", "g", "onDone").as_deref(), Some("@param:onDone"));
+    assert_eq!(tag("app/plain.js", "g", "x").as_deref(), Some("@local:pattern"));
+}

@@ -1184,6 +1184,18 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
     }
 
+    fn has_local_in_current_scope(&self, var: &str) -> bool {
+        let cur = self
+            .active_fn_stack
+            .last()
+            .map(|s| s.as_str())
+            .unwrap_or("<module>");
+        self.local_binding_index
+            .get(cur)
+            .map(|m| m.contains_key(var))
+            .unwrap_or(false)
+    }
+
     fn lookup_local_type(&self, var: &str) -> Option<String> {
         let cur = self
             .active_fn_stack
@@ -4640,6 +4652,240 @@ fn extract_ts_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Strin
     Some((fname.to_string(), fty))
 }
 
+/// `true` when a TS/JS destructuring source is a module load (`require('./x')`, `await import('./x')`,
+/// `require('./x').default`, `await Promise.all([import('./a'), ...])`, `await wrap(import('./x'), ..)`):
+/// those destructured names keep
+/// resolving through the import/global tiers.
+fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
+    let mut v = val;
+    loop {
+        match v.kind() {
+            "parenthesized_expression" | "await_expression" | "as_expression"
+            | "non_null_expression" | "satisfies_expression" => {
+                let Some(inner) = v.named_child(0) else {
+                    return false;
+                };
+                v = inner;
+            }
+            "member_expression" => {
+                let Some(obj) = v.child_by_field_name("object") else {
+                    return false;
+                };
+                v = obj;
+            }
+            "call_expression" => {
+                let Some(f) = v.child_by_field_name("function") else {
+                    return false;
+                };
+                if f.kind() == "import" || ctx.text(f).trim() == "require" {
+                    return true;
+                }
+                // `await Promise.all([import('./a'), import('./b')])`: every element is a module load.
+                if matches!(ctx.text(f).trim(), "Promise.all" | "Promise.allSettled") {
+                    let arr = v
+                        .child_by_field_name("arguments")
+                        .and_then(|args| args.named_child(0))
+                        .filter(|a| a.kind() == "array");
+                    if let Some(arr) = arr {
+                        let mut cur = arr.walk();
+                        let elems: Vec<Node> = arr.named_children(&mut cur).collect();
+                        return !elems.is_empty()
+                            && elems.iter().all(|e| ts_is_module_load_value(*e, ctx));
+                    }
+                }
+                // `await waitForAbort(import('./x'), signal)`: a helper that passes a module load
+                // through (its first argument) still yields that module.
+                return v
+                    .child_by_field_name("arguments")
+                    .and_then(|args| args.named_child(0))
+                    .is_some_and(|first| {
+                        first.kind() == "call_expression"
+                            && first
+                                .child_by_field_name("function")
+                                .is_some_and(|f| f.kind() == "import" || ctx.text(f).trim() == "require")
+                    });
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Destructuring key of a TS/JS `pair_pattern` (`{ key: local }`), if it is a plain identifier name.
+fn ts_pattern_key<'a>(pair: Node, ctx: &ExtractCtx<'a, '_>) -> Option<&'a str> {
+    let key = pair.child_by_field_name("key")?;
+    let raw = match key.kind() {
+        "property_identifier" => ctx.text(key).trim(),
+        "string" => ctx.text(key).trim().trim_matches(|c| c == '\'' || c == '"'),
+        _ => return None,
+    };
+    is_ident(raw).then_some(raw)
+}
+
+/// Where a TS/JS destructuring pattern takes its values from (selects the binding tag).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TsPatternSource {
+    /// `const { k: v } = x`, `const [a, setA] = useA()`: `@destr:<key>` (array elements use their own name).
+    Value,
+    /// `function f({ onSave }) {}`: object-pattern names `@param:<key>`, everything else `@local:pattern`.
+    Param,
+    /// `catch ({ message })`, `for (const { a } of xs)`, rest elements: `@local:pattern`.
+    Local,
+}
+
+/// Tag for pattern-bound locals that have no key to follow (`catch`, `for-of`, rest, array params):
+/// skipped by bare calls exactly like `@local`, but transparent to receiver lookups.
+pub const TS_PATTERN_LOCAL_TAG: &str = "@local:pattern";
+
+/// Bind every identifier introduced by a TS/JS destructuring pattern in the current function scope.
+/// The resolver follows `@destr:<key>` / `@param:<key>` ONLY by the destructured key (never by the
+/// local name) into escaping closures (and, for `@destr:`, exports of imported files); see
+/// `TsPatternSource` for which tag each source gets.
+fn bind_ts_pattern<'a, 't>(pat: Node<'t>, src: TsPatternSource, ctx: &mut ExtractCtx<'a, 't>) {
+    bind_ts_pattern_from(pat, src, None, ctx)
+}
+
+/// Plain function name a destructured value comes from: `const { mutate: save } = useSave(...)`
+/// (optionally `await`ed) gives `useSave`. Recorded as `@destr:<key><-<fn>` on the top-level keys so
+/// the resolver only follows the key into escaping closures OWNED by that function when the target
+/// file defines it (`{ mutate } = useInstallOrUpdate()` never reaches `useReferenceSettings::mutate`).
+fn ts_destructure_source_fn<'t>(value: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<String> {
+    let mut v = value;
+    while matches!(v.kind(), "await_expression" | "parenthesized_expression" | "non_null_expression") {
+        v = v.named_child(0)?;
+    }
+    if v.kind() != "call_expression" {
+        return None;
+    }
+    let f = v.child_by_field_name("function")?;
+    let name = ctx.text(f).trim();
+    (f.kind() == "identifier" && is_ident(name)).then(|| name.to_string())
+}
+
+fn bind_ts_pattern_from<'a, 't>(
+    pat: Node<'t>,
+    src: TsPatternSource,
+    hint: Option<&str>,
+    ctx: &mut ExtractCtx<'a, 't>,
+) {
+    fn bind_keyed<'a, 't>(
+        local: Node<'t>,
+        key: Option<&str>,
+        src: TsPatternSource,
+        hint: Option<&str>,
+        ctx: &mut ExtractCtx<'a, 't>,
+    ) {
+        let var = ctx.text(local).trim();
+        // Never override an earlier binding of the same name in the same function scope
+        // (`const listener = () => {}; ... const { listener } = watcher;` keeps its `@fn:` binding).
+        if ctx.has_local_in_current_scope(var) {
+            return;
+        }
+        let tag = match (src, key) {
+            (TsPatternSource::Value, Some(k)) => match hint {
+                Some(h) => format!("@destr:{}<-{}", k, h),
+                None => format!("@destr:{}", k),
+            },
+            (TsPatternSource::Param, Some(k)) => format!("@param:{}", k),
+            _ => TS_PATTERN_LOCAL_TAG.to_string(),
+        };
+        ctx.bind_local(var, tag);
+    }
+    match pat.kind() {
+        // Array element (or a bare identifier): only a value-destructured element has a usable name.
+        "identifier" => {
+            let name = ctx.text(pat).trim();
+            let key = (src == TsPatternSource::Value).then_some(name);
+            bind_keyed(pat, key, src, hint, ctx);
+        }
+        "shorthand_property_identifier_pattern" => {
+            let name = ctx.text(pat).trim();
+            bind_keyed(pat, Some(name), src, hint, ctx);
+        }
+        "object_pattern" | "array_pattern" => {
+            let elem_src = if pat.kind() == "array_pattern" && src == TsPatternSource::Param {
+                TsPatternSource::Local
+            } else {
+                src
+            };
+            let mut c = pat.walk();
+            let kids: Vec<Node<'t>> = pat.named_children(&mut c).collect();
+            for ch in kids {
+                // Only the outermost keys come straight from the call result.
+                let ch_hint = if is_ts_destructuring_pattern(ch) { None } else { hint };
+                bind_ts_pattern_from(ch, elem_src, ch_hint, ctx);
+            }
+        }
+        "pair_pattern" => {
+            let key = ts_pattern_key(pat, ctx);
+            let Some(mut val) = pat.child_by_field_name("value") else {
+                return;
+            };
+            if val.kind() == "assignment_pattern" {
+                let Some(left) = val.child_by_field_name("left") else {
+                    return;
+                };
+                val = left;
+            }
+            if val.kind() == "identifier" {
+                bind_keyed(val, key, src, hint, ctx);
+            } else {
+                bind_ts_pattern_from(val, src, None, ctx);
+            }
+        }
+        "object_assignment_pattern" | "assignment_pattern" => {
+            if let Some(left) = pat.child_by_field_name("left") {
+                bind_ts_pattern_from(left, src, hint, ctx);
+            }
+        }
+        "rest_pattern" => {
+            let mut c = pat.walk();
+            let kids: Vec<Node<'t>> = pat.named_children(&mut c).collect();
+            for ch in kids {
+                bind_ts_pattern(ch, TsPatternSource::Local, ctx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `true` when `params` (a `formal_parameters` node) belong to the callback of a dynamic-import
+/// continuation, `import('./x').then(({ fn }) => fn())`: those parameters ARE the loaded module, so
+/// their destructured names stay unbound like `const { fn } = await import('./x')`.
+fn ts_params_receive_module<'t>(params: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
+    let Some(callable) = ctx.parent_of(params) else {
+        return false;
+    };
+    if !matches!(callable.kind(), "arrow_function" | "function_expression" | "function") {
+        return false;
+    }
+    let Some(args) = ctx.parent_of(callable).filter(|a| a.kind() == "arguments") else {
+        return false;
+    };
+    let Some(call) = ctx.parent_of(args).filter(|c| c.kind() == "call_expression") else {
+        return false;
+    };
+    let Some(callee) = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "member_expression")
+    else {
+        return false;
+    };
+    let is_then = callee
+        .child_by_field_name("property")
+        .map(|p| ctx.text(p).trim() == "then")
+        .unwrap_or(false);
+    is_then
+        && callee
+            .child_by_field_name("object")
+            .map(|o| ts_is_module_load_value(o, ctx))
+            .unwrap_or(false)
+}
+
+#[inline]
+fn is_ts_destructuring_pattern(n: Node) -> bool {
+    matches!(n.kind(), "object_pattern" | "array_pattern")
+}
+
 fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     match (ctx.language, kind) {
         // TS generic type parameter bounds: `<TInjector extends Injector = Injector>` -> bind `TInjector -> Injector`
@@ -4671,6 +4917,25 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         (Language::TypeScript | Language::Tsx | Language::JavaScript, "variable_declarator") => {
             if let Some((fn_name, qname)) = ts_nested_fn_info(node, ctx) {
                 ctx.bind_local(fn_name, format!("@fn:{}", qname));
+                return;
+            }
+            // Destructuring declarators (`const { mutate: del } = useX()`, `const [v, setV] = useState()`),
+            // in functions and at module level. Names loaded from `require(...)` / `await import(...)`
+            // stay unbound so they keep resolving through the import / global tiers.
+            if let Some(pat) = node
+                .child_by_field_name("name")
+                .filter(|n| is_ts_destructuring_pattern(*n))
+            {
+                let from_module_load = node
+                    .child_by_field_name("value")
+                    .map(|v| ts_is_module_load_value(v, ctx))
+                    .unwrap_or(false);
+                if !from_module_load {
+                    let hint = node
+                        .child_by_field_name("value")
+                        .and_then(|v| ts_destructure_source_fn(v, ctx));
+                    bind_ts_pattern_from(pat, TsPatternSource::Value, hint.as_deref(), ctx);
+                }
                 return;
             }
             let var_name = match node.child_by_field_name("name") {
@@ -4846,7 +5111,43 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     if is_ident(var) {
                         ctx.bind_local(var, "@local".to_string());
                     }
+                } else if !ctx
+                    .parent_of(node)
+                    .map(|fp| ts_params_receive_module(fp, ctx))
+                    .unwrap_or(false)
+                {
+                    // `({ newId }: Props)`, `([a, b])`, `(...rest)`: values come from the caller.
+                    bind_ts_pattern(pat, TsPatternSource::Param, ctx);
                 }
+            }
+        }
+        // JS destructured parameters (`function f({ onDone }) {}`, `([a, b]) => ...`): the JS grammar
+        // has no `required_parameter` wrapper. Plain identifier parameters are left as before.
+        (Language::JavaScript, "formal_parameters") => {
+            if ts_params_receive_module(node, ctx) {
+                return;
+            }
+            let mut c = node.walk();
+            let params: Vec<Node<'t>> = node.named_children(&mut c).collect();
+            for p in params {
+                let pat = match p.kind() {
+                    "assignment_pattern" => p.child_by_field_name("left"),
+                    "rest_pattern" => p.named_child(0),
+                    _ => Some(p),
+                };
+                if pat.map(is_ts_destructuring_pattern).unwrap_or(false) {
+                    bind_ts_pattern(p, TsPatternSource::Param, ctx);
+                }
+            }
+        }
+        // TS/JS `catch (err)` / `catch ({ message })`: block-scoped, bound only inside functions so a
+        // module-level `try` never shadows the whole file.
+        (Language::TypeScript | Language::Tsx | Language::JavaScript, "catch_clause") => {
+            if ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            if let Some(param) = node.child_by_field_name("parameter") {
+                bind_ts_pattern(param, TsPatternSource::Local, ctx);
             }
         }
         // TS/JS `for (const guard of guards)` -> propagate element type from typed array/iterable `guards`
@@ -4865,6 +5166,14 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             let Some(lhs) = node.child_by_field_name("left") else {
                 return;
             };
+            // `for (const { itemValue } of items)` / `for (const [k, v] of entries)`: element locals
+            // (inside functions only; block-scoped like `catch`).
+            if is_ts_destructuring_pattern(lhs) {
+                if !ctx.active_fn_stack.is_empty() {
+                    bind_ts_pattern(lhs, TsPatternSource::Local, ctx);
+                }
+                return;
+            }
             let Some(rhs) = node.child_by_field_name("right") else {
                 return;
             };
