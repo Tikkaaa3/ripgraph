@@ -3175,6 +3175,18 @@ pub fn run_dead_with_limit(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
+    let cache_key = format!(
+        "dead|repo={}|in={}|exp={}|kind={}|lim={}|fmt={:?}",
+        repo_display_name(repo_root),
+        path_prefix.unwrap_or(""),
+        include_exported,
+        kind_filter.map(|k| k.as_str()).unwrap_or(""),
+        limit,
+        format
+    );
+    if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
+        return Ok(cached);
+    }
     let (mut rep, files_by_id, known_py_classes, known_ts_classes) =
         store.compute_dead_code_sql(path_prefix, include_exported, kind_filter)?;
 
@@ -3994,7 +4006,9 @@ pub fn run_dead_with_limit(
     });
 
     if format == OutputFormat::Json {
-        return Ok(serde_json::to_string_pretty(&rep)?);
+        let out = serde_json::to_string_pretty(&rep)?;
+        let _ = store.put_cmd_cache(&cache_key, &out);
+        return Ok(out);
     }
 
     let eff_limit = if limit == 0 { usize::MAX } else { limit };
@@ -4140,6 +4154,7 @@ pub fn run_dead_with_limit(
             }
         }
     }
+    let _ = store.put_cmd_cache(&cache_key, &out);
     Ok(out)
 }
 
@@ -4163,22 +4178,34 @@ pub fn run_cycles_with_options(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let graph = store.load_cycles_graph()?;
     let is_mod = level.eq_ignore_ascii_case("module") || level.eq_ignore_ascii_case("mod");
+    let level_label = if is_mod { "module" } else { "file" };
+    let cache_key = format!(
+        "cycles|repo={}|level={}|type_only={}|fmt={:?}",
+        repo_display_name(repo_root),
+        level_label,
+        include_type_only,
+        format
+    );
+    if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
+        return Ok(cached);
+    }
+    let graph = store.load_cycles_graph()?;
     let cycles = if is_mod {
         graph.find_module_cycles_with_options(include_type_only)
     } else {
         graph.find_file_cycles_with_options(include_type_only)
     };
-    let level_label = if is_mod { "module" } else { "file" };
 
     if format == OutputFormat::Json {
-        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+        let out = serde_json::to_string_pretty(&serde_json::json!({
             "repo": repo_display_name(repo_root),
             "level": level_label,
             "count": cycles.len(),
             "cycles": cycles,
-        }))?);
+        }))?;
+        let _ = store.put_cmd_cache(&cache_key, &out);
+        return Ok(out);
     }
     let mut out = String::new();
     if format == OutputFormat::Xml {
@@ -4212,6 +4239,7 @@ pub fn run_cycles_with_options(
             }
         }
     }
+    let _ = store.put_cmd_cache(&cache_key, &out);
     Ok(out)
 }
 

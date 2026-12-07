@@ -252,6 +252,24 @@ fn fts_db_path_for(db_path: &Path) -> PathBuf {
     db_path.with_file_name("index-fts.db")
 }
 
+fn bump_graph_gen_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let cur: i64 = tx
+        .query_row("SELECT value FROM meta WHERE key = 'graph_gen'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let next = cur.saturating_add(1);
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('graph_gen', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![next.to_string()],
+    )?;
+    tx.execute("DELETE FROM cmd_cache", [])?;
+    Ok(())
+}
+
 fn new_fts_generation() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -844,6 +862,7 @@ impl GraphStore {
         }
         if removed > 0 {
             tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
+            bump_graph_gen_in_tx(&tx)?;
         }
         tx.commit()?;
         Ok(removed)
@@ -1081,6 +1100,7 @@ impl GraphStore {
             }
             if count > 0 {
                 tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
+                bump_graph_gen_in_tx(&tx)?;
             }
         }
         if timed {
@@ -1407,6 +1427,7 @@ impl GraphStore {
                 params![json],
             )?;
         }
+        bump_graph_gen_in_tx(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -1461,6 +1482,7 @@ impl GraphStore {
                 params![json],
             )?;
         }
+        bump_graph_gen_in_tx(&writer.tx)?;
         writer.tx.commit()?;
         timer.mark("edge_commit", &[]);
         Ok(())
@@ -1507,6 +1529,7 @@ impl GraphStore {
             kind_counts: HashMap::new(),
         };
         f(&mut writer, timer)?;
+        bump_graph_gen_in_tx(&writer.tx)?;
         writer.tx.commit()?;
         timer.mark("edge_commit", &[]);
         Ok(())
@@ -1524,6 +1547,7 @@ impl GraphStore {
         writer
             .tx
             .execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
+        bump_graph_gen_in_tx(&writer.tx)?;
         writer.tx.commit()?;
         Ok(())
     }
@@ -2849,6 +2873,49 @@ impl GraphStore {
             .conn
             .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
             .optional()?)
+    }
+
+    /// Current monotonic graph generation counter (incremented on every resolve/file mutation).
+    pub fn graph_gen(&self) -> Result<i64> {
+        Ok(self
+            .get_meta("graph_gen")?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0))
+    }
+
+    /// Look up a cached command output valid for the current `graph_gen` (Phase 5.4).
+    pub fn get_cmd_cache(&self, key: &str) -> Result<Option<String>> {
+        let gen = self.graph_gen()?;
+        if gen <= 0 {
+            return Ok(None);
+        }
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM cmd_cache WHERE key = ?1 AND graph_gen = ?2",
+                params![key, gen],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match blob {
+            Some(bytes) => Ok(String::from_utf8(bytes).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Store a cached command output keyed by the current `graph_gen` (Phase 5.4).
+    pub fn put_cmd_cache(&self, key: &str, payload: &str) -> Result<()> {
+        let mut gen = self.graph_gen()?;
+        if gen <= 0 {
+            gen = 1;
+            self.set_meta("graph_gen", "1")?;
+        }
+        self.conn.execute(
+            "INSERT INTO cmd_cache (key, graph_gen, payload) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET graph_gen = excluded.graph_gen, payload = excluded.payload",
+            params![key, gen, payload.as_bytes()],
+        )?;
+        Ok(())
     }
 
     /// Load cached Laya architectural roles keyed by `file_path -> (file_hash, role, confidence)`.

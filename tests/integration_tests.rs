@@ -12165,3 +12165,62 @@ fn perf_p5_3_stat_cache_autosync_detects_edit_create_rename_delete() {
         imp4
     );
 }
+
+#[test]
+fn perf_p5_4_cmd_cache_hits_and_invalidates_on_edit() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/a.ts",
+        "import { b } from './b';\nexport function a() { return b(); }\nfunction unusedHelperA() { return 1; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/b.ts",
+        "import { a } from './a';\nexport function b() { return a(); }\n",
+    );
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+
+    let dead1 = ripgraph::run_dead(tmp.path(), None, false, None, OutputFormat::Xml, false).unwrap();
+    let cyc1 = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(dead1.contains("unusedHelperA"), "dead1 missing unusedHelperA:\n{}", dead1);
+    assert!(cyc1.contains("src/a.ts") && cyc1.contains("src/b.ts"), "cyc1 missing cycle:\n{}", cyc1);
+
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let gen1 = store.graph_gen().unwrap();
+    assert!(gen1 >= 1, "graph_gen must be >= 1 after index");
+    drop(store);
+
+    // Repeat calls return identical output from cmd_cache
+    let dead2 = ripgraph::run_dead(tmp.path(), None, false, None, OutputFormat::Xml, false).unwrap();
+    let cyc2 = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert_eq!(dead1, dead2);
+    assert_eq!(cyc1, cyc2);
+
+    // Edit file to break cycle and call `unusedHelperA` -> sync bumps graph_gen & invalidates cmd_cache
+    write_test_file(
+        &tmp,
+        "src/a.ts",
+        "import { b } from './b';\nexport function a() { return b() + unusedHelperA(); }\nfunction unusedHelperA() { return 1; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/b.ts",
+        "export function b() { return 2; }\n",
+    );
+    let _ = ripgraph::sync_files(
+        tmp.path(),
+        &["src/a.ts".to_string(), "src/b.ts".to_string()],
+    )
+    .unwrap();
+
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let gen2 = store.graph_gen().unwrap();
+    assert!(gen2 > gen1, "sync must bump graph_gen ({} -> {})", gen1, gen2);
+    drop(store);
+
+    let dead3 = ripgraph::run_dead(tmp.path(), None, false, None, OutputFormat::Xml, false).unwrap();
+    let cyc3 = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
+    assert!(!dead3.contains("unusedHelperA"), "stale dead cache must invalidate:\n{}", dead3);
+    assert!(cyc3.contains("count=\"0\""), "stale cycles cache must invalidate:\n{}", cyc3);
+}
