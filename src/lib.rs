@@ -343,7 +343,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let precompute_cochanges = force || !to_parse.is_empty() || files_removed > 0;
     let bulk_res: Result<(usize, usize)> = (|| {
         let (files_parsed, precomputed_cochanges) = if !to_parse.is_empty() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<store::PreparedParsedFile>(512);
+            let chan_cap = std::cmp::max(32, 2 * rayon::current_num_threads());
+            let (tx, rx) = std::sync::mpsc::sync_channel::<store::PreparedParsedFile>(chan_cap);
             std::thread::scope(|s| -> Result<(usize, Option<Vec<(String, String, f64)>>)> {
                 let cochange_handle = if precompute_cochanges {
                     Some(s.spawn(move || git::extract_git_cochanges(repo_root, max_commits)))
