@@ -12000,3 +12000,57 @@ fn perf_p1_5_partial_edge_kind_index_and_cached_stats() {
     assert_eq!(edges_total, all.len());
     assert_eq!(cached_kinds, expected);
 }
+
+#[test]
+fn perf_p2_2_fts_split_db_and_crash_mismatch_rebuild() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/billing.ts",
+        "export function calculateInvoiceTotal(subtotal: number, taxRate: number) {\n  return subtotal * (1 + taxRate);\n}\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/app.ts",
+        "import { calculateInvoiceTotal } from './billing';\nexport function checkout() { return calculateInvoiceTotal(100, 0.2); }\n",
+    );
+
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let fts_path = ripgraph::store::resolve_fts_db_path(tmp.path());
+    assert!(
+        fts_path.is_file(),
+        "index-fts.db must be created next to index.db: {}",
+        fts_path.display()
+    );
+
+    let q1 = ripgraph::run_query(
+        tmp.path(),
+        "calculateInvoiceTotal",
+        2000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        false,
+    )
+    .unwrap();
+    assert!(q1.contains("calculateInvoiceTotal"), "FTS query must hit split FTS DB:\n{}", q1);
+
+    // Simulate a killed mid-index state by deleting `index-fts.db`; next auto-synced command must
+    // detect the missing/mismatched FTS DB and trigger a clean automatic rebuild.
+    std::fs::remove_file(&fts_path).unwrap();
+    let q2 = ripgraph::run_query(
+        tmp.path(),
+        "calculateInvoiceTotal",
+        2000,
+        2,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        true,
+    )
+    .unwrap();
+    assert!(
+        fts_path.is_file() && q2.contains("calculateInvoiceTotal"),
+        "missing index-fts.db must trigger clean rebuild:\n{}",
+        q2
+    );
+}

@@ -111,9 +111,11 @@ impl<'conn> EdgeBatchWriter<'conn> {
     }
 }
 
+use std::sync::Arc;
+
 pub struct PreparedParsedFile {
     pub parsed: ParsedFile,
-    pub path_tokens: String,
+    pub path_tokens: Arc<str>,
     pub file_content_tokens: String,
     pub sym_tokens: Vec<(String, String, String)>,
     pub call_blob: Vec<u8>,
@@ -123,7 +125,7 @@ pub struct PreparedParsedFile {
 }
 
 pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
-    let path_tokens = split_code_tokens(&pf.rel_path);
+    let path_tokens: Arc<str> = Arc::from(split_code_tokens(&pf.rel_path));
     let file_content_tokens = prepare_file_content_tokens(&pf.file_fts_text);
     let sym_tokens: Vec<(String, String, String)> = pf
         .symbols
@@ -168,9 +170,96 @@ pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
     }
 }
 
+struct FtsFileBatch {
+    file_id: i64,
+    path_tokens: Arc<str>,
+    file_content_tokens: String,
+    symbols: Vec<(i64, String, String, String, String)>,
+}
+
 pub struct GraphStore {
     conn: Connection,
     pub db_path: PathBuf,
+    pub fts_db_path: PathBuf,
+}
+
+pub fn resolve_fts_db_path(repo_root: &Path) -> PathBuf {
+    resolve_db_path(repo_root).with_file_name("index-fts.db")
+}
+
+fn fts_db_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_file_name("index-fts.db")
+}
+
+fn new_fts_generation() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut h = blake3::Hasher::new();
+    h.update(&nanos.to_le_bytes());
+    h.update(&pid.to_le_bytes());
+    h.update(&seq.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn create_fts_schema_standalone(fts_path: &Path) -> Result<()> {
+    let conn = Connection::open(fts_path)
+        .with_context(|| format!("opening FTS SQLite db {}", fts_path.display()))?;
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
+            name_text,
+            path_text,
+            sig_text,
+            doc_text,
+            body_text,
+            tokenize = 'porter unicode61',
+            content = '',
+            contentless_delete = 1
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+            path_text,
+            content_text,
+            tokenize = 'porter unicode61',
+            content = '',
+            contentless_delete = 1
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+fn create_fts_schema_attached(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS fts.fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts.symbols_fts USING fts5(
+            name_text,
+            path_text,
+            sig_text,
+            doc_text,
+            body_text,
+            tokenize = 'porter unicode61',
+            content = '',
+            contentless_delete = 1
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts.files_fts USING fts5(
+            path_text,
+            content_text,
+            tokenize = 'porter unicode61',
+            content = '',
+            contentless_delete = 1
+        );
+        ",
+    )?;
+    Ok(())
 }
 
 pub fn is_global_storage() -> bool {
@@ -251,11 +340,16 @@ impl Drop for FkOffGuard<'_> {
 impl GraphStore {
     pub fn open(repo_root: &Path) -> Result<Self> {
         let db_path = resolve_db_path(repo_root);
+        let fts_db_path = fts_db_path_for(&db_path);
         if let Some(dir) = db_path.parent() {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         if !is_global_storage() {
             let _ = ensure_git_info_exclude(repo_root);
+        }
+        let fts_existed = fts_db_path.exists();
+        if !fts_existed {
+            create_fts_schema_standalone(&fts_db_path)?;
         }
         let conn = Connection::open(&db_path)
             .with_context(|| format!("opening SQLite db {}", db_path.display()))?;
@@ -270,14 +364,58 @@ impl GraphStore {
             PRAGMA mmap_size = 268435456;
             ",
         )?;
+        conn.execute(
+            "ATTACH DATABASE ?1 AS fts",
+            params![fts_db_path.to_string_lossy().as_ref()],
+        )?;
 
-        let store = Self { conn, db_path };
-        store.init_schema()?;
+        let mut store = Self {
+            conn,
+            db_path,
+            fts_db_path,
+        };
+        store.init_schema(fts_existed)?;
         Ok(store)
     }
 
+    fn attach_fts(&self) -> Result<()> {
+        self.conn.execute(
+            "ATTACH DATABASE ?1 AS fts",
+            params![self.fts_db_path.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    }
+
+    fn detach_fts(&self) {
+        let _ = self.conn.execute("DETACH DATABASE fts", []);
+    }
+
+    fn get_fts_meta(&self, key: &str) -> Result<Option<String>> {
+        let res = self
+            .conn
+            .query_row(
+                "SELECT value FROM fts.fts_meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional();
+        match res {
+            Ok(v) => Ok(v),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn set_fts_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO fts.fts_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Open a lightweight read-only WAL snapshot connection to the same SQLite database so
-    /// streamed edge resolution can read `calls_raw`/`bindings` slices while the primary
+    /// streamed edge resolution can read `file_calls`/`bindings` slices while the primary
     /// connection holds an open bulk write transaction on `edges`.
     pub fn open_readonly(&self) -> Result<Self> {
         let conn = Connection::open_with_flags(
@@ -295,6 +433,7 @@ impl GraphStore {
         Ok(Self {
             conn,
             db_path: self.db_path.clone(),
+            fts_db_path: self.fts_db_path.clone(),
         })
     }
 
@@ -308,25 +447,50 @@ impl GraphStore {
         Ok(())
     }
 
+    fn reset_fts_db(&mut self) -> Result<()> {
+        self.detach_fts();
+        let wal = PathBuf::from(format!("{}-wal", self.fts_db_path.display()));
+        let shm = PathBuf::from(format!("{}-shm", self.fts_db_path.display()));
+        let removed_main = fs::remove_file(&self.fts_db_path).is_ok();
+        let _ = fs::remove_file(&wal);
+        let _ = fs::remove_file(&shm);
+        if removed_main || !self.fts_db_path.exists() {
+            create_fts_schema_standalone(&self.fts_db_path)?;
+            self.attach_fts()?;
+        } else {
+            // Fallback if another handle kept index-fts.db open on Windows
+            self.attach_fts()?;
+            self.conn.execute_batch(
+                "
+                DROP TABLE IF EXISTS fts.symbols_fts;
+                DROP TABLE IF EXISTS fts.files_fts;
+                DROP TABLE IF EXISTS fts.fts_meta;
+                ",
+            )?;
+            create_fts_schema_attached(&self.conn)?;
+        }
+        Ok(())
+    }
+
     fn drop_data_tables(&self) -> Result<()> {
         self.conn.execute_batch(
             "
             PRAGMA foreign_keys = OFF;
-            DROP TABLE IF EXISTS edges;
-            DROP TABLE IF EXISTS supertypes;
-            DROP TABLE IF EXISTS literals;
-            DROP TABLE IF EXISTS field_types;
-            DROP TABLE IF EXISTS bindings;
-            DROP TABLE IF EXISTS py_prop_sets;
-            DROP TABLE IF EXISTS call_names;
-            DROP TABLE IF EXISTS file_calls;
-            DROP TABLE IF EXISTS calls_raw;
-            DROP TABLE IF EXISTS imports;
-            DROP TABLE IF EXISTS symbols_fts;
-            DROP TABLE IF EXISTS files_fts;
-            DROP TABLE IF EXISTS symbols;
-            DROP TABLE IF EXISTS files;
-            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list');
+            DROP TABLE IF EXISTS main.edges;
+            DROP TABLE IF EXISTS main.supertypes;
+            DROP TABLE IF EXISTS main.literals;
+            DROP TABLE IF EXISTS main.field_types;
+            DROP TABLE IF EXISTS main.bindings;
+            DROP TABLE IF EXISTS main.py_prop_sets;
+            DROP TABLE IF EXISTS main.call_names;
+            DROP TABLE IF EXISTS main.file_calls;
+            DROP TABLE IF EXISTS main.calls_raw;
+            DROP TABLE IF EXISTS main.imports;
+            DROP TABLE IF EXISTS main.symbols_fts;
+            DROP TABLE IF EXISTS main.files_fts;
+            DROP TABLE IF EXISTS main.symbols;
+            DROP TABLE IF EXISTS main.files;
+            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation');
             PRAGMA foreign_keys = ON;
             ",
         )?;
@@ -338,6 +502,10 @@ impl GraphStore {
     pub fn clear_all_data(&mut self) -> Result<()> {
         self.drop_data_tables()?;
         self.create_data_tables()?;
+        self.reset_fts_db()?;
+        let gen = new_fts_generation();
+        self.set_fts_meta("fts_generation", &gen)?;
+        self.set_meta("fts_generation", &gen)?;
         Ok(())
     }
 
@@ -392,9 +560,19 @@ impl GraphStore {
         Ok(())
     }
 
-    fn init_schema(&self) -> Result<()> {
+    fn init_schema(&mut self, fts_existed: bool) -> Result<()> {
         if let Ok(Some(ver)) = self.get_meta("schema_version") {
             if ver == SCHEMA_VERSION {
+                if fts_existed {
+                    let main_gen = self.get_meta("fts_generation").ok().flatten();
+                    let fts_gen = self.get_fts_meta("fts_generation").ok().flatten();
+                    if main_gen.is_some() && main_gen == fts_gen {
+                        return Ok(());
+                    }
+                }
+                // FTS file missing or generation mismatch (e.g. crash mid-bulk-build):
+                // clear files so `ensure_synced` automatically triggers a clean full rebuild.
+                self.clear_all_data()?;
                 return Ok(());
             }
         }
@@ -404,8 +582,7 @@ impl GraphStore {
 
         let cur_ver = self.get_meta("schema_version")?;
         if cur_ver.as_deref() != Some(SCHEMA_VERSION) {
-            self.drop_data_tables()?;
-            self.create_data_tables()?;
+            self.clear_all_data()?;
             self.set_meta("schema_version", SCHEMA_VERSION)?;
         }
         Ok(())
@@ -528,25 +705,6 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
             CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
-                name_text,
-                path_text,
-                sig_text,
-                doc_text,
-                body_text,
-                tokenize = 'porter unicode61',
-                content = '',
-                contentless_delete = 1
-            );
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
-                path_text,
-                content_text,
-                tokenize = 'porter unicode61',
-                content = '',
-                contentless_delete = 1
-            );
-
             CREATE TABLE IF NOT EXISTS file_roles (
                 file_path TEXT PRIMARY KEY,
                 file_hash TEXT NOT NULL,
@@ -589,13 +747,16 @@ impl GraphStore {
         for (path, (id, _, _)) in existing {
             if !keep_paths.contains(&path) {
                 tx.execute(
-                    "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?1)",
+                    "DELETE FROM fts.symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?1)",
                     params![id],
                 )?;
-                tx.execute("DELETE FROM files_fts WHERE rowid = ?1", params![id])?;
+                tx.execute("DELETE FROM fts.files_fts WHERE rowid = ?1", params![id])?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
         }
         tx.commit()?;
         Ok(removed)
@@ -644,16 +805,18 @@ impl GraphStore {
         I: IntoIterator<Item = B>,
         B: std::borrow::Borrow<PreparedParsedFile>,
     {
+        if is_bulk_empty {
+            return self.upsert_prepared_bulk_parallel_fts(prepared_iter, timer);
+        }
         let mut count = 0usize;
         let timed = timer.enabled();
-        let fk_guard = FkOffGuard::new(&mut self.conn, is_bulk_empty)?;
-        let tx = fk_guard.conn.transaction()?;
+        let tx = self.conn.transaction()?;
         {
             let mut find_file_stmt = tx.prepare("SELECT id FROM files WHERE path = ?1")?;
             let mut del_sym_fts_stmt = tx.prepare(
-                "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?1)",
+                "DELETE FROM fts.symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?1)",
             )?;
-            let mut del_file_fts_stmt = tx.prepare("DELETE FROM files_fts WHERE rowid = ?1")?;
+            let mut del_file_fts_stmt = tx.prepare("DELETE FROM fts.files_fts WHERE rowid = ?1")?;
             let mut del_syms_stmt = tx.prepare("DELETE FROM symbols WHERE file_id = ?1")?;
             let mut del_imps_stmt = tx.prepare("DELETE FROM imports WHERE file_id = ?1")?;
             let mut del_file_calls_stmt = tx.prepare("DELETE FROM file_calls WHERE file_id = ?1")?;
@@ -670,14 +833,14 @@ impl GraphStore {
                 "INSERT INTO files (path, language, hash, mtime, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             let mut file_fts_stmt = tx.prepare(
-                "INSERT INTO files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
+                "INSERT INTO fts.files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
             )?;
             let mut sym_stmt = tx.prepare(
                 "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             let mut fts_stmt = tx.prepare(
-                "INSERT INTO symbols_fts (rowid, name_text, path_text, sig_text, doc_text, body_text)
+                "INSERT INTO fts.symbols_fts (rowid, name_text, path_text, sig_text, doc_text, body_text)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             let mut sup_stmt = tx.prepare(
@@ -722,7 +885,31 @@ impl GraphStore {
                 let prep = item.borrow();
                 count += 1;
                 let pf = &prep.parsed;
-                let file_id = if is_bulk_empty {
+                let old_id: Option<i64> = find_file_stmt
+                    .query_row(params![pf.rel_path], |r| r.get(0))
+                    .optional()?;
+                let file_id = if let Some(id) = old_id {
+                    del_sym_fts_stmt.execute(params![id])?;
+                    del_file_fts_stmt.execute(params![id])?;
+                    del_syms_stmt.execute(params![id])?;
+                    del_imps_stmt.execute(params![id])?;
+                    del_file_calls_stmt.execute(params![id])?;
+                    del_call_names_stmt.execute(params![id])?;
+                    del_py_props_stmt.execute(params![id])?;
+                    del_binds_stmt.execute(params![id])?;
+                    del_ft_stmt.execute(params![id])?;
+                    del_lit_stmt.execute(params![id])?;
+                    del_sup_stmt.execute(params![id])?;
+                    upd_file_stmt.execute(params![
+                        id,
+                        pf.language.as_str(),
+                        pf.hash,
+                        pf.mtime,
+                        pf.line_count as i64,
+                        if pf.is_test { 1 } else { 0 }
+                    ])?;
+                    id
+                } else {
                     ins_file_stmt.execute(params![
                         pf.rel_path,
                         pf.language.as_str(),
@@ -732,47 +919,11 @@ impl GraphStore {
                         if pf.is_test { 1 } else { 0 }
                     ])?;
                     tx.last_insert_rowid()
-                } else {
-                    let old_id: Option<i64> = find_file_stmt
-                        .query_row(params![pf.rel_path], |r| r.get(0))
-                        .optional()?;
-                    if let Some(id) = old_id {
-                        del_sym_fts_stmt.execute(params![id])?;
-                        del_file_fts_stmt.execute(params![id])?;
-                        del_syms_stmt.execute(params![id])?;
-                        del_imps_stmt.execute(params![id])?;
-                        del_file_calls_stmt.execute(params![id])?;
-                        del_call_names_stmt.execute(params![id])?;
-                        del_py_props_stmt.execute(params![id])?;
-                        del_binds_stmt.execute(params![id])?;
-                        del_ft_stmt.execute(params![id])?;
-                        del_lit_stmt.execute(params![id])?;
-                        del_sup_stmt.execute(params![id])?;
-                        upd_file_stmt.execute(params![
-                            id,
-                            pf.language.as_str(),
-                            pf.hash,
-                            pf.mtime,
-                            pf.line_count as i64,
-                            if pf.is_test { 1 } else { 0 }
-                        ])?;
-                        id
-                    } else {
-                        ins_file_stmt.execute(params![
-                            pf.rel_path,
-                            pf.language.as_str(),
-                            pf.hash,
-                            pf.mtime,
-                            pf.line_count as i64,
-                            if pf.is_test { 1 } else { 0 }
-                        ])?;
-                        tx.last_insert_rowid()
-                    }
                 };
 
                 file_fts_stmt.execute(params![
                     file_id,
-                    &prep.path_tokens,
+                    prep.path_tokens.as_ref(),
                     &prep.file_content_tokens
                 ])?;
                 for (s, (name_tokens, sig_tokens, body_tokens)) in
@@ -795,7 +946,7 @@ impl GraphStore {
                         fts_stmt.execute(params![
                             sym_id,
                             name_tokens,
-                            &prep.path_tokens,
+                            prep.path_tokens.as_ref(),
                             sig_tokens,
                             &s.doc,
                             body_tokens
@@ -837,7 +988,7 @@ impl GraphStore {
                     lit_stmt.execute(params![file_id, val, *line as i64])?;
                 }
             }
-            if !is_bulk_empty && count > 0 {
+            if count > 0 {
                 tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
             }
         }
@@ -859,6 +1010,251 @@ impl GraphStore {
             );
         }
         tx.commit()?;
+        timer.mark("ingest_commit", &[]);
+        Ok(count)
+    }
+
+    /// Bulk-empty ingest path: detaches `index-fts.db` and streams FTS5 writes to a dedicated
+    /// background SQLite writer thread concurrently with main-DB writes, joining and stamping a
+    /// matching `fts_generation` in both DBs once both transactions commit.
+    fn upsert_prepared_bulk_parallel_fts<I, B>(
+        &mut self,
+        prepared_iter: I,
+        timer: &mut crate::StageTimer,
+    ) -> Result<usize>
+    where
+        I: IntoIterator<Item = B>,
+        B: std::borrow::Borrow<PreparedParsedFile>,
+    {
+        let timed = timer.enabled();
+        let new_gen = new_fts_generation();
+        // Clear main's fts_generation before starting so any crash mid-bulk-build forces a clean rebuild on next open.
+        self.conn
+            .execute("DELETE FROM meta WHERE key = 'fts_generation'", [])?;
+        self.detach_fts();
+
+        let fts_path = self.fts_db_path.clone();
+        let fts_gen_thread = new_gen.clone();
+        let chan_cap = std::cmp::max(32, 2 * rayon::current_num_threads());
+        let (fts_tx, fts_rx) = std::sync::mpsc::sync_channel::<FtsFileBatch>(chan_cap);
+
+        let fts_handle = std::thread::spawn(move || -> Result<()> {
+            let mut fconn = Connection::open(&fts_path)
+                .with_context(|| format!("opening FTS writer db {}", fts_path.display()))?;
+            fconn.execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = OFF;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA cache_size = -32768;
+                ",
+            )?;
+            let tx = fconn.transaction()?;
+            {
+                let mut file_fts_stmt = tx.prepare(
+                    "INSERT INTO files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut sym_fts_stmt = tx.prepare(
+                    "INSERT INTO symbols_fts (rowid, name_text, path_text, sig_text, doc_text, body_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for batch in fts_rx {
+                    file_fts_stmt.execute(params![
+                        batch.file_id,
+                        batch.path_tokens.as_ref(),
+                        &batch.file_content_tokens
+                    ])?;
+                    for (sym_id, name_tokens, sig_tokens, doc, body_tokens) in &batch.symbols {
+                        sym_fts_stmt.execute(params![
+                            sym_id,
+                            name_tokens,
+                            batch.path_tokens.as_ref(),
+                            sig_tokens,
+                            doc,
+                            body_tokens
+                        ])?;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO fts_meta (key, value) VALUES ('fts_generation', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![fts_gen_thread],
+                )?;
+            }
+            tx.commit()?;
+            let _ = fconn.execute_batch("PRAGMA synchronous = NORMAL;");
+            Ok(())
+        });
+
+        let mut count = 0usize;
+        let main_res: Result<()> = (|| {
+            let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
+            let tx = fk_guard.conn.transaction()?;
+            {
+                let mut ins_file_stmt = tx.prepare(
+                    "INSERT INTO files (path, language, hash, mtime, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                let mut sym_stmt = tx.prepare(
+                    "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )?;
+                let mut sup_stmt = tx.prepare(
+                    "INSERT INTO supertypes (file_id, symbol_qname, supertype_name) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut imp_stmt = tx.prepare(
+                    "INSERT INTO imports (file_id, raw_module, imported_name, alias, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                let mut file_calls_stmt = tx.prepare(
+                    "INSERT INTO file_calls (file_id, n_calls, blob) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut call_names_stmt = tx.prepare(
+                    "INSERT INTO call_names (file_id, callee_name) VALUES (?1, ?2)",
+                )?;
+                let mut py_props_stmt = tx.prepare(
+                    "INSERT INTO py_prop_sets (file_id, caller_qname, callee_name) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut bind_stmt = tx.prepare(
+                    "INSERT INTO bindings (file_id, scope_qname, var_name, type_hint) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut ft_stmt = tx.prepare(
+                    "INSERT INTO field_types (file_id, owner_type, field_name, field_type) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut lit_stmt = tx.prepare(
+                    "INSERT INTO literals (file_id, value, line) VALUES (?1, ?2, ?3)",
+                )?;
+
+                let mut iter = prepared_iter.into_iter();
+                loop {
+                    let next_item = if timed {
+                        let tw = std::time::Instant::now();
+                        let item = iter.next();
+                        crate::WRITER_WAIT_NS.fetch_add(
+                            tw.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        item
+                    } else {
+                        iter.next()
+                    };
+                    let Some(item) = next_item else {
+                        break;
+                    };
+                    let prep = item.borrow();
+                    count += 1;
+                    let pf = &prep.parsed;
+                    ins_file_stmt.execute(params![
+                        pf.rel_path,
+                        pf.language.as_str(),
+                        pf.hash,
+                        pf.mtime,
+                        pf.line_count as i64,
+                        if pf.is_test { 1 } else { 0 }
+                    ])?;
+                    let file_id = tx.last_insert_rowid();
+
+                    let mut fts_syms = Vec::with_capacity(pf.symbols.len());
+                    for (s, (name_tokens, sig_tokens, body_tokens)) in
+                        pf.symbols.iter().zip(prep.sym_tokens.iter())
+                    {
+                        sym_stmt.execute(params![
+                            file_id,
+                            s.name,
+                            s.qualified_name,
+                            s.kind.as_str(),
+                            s.start_line as i64,
+                            s.end_line as i64,
+                            s.signature,
+                            s.doc,
+                            if s.exported { 1 } else { 0 },
+                            if s.is_test { 1 } else { 0 }
+                        ])?;
+                        let sym_id = tx.last_insert_rowid();
+                        if !crate::model::is_nested_sig(&s.signature) {
+                            fts_syms.push((
+                                sym_id,
+                                name_tokens.clone(),
+                                sig_tokens.clone(),
+                                s.doc.clone(),
+                                body_tokens.clone(),
+                            ));
+                        }
+                        for sup in &s.supertypes {
+                            sup_stmt.execute(params![file_id, s.qualified_name, sup])?;
+                        }
+                    }
+                    let _ = fts_tx.send(FtsFileBatch {
+                        file_id,
+                        path_tokens: Arc::clone(&prep.path_tokens),
+                        file_content_tokens: prep.file_content_tokens.clone(),
+                        symbols: fts_syms,
+                    });
+
+                    for imp in &pf.imports {
+                        imp_stmt.execute(params![
+                            file_id,
+                            imp.raw_module,
+                            imp.imported_name,
+                            imp.alias,
+                            imp.line as i64
+                        ])?;
+                    }
+                    if prep.n_calls > 0 {
+                        file_calls_stmt.execute(params![
+                            file_id,
+                            prep.n_calls as i64,
+                            prep.call_blob.as_slice()
+                        ])?;
+                        for cn in &prep.call_names {
+                            call_names_stmt.execute(params![file_id, cn])?;
+                        }
+                        for (cq, cn) in &prep.py_prop_sets {
+                            py_props_stmt.execute(params![file_id, cq, cn])?;
+                        }
+                    }
+                    for (scope, k, v) in &pf.local_bindings {
+                        bind_stmt.execute(params![file_id, scope, k, v])?;
+                    }
+                    for (owner, fname, fty) in &pf.field_types {
+                        ft_stmt.execute(params![file_id, owner, fname, fty])?;
+                    }
+                    for (val, line) in &pf.literals {
+                        lit_stmt.execute(params![file_id, val, *line as i64])?;
+                    }
+                }
+            }
+            drop(fts_tx);
+            if timed {
+                let parse_cpu_ms = (crate::PARSE_CPU_NS
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    / 1_000_000) as u128;
+                let walk_cpu_ms = (crate::WALK_CPU_NS
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    / 1_000_000) as u128;
+                let writer_wait_ms = (crate::WRITER_WAIT_NS
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    / 1_000_000) as u128;
+                timer.mark(
+                    "parse_write_stream",
+                    &[
+                        ("parse_cpu_ms", parse_cpu_ms),
+                        ("walk_cpu_ms", walk_cpu_ms),
+                        ("writer_wait_ms", writer_wait_ms),
+                    ],
+                );
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+
+        let fts_res = match fts_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!("FTS writer thread panicked")),
+        };
+        let attach_res = self.attach_fts();
+        main_res?;
+        fts_res?;
+        attach_res?;
+        self.set_meta("fts_generation", &new_gen)?;
         timer.mark("ingest_commit", &[]);
         Ok(count)
     }
@@ -2044,7 +2440,7 @@ impl GraphStore {
         // Column weights: name=10.0, path=3.0, sig=4.5, doc=3.0, body=2.2
         let mut stmt = self.conn.prepare(
             "SELECT rowid, bm25(symbols_fts, 10.0, 3.0, 4.5, 3.0, 2.2) AS rank
-             FROM symbols_fts
+             FROM fts.symbols_fts
              WHERE symbols_fts MATCH ?1
              ORDER BY rank ASC
              LIMIT ?2",
@@ -2118,7 +2514,7 @@ impl GraphStore {
         // Column weights: path=5.0, content=1.5
         let mut stmt = self.conn.prepare(
             "SELECT rowid, bm25(files_fts, 5.0, 1.5) AS rank
-             FROM files_fts
+             FROM fts.files_fts
              WHERE files_fts MATCH ?1
              ORDER BY rank ASC
              LIMIT ?2",
@@ -2189,7 +2585,7 @@ impl GraphStore {
         let match_expr = fts_phrases.join(" OR ");
         let mut stmt = self.conn.prepare(
             "SELECT rowid, bm25(files_fts, 6.0, 2.5) AS rank
-             FROM files_fts
+             FROM fts.files_fts
              WHERE files_fts MATCH ?1
              ORDER BY rank ASC
              LIMIT ?2",
@@ -2225,7 +2621,7 @@ impl GraphStore {
         // production references under `LIMIT`, regardless of parallel file insertion order.
         if let Ok(mut stmt) = self.conn.prepare(
             "SELECT f.id
-             FROM files_fts
+             FROM fts.files_fts
              JOIN files f ON f.id = files_fts.rowid
              WHERE files_fts MATCH ?1
                AND f.is_test = 0
@@ -2242,7 +2638,7 @@ impl GraphStore {
             let rem = (limit - out.len()) as i64;
             if let Ok(mut stmt) = self.conn.prepare(
                 "SELECT f.id
-                 FROM files_fts
+                 FROM fts.files_fts
                  JOIN files f ON f.id = files_fts.rowid
                  WHERE files_fts MATCH ?1
                    AND f.is_test = 1
