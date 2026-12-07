@@ -293,7 +293,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     };
     timer.mark("open", &[]);
 
-    let repo_files = git::list_repo_files(repo_root)?;
+    let (repo_files, repo_configs) = git::list_repo_files_and_configs(repo_root)?;
+    let cfg_scan = resolver::seed_config_scan(repo_root, repo_configs);
     let files_removed = if force {
         0
     } else {
@@ -369,7 +370,6 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             timer.mark("ingest_indexes", &[]);
         }
 
-        let cfg_scan = resolver::config_scan(repo_root);
         let cfg_fp = &cfg_scan.fingerprint;
         let config_changed =
             store.get_meta("config_fingerprint")?.as_deref() != Some(cfg_fp.as_str());

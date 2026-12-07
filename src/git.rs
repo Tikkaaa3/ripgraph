@@ -25,15 +25,59 @@ const SKIP_DIRS: &[&str] = &[
     ".cache",
 ];
 
-/// Walk the repository respecting `.gitignore` and skipping heavy build/vendor folders.
-/// Returns `(abs_path, normalized_rel_path)` pairs for supported languages.
-pub fn list_repo_files(repo_root: &Path) -> Result<Vec<(PathBuf, String)>> {
-    let mut out = Vec::new();
+pub(crate) fn is_resolver_config_filename(fname: &str) -> bool {
+    matches!(
+        fname,
+        "tsconfig.json"
+            | "jsconfig.json"
+            | "package.json"
+            | "pyproject.toml"
+            | "setup.cfg"
+            | "Cargo.toml"
+            | "go.mod"
+    ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
+}
+
+/// Walk the repository in parallel respecting `.gitignore` and skipping heavy build/vendor folders.
+/// Returns sorted `(repo_files, config_files)` pairs in a single parallel pass so indexing never
+/// walks the tree twice.
+pub fn list_repo_files_and_configs(
+    repo_root: &Path,
+) -> Result<(Vec<(PathBuf, String)>, Vec<(PathBuf, String)>)> {
+    use ignore::WalkState;
+    use std::sync::Mutex;
+
+    let files_acc: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let configs_acc: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+    struct ThreadBuf<'a> {
+        files: Vec<(PathBuf, String)>,
+        configs: Vec<(PathBuf, String)>,
+        files_acc: &'a Mutex<Vec<(PathBuf, String)>>,
+        configs_acc: &'a Mutex<Vec<(PathBuf, String)>>,
+    }
+    impl Drop for ThreadBuf<'_> {
+        fn drop(&mut self) {
+            if !self.files.is_empty() {
+                if let Ok(mut g) = self.files_acc.lock() {
+                    g.append(&mut self.files);
+                }
+            }
+            if !self.configs.is_empty() {
+                if let Ok(mut g) = self.configs_acc.lock() {
+                    g.append(&mut self.configs);
+                }
+            }
+        }
+    }
+
+    let threads = rayon::current_num_threads().clamp(1, 12);
     let walker = WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
+        .threads(threads)
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -41,26 +85,56 @@ pub fn list_repo_files(repo_root: &Path) -> Result<Vec<(PathBuf, String)>> {
             }
             true
         })
-        .build();
+        .build_parallel();
 
-    for entry in walker.flatten() {
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let abs = entry.path().to_path_buf();
-        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if Language::from_extension(ext) == Language::Unknown {
-            continue;
-        }
-        if let Ok(rel) = abs.strip_prefix(repo_root) {
-            let rel_norm = rel.to_string_lossy().replace('\\', "/");
-            if !rel_norm.is_empty() {
-                out.push((abs, rel_norm));
+    walker.run(|| {
+        let mut buf = ThreadBuf {
+            files: Vec::with_capacity(256),
+            configs: Vec::with_capacity(16),
+            files_acc: &files_acc,
+            configs_acc: &configs_acc,
+        };
+        Box::new(move |entry_res| {
+            if let Ok(entry) = entry_res {
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    let abs = entry.path();
+                    let is_cfg = entry
+                        .file_name()
+                        .to_str()
+                        .map(is_resolver_config_filename)
+                        .unwrap_or(false);
+                    let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    let is_src = Language::from_extension(ext) != Language::Unknown;
+                    if is_src || is_cfg {
+                        if let Ok(rel) = abs.strip_prefix(repo_root) {
+                            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                            if !rel_norm.is_empty() {
+                                if is_src {
+                                    buf.files.push((abs.to_path_buf(), rel_norm.clone()));
+                                }
+                                if is_cfg {
+                                    buf.configs.push((abs.to_path_buf(), rel_norm));
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }
-    }
-    out.sort_by(|a, b| a.1.cmp(&b.1));
-    Ok(out)
+            WalkState::Continue
+        })
+    });
+
+    let mut files = files_acc.into_inner().unwrap_or_default();
+    let mut configs = configs_acc.into_inner().unwrap_or_default();
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    configs.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok((files, configs))
+}
+
+/// Walk the repository respecting `.gitignore` and skipping heavy build/vendor folders.
+/// Returns `(abs_path, normalized_rel_path)` pairs for supported languages.
+pub fn list_repo_files(repo_root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    list_repo_files_and_configs(repo_root).map(|(f, _)| f)
 }
 
 /// Extract file co-change pairs from git history (`git log --name-only`).
