@@ -12591,3 +12591,209 @@ export function f({ newId, a: { deep } }: any, [first]: any[], ...rest: any[]) {
     assert_eq!(tag("app/plain.js", "g", "onDone").as_deref(), Some("@param:onDone"));
     assert_eq!(tag("app/plain.js", "g", "x").as_deref(), Some("@local:pattern"));
 }
+
+/// (src_path, src_qname, dst_path, dst_qname, detail) for every `calls` / `references` edge.
+type PrecEdge = (String, String, String, String, String);
+
+fn prec_edges(root: &std::path::Path) -> Vec<PrecEdge> {
+    let store = GraphStore::open(root).unwrap();
+    let files: std::collections::HashMap<i64, String> = store
+        .all_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.id, f.path))
+        .collect();
+    let syms: std::collections::HashMap<i64, ripgraph::model::Symbol> = store
+        .all_symbols()
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let mut out: Vec<PrecEdge> = store
+        .all_edges()
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.kind, EdgeKind::Calls | EdgeKind::References))
+        .filter_map(|e| {
+            let dst = syms.get(&e.dst_symbol_id?)?;
+            let src_q = e
+                .src_symbol_id
+                .and_then(|id| syms.get(&id))
+                .map(|s| s.qualified_name.clone())
+                .unwrap_or_else(|| "<module>".to_string());
+            Some((
+                files.get(&e.src_file_id)?.clone(),
+                src_q,
+                dst.file_path.clone(),
+                dst.qualified_name.clone(),
+                e.detail.to_string(),
+            ))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn prec_index(files: &[(&str, &str)]) -> (TempDir, Vec<PrecEdge>) {
+    let tmp = TempDir::new().unwrap();
+    for (rel, txt) in files {
+        write_test_file(&tmp, rel, txt);
+    }
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let edges = prec_edges(tmp.path());
+    (tmp, edges)
+}
+
+fn prec_find<'a>(edges: &'a [PrecEdge], src: &str, src_q: &str, dst: &str, dst_q: &str) -> Vec<&'a PrecEdge> {
+    edges
+        .iter()
+        .filter(|e| {
+            e.0 == src && (src_q == "*" || e.1 == src_q) && e.2 == dst && (dst_q == "*" || e.3 == dst_q)
+        })
+        .collect()
+}
+
+fn prec_assert_absent(edges: &[PrecEdge], src: &str, src_q: &str, dst: &str, dst_q: &str) {
+    let hits = prec_find(edges, src, src_q, dst, dst_q);
+    assert!(hits.is_empty(), "wrong edge {}:{} -> {}:{} must not exist: {:?}", src, src_q, dst, dst_q, hits);
+}
+
+fn prec_assert_present(edges: &[PrecEdge], src: &str, src_q: &str, dst: &str, dst_q: &str, detail: Option<&str>) {
+    let hits = prec_find(edges, src, src_q, dst, dst_q);
+    assert!(
+        !hits.is_empty(),
+        "edge {}:{} -> {}:{} must exist; all edges:\n{:#?}",
+        src, src_q, dst, dst_q, edges
+    );
+    if let Some(d) = detail {
+        assert!(hits.iter().any(|e| e.4 == d), "edge {}:{} -> {}:{} must have detail {}: {:?}", src, src_q, dst, dst_q, d, hits);
+    }
+}
+
+#[test]
+fn prec_renamed_destructuring_does_not_link_local_name() {
+    let (_t, e) = prec_index(&[
+        ("a/useItems.ts", "async function deleteItem(id: string) { return id; }\nexport function useDeleteItem() {\n  return { mutate: (id: string) => deleteItem(id) };\n}\n"),
+        ("b/ItemCard.tsx", "import { useDeleteItem } from '../a/useItems';\nexport function ItemCard() {\n  const { mutate: deleteItem } = useDeleteItem();\n  return deleteItem('1');\n}\n"),
+    ]);
+    prec_assert_absent(&e, "b/ItemCard.tsx", "ItemCard", "a/useItems.ts", "deleteItem");
+    prec_assert_present(&e, "b/ItemCard.tsx", "ItemCard", "a/useItems.ts", "useDeleteItem", Some("imported_symbol"));
+    prec_assert_present(&e, "a/useItems.ts", "useDeleteItem", "a/useItems.ts", "deleteItem", Some("same_file"));
+}
+
+#[test]
+fn prec_use_state_setter_does_not_link_global() {
+    let (_t, e) = prec_index(&[
+        ("c/rename.ts", "function setTitle(x: string) { return x; }\nexport const z = () => setTitle('a');\n"),
+        ("d/page.tsx", "import { useState } from 'react';\nexport function Page() {\n  const [title, setTitle] = useState('');\n  setTitle('x');\n  return title;\n}\n"),
+    ]);
+    prec_assert_absent(&e, "d/page.tsx", "*", "c/rename.ts", "setTitle");
+    prec_assert_present(&e, "c/rename.ts", "z", "c/rename.ts", "setTitle", Some("same_file"));
+}
+
+#[test]
+fn prec_destructured_prop_does_not_link_global() {
+    let (_t, e) = prec_index(&[
+        ("c/ids.ts", "function newId() { return 1; }\nexport const y = () => newId();\n"),
+        ("d/Watch.tsx", "export function Watch({ newId }: { newId: () => number }) {\n  return newId();\n}\n"),
+        ("d/watch.js", "export function watchJs({ newId }) {\n  return newId();\n}\n"),
+    ]);
+    prec_assert_absent(&e, "d/Watch.tsx", "*", "c/ids.ts", "newId");
+    prec_assert_absent(&e, "d/watch.js", "*", "c/ids.ts", "newId");
+    prec_assert_present(&e, "c/ids.ts", "y", "c/ids.ts", "newId", Some("same_file"));
+}
+
+#[test]
+fn prec_extra_local_shapes_do_not_link_global() {
+    let (_t, e) = prec_index(&[
+        ("lib/internals.ts", "function callbackFn() { return 1; }\nfunction handleThing() { return 1; }\nfunction itemValue() { return 1; }\nfunction loadConfig() { return 1; }\nfunction onErrorCb() { return 1; }\nfunction pairValue() { return 1; }\nexport const keep = () => [callbackFn(), handleThing(), itemValue(), loadConfig(), onErrorCb(), pairValue()];\n"),
+        ("app/uses.ts", "const { loadConfig } = (globalThis as any).cfg;\nexport function typedParam(callbackFn: () => number) { return callbackFn(); }\nexport function untypedParam(handleThing: any) { return handleThing(); }\nexport function forOf(items: any[]) { for (const { itemValue } of items) itemValue(); }\nexport function forOfArr(items: any[]) { for (const [, pairValue] of items) pairValue(); }\nexport function tryCatch() { try { } catch (onErrorCb: any) { onErrorCb(); } }\nexport function topLevel() { return loadConfig(); }\n"),
+    ]);
+    prec_assert_absent(&e, "app/uses.ts", "*", "lib/internals.ts", "*");
+    for f in ["callbackFn", "handleThing", "itemValue", "loadConfig", "onErrorCb", "pairValue"] {
+        prec_assert_present(&e, "lib/internals.ts", "keep", "lib/internals.ts", f, Some("same_file"));
+    }
+}
+
+#[test]
+fn prec_destructured_key_follows_escaping_and_exports() {
+    let (_t, e) = prec_index(&[
+        ("lib/useCrud.ts", "export function useCrud() {\n  const setInputs = (x: number) => x;\n  return { setInputs };\n}\n"),
+        ("lib/useTransition.ts", "function useTransitionPolyfill() {\n  const startTransition = (cb: () => void) => cb();\n  return [false, startTransition] as const;\n}\nexport const useTransition = useTransitionPolyfill;\n"),
+        ("lib/api.ts", "export function fetchUser(id: string) { return id; }\n"),
+        ("lib/i18n.ts", "export function t(key: string) { return key; }\nexport function useI18n() { return { t }; }\n"),
+        ("lib/image.ts", "export function encodeMeta(x: string) { return x; }\n"),
+        // nest request-scoped-forward-ref.spec.ts: classes returned from a factory, destructured by name
+        ("tests/fixture.spec.ts", "describe('scope', () => {\n  async function createFixture() {\n    class UpdateUsecase {}\n    class CreateUsecase {}\n    return { CreateUsecase, UpdateUsecase };\n  }\n  describe('inner', () => {\n    it('resolves', async () => {\n      const { CreateUsecase, UpdateUsecase } = await createFixture();\n      return [CreateUsecase, UpdateUsecase];\n    });\n  });\n});\n"),
+        // dify use-metadata.ts: the hook's closure wins over a same-named export of another imported file
+        ("lib/format.ts", "export function formatTime(x: number) { return String(x); }\n"),
+        // dify use-plugins.ts: a renamed `mutate` from one hook must not reach another hook's
+        // escaping `mutate` in the same file; an import alias of the hook still links
+        ("lib/plugins.ts", "export function useInstall() { return useMutation(); }\n\
+export function useRefSettings() {\n  const mutate = (x: number) => x;\n  return { mutate };\n}\n\
+function useReadOnlyBase() {\n  const getReadOnly = () => true;\n  return { getReadOnly };\n}\n\
+export function useReadOnly() { return useReadOnlyBase(); }\n"),
+        ("app/inst.ts", "import { useInstall, useRefSettings, useReadOnly } from '../lib/plugins';\nimport { useCrud as useC } from '../lib/useCrud';\n\
+export function inst() {\n  const { mutate: installOrUpdate } = useInstall();\n  installOrUpdate(1);\n}\n\
+export function save() {\n  const { mutate: saveRef } = useRefSettings();\n  saveRef(2);\n}\n\
+export function aliased() {\n  const { setInputs: setIn } = useC();\n  setIn(3);\n}\n\
+export function wrapped() {\n  const { getReadOnly } = useReadOnly();\n  return getReadOnly();\n}\n"),
+        ("lib/useTimestamp.ts", "export default function useTimestamp() {\n  const formatTime = (x: number) => String(x);\n  return { formatTime };\n}\n"),
+        ("app/meta.ts", "import useTimestamp from '../lib/useTimestamp';\nimport { formatTime } from '../lib/format';\n\
+export function useMeta() {\n  const { formatTime: formatTimestamp } = useTimestamp();\n  const a = formatTimestamp(1);\n  return [a, formatTime(2)];\n}\n"),
+        ("app/x.ts", "import { useCrud } from '../lib/useCrud';\nimport { useTransition } from '../lib/useTransition';\nimport * as api from '../lib/api';\nimport { t, useI18n } from '../lib/i18n';\n\
+export function esc() { const { setInputs } = useCrud(); setInputs(1); }\n\
+export function esc2() { const { setInputs: setIn } = useCrud(); setIn(2); }\n\
+export function tuple() { const [, startTransition] = useTransition(); startTransition(() => {}); }\n\
+export function ns() { const { fetchUser } = api; return fetchUser('1'); }\n\
+export function tr() { const { t } = useI18n(); return t('k'); }\n\
+export function top() { return t('x'); }\n\
+export function lazy() { return import('../lib/image').then(({ encodeMeta }) => encodeMeta('m')); }\n"),
+    ]);
+    prec_assert_present(&e, "app/x.ts", "esc", "lib/useCrud.ts", "useCrud::setInputs", Some("imported_file"));
+    prec_assert_present(&e, "app/x.ts", "esc", "lib/useCrud.ts", "useCrud", Some("imported_symbol"));
+    prec_assert_present(&e, "app/x.ts", "esc2", "lib/useCrud.ts", "useCrud::setInputs", Some("imported_file"));
+    prec_assert_present(&e, "app/x.ts", "tuple", "lib/useTransition.ts", "useTransitionPolyfill::startTransition", Some("imported_file"));
+    prec_assert_present(&e, "app/x.ts", "ns", "lib/api.ts", "fetchUser", None);
+    prec_assert_present(&e, "app/x.ts", "tr", "lib/i18n.ts", "t", Some("imported_symbol"));
+    prec_assert_present(&e, "app/x.ts", "top", "lib/i18n.ts", "t", Some("imported_symbol"));
+    prec_assert_present(&e, "app/x.ts", "lazy", "lib/image.ts", "encodeMeta", None);
+    prec_assert_present(&e, "app/meta.ts", "useMeta", "lib/useTimestamp.ts", "useTimestamp::formatTime", Some("imported_file"));
+    prec_assert_absent(&e, "app/inst.ts", "inst", "lib/plugins.ts", "useRefSettings::mutate");
+    prec_assert_present(&e, "app/inst.ts", "save", "lib/plugins.ts", "useRefSettings::mutate", Some("imported_file"));
+    prec_assert_present(&e, "app/inst.ts", "aliased", "lib/useCrud.ts", "useCrud::setInputs", Some("imported_file"));
+    prec_assert_present(&e, "app/inst.ts", "wrapped", "lib/plugins.ts", "useReadOnlyBase::getReadOnly", Some("imported_file"));
+    // value references to destructured names follow the key to the factory's nested declarations
+    let fixture_refs: Vec<_> = e
+        .iter()
+        .filter(|x| x.0 == "tests/fixture.spec.ts" && x.4 == "ts_value_ref")
+        .map(|x| x.3.rsplit("::").next().unwrap().to_string())
+        .collect();
+    assert!(
+        fixture_refs.contains(&"CreateUsecase".to_string()) && fixture_refs.contains(&"UpdateUsecase".to_string()),
+        "{fixture_refs:?}"
+    );
+    // the only edge to lib/format.ts is the explicit `formatTime(2)` import call
+    let fmt: Vec<_> = prec_find(&e, "app/meta.ts", "useMeta", "lib/format.ts", "formatTime");
+    assert!(fmt.len() == 1 && fmt[0].4 == "imported_symbol", "{fmt:?}");
+}
+
+#[test]
+fn prec_require_destructuring_keeps_cjs_link() {
+    let (_t, e) = prec_index(&[
+        ("g/cjs.js", "function cjsFn() { return 1; }\nmodule.exports = { cjsFn };\n"),
+        ("h/use.ts", "const { cjsFn } = require('../g/cjs');\nexport function use() { cjsFn(); }\n"),
+        // nest repl.ts: lazy-loading several modules at once keeps the old (name-tier) links
+        ("r/assign.ts", "export function assignToObject(a: object, b: object) { return Object.assign(a, b); }\n"),
+        ("r/cmds.ts", "export function defineCommands(x: object) { return x; }\n"),
+        ("r/repl.ts", "export async function repl() {\n  const [{ assignToObject }, { defineCommands }] = await Promise.all([\n    import('./assign.js'),\n    import('./cmds.js'),\n  ]);\n  assignToObject({}, {});\n  defineCommands({});\n}\n"),
+        // dify recorder.ts: a helper wrapping the dynamic import still loads that module
+        ("w/enc.ts", "export function createEncoder() { return 1; }\n"),
+        ("w/rec.ts", "declare function waitForAbort<T>(p: Promise<T>, s: AbortSignal): Promise<T>;\n\
+export async function rec(signal: AbortSignal) {\n  const { createEncoder } = await waitForAbort(import('./enc'), signal);\n  return createEncoder();\n}\n"),
+    ]);
+    prec_assert_present(&e, "h/use.ts", "use", "g/cjs.js", "cjsFn", Some("unique_global"));
+    prec_assert_present(&e, "r/repl.ts", "repl", "r/assign.ts", "assignToObject", None);
+    prec_assert_present(&e, "r/repl.ts", "repl", "r/cmds.ts", "defineCommands", None);
+    prec_assert_present(&e, "w/rec.ts", "rec", "w/enc.ts", "createEncoder", None);
+}

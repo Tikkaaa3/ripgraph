@@ -2576,6 +2576,66 @@ fn resolve_and_store_edges_impl(
                 .push(s);
         }
     }
+    // TS/JS test files skip the `@nested` / `@escaping` analysis, so a function declared inside another
+    // function there (`function setup() { function Owner() {} return { Owner }; }`) is stored with a
+    // top-level qualified name. Collect those lexically nested symbols: destructured-key lookups treat
+    // them like `@escaping` closures, and the ES-module visibility gate never treats them as top-level.
+    let test_nested_ids: HashSet<i64> = {
+        let mut out: HashSet<i64> = HashSet::new();
+        for (fid, list) in &syms_by_file {
+            let Some(f) = file_by_id.get(fid) else {
+                continue;
+            };
+            if !f.is_test
+                || !matches!(
+                    f.language,
+                    Language::TypeScript | Language::Tsx | Language::JavaScript
+                )
+            {
+                continue;
+            }
+            let mut fns: Vec<&ResolverSymbol> = list
+                .iter()
+                .copied()
+                .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+                .collect();
+            fns.sort_by(|a, b| {
+                a.start_line
+                    .cmp(&b.start_line)
+                    .then(b.end_line.cmp(&a.end_line))
+                    .then(a.qualified_name.cmp(&b.qualified_name))
+            });
+            let mut open: Vec<&ResolverSymbol> = Vec::new();
+            for s in fns {
+                while open.last().is_some_and(|o| o.end_line < s.start_line) {
+                    open.pop();
+                }
+                if s.kind == SymbolKind::Function
+                    && open
+                        .last()
+                        .is_some_and(|o| o.start_line < s.start_line && s.end_line <= o.end_line)
+                {
+                    out.insert(s.id);
+                }
+                open.push(s);
+            }
+        }
+        out
+    };
+    let test_nested_by_file_name = |fid: i64, name: &str| -> Vec<&ResolverSymbol> {
+        if test_nested_ids.is_empty() {
+            return Vec::new();
+        }
+        syms_by_file_name
+            .get(&(fid, name))
+            .map(|list| {
+                list.iter()
+                    .copied()
+                    .filter(|s| test_nested_ids.contains(&s.id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     timer.mark("resolver_maps", &[]);
 
     // =========================================================================
@@ -4025,6 +4085,49 @@ fn resolve_and_store_edges_impl(
                         }
                         mod_local_binds.and_then(|m| m.get(var)).cloned()
                     };
+                    // Receiver / value-type lookups: like `lookup_local_bind`, but destructuring-pattern
+                    // locals (`@destr:`, `@param:`, `@local:pattern`) are transparent (the walk continues
+                    // to enclosing scopes), so
+                    // `x.foo()` resolves exactly as it did before destructured names were recorded.
+                    let lookup_recv_bind = |var: &str| -> Option<String> {
+                        let keep = |v: &String| {
+                            !v.starts_with("@destr:")
+                                && !v.starts_with("@param:")
+                                && v != crate::parser::TS_PATTERN_LOCAL_TAG
+                        };
+                        if let Some(v) = fn_local_binds.and_then(|m| m.get(var)).filter(|v| keep(v)) {
+                            return Some(v.clone());
+                        }
+                        if let Some(scopes) = file_fn_scopes {
+                            let mut cur: &str = caller_qname.as_str();
+                            while let Some((parent, _)) = cur.rsplit_once("::") {
+                                if let Some(v) =
+                                    scopes.get(parent).and_then(|m| m.get(var)).filter(|v| keep(v))
+                                {
+                                    return Some(v.clone());
+                                }
+                                cur = parent;
+                            }
+                        }
+                        mod_local_binds.and_then(|m| m.get(var)).filter(|v| keep(v)).cloned()
+                    };
+                    // `true` when `var` is bound in the caller's function scope (or an enclosing one),
+                    // i.e. NOT only at module level.
+                    let is_fn_scope_bound = |var: &str| -> bool {
+                        if fn_local_binds.map(|m| m.contains_key(var)).unwrap_or(false) {
+                            return true;
+                        }
+                        if let Some(scopes) = file_fn_scopes {
+                            let mut cur: &str = caller_qname.as_str();
+                            while let Some((parent, _)) = cur.rsplit_once("::") {
+                                if scopes.get(parent).map(|m| m.contains_key(var)).unwrap_or(false) {
+                                    return true;
+                                }
+                                cur = parent;
+                            }
+                        }
+                        false
+                    };
 
         // Dedicated path for `@type` references (Rust struct literals, enum/variant patterns,
         // type annotations, GPUI action handlers) -> resolve ONLY against type/const definitions
@@ -4268,7 +4371,7 @@ fn resolve_and_store_edges_impl(
                     }
                     None
                 };
-                let raw_local_bind = lookup_local_bind(prop_tail);
+                let raw_local_bind = lookup_recv_bind(prop_tail);
                 if raw_local_bind
                     .as_deref()
                     .map(|s| s.starts_with("@obj") || s.starts_with("@fn:"))
@@ -4752,7 +4855,7 @@ fn resolve_and_store_edges_impl(
                             }
                         }
                     }
-                } else if let Some(ty) = lookup_local_bind(val_tail)
+                } else if let Some(ty) = lookup_recv_bind(val_tail)
                     .filter(|t| !t.starts_with('@'))
                     .or_else(|| {
                         caller_owner
@@ -4830,6 +4933,48 @@ fn resolve_and_store_edges_impl(
                         if let Some(dst) = sym_by_file_qname.get(&(*file_id, target_q)) {
                             if Some(dst.id) != src_sym_id {
                                 val_hits.push((*dst, 0.78, "local_fn_ref"));
+                            }
+                        }
+                    }
+                    // `const { CreateUsecase } = await createFixture()`: a value-destructured key may
+                    // name a declaration nested in a same-file factory that returns it. Follow the KEY
+                    // to nested same-file declarations only (never the caller's own closures); no
+                    // top-level or cross-file name lookup.
+                    Some(ref tag) if tag.starts_with("@destr:") => {
+                        let (key, _) = split_destr_tag(&tag["@destr:".len()..]);
+                        let hits: Vec<&ResolverSymbol> = syms_by_file_name
+                            .get(&(*file_id, key))
+                            .map(|list| {
+                                list.iter()
+                                    .copied()
+                                    .filter(|dst| {
+                                        matches!(
+                                            dst.kind,
+                                            SymbolKind::Function
+                                                | SymbolKind::Class
+                                                | SymbolKind::Constant
+                                        ) && Some(dst.id) != src_sym_id
+                                            && dst.qualified_name.rsplit_once("::").is_some_and(
+                                                |(owner, _)| {
+                                                    // A `describe:` block is a test scope, not a function
+                                                    // that could destructure its own closure.
+                                                    owner
+                                                        .rsplit("::")
+                                                        .next()
+                                                        .is_some_and(|seg| seg.starts_with("describe:"))
+                                                        || (caller_qname.as_str() != owner
+                                                            && !caller_qname
+                                                                .strip_prefix(owner)
+                                                                .is_some_and(|rest| rest.starts_with("::")))
+                                                },
+                                            )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if hits.len() <= 3 {
+                            for dst in hits {
+                                val_hits.push((dst, 0.78, "ts_value_ref"));
                             }
                         }
                     }
@@ -5280,8 +5425,8 @@ fn resolve_and_store_edges_impl(
                 let has_local_shadow = file_imp_binds
                     .and_then(|m| m.get(first_seg).or_else(|| m.get(recv_tail)))
                     .is_some()
-                    || lookup_local_bind(first_seg).is_some()
-                    || lookup_local_bind(recv_tail).is_some();
+                    || lookup_recv_bind(first_seg).is_some()
+                    || lookup_recv_bind(recv_tail).is_some();
                 if is_ts_ext && !has_local_shadow {
                     continue;
                 }
@@ -5810,7 +5955,7 @@ fn resolve_and_store_edges_impl(
                     None
                 };
 
-                let raw_local_bind = lookup_local_bind(recv_tail);
+                let raw_local_bind = lookup_recv_bind(recv_tail);
 
                 // Local object literal (`const mock = { ping: () => 5 }; mock.ping()` or
                 // `let catsService = { findAll: () => ['test'] }; catsService.findAll()`):
@@ -6342,6 +6487,10 @@ fn resolve_and_store_edges_impl(
             {
                 continue;
             }
+            // Destructured local: `(key, from_value)` for `@destr:<key>` (true) / `@param:<key>` (false).
+            // Only the property key is ever looked up, never the local name.
+            // (key, value-destructured, function the value came from)
+            let mut destr_key: Option<(String, bool, Option<String>)> = None;
             // 0b: In TS/TSX/JS, skip bare calls to external package imports or local parameters/variables
             // (e.g. `new Promise((resolve) => { resolve(1); })`, `<ExternalDialog />`)
             if matches!(
@@ -6369,13 +6518,32 @@ fn resolve_and_store_edges_impl(
                         } else {
                             continue;
                         }
-                    } else if local_tag == "@local" || local_tag.starts_with("@obj") {
+                    } else if local_tag == "@local"
+                        || local_tag == crate::parser::TS_PATTERN_LOCAL_TAG
+                        || local_tag.starts_with("@obj")
+                    {
+                        continue;
+                    } else if let Some(key) = local_tag.strip_prefix("@destr:") {
+                        let (key, hint) = split_destr_tag(key);
+                        destr_key = Some((key.to_string(), true, hint.map(str::to_string)));
+                    } else if let Some(key) = local_tag.strip_prefix("@param:") {
+                        destr_key = Some((key.to_string(), false, None));
+                    } else if matches!(local_tag.as_str(), "any" | "unknown")
+                        && is_fn_scope_bound(callee_name)
+                    {
+                        // Function-local value annotated `any` / `unknown` (`(handler: any) => handler()`):
+                        // a parameter or variable of unknown type, never a declaration found by name.
                         continue;
                     }
                 }
             }
-            // 1a: Explicit imported symbol binding
-            if resolved.is_empty() {
+            // 1a: Explicit imported symbol binding (a renamed destructured local never names an import;
+            // `const { t } = useI18n()` next to `import { t }` keeps today's import link)
+            if resolved.is_empty()
+                && destr_key
+                    .as_ref()
+                    .is_none_or(|(k, _, _)| k.as_str() == callee_name.as_str())
+            {
                 if let Some(binds) = file_imp_binds {
                     if let Some((dst_fid, orig_name)) = binds.get(callee_name) {
                         let target_name = orig_name.as_deref().unwrap_or(callee_name);
@@ -6405,6 +6573,162 @@ fn resolve_and_store_edges_impl(
                             }
                         }
                     }
+                }
+            }
+
+            // `@destr:<key>` / `@param:<key>`: skip every by-name tier (same file, Tauri, global) and
+            // follow ONLY the destructured key into escaping closures (same file, then imported files);
+            // a value-destructured key (`@destr:`) may also name an exported symbol of an imported file
+            // (directly or through a re-export barrel). No match means no edge.
+            if let Some((key, from_value, hint)) =
+                destr_key.as_ref().map(|(k, v, h)| (k.as_str(), *v, h.as_deref()))
+            {
+                if resolved.is_empty() {
+                    // `{ mutate: save } = useSave()` where the file holding an escaping closure also
+                    // declares a top-level FUNCTION `useSave` (an alias constant such as
+                    // `export const useSave = useSavePolyfill` does not count): closures owned by
+                    // `useSave` win, and a closure owned by a DIFFERENT exported function is never what
+                    // `useSave()` returns (`useInstallOrUpdate()` vs `useReferenceSettings::mutate`).
+                    // Closures of non-exported functions stay (`useX = () => useXBase()` wrappers), as do
+                    // test-file helpers, whose flat qnames carry no owner.
+                    let source_owner = |fid: i64, dst: &ResolverSymbol| -> Option<bool> {
+                        let h = hint?;
+                        let (owner, _) = dst.qualified_name.rsplit_once("::")?;
+                        let owner_top = owner.split("::").next().unwrap_or(owner);
+                        if owner_top == h {
+                            return Some(true);
+                        }
+                        let defines_source = syms_by_file_name.get(&(fid, h)).is_some_and(|list| {
+                            list.iter()
+                                .any(|s| s.qualified_name == h && s.kind == SymbolKind::Function)
+                        });
+                        let owner_exported = sym_by_file_qname
+                            .get(&(fid, owner_top))
+                            .is_some_and(|o| o.exported);
+                        (defines_source && owner_exported).then_some(false)
+                    };
+                    // Keep hits owned by the source function when there are any, else drop the ones
+                    // owned by another exported function.
+                    let narrow_to_source = |hits: &mut Vec<(i64, &ResolverSymbol)>| {
+                        if hits.iter().any(|(fid, d)| source_owner(*fid, d) == Some(true)) {
+                            hits.retain(|(fid, d)| source_owner(*fid, d) == Some(true));
+                        } else {
+                            hits.retain(|(fid, d)| source_owner(*fid, d) != Some(false));
+                        }
+                    };
+                    // A function never destructures its OWN closure out of a call result
+                    // (`useConfig() { const { handleModelChanged: h } = useConfigVision(); h() }` must not
+                    // pick `useConfig::handleModelChanged`), so skip same-file hits owned by the caller.
+                    let not_own_closure = |dst: &&ResolverSymbol| -> bool {
+                        if Some(dst.id) == src_sym_id {
+                            return false;
+                        }
+                        match dst.qualified_name.rsplit_once("::") {
+                            Some((owner, _)) => {
+                                caller_qname.as_str() != owner
+                                    && !caller_qname
+                                        .strip_prefix(owner)
+                                        .is_some_and(|rest| rest.starts_with("::"))
+                            }
+                            None => true,
+                        }
+                    };
+                    let mut esc_same_f: Vec<(i64, &ResolverSymbol)> = escaping_by_file_name
+                        .get(&(*file_id, key))
+                        .map(|list| {
+                            list.iter().copied().filter(not_own_closure).map(|d| (*file_id, d)).collect()
+                        })
+                        .unwrap_or_default();
+                    narrow_to_source(&mut esc_same_f);
+                    let mut esc_same: Vec<&ResolverSymbol> = esc_same_f.into_iter().map(|(_, d)| d).collect();
+                    let test_nested_same: Vec<&ResolverSymbol> = if esc_same.is_empty() {
+                        test_nested_by_file_name(*file_id, key)
+                            .into_iter()
+                            .filter(|dst| Some(dst.id) != src_sym_id)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if esc_same.len() == 1 {
+                        resolved.push((esc_same.remove(0), 0.88, "same_file"));
+                    } else if !test_nested_same.is_empty() && test_nested_same.len() <= 3 {
+                        for dst in test_nested_same {
+                            resolved.push((dst, 0.88, "same_file"));
+                        }
+                    } else if !ignored_calls.contains(key)
+                        && !ignored_calls.contains(key.to_ascii_lowercase().as_str())
+                    {
+                        if let Some(imps) = file_imports {
+                            // Escaping closures of imported files first (`{ formatTime: f } = useTimestamp()`
+                            // must reach `useTimestamp::formatTime`, not an exported `formatTime` of another
+                            // imported file), then exported symbols by key (`{ fetchUser } = api`).
+                            let mut imp_hits_f: Vec<(i64, &ResolverSymbol)> = Vec::new();
+                            for dst_fid in imps {
+                                if let Some(list) = escaping_by_file_name.get(&(*dst_fid, key)) {
+                                    imp_hits_f.extend(list.iter().map(|d| (*dst_fid, *d)));
+                                }
+                                imp_hits_f.extend(
+                                    test_nested_by_file_name(*dst_fid, key).into_iter().map(|d| (*dst_fid, d)),
+                                );
+                            }
+                            narrow_to_source(&mut imp_hits_f);
+                            let mut imp_hits: Vec<&ResolverSymbol> =
+                                imp_hits_f.into_iter().map(|(_, d)| d).collect();
+                            if imp_hits.is_empty() && from_value {
+                                for dst_fid in imps {
+                                    if let Some(list) = syms_by_file_name.get(&(*dst_fid, key)) {
+                                        for dst in list {
+                                            if dst.exported
+                                                && dst.kind != SymbolKind::Method
+                                                && !matches!(
+                                                    dst.kind,
+                                                    SymbolKind::Interface | SymbolKind::TypeAlias
+                                                )
+                                            {
+                                                imp_hits.push(*dst);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if imp_hits.is_empty() && from_value {
+                                // `const { exportToSvg } = lib` with `lib: typeof import('pkg')`: follow
+                                // the key through re-export barrels of imported files.
+                                let mut seen_sids: HashSet<i64> = HashSet::new();
+                                for &dst_fid in imps {
+                                    if let Some((_rfid, rsid)) = resolve_through_barrels(
+                                        dst_fid,
+                                        key,
+                                        &syms_by_file_name,
+                                        &barrel_star,
+                                        &barrel_named,
+                                        &mut barrel_cache,
+                                    ) {
+                                        if let Some(dst) = sym_by_id.get(&rsid) {
+                                            if dst.exported
+                                                && dst.kind != SymbolKind::Method
+                                                && !matches!(
+                                                    dst.kind,
+                                                    SymbolKind::Interface | SymbolKind::TypeAlias
+                                                )
+                                                && seen_sids.insert(dst.id)
+                                            {
+                                                imp_hits.push(*dst);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !imp_hits.is_empty() && imp_hits.len() <= 3 {
+                                for dst in imp_hits {
+                                    resolved.push((dst, 0.85, "imported_file"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if resolved.is_empty() {
+                    continue;
                 }
             }
 
@@ -8189,4 +8513,13 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
         return None;
     }
     Some(leaf.to_string())
+}
+
+/// Split the payload of a `@destr:` binding tag into the destructured key and, when recorded, the
+/// plain function the value came from (`mutate<-useSave` -> (`mutate`, Some(`useSave`))).
+fn split_destr_tag(payload: &str) -> (&str, Option<&str>) {
+    match payload.split_once("<-") {
+        Some((k, h)) => (k, Some(h)),
+        None => (payload, None),
+    }
 }
