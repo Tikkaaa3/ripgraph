@@ -180,13 +180,211 @@ fn union_dirty_paths(cur_dirty: &[String], prev_dirty: &[String]) -> Vec<String>
     all
 }
 
-fn file_mtime(path: &Path) -> i64 {
+fn file_mtime_and_ns(path: &Path) -> (i64, i64) {
     fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map(|d| (d.as_secs() as i64, d.as_nanos() as i64))
+        .unwrap_or((0, 0))
+}
+
+fn file_mtime(path: &Path) -> i64 {
+    file_mtime_and_ns(path).0
+}
+
+fn path_mtime_ns_and_size(path: &Path) -> Option<(i64, i64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len() as i64))
+}
+
+fn dir_mtime_ns(path: &Path) -> Option<i64> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+}
+
+fn save_config_file_stats(store: &GraphStore, cfg_files: &[(PathBuf, String)]) {
+    let mut stats: Vec<(String, i64, i64)> = Vec::with_capacity(cfg_files.len());
+    for (abs, rel) in cfg_files {
+        let (m, sz) = path_mtime_ns_and_size(abs).unwrap_or((0, 0));
+        stats.push((rel.clone(), m, sz));
+    }
+    if let Ok(json) = serde_json::to_string(&stats) {
+        let _ = store.set_meta("config_file_stats", &json);
+    }
+}
+
+fn refresh_dir_stats_for_paths(store: &mut GraphStore, repo_root: &Path, rel_paths: &[String]) {
+    let mut dirs: HashSet<String> = HashSet::new();
+    for rel in rel_paths {
+        let mut cur = rel.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            dirs.insert(parent.to_string());
+            cur = parent;
+        }
+        dirs.insert(String::new());
+    }
+    let mut updates: Vec<(String, i64)> = Vec::new();
+    for d in dirs {
+        let abs = if d.is_empty() {
+            repo_root.to_path_buf()
+        } else {
+            repo_root.join(&d)
+        };
+        if let Some(m) = dir_mtime_ns(&abs) {
+            if m > 0 {
+                updates.push((d, m));
+            }
+        }
+    }
+    let _ = store.upsert_dir_stats(&updates);
+}
+
+enum StatCacheCheck {
+    Clean,
+    CleanAfterDirRefresh(Vec<(String, i64)>),
+    DirtyTargets {
+        targets: Vec<String>,
+        refreshed_dirs: Vec<(String, i64)>,
+    },
+    Fallback,
+}
+
+/// Parallel `rayon` stat-cache check for Phase 5.3 auto-sync (used when HEAD is unchanged):
+/// verifies all indexed files `(mtime_ns, size)`, tracked config files, and tracked `dir_stats`
+/// without spawning `git status` (~25-40 ms on 15k files vs ~115 ms for `git status`).
+fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
+    let Ok(file_stats) = store.file_stat_cache() else {
+        return StatCacheCheck::Fallback;
+    };
+    let Ok(dir_stats) = store.dir_stat_cache() else {
+        return StatCacheCheck::Fallback;
+    };
+    if dir_stats.is_empty() || file_stats.is_empty() {
+        return StatCacheCheck::Fallback;
+    }
+    let Some(cfg_stats_raw) = store.get_meta("config_file_stats").ok().flatten() else {
+        return StatCacheCheck::Fallback;
+    };
+    let Ok(cfg_stats) = serde_json::from_str::<Vec<(String, i64, i64)>>(&cfg_stats_raw) else {
+        return StatCacheCheck::Fallback;
+    };
+    for (rel, old_m, old_sz) in &cfg_stats {
+        if *old_m <= 0 {
+            return StatCacheCheck::Fallback;
+        }
+        match path_mtime_ns_and_size(&repo_root.join(rel)) {
+            Some((cur_m, cur_sz)) if cur_m == *old_m && cur_sz == *old_sz => {}
+            _ => return StatCacheCheck::Fallback,
+        }
+    }
+
+    let (dirty_files_res, dirty_dirs_res): (Vec<(String, bool)>, Vec<(String, Option<i64>)>) =
+        rayon::join(
+            || {
+                file_stats
+                    .par_iter()
+                    .filter_map(|(rel, old_m, old_sz)| {
+                        if *old_m <= 0 {
+                            return Some((rel.clone(), true));
+                        }
+                        match path_mtime_ns_and_size(&repo_root.join(rel)) {
+                            Some((cur_m, cur_sz)) if cur_m == *old_m && cur_sz == *old_sz => None,
+                            _ => Some((rel.clone(), false)),
+                        }
+                    })
+                    .collect()
+            },
+            || {
+                dir_stats
+                    .par_iter()
+                    .filter_map(|(rel, old_m)| {
+                        let abs = if rel.is_empty() {
+                            repo_root.to_path_buf()
+                        } else {
+                            repo_root.join(rel)
+                        };
+                        match dir_mtime_ns(&abs) {
+                            Some(cur_m) if cur_m == *old_m => None,
+                            other => Some((rel.clone(), other)),
+                        }
+                    })
+                    .collect()
+            },
+        );
+
+    if dirty_files_res.iter().any(|(_, need_fb)| *need_fb) {
+        return StatCacheCheck::Fallback;
+    }
+    let mut dirty_files: Vec<String> = dirty_files_res.into_iter().map(|(p, _)| p).collect();
+
+    if dirty_files.is_empty() && dirty_dirs_res.is_empty() {
+        return StatCacheCheck::Clean;
+    }
+
+    let mut refreshed_dirs: Vec<(String, i64)> = Vec::new();
+    if !dirty_dirs_res.is_empty() {
+        if dirty_dirs_res.len() > 32
+            || dirty_dirs_res
+                .iter()
+                .any(|(d, m)| d.is_empty() || m.is_none())
+        {
+            return StatCacheCheck::Fallback;
+        }
+        let changed_dir_rels: Vec<String> = dirty_dirs_res.iter().map(|(d, _)| d.clone()).collect();
+        for (d, m) in dirty_dirs_res {
+            if let Some(mv) = m {
+                refreshed_dirs.push((d, mv));
+            }
+        }
+        let Some((dir_dirty, any_cfg)) =
+            git::dirty_working_tree_status_in_dirs(repo_root, &changed_dir_rels)
+        else {
+            return StatCacheCheck::Fallback;
+        };
+        if any_cfg {
+            return StatCacheCheck::Fallback;
+        }
+        dirty_files.extend(dir_dirty);
+    }
+
+    dirty_files.sort();
+    dirty_files.dedup();
+    if dirty_files.is_empty() {
+        return StatCacheCheck::CleanAfterDirRefresh(refreshed_dirs);
+    }
+    StatCacheCheck::DirtyTargets {
+        targets: dirty_files,
+        refreshed_dirs,
+    }
+}
+
+fn append_prev_dirty_files(store: &GraphStore, extra: &[String]) {
+    let mut prev = load_prev_dirty_files(store);
+    prev.extend(extra.iter().cloned());
+    prev.sort();
+    prev.dedup();
+    let _ = store.set_meta("dirty_files_list", &prev.join("\n"));
+    let _ = store.set_meta("dirty_tree_fp", "");
+}
+
+#[derive(Clone)]
+enum SyncDirtyMode {
+    RunGit,
+    Precomputed(Vec<String>, bool),
+    StatCacheVerified,
 }
 
 fn clean_canonicalize(p: &Path) -> PathBuf {
@@ -294,7 +492,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     };
     timer.mark("open", &[]);
 
-    let (repo_files, repo_configs) = git::list_repo_files_and_configs(repo_root)?;
+    let (repo_files, repo_configs, repo_dirs) = git::list_repo_files_configs_and_dirs(repo_root)?;
     let cfg_scan = resolver::seed_config_scan(repo_root, repo_configs);
     let files_removed = if force {
         0
@@ -303,7 +501,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         store.remove_missing_files(&keep_paths)?
     };
 
-    let to_parse: Vec<(PathBuf, String, Option<(Vec<u8>, i64)>)> = repo_files
+    let to_parse: Vec<(PathBuf, String, Option<(Vec<u8>, i64, i64)>)> = repo_files
         .iter()
         .filter_map(|(abs, rel)| {
             if force {
@@ -312,7 +510,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             match existing.get(rel) {
                 None => Some((abs.clone(), rel.clone(), None)),
                 Some((_, old_hash, old_mtime)) => {
-                    let cur_mtime = file_mtime(abs);
+                    let (cur_mtime, cur_mtime_ns) = file_mtime_and_ns(abs);
                     if cur_mtime == *old_mtime {
                         return None;
                     }
@@ -320,7 +518,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                         Ok(bytes) => {
                             let h = blake3::hash(&bytes).to_hex().to_string();
                             if h != *old_hash {
-                                Some((abs.clone(), rel.clone(), Some((bytes, cur_mtime))))
+                                Some((abs.clone(), rel.clone(), Some((bytes, cur_mtime, cur_mtime_ns))))
                             } else {
                                 None
                             }
@@ -358,8 +556,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                 s.spawn(move || {
                     to_parse.into_par_iter().for_each_with(tx, |tx, (abs, rel, preloaded)| {
                         let parsed = match preloaded {
-                            Some((bytes, mtime)) => {
-                                parser::parse_file_with_bytes(repo_root, &abs, &rel, bytes, mtime)
+                            Some((bytes, mtime, mtime_ns)) => {
+                                parser::parse_file_with_bytes(repo_root, &abs, &rel, bytes, mtime, mtime_ns)
                             }
                             None => parser::parse_file(repo_root, &abs, &rel),
                         };
@@ -419,6 +617,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             save_dirty_tree_state(&store, repo_root, &dirty);
         }
     }
+    let _ = store.replace_dir_stats(&repo_dirs);
+    save_config_file_stats(&store, &cfg_scan.files);
 
     let (files_total, symbols_total, edges_total) = store.counts()?;
     timer.mark("meta", &[]);
@@ -446,20 +646,27 @@ fn sync_files_impl(
 ) -> Result<IndexStats> {
     let mut timer = StageTimer::new();
     reset_parse_timings();
-    sync_files_with_timer(repo_root, paths, known_cfg_unchanged, &mut timer)
+    sync_files_with_timer(
+        repo_root,
+        paths,
+        known_cfg_unchanged,
+        SyncDirtyMode::RunGit,
+        &mut timer,
+    )
 }
 
 fn sync_files_with_timer(
     repo_root: &Path,
     paths: &[String],
     known_cfg_unchanged: bool,
+    dirty_mode: SyncDirtyMode,
     timer: &mut StageTimer,
 ) -> Result<IndexStats> {
     if paths.is_empty() {
         let t0 = Instant::now();
         let db_path = store::resolve_db_path(repo_root);
         if db_path.exists() {
-            if let Ok(store) = GraphStore::open(repo_root) {
+            if let Ok(mut store) = GraphStore::open(repo_root) {
                 let (files_total, symbols_total, edges_total) = store.counts()?;
                 if files_total > 0
                     && store.get_meta("config_fingerprint").ok().flatten().is_some()
@@ -469,6 +676,61 @@ fn sync_files_with_timer(
                         store.get_meta("git_head").ok().flatten(),
                     ) {
                         if cur_head == stored_head {
+                            match check_stat_cache(&store, repo_root) {
+                                StatCacheCheck::Clean => {
+                                    timer.mark("stat_cache", &[("dirty", 0)]);
+                                    let cochange_pairs = store
+                                        .get_meta("cochange_pairs")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or(0);
+                                    return Ok(IndexStats {
+                                        files_total,
+                                        files_parsed: 0,
+                                        files_removed: 0,
+                                        symbols_total,
+                                        edges_total,
+                                        cochange_pairs,
+                                        elapsed_ms: t0.elapsed().as_millis(),
+                                    });
+                                }
+                                StatCacheCheck::CleanAfterDirRefresh(dirs) => {
+                                    let _ = store.upsert_dir_stats(&dirs);
+                                    timer.mark("stat_cache", &[("dirty", 0)]);
+                                    let cochange_pairs = store
+                                        .get_meta("cochange_pairs")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or(0);
+                                    return Ok(IndexStats {
+                                        files_total,
+                                        files_parsed: 0,
+                                        files_removed: 0,
+                                        symbols_total,
+                                        edges_total,
+                                        cochange_pairs,
+                                        elapsed_ms: t0.elapsed().as_millis(),
+                                    });
+                                }
+                                StatCacheCheck::DirtyTargets {
+                                    targets,
+                                    refreshed_dirs,
+                                } => {
+                                    let _ = store.upsert_dir_stats(&refreshed_dirs);
+                                    timer.mark("stat_cache", &[("dirty", targets.len() as u128)]);
+                                    drop(store);
+                                    return sync_files_with_timer(
+                                        repo_root,
+                                        &targets,
+                                        true,
+                                        SyncDirtyMode::StatCacheVerified,
+                                        timer,
+                                    );
+                                }
+                                StatCacheCheck::Fallback => {}
+                            }
                             if let Some((dirty, any_config_dirty)) =
                                 git::dirty_working_tree_status(repo_root)
                             {
@@ -478,7 +740,8 @@ fn sync_files_with_timer(
                                         store.get_meta("dirty_tree_fp").ok().flatten();
                                     let prev_dirty = load_prev_dirty_files(&store);
                                     let unchanged = match stored_dfp.as_deref() {
-                                        Some(s) => s == cur_dfp.as_str(),
+                                        Some(s) if !s.is_empty() => s == cur_dfp.as_str(),
+                                        Some(_) => false,
                                         None => dirty.is_empty() && prev_dirty.is_empty(),
                                     };
                                     timer.mark("git_status", &[]);
@@ -506,6 +769,7 @@ fn sync_files_with_timer(
                                             repo_root,
                                             &sync_targets,
                                             true,
+                                            SyncDirtyMode::Precomputed(dirty, any_config_dirty),
                                             timer,
                                         );
                                     }
@@ -550,6 +814,7 @@ fn sync_files_with_timer(
                                         repo_root,
                                         &sync_targets,
                                         true,
+                                        SyncDirtyMode::Precomputed(dirty, any_config_dirty),
                                         timer,
                                     );
                                 }
@@ -680,11 +945,17 @@ fn sync_files_with_timer(
     let cur_head = git::git_head(repo_root);
     let stored_head = store.get_meta("git_head").ok().flatten();
     let head_unchanged = cur_head.is_some() && cur_head == stored_head;
-    let dirty_status = git::dirty_working_tree_status(repo_root);
+    let stat_cache_verified = matches!(dirty_mode, SyncDirtyMode::StatCacheVerified);
+    let dirty_status = match dirty_mode {
+        SyncDirtyMode::RunGit => git::dirty_working_tree_status(repo_root),
+        SyncDirtyMode::Precomputed(dirty, any_cfg) => Some((dirty, any_cfg)),
+        SyncDirtyMode::StatCacheVerified => None,
+    };
     let stored_cfg_fp = store.get_meta("config_fingerprint")?;
     let cfg_proved_unchanged = !any_path_is_cfg
         && stored_cfg_fp.is_some()
         && (known_cfg_unchanged
+            || stat_cache_verified
             || (head_unchanged
                 && dirty_status
                     .as_ref()
@@ -793,7 +1064,7 @@ fn sync_files_with_timer(
                 repo_root,
                 &mut store,
                 &cochanges,
-                sync_cfg_scan,
+                sync_cfg_scan.clone(),
                 timer,
             )?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
@@ -814,6 +1085,22 @@ fn sync_files_with_timer(
 
     if let Some((dirty, _)) = dirty_status {
         save_dirty_tree_state(&store, repo_root, &dirty);
+    } else if stat_cache_verified {
+        let mut touched_rels: Vec<String> = parsed_vec.iter().map(|p| p.rel_path.clone()).collect();
+        touched_rels.extend(deleted_rels.iter().map(|(_, r)| r.clone()));
+        if !touched_rels.is_empty() {
+            append_prev_dirty_files(&store, &touched_rels);
+        }
+    }
+    let mut dir_refresh_rels: Vec<String> = parsed_vec.iter().map(|p| p.rel_path.clone()).collect();
+    dir_refresh_rels.extend(deleted_rels.iter().map(|(_, r)| r.clone()));
+    if !dir_refresh_rels.is_empty() {
+        refresh_dir_stats_for_paths(&mut store, repo_root, &dir_refresh_rels);
+    }
+    if fresh_cfg_fp.is_some() {
+        if let Some(ref scan) = sync_cfg_scan {
+            save_config_file_stats(&store, &scan.files);
+        }
     }
 
     let (files_total, symbols_total, edges_total) = store.counts()?;
@@ -837,7 +1124,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
         return GraphStore::open(repo_root);
     }
     if auto_sync {
-        let store = GraphStore::open(repo_root)?;
+        let mut store = GraphStore::open(repo_root)?;
         // After a schema upgrade (or interrupted first build), the DB file exists but `files` is empty:
         // always rebuild automatically so upgrades never require a manual `ripgraph index`.
         if store.counts()?.0 == 0 {
@@ -845,8 +1132,9 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
             let _ = index_repo(repo_root, 400, false)?;
             return GraphStore::open(repo_root);
         }
-        // Fast path on git repos: if HEAD matches last indexed commit AND `git status` reports
-        // zero dirty config files, avoid walking the full repo tree for `config_fingerprint`.
+        // Fast path on git repos: if HEAD matches last indexed commit, check the parallel stat
+        // cache first (Phase 5.3: ~25-40ms vs ~115ms for `git status`), falling back to git status
+        // if configs changed or >32 dirs changed.
         let stored_cfg_fp = store.get_meta("config_fingerprint").ok().flatten();
         if stored_cfg_fp.is_some() {
             if let (Some(cur_head), Some(stored_head)) = (
@@ -854,6 +1142,33 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                 store.get_meta("git_head").ok().flatten(),
             ) {
                 if cur_head == stored_head {
+                    match check_stat_cache(&store, repo_root) {
+                        StatCacheCheck::Clean => {
+                            return Ok(store);
+                        }
+                        StatCacheCheck::CleanAfterDirRefresh(dirs) => {
+                            let _ = store.upsert_dir_stats(&dirs);
+                            return Ok(store);
+                        }
+                        StatCacheCheck::DirtyTargets {
+                            targets,
+                            refreshed_dirs,
+                        } => {
+                            let _ = store.upsert_dir_stats(&refreshed_dirs);
+                            drop(store);
+                            let mut timer = StageTimer::new();
+                            reset_parse_timings();
+                            let _ = sync_files_with_timer(
+                                repo_root,
+                                &targets,
+                                true,
+                                SyncDirtyMode::StatCacheVerified,
+                                &mut timer,
+                            )?;
+                            return GraphStore::open(repo_root);
+                        }
+                        StatCacheCheck::Fallback => {}
+                    }
                     if let Some((dirty, any_config_dirty)) =
                         git::dirty_working_tree_status(repo_root)
                     {
@@ -862,7 +1177,8 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                             let stored_dfp = store.get_meta("dirty_tree_fp").ok().flatten();
                             let prev_dirty = load_prev_dirty_files(&store);
                             let unchanged = match stored_dfp.as_deref() {
-                                Some(s) => s == cur_dfp.as_str(),
+                                Some(s) if !s.is_empty() => s == cur_dfp.as_str(),
+                                Some(_) => false,
                                 None => dirty.is_empty() && prev_dirty.is_empty(),
                             };
                             if unchanged {
@@ -871,7 +1187,15 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                             let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
                             if !sync_targets.is_empty() {
                                 drop(store);
-                                let _ = sync_files_impl(repo_root, &sync_targets, true)?;
+                                let mut timer = StageTimer::new();
+                                reset_parse_timings();
+                                let _ = sync_files_with_timer(
+                                    repo_root,
+                                    &sync_targets,
+                                    true,
+                                    SyncDirtyMode::Precomputed(dirty, any_config_dirty),
+                                    &mut timer,
+                                )?;
                                 return GraphStore::open(repo_root);
                             }
                         }
@@ -896,7 +1220,15 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                         }
                         if sync_targets.len() <= 100 {
                             drop(store);
-                            let _ = sync_files_impl(repo_root, &sync_targets, true)?;
+                            let mut timer = StageTimer::new();
+                            reset_parse_timings();
+                            let _ = sync_files_with_timer(
+                                repo_root,
+                                &sync_targets,
+                                true,
+                                SyncDirtyMode::Precomputed(dirty, any_config_dirty),
+                                &mut timer,
+                            )?;
                             return GraphStore::open(repo_root);
                         }
                     }

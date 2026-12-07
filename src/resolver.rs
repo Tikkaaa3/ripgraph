@@ -2370,8 +2370,23 @@ fn resolve_and_store_edges_impl(
 
     let files = reader.all_files()?;
     let (symbols, headings, fn_returns) = reader.load_resolver_symbols()?;
-    let raw_imports = reader.raw_imports()?;
     let (default_exports, member_bindings, module_bindings) = reader.raw_crossfile_bindings()?;
+    let raw_imports = if use_persisted_barrels {
+        if let Some(ref sset) = scoped_set {
+            let mut needed_fids: Vec<i64> = sset
+                .iter()
+                .copied()
+                .chain(member_bindings.keys().map(|(fid, _)| *fid))
+                .collect();
+            needed_fids.sort_unstable();
+            needed_fids.dedup();
+            reader.raw_imports_for_file_ids(&needed_fids)?
+        } else {
+            reader.raw_imports()?
+        }
+    } else {
+        reader.raw_imports()?
+    };
     let raw_field_types = reader.raw_field_types()?;
     let raw_supertypes = reader.raw_supertypes()?;
     timer.mark("resolver_load", &[]);

@@ -259,6 +259,8 @@ pub struct ParsedFile {
     pub language: Language,
     pub hash: String,
     pub mtime: i64,
+    pub mtime_ns: i64,
+    pub file_size: i64,
     pub line_count: usize,
     pub is_test: bool,
     pub symbols: Vec<ParsedSymbol>,

@@ -38,23 +38,27 @@ pub(crate) fn is_resolver_config_filename(fname: &str) -> bool {
     ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
 }
 
-/// Walk the repository in parallel respecting `.gitignore` and skipping heavy build/vendor folders.
-/// Returns sorted `(repo_files, config_files)` pairs in a single parallel pass so indexing never
-/// walks the tree twice.
-pub fn list_repo_files_and_configs(
+/// Walk the repository in parallel, returning `(source_files, config_files, dir_stats)` in one pass.
+/// `dir_stats` holds `(normalized_dir_rel, mtime_ns)` for every visited non-ignored directory (with
+/// `""` for `repo_root`) so `ensure_synced` can detect added/deleted/renamed files via parallel stat.
+#[allow(clippy::type_complexity)]
+pub fn list_repo_files_configs_and_dirs(
     repo_root: &Path,
-) -> Result<(Vec<(PathBuf, String)>, Vec<(PathBuf, String)>)> {
+) -> Result<(Vec<(PathBuf, String)>, Vec<(PathBuf, String)>, Vec<(String, i64)>)> {
     use ignore::WalkState;
     use std::sync::Mutex;
 
     let files_acc: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
     let configs_acc: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let dirs_acc: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
 
     struct ThreadBuf<'a> {
         files: Vec<(PathBuf, String)>,
         configs: Vec<(PathBuf, String)>,
+        dirs: Vec<(String, i64)>,
         files_acc: &'a Mutex<Vec<(PathBuf, String)>>,
         configs_acc: &'a Mutex<Vec<(PathBuf, String)>>,
+        dirs_acc: &'a Mutex<Vec<(String, i64)>>,
     }
     impl Drop for ThreadBuf<'_> {
         fn drop(&mut self) {
@@ -66,6 +70,11 @@ pub fn list_repo_files_and_configs(
             if !self.configs.is_empty() {
                 if let Ok(mut g) = self.configs_acc.lock() {
                     g.append(&mut self.configs);
+                }
+            }
+            if !self.dirs.is_empty() {
+                if let Ok(mut g) = self.dirs_acc.lock() {
+                    g.append(&mut self.dirs);
                 }
             }
         }
@@ -91,29 +100,47 @@ pub fn list_repo_files_and_configs(
         let mut buf = ThreadBuf {
             files: Vec::with_capacity(256),
             configs: Vec::with_capacity(16),
+            dirs: Vec::with_capacity(64),
             files_acc: &files_acc,
             configs_acc: &configs_acc,
+            dirs_acc: &dirs_acc,
         };
         Box::new(move |entry_res| {
             if let Ok(entry) = entry_res {
-                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                    let abs = entry.path();
-                    let is_cfg = entry
-                        .file_name()
-                        .to_str()
-                        .map(is_resolver_config_filename)
-                        .unwrap_or(false);
-                    let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    let is_src = Language::from_extension(ext) != Language::Unknown;
-                    if is_src || is_cfg {
-                        if let Ok(rel) = abs.strip_prefix(repo_root) {
+                if let Some(ft) = entry.file_type() {
+                    if ft.is_dir() {
+                        if let Ok(rel) = entry.path().strip_prefix(repo_root) {
                             let rel_norm = rel.to_string_lossy().replace('\\', "/");
-                            if !rel_norm.is_empty() {
-                                if is_src {
-                                    buf.files.push((abs.to_path_buf(), rel_norm.clone()));
-                                }
-                                if is_cfg {
-                                    buf.configs.push((abs.to_path_buf(), rel_norm));
+                            let mtime_ns = entry
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos() as i64)
+                                .unwrap_or(0);
+                            if mtime_ns > 0 {
+                                buf.dirs.push((rel_norm, mtime_ns));
+                            }
+                        }
+                    } else if ft.is_file() {
+                        let abs = entry.path();
+                        let is_cfg = entry
+                            .file_name()
+                            .to_str()
+                            .map(is_resolver_config_filename)
+                            .unwrap_or(false);
+                        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
+                        let is_src = Language::from_extension(ext) != Language::Unknown;
+                        if is_src || is_cfg {
+                            if let Ok(rel) = abs.strip_prefix(repo_root) {
+                                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                                if !rel_norm.is_empty() {
+                                    if is_src {
+                                        buf.files.push((abs.to_path_buf(), rel_norm.clone()));
+                                    }
+                                    if is_cfg {
+                                        buf.configs.push((abs.to_path_buf(), rel_norm));
+                                    }
                                 }
                             }
                         }
@@ -126,8 +153,19 @@ pub fn list_repo_files_and_configs(
 
     let mut files = files_acc.into_inner().unwrap_or_default();
     let mut configs = configs_acc.into_inner().unwrap_or_default();
+    let mut dirs = dirs_acc.into_inner().unwrap_or_default();
     files.sort_by(|a, b| a.1.cmp(&b.1));
     configs.sort_by(|a, b| a.1.cmp(&b.1));
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    dirs.dedup_by(|a, b| a.0 == b.0);
+    Ok((files, configs, dirs))
+}
+
+#[allow(clippy::type_complexity)]
+pub fn list_repo_files_and_configs(
+    repo_root: &Path,
+) -> Result<(Vec<(PathBuf, String)>, Vec<(PathBuf, String)>)> {
+    let (files, configs, _) = list_repo_files_configs_and_dirs(repo_root)?;
     Ok((files, configs))
 }
 
@@ -391,24 +429,7 @@ pub fn changed_files_between_commits(
     Some((changed, any_config_changed))
 }
 
-/// Fast working-tree dirty check via `git status --porcelain -uall` (~25ms even on 3,000+ file repos).
-/// Returns `Some((dirty_supported_files, any_config_dirty))`, or `None` if not a git repo.
-pub fn dirty_working_tree_status(repo_root: &Path) -> Option<(Vec<String>, bool)> {
-    if !repo_root.join(".git").exists() {
-        return None;
-    }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .arg("status")
-        .arg("--porcelain")
-        .arg("-uall")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+fn parse_porcelain_status(stdout: &str) -> (Vec<String>, bool) {
     let mut dirty = Vec::new();
     let mut any_config_dirty = false;
     for line in stdout.lines() {
@@ -443,7 +464,58 @@ pub fn dirty_working_tree_status(repo_root: &Path) -> Option<(Vec<String>, bool)
     }
     dirty.sort();
     dirty.dedup();
-    Some((dirty, any_config_dirty))
+    (dirty, any_config_dirty)
+}
+
+/// Fast working-tree dirty check via `git status --porcelain -uall` (~25ms even on 3,000+ file repos).
+/// Returns `Some((dirty_supported_files, any_config_dirty))`, or `None` if not a git repo.
+pub fn dirty_working_tree_status(repo_root: &Path) -> Option<(Vec<String>, bool)> {
+    if !repo_root.join(".git").exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("status")
+        .arg("--porcelain")
+        .arg("-uall")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Some(parse_porcelain_status(&stdout))
+}
+
+/// Pathspec-scoped `git status --porcelain -uall -- <dirs...>` used when the parallel stat cache
+/// detects mtime changes in only a small set of directories (Phase 5.3).
+pub fn dirty_working_tree_status_in_dirs(
+    repo_root: &Path,
+    dirs: &[String],
+) -> Option<(Vec<String>, bool)> {
+    if dirs.is_empty() || !repo_root.join(".git").exists() {
+        return None;
+    }
+    if dirs.iter().any(|d| d.is_empty() || d.starts_with('-')) {
+        return dirty_working_tree_status(repo_root);
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_root)
+        .arg("status")
+        .arg("--porcelain")
+        .arg("-uall")
+        .arg("--");
+    for d in dirs {
+        cmd.arg(d);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Some(parse_porcelain_status(&stdout))
 }
 
 /// Fast working-tree dirty check via `git status --porcelain -uall` (~25ms even on 3,000+ file repos).

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "41";
+const SCHEMA_VERSION: &str = "42";
 
 pub const SYM_FLAG_TYPE_CHECKING: u8 = 1 << 0;
 pub const SYM_FLAG_PROPERTY: u8 = 1 << 1;
@@ -537,6 +537,8 @@ impl GraphStore {
         self.conn.execute_batch(
             "
             PRAGMA foreign_keys = OFF;
+            DROP TABLE IF EXISTS main.cmd_cache;
+            DROP TABLE IF EXISTS main.dir_stats;
             DROP TABLE IF EXISTS main.edges;
             DROP TABLE IF EXISTS main.barrel_exports;
             DROP TABLE IF EXISTS main.supertypes;
@@ -552,7 +554,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.files_fts;
             DROP TABLE IF EXISTS main.symbols;
             DROP TABLE IF EXISTS main.files;
-            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation', 'barrel_exports_ready');
+            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'config_file_stats', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation', 'barrel_exports_ready', 'graph_gen');
             PRAGMA foreign_keys = ON;
             ",
         )?;
@@ -660,6 +662,8 @@ impl GraphStore {
                 language TEXT NOT NULL,
                 hash TEXT NOT NULL,
                 mtime INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL DEFAULT 0,
+                size INTEGER NOT NULL DEFAULT 0,
                 line_count INTEGER NOT NULL,
                 is_test INTEGER NOT NULL DEFAULT 0
             );
@@ -783,6 +787,17 @@ impl GraphStore {
                 role TEXT NOT NULL,
                 confidence REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS dir_stats (
+                dir_rel TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cmd_cache (
+                key TEXT PRIMARY KEY,
+                graph_gen INTEGER NOT NULL,
+                payload BLOB NOT NULL
+            );
             ",
         )?;
 
@@ -899,10 +914,10 @@ impl GraphStore {
             let mut del_lit_stmt = tx.prepare("DELETE FROM literals WHERE file_id = ?1")?;
             let mut del_sup_stmt = tx.prepare("DELETE FROM supertypes WHERE file_id = ?1")?;
             let mut upd_file_stmt = tx.prepare(
-                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, line_count = ?5, is_test = ?6 WHERE id = ?1",
+                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, mtime_ns = ?5, size = ?6, line_count = ?7, is_test = ?8 WHERE id = ?1",
             )?;
             let mut ins_file_stmt = tx.prepare(
-                "INSERT INTO files (path, language, hash, mtime, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             let mut file_fts_stmt = tx.prepare(
                 "INSERT INTO fts.files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
@@ -977,6 +992,8 @@ impl GraphStore {
                         pf.language.as_str(),
                         pf.hash,
                         pf.mtime,
+                        pf.mtime_ns,
+                        pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 }
                     ])?;
@@ -987,6 +1004,8 @@ impl GraphStore {
                         pf.language.as_str(),
                         pf.hash,
                         pf.mtime,
+                        pf.mtime_ns,
+                        pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 }
                     ])?;
@@ -1164,7 +1183,7 @@ impl GraphStore {
             let tx = fk_guard.conn.transaction()?;
             {
                 let mut ins_file_stmt = tx.prepare(
-                    "INSERT INTO files (path, language, hash, mtime, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?;
                 let mut sym_stmt = tx.prepare(
                     "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
@@ -1219,6 +1238,8 @@ impl GraphStore {
                         pf.language.as_str(),
                         pf.hash,
                         pf.mtime,
+                        pf.mtime_ns,
+                        pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 }
                     ])?;
@@ -2561,6 +2582,104 @@ impl GraphStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Scoped `imports` loader for Phase 3/5 sync when `barrel_exports` are persisted.
+    pub fn raw_imports_for_file_ids(
+        &self,
+        fids: &[i64],
+    ) -> Result<Vec<(i64, String, Option<String>, Option<String>, usize)>> {
+        if fids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in fids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT file_id, raw_module, imported_name, alias, line FROM imports WHERE file_id IN ({})",
+                ph
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)? as usize,
+                ))
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load `(rel_path, mtime_ns, size)` for all indexed files (Phase 5.3 parallel stat cache).
+    pub fn file_stat_cache(&self) -> Result<Vec<(String, i64, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mtime_ns, size FROM files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Load `(dir_rel, mtime_ns)` for all tracked repository directories (Phase 5.3).
+    pub fn dir_stat_cache(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT dir_rel, mtime_ns FROM dir_stats")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Replace all `dir_stats` rows after a full index walk (Phase 5.3).
+    pub fn replace_dir_stats(&mut self, dirs: &[(String, i64)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM dir_stats", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO dir_stats (dir_rel, mtime_ns) VALUES (?1, ?2)",
+            )?;
+            for (rel, mtime_ns) in dirs {
+                stmt.execute(params![rel, mtime_ns])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert specific `dir_stats` rows after a partial sync or non-code dir mtime update (Phase 5.3).
+    pub fn upsert_dir_stats(&mut self, dirs: &[(String, i64)]) -> Result<()> {
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO dir_stats (dir_rel, mtime_ns) VALUES (?1, ?2)",
+            )?;
+            for (rel, mtime_ns) in dirs {
+                stmt.execute(params![rel, mtime_ns])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn raw_calls(&self) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {

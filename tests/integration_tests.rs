@@ -12054,3 +12054,114 @@ fn perf_p2_2_fts_split_db_and_crash_mismatch_rebuild() {
         q2
     );
 }
+
+#[test]
+fn perf_p5_3_stat_cache_autosync_detects_edit_create_rename_delete() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/core.ts",
+        "export function computeTax(x: number) { return x * 0.1; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/app.ts",
+        "import { computeTax } from './core';\nexport function runApp() { return computeTax(42); }\n",
+    );
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    assert!(!store.dir_stat_cache().unwrap().is_empty(), "dir_stats must be populated");
+    assert!(
+        store.file_stat_cache().unwrap().iter().all(|(_, m, sz)| *m > 0 && *sz > 0),
+        "file_stat_cache must store nonzero mtime_ns and size"
+    );
+    drop(store);
+
+    let run_imp = || {
+        ripgraph::run_impact(
+            tmp.path(),
+            "computeTax",
+            None,
+            2,
+            16,
+            16,
+            ClassifierBackend::None,
+            OutputFormat::Xml,
+            true,
+        )
+        .unwrap()
+    };
+
+    // 1. Clean auto-sync hits stat cache fast path and returns expected caller
+    let imp0 = run_imp();
+    assert!(imp0.contains("runApp"), "initial impact missing runApp:\n{}", imp0);
+
+    // 2. Create a new file in an existing dir (`src/extra.ts`) — NTFS/OS dir mtime detects it
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    write_test_file(
+        &tmp,
+        "src/extra.ts",
+        "import { computeTax } from './core';\nexport function extraCaller() { return computeTax(99); }\n",
+    );
+    let imp1 = run_imp();
+    assert!(
+        imp1.contains("extraCaller"),
+        "stat-cache auto-sync must detect newly created file via dir mtime:\n{}",
+        imp1
+    );
+
+    // 3. Edit an existing file (`src/extra.ts`) — file mtime_ns/size detects it
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    write_test_file(
+        &tmp,
+        "src/extra.ts",
+        "import { computeTax } from './core';\nexport function renamedExtraCaller() { return computeTax(100); }\n",
+    );
+    let imp2 = run_imp();
+    assert!(
+        imp2.contains("renamedExtraCaller") && !imp2.contains("extraCaller"),
+        "stat-cache auto-sync must detect edited file:\n{}",
+        imp2
+    );
+
+    // 4. Rename `src/extra.ts` -> `src/moved.ts`
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::fs::rename(tmp.path().join("src/extra.ts"), tmp.path().join("src/moved.ts")).unwrap();
+    let imp3 = run_imp();
+    assert!(
+        imp3.contains("src/moved.ts") && !imp3.contains("src/extra.ts"),
+        "stat-cache auto-sync must detect renamed file:\n{}",
+        imp3
+    );
+
+    // 5. Delete `src/moved.ts`
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::fs::remove_file(tmp.path().join("src/moved.ts")).unwrap();
+    let imp4 = run_imp();
+    assert!(
+        !imp4.contains("renamedExtraCaller") && imp4.contains("runApp"),
+        "stat-cache auto-sync must detect deleted file:\n{}",
+        imp4
+    );
+}

@@ -96,15 +96,16 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
     if meta.len() > 1_500_000 {
         return Ok(None);
     }
-    let mtime = meta
+    let file_size = meta.len() as i64;
+    let (mtime, mtime_ns) = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map(|d| (d.as_secs() as i64, d.as_nanos() as i64))
+        .unwrap_or((0, 0));
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime)
+    parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
 }
 
 pub fn parse_file_with_bytes(
@@ -113,6 +114,7 @@ pub fn parse_file_with_bytes(
     rel_path: &str,
     bytes: Vec<u8>,
     mtime: i64,
+    mtime_ns: i64,
 ) -> Result<Option<ParsedFile>> {
     let ext = abs_path
         .extension()
@@ -122,7 +124,8 @@ pub fn parse_file_with_bytes(
     if language == Language::Unknown || bytes.len() > 1_500_000 {
         return Ok(None);
     }
-    parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime)
+    let file_size = bytes.len() as i64;
+    parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
 }
 
 fn parse_file_from_bytes(
@@ -131,6 +134,8 @@ fn parse_file_from_bytes(
     rel_path: &str,
     bytes: Vec<u8>,
     mtime: i64,
+    mtime_ns: i64,
+    file_size: i64,
 ) -> Result<Option<ParsedFile>> {
     if bytes.len() > 1_500_000 {
         return Ok(None);
@@ -147,27 +152,31 @@ fn parse_file_from_bytes(
     match language {
         Language::Markdown => {
             let line_count = source.lines().count().max(1);
-            return Ok(Some(parse_markdown(
-                rel_path, &source, hash, mtime, line_count, is_test,
-            )));
+            let mut pf = parse_markdown(rel_path, &source, hash, mtime, line_count, is_test);
+            pf.mtime_ns = mtime_ns;
+            pf.file_size = file_size;
+            return Ok(Some(pf));
         }
         Language::PowerShell => {
             let line_count = source.lines().count().max(1);
-            return Ok(Some(parse_powershell(
-                rel_path, &source, hash, mtime, line_count, is_test,
-            )));
+            let mut pf = parse_powershell(rel_path, &source, hash, mtime, line_count, is_test);
+            pf.mtime_ns = mtime_ns;
+            pf.file_size = file_size;
+            return Ok(Some(pf));
         }
         Language::Shell => {
             let line_count = source.lines().count().max(1);
-            return Ok(Some(parse_shell(
-                rel_path, &source, hash, mtime, line_count, is_test,
-            )));
+            let mut pf = parse_shell(rel_path, &source, hash, mtime, line_count, is_test);
+            pf.mtime_ns = mtime_ns;
+            pf.file_size = file_size;
+            return Ok(Some(pf));
         }
         Language::Sql => {
             let line_count = source.lines().count().max(1);
-            return Ok(Some(parse_sql(
-                rel_path, &source, hash, mtime, line_count, is_test,
-            )));
+            let mut pf = parse_sql(rel_path, &source, hash, mtime, line_count, is_test);
+            pf.mtime_ns = mtime_ns;
+            pf.file_size = file_size;
+            return Ok(Some(pf));
         }
         _ => {}
     }
@@ -404,6 +413,8 @@ fn parse_file_from_bytes(
         language,
         hash,
         mtime,
+        mtime_ns,
+        file_size,
         line_count,
         is_test,
         symbols: ctx.symbols,
@@ -491,6 +502,8 @@ fn parse_markdown(
         language: Language::Markdown,
         hash,
         mtime,
+        mtime_ns: 0,
+        file_size: 0,
         line_count,
         is_test,
         symbols,
@@ -704,6 +717,8 @@ fn parse_powershell(
         language: Language::PowerShell,
         hash,
         mtime,
+        mtime_ns: 0,
+        file_size: 0,
         line_count,
         is_test,
         symbols,
@@ -844,6 +859,8 @@ fn parse_shell(
         language: Language::Shell,
         hash,
         mtime,
+        mtime_ns: 0,
+        file_size: 0,
         line_count,
         is_test,
         symbols,
@@ -1021,6 +1038,8 @@ fn parse_sql(
         language: Language::Sql,
         hash,
         mtime,
+        mtime_ns: 0,
+        file_size: 0,
         line_count,
         is_test,
         symbols,
