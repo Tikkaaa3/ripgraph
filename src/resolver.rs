@@ -1478,6 +1478,7 @@ fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph {
 /// When any of these files is added, edited, or removed, `index`/`sync`/auto-sync re-resolves edges
 /// without requiring a manual `.ripgraph` wipe.
 pub fn config_fingerprint(repo_root: &Path) -> String {
+    invalidate_config_scan(repo_root);
     config_scan(repo_root).fingerprint.clone()
 }
 

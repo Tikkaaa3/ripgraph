@@ -484,7 +484,7 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-            CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind IN ('co_change','route_link');
+            CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link';
             CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
             CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
 
@@ -1007,7 +1007,7 @@ impl GraphStore {
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind IN ('co_change','route_link');
+                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link';
                 ",
             )?;
         }
@@ -1060,7 +1060,7 @@ impl GraphStore {
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind IN ('co_change','route_link');
+                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link';
                 ",
             )?;
             timer.mark("edge_indexes", &[]);
