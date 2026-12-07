@@ -12797,3 +12797,27 @@ export async function rec(signal: AbortSignal) {\n  const { createEncoder } = aw
     prec_assert_present(&e, "r/repl.ts", "repl", "r/cmds.ts", "defineCommands", None);
     prec_assert_present(&e, "w/rec.ts", "rec", "w/enc.ts", "createEncoder", None);
 }
+
+#[test]
+fn prec_recursion_never_links_identical_functions_across_files() {
+    let rec_ts = "export function errorCodeOf(e: any, depth = 0): string {\n  if (!e) return '';\n  return errorCodeOf(e.cause, depth + 1);\n}\n";
+    let rec_py = "def walk_tree(node, depth=0):\n    if not node:\n        return 0\n    return walk_tree(node.child, depth + 1)\n";
+    let (_t, e) = prec_index(&[
+        ("e/data-access.ts", rec_ts),
+        ("f/data-access.ts", rec_ts),
+        ("p1/rec.py", rec_py),
+        ("p2/rec.py", rec_py),
+        ("s/single.ts", "export function onlyRec(n: number): number {\n  return n ? onlyRec(n - 1) : 0;\n}\n"),
+        ("k/m.ts", "export function persist() { return 1; }\nexport class Repo {\n  persist() { return persist(); }\n}\n"),
+        ("k/m.py", "def persist():\n    return 1\n\n\nclass Repo:\n    def persist(self):\n        return persist()\n"),
+    ]);
+    prec_assert_absent(&e, "e/data-access.ts", "*", "f/data-access.ts", "*");
+    prec_assert_absent(&e, "f/data-access.ts", "*", "e/data-access.ts", "*");
+    prec_assert_absent(&e, "p1/rec.py", "*", "p2/rec.py", "*");
+    prec_assert_absent(&e, "p2/rec.py", "*", "p1/rec.py", "*");
+    // a single recursive function still has no self-edge
+    prec_assert_absent(&e, "s/single.ts", "onlyRec", "s/single.ts", "onlyRec");
+    // a method calling a same-named module function is NOT recursion
+    prec_assert_present(&e, "k/m.ts", "Repo::persist", "k/m.ts", "persist", Some("same_file"));
+    prec_assert_present(&e, "k/m.py", "Repo::persist", "k/m.py", "persist", Some("same_file"));
+}

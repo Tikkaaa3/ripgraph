@@ -6735,6 +6735,12 @@ fn resolve_and_store_edges_impl(
             // 1b: Same-file symbol (plus Go same-package sibling `.go` files in the same directory)
             if resolved.is_empty() {
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
+                    // Recursion: a non-method calling its own name with no receiver. When no OTHER
+                    // same-file symbol of that name matches, stop here (no self-edge, and never fall
+                    // through to a same-named symbol in another file). Methods are excluded: a bare
+                    // `save()` inside method `save` calls a module-level `save`.
+                    let self_listed = src_sym.is_some_and(|s| s.kind != SymbolKind::Method)
+                        && list.iter().any(|dst| Some(dst.id) == src_sym_id);
                     for dst in list {
                         if Some(dst.id) != src_sym_id {
                             if matches!(
@@ -6757,6 +6763,9 @@ fn resolve_and_store_edges_impl(
                             }
                             resolved.push((*dst, 0.92, "same_file"));
                         }
+                    }
+                    if self_listed && resolved.is_empty() {
+                        continue;
                     }
                 }
                 if resolved.is_empty() {
@@ -7196,7 +7205,11 @@ fn resolve_and_store_edges_impl(
                     .iter()
                     .copied()
                     .filter(|s| {
-                        if s.kind == SymbolKind::Heading || Some(s.id) == src_sym_id {
+                        // The caller itself stays in the candidate list for bare calls (see below);
+                        // receiver calls (`self.inner.flush()` inside `flush`) are delegation, not recursion.
+                        if s.kind == SymbolKind::Heading
+                            || (receiver.is_some() && Some(s.id) == src_sym_id)
+                        {
                             return false;
                         }
                         let Some(df) = file_by_id.get(&s.file_id) else {
@@ -7249,6 +7262,15 @@ fn resolve_and_store_edges_impl(
                         true
                     })
                     .collect();
+                // A bare call whose candidates include the caller itself is recursion: with the caller
+                // counted there is no unique hit, so two identical recursive functions in two files never
+                // link to each other.
+                let code_hits: Vec<&ResolverSymbol> =
+                    if code_hits.iter().any(|s| Some(s.id) == src_sym_id) {
+                        Vec::new()
+                    } else {
+                        code_hits
+                    };
                 let prod_hits: Vec<&ResolverSymbol> = code_hits
                     .iter()
                     .copied()
