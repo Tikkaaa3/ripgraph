@@ -111,14 +111,17 @@ pub struct FindResultItem {
 }
 
 pub struct CodeGraph {
-    pub files: HashMap<i64, FileRecord>,
-    pub symbols: HashMap<i64, Symbol>,
-    pub symbols_by_file: HashMap<i64, Vec<i64>>,
+    pub files: IdMap<FileRecord>,
+    pub symbols: IdMap<Symbol>,
+    pub symbols_by_file: IdMap<Vec<i64>>,
+    /// Edges in loader (row) order; use `edges_ordered()` where iteration order matters.
     pub edges: Vec<GraphEdge>,
-    pub sym_out: HashMap<i64, Vec<usize>>,
-    pub sym_in: HashMap<i64, Vec<usize>>,
-    pub file_out: HashMap<i64, Vec<usize>>,
-    pub file_in: HashMap<i64, Vec<usize>>,
+    /// Indices into `edges` in content-stable order (see `content_stable_edge_order`).
+    pub edge_order: Vec<u32>,
+    pub sym_out: IdMap<Vec<usize>>,
+    pub sym_in: IdMap<Vec<usize>>,
+    pub file_out: IdMap<Vec<usize>>,
+    pub file_in: IdMap<Vec<usize>>,
     /// Raw AST calls indexed by `callee_name` for deterministic `coverage="exact"|"partial"` diagnostics.
     pub raw_calls_by_callee: HashMap<String, Vec<(i64, String, Option<String>, usize)>>,
 }
@@ -132,24 +135,39 @@ pub fn canonical_ident(s: &str) -> String {
 
 impl CodeGraph {
     pub fn build(files: Vec<FileRecord>, symbols: Vec<Symbol>, edges: Vec<GraphEdge>) -> Self {
-        let mut file_map = HashMap::with_capacity(files.len());
+        let mut file_map: IdMap<FileRecord> = IdMap::with_capacity_and_hasher(files.len(), Default::default());
         for f in files {
             file_map.insert(f.id, f);
         }
 
-        let mut sym_map = HashMap::with_capacity(symbols.len());
-        let mut syms_by_file: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut sym_map: IdMap<Symbol> = IdMap::with_capacity_and_hasher(symbols.len(), Default::default());
+        let mut syms_by_file: IdMap<Vec<i64>> = IdMap::default();
         for s in symbols {
             syms_by_file.entry(s.file_id).or_default().push(s.id);
             sym_map.insert(s.id, s);
         }
+        // Loader row order varies (lean/targeted loads, sync vs fresh): keep per-file symbol
+        // lists in id (= source) order so `first()`/`take(n)` and tie-breaks are deterministic.
+        for v in syms_by_file.values_mut() {
+            v.sort_unstable();
+        }
 
-        let mut sym_out: HashMap<i64, Vec<usize>> = HashMap::new();
-        let mut sym_in: HashMap<i64, Vec<usize>> = HashMap::new();
-        let mut file_out: HashMap<i64, Vec<usize>> = HashMap::new();
-        let mut file_in: HashMap<i64, Vec<usize>> = HashMap::new();
+        // Integer-keyed maps with a multiplicative hasher: ~4M inserts per full build, where
+        // SipHash dominated the adjacency pass.
+        let mut sym_out: IdMap<Vec<usize>> = IdMap::default();
+        let mut sym_in: IdMap<Vec<usize>> = IdMap::default();
+        let mut file_out: IdMap<Vec<usize>> = IdMap::default();
+        let mut file_in: IdMap<Vec<usize>> = IdMap::default();
 
-        for (idx, e) in edges.iter().enumerate() {
+        // Edge row ids follow parse/resolve completion order (fresh index) or append order
+        // (sync), so adjacency lists built in row order made BFS/PPR first-visit choices and
+        // capped walks differ between two indexes of the same tree. Fill them in content order
+        // instead (lists come out sorted; `edges` itself is not moved).
+        let edge_order = content_stable_edge_order(&edges, &file_map, &sym_map);
+
+        for &idx in &edge_order {
+            let idx = idx as usize;
+            let e = &edges[idx];
             file_out.entry(e.src_file_id).or_default().push(idx);
             file_in.entry(e.dst_file_id).or_default().push(idx);
             if let Some(sid) = e.src_symbol_id {
@@ -165,12 +183,33 @@ impl CodeGraph {
             symbols: sym_map,
             symbols_by_file: syms_by_file,
             edges,
+            edge_order,
             sym_out,
             sym_in,
             file_out,
             file_in,
             raw_calls_by_callee: HashMap::new(),
         }
+    }
+
+    /// Content-stable symbol order (file path, start line, qualified name) for score ties:
+    /// symbol row ids are assigned in parse-completion order, so ids alone differ between
+    /// two fresh indexes of the same tree (they are source-ordered only within one file).
+    fn sym_content_cmp(&self, a: i64, b: i64) -> std::cmp::Ordering {
+        match (self.symbols.get(&a), self.symbols.get(&b)) {
+            (Some(x), Some(y)) => x
+                .file_path
+                .cmp(&y.file_path)
+                .then_with(|| x.start_line.cmp(&y.start_line))
+                .then_with(|| x.qualified_name.cmp(&y.qualified_name))
+                .then_with(|| a.cmp(&b)),
+            _ => a.cmp(&b),
+        }
+    }
+
+    /// All edges in content-stable order (identical across indexes of the same tree).
+    pub fn edges_ordered(&self) -> impl Iterator<Item = &GraphEdge> + '_ {
+        self.edge_order.iter().map(move |&i| &self.edges[i as usize])
     }
 
     pub fn with_raw_calls(
@@ -265,10 +304,25 @@ impl CodeGraph {
         if n == 0 {
             return HashMap::new();
         }
+        // Dense arrays + fixed-point accumulation: f64 sums depended on HashMap / edge row
+        // order (last-bit drift flipped near-ties in `arch`/`report`/`query`), and per-iteration
+        // HashMaps dominated the cost. Mass never exceeds 1, so i64 at 2^56 has headroom (128)
+        // and plain truncating casts compile to single instructions.
+        const RSCALE: f64 = 72_057_594_037_927_936.0; // 2^56
+        const WSCALE: f64 = 1_073_741_824.0; // 2^30: out-weight sums stay far below 2^33
+        let q = |x: f64| (x * RSCALE) as i64;
 
-        let mut out_links: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
-        let mut out_weight_sum: HashMap<i64, f64> = HashMap::new();
-
+        let mut idx_of: HashMap<i64, u32> = HashMap::with_capacity(n);
+        let mut ids: Vec<i64> = Vec::with_capacity(n);
+        for fid in file_ids {
+            idx_of.entry(fid).or_insert_with(|| {
+                ids.push(fid);
+                (ids.len() - 1) as u32
+            });
+        }
+        let n_files = ids.len();
+        let mut is_dst = vec![false; n_files];
+        let mut links: Vec<(u32, u32, f64)> = Vec::new();
         for e in edges {
             if e.src_file_id == e.dst_file_id {
                 continue;
@@ -283,66 +337,91 @@ impl CodeGraph {
                 EdgeKind::TestOf => e.weight * 0.3,
                 EdgeKind::DocMentions => e.weight * 0.4,
             };
-            out_links
-                .entry(e.src_file_id)
-                .or_default()
-                .push((e.dst_file_id, w));
-            *out_weight_sum.entry(e.src_file_id).or_insert(0.0) += w;
+            let mut slot = |id: i64, ids: &mut Vec<i64>, is_dst: &mut Vec<bool>| -> u32 {
+                *idx_of.entry(id).or_insert_with(|| {
+                    ids.push(id);
+                    is_dst.push(false);
+                    (ids.len() - 1) as u32
+                })
+            };
+            let s_i = slot(e.src_file_id, &mut ids, &mut is_dst);
+            let d_i = slot(e.dst_file_id, &mut ids, &mut is_dst);
+            is_dst[d_i as usize] = true;
+            links.push((s_i, d_i, w));
         }
+        let m = ids.len();
+        let mut out_w = vec![0i64; m];
+        let mut has_out = vec![false; m];
+        for &(s_i, _, w) in &links {
+            out_w[s_i as usize] += (w * WSCALE) as i64;
+            has_out[s_i as usize] = true;
+        }
+        // Per-link share of its source's rank (deterministic: depends only on the link set).
+        let share: Vec<f64> = links
+            .iter()
+            .map(|&(s_i, _, w)| {
+                let total = (out_w[s_i as usize] as f64 / WSCALE).max(1e-9);
+                damping * (w / total)
+            })
+            .collect();
 
-        let mut teleport: HashMap<i64, f64> = HashMap::with_capacity(n);
-        if let Some(s) = seeds {
-            let sum: f64 = s.values().copied().filter(|v| *v > 0.0).sum();
-            if sum > 0.0 {
-                for fid in file_ids {
-                    let v = s.get(&fid).copied().unwrap_or(0.0).max(0.0) / sum;
-                    teleport.insert(fid, v);
-                }
-            } else {
-                let u = 1.0 / (n as f64);
-                for fid in file_ids {
-                    teleport.insert(fid, u);
+        let mut teleport = vec![0.0f64; m];
+        let uniform = 1.0 / (n as f64);
+        match seeds {
+            Some(s) => {
+                // Sum in sorted order: deterministic regardless of HashMap iteration order.
+                let mut vals: Vec<f64> = s.values().copied().filter(|v| *v > 0.0).collect();
+                vals.sort_unstable_by(|a, b| a.total_cmp(b));
+                let sum: f64 = vals.iter().sum();
+                for i in 0..n_files {
+                    teleport[i] = if sum > 0.0 {
+                        s.get(&ids[i]).copied().unwrap_or(0.0).max(0.0) / sum
+                    } else {
+                        uniform
+                    };
                 }
             }
-        } else {
-            let u = 1.0 / (n as f64);
-            for fid in file_ids {
-                teleport.insert(fid, u);
-            }
+            None => teleport[..n_files].iter_mut().for_each(|t| *t = uniform),
         }
 
-        let mut rank: HashMap<i64, f64> = teleport.clone();
-
+        let mut rank = teleport.clone();
+        let mut next = vec![0i64; m];
         for _ in 0..iters {
-            let mut next: HashMap<i64, f64> = HashMap::with_capacity(n);
-            let mut dangling_mass = 0.0;
-            for (&fid, &r) in &rank {
-                if !out_links.contains_key(&fid) {
-                    dangling_mass += r;
+            let mut dangling_q: i64 = 0;
+            for i in 0..m {
+                if !has_out[i] {
+                    dangling_q += q(rank[i]);
                 }
             }
-            for (&fid, &tp) in &teleport {
-                next.insert(fid, (1.0 - damping) * tp + damping * dangling_mass * tp);
+            let dangling_mass = dangling_q as f64 / RSCALE;
+            for (i, slot) in next.iter_mut().enumerate() {
+                *slot = if i < n_files {
+                    q((1.0 - damping) * teleport[i] + damping * dangling_mass * teleport[i])
+                } else {
+                    0
+                };
             }
-            for (&src, neighbors) in &out_links {
-                let r = rank.get(&src).copied().unwrap_or(0.0);
-                let total_w = out_weight_sum.get(&src).copied().unwrap_or(1.0).max(1e-9);
-                for &(dst, w) in neighbors {
-                    *next.entry(dst).or_insert(0.0) += damping * r * (w / total_w);
-                }
+            for (&(s_i, d_i, _), &sh) in links.iter().zip(&share) {
+                next[d_i as usize] += q(rank[s_i as usize] * sh);
             }
-            rank = next;
+            for i in 0..m {
+                rank[i] = next[i] as f64 / RSCALE;
+            }
         }
 
-        let max_v = rank
-            .values()
-            .copied()
+        // Same key set as before: every file plus every edge destination.
+        let mut out: HashMap<i64, f64> = HashMap::with_capacity(m);
+        let max_v = (0..m)
+            .filter(|&i| i < n_files || is_dst[i])
+            .map(|i| rank[i])
             .fold(0.0_f64, f64::max)
             .max(1e-12);
-        for v in rank.values_mut() {
-            *v /= max_v;
+        for i in 0..m {
+            if i < n_files || is_dst[i] {
+                out.insert(ids[i], rank[i] / max_v);
+            }
         }
-        rank
+        out
     }
 
     /// Retrieve top structural candidates for a natural-language or identifier query.
@@ -907,7 +986,12 @@ impl CodeGraph {
                         best_sym_for_token
                             .entry(mt)
                             .and_modify(|prev| {
-                                if score > prev.1 {
+                                // Equal scores: content order, not symbol-map iteration order.
+                                if score > prev.1
+                                    || (score == prev.1
+                                        && self.sym_content_cmp(s.id, prev.0)
+                                            == std::cmp::Ordering::Less)
+                                {
                                     *prev = (s.id, score);
                                 }
                             })
@@ -1020,7 +1104,7 @@ impl CodeGraph {
                 let boost = 58.0 * fval * file_w;
 
                 if let Some(list) = syms_per_file.get_mut(&fid) {
-                    list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
                     for (rank_idx, &(sid, _)) in list.iter().enumerate() {
                         let mult = match rank_idx {
                             0 => 1.0,
@@ -1140,7 +1224,7 @@ impl CodeGraph {
 
         // 3. Graph Neighborhood Expansion (1..=depth hops from file-diversified seed symbols + rare-token coverage)
         let mut all_seeds: Vec<(i64, f64)> = sym_scores.iter().map(|(&k, &v)| (k, v)).collect();
-        all_seeds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        all_seeds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| self.sym_content_cmp(a.0, b.0)));
         let mut seed_list: Vec<(i64, f64)> = Vec::new();
         let mut seed_seen: HashSet<i64> = HashSet::new();
         let mut seed_per_file: HashMap<i64, usize> = HashMap::new();
@@ -1165,7 +1249,7 @@ impl CodeGraph {
         if tokens.len() >= 4 && !all_seeds.is_empty() {
             let top_raw = all_seeds[0].1;
             let mut sorted_toks: Vec<(&str, f64)> = idf_map.iter().map(|(&t, &v)| (t, v)).collect();
-            sorted_toks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            sorted_toks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
             for (tok, idf) in sorted_toks.into_iter().take(6) {
                 if tok.len() < 5 || idf < 2.2 {
                     continue;
@@ -1385,7 +1469,7 @@ impl CodeGraph {
             }
 
             let mut nf_vec: Vec<(i64, f64)> = next_frontier.into_iter().collect();
-            nf_vec.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            nf_vec.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| self.sym_content_cmp(a.0, b.0)));
             // Diversify PPR frontier (<= 2 nodes per file) so expansion crosses crate/file boundaries
             let mut nf_diverse: Vec<(i64, f64)> = Vec::new();
             let mut nf_per_file: HashMap<i64, usize> = HashMap::new();
@@ -1427,7 +1511,7 @@ impl CodeGraph {
         // Diminish repeated non-exact hits within the same file (1st: 1.00, 2nd: 0.90, 3rd: 0.60, 4th+: 0.40)
         // so one huge file never monopolizes slots #1-#6 and hides sibling subsystems.
         let mut by_file_order: Vec<(i64, f64)> = sym_scores.iter().map(|(&k, &v)| (k, v)).collect();
-        by_file_order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        by_file_order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| self.sym_content_cmp(a.0, b.0)));
         let mut seen_in_file: HashMap<i64, usize> = HashMap::new();
         for (sid, _) in by_file_order {
             if let Some(sym) = self.symbols.get(&sid) {
@@ -1503,6 +1587,8 @@ impl CodeGraph {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
                 .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
+                .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
+                .then_with(|| a.symbol.id.cmp(&b.symbol.id))
         });
         ranked.truncate(max_candidates);
 
@@ -1581,6 +1667,7 @@ impl CodeGraph {
                                 .then_with(|| a.1.cmp(&b.1))
                                 .then_with(|| a.2.cmp(&b.2))
                                 .then_with(|| a.3.file_path.cmp(&b.3.file_path))
+                                .then_with(|| a.3.id.cmp(&b.3.id))
                         });
                         return line_hits.into_iter().map(|(_, _, _, s)| s.clone()).collect();
                     }
@@ -2118,6 +2205,7 @@ impl CodeGraph {
                 })
                 .then_with(|| a.file_path.cmp(&b.file_path))
                 .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
         });
 
         let files_with_direct_usage: HashSet<&str> = hop1_callers
@@ -2714,6 +2802,7 @@ impl CodeGraph {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.file_path.cmp(&b.file_path))
                 .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
         });
 
         // 3. Hop-3 entry-point callers (compact 1-line chains when max_depth >= 3)
@@ -2815,6 +2904,7 @@ impl CodeGraph {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.file_path.cmp(&b.file_path))
                 .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
         });
         hop3_callers.truncate(16);
 
@@ -2918,7 +3008,13 @@ impl CodeGraph {
                     }
                 }
             }
-            scored_fwd.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            scored_fwd.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.file_path.cmp(&b.1.file_path))
+                    .then_with(|| a.1.start_line.cmp(&b.1.start_line))
+                    .then_with(|| a.1.qualified_name.cmp(&b.1.qualified_name))
+            });
             forward_deps = scored_fwd
                 .into_iter()
                 .take(10)
@@ -2971,6 +3067,8 @@ impl CodeGraph {
                         b.0.partial_cmp(&a.0)
                             .unwrap_or(std::cmp::Ordering::Equal)
                             .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.2.file_path.cmp(&b.2.file_path))
+                            .then_with(|| a.2.qualified_name.cmp(&b.2.qualified_name))
                     });
                     for (_, call_line, dst_sym) in cands.into_iter().take(6) {
                         if !visited_fwd.insert(dst_sym.id) {
@@ -3019,7 +3117,7 @@ impl CodeGraph {
             }
         }
         let mut cochange_files: Vec<(String, f64)> = cochange_map.into_iter().collect();
-        cochange_files.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        cochange_files.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
         cochange_files.truncate(6);
 
         Ok(ImpactReport {
@@ -3328,7 +3426,7 @@ impl CodeGraph {
         sids.iter()
             .filter_map(|id| self.symbols.get(id))
             .filter(|s| s.start_line <= line && line <= s.end_line)
-            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+            .min_by_key(|s| (s.end_line.saturating_sub(s.start_line), s.id))
     }
 
     fn find_overlapping_symbols_label(&self, rel_path: &str, start: usize, end: usize) -> Option<String> {
@@ -3507,7 +3605,7 @@ impl CodeGraph {
         syms.iter()
             .filter_map(|sid| self.symbols.get(sid))
             .filter(|s| s.start_line <= line && line <= s.end_line)
-            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+            .min_by_key(|s| (s.end_line.saturating_sub(s.start_line), s.id))
             .cloned()
     }
 
@@ -3528,7 +3626,7 @@ impl CodeGraph {
                     && s.start_line <= line
                     && line <= s.end_line
             })
-            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+            .min_by_key(|s| (s.end_line.saturating_sub(s.start_line), s.id))
             .cloned()
             .or_else(|| self.enclosing_symbol_at(rel_path, line))
     }
@@ -3549,7 +3647,7 @@ impl CodeGraph {
         nodes.sort_unstable();
         let node_set: HashSet<i64> = nodes.iter().copied().collect();
 
-        for e in &self.edges {
+        for e in self.edges_ordered() {
             if e.src_file_id == e.dst_file_id {
                 continue;
             }
@@ -3697,7 +3795,7 @@ impl CodeGraph {
         };
 
         let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
-        for e in &self.edges {
+        for e in self.edges_ordered() {
             if !matches!(
                 e.kind,
                 EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
@@ -3853,7 +3951,7 @@ impl CodeGraph {
         let mut adj: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n];
         let mut in_deg = vec![0usize; n];
         let mut out_deg = vec![0usize; n];
-        for e in &self.edges {
+        for e in self.edges_ordered() {
             if e.src_file_id == e.dst_file_id {
                 continue;
             }
@@ -3962,6 +4060,9 @@ impl CodeGraph {
                         .unwrap_or(0.0)
                         .partial_cmp(&pr.get(&fids[b]).copied().unwrap_or(0.0))
                         .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            self.files[&fids[b]].path.cmp(&self.files[&fids[a]].path)
+                        })
                 })
                 .map(|&idx| {
                     self.files[&fids[idx]]
@@ -3998,7 +4099,7 @@ impl CodeGraph {
             let mut file_paths = Vec::new();
             let mut total_lines = 0usize;
             let mut total_symbols = 0usize;
-            let mut pr_sum = 0.0_f64;
+            let mut pr_sum_fx = FixedSum::default();
             let mut sym_cands: Vec<(f64, String)> = Vec::new();
             for &idx in &idxs {
                 idx_to_cluster_name.insert(idx, name.clone());
@@ -4006,7 +4107,7 @@ impl CodeGraph {
                 let fpr = pr.get(&f.id).copied().unwrap_or(0.0);
                 file_paths.push(f.path.clone());
                 total_lines += f.line_count;
-                pr_sum += fpr;
+                pr_sum_fx.add(fpr);
                 if let Some(sids) = self.symbols_by_file.get(&f.id) {
                     total_symbols += sids.len();
                     for &sid in sids {
@@ -4019,7 +4120,11 @@ impl CodeGraph {
                 }
             }
             file_paths.sort();
-            sym_cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            sym_cands.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
             let mut top_symbols = Vec::new();
             for (_, sn) in sym_cands {
                 if top_symbols.len() >= 6 {
@@ -4035,7 +4140,7 @@ impl CodeGraph {
                 files: file_paths,
                 total_lines,
                 total_symbols,
-                pagerank_sum: (pr_sum * 100.0).round() / 100.0,
+                pagerank_sum: (pr_sum_fx.value() * 100.0).round() / 100.0,
                 top_symbols,
             });
         }
@@ -4044,10 +4149,12 @@ impl CodeGraph {
                 .partial_cmp(&a.pagerank_sum)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.files.len().cmp(&a.files.len()))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.files.cmp(&b.files))
         });
 
         let mut cross_edges_map: HashMap<(String, String), usize> = HashMap::new();
-        for e in &self.edges {
+        for e in self.edges_ordered() {
             if !matches!(
                 e.kind,
                 EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
@@ -4089,6 +4196,7 @@ impl CodeGraph {
                 .partial_cmp(&hub_score(a))
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.in_degree.cmp(&a.in_degree))
+                .then_with(|| a.file_path.cmp(&b.file_path))
         });
         god_nodes.truncate(12);
 
@@ -4731,6 +4839,8 @@ impl CodeGraph {
                 .cmp(&a.prod_callers)
                 .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
                 .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
+                .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
+                .then_with(|| a.symbol.id.cmp(&b.symbol.id))
         });
         if filter.limit > 0 {
             items.truncate(filter.limit);
@@ -4959,3 +5069,134 @@ fn singular_stem(tok: &str) -> Option<String> {
     }
     None
 }
+
+/// Stable final tie-break key for impact callers sharing `(weight, file, line)`.
+fn caller_qname_of(c: &crate::model::ImpactCaller) -> &str {
+    c.symbol.as_ref().map(|s| s.qualified_name.as_str()).unwrap_or("")
+}
+
+/// Order-independent f64 accumulator (exact 2^-80 fixed point in `i128`). Float addition is not
+/// associative, so summing the same PageRank contributions in HashMap / row-id order gave
+/// last-bit differences between runs and flipped near-ties in `arch`/`report`/`query` rankings.
+#[derive(Clone, Copy, Default)]
+pub struct FixedSum(i128);
+
+impl FixedSum {
+    const SCALE: f64 = 1_208_925_819_614_629_174_706_176.0; // 2^80
+    #[inline]
+    pub fn add(&mut self, v: f64) {
+        if v.is_finite() {
+            self.0 += (v * Self::SCALE).round() as i128;
+        }
+    }
+    #[inline]
+    pub fn value(self) -> f64 {
+        self.0 as f64 / Self::SCALE
+    }
+}
+
+/// Edge indices ordered by (src file path, dst file path, kind, src symbol line, dst symbol line,
+/// line, detail, qualified names, weight): identical for any two indexes of the same tree.
+/// Sorts 16 B/edge keys and leaves `edges` in place: moving the edges themselves cost ~70 ms on
+/// dify's 980K edges (random swaps of ~100 B structs).
+fn content_stable_edge_order(
+    edges: &[GraphEdge],
+    files: &IdMap<FileRecord>,
+    syms: &IdMap<Symbol>,
+) -> Vec<u32> {
+    use rayon::prelude::*;
+    let n = edges.len();
+    if n > u32::MAX as usize {
+        panic!("edge count exceeds u32");
+    }
+    if n < 2 {
+        return (0..n as u32).collect();
+    }
+    let mut by_path: Vec<(&str, i64)> = files.values().map(|f| (f.path.as_str(), f.id)).collect();
+    by_path.sort_unstable();
+    let frank: IdMap<u32> = by_path
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, id))| (id, i as u32))
+        .collect();
+    let fr = |id: i64| frank.get(&id).copied().unwrap_or(u32::MAX) as u64;
+    let sline = |sid: Option<i64>| -> u64 {
+        match sid {
+            None => 0,
+            Some(s) => syms
+                .get(&s)
+                .map(|s| (s.start_line as u64 + 1).min(u32::MAX as u64))
+                .unwrap_or(u32::MAX as u64),
+        }
+    };
+    let qn = |sid: Option<i64>| -> &str {
+        sid.and_then(|s| syms.get(&s))
+            .map(|s| s.qualified_name.as_str())
+            .unwrap_or("")
+    };
+    // 16 B/edge: (src file rank | dst file rank | kind) packed in one u64 plus the index; ties
+    // (same file pair and kind) are settled by symbol lines / line / detail in the comparator.
+    debug_assert!(by_path.len() < (1 << 30));
+    let mut keys: Vec<(u64, u32)> = edges
+        .par_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let k = (fr(e.src_file_id) & 0x3FFF_FFFF) << 34
+                | (fr(e.dst_file_id) & 0x3FFF_FFFF) << 4
+                | (e.kind as u64 & 0xF);
+            (k, i as u32)
+        })
+        .collect();
+    keys.par_sort_unstable_by(|(ka, ia), (kb, ib)| {
+        ka.cmp(kb).then_with(|| {
+            let (a, b) = (&edges[*ia as usize], &edges[*ib as usize]);
+            sline(a.src_symbol_id)
+                .cmp(&sline(b.src_symbol_id))
+                .then_with(|| sline(a.dst_symbol_id).cmp(&sline(b.dst_symbol_id)))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.detail.cmp(&b.detail))
+                .then_with(|| qn(a.src_symbol_id).cmp(qn(b.src_symbol_id)))
+                .then_with(|| qn(a.dst_symbol_id).cmp(qn(b.dst_symbol_id)))
+                .then_with(|| a.weight.total_cmp(&b.weight))
+        })
+    });
+    // Fresh allocation: an in-place `into_iter().collect()` would keep the 32 B/edge key buffer.
+    let mut order: Vec<u32> = Vec::with_capacity(n);
+    order.extend(keys.iter().map(|k| k.1));
+    order
+}
+
+/// Fx-style multiplicative hasher for integer row-id keys (no DoS exposure: keys are local DB ids).
+#[derive(Default, Clone, Copy)]
+pub struct IdHasher(u64);
+
+impl IdHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for IdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.mix(b as u64);
+        }
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+}
+
+pub type IdMap<V> = HashMap<i64, V, std::hash::BuildHasherDefault<IdHasher>>;

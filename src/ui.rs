@@ -63,7 +63,7 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
     let mut mod_files: HashMap<String, usize> = HashMap::new();
     let mut mod_lines: HashMap<String, usize> = HashMap::new();
     let mut mod_syms: HashMap<String, usize> = HashMap::new();
-    let mut mod_pr: HashMap<String, f64> = HashMap::new();
+    let mut mod_pr_fx: HashMap<String, crate::graph::FixedSum> = HashMap::new();
     let mut mod_role: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut mod_key_syms: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -71,7 +71,10 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         let mk = mod_key(&f.path);
         *mod_files.entry(mk.clone()).or_insert(0) += 1;
         *mod_lines.entry(mk.clone()).or_insert(0) += f.line_count;
-        *mod_pr.entry(mk.clone()).or_insert(0.0) += pr.get(&f.id).copied().unwrap_or(0.0);
+        mod_pr_fx
+            .entry(mk.clone())
+            .or_default()
+            .add(pr.get(&f.id).copied().unwrap_or(0.0));
         if let Some((h, role, _)) = cached_roles.get(&f.path) {
             if h == &f.hash {
                 *mod_role
@@ -122,14 +125,14 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         .map(|(m, &fc)| {
             let role = mod_role
                 .get(m)
-                .and_then(|rm| rm.iter().max_by_key(|(_, c)| *c))
+                .and_then(|rm| rm.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))))
                 .map(|(r, _)| r.clone());
             json!({
                 "name": m,
                 "files": fc,
                 "lines": mod_lines.get(m).copied().unwrap_or(0),
                 "symbols": mod_syms.get(m).copied().unwrap_or(0),
-                "rank": ((mod_pr.get(m).copied().unwrap_or(0.0)) * 100.0).round() / 100.0,
+                "rank": ((mod_pr_fx.get(m).map(|v| v.value()).unwrap_or(0.0)) * 100.0).round() / 100.0,
                 "role": role,
                 "key_symbols": mod_key_syms.get(m).cloned().unwrap_or_default(),
             })
@@ -141,6 +144,12 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
             .unwrap_or(0.0)
             .partial_cmp(&a["rank"].as_f64().unwrap_or(0.0))
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or(""))
+            })
     });
     modules.truncate(48);
 
@@ -295,7 +304,13 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
             (r, s)
         })
         .collect();
-    top_symbols.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    top_symbols.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.file_path.cmp(&b.1.file_path))
+            .then_with(|| a.1.start_line.cmp(&b.1.start_line))
+            .then_with(|| a.1.qualified_name.cmp(&b.1.qualified_name))
+    });
     top_symbols.truncate(400);
     let sym_index: Vec<Value> = top_symbols
         .into_iter()

@@ -256,7 +256,12 @@ pub fn extract_git_cochanges(repo_root: &Path, max_commits: usize) -> Vec<(Strin
         result.push((a, b, weight));
     }
 
-    result.sort_by(|x, y| y.2.partial_cmp(&x.2).unwrap_or(std::cmp::Ordering::Equal));
+    result.sort_by(|x, y| {
+        y.2.partial_cmp(&x.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| x.0.cmp(&y.0))
+            .then_with(|| x.1.cmp(&y.1))
+    });
     result.truncate(2000);
     result
 }

@@ -2369,9 +2369,9 @@ fn resolve_and_store_edges_impl(
     };
 
     let files = reader.all_files()?;
-    let (symbols, headings, fn_returns) = reader.load_resolver_symbols()?;
+    let (mut symbols, mut headings, mut fn_returns) = reader.load_resolver_symbols()?;
     let (default_exports, member_bindings, module_bindings) = reader.raw_crossfile_bindings()?;
-    let raw_imports = if use_persisted_barrels {
+    let mut raw_imports = if use_persisted_barrels {
         if let Some(ref sset) = scoped_set {
             let mut needed_fids: Vec<i64> = sset
                 .iter()
@@ -2387,9 +2387,34 @@ fn resolve_and_store_edges_impl(
     } else {
         reader.raw_imports()?
     };
-    let raw_field_types = reader.raw_field_types()?;
-    let raw_supertypes = reader.raw_supertypes()?;
+    let mut raw_field_types = reader.raw_field_types()?;
+    let mut raw_supertypes = reader.raw_supertypes()?;
+    // Many maps below keep the FIRST candidate seen (`or_insert`, `find`, BFS order over merged
+    // short-name lists). SQLite returns rows in rowid order, which depends on parallel parse
+    // completion (fresh index) or append order (incremental sync), so ties used to resolve
+    // differently run to run. Re-order every input by the file's path rank (stable, so rows of
+    // one file keep their source order): results become content-determined and a synced DB
+    // resolves exactly like a fresh index.
     timer.mark("resolver_load", &[]);
+    {
+        use rayon::prelude::*;
+        let mut by_path: Vec<(&str, i64)> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
+        by_path.sort_unstable();
+        let mut rank: crate::graph::IdMap<u32> =
+            crate::graph::IdMap::with_capacity_and_hasher(by_path.len(), Default::default());
+        for (i, &(_, id)) in by_path.iter().enumerate() {
+            rank.insert(id, i as u32);
+        }
+        let r = |fid: i64| rank.get(&fid).copied().unwrap_or(u32::MAX);
+        // Keys computed once per row (cached-key sorts are stable, like the plain ones).
+        symbols.par_sort_by_cached_key(|s| (r(s.file_id), s.id));
+        headings.par_sort_by_cached_key(|h| (r(h.0), h.1));
+        fn_returns.par_sort_by_cached_key(|x| r(x.0));
+        raw_imports.par_sort_by_cached_key(|x| r(x.0));
+        raw_field_types.par_sort_by_cached_key(|x| r(x.0));
+        raw_supertypes.par_sort_by_cached_key(|x| r(x.0));
+    }
+    timer.mark("resolver_order", &[]);
 
     let known_class_names: HashSet<&str> = symbols
         .iter()
@@ -2607,9 +2632,19 @@ fn resolve_and_store_edges_impl(
             }
         }
         let mod_vec: Vec<((u8, &str, &str), &FileRecord)> = mod_keys.into_iter().collect();
+        // Resolve each key as a phantom importer (same path/language, id that matches no file) so the
+        // memoized answer never depends on which file of the scope happened to be the representative:
+        // `resolve_module_to_file` skips `src_file.id` itself (a shim `libs/orjson.py` doing
+        // `import orjson` must not resolve to itself), and that self-exclusion must not leak to the
+        // sibling importers. `resolve_mod_cached` re-resolves when the phantom answer IS the importer.
         let mod_cache: HashMap<(u8, &str, &str), Option<i64>> = mod_vec
             .par_iter()
-            .map(|&(k, src_file)| {
+            .map(|&(k, rep_file)| {
+                let phantom = FileRecord {
+                    id: i64::MIN,
+                    ..rep_file.clone()
+                };
+                let src_file = &phantom;
                 let res = resolve_module_to_file(
                     src_file,
                     k.2,
@@ -3733,6 +3768,38 @@ fn resolve_and_store_edges_impl(
             }
         }
     }
+    // Exact bases per defining class: `short name -> [(file_id, class qname, bases in declared order)]`
+    // so an inherited lookup starts from the caller's OWN class instead of the union of every
+    // same-named class in the repo (django's tests define dozens of `MyForm` / `User` classes).
+    let mut class_bases: HashMap<String, Vec<(i64, String, Vec<String>)>> = HashMap::new();
+    for (fid, sym_qname, supertype_name) in &raw_supertypes {
+        let child_short = sym_qname
+            .rsplit("::")
+            .next()
+            .unwrap_or(sym_qname)
+            .rsplit('.')
+            .next()
+            .unwrap_or(sym_qname);
+        let sup_short = supertype_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(supertype_name)
+            .rsplit('.')
+            .next()
+            .unwrap_or(supertype_name);
+        if child_short.is_empty() || sup_short.is_empty() || child_short == sup_short {
+            continue;
+        }
+        let defs = class_bases.entry(child_short.to_string()).or_default();
+        match defs.iter_mut().find(|d| d.0 == *fid && d.1 == *sym_qname) {
+            Some(d) => {
+                if !d.2.iter().any(|b| b == sup_short) {
+                    d.2.push(sup_short.to_string());
+                }
+            }
+            None => defs.push((*fid, sym_qname.clone(), vec![sup_short.to_string()])),
+        }
+    }
     drop(raw_supertypes);
 
     // Build function/method return-type lookup from pre-extracted `fn_returns`
@@ -4138,6 +4205,7 @@ fn resolve_and_store_edges_impl(
                             *file_id,
                             file_imports,
                             &supertypes_by_class,
+                            &class_bases,
                             &syms_by_type_method,
                             &file_by_id,
                         ) {
@@ -4247,6 +4315,7 @@ fn resolve_and_store_edges_impl(
                             *file_id,
                             file_imports,
                             &supertypes_by_class,
+                            &class_bases,
                             &syms_by_type_method,
                             &file_by_id,
                         ) {
@@ -4414,6 +4483,7 @@ fn resolve_and_store_edges_impl(
                             *file_id,
                             file_imports,
                             &supertypes_by_class,
+                            &class_bases,
                             &syms_by_type_method,
                             &file_by_id,
                         ) {
@@ -4516,6 +4586,7 @@ fn resolve_and_store_edges_impl(
                             *file_id,
                             file_imports,
                             &supertypes_by_class,
+                            &class_bases,
                             &syms_by_type_method,
                             &file_by_id,
                         ) {
@@ -4626,6 +4697,7 @@ fn resolve_and_store_edges_impl(
                                 *file_id,
                                 file_imports,
                                 &supertypes_by_class,
+                                &class_bases,
                                 &syms_by_type_method,
                                 &file_by_id,
                             ) {
@@ -4738,6 +4810,7 @@ fn resolve_and_store_edges_impl(
                             *file_id,
                             file_imports,
                             &supertypes_by_class,
+                            &class_bases,
                             &syms_by_type_method,
                             &file_by_id,
                         ) {
@@ -4975,8 +5048,12 @@ fn resolve_and_store_edges_impl(
             let mut found: Vec<&ResolverSymbol> = Vec::new();
             let mut found_depth: Option<usize> = None;
             while let Some((cur_id, depth)) = queue.pop_front() {
+                // Bases of a node at `depth` sit at `depth + 1`: once a match was found at
+                // `fd`, nodes at `fd` must not be expanded. (`depth > fd` let a sibling queued
+                // before the match add a deeper override, e.g. `Model::save` next to
+                // `AbstractBaseUser::save`, depending on the order bases were listed in.)
                 if let Some(fd) = found_depth {
-                    if depth > fd {
+                    if depth >= fd {
                         break;
                     }
                 }
@@ -5120,6 +5197,7 @@ fn resolve_and_store_edges_impl(
                                     *file_id,
                                     file_imports,
                                     &supertypes_by_class,
+                                    &class_bases,
                                     &syms_by_type_method,
                                     &file_by_id,
                                 ) {
@@ -5153,6 +5231,7 @@ fn resolve_and_store_edges_impl(
                             *file_id,
                             file_imports,
                             &supertypes_by_class,
+                            &class_bases,
                             &syms_by_type_method,
                             &file_by_id,
                         ) {
@@ -5459,6 +5538,7 @@ fn resolve_and_store_edges_impl(
                                             cls.file_id,
                                             imported_files.get(&cls.file_id),
                                             &supertypes_by_class,
+                                            &class_bases,
                                             &syms_by_type_method,
                                             &file_by_id,
                                         ) {
@@ -5565,6 +5645,7 @@ fn resolve_and_store_edges_impl(
                                             *dst_fid,
                                             imported_files.get(dst_fid),
                                             &supertypes_by_class,
+                                            &class_bases,
                                             &syms_by_type_method,
                                             &file_by_id,
                                         ) {
@@ -6066,6 +6147,7 @@ fn resolve_and_store_edges_impl(
                                 *file_id,
                                 file_imports,
                                 &supertypes_by_class,
+                                &class_bases,
                                 &syms_by_type_method,
                                 &file_by_id,
                             ) {
@@ -6721,6 +6803,7 @@ fn resolve_and_store_edges_impl(
                                 *file_id,
                                 file_imports,
                                 &supertypes_by_class,
+                                &class_bases,
                                 &syms_by_type_method,
                                 &file_by_id,
                             ) {
@@ -7210,15 +7293,25 @@ fn resolve_and_store_edges_impl(
         }
         let mut route_edges: Vec<ResolvedEdge> = Vec::new();
         let mut seen_route_pairs: HashSet<(i64, i64)> = HashSet::new();
-        for (lit, occs) in &literal_occ {
+        // Content-determined labels: visit literals in sorted order (the smallest shared literal
+        // claims a file pair) and use each file's FIRST line for it, independent of HashMap
+        // iteration and of row order (fresh index vs incremental sync).
+        let mut lits_sorted: Vec<(&str, &Vec<(i64, usize)>)> =
+            literal_occ.iter().map(|(k, v)| (*k, v)).collect();
+        lits_sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (lit, occs) in lits_sorted {
             let mut by_file: HashMap<i64, usize> = HashMap::new();
             for &(fid, line) in occs {
-                by_file.entry(fid).or_insert(line);
+                by_file
+                    .entry(fid)
+                    .and_modify(|l| *l = (*l).min(line))
+                    .or_insert(line);
             }
             if by_file.len() < 2 || by_file.len() > 12 {
                 continue;
             }
-            let pairs: Vec<(i64, usize)> = by_file.into_iter().collect();
+            let mut pairs: Vec<(i64, usize)> = by_file.into_iter().collect();
+            pairs.sort_unstable();
             for i in 0..pairs.len() {
                 for j in (i + 1)..pairs.len() {
                     let (f1, l1) = pairs[i];
@@ -7721,6 +7814,7 @@ fn resolve_in_ancestors<'a>(
     src_file_id: i64,
     file_imports: Option<&HashSet<i64>>,
     supertypes_by_class: &HashMap<String, Vec<String>>,
+    class_bases: &HashMap<String, Vec<(i64, String, Vec<String>)>>,
     syms_by_type_method: &HashMap<(&str, &str), Vec<&'a ResolverSymbol>>,
     file_by_id: &HashMap<i64, &FileRecord>,
 ) -> Vec<&'a ResolverSymbol> {
@@ -7734,7 +7828,24 @@ fn resolve_in_ancestors<'a>(
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
     visited.insert(owner_short.to_string());
-    if let Some(parents) = supertypes_by_class.get(owner_short) {
+    // Start from the owner's own class when it can be pinned down: exact (file, qname), else the
+    // only same-named class in the caller's file, else the only one among its imported files.
+    let own_bases: Option<&Vec<String>> = class_bases.get(owner_short).and_then(|defs| {
+        if let Some(d) = defs.iter().find(|d| d.0 == src_file_id && d.1 == owner) {
+            return Some(&d.2);
+        }
+        let mut in_src = defs.iter().filter(|d| d.0 == src_file_id);
+        if let (Some(d), None) = (in_src.next(), in_src.next()) {
+            return Some(&d.2);
+        }
+        let imps = file_imports?;
+        let mut imported = defs.iter().filter(|d| imps.contains(&d.0));
+        match (imported.next(), imported.next()) {
+            (Some(d), None) => Some(&d.2),
+            _ => None,
+        }
+    });
+    if let Some(parents) = own_bases.or_else(|| supertypes_by_class.get(owner_short)) {
         for p in parents {
             if visited.insert(p.clone()) {
                 queue.push_back((p.clone(), 1));

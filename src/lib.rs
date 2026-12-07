@@ -754,6 +754,54 @@ pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
     sync_files_impl(repo_root, paths, false)
 }
 
+/// For each sync target whose file exists only under a different letter case (case-insensitive
+/// NTFS/APFS after `git mv a.ts A.ts` or an editor rename), mark the stored spelling stale and
+/// add the real on-disk spelling as a target. No-op on case-sensitive filesystems.
+fn expand_case_only_renames(repo_root: &Path, paths: &[String]) -> (Vec<String>, HashSet<String>) {
+    let mut out: Vec<String> = Vec::with_capacity(paths.len());
+    let mut stale: HashSet<String> = HashSet::new();
+    let mut listings: HashMap<PathBuf, Vec<std::ffi::OsString>> = HashMap::new();
+    for raw in paths {
+        out.push(raw.clone());
+        if !cfg!(any(windows, target_os = "macos")) {
+            continue;
+        }
+        let rel = raw.replace('\\', "/");
+        let abs = repo_root.join(&rel);
+        let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+            continue;
+        };
+        if !abs.exists() {
+            continue;
+        }
+        let names = listings.entry(parent.to_path_buf()).or_insert_with(|| {
+            fs::read_dir(parent)
+                .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default()
+        });
+        if names.iter().any(|n| n == name) {
+            continue;
+        }
+        let want = name.to_string_lossy().to_lowercase();
+        let Some(actual) = names
+            .iter()
+            .find(|n| n.to_string_lossy().to_lowercase() == want)
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let new_rel = match rel.rsplit_once('/') {
+            Some((d, _)) => format!("{}/{}", d, actual),
+            None => actual,
+        };
+        stale.insert(rel);
+        if !paths.contains(&new_rel) && !out.contains(&new_rel) {
+            out.push(new_rel);
+        }
+    }
+    (out, stale)
+}
+
 fn sync_files_impl(
     repo_root: &Path,
     paths: &[String],
@@ -966,7 +1014,11 @@ fn sync_files_with_timer(
     let mut touched_go_dirs: HashSet<String> = HashSet::new();
     let mut any_path_is_cfg = false;
 
-    for raw in paths {
+    // Case-only renames (`a.ts` -> `A.ts`) on case-insensitive filesystems: the old path still
+    // "exists" through the OS, so treat it as deleted and index the on-disk spelling instead.
+    let (paths, case_stale_rels) = expand_case_only_renames(repo_root, paths);
+
+    for raw in &paths {
         let candidate = Path::new(raw);
         let abs = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -986,7 +1038,7 @@ fn sync_files_with_timer(
             touched_go_dirs.insert(d.to_string());
         }
 
-        if !abs.exists() {
+        if !abs.exists() || case_stale_rels.contains(&rel) {
             if let Some(&(old_id, _, _)) = existing.get(&rel) {
                 deleted_rels.push((old_id, rel.clone()));
                 existing_touched_fids.push(old_id);
@@ -1614,12 +1666,26 @@ pub fn run_query(
                 *merged.entry(fid).or_insert(0.0) += norm_boost;
             }
             let mut v: Vec<(i64, f64)> = merged.into_iter().collect();
-            v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            // File ids follow parse-completion order: break score ties by path instead.
+            let ids: Vec<i64> = v.iter().map(|x| x.0).collect();
+            let paths: HashMap<i64, String> = store
+                .files_by_ids(&ids)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| (f.id, f.path))
+                .collect();
+            v.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| paths.get(&a.0).cmp(&paths.get(&b.0)))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
             file_fts_hits = v;
         }
     }
 
     let total_files = store.file_count().unwrap_or(0);
+
     let graph = if total_files > 120 {
         // Fast lazy subgraph path for medium/large repos: avoids deserializing 8K+ symbols and
         // 32K+ edges on every cold CLI call (`~98ms` -> `~25-35ms`).
@@ -1633,7 +1699,7 @@ pub fn run_query(
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|w| w.len() >= 4)
             .map(|w| w.to_ascii_lowercase())
-            .collect::<HashSet<_>>()
+            .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .take(24)
             .collect();
@@ -1647,9 +1713,22 @@ pub fn run_query(
         if cand_fids.is_empty() {
             CodeGraph::build(Vec::new(), Vec::new(), Vec::new())
         } else {
+            let all_files = store.all_files()?;
+            let path_of: HashMap<i64, &str> =
+                all_files.iter().map(|f| (f.id, f.path.as_str())).collect();
             let mut fid_vec: Vec<i64> = cand_fids.iter().copied().collect();
-            fid_vec.sort_unstable();
-            let edges = store.edges_for_file_ids(&fid_vec, 3500)?;
+            // `edges_for_file_ids` only scans the first 200 ids: order by path (content-stable)
+            // rather than by row id, which differs between a fresh index and a synced DB.
+            fid_vec.sort_unstable_by(|a, b| {
+                path_of
+                    .get(a)
+                    .copied()
+                    .unwrap_or("")
+                    .cmp(path_of.get(b).copied().unwrap_or(""))
+                    .then(a.cmp(b))
+            });
+            let path_fn = |id: i64| path_of.get(&id).copied().unwrap_or("");
+            let edges = store.edges_for_file_ids(&fid_vec, 3500, &path_fn)?;
             // Pull top 1-hop neighbor files connected to our candidate set (capped at 35)
             let mut neighbor_counts: std::collections::HashMap<i64, usize> =
                 std::collections::HashMap::new();
@@ -1662,15 +1741,23 @@ pub fn run_query(
                 }
             }
             let mut nb_vec: Vec<(i64, usize)> = neighbor_counts.into_iter().collect();
-            nb_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            // Tie-break equal neighbor counts by path so the 35-file cut is deterministic.
+            nb_vec.sort_by(|a, b| {
+                b.1.cmp(&a.1).then_with(|| {
+                    path_of
+                        .get(&a.0)
+                        .copied()
+                        .unwrap_or("")
+                        .cmp(path_of.get(&b.0).copied().unwrap_or(""))
+                })
+            });
             for (nfid, _) in nb_vec.into_iter().take(35) {
                 cand_fids.insert(nfid);
             }
 
             let mut all_fids: Vec<i64> = cand_fids.iter().copied().collect();
             all_fids.sort_unstable();
-            let files: Vec<crate::model::FileRecord> = store
-                .all_files()?
+            let files: Vec<crate::model::FileRecord> = all_files
                 .into_iter()
                 .filter(|f| cand_fids.contains(&f.id))
                 .collect();
@@ -1723,6 +1810,7 @@ pub fn run_query(
         depth,
         40,
     );
+
     let clf_used =
         reranker::rerank_query_candidates(repo_root, task, &mut candidates, has_exact, classifier);
 
@@ -3037,7 +3125,7 @@ pub fn run_arch_with_options(
             .iter()
             .map(|&f| (f, pr.get(&f.id).copied().unwrap_or(0.0)))
             .collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.path.cmp(&b.0.path)));
         let top12: Vec<&model::FileRecord> = ranked.into_iter().take(12).map(|(f, _)| f).collect();
         let cached = store.get_file_roles().unwrap_or_default();
         let (clf, newly) =
@@ -3071,6 +3159,7 @@ pub fn run_arch_with_options(
         lines: usize,
         symbols: usize,
         pr_sum: f64,
+        pr_fx: graph::FixedSum,
         roles: HashMap<String, usize>,
         top_syms: Vec<(f64, String)>,
     }
@@ -3081,7 +3170,8 @@ pub fn run_arch_with_options(
         entry.files += 1;
         entry.lines += f.line_count;
         let fpr = pr.get(&f.id).copied().unwrap_or(0.0);
-        entry.pr_sum += fpr;
+        entry.pr_fx.add(fpr);
+        entry.pr_sum = entry.pr_fx.value();
         if let Some(role) = file_roles.get(&f.path) {
             *entry.roles.entry(role.clone()).or_insert(0) += 1;
         }
@@ -3118,6 +3208,7 @@ pub fn run_arch_with_options(
             .partial_cmp(&a.1.pr_sum)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.1.files.cmp(&a.1.files))
+            .then_with(|| a.0.cmp(&b.0))
     });
     let max_mods = (budget_tokens / 90).clamp(8, 30);
     mod_list.truncate(max_mods);
@@ -3131,9 +3222,13 @@ pub fn run_arch_with_options(
             .iter()
             .map(|(name, m)| {
                 let mut syms = m.top_syms.clone();
-                syms.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                syms.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
                 let key_syms: Vec<String> = syms.into_iter().take(6).map(|(_, n)| n).collect();
-                let top_role = m.roles.iter().max_by_key(|(_, c)| *c).map(|(r, _)| r.clone());
+                let top_role = m.roles.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(r, _)| r.clone());
                 serde_json::json!({
                     "module": name,
                     "files": m.files,
@@ -3172,7 +3267,11 @@ pub fn run_arch_with_options(
         ));
         for (name, m) in &mod_list {
             let mut syms = m.top_syms.clone();
-            syms.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            syms.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
             let mut uniq_syms = Vec::new();
             for (_, s) in syms {
                 if !uniq_syms.contains(&s) {
@@ -3185,7 +3284,7 @@ pub fn run_arch_with_options(
             let role_attr = m
                 .roles
                 .iter()
-                .max_by_key(|(_, c)| *c)
+                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
                 .map(|(r, _)| format!(" role=\"{}\"", r))
                 .unwrap_or_default();
             out.push_str(&format!(
@@ -3214,7 +3313,7 @@ pub fn run_arch_with_options(
             let role_str = m
                 .roles
                 .iter()
-                .max_by_key(|(_, c)| *c)
+                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
                 .map(|(r, _)| format!(" · role: `{}`", r))
                 .unwrap_or_default();
             out.push_str(&format!(

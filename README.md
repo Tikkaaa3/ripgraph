@@ -197,27 +197,54 @@ Need to share a snapshot in a PR or open it completely offline? Run `ripgraph ui
 
 ## Benchmarks (Honest Numbers)
 
-I evaluated `ripgraph` (`v0.8.8`, before the `v0.9.0` Laya upgrade) across **12 public repositories in 4 languages** (`tokio`, `axum`, `ripgrep`, `caddy`, `prometheus`, `cli/cli`, `django`, `fastapi`, `pytest`, `nestjs`, `vite`, `trpc`), with **4 real-world engineering tasks per repo × 3 repeated trials = 576 Claude Haiku runs** comparing:
+### Head-to-head on a large monorepo: `langgenius/dify`
 
-- **Baseline** — standard Claude Code tools (`Grep`, `Glob`, `Read`)
-- **Graphify** — pre-indexed Graphify knowledge graph
-- **codebase-memory-mcp (CBM)** — pre-indexed CBM MCP server
-- **ripgraph** — pre-indexed `ripgraph` CLI
+`dify` is a Python + TypeScript/TSX monorepo with 15.5k files, ~190k symbols and ~980k graph edges. All tools ran on the same Windows machine against the same checkout.
 
-### Grand Total (`N = 144` runs per tool, `mean ± std`)
+| Tool | Prod files linked (of 1,707) | Call lines linked (of 3,577) | Full index (time, peak RAM) | One-file sync | Per `impact` call |
+| :--- | ---: | ---: | :--- | ---: | ---: |
+| **ripgraph `v0.14.0`** | **1,707** | **3,546**¹ | **15.3 s, 0.57 GB** | **1.0 s** | **~0.07 s** |
+| ripgraph `v0.13.0` | 1,707 | 3,546 | 45.9 s, 0.70 GB | 5.5 s | 0.16–0.20 s |
+| ripgraph `v0.12.5` | 1,707 | 3,546 | 99.9 s, 1.44 GB | 90 s | 0.2–0.9 s |
+| ripgraph `v0.12.4` | 1,244 | 2,832 | 106–138 s, 1.84 GB | 91.5 s | 3.2 s |
+| codebase-memory-mcp | 477 | 998 | 122 s, 3.2 GB | 74 s | 1–4 s |
+| Graphify | 1,678 | 2,377 | 435 s, 5.1 GB | 209 s | 5.5 s |
 
-| Tool | Accuracy | Turns | Wall Time | Input Tokens | Raw Cost | Cache-Norm Cost | Primary Tool Calls / Run |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Baseline** | 99.0 ± 4.3% | 25.5 ± 10.1 | 72.6 ± 24.9s | 567.6K ± 272.8K | `$0.0273` | `$0.1079` | 0.0 |
-| **Graphify** | 99.5 ± 2.5% | 24.1 ± 8.7 | 79.2 ± 26.7s | 585.3K ± 252.9K | `$0.0237` | `$0.1111` | 2.3 |
-| **CBM (MCP)** | 99.3 ± 3.6% | 24.5 ± 9.4 | 65.9 ± 21.5s | 550.1K ± 292.8K | `$0.0236` | `$0.1009` | 1.1 |
-| **ripgraph** | **98.9 ± 7.9%\*** | **11.2 ± 5.6** | **54.0 ± 25.4s\*\*** | **377.1K ± 203.3K** | **`$0.0166`** | **`$0.0748`** | **6.2** |
+How to read this:
+- **The link columns measure recall only.** They count how many known caller files and call lines each tool found; they don't penalize a wrong link. `v0.13.0` deliberately removed about 1,000 name-only guesses on dify, and this table gives no credit for that.
+- **The competitors ran with their default settings.** Default result caps and query depth may hold back their recall numbers. codebase-memory-mcp is designed as a long-running server, so its per-call time includes more than a warm query would.
+- ¹ **The `v0.14.0` row was measured in a later run with a different harness.** In that run `v0.13.0` indexed dify in 54.1 s (vs 45.9 s above) and synced a one-file edit in 3.1 s (vs 5.5 s above), so compare the timings as ratios. The link counts weren't re-run with the linkage script. They carry over because `v0.14.0` builds the same graph as `v0.13.0`, apart from a few edges that used to flip between runs; this was checked symbol by symbol and edge by edge on 14 repos.
 
-**Honest notes on those numbers:**
-- **\*Accuracy footnote:** `ripgraph` scored `140/144` perfect `8/8` runs (the highest perfect-run rate of all 4 tools). One single run (`cli/cli`) scored `1/8` due to a Claude Code runner quirk where a backgrounded `rg` timed out at 120s and overwrote the completed `8/8` final message with a 2-sentence status note. Excluding that runner overwrite, `ripgraph` accuracy was **99.5 ± 3.3%**.
-- **\*\*Wall time footnote:** One `fastapi` run experienced a `283s` Anthropic API retry stall (tool time was `3.9s`); excluding that API stall, `ripgraph` wall time was **52.7 ± 16.2s** (lowest variance across all 4 tools).
-- **Why CLI adoption mattered:** Agents called `ripgraph` in **99.3%** of runs (`143/144`, `6.2` calls/run), cutting turns by **~55%** (`11.2` vs `24.1–25.5`) and cache-normalized token cost by **~31%** vs baseline (`$0.0748` vs `$0.1079`). By contrast, Claude Haiku skipped CBM's MCP tools in `101/144` runs (`70.1%` zero-tool rate) and fell back to `Grep`/`Read`.
-- **Public zero-cost SWE-bench Verified eval & 4-tier test suite:** In addition to the 576-run agentic study above, I maintain a reproducible 4-tier benchmark stack (`56/56` deterministic CI + precision/recall/fuzz tests, a zero-cost SWE-bench Verified / LocBench retrieval harness in [`benchmarks/public_eval/`](benchmarks/public_eval/README.md) where `ripgraph` standalone beats full-repo lexical BM25 across 80 stratified issues on **File Recall@1 (`48.3%` vs `47.0%`)**, **File Recall@5 (`80.0%` vs `74.9%`)**, **File Hit@5 (`86.2%` vs `81.2%`)**, **File MRR@5 (`67.7%` vs `63.5%`)**, and **Function Recall@5 (`44.0%`)** at **-48.9% fewer tokens** (`2,385` vs `4,668`) and `76.6 ms` p50 cold CLI latency, and an engine speed benchmark in [`benchmarks/speed_bench.py`](benchmarks/speed_bench.py)). See [BENCHMARKING.md](BENCHMARKING.md) for full methodology and numbers.
+### `v0.13.0` → `v0.14.0` engine speed
+
+Median of 2–3 fresh `index --force` runs per build, same machine, same checkouts. dify and django were measured on the release build. The other rows come from the pre-release build of the same performance work, which indexes at the same speed. DB size includes the new split `index-fts.db`.
+
+| Repository | Language | Full index | Peak RAM | Index DB | No-op sync |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `langgenius/dify` | Python + TS/TSX | 54.1 → **15.3 s** (3.5×) | 690 → 569 MB | 607 → 410 MB | 96 → 58 ms |
+| `django/django` | Python | 6.33 → **2.72 s** (2.3×) | 258 → 202 MB | 105 → 74 MB | 68 → 54 ms |
+| `nestjs/nest` | TypeScript | 2.68 → **1.16 s** (2.3×) | 178 → 134 MB | 61 → 41 MB | 53 → 25 ms |
+| `vitejs/vite` | TypeScript | 1.23 → **0.62 s** (2.0×) | 70 → 59 MB | 16.5 → 13.0 MB | 51 → 30 ms |
+| `laravel/framework` | PHP | 2.47 → **1.43 s** (1.7×) | 168 → 121 MB | 57 → 43 MB | 48 → 22 ms |
+| `excalidraw/excalidraw` | TSX | 1.71 → **0.99 s** (1.7×) | 136 → 99 MB | 39 → 25 MB | 43 → 18 ms |
+| `apache/commons-lang` | Java | 1.25 → **0.81 s** (1.5×) | 98 → 75 MB | 31 → 24 MB | 41 → 18 ms |
+| `fmtlib/fmt` | C++ | 0.79 → **0.57 s** (1.4×) | 56 → 50 MB | 4.6 → 3.6 MB | 39 → 17 ms |
+
+On dify, a one-file edit now syncs in 1.0 s (was 3.1 s). `find --name` takes 145 ms (was 1,248 ms) and peaks at 62 MB of RAM (was 399 MB). `map` takes 0.49 s (was 1.53 s), `arch` is at least 2× faster, and `report` peaks at 495 MB of RAM (was 1.44 GB).
+
+### Correctness and determinism
+
+- **The same input always gives the same output.** Two fresh indexes of each of 14 repos (Python, TS/TSX, JS, Rust, Go, Java, C#, C, C++, Ruby, PHP) give identical graphs and byte-identical output for 11 commands. Every ranking tie is broken by file path, line and name, never by database row order.
+- **Incremental sync matches a fresh index.** Randomized edit sequences (renames with cross-file callers, deletes, moves, new directories, barrel re-exports, config changes) on excalidraw, django and dify, each compared to a fresh `index --force`: 0 differences.
+- **Test suite:** 73 tests, including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
+
+### Public retrieval benchmark (SWE-bench Verified)
+
+On 80 stratified SWE-bench Verified issues across 7 repos, `ripgraph query` with no LLM beats a full-repo lexical BM25 baseline on every localization metric: **File Recall@5 80.0% vs 74.9%**, **File MRR@5 67.7% vs 63.5%**, plus **44.0% Function Recall@5**. It does this with **49% fewer tokens** (2,385 vs 4,668) at 76.6 ms p50 latency. Harness and raw predictions: [`benchmarks/public_eval/`](benchmarks/public_eval/README.md).
+
+### Agent study
+
+An earlier 576-run Claude Haiku study (`v0.8.8`, 12 repos, 4 tasks each, 3 trials) compared ripgraph with plain Grep/Read, Graphify and codebase-memory-mcp. Accuracy was about 99% for every tool. ripgraph used **55% fewer turns** (11.2 vs 24–25) at **31% lower cache-normalized cost** than the baseline. A re-run on current versions is planned. Full tables and methodology are in [BENCHMARKING.md](BENCHMARKING.md).
 
 ---
 

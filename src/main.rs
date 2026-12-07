@@ -870,7 +870,45 @@ fn parse_symbol_kind_flag(s: &str) -> ripgraph::model::SymbolKind {
     }
 }
 
+/// `println!` panics when stdout is a pipe whose reader already exited (`ripgraph map | head`).
+/// Recognize that panic message (EPIPE on Unix, ERROR_NO_DATA / ERROR_BROKEN_PIPE on Windows).
+fn is_broken_stdout_msg(msg: &str) -> bool {
+    msg.contains("failed printing to stdout")
+        && (msg.contains("Broken pipe")
+            || msg.contains("(os error 32)")
+            || msg.contains("(os error 109)")
+            || msg.contains("(os error 232)"))
+}
+
+fn panic_msg(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(|s| s.as_str())
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("")
+}
+
+fn is_broken_pipe_err(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .map(|io| {
+                io.kind() == std::io::ErrorKind::BrokenPipe
+                    || matches!(io.raw_os_error(), Some(109) | Some(232))
+            })
+            .unwrap_or(false)
+    })
+}
+
 fn main() -> Result<()> {
+    // A closed downstream pipe is a normal way for a CLI's output to end: exit 0 silently
+    // instead of printing a panic backtrace with status 101.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if is_broken_stdout_msg(panic_msg(info.payload())) {
+            return;
+        }
+        default_hook(info);
+    }));
     // Windows MSVC defaults to a 1 MB main-thread stack, which can overflow in unoptimized builds
     // or on deeply nested ASTs. Run on an explicit 8 MB stack for consistent cross-platform safety.
     let handle = std::thread::Builder::new()
@@ -878,8 +916,14 @@ fn main() -> Result<()> {
         .stack_size(8 * 1024 * 1024)
         .spawn(run_cli)?;
     match handle.join() {
+        Ok(Err(e)) if is_broken_pipe_err(&e) => std::process::exit(0),
         Ok(res) => res,
-        Err(payload) => std::panic::resume_unwind(payload),
+        Err(payload) => {
+            if is_broken_stdout_msg(panic_msg(payload.as_ref())) {
+                std::process::exit(0);
+            }
+            std::panic::resume_unwind(payload)
+        }
     }
 }
 

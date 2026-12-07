@@ -667,6 +667,9 @@ pub fn rerank_query_candidates(
                     .partial_cmp(&a.structural_score)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
+            .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
+            .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
+            .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
     });
 
     if is_conceptual_intent {
@@ -919,6 +922,8 @@ pub fn triage_impact_callers(
                         .partial_cmp(&a.edge_weight)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.line.cmp(&b.line))
         });
         triage_items.sort_by(|a, b| {
             a.level

@@ -112,3 +112,30 @@ Run with `python benchmarks/public_eval/run_public_eval.py --dataset swebench-ve
 | `pytest-dev/pytest` (Python) | 257 | 5,517 | 26,238 | 1,047 ms | 12.5 MB | 64 ms (no-op) | 36 ms | 50 ms | 45 ms |
 | `sphinx-doc/sphinx` (Python) | 612 | 7,983 | 23,158 | 2,234 ms | 18.6 MB | 116 ms (no-op) | 41 ms | 62 ms | 48 ms |
 | `pylint-dev/pylint` (Python) | 826 | 6,578 | 9,588 | 1,190 ms | 10.6 MB | 71 ms (no-op) | 30 ms | 39 ms | 34 ms |
+
+> The Tier 2 and Tier 4 snapshots above were taken on `v0.12.x`. For current (`v0.14.0`) engine speed, the dify head-to-head against codebase-memory-mcp and Graphify, and the determinism results, see the [Benchmarks section of the README](README.md#benchmarks-honest-numbers).
+
+---
+
+## 6. Agent Study Archive: 576 Claude Haiku Runs (`v0.8.8`)
+
+This study ran `ripgraph` `v0.8.8` (before the `v0.9.0` Laya upgrade) on the 12 public repositories from section 3. Each repo had the 4 situations from section 2, run 3 times each, for 576 Claude Haiku runs in total. Four setups were compared:
+
+- **Baseline**: standard Claude Code tools (`Grep`, `Glob`, `Read`)
+- **Graphify**: a pre-indexed Graphify knowledge graph
+- **codebase-memory-mcp (CBM)**: a pre-indexed CBM MCP server
+- **ripgraph**: the pre-indexed `ripgraph` CLI
+
+### Grand Total (`N = 144` runs per tool, `mean ± std`)
+
+| Tool | Accuracy | Turns | Wall Time | Input Tokens | Raw Cost | Cache-Norm Cost | Primary Tool Calls / Run |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** | 99.0 ± 4.3% | 25.5 ± 10.1 | 72.6 ± 24.9s | 567.6K ± 272.8K | `$0.0273` | `$0.1079` | 0.0 |
+| **Graphify** | 99.5 ± 2.5% | 24.1 ± 8.7 | 79.2 ± 26.7s | 585.3K ± 252.9K | `$0.0237` | `$0.1111` | 2.3 |
+| **CBM (MCP)** | 99.3 ± 3.6% | 24.5 ± 9.4 | 65.9 ± 21.5s | 550.1K ± 292.8K | `$0.0236` | `$0.1009` | 1.1 |
+| **ripgraph** | **98.9 ± 7.9%\*** | **11.2 ± 5.6** | **54.0 ± 25.4s\*\*** | **377.1K ± 203.3K** | **`$0.0166`** | **`$0.0748`** | **6.2** |
+
+- **\*Accuracy:** `ripgraph` scored a perfect `8/8` in `140/144` runs, the highest perfect-run rate of the 4 tools. One `cli/cli` run scored `1/8` because of a Claude Code runner quirk: a backgrounded `rg` timed out at 120s and overwrote the finished `8/8` answer with a short status note. Without that run, accuracy was **99.5 ± 3.3%**.
+- **\*\*Wall time:** one `fastapi` run hit a `283s` Anthropic API retry stall; ripgraph's own tool time in that run was `3.9s`. Without that stall, wall time was **52.7 ± 16.2s**, the lowest variance of the 4 tools.
+- **Tool adoption:** agents called `ripgraph` in `143/144` runs (6.2 calls per run). Turns fell by about 55% and cache-normalized cost by about 31% compared with the baseline. Claude Haiku skipped CBM's MCP tools in `101/144` runs (70.1%) and fell back to `Grep`/`Read`. That is largely an effect of how MCP tools are surfaced in Claude Code rather than of CBM's engine.
+- **Caveats:** the study is several versions old. It used one model (Haiku), one client (Claude Code), and tasks written by the author. A re-run with current versions of all tools, a second model, and an MCP-native client is planned.

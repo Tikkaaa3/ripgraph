@@ -11989,16 +11989,171 @@ fn perf_p1_5_partial_edge_kind_index_and_cached_stats() {
         plan_route
     );
 
-    // Verify cached `edge_kind_counts` matches live `all_edges()` counts
-    assert!(store.get_meta("edge_kind_counts").unwrap().is_some());
-    let (_, _, edges_total, _, cached_kinds) = store.stats_summary().unwrap();
-    let all = store.all_edges().unwrap();
-    let mut expected: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for e in &all {
-        *expected.entry(e.kind.as_str().to_string()).or_insert(0) += 1;
+    // Trigger-maintained `edge_kind_counts` must match live `all_edges()` counts after a full
+    // index, after an incremental sync (edges replaced + FK cascades), and after a file deletion.
+    let check = |store: &ripgraph::store::GraphStore, label: &str| {
+        let (_, _, edges_total, _, cached_kinds) = store.stats_summary().unwrap();
+        let all = store.all_edges().unwrap();
+        let mut expected: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for e in &all {
+            *expected.entry(e.kind.as_str().to_string()).or_insert(0) += 1;
+        }
+        assert_eq!(edges_total, all.len(), "{label}: total");
+        assert_eq!(cached_kinds, expected, "{label}: per-kind counts");
+    };
+    check(&store, "fresh index");
+    drop(store);
+
+    write_test_file(
+        &tmp,
+        "src/b.ts",
+        "import { foo } from './a';\nexport const ROUTE = '/api/v1/orders';\nexport function bar() { return foo() + foo(); }\nexport function baz() { return bar(); }\n",
+    );
+    let _ = ripgraph::sync_files(tmp.path(), &["src/b.ts".to_string()]).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    check(&store, "after edit sync");
+    drop(store);
+
+    fs::remove_file(tmp.path().join("src/a.ts")).unwrap();
+    let _ = ripgraph::sync_files(tmp.path(), &["src/a.ts".to_string()]).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    check(&store, "after delete sync");
+}
+
+/// A Python shim named after the library it wraps (`libs/orjson.py` doing `import orjson`) must
+/// not leak its self-exclusion to sibling importers through the memoized module resolution.
+#[test]
+fn resolve_memo_is_independent_of_representative_importer() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(&tmp, "api/libs/orjson.py", "import orjson\n\ndef dumps(x):\n    return orjson.dumps(x)\n");
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        write_test_file(
+            &tmp,
+            &format!("api/libs/{name}_store.py"),
+            "import orjson\n\ndef save(x):\n    return orjson.dumps(x)\n",
+        );
     }
-    assert_eq!(edges_total, all.len());
-    assert_eq!(cached_kinds, expected);
+    for _ in 0..3 {
+        let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+        let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+        let files = store.all_files().unwrap();
+        let shim = files.iter().find(|f| f.path == "api/libs/orjson.py").unwrap().id;
+        let edges = store.all_edges().unwrap();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let fid = files
+                .iter()
+                .find(|f| f.path == format!("api/libs/{name}_store.py"))
+                .unwrap()
+                .id;
+            assert!(
+                edges.iter().any(|e| e.kind == EdgeKind::Imports
+                    && e.src_file_id == fid
+                    && e.dst_file_id == shim),
+                "{name}_store.py must import the sibling shim api/libs/orjson.py"
+            );
+        }
+        assert!(
+            !edges.iter().any(|e| e.kind == EdgeKind::Imports
+                && e.src_file_id == shim
+                && e.dst_file_id == shim),
+            "the shim must never import itself"
+        );
+    }
+}
+
+/// `@Nested` (JUnit) is a Java annotation, not ripgraph's `@nested ` closure marker: SQL filters
+/// must be case-sensitive like `model::is_nested_sig`.
+#[test]
+fn java_junit_nested_annotation_is_not_a_nested_closure() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/test/java/org/x/FooTest.java",
+        "package org.x;\n\nclass FooTest {\n    @Nested\n    final class WhenEmpty {\n        void works() {}\n    }\n}\n",
+    );
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let files = store.all_files().unwrap();
+    let fids: Vec<i64> = files.iter().map(|f| f.id).collect();
+    let fps = store.symbol_fingerprints_for_files(&fids).unwrap();
+    let syms = store.all_symbols().unwrap();
+    let nested_cls = syms.iter().find(|s| s.name == "WhenEmpty").expect("class indexed");
+    if nested_cls.signature.starts_with("@Nested") {
+        assert!(
+            fps.iter().any(|(name, _, _, _)| name == "WhenEmpty"),
+            "@Nested JUnit class must stay in API fingerprints"
+        );
+    }
+    assert!(!ripgraph::model::is_nested_sig(&nested_cls.signature));
+}
+
+/// `route_link` labels/lines are content-determined: the lexicographically smallest shared
+/// literal labels a file pair, at each file's first occurrence.
+#[test]
+fn route_link_label_is_smallest_shared_literal() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/a.py",
+        "Z = \"/api/zeta/items\"\nA = \"/api/alpha/items\"\nA2 = \"/api/alpha/items\"\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/b.py",
+        "A = \"/api/alpha/items\"\nZ = \"/api/zeta/items\"\n",
+    );
+    for _ in 0..3 {
+        let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+        let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+        let files = store.all_files().unwrap();
+        let a = files.iter().find(|f| f.path == "src/a.py").unwrap().id;
+        let routes: Vec<_> = store
+            .all_edges()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::RouteLink)
+            .collect();
+        assert_eq!(routes.len(), 2, "one route_link per direction");
+        for e in &routes {
+            assert_eq!(e.detail.as_ref(), "/api/alpha/items");
+            let want_line = if e.src_file_id == a { 2 } else { 1 };
+            assert_eq!(e.line, Some(want_line));
+        }
+    }
+}
+
+/// `query` output must be byte-identical across runs on the same index.
+#[test]
+fn query_output_is_deterministic() {
+    let tmp = TempDir::new().unwrap();
+    for i in 0..40 {
+        write_test_file(
+            &tmp,
+            &format!("src/mod{i}/eraser{i}.ts"),
+            &format!(
+                "import {{ undoStack }} from '../shared';\nexport function eraseTool{i}() {{ return undoStack(); }}\nexport function eraserUndo{i}() {{ return eraseTool{i}(); }}\n"
+            ),
+        );
+    }
+    write_test_file(&tmp, "src/shared.ts", "export function undoStack() { return 1; }\n");
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let run = || {
+        ripgraph::run_query(
+            tmp.path(),
+            "add undo support to the eraser tool",
+            3000,
+            2,
+            ClassifierBackend::None,
+            OutputFormat::Xml,
+            false,
+        )
+        .unwrap()
+    };
+    let first = run();
+    for _ in 0..6 {
+        assert_eq!(run(), first);
+    }
 }
 
 #[test]
@@ -12223,4 +12378,147 @@ fn perf_p5_4_cmd_cache_hits_and_invalidates_on_edit() {
     let cyc3 = ripgraph::run_cycles(tmp.path(), "file", OutputFormat::Xml, false).unwrap();
     assert!(!dead3.contains("unusedHelperA"), "stale dead cache must invalidate:\n{}", dead3);
     assert!(cyc3.contains("count=\"0\""), "stale cycles cache must invalidate:\n{}", cyc3);
+}
+
+/// Case-only rename on a case-insensitive filesystem: the old spelling still "exists" through the
+/// OS, so sync must drop it and index the on-disk spelling.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn sync_handles_case_only_rename() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(&tmp, "src/util.ts", "export function helper() { return 1; }\n");
+    write_test_file(
+        &tmp,
+        "src/main.ts",
+        "import { helper } from './util';\nexport function run() { return helper(); }\n",
+    );
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let src = tmp.path().join("src");
+    fs::rename(src.join("util.ts"), src.join("tmp_util.ts")).unwrap();
+    fs::rename(src.join("tmp_util.ts"), src.join("Util.ts")).unwrap();
+    let _ = ripgraph::sync_files(tmp.path(), &["src/util.ts".to_string()]).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let paths: Vec<String> = store.all_files().unwrap().into_iter().map(|f| f.path).collect();
+    assert!(paths.contains(&"src/Util.ts".to_string()), "{paths:?}");
+    assert!(!paths.contains(&"src/util.ts".to_string()), "{paths:?}");
+}
+
+#[test]
+fn pagerank_is_bit_identical_under_any_edge_order() {
+    use ripgraph::model::{FileRecord, GraphEdge, Language};
+    use std::borrow::Cow;
+    let files: Vec<FileRecord> = (1..=40)
+        .map(|i| FileRecord {
+            id: i,
+            path: format!("src/f{i:02}.ts"),
+            language: Language::TypeScript,
+            hash: String::new(),
+            mtime: 0,
+            line_count: 10,
+            is_test: false,
+        })
+        .collect();
+    // Irregular weights/kinds so float sums would round differently in another order.
+    let kinds = [EdgeKind::Calls, EdgeKind::Imports, EdgeKind::References, EdgeKind::Inherits];
+    let mut edges: Vec<GraphEdge> = Vec::new();
+    for i in 1..=40i64 {
+        for j in 0..7i64 {
+            let d = (i * 7 + j * 13) % 40 + 1;
+            edges.push(GraphEdge {
+                src_file_id: i,
+                dst_file_id: d,
+                src_symbol_id: None,
+                dst_symbol_id: None,
+                kind: kinds[((i + j) % 4) as usize],
+                weight: 0.35 + ((i * 31 + j * 17) % 97) as f64 / 101.0,
+                line: Some(j as usize),
+                detail: Cow::Borrowed(""),
+            });
+        }
+    }
+    let base = CodeGraph::compute_file_pagerank(&files, &edges, None, 0.85, 20);
+    let mut rev = edges.clone();
+    rev.reverse();
+    let mut rot = edges.clone();
+    rot.rotate_left(97);
+    let mut files_rev = files.clone();
+    files_rev.reverse();
+    for (fs_, es) in [(&files, &rev), (&files, &rot), (&files_rev, &edges)] {
+        let other = CodeGraph::compute_file_pagerank(fs_, es, None, 0.85, 20);
+        assert_eq!(base.len(), other.len());
+        for (k, v) in &base {
+            assert_eq!(v.to_bits(), other[k].to_bits(), "rank of file {k} depends on order");
+        }
+    }
+}
+
+/// Inherited-method lookup returns only the nearest override: with `class AbstractUser(
+/// PermissionsMixin, AbstractBaseUser)` the walk must stop at `AbstractBaseUser.save` and never add
+/// `Model.save` reached through the mixin one level deeper (that depended on base order, so a
+/// synced DB and a fresh index disagreed).
+#[test]
+fn inherited_method_stops_at_nearest_override() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "pkg/base.py",
+        "class Model:\n    def save(self):\n        pass\n\n\nclass AbstractBaseUser(Model):\n    def save(self):\n        super().save()\n\n\nclass PermissionsMixin(Model):\n    def has_perm(self):\n        return True\n",
+    );
+    write_test_file(
+        &tmp,
+        "pkg/models.py",
+        "from pkg.base import AbstractBaseUser, PermissionsMixin\n\n\nclass AbstractUser(PermissionsMixin, AbstractBaseUser):\n    pass\n\n\nclass User(AbstractUser):\n    pass\n",
+    );
+    write_test_file(
+        &tmp,
+        "pkg/app.py",
+        "from pkg.models import User\n\n\ndef make_user():\n    user = User()\n    user.save()\n    return user\n",
+    );
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let files = store.all_files().unwrap();
+    let app = files.iter().find(|f| f.path == "pkg/app.py").unwrap().id;
+    let syms = store.all_symbols().unwrap();
+    let qn = |id: Option<i64>| {
+        id.and_then(|i| syms.iter().find(|s| s.id == i))
+            .map(|s| s.qualified_name.clone())
+            .unwrap_or_default()
+    };
+    let save_targets: Vec<String> = store
+        .all_edges()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.src_file_id == app && e.kind == EdgeKind::Calls && e.line == Some(6))
+        .map(|e| qn(e.dst_symbol_id))
+        .collect();
+    assert_eq!(save_targets, vec!["AbstractBaseUser::save".to_string()]);
+}
+
+/// bm25 ties at an FTS `LIMIT` cut are chosen by content (path), never by rowid: rowids follow
+/// parse-completion order, so two fresh indexes of the same tree used to keep different hits.
+#[test]
+fn fts_symbol_ties_at_limit_are_chosen_by_path() {
+    let tmp = TempDir::new().unwrap();
+    // Reverse write order so path order and creation order disagree.
+    for i in (0..80).rev() {
+        write_test_file(
+            &tmp,
+            &format!("src/m{i:02}/w.ts"),
+            "export function retryWorker(x: number) {\n  return x + 1;\n}\n",
+        );
+    }
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let hits = store
+        .fts_search_symbols(&["retryworker".to_string()], 50)
+        .unwrap();
+    assert_eq!(hits.len(), 50);
+    let syms = store.all_symbols().unwrap();
+    let mut got: Vec<String> = hits
+        .iter()
+        .map(|(sid, _)| syms.iter().find(|s| s.id == *sid).unwrap().file_path.clone())
+        .collect();
+    got.sort();
+    let want: Vec<String> = (0..50).map(|i| format!("src/m{i:02}/w.ts")).collect();
+    assert_eq!(got, want);
 }

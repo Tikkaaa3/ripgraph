@@ -6,7 +6,93 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "42";
+const SCHEMA_VERSION: &str = "43";
+
+/// Exact per-kind edge counts for `stats`, maintained by row triggers on edge writes/deletes
+/// (including `ON DELETE CASCADE` from files/symbols). Bulk writers suspend the triggers inside
+/// their transaction for speed: full rebuilds write the counts they tally
+/// (`write_edge_kind_counts`), scoped sync writers apply exact deltas (`apply_edge_kind_deltas`).
+const EDGE_KIND_TRIGGERS_SQL: &str = "
+    CREATE TRIGGER IF NOT EXISTS trg_edges_kind_ai AFTER INSERT ON edges BEGIN
+        INSERT INTO edge_kind_counts (kind, n) VALUES (new.kind, 1)
+        ON CONFLICT(kind) DO UPDATE SET n = n + 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_edges_kind_ad AFTER DELETE ON edges BEGIN
+        UPDATE edge_kind_counts SET n = n - 1 WHERE kind = old.kind;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_edges_kind_au AFTER UPDATE OF kind ON edges BEGIN
+        UPDATE edge_kind_counts SET n = n - 1 WHERE kind = old.kind;
+        INSERT INTO edge_kind_counts (kind, n) VALUES (new.kind, 1)
+        ON CONFLICT(kind) DO UPDATE SET n = n + 1;
+    END;
+";
+const DROP_EDGE_KIND_TRIGGERS_SQL: &str = "
+    DROP TRIGGER IF EXISTS trg_edges_kind_ai;
+    DROP TRIGGER IF EXISTS trg_edges_kind_ad;
+    DROP TRIGGER IF EXISTS trg_edges_kind_au;
+";
+
+fn write_edge_kind_counts<K: AsRef<str>>(
+    tx: &rusqlite::Transaction<'_>,
+    counts: &HashMap<K, usize>,
+) -> Result<()> {
+    tx.execute("DELETE FROM edge_kind_counts", [])?;
+    let mut stmt = tx.prepare("INSERT INTO edge_kind_counts (kind, n) VALUES (?1, ?2)")?;
+    for (k, n) in counts {
+        if *n > 0 {
+            stmt.execute(params![k.as_ref(), *n as i64])?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete the edges matching `cond`, adding their per-kind counts to `deleted` (one pass via
+/// `RETURNING`), so incremental writers keep `edge_kind_counts` exact without per-row triggers.
+fn delete_edges_counting_kinds(
+    tx: &rusqlite::Transaction<'_>,
+    cond: &str,
+    params: &[i64],
+    deleted: &mut HashMap<String, i64>,
+) -> Result<()> {
+    let sql = format!("DELETE FROM edges WHERE {cond} RETURNING kind");
+    let mut stmt = tx.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    while let Some(r) = rows.next()? {
+        let k = r.get_ref(0)?.as_str()?;
+        match deleted.get_mut(k) {
+            Some(n) => *n += 1,
+            None => {
+                deleted.insert(k.to_string(), 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply signed per-kind deltas to `edge_kind_counts`.
+fn apply_edge_kind_deltas(
+    tx: &rusqlite::Transaction<'_>,
+    deleted: &HashMap<String, i64>,
+    inserted: &HashMap<&'static str, usize>,
+) -> Result<()> {
+    let mut delta: HashMap<&str, i64> = HashMap::new();
+    for (k, n) in deleted {
+        *delta.entry(k.as_str()).or_insert(0) -= *n;
+    }
+    for (k, n) in inserted {
+        *delta.entry(k).or_insert(0) += *n as i64;
+    }
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO edge_kind_counts (kind, n) VALUES (?1, ?2)
+         ON CONFLICT(kind) DO UPDATE SET n = n + excluded.n",
+    )?;
+    for (k, d) in delta {
+        if d != 0 {
+            stmt.execute(params![k, d])?;
+        }
+    }
+    Ok(())
+}
 
 pub const SYM_FLAG_TYPE_CHECKING: u8 = 1 << 0;
 pub const SYM_FLAG_PROPERTY: u8 = 1 << 1;
@@ -558,6 +644,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.cmd_cache;
             DROP TABLE IF EXISTS main.dir_stats;
             DROP TABLE IF EXISTS main.edges;
+            DROP TABLE IF EXISTS main.edge_kind_counts;
             DROP TABLE IF EXISTS main.barrel_exports;
             DROP TABLE IF EXISTS main.supertypes;
             DROP TABLE IF EXISTS main.literals;
@@ -816,8 +903,14 @@ impl GraphStore {
                 graph_gen INTEGER NOT NULL,
                 payload BLOB NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS edge_kind_counts (
+                kind TEXT PRIMARY KEY,
+                n INTEGER NOT NULL
+            );
             ",
         )?;
+        self.conn.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
 
         Ok(())
     }
@@ -861,7 +954,6 @@ impl GraphStore {
             }
         }
         if removed > 0 {
-            tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
             bump_graph_gen_in_tx(&tx)?;
         }
         tx.commit()?;
@@ -1099,7 +1191,6 @@ impl GraphStore {
                 }
             }
             if count > 0 {
-                tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
                 bump_graph_gen_in_tx(&tx)?;
             }
         }
@@ -1388,6 +1479,7 @@ impl GraphStore {
                 ",
             )?;
         }
+        tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
         tx.execute("DELETE FROM edges", [])?;
         {
             let mut stmt = tx.prepare_cached(
@@ -1420,13 +1512,8 @@ impl GraphStore {
                 ",
             )?;
         }
-        if let Ok(json) = serde_json::to_string(&kind_counts) {
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('edge_kind_counts', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![json],
-            )?;
-        }
+        write_edge_kind_counts(&tx, &kind_counts)?;
+        tx.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
         bump_graph_gen_in_tx(&tx)?;
         tx.commit()?;
         Ok(())
@@ -1457,6 +1544,7 @@ impl GraphStore {
                 ",
             )?;
         }
+        tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
         tx.execute("DELETE FROM edges", [])?;
         let mut writer = EdgeBatchWriter {
             tx,
@@ -1475,13 +1563,8 @@ impl GraphStore {
             )?;
             timer.mark("edge_indexes", &[]);
         }
-        if let Ok(json) = serde_json::to_string(&writer.kind_counts) {
-            writer.tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('edge_kind_counts', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![json],
-            )?;
-        }
+        write_edge_kind_counts(&writer.tx, &writer.kind_counts)?;
+        writer.tx.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
         bump_graph_gen_in_tx(&writer.tx)?;
         writer.tx.commit()?;
         timer.mark("edge_commit", &[]);
@@ -1501,34 +1584,36 @@ impl GraphStore {
         F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
     {
         let tx = self.conn.transaction()?;
+        // Rewriting edges of the affected files fires the per-row `edge_kind_counts` triggers
+        // tens of thousands of times (+50 ms per 1-file sync on excalidraw). Suspend them in
+        // this transaction and apply exact deltas instead: deleted kinds returned by each DELETE,
+        // inserted kinds tallied by the writer. DDL here rolls back with the transaction.
+        tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
+        let mut deleted: HashMap<String, i64> = HashMap::new();
         for chunk in replace_src_fids.chunks(400) {
             if chunk.is_empty() {
                 continue;
             }
             let ph = vec!["?"; chunk.len()].join(",");
-            let sql = format!(
-                "DELETE FROM edges WHERE src_file_id IN ({}) AND kind != 'co_change'",
-                ph
-            );
-            tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+            let cond = format!("src_file_id IN ({}) AND kind != 'co_change'", ph);
+            delete_edges_counting_kinds(&tx, &cond, chunk, &mut deleted)?;
         }
         for chunk in clear_route_dst_fids.chunks(400) {
             if chunk.is_empty() {
                 continue;
             }
             let ph = vec!["?"; chunk.len()].join(",");
-            let sql = format!(
-                "DELETE FROM edges WHERE dst_file_id IN ({}) AND kind = 'route_link'",
-                ph
-            );
-            tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+            let cond = format!("dst_file_id IN ({}) AND kind = 'route_link'", ph);
+            delete_edges_counting_kinds(&tx, &cond, chunk, &mut deleted)?;
         }
-        tx.execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
+        timer.mark("edge_delete", &[]);
         let mut writer = EdgeBatchWriter {
             tx,
             kind_counts: HashMap::new(),
         };
         f(&mut writer, timer)?;
+        apply_edge_kind_deltas(&writer.tx, &deleted, &writer.kind_counts)?;
+        writer.tx.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
         bump_graph_gen_in_tx(&writer.tx)?;
         writer.tx.commit()?;
         timer.mark("edge_commit", &[]);
@@ -1538,15 +1623,17 @@ impl GraphStore {
     /// Replace only `co_change` edges (used when `git HEAD` moved during a small incremental sync).
     pub fn replace_cochange_edges(&mut self, edges: &[ResolvedEdge]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM edges WHERE kind = 'co_change'", [])?;
+        // Same trigger suspension + exact deltas as `with_scoped_edge_writer`.
+        tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
+        let mut deleted: HashMap<String, i64> = HashMap::new();
+        delete_edges_counting_kinds(&tx, "kind = 'co_change'", &[], &mut deleted)?;
         let mut writer = EdgeBatchWriter {
             tx,
             kind_counts: HashMap::new(),
         };
         writer.write_edges(edges)?;
-        writer
-            .tx
-            .execute("DELETE FROM meta WHERE key = 'edge_kind_counts'", [])?;
+        apply_edge_kind_deltas(&writer.tx, &deleted, &writer.kind_counts)?;
+        writer.tx.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
         bump_graph_gen_in_tx(&writer.tx)?;
         writer.tx.commit()?;
         Ok(())
@@ -1903,7 +1990,7 @@ impl GraphStore {
             }
             let ph = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT name, kind, exported, signature FROM symbols WHERE file_id IN ({}) AND signature NOT LIKE '@nested %' AND signature NOT LIKE '@escaping %'",
+                "SELECT name, kind, exported, signature FROM symbols WHERE file_id IN ({}) AND signature NOT GLOB '@nested *' AND signature NOT GLOB '@escaping *'",
                 ph
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -2256,7 +2343,11 @@ impl GraphStore {
         }
         let ph = vec!["?"; names_lower.len()].join(",");
         let sql = format!(
-            "SELECT DISTINCT file_id FROM symbols WHERE LOWER(name) IN ({}) LIMIT 80",
+            // `name COLLATE NOCASE` matches exactly what `LOWER(name)` did (both fold ASCII only)
+            // but can use `idx_symbols_name_nocase`; LOWER() forced a full symbols scan (~50 ms
+            // per query on dify). Ordered by path so the 80-file cap is content-stable.
+            "SELECT DISTINCT s.file_id, f.path FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name COLLATE NOCASE IN ({}) ORDER BY f.path LIMIT 80",
             ph
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -2269,23 +2360,91 @@ impl GraphStore {
     }
 
     /// Fast subgraph edge loader for lazy `query`: loads edges originating from or targeting `file_ids`.
-    pub fn edges_for_file_ids(&self, file_ids: &[i64], limit: usize) -> Result<Vec<GraphEdge>> {
-        if file_ids.is_empty() {
+    /// Edges touching the first 200 `file_ids` (outgoing first, then incoming), capped at
+    /// `limit`. Same shape as the old `... OR ... LIMIT n` scan, which kept the edges of the
+    /// first files in index order, but content-stable: files are taken whole in the caller's
+    /// order (by path) until the cap, and only the file cut at the cap is trimmed by content
+    /// (line, kind, peer path, detail). Per-file counts come from the covering file indexes, so
+    /// only the kept rows are read (dify: ~4K of 130K matching rows).
+    pub fn edges_for_file_ids<'p>(
+        &self,
+        file_ids: &[i64],
+        limit: usize,
+        path_of: &dyn Fn(i64) -> &'p str,
+    ) -> Result<Vec<GraphEdge>> {
+        if file_ids.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let chunk = &file_ids[..file_ids.len().min(200)];
+        let in_set: std::collections::HashSet<i64> = chunk.iter().copied().collect();
         let ph = vec!["?"; chunk.len()].join(",");
+        let mut out: Vec<GraphEdge> = Vec::new();
+        for outgoing in [true, false] {
+            let col = if outgoing { "src_file_id" } else { "dst_file_id" };
+            let counts: HashMap<i64, usize> = {
+                let sql = format!(
+                    "SELECT {col}, count(*) FROM edges WHERE {col} IN ({ph}) GROUP BY {col}"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize))
+                })?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            let mut whole: Vec<i64> = Vec::new();
+            let mut cut: Option<i64> = None;
+            let mut budget = limit - out.len();
+            for &fid in chunk {
+                let n = counts.get(&fid).copied().unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                if n <= budget {
+                    whole.push(fid);
+                    budget -= n;
+                } else {
+                    cut = Some(fid);
+                    break;
+                }
+            }
+            // Incoming edges whose source is in the set were already taken as outgoing edges.
+            let skip_dup = |e: &GraphEdge| !outgoing && in_set.contains(&e.src_file_id);
+            for c in whole.chunks(500) {
+                let ph = vec!["?"; c.len()].join(",");
+                let mut part = self.edges_where(&format!("{col} IN ({ph})"), c)?;
+                part.retain(|e| !skip_dup(e));
+                out.extend(part);
+            }
+            if let Some(fid) = cut {
+                let mut part = self.edges_where(&format!("{col} = ?"), &[fid])?;
+                part.retain(|e| !skip_dup(e));
+                let peer = |e: &GraphEdge| if outgoing { e.dst_file_id } else { e.src_file_id };
+                part.sort_by(|a, b| {
+                    a.line
+                        .cmp(&b.line)
+                        .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+                        .then_with(|| path_of(peer(a)).cmp(path_of(peer(b))))
+                        .then_with(|| a.detail.cmp(&b.detail))
+                        .then_with(|| b.weight.total_cmp(&a.weight))
+                });
+                part.truncate(limit.saturating_sub(out.len()));
+                out.extend(part);
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn edges_where(&self, cond: &str, params: &[i64]) -> Result<Vec<GraphEdge>> {
         let sql = format!(
             "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail
-             FROM edges
-             WHERE src_file_id IN ({ph}) OR dst_file_id IN ({ph})
-             LIMIT {limit}",
-            ph = ph,
-            limit = limit
+             FROM edges WHERE {cond}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let iter = chunk.iter().chain(chunk.iter());
-        let rows = stmt.query_map(rusqlite::params_from_iter(iter), |r| {
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
             Ok(GraphEdge {
                 src_file_id: r.get(0)?,
                 dst_file_id: r.get(1)?,
@@ -2297,11 +2456,7 @@ impl GraphStore {
                 detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
             })
         })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Fast file-scoped symbol loader for `slice`, `slice --outline`, and `map` (avoids loading all 46K+ symbols!).
@@ -3009,6 +3164,105 @@ impl GraphStore {
     /// Phase 1 runs an `AND` query across multi-term queries (boosted 1.45x) so exact multi-concept
     /// hits are never crowded out by `LIMIT` of a single common word; Phase 2 fills with `OR`.
     /// Returns `(symbol_id, positive_bm25_score)` sorted highest-relevance first.
+    /// Content keys for FTS rowids: `symbols_fts` rowid = symbol id -> "path\0line\0qname",
+    /// `files_fts` rowid = file id -> path. Used to order bm25 ties instead of rowids, which are
+    /// assigned in parse-completion order and so differ between two indexes of the same tree.
+    fn fts_content_keys(&self, ids: &[i64], symbols: bool) -> HashMap<i64, String> {
+        let mut out = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = if symbols {
+                format!(
+                    "SELECT s.id, f.path || char(0) || printf('%010d', s.start_line) || char(0) || s.qualified_name
+                     FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id IN ({ph})"
+                )
+            } else {
+                format!("SELECT id, path FROM files WHERE id IN ({ph})")
+            };
+            let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                continue;
+            };
+            let rows: Vec<(i64, String)> = match stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                }) {
+                Ok(it) => it.flatten().collect(),
+                Err(_) => continue,
+            };
+            out.extend(rows);
+        }
+        out
+    }
+
+    /// Top `limit` rows of an FTS query `SELECT rowid, rank ... ORDER BY rank ASC, rowid ASC
+    /// LIMIT ?2` (param 1 = MATCH expression), with bm25 ties at the cut chosen by content key
+    /// rather than rowid. Fetches a small margin past `limit`, widening it only while the tie
+    /// group runs past the margin. Returns `(rowid, rank)` in (rank, content) order.
+    fn fts_top_stable(
+        &self,
+        stmt: &mut rusqlite::Statement<'_>,
+        expr: &str,
+        limit: usize,
+        symbols: bool,
+    ) -> Vec<(i64, f64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut fetch = limit + 32;
+        let rows: Vec<(i64, f64)> = loop {
+            let rows: Vec<(i64, f64)> = match stmt.query_map(params![expr, fetch as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+            }) {
+                Ok(it) => it.flatten().collect(),
+                Err(_) => return Vec::new(),
+            };
+            if rows.len() < fetch || rows[limit - 1].1 != rows[rows.len() - 1].1 {
+                break rows;
+            }
+            fetch *= 4;
+        };
+        if rows.len() <= limit {
+            // Everything matched: still order ties by content for a stable merge downstream.
+            let keys = self.fts_content_keys(&rows.iter().map(|r| r.0).collect::<Vec<_>>(), symbols);
+            let mut rows = rows;
+            rows.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| keys.get(&a.0).cmp(&keys.get(&b.0)))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            return rows;
+        }
+        let cut = rows[limit - 1].1;
+        let mut kept: Vec<(i64, f64)> = rows.iter().copied().filter(|r| r.1 < cut).collect();
+        let mut ties: Vec<(i64, f64)> = rows.iter().copied().filter(|r| r.1 == cut).collect();
+        let mut all_ids: Vec<i64> = kept.iter().map(|r| r.0).collect();
+        all_ids.extend(ties.iter().map(|r| r.0));
+        let keys = self.fts_content_keys(&all_ids, symbols);
+        let by_key = |a: &(i64, f64), b: &(i64, f64)| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| keys.get(&a.0).cmp(&keys.get(&b.0)))
+                .then_with(|| a.0.cmp(&b.0))
+        };
+        ties.sort_by(by_key);
+        ties.truncate(limit - kept.len());
+        kept.extend(ties);
+        kept.sort_by(by_key);
+        kept
+    }
+
+    /// Sort merged `(id, score)` FTS hits by score desc, ties by content key, then truncate.
+    fn fts_sort_merged(&self, merged: HashMap<i64, f64>, limit: usize, symbols: bool) -> Vec<(i64, f64)> {
+        let mut out: Vec<(i64, f64)> = merged.into_iter().collect();
+        let keys = self.fts_content_keys(&out.iter().map(|r| r.0).collect::<Vec<_>>(), symbols);
+        out.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| keys.get(&a.0).cmp(&keys.get(&b.0)))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out.truncate(limit);
+        out
+    }
+
     pub fn fts_search_symbols(&self, tokens: &[String], limit: usize) -> Result<Vec<(i64, f64)>> {
         let mut clean_terms: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -3034,7 +3288,7 @@ impl GraphStore {
             "SELECT rowid, bm25(symbols_fts, 10.0, 3.0, 4.5, 3.0, 2.2) AS rank
              FROM fts.symbols_fts
              WHERE symbols_fts MATCH ?1
-             ORDER BY rank ASC
+             ORDER BY rank ASC, rowid ASC
              LIMIT ?2",
         )?;
 
@@ -3043,40 +3297,26 @@ impl GraphStore {
         // Phase 1: Conjunctive AND search for 2..=4 terms so multi-term matches always surface first
         if clean_terms.len() >= 2 && clean_terms.len() <= 4 {
             let and_expr = clean_terms.join(" AND ");
-            if let Ok(rows) = stmt.query_map(params![and_expr, (limit / 2).max(40) as i64], |r| {
-                let sid: i64 = r.get(0)?;
-                let rank: f64 = r.get(1)?;
-                Ok((sid, (-rank).max(0.01) * 1.45))
-            }) {
-                for r in rows.flatten() {
-                    merged.insert(r.0, r.1);
-                }
+            for (sid, rank) in self.fts_top_stable(&mut stmt, &and_expr, (limit / 2).max(40), true) {
+                merged.insert(sid, (-rank).max(0.01) * 1.45);
             }
         }
 
         // Phase 2: Disjunctive OR backfill
         let or_expr = clean_terms.join(" OR ");
-        if let Ok(rows) = stmt.query_map(params![or_expr, limit as i64], |r| {
-            let sid: i64 = r.get(0)?;
-            let rank: f64 = r.get(1)?;
-            Ok((sid, (-rank).max(0.01)))
-        }) {
-            for (sid, sc) in rows.flatten() {
-                merged
-                    .entry(sid)
-                    .and_modify(|prev| {
-                        if sc > *prev {
-                            *prev = sc;
-                        }
-                    })
-                    .or_insert(sc);
-            }
+        for (sid, rank) in self.fts_top_stable(&mut stmt, &or_expr, limit, true) {
+            let sc = (-rank).max(0.01);
+            merged
+                .entry(sid)
+                .and_modify(|prev| {
+                    if sc > *prev {
+                        *prev = sc;
+                    }
+                })
+                .or_insert(sc);
         }
 
-        let mut out: Vec<(i64, f64)> = merged.into_iter().collect();
-        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        out.truncate(limit);
-        Ok(out)
+        Ok(self.fts_sort_merged(merged, limit, true))
     }
 
     /// Run whole-file weighted SQLite FTS5 BM25 search across file paths and full file source
@@ -3108,46 +3348,32 @@ impl GraphStore {
             "SELECT rowid, bm25(files_fts, 5.0, 1.5) AS rank
              FROM fts.files_fts
              WHERE files_fts MATCH ?1
-             ORDER BY rank ASC
+             ORDER BY rank ASC, rowid ASC
              LIMIT ?2",
         )?;
 
         let mut merged: HashMap<i64, f64> = HashMap::new();
         if clean_terms.len() >= 2 && clean_terms.len() <= 4 {
             let and_expr = clean_terms.join(" AND ");
-            if let Ok(rows) = stmt.query_map(params![and_expr, (limit / 2).max(25) as i64], |r| {
-                let fid: i64 = r.get(0)?;
-                let rank: f64 = r.get(1)?;
-                Ok((fid, (-rank).max(0.01) * 1.35))
-            }) {
-                for r in rows.flatten() {
-                    merged.insert(r.0, r.1);
-                }
+            for (fid, rank) in self.fts_top_stable(&mut stmt, &and_expr, (limit / 2).max(25), false) {
+                merged.insert(fid, (-rank).max(0.01) * 1.35);
             }
         }
 
         let or_expr = clean_terms.join(" OR ");
-        if let Ok(rows) = stmt.query_map(params![or_expr, limit as i64], |r| {
-            let fid: i64 = r.get(0)?;
-            let rank: f64 = r.get(1)?;
-            Ok((fid, (-rank).max(0.01)))
-        }) {
-            for (fid, sc) in rows.flatten() {
-                merged
-                    .entry(fid)
-                    .and_modify(|prev| {
-                        if sc > *prev {
-                            *prev = sc;
-                        }
-                    })
-                    .or_insert(sc);
-            }
+        for (fid, rank) in self.fts_top_stable(&mut stmt, &or_expr, limit, false) {
+            let sc = (-rank).max(0.01);
+            merged
+                .entry(fid)
+                .and_modify(|prev| {
+                    if sc > *prev {
+                        *prev = sc;
+                    }
+                })
+                .or_insert(sc);
         }
 
-        let mut out: Vec<(i64, f64)> = merged.into_iter().collect();
-        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        out.truncate(limit);
-        Ok(out)
+        Ok(self.fts_sort_merged(merged, limit, false))
     }
 
     /// Exact phrase search in `files_fts` for hyphenated flags / error codes / snake_case idioms
@@ -3179,20 +3405,14 @@ impl GraphStore {
             "SELECT rowid, bm25(files_fts, 6.0, 2.5) AS rank
              FROM fts.files_fts
              WHERE files_fts MATCH ?1
-             ORDER BY rank ASC
+             ORDER BY rank ASC, rowid ASC
              LIMIT ?2",
         )?;
-        let mut out: Vec<(i64, f64)> = Vec::new();
-        if let Ok(rows) = stmt.query_map(params![match_expr, limit as i64], |r| {
-            let fid: i64 = r.get(0)?;
-            let rank: f64 = r.get(1)?;
-            Ok((fid, (-rank).max(0.01)))
-        }) {
-            for r in rows.flatten() {
-                out.push(r);
-            }
-        }
-        Ok(out)
+        Ok(self
+            .fts_top_stable(&mut stmt, &match_expr, limit, false)
+            .into_iter()
+            .map(|(fid, rank)| (fid, (-rank).max(0.01)))
+            .collect())
     }
 
     /// Find candidate files in `files_fts` whose content contains the exact identifier `ident`
@@ -3218,6 +3438,7 @@ impl GraphStore {
              WHERE files_fts MATCH ?1
                AND f.is_test = 0
                AND f.language NOT IN ('markdown', 'unknown')
+             ORDER BY bm25(files_fts), f.path
              LIMIT ?2",
         ) {
             if let Ok(rows) = stmt.query_map(params![expr, limit as i64], |r| r.get::<_, i64>(0)) {
@@ -3235,6 +3456,7 @@ impl GraphStore {
                  WHERE files_fts MATCH ?1
                    AND f.is_test = 1
                    AND f.language NOT IN ('markdown', 'unknown')
+                 ORDER BY bm25(files_fts), f.path
                  LIMIT ?2",
             ) {
                 if let Ok(rows) = stmt.query_map(params![expr, rem], |r| r.get::<_, i64>(0)) {
@@ -3449,7 +3671,7 @@ impl GraphStore {
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
              FROM symbols s JOIN files f ON f.id = s.file_id
              WHERE s.file_id = ?1
-             ORDER BY s.start_line ASC
+             ORDER BY s.start_line ASC, s.id ASC
              LIMIT 1",
         )?;
         for &fid in fids {
@@ -3666,7 +3888,8 @@ impl GraphStore {
                         let sql = format!(
                             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
                              FROM symbols s JOIN files f ON f.id = s.file_id
-                             WHERE s.file_id IN ({}) AND s.start_line <= ? AND s.end_line >= ?",
+                             WHERE s.file_id IN ({}) AND s.start_line <= ? AND s.end_line >= ?
+                             ORDER BY (s.end_line - s.start_line), s.start_line DESC, s.id",
                             ph
                         );
                         let mut pvec: Vec<rusqlite::types::Value> = chunk
@@ -3779,6 +4002,7 @@ impl GraphStore {
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
              FROM symbols s JOIN files f ON f.id = s.file_id
              WHERE instr(lower(s.name), ?1) > 0 OR instr(lower(s.qualified_name), ?1) > 0
+             ORDER BY s.is_test ASC, s.exported DESC, f.path ASC, s.start_line ASC, s.id ASC
              LIMIT 250",
         )?;
         let sub: Vec<Symbol> = sub_stmt
@@ -4507,7 +4731,7 @@ impl GraphStore {
         let nested_ancestors: HashMap<i64, HashSet<i64>> = {
             let mut nested_rows: Vec<(i64, i64, String)> = Vec::new();
             let mut nstmt = self.conn.prepare(
-                "SELECT id, file_id, qualified_name FROM symbols WHERE signature LIKE '@nested %' OR signature LIKE '@escaping %'",
+                "SELECT id, file_id, qualified_name FROM symbols WHERE signature GLOB '@nested *' OR signature GLOB '@escaping *'",
             )?;
             for r in nstmt.query_map([], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
@@ -4519,7 +4743,7 @@ impl GraphStore {
                 let mut qname_to_ids: HashMap<(i64, String), Vec<i64>> = HashMap::new();
                 let mut astmt = self.conn.prepare(
                     "SELECT id, file_id, qualified_name FROM symbols
-                     WHERE file_id IN (SELECT DISTINCT file_id FROM symbols WHERE signature LIKE '@nested %' OR signature LIKE '@escaping %')",
+                     WHERE file_id IN (SELECT DISTINCT file_id FROM symbols WHERE signature GLOB '@nested *' OR signature GLOB '@escaping *')",
                 )?;
                 for r in astmt.query_map([], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
@@ -5250,15 +5474,21 @@ impl GraphStore {
                 langs.insert(k, v);
             }
         }
-        let edge_kinds = if let Some(raw) = self.get_meta("edge_kind_counts")? {
-            if let Ok(parsed) = serde_json::from_str::<HashMap<String, usize>>(&raw) {
-                parsed
-            } else {
-                self.compute_and_cache_edge_kind_counts()?
+        let mut edge_kinds: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT kind, n FROM edge_kind_counts WHERE n > 0")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rows {
+                let (k, v) = r?;
+                edge_kinds.insert(k, v as usize);
             }
-        } else {
-            self.compute_and_cache_edge_kind_counts()?
-        };
+        }
+        if edge_kinds.values().sum::<usize>() != edges_total {
+            // Counts table missing rows (e.g. a write path that bypassed the triggers): repair it.
+            edge_kinds = self.compute_and_cache_edge_kind_counts()?;
+        }
         Ok((files_total, symbols_total, edges_total, langs, edge_kinds))
     }
 
@@ -5274,9 +5504,20 @@ impl GraphStore {
                 edge_kinds.insert(k, v);
             }
         }
-        if let Ok(json) = serde_json::to_string(&edge_kinds) {
-            let _ = self.set_meta("edge_kind_counts", &json);
-        }
+        let _ = self.conn.execute_batch("BEGIN IMMEDIATE");
+        let res = (|| -> Result<()> {
+            self.conn.execute("DELETE FROM edge_kind_counts", [])?;
+            let mut stmt = self
+                .conn
+                .prepare("INSERT INTO edge_kind_counts (kind, n) VALUES (?1, ?2)")?;
+            for (k, n) in &edge_kinds {
+                stmt.execute(params![k, *n as i64])?;
+            }
+            Ok(())
+        })();
+        let _ = self
+            .conn
+            .execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" });
         Ok(edge_kinds)
     }
 }
