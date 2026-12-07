@@ -11869,3 +11869,23 @@ describe('StreamServer', () => {
         drain_files
     );
 }
+
+#[test]
+fn perf_p1_1_bulk_fk_off_integrity_and_restore() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/lib.rs",
+        "pub mod util;\npub fn entry() -> i32 { util::helper() }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/util.rs",
+        "pub fn helper() -> i32 { 42 }\n",
+    );
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let (violations, fk_state) = store.foreign_key_check().unwrap();
+    assert_eq!(violations, 0, "PRAGMA foreign_key_check must return 0 violations after bulk index");
+    assert_eq!(fk_state, 1, "PRAGMA foreign_keys must be restored to ON (1)");
+}

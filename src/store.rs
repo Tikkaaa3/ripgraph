@@ -196,6 +196,31 @@ pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+struct FkOffGuard<'a> {
+    conn: &'a mut Connection,
+    active: bool,
+}
+
+impl<'a> FkOffGuard<'a> {
+    fn new(conn: &'a mut Connection, disable: bool) -> Result<Self> {
+        if disable {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        }
+        Ok(Self {
+            conn,
+            active: disable,
+        })
+    }
+}
+
+impl Drop for FkOffGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
+        }
+    }
+}
+
 impl GraphStore {
     pub fn open(repo_root: &Path) -> Result<Self> {
         let db_path = resolve_db_path(repo_root);
@@ -560,7 +585,8 @@ impl GraphStore {
     {
         let mut count = 0usize;
         let timed = timer.enabled();
-        let tx = self.conn.transaction()?;
+        let fk_guard = FkOffGuard::new(&mut self.conn, is_bulk_empty)?;
+        let tx = fk_guard.conn.transaction()?;
         {
             let mut find_file_stmt = tx.prepare("SELECT id FROM files WHERE path = ?1")?;
             let mut del_sym_fts_stmt = tx.prepare(
@@ -989,7 +1015,8 @@ impl GraphStore {
     where
         F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
     {
-        let tx = self.conn.transaction()?;
+        let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
+        let tx = fk_guard.conn.transaction()?;
         if drop_indexes {
             tx.execute_batch(
                 "
@@ -4245,6 +4272,20 @@ impl GraphStore {
             known_py_classes,
             known_ts_classes,
         ))
+    }
+
+    /// Run `PRAGMA foreign_key_check` and return `(violation_count, foreign_keys_pragma_state)`.
+    pub fn foreign_key_check(&self) -> Result<(usize, i64)> {
+        let fk_state: i64 = self
+            .conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+        let mut stmt = self.conn.prepare("PRAGMA foreign_key_check;")?;
+        let mut rows = stmt.query([])?;
+        let mut violations = 0usize;
+        while rows.next()?.is_some() {
+            violations += 1;
+        }
+        Ok((violations, fk_state))
     }
 
     /// Fast SQLite `GROUP BY` summary for `ripgraph stats` (avoids loading all files/symbols/edges).
