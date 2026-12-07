@@ -477,6 +477,85 @@ const CONFIG_SKIP_DIRS: &[&str] = &[
     ".cache",
 ];
 
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Debug, Clone)]
+pub struct ConfigScan {
+    pub files: Vec<(PathBuf, String)>,
+    pub fingerprint: String,
+}
+
+static CONFIG_SCAN_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<ConfigScan>>>> = OnceLock::new();
+
+fn config_cache() -> &'static Mutex<HashMap<PathBuf, Arc<ConfigScan>>> {
+    CONFIG_SCAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn compute_config_fingerprint_from_files(files: &[(PathBuf, String)]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for (abs, rel) in files {
+        if let Ok(bytes) = fs::read(abs) {
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&bytes);
+            hasher.update(b"\0");
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Seed the process-wide `ConfigScan` cache from a pre-collected list of `(abs, rel)` config files
+/// (e.g. gathered during the parallel repo walk in `index_repo`), computing the BLAKE3 fingerprint once.
+pub fn seed_config_scan(repo_root: &Path, mut files: Vec<(PathBuf, String)>) -> Arc<ConfigScan> {
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    let fingerprint = compute_config_fingerprint_from_files(&files);
+    let scan = Arc::new(ConfigScan { files, fingerprint });
+    if let Ok(mut guard) = config_cache().lock() {
+        guard.insert(repo_root.to_path_buf(), Arc::clone(&scan));
+    }
+    scan
+}
+
+/// Return the memoized `ConfigScan` for `repo_root`, walking config files at most once per process
+/// unless invalidated via `invalidate_config_scan`.
+pub fn config_scan(repo_root: &Path) -> Arc<ConfigScan> {
+    if let Ok(guard) = config_cache().lock() {
+        if let Some(cached) = guard.get(repo_root) {
+            return Arc::clone(cached);
+        }
+    }
+    let files = walk_repo_config_files(repo_root);
+    seed_config_scan(repo_root, files)
+}
+
+pub fn invalidate_config_scan(repo_root: &Path) {
+    if let Ok(mut guard) = config_cache().lock() {
+        guard.remove(repo_root);
+    }
+}
+
+/// Build a `ConfigScan` directly from persisted relative paths without walking the repo tree.
+/// Returns `None` if any persisted config file no longer exists (forcing a fresh walk).
+pub fn config_scan_from_persisted(
+    repo_root: &Path,
+    rels: &[String],
+    stored_fingerprint: String,
+) -> Option<Arc<ConfigScan>> {
+    let mut files = Vec::with_capacity(rels.len());
+    for rel in rels {
+        let abs = repo_root.join(rel);
+        if !abs.is_file() {
+            return None;
+        }
+        files.push((abs, rel.clone()));
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    Some(Arc::new(ConfigScan {
+        files,
+        fingerprint: stored_fingerprint,
+    }))
+}
+
 fn walk_repo_config_files(repo_root: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     let walker = WalkBuilder::new(repo_root)
@@ -757,9 +836,9 @@ fn parse_tsconfig_chain(
     Some((base_url_info, paths_map))
 }
 
-fn load_tsconfig_paths(repo_root: &Path) -> TsConfigPaths {
+fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> TsConfigPaths {
     let mut cfg = TsConfigPaths::default();
-    let cfg_files = walk_repo_config_files(repo_root);
+    let cfg_files: &[(PathBuf, String)] = &cfg_scan.files;
 
     // 1. Discover ALL workspace `package.json` files across the repo (handles root workspaces,
     // nested monorepo folders like `_migration/*/package.json`, `services/*/package.json`, etc.).
@@ -772,7 +851,7 @@ fn load_tsconfig_paths(repo_root: &Path) -> TsConfigPaths {
         }
     };
 
-    for (abs, rel) in &cfg_files {
+    for (abs, rel) in cfg_files {
         if !rel.ends_with("package.json") {
             continue;
         }
@@ -881,7 +960,7 @@ fn load_tsconfig_paths(repo_root: &Path) -> TsConfigPaths {
     // 2. Discover and resolve ALL `tsconfig.json` and `jsconfig.json` files (preferring
     // `tsconfig.json` over `jsconfig.json` when both live in the same directory).
     let mut dir_configs: HashMap<String, PathBuf> = HashMap::new();
-    for (abs, rel) in &cfg_files {
+    for (abs, rel) in cfg_files {
         let fname = rel.rsplit('/').next().unwrap_or(rel);
         if fname != "tsconfig.json" && fname != "jsconfig.json" {
             continue;
@@ -1399,16 +1478,7 @@ fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph {
 /// When any of these files is added, edited, or removed, `index`/`sync`/auto-sync re-resolves edges
 /// without requiring a manual `.ripgraph` wipe.
 pub fn config_fingerprint(repo_root: &Path) -> String {
-    let mut hasher = blake3::Hasher::new();
-    for (abs, rel) in walk_repo_config_files(repo_root) {
-        if let Ok(bytes) = fs::read(&abs) {
-            hasher.update(rel.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(&bytes);
-            hasher.update(b"\0");
-        }
-    }
-    hasher.finalize().to_hex().to_string()
+    config_scan(repo_root).fingerprint.clone()
 }
 
 /// Discover Python package source roots from `pyproject.toml` and `setup.cfg` (root, 1-level non-test subdirs,
@@ -1421,7 +1491,7 @@ pub fn config_fingerprint(repo_root: &Path) -> String {
 /// - setup.cfg: `[options] package_dir = = python` and `[options.packages.find] where = python`
 /// - poetry: `[[tool.poetry.packages]] from = "src"`
 /// - hatch: `[tool.hatch.build.targets.wheel] packages = ["src/pkg"]`
-fn load_python_source_roots(repo_root: &Path) -> Vec<String> {
+fn load_python_source_roots(repo_root: &Path, cfg_scan: &ConfigScan) -> Vec<String> {
     let mut roots: Vec<String> = Vec::new();
     let mut push_root = |r: String| {
         let clean = r
@@ -1504,7 +1574,7 @@ fn load_python_source_roots(repo_root: &Path) -> Vec<String> {
 
     // Discover ALL nested `pyproject.toml` and `setup.cfg` directories across the repo
     // (covers multi-service monorepos like `api/`, `services/*`, `sdks/*`, `_migration/*`, etc.).
-    for (abs, rel) in walk_repo_config_files(repo_root) {
+    for (abs, rel) in &cfg_scan.files {
         let fname = rel.rsplit('/').next().unwrap_or(&rel);
         if fname != "pyproject.toml" && fname != "setup.cfg" {
             continue;
@@ -2206,21 +2276,26 @@ pub fn resolve_and_store_all_edges(
     repo_root: &Path,
     store: &mut GraphStore,
     cochange_pairs: &[(String, String, f64)],
+    cfg: Option<Arc<ConfigScan>>,
     timer: &mut crate::StageTimer,
 ) -> Result<()> {
     let drop_indexes = store.file_count().unwrap_or(0) >= 200;
     let reader = store.open_readonly()?;
+    let cfg_scan = cfg.unwrap_or_else(|| config_scan(repo_root));
     let res = store.with_bulk_edge_writer(drop_indexes, timer, |writer, timer| {
         resolve_and_store_edges_impl(
             repo_root,
             &reader,
             writer,
             ResolveScope::Full { cochange_pairs },
+            &cfg_scan,
             timer,
         )
     });
     drop(reader);
-    res
+    res?;
+    persist_config_files_meta(store, &cfg_scan);
+    Ok(())
 }
 
 /// Fast incremental scoped edge resolution for Tier 2 `sync_files`: resolves and replaces
@@ -2229,23 +2304,38 @@ pub fn resolve_and_store_scoped_edges(
     repo_root: &Path,
     store: &mut GraphStore,
     target_fids: &[i64],
+    cfg: Option<Arc<ConfigScan>>,
     timer: &mut crate::StageTimer,
 ) -> Result<()> {
     if target_fids.is_empty() {
         return Ok(());
     }
     let reader = store.open_readonly()?;
+    let used_persisted = cfg.is_some();
+    let cfg_scan = cfg.unwrap_or_else(|| config_scan(repo_root));
     let res = store.with_scoped_edge_writer(target_fids, target_fids, timer, |writer, timer| {
         resolve_and_store_edges_impl(
             repo_root,
             &reader,
             writer,
             ResolveScope::Scoped { target_fids },
+            &cfg_scan,
             timer,
         )
     });
     drop(reader);
-    res
+    res?;
+    if !used_persisted {
+        persist_config_files_meta(store, &cfg_scan);
+    }
+    Ok(())
+}
+
+fn persist_config_files_meta(store: &GraphStore, cfg_scan: &ConfigScan) {
+    let rels: Vec<&str> = cfg_scan.files.iter().map(|(_, r)| r.as_str()).collect();
+    if let Ok(json) = serde_json::to_string(&rels) {
+        let _ = store.set_meta("config_files", &json);
+    }
 }
 
 fn resolve_and_store_edges_impl(
@@ -2253,6 +2343,7 @@ fn resolve_and_store_edges_impl(
     reader: &GraphStore,
     writer: &mut EdgeBatchWriter<'_>,
     scope: ResolveScope<'_>,
+    cfg_scan: &ConfigScan,
     timer: &mut crate::StageTimer,
 ) -> Result<()> {
     let scoped_set: Option<HashSet<i64>> = match scope {
@@ -2301,11 +2392,11 @@ fn resolve_and_store_edges_impl(
             .push((*fid, fty.as_str()));
     }
 
-    let tsconfig = load_tsconfig_paths(repo_root);
+    let tsconfig = load_tsconfig_paths(repo_root, cfg_scan);
     let go_module_path = load_go_module_path(repo_root);
     let rust_ws = load_rust_workspace_graph(repo_root);
     let rust_crates = &rust_ws.crates;
-    let mut py_roots = load_python_source_roots(repo_root);
+    let mut py_roots = load_python_source_roots(repo_root, cfg_scan);
     {
         let mut seen_py_roots: HashSet<String> = py_roots.iter().cloned().collect();
         for f in &files {

@@ -296,7 +296,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS files_fts;
             DROP TABLE IF EXISTS symbols;
             DROP TABLE IF EXISTS files;
-            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'dirty_tree_fp', 'dirty_files_list');
+            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'dirty_tree_fp', 'dirty_files_list');
             PRAGMA foreign_keys = ON;
             ",
         )?;

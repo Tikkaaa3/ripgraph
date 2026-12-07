@@ -11889,3 +11889,68 @@ fn perf_p1_1_bulk_fk_off_integrity_and_restore() {
     assert_eq!(violations, 0, "PRAGMA foreign_key_check must return 0 violations after bulk index");
     assert_eq!(fk_state, 1, "PRAGMA foreign_keys must be restored to ON (1)");
 }
+
+#[test]
+fn perf_p1_2_config_scan_persists_and_revalidates_on_new_tsconfig() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "src/lib/math.ts",
+        "export function addNumbers(a: number, b: number) { return a + b; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "src/app.ts",
+        "import { addNumbers } from '@lib/math';\nexport function runApp() { return addNumbers(1, 2); }\n",
+    );
+
+    // Initialize git repo so the clean-sync fast path and dirty-config detection both run
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store0 = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    assert!(
+        store0.get_meta("config_files").unwrap().is_some(),
+        "config_files metadata must be persisted after index"
+    );
+
+    // Now add a brand-new untracked tsconfig.json defining `@lib/*` and run `sync_files(&[])`
+    write_test_file(
+        &tmp,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@lib/*": ["src/lib/*"] } } }"#,
+    );
+    let _ = ripgraph::sync_files(tmp.path(), &[]).unwrap();
+
+    let out = ripgraph::run_impact(
+        tmp.path(),
+        "src/lib/math.ts:addNumbers",
+        None,
+        1,
+        10,
+        2000,
+        ClassifierBackend::None,
+        OutputFormat::Xml,
+        true,
+    )
+    .unwrap();
+    assert!(
+        out.contains("src/app.ts") && out.contains("runApp"),
+        "adding a new tsconfig.json and syncing must invalidate ConfigScan and resolve @lib/* alias:\n{}",
+        out
+    );
+}

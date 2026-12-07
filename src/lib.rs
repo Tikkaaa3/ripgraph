@@ -281,6 +281,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let t0 = Instant::now();
     let mut timer = StageTimer::new();
     reset_parse_timings();
+    resolver::invalidate_config_scan(repo_root);
     let mut store = GraphStore::open(repo_root)?;
     if force {
         store.clear_all_data()?;
@@ -368,7 +369,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             timer.mark("ingest_indexes", &[]);
         }
 
-        let cfg_fp = resolver::config_fingerprint(repo_root);
+        let cfg_scan = resolver::config_scan(repo_root);
+        let cfg_fp = &cfg_scan.fingerprint;
         let config_changed =
             store.get_meta("config_fingerprint")?.as_deref() != Some(cfg_fp.as_str());
         let need_edges = force
@@ -381,9 +383,15 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             let cochanges = precomputed_cochanges
                 .unwrap_or_else(|| git::extract_git_cochanges(repo_root, max_commits));
             cochange_count = cochanges.len();
-            resolver::resolve_and_store_all_edges(repo_root, &mut store, &cochanges, &mut timer)?;
+            resolver::resolve_and_store_all_edges(
+                repo_root,
+                &mut store,
+                &cochanges,
+                Some(std::sync::Arc::clone(&cfg_scan)),
+                &mut timer,
+            )?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
-            store.set_meta("config_fingerprint", &cfg_fp)?;
+            store.set_meta("config_fingerprint", cfg_fp)?;
         } else if let Some(v) = store.get_meta("cochange_pairs")? {
             cochange_count = v.parse().unwrap_or(0);
         }
@@ -663,20 +671,29 @@ fn sync_files_with_timer(
     let head_unchanged = cur_head.is_some() && cur_head == stored_head;
     let dirty_status = git::dirty_working_tree_status(repo_root);
     let stored_cfg_fp = store.get_meta("config_fingerprint")?;
-    let (config_changed, fresh_cfg_fp) = if !any_path_is_cfg
+    let cfg_proved_unchanged = !any_path_is_cfg
         && stored_cfg_fp.is_some()
         && (known_cfg_unchanged
             || (head_unchanged
                 && dirty_status
                     .as_ref()
                     .map(|(_, any_cfg)| !*any_cfg)
-                    .unwrap_or(false)))
-    {
-        (false, None)
+                    .unwrap_or(false)));
+    if any_path_is_cfg || !cfg_proved_unchanged {
+        resolver::invalidate_config_scan(repo_root);
+    }
+    let (config_changed, fresh_cfg_fp, sync_cfg_scan) = if cfg_proved_unchanged {
+        let fast_cfg = stored_cfg_fp.clone().and_then(|fp| {
+            let raw = store.get_meta("config_files").ok().flatten()?;
+            let rels: Vec<String> = serde_json::from_str(&raw).ok()?;
+            resolver::config_scan_from_persisted(repo_root, &rels, fp)
+        });
+        (false, None, fast_cfg)
     } else {
-        let fp = resolver::config_fingerprint(repo_root);
-        let ch = stored_cfg_fp.as_deref() != Some(fp.as_str());
-        (ch, Some(fp))
+        let scan = resolver::config_scan(repo_root);
+        let ch = stored_cfg_fp.as_deref() != Some(scan.fingerprint.as_str());
+        let fp = scan.fingerprint.clone();
+        (ch, Some(fp), Some(scan))
     };
     timer.mark("git_status", &[]);
 
@@ -739,6 +756,7 @@ fn sync_files_with_timer(
                     repo_root,
                     &mut store,
                     &affected_vec,
+                    sync_cfg_scan.clone(),
                     timer,
                 )?;
                 if !head_unchanged {
@@ -758,7 +776,13 @@ fn sync_files_with_timer(
         if !did_scoped {
             let cochanges = git::extract_git_cochanges(repo_root, 300);
             cochange_count = cochanges.len();
-            resolver::resolve_and_store_all_edges(repo_root, &mut store, &cochanges, timer)?;
+            resolver::resolve_and_store_all_edges(
+                repo_root,
+                &mut store,
+                &cochanges,
+                sync_cfg_scan,
+                timer,
+            )?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
             if let Some(ref fp) = fresh_cfg_fp {
                 store.set_meta("config_fingerprint", fp)?;
@@ -866,6 +890,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                 }
             }
         }
+        resolver::invalidate_config_scan(repo_root);
         let cfg_fp = resolver::config_fingerprint(repo_root);
         let config_changed = stored_cfg_fp.as_deref() != Some(cfg_fp.as_str());
         if !config_changed {
