@@ -3090,19 +3090,27 @@ fn v010_batch1_hygiene_global_storage_hooks_install_watch_and_doctor() {
     assert!(tmp.path().join("OPENCODE.md").is_file());
     assert!(tmp.path().join(".rules").is_file());
     assert!(tmp.path().join("CONVENTIONS.md").is_file());
-    let claude_settings =
-        std::fs::read_to_string(tmp.path().join(".claude/settings.json")).unwrap();
-    assert!(claude_settings.contains("PostToolUse") && claude_settings.contains("ripgraph sync"));
-    // Opt-in local-only hook writes `.claude/settings.local.json`
-    let rep_local = ripgraph::setup::install_agent_setup_with_options(
+    let claude_settings_local =
+        std::fs::read_to_string(tmp.path().join(".claude/settings.local.json")).unwrap();
+    assert!(
+        claude_settings_local.contains("PostToolUse")
+            && claude_settings_local.contains("ripgraph sync")
+    );
+    assert_eq!(rep.claude_hook.as_deref(), Some(".claude/settings.local.json"));
+    assert!(
+        !tmp.path().join(".claude/settings.json").exists(),
+        "default install must not write tracked .claude/settings.json"
+    );
+    // Opt-in shared hook writes tracked `.claude/settings.json`
+    let rep_shared = ripgraph::setup::install_agent_setup_with_options(
         tmp.path(),
         &["claude".to_string()],
         true,
-        true,
+        false,
     )
     .unwrap();
-    assert_eq!(rep_local.claude_hook.as_deref(), Some(".claude/settings.local.json"));
-    assert!(tmp.path().join(".claude/settings.local.json").is_file());
+    assert_eq!(rep_shared.claude_hook.as_deref(), Some(".claude/settings.json"));
+    assert!(tmp.path().join(".claude/settings.json").is_file());
 
     // Idempotent re-run must not duplicate the block
     let _ = ripgraph::setup::install_agent_setup(tmp.path(), &["claude".to_string()], true).unwrap();
@@ -10101,5 +10109,1763 @@ def _truly_unused_fn():
         imp_task.contains("check_refs"),
         "task_mod.send_report.run(...) must link to send_report:\n{}",
         imp_task
+    );
+}
+
+#[test]
+fn v0130_tier1_sqlite_dead_cycles_parity_and_tier2_scoped_sync_exactness() {
+    use ripgraph::graph::CodeGraph;
+    use ripgraph::store::GraphStore;
+    use std::collections::{BTreeSet, HashMap};
+
+    let tmp = TempDir::new().unwrap();
+    let run_git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "git {:?} failed", args);
+    };
+
+    // Multi-language repo with TS barrel, Python inheritance + calls, Go same-package,
+    // RouteLink shared literal, a file cycle, and unused/test-only symbols.
+    write_test_file(
+        &tmp,
+        "web/v1.ts",
+        "export function formatLabel(x: string): string { return x.trim(); }\nexport function altHelper(x: string): string { return x.toUpperCase(); }\n",
+    );
+    write_test_file(
+        &tmp,
+        "web/v2.ts",
+        "export function formatLabel(x: string): string { return '[' + x + ']'; }\n",
+    );
+    write_test_file(
+        &tmp,
+        "web/index.ts",
+        "export { formatLabel, altHelper } from './v1';\n",
+    );
+    write_test_file(
+        &tmp,
+        "web/app.ts",
+        r#"
+import { formatLabel } from './index';
+import { cycleB } from './cycle_b';
+export const API_URL = "/api/v1/orders/sync";
+export function renderApp(name: string): string {
+    return formatLabel(name) + cycleB();
+}
+function unusedInternalTs(): number { return 7; }
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "web/cycle_b.ts",
+        r#"
+import { renderApp } from './app';
+export function cycleB(): string { return renderApp.name; }
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "api/handler.py",
+        r#"
+ROUTE = "/api/v1/orders/sync"
+
+class BaseWorker:
+    def execute(self):
+        return 1
+
+class FastWorker(BaseWorker):
+    def execute(self):
+        return 2
+
+def dispatch(worker: BaseWorker):
+    return worker.execute()
+
+def _dead_py_helper():
+    return 99
+
+def _test_only_py_helper():
+    return 42
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "tests/test_handler.py",
+        r#"
+from api.handler import _test_only_py_helper
+
+def test_helper():
+    assert _test_only_py_helper() == 42
+"#,
+    );
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Tester"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial commit"]);
+
+    // Second commit touching web/v1.ts + web/app.ts together so a real `co_change` edge exists
+    write_test_file(
+        &tmp,
+        "web/v1.ts",
+        "export function formatLabel(x: string): string { return x.trim(); }\nexport function altHelper(x: string): string { return x.toUpperCase(); }\n// cochange\n",
+    );
+    write_test_file(
+        &tmp,
+        "web/app.ts",
+        r#"
+import { formatLabel } from './index';
+import { cycleB } from './cycle_b';
+export const API_URL = "/api/v1/orders/sync";
+export function renderApp(name: string): string {
+    return formatLabel(name) + cycleB();
+}
+function unusedInternalTs(): number { return 7; }
+// cochange
+"#,
+    );
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "second commit"]);
+
+    let snap_edges = |repo: &std::path::Path| -> BTreeSet<(String, String, String, String, String, Option<usize>, String)> {
+        let store = GraphStore::open(repo).unwrap();
+        let files: HashMap<i64, String> = store
+            .all_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.id, f.path))
+            .collect();
+        let syms: HashMap<i64, String> = store
+            .all_symbols()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.qualified_name))
+            .collect();
+        store
+            .all_edges()
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                (
+                    files.get(&e.src_file_id).cloned().unwrap_or_default(),
+                    files.get(&e.dst_file_id).cloned().unwrap_or_default(),
+                    e.src_symbol_id
+                        .and_then(|id| syms.get(&id).cloned())
+                        .unwrap_or_default(),
+                    e.dst_symbol_id
+                        .and_then(|id| syms.get(&id).cloned())
+                        .unwrap_or_default(),
+                    e.kind.as_str().to_string(),
+                    e.line,
+                    e.detail,
+                )
+            })
+            .collect()
+    };
+
+    // 1. Tier 1a Parity: SQLite-native `cycles` & `dead` must match full in-memory `CodeGraph` 100%!
+    ripgraph::index_repo(tmp.path(), 100, true).unwrap();
+    {
+        let store = GraphStore::open(tmp.path()).unwrap();
+        let full_graph = CodeGraph::build(
+            store.all_files().unwrap(),
+            store.all_symbols().unwrap(),
+            store.all_edges().unwrap(),
+        )
+        .with_raw_calls(store.raw_calls().unwrap());
+
+        let cyc_graph = store.load_cycles_graph().unwrap();
+        assert_eq!(
+            cyc_graph.find_file_cycles_with_options(false),
+            full_graph.find_file_cycles_with_options(false),
+            "SQLite-native file cycles must match full CodeGraph"
+        );
+        assert_eq!(
+            cyc_graph.find_module_cycles_with_options(false),
+            full_graph.find_module_cycles_with_options(false),
+            "SQLite-native module cycles must match full CodeGraph"
+        );
+
+        for inc_exp in [false, true] {
+            let (sql_dead, _, _, _) = store.compute_dead_code_sql(None, inc_exp, None).unwrap();
+            let full_dead = full_graph.find_dead_symbols(None, inc_exp, None);
+            assert_eq!(sql_dead.scanned_symbols, full_dead.scanned_symbols);
+            let sql_u: Vec<String> = sql_dead
+                .unused
+                .iter()
+                .map(|e| format!("{}:{}", e.symbol.file_path, e.symbol.qualified_name))
+                .collect();
+            let full_u: Vec<String> = full_dead
+                .unused
+                .iter()
+                .map(|e| format!("{}:{}", e.symbol.file_path, e.symbol.qualified_name))
+                .collect();
+            assert_eq!(sql_u, full_u, "SQLite-native dead unused mismatch (inc_exp={})", inc_exp);
+            let sql_t: Vec<(String, Vec<String>)> = sql_dead
+                .test_only
+                .iter()
+                .map(|e| {
+                    (
+                        format!("{}:{}", e.symbol.file_path, e.symbol.qualified_name),
+                        e.test_callers.clone(),
+                    )
+                })
+                .collect();
+            let full_t: Vec<(String, Vec<String>)> = full_dead
+                .test_only
+                .iter()
+                .map(|e| {
+                    (
+                        format!("{}:{}", e.symbol.file_path, e.symbol.qualified_name),
+                        e.test_callers.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(sql_t, full_t, "SQLite-native dead test_only mismatch (inc_exp={})", inc_exp);
+        }
+    }
+
+    // Helper: after a scoped `sync_files`, compare the edge snapshot against a fresh `--force` build!
+    let assert_scoped_matches_full = |label: &str| {
+        let st = ripgraph::sync_files(tmp.path(), &[]).unwrap();
+        assert!(
+            st.files_parsed > 0 || st.files_removed > 0,
+            "{}: expected sync to parse or remove at least 1 file",
+            label
+        );
+        let scoped_edges = snap_edges(tmp.path());
+        // Verify co_change edges were preserved during scoped sync
+        assert!(
+            scoped_edges.iter().any(|e| e.4 == "co_change"),
+            "{}: scoped sync must preserve existing co_change edges",
+            label
+        );
+        ripgraph::index_repo(tmp.path(), 300, true).unwrap();
+        let full_edges = snap_edges(tmp.path());
+        assert_eq!(
+            scoped_edges, full_edges,
+            "{}: scoped sync edge set diverged from clean full index!",
+            label
+        );
+    };
+
+    // 2a. Barrel re-export reroute (`web/index.ts` switches `formatLabel` from `./v1` to `./v2`)
+    write_test_file(
+        &tmp,
+        "web/index.ts",
+        "export { formatLabel } from './v2';\nexport { altHelper } from './v1';\n",
+    );
+    assert_scoped_matches_full("barrel_reroute");
+
+    // 2b. Caller edit (`web/app.ts` switches call from `formatLabel` to `altHelper` + changes RouteLink)
+    write_test_file(
+        &tmp,
+        "web/app.ts",
+        r#"
+import { altHelper } from './index';
+import { cycleB } from './cycle_b';
+export const API_URL = "/api/v2/other/route";
+export function renderApp(name: string): string {
+    return altHelper(name) + cycleB();
+}
+function unusedInternalTs(): number { return 7; }
+"#,
+    );
+    assert_scoped_matches_full("caller_and_routelink_edit");
+
+    // 2c. Callee edit (`api/handler.py` adds new subclass `TurboWorker(BaseWorker)` overriding `execute`)
+    write_test_file(
+        &tmp,
+        "api/handler.py",
+        r#"
+ROUTE = "/api/v1/orders/sync"
+
+class BaseWorker:
+    def execute(self):
+        return 1
+
+class FastWorker(BaseWorker):
+    def execute(self):
+        return 2
+
+class TurboWorker(BaseWorker):
+    def execute(self):
+        return 3
+
+def dispatch(worker: BaseWorker):
+    return worker.execute()
+
+def _dead_py_helper():
+    return 99
+
+def _test_only_py_helper():
+    return 42
+"#,
+    );
+    assert_scoped_matches_full("callee_polymorphic_subclass_add");
+
+    // 2d. Add a brand-new file + delete an existing file
+    write_test_file(
+        &tmp,
+        "web/extra.ts",
+        "import { formatLabel } from './v2';\nexport function runExtra(): string { return formatLabel('hi'); }\n",
+    );
+    assert_scoped_matches_full("add_new_file");
+
+    std::fs::remove_file(tmp.path().join("web/extra.ts")).unwrap();
+    assert_scoped_matches_full("delete_file");
+
+    // 2e. Restore edited files via `git checkout -- .` and verify scoped sync restores exact baseline!
+    run_git(&["checkout", "--", "."]);
+    assert_scoped_matches_full("git_checkout_restore");
+
+    // 2f. Commit-delta scoped sync: edit + commit (moving HEAD) -> `sync_files(&[], ...)` uses
+    // `git diff --name-only <old_head> <cur_head>` scoped sync, matches fresh `--force` 100%,
+    // and leaves a subsequent `sync_files(&[], ...)` as a 0-parsed no-op!
+    write_test_file(
+        &tmp,
+        "web/extra_committed.ts",
+        "import { formatLabel } from './index';\nexport function committedCaller(): string { return formatLabel('ok'); }\n",
+    );
+    run_git(&["add", "web/extra_committed.ts"]);
+    run_git(&["commit", "-q", "-m", "add committed caller"]);
+    let commit_sync_stats = ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(
+        commit_sync_stats.files_parsed, 1,
+        "commit-delta scoped sync must parse exactly the 1 newly committed file"
+    );
+    let noop_after_commit = ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(
+        noop_after_commit.files_parsed, 0,
+        "sync immediately after commit-delta sync must be a 0-parsed no-op"
+    );
+    let commit_edges = snap_edges(tmp.path());
+    let _ = ripgraph::index_repo(tmp.path(), 300, true).unwrap();
+    let full_after_commit_edges = snap_edges(tmp.path());
+    assert_eq!(
+        commit_edges, full_after_commit_edges,
+        "commit-delta scoped sync edges must match fresh `index --force` 100%"
+    );
+
+    // 3. Cached `load_impact_subgraph_cached` & `run_impact_stream` parity with full-graph `compute_impact`
+    let full_after_commit_store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let full_graph = ripgraph::graph::CodeGraph::build(
+        full_after_commit_store.all_files().unwrap(),
+        full_after_commit_store.all_symbols().unwrap(),
+        full_after_commit_store.all_edges().unwrap(),
+    )
+    .with_raw_calls(full_after_commit_store.raw_calls().unwrap());
+    let file_cache: std::collections::HashMap<i64, ripgraph::model::FileRecord> =
+        full_after_commit_store
+            .all_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.id, f))
+            .collect();
+    for query in ["formatLabel", "execute", "renderApp"] {
+        let full_rep = full_graph.compute_impact(query, 2).unwrap();
+        let sub_graph = full_after_commit_store
+            .load_impact_subgraph_cached(
+                query,
+                2,
+                ripgraph::model::ImpactDirection::Callers,
+                Some(&file_cache),
+            )
+            .unwrap();
+        let sub_rep = sub_graph.compute_impact(query, 2).unwrap();
+        assert_eq!(
+            sub_rep.target.id, full_rep.target.id,
+            "cached subgraph target mismatch for {}",
+            query
+        );
+        assert_eq!(
+            sub_rep.prod_hop1_count, full_rep.prod_hop1_count,
+            "cached subgraph prod_hop1_count mismatch for {}",
+            query
+        );
+        assert_eq!(
+            sub_rep.hop2_callers.len(),
+            full_rep.hop2_callers.len(),
+            "cached subgraph hop2 count mismatch for {}",
+            query
+        );
+        assert_eq!(
+            sub_rep.coverage, full_rep.coverage,
+            "cached subgraph coverage mismatch for {}",
+            query
+        );
+    }
+    let mut stream_buf: Vec<u8> = Vec::new();
+    ripgraph::run_impact_stream(
+        tmp.path(),
+        &[
+            "formatLabel".to_string(),
+            "execute".to_string(),
+            "renderApp".to_string(),
+        ],
+        None,
+        2,
+        12,
+        4000,
+        ripgraph::reranker::ClassifierBackend::None,
+        ripgraph::packer::OutputFormat::Json,
+        false,
+        false,
+        ripgraph::model::ImpactDirection::Callers,
+        &mut stream_buf,
+    )
+    .unwrap();
+    let stream_text = String::from_utf8(stream_buf).unwrap();
+    assert_eq!(
+        stream_text.lines().count(),
+        3,
+        "run_impact_stream must emit 1 JSONL line per target"
+    );
+}
+
+#[test]
+fn v0130_python_subclass_to_string_and_ts_external_base_override_dead() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(
+        &tmp,
+        "api/models/provider_ids.py",
+        r#"
+class GenericProviderID:
+    def __init__(self, value: str):
+        self.value = value
+
+    def to_string(self) -> str:
+        return self.value
+
+class ModelProviderID(GenericProviderID):
+    pass
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "api/models/tool_ids.py",
+        r#"
+from api.models.provider_ids import GenericProviderID
+
+class ToolProviderID(GenericProviderID):
+    pass
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "api/data_migration.py",
+        r#"
+from api.models.provider_ids import ModelProviderID
+from api.models.tool_ids import ToolProviderID
+
+def migrate_ids(raw: str) -> tuple[str, str]:
+    a = ModelProviderID(raw).to_string()
+    b = ToolProviderID(raw).to_string()
+    return a, b
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "web/nodes.tsx",
+        r#"
+import { DecoratorNode } from 'lexical';
+
+export class QueryBlockNode extends DecoratorNode<JSX.Element> {
+  decorate(): JSX.Element {
+    return <div />;
+  }
+}
+
+export class BaseBlockNode extends DecoratorNode<JSX.Element> {}
+
+export class CustomBlockNode extends BaseBlockNode {
+  decorate(): JSX.Element {
+    return <span />;
+  }
+}
+
+export class LocalBase {
+  runHook(): number { return 1; }
+}
+
+export class LocalChild extends LocalBase {
+  override runHook(): number { return 2; }
+}
+
+export class PlainService {
+  actuallyUnusedMethod(): number { return 42; }
+}
+
+export class CustomAppError extends Error {
+  deadErrorHelper(): number { return 7; }
+}
+"#,
+    );
+
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+
+    // 1. `impact GenericProviderID::to_string` must link BOTH subclass constructor-chain callers!
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let sub = store
+        .load_impact_subgraph(
+            "api/models/provider_ids.py:GenericProviderID::to_string",
+            2,
+            ripgraph::model::ImpactDirection::Callers,
+        )
+        .unwrap();
+    let rep = sub
+        .compute_impact("api/models/provider_ids.py:GenericProviderID::to_string", 2)
+        .unwrap();
+    assert_eq!(
+        rep.prod_hop1_count, 2,
+        "expected both ModelProviderID(raw).to_string() and ToolProviderID(raw).to_string() to link to GenericProviderID::to_string, got {:?}",
+        rep.hop1_callers
+            .iter()
+            .map(|c| (&c.file_path, c.line))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rep.coverage, "exact");
+
+    // 2. `dead --include-exported`:
+    //    - Must NOT flag `GenericProviderID::to_string`
+    //    - Must NOT flag 1-hop (`QueryBlockNode::decorate`) or 2-hop (`CustomBlockNode::decorate`) external Lexical overrides
+    //    - Must NOT flag explicit TypeScript `override runHook()`
+    //    - Must STILL flag genuinely unused `PlainService::actuallyUnusedMethod` and `CustomAppError::deadErrorHelper`
+    let dead_json = ripgraph::run_dead_with_limit(
+        tmp.path(),
+        None,
+        true,
+        None,
+        100,
+        ripgraph::packer::OutputFormat::Json,
+        false,
+    )
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&dead_json).unwrap();
+    let unused_qnames: Vec<String> = parsed["unused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["symbol"]["qualified_name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !unused_qnames.iter().any(|q| q == "GenericProviderID::to_string"),
+        "GenericProviderID::to_string must not be flagged as dead: {:?}",
+        unused_qnames
+    );
+    assert!(
+        !unused_qnames.iter().any(|q| q == "QueryBlockNode::decorate"),
+        "1-hop Lexical DecoratorNode override must not be flagged as dead: {:?}",
+        unused_qnames
+    );
+    assert!(
+        !unused_qnames.iter().any(|q| q == "CustomBlockNode::decorate"),
+        "2-hop Lexical DecoratorNode override must not be flagged as dead: {:?}",
+        unused_qnames
+    );
+    assert!(
+        !unused_qnames.iter().any(|q| q == "LocalChild::runHook"),
+        "explicit TS `override` method must not be flagged as dead: {:?}",
+        unused_qnames
+    );
+    assert!(
+        unused_qnames.iter().any(|q| q == "PlainService::actuallyUnusedMethod"),
+        "genuinely unused PlainService::actuallyUnusedMethod must still be caught: {:?}",
+        unused_qnames
+    );
+    assert!(
+        unused_qnames.iter().any(|q| q == "CustomAppError::deadErrorHelper"),
+        "custom unused method on Error subclass must still be caught: {:?}",
+        unused_qnames
+    );
+}
+
+#[test]
+fn v0130_safer_install_dry_run_uninstall_and_index_threads() {
+    let tmp = TempDir::new().unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(tmp.path())
+        .status()
+        .unwrap();
+    write_test_file(&tmp, "src/app.ts", "export function greet(): string { return 'hi'; }\n");
+    write_test_file(&tmp, "CLAUDE.md", "# Existing Project Notes\nKeep me!\n");
+
+    // 1. `--dry-run` reports planned changes and writes ZERO files
+    let dry = ripgraph::setup::install_agent_setup_dry_run(
+        tmp.path(),
+        &["claude".to_string(), "cursor".to_string()],
+        true,
+        true,
+        true,
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.updated_files, vec!["CLAUDE.md", ".cursor/rules/ripgraph.mdc"]);
+    assert_eq!(dry.claude_hook.as_deref(), Some(".claude/settings.local.json"));
+    assert_eq!(dry.git_hooks.len(), 3);
+    assert!(dry.git_exclude_updated);
+    assert!(!tmp.path().join(".cursor/rules/ripgraph.mdc").exists());
+    assert!(!tmp.path().join(".claude/settings.local.json").exists());
+    assert!(
+        !std::fs::read_to_string(tmp.path().join("CLAUDE.md"))
+            .unwrap()
+            .contains("ripgraph:start")
+    );
+
+    // 2. Real install defaults to `.claude/settings.local.json` (not tracked `.claude/settings.json`)
+    let inst = ripgraph::setup::install_agent_setup(
+        tmp.path(),
+        &["claude".to_string(), "cursor".to_string()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(inst.claude_hook.as_deref(), Some(".claude/settings.local.json"));
+    assert!(tmp.path().join(".claude/settings.local.json").is_file());
+    assert!(!tmp.path().join(".claude/settings.json").exists());
+    assert!(tmp.path().join(".cursor/rules/ripgraph.mdc").is_file());
+    let _ = ripgraph::index_repo(tmp.path(), 20, true).unwrap();
+    assert!(tmp.path().join(".ripgraph/index.db").is_file());
+
+    // 3. `uninstall --dry-run` previews without deleting
+    let un_dry = ripgraph::setup::uninstall_agent_setup(tmp.path(), true, true).unwrap();
+    assert!(un_dry.dry_run);
+    assert_eq!(un_dry.cleaned_files, vec!["CLAUDE.md"]);
+    assert_eq!(un_dry.deleted_files, vec![".cursor/rules/ripgraph.mdc"]);
+    assert_eq!(un_dry.removed_claude_hooks, vec![".claude/settings.local.json"]);
+    assert_eq!(un_dry.removed_git_hooks.len(), 3);
+    assert!(un_dry.git_exclude_cleaned);
+    assert!(un_dry.index_removed);
+    assert!(tmp.path().join(".claude/settings.local.json").is_file());
+
+    // 4. Real `uninstall --remove-index` cleanly reverts EVERYTHING while preserving existing CLAUDE.md text
+    let un = ripgraph::setup::uninstall_agent_setup(tmp.path(), true, false).unwrap();
+    assert_eq!(un.cleaned_files, vec!["CLAUDE.md"]);
+    assert_eq!(un.deleted_files, vec![".cursor/rules/ripgraph.mdc"]);
+    assert_eq!(un.removed_claude_hooks, vec![".claude/settings.local.json"]);
+    assert_eq!(un.removed_git_hooks.len(), 3);
+    assert!(un.git_exclude_cleaned);
+    assert!(un.index_removed);
+    let claude_after = std::fs::read_to_string(tmp.path().join("CLAUDE.md")).unwrap();
+    assert!(claude_after.contains("Existing Project Notes"));
+    assert!(!claude_after.contains("ripgraph:start"));
+    assert!(!tmp.path().join(".cursor/rules/ripgraph.mdc").exists());
+    assert!(!tmp.path().join(".claude/settings.local.json").exists());
+    assert!(!tmp.path().join(".ripgraph").exists());
+
+    // 5. CLI `index --threads 2` and `sync --threads 2` work cleanly
+    let bin = env!("CARGO_BIN_EXE_ripgraph");
+    let st_idx = std::process::Command::new(bin)
+        .args(["index", "--threads", "2", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        st_idx.status.success(),
+        "index --threads 2 failed: {}",
+        String::from_utf8_lossy(&st_idx.stderr)
+    );
+    let st_sync = std::process::Command::new(bin)
+        .args(["sync", "--threads", "2", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        st_sync.status.success(),
+        "sync --threads 2 failed: {}",
+        String::from_utf8_lossy(&st_sync.stderr)
+    );
+}
+
+#[test]
+fn v0130_r4_nested_ts_functions() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(
+        &tmp,
+        "src/api.ts",
+        r#"export function apiFetch(url: string): Promise<string> {
+  return Promise.resolve(url);
+}
+export function loadEndpoint(url: string): Promise<string> {
+  return Promise.resolve(url);
+}
+export function handleToggleExpand(): void {
+  apiFetch('/global-toggle');
+}
+export function formatMeta(raw: string): string {
+  return raw.trim();
+}
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "src/FolderRow.tsx",
+        r#"import React, { useCallback, useEffect, useMemo } from 'react';
+import { apiFetch, formatMeta, loadEndpoint } from './api';
+
+export function FolderRow({ id, items }: { id: string; items: string[] }) {
+  const handleToggleExpand = useCallback(() => {
+    formatMeta(id);
+    return apiFetch(id);
+  }, [id]);
+
+  function formatMeta(x: string): string {
+    return x.toUpperCase();
+  }
+
+  const handleDelay = () => {
+    return formatMeta(id);
+  };
+
+  const formatItem = (s: string) => s.trim();
+
+  const unusedLocalHandler = () => {
+    return apiFetch('/fallback-owner-edge');
+  };
+
+  const derived = useMemo(() => items.map(x => x.length), [items]);
+  useEffect(() => {
+    const load = async () => {
+      await loadEndpoint('/load-1');
+    };
+    load();
+    setTimeout(handleDelay, 10);
+  }, [id]);
+  useEffect(() => {
+    const load = async () => {
+      await loadEndpoint('/load-2');
+    };
+    load();
+  }, [id]);
+
+  const obj = { pairFn: (v: number) => v + 1 };
+  const mapped = items.map(formatItem);
+  const bag = { handleDelay };
+  return (
+    <div onClick={() => console.log(derived, obj, mapped, bag)}>
+      <button onClick={handleToggleExpand}>Toggle</button>
+    </div>
+  );
+}
+
+export function OtherRow({ id }: { id: string }) {
+  const handleToggleExpand = () => {
+    return id.length;
+  };
+  return <button onClick={handleToggleExpand}>Other</button>;
+}
+
+export class Svc {
+  save(): void {}
+  run(): void {
+    const helper = () => {
+      this.save();
+    };
+    helper();
+  }
+}
+
+export function Tree({ depth }: { depth: number }) {
+  const renderNode = () => {
+    return depth > 0 ? <Tree depth={depth - 1} /> : null;
+  };
+  return <div>{renderNode()}</div>;
+}
+"#,
+    );
+
+    // Unrelated file calling `handleToggleExpand` (should NEVER link to FolderRow::handleToggleExpand)
+    write_test_file(
+        &tmp,
+        "src/outsider.ts",
+        r#"import { handleToggleExpand as fromFolder } from './FolderRow';
+export function callOutsider() {
+  fromFolder();
+  handleToggleExpand();
+}
+"#,
+    );
+
+    // Test file with nested functions (MUST NOT be indexed as `@nested`)
+    write_test_file(
+        &tmp,
+        "src/FolderRow.test.tsx",
+        r#"import { FolderRow } from './FolderRow';
+export function renderSuite() {
+  const localTestArrow = () => 1;
+  function localTestDecl() {
+    return localTestArrow();
+  }
+  return [FolderRow, localTestDecl()];
+}
+"#,
+    );
+
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let full_graph = ripgraph::graph::CodeGraph::build(
+        store.all_files().unwrap(),
+        store.all_symbols().unwrap(),
+        store.all_edges().unwrap(),
+    )
+    .with_raw_calls(store.raw_calls().unwrap());
+
+    // 8. Exact symbol set check: nested allowed shapes indexed, disallowed shapes + test-file nested excluded
+    let folder_syms: Vec<String> = store
+        .all_symbols()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.file_path == "src/FolderRow.tsx")
+        .map(|s| s.qualified_name)
+        .collect();
+    for expected in [
+        "FolderRow",
+        "FolderRow::handleToggleExpand",
+        "FolderRow::formatMeta",
+        "FolderRow::handleDelay",
+        "FolderRow::formatItem",
+        "FolderRow::unusedLocalHandler",
+        "FolderRow::load",
+        "OtherRow",
+        "OtherRow::handleToggleExpand",
+        "Svc",
+        "Svc::save",
+        "Svc::run",
+        "Svc::run::helper",
+        "Tree",
+        "Tree::renderNode",
+    ] {
+        assert!(
+            folder_syms.iter().any(|q| q == expected),
+            "expected symbol `{}` in FolderRow.tsx, got: {:?}",
+            expected,
+            folder_syms
+        );
+    }
+    // Duplicate `load` must produce exactly 1 symbol
+    assert_eq!(
+        folder_syms.iter().filter(|q| q.as_str() == "FolderRow::load").count(),
+        1,
+        "duplicate nested `load` must deduplicate to 1 symbol: {:?}",
+        folder_syms
+    );
+    // `derived` (useMemo), `obj`, `pairFn`, `mapped`, `bag` must NOT be indexed
+    for forbidden in ["derived", "obj", "pairFn", "mapped", "bag"] {
+        assert!(
+            !folder_syms.iter().any(|q| q.ends_with(forbidden)),
+            "disallowed shape `{}` should not be indexed: {:?}",
+            forbidden,
+            folder_syms
+        );
+    }
+    // Test file nested functions must NOT be indexed as `@nested`, and nested arrows in tests stay unindexed
+    // (while nested `function` declarations in test files preserve base behavior so test suites keep their helpers).
+    let test_syms: Vec<_> = store
+        .all_symbols()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.file_path == "src/FolderRow.test.tsx")
+        .collect();
+    assert!(
+        !test_syms
+            .iter()
+            .any(|s| ripgraph::model::is_nested_sig(&s.signature)),
+        "test files must never contain @nested/@escaping symbols: {:?}",
+        test_syms.iter().map(|s| &s.qualified_name).collect::<Vec<_>>()
+    );
+    assert!(
+        !test_syms.iter().any(|s| s.name == "localTestArrow"),
+        "nested arrow inside test file must not be indexed: {:?}",
+        test_syms.iter().map(|s| &s.qualified_name).collect::<Vec<_>>()
+    );
+
+    // 1. All 4 target forms resolve + bare name loses to top-level exported `handleToggleExpand`
+    for q in [
+        "src/FolderRow.tsx:FolderRow::handleToggleExpand",
+        "src/FolderRow.tsx:FolderRow.handleToggleExpand",
+        "FolderRow.handleToggleExpand",
+        "src/FolderRow.tsx:6",
+    ] {
+        let rep = full_graph.compute_impact(q, 2).unwrap();
+        assert_eq!(
+            rep.target.qualified_name, "FolderRow::handleToggleExpand",
+            "query `{}` resolved to wrong symbol: {}",
+            q, rep.target.qualified_name
+        );
+        // SQL subgraph parity check
+        let sub = store
+            .load_impact_subgraph(q, 2, ripgraph::model::ImpactDirection::Both)
+            .unwrap();
+        let sub_rep = sub.compute_impact(q, 2).unwrap();
+        assert_eq!(sub_rep.target.qualified_name, rep.target.qualified_name);
+        assert_eq!(sub_rep.all_hop1_files.len(), rep.all_hop1_files.len());
+    }
+    let bare_rep = full_graph.compute_impact("handleToggleExpand", 2).unwrap();
+    assert_eq!(
+        bare_rep.target.file_path, "src/api.ts",
+        "bare name must prefer top-level exported function over nested locals"
+    );
+    assert!(
+        bare_rep
+            .other_matches
+            .iter()
+            .any(|s| s.qualified_name == "FolderRow::handleToggleExpand"),
+        "nested FolderRow::handleToggleExpand should appear in other_matches: {:?}",
+        bare_rep
+            .other_matches
+            .iter()
+            .map(|s| &s.qualified_name)
+            .collect::<Vec<_>>()
+    );
+
+    // 2 & 3. Isolation between FolderRow and OtherRow, and zero cross-file leakage from outsider.ts
+    let f_rep = full_graph
+        .compute_impact("src/FolderRow.tsx:FolderRow::handleToggleExpand", 2)
+        .unwrap();
+    let f_callers: Vec<String> = f_rep
+        .hop1_callers
+        .iter()
+        .filter_map(|c| c.symbol.as_ref().map(|s| format!("{}:{}", s.file_path, s.qualified_name)))
+        .collect();
+    assert_eq!(
+        f_callers,
+        vec!["src/FolderRow.tsx:FolderRow".to_string()],
+        "FolderRow::handleToggleExpand must only be called by FolderRow: {:?}",
+        f_callers
+    );
+    let o_rep = full_graph
+        .compute_impact("src/FolderRow.tsx:OtherRow::handleToggleExpand", 2)
+        .unwrap();
+    let o_callers: Vec<String> = o_rep
+        .hop1_callers
+        .iter()
+        .filter_map(|c| c.symbol.as_ref().map(|s| format!("{}:{}", s.file_path, s.qualified_name)))
+        .collect();
+    assert_eq!(
+        o_callers,
+        vec!["src/FolderRow.tsx:OtherRow".to_string()],
+        "OtherRow::handleToggleExpand must only be called by OtherRow: {:?}",
+        o_callers
+    );
+    assert!(
+        f_rep.unresolved_same_name.is_empty(),
+        "nested target must not inherit unresolved calls from other files: {:?}",
+        f_rep.unresolved_same_name
+    );
+
+    // 4. `impact apiFetch`: hop 1 includes FolderRow::handleToggleExpand & FolderRow::unusedLocalHandler; hop 2 includes FolderRow
+    let api_rep = full_graph.compute_impact("src/api.ts:apiFetch", 2).unwrap();
+    assert!(
+        api_rep
+            .hop1_callers
+            .iter()
+            .any(|c| c.symbol.as_ref().map(|s| s.qualified_name.as_str()) == Some("FolderRow::handleToggleExpand")),
+        "apiFetch hop1 should contain FolderRow::handleToggleExpand"
+    );
+    assert!(
+        api_rep
+            .hop2_callers
+            .iter()
+            .any(|c| c.symbol.as_ref().map(|s| s.qualified_name.as_str()) == Some("FolderRow")),
+        "apiFetch hop2 should contain FolderRow via owner edge: {:?}",
+        api_rep
+            .hop2_callers
+            .iter()
+            .filter_map(|c| c.symbol.as_ref().map(|s| s.qualified_name.clone()))
+            .collect::<Vec<_>>()
+    );
+    let api_sub = store
+        .load_impact_subgraph("src/api.ts:apiFetch", 2, ripgraph::model::ImpactDirection::Both)
+        .unwrap();
+    let api_sub_rep = api_sub.compute_impact("src/api.ts:apiFetch", 2).unwrap();
+    assert_eq!(
+        api_sub_rep.all_hop1_files.len(),
+        api_rep.all_hop1_files.len(),
+        "SQL subgraph vs full-graph parity for apiFetch"
+    );
+
+    // 5. Guaranteed `nested_def` owner edge for unreferenced `unusedLocalHandler`
+    let edges_all = store.all_edges().unwrap();
+    let sym_map: std::collections::HashMap<i64, ripgraph::model::Symbol> = store
+        .all_symbols()
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let has_nested_def = edges_all.iter().any(|e| {
+        e.detail == "nested_def"
+            && e.src_symbol_id
+                .and_then(|id| sym_map.get(&id))
+                .map(|s| s.qualified_name.as_str())
+                == Some("FolderRow")
+            && e.dst_symbol_id
+                .and_then(|id| sym_map.get(&id))
+                .map(|s| s.qualified_name.as_str())
+                == Some("FolderRow::unusedLocalHandler")
+    });
+    assert!(
+        has_nested_def,
+        "unreferenced nested handler must receive a guaranteed `nested_def` owner edge"
+    );
+
+    // 6. `this.save()` inside `Svc::run::helper` resolves via `self_method`
+    let has_this_save = edges_all.iter().any(|e| {
+        e.detail == "self_method"
+            && e.src_symbol_id
+                .and_then(|id| sym_map.get(&id))
+                .map(|s| s.qualified_name.as_str())
+                == Some("Svc::run::helper")
+            && e.dst_symbol_id
+                .and_then(|id| sym_map.get(&id))
+                .map(|s| s.qualified_name.as_str())
+                == Some("Svc::save")
+    });
+    assert!(
+        has_this_save,
+        "this.save() inside Svc::run::helper must resolve to Svc::save via self_method"
+    );
+
+    // 7. Shadowing: `formatMeta(id)` inside `FolderRow::handleToggleExpand` links ONLY to `FolderRow::formatMeta`, NOT `src/api.ts:formatMeta`
+    let api_fmt_rep = full_graph.compute_impact("src/api.ts:formatMeta", 2).unwrap();
+    assert!(
+        api_fmt_rep.all_hop1_files.is_empty(),
+        "shadowed formatMeta in FolderRow must NOT link to src/api.ts:formatMeta: {:?}",
+        api_fmt_rep.all_hop1_files
+    );
+    let local_fmt_rep = full_graph
+        .compute_impact("src/FolderRow.tsx:FolderRow::formatMeta", 2)
+        .unwrap();
+    let local_fmt_callers: Vec<String> = local_fmt_rep
+        .hop1_callers
+        .iter()
+        .filter_map(|c| c.symbol.as_ref().map(|s| s.qualified_name.clone()))
+        .collect();
+    assert!(
+        local_fmt_callers.contains(&"FolderRow::handleToggleExpand".to_string())
+            && local_fmt_callers.contains(&"FolderRow::handleDelay".to_string()),
+        "local FolderRow::formatMeta must be called by sibling nested handlers: {:?}",
+        local_fmt_callers
+    );
+
+    // Recursive `Tree` -> `Tree::renderNode` -> `<Tree />`: treated as self-edge in both `impact` and `dead`
+    let tree_rep = full_graph.compute_impact("src/FolderRow.tsx:Tree", 2).unwrap();
+    assert!(
+        tree_rep.all_hop1_files.is_empty(),
+        "recursive Tree::renderNode -> Tree must be treated as self-edge in impact: {:?}",
+        tree_rep.all_hop1_files
+    );
+    let dead_sql = store.compute_dead_code_sql(None, true, None).unwrap();
+    let dead_graph = full_graph.find_dead_symbols(None, true, None);
+    let sql_unused: Vec<String> = dead_sql
+        .0
+        .unused
+        .iter()
+        .map(|d| format!("{}:{}", d.symbol.file_path, d.symbol.qualified_name))
+        .collect();
+    let graph_unused: Vec<String> = dead_graph
+        .unused
+        .iter()
+        .map(|d| format!("{}:{}", d.symbol.file_path, d.symbol.qualified_name))
+        .collect();
+    assert_eq!(
+        sql_unused, graph_unused,
+        "SQL vs full-graph `dead --include-exported` must match exactly"
+    );
+    assert!(
+        sql_unused.iter().any(|q| q == "src/FolderRow.tsx:Tree"),
+        "recursive-only Tree should be flagged as unused with --include-exported: {:?}",
+        sql_unused
+    );
+    assert!(
+        !sql_unused.iter().any(|q| q.contains("unusedLocalHandler")),
+        "nested local functions must NEVER be flagged as dead: {:?}",
+        sql_unused
+    );
+
+    // 9. `map` hides nested symbols; `outline` collapses them into `(+N local: ...)`; `find` hides without `--name`
+    let map_out = ripgraph::run_map(
+        tmp.path(),
+        None,
+        2000,
+        ripgraph::packer::OutputFormat::Markdown,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !map_out.contains("unusedLocalHandler")
+            && !map_out.contains("handleDelay")
+            && !map_out.contains("renderNode")
+            && !map_out.contains("@nested"),
+        "map should hide nested symbols and @nested markers:\n{}",
+        map_out
+    );
+    let outline_out = ripgraph::run_outline(
+        tmp.path(),
+        &["src/FolderRow.tsx".to_string()],
+        2000,
+        ripgraph::packer::OutputFormat::Markdown,
+        false,
+    )
+    .unwrap();
+    assert!(
+        outline_out.contains("local:") && !outline_out.contains("@nested"),
+        "outline should collapse nested functions into (+N local: ...) without @nested:\n{}",
+        outline_out
+    );
+    let find_no_name = full_graph.find_symbols_filtered(&ripgraph::graph::FindFilter {
+        kind: None,
+        path_prefix: Some("src/FolderRow.tsx"),
+        name_contains: None,
+        min_callers: None,
+        max_callers: None,
+        exported_only: false,
+        unused_only: false,
+        include_tests: false,
+        limit: 100,
+    });
+    assert!(
+        !find_no_name
+            .iter()
+            .any(|i| i.symbol.signature.starts_with("@nested ")),
+        "find without --name must exclude nested symbols"
+    );
+    let find_with_name = full_graph.find_symbols_filtered(&ripgraph::graph::FindFilter {
+        kind: None,
+        path_prefix: Some("src/FolderRow.tsx"),
+        name_contains: Some("handleToggleExpand"),
+        min_callers: None,
+        max_callers: None,
+        exported_only: false,
+        unused_only: false,
+        include_tests: false,
+        limit: 100,
+    });
+    assert_eq!(find_with_name.len(), 2, "find --name should locate both nested handlers");
+
+    // 10. Tier 2 scoped sync parity: editing a nested handler must NOT trigger delta_names blow-up
+    //     and must produce the exact same edge set as `index --force`!
+    let orig_src = std::fs::read_to_string(tmp.path().join("src/FolderRow.tsx")).unwrap();
+    let edited_src = orig_src.replace("return apiFetch(id);", "return apiFetch(id + '?v=2');");
+    write_test_file(&tmp, "src/FolderRow.tsx", &edited_src);
+    let _ = ripgraph::sync_files(tmp.path(), &["src/FolderRow.tsx".to_string()]).unwrap();
+    let snap_edges = |st: &ripgraph::store::GraphStore| -> Vec<String> {
+        let f_by_id: std::collections::HashMap<i64, String> = st
+            .all_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.id, f.path))
+            .collect();
+        let s_by_id: std::collections::HashMap<i64, String> = st
+            .all_symbols()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, format!("{}:{}", s.file_path, s.qualified_name)))
+            .collect();
+        let mut out: Vec<String> = st
+            .all_edges()
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                format!(
+                    "{}({}) -> {}({}) [{}|{}|L{:?}]",
+                    f_by_id.get(&e.src_file_id).cloned().unwrap_or_default(),
+                    e.src_symbol_id
+                        .and_then(|id| s_by_id.get(&id).cloned())
+                        .unwrap_or_default(),
+                    f_by_id.get(&e.dst_file_id).cloned().unwrap_or_default(),
+                    e.dst_symbol_id
+                        .and_then(|id| s_by_id.get(&id).cloned())
+                        .unwrap_or_default(),
+                    e.kind.as_str(),
+                    e.detail,
+                    e.line,
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let synced_edges = snap_edges(&ripgraph::store::GraphStore::open(tmp.path()).unwrap());
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let forced_edges = snap_edges(&ripgraph::store::GraphStore::open(tmp.path()).unwrap());
+    assert_eq!(
+        synced_edges, forced_edges,
+        "Tier 2 scoped sync after editing a nested handler must match `index --force` identically"
+    );
+}
+
+#[test]
+fn v0130_r4b_memo_forward_ref_wrappers() {
+    let tmp = TempDir::new().unwrap();
+
+    write_test_file(
+        &tmp,
+        "src/service.ts",
+        r#"export function apiA(): void {}
+export function apiB(): void {}
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "src/Cards.tsx",
+        r#"import React, { memo, forwardRef } from 'react';
+import { observer } from 'mobx-react-lite';
+import { apiA, apiB } from './service';
+
+const CardA = memo((props: { label: string }) => {
+  const handleClick = () => {
+    apiA();
+  };
+  return <button onClick={handleClick}>{props.label}</button>;
+});
+
+export const CardB = React.memo(
+  React.forwardRef<HTMLDivElement, { title: string }>((props, _ref) => {
+    const handleClick = () => {
+      apiB();
+    };
+    return <button onClick={handleClick}>{props.title}</button>;
+  }),
+);
+
+const CardC = observer(() => {
+  const onTap = () => {
+    apiA();
+  };
+  return <div onClick={onTap} />;
+});
+
+export function Showcase() {
+  return (
+    <>
+      <CardA label="a" />
+      <CardB title="b" />
+      <CardC />
+    </>
+  );
+}
+"#,
+    );
+
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let syms = store.all_symbols().unwrap();
+    let graph = ripgraph::graph::CodeGraph::build(
+        store.all_files().unwrap(),
+        syms.clone(),
+        store.all_edges().unwrap(),
+    )
+    .with_raw_calls(store.raw_calls().unwrap());
+
+    // Non-exported CardA, exported CardB, non-exported CardC must all be Constant symbols
+    for (name, exp_exported) in [("CardA", false), ("CardB", true), ("CardC", false)] {
+        let s = syms
+            .iter()
+            .find(|s| s.file_path == "src/Cards.tsx" && s.qualified_name == name)
+            .unwrap_or_else(|| panic!("expected wrapper component `{}` to be indexed", name));
+        assert_eq!(s.kind, ripgraph::model::SymbolKind::Constant);
+        assert_eq!(s.exported, exp_exported);
+    }
+
+    // Inner handlers must be properly scoped under CardA, CardB, CardC (never top-level `handleClick`!)
+    assert!(
+        !syms
+            .iter()
+            .any(|s| s.file_path == "src/Cards.tsx" && s.qualified_name == "handleClick"),
+        "memo/forwardRef inner handler must not leak as top-level `handleClick`"
+    );
+
+    // CardA::handleClick must ONLY be referenced by CardA (1 caller, zero cross-linking with CardB!)
+    let rep_a = graph
+        .compute_impact("src/Cards.tsx:CardA::handleClick", 2)
+        .unwrap();
+    let callers_a: Vec<String> = rep_a
+        .hop1_callers
+        .iter()
+        .filter_map(|c| c.symbol.as_ref().map(|s| s.qualified_name.clone()))
+        .collect();
+    assert_eq!(callers_a, vec!["CardA".to_string()]);
+
+    let rep_b = graph
+        .compute_impact("src/Cards.tsx:CardB::handleClick", 2)
+        .unwrap();
+    let callers_b: Vec<String> = rep_b
+        .hop1_callers
+        .iter()
+        .filter_map(|c| c.symbol.as_ref().map(|s| s.qualified_name.clone()))
+        .collect();
+    assert_eq!(callers_b, vec!["CardB".to_string()]);
+
+    // `impact apiB`: hop 1 = CardB::handleClick, hop 2 = CardB
+    let rep_api_b = graph.compute_impact("src/service.ts:apiB", 2).unwrap();
+    assert!(rep_api_b
+        .hop1_callers
+        .iter()
+        .any(|c| c.symbol.as_ref().map(|s| s.qualified_name.as_str()) == Some("CardB::handleClick")));
+    assert!(rep_api_b
+        .hop2_callers
+        .iter()
+        .any(|c| c.symbol.as_ref().map(|s| s.qualified_name.as_str()) == Some("CardB")));
+}
+
+#[test]
+fn v0130_r4_escaping_closures_test_decls_and_global_competitors() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Escaping closures: returned directly in `{ ... }`, nested `{ context: { build, cancel } }`,
+    //    and via `useMemo(() => ({ increment }), [])`.
+    write_test_file(
+        &tmp,
+        "src/hooks/pluginUtils.ts",
+        r#"export function createPluginHookUtils(plugins: string[]) {
+  function getSortedPluginHooks(name: string) {
+    return plugins.filter(p => p === name);
+  }
+  function privateHelper() {
+    return plugins.length;
+  }
+  return { getSortedPluginHooks };
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/hooks/optimizer.ts",
+        r#"export function prepareOptimizer() {
+  function buildBundle() {
+    return 'ok';
+  }
+  function cancelBundle() {
+    return 'cancelled';
+  }
+  return { context: { buildBundle, cancelBundle } };
+}
+export function runOptimizer() {
+  const { context } = prepareOptimizer();
+  context.buildBundle();
+  context.cancelBundle();
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/hooks/counter.ts",
+        r#"import { useMemo } from 'react';
+export function useCounter() {
+  const incrementCounter = () => 1;
+  return useMemo(() => ({ incrementCounter }), []);
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/consumer.ts",
+        r#"import { createPluginHookUtils } from './hooks/pluginUtils';
+import { useCounter } from './hooks/counter';
+
+export function bootApp() {
+  const utils = createPluginHookUtils(['a']);
+  utils.getSortedPluginHooks('a');
+  const { incrementCounter } = useCounter();
+  incrementCounter();
+}
+"#,
+    );
+    // Unrelated file that does NOT import pluginUtils or counter: global fallback must NOT link!
+    write_test_file(
+        &tmp,
+        "src/unrelated.ts",
+        r#"export function unrelatedCaller() {
+  getSortedPluginHooks('x');
+  incrementCounter();
+}
+"#,
+    );
+
+    // 3. Global competitor guard:
+    //    a) exported `renderWidget` + 3 nested `renderWidget`s -> blocks unique_global & low_conf_global
+    //    b) 2 unexported top-level `renderUi` + 1 nested `renderUi` -> total=3 > 2, blocks low_conf_global!
+    write_test_file(
+        &tmp,
+        "scripts/generate-icons.ts",
+        r#"export function renderWidget() {
+  return '<svg/>';
+}
+function renderUi() {
+  return '<icon/>';
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "scripts/loader.ts",
+        r#"function renderUi() {
+  return '<doc/>';
+}
+"#,
+    );
+    write_test_file(
+        &tmp,
+        "src/views.tsx",
+        r#"export function ViewA() {
+  const renderWidget = () => 1;
+  const renderUi = () => 1;
+  return renderWidget() + renderUi();
+}
+export function ViewB() {
+  const renderWidget = () => 2;
+  return renderWidget();
+}
+export function ViewC() {
+  const renderWidget = () => 3;
+  return renderWidget();
+}
+"#,
+    );
+
+    // 2. Test file with nested `function` declaration inside `describe(...)` (must survive!)
+    //    plus bare `renderWidget()` / `renderUi()` calls that must NOT link via global fallback.
+    write_test_file(
+        &tmp,
+        "src/app.spec.ts",
+        r#"describe('app suite', () => {
+  function buildFixture() {
+    return { ok: true };
+  }
+  it('uses fixture and external render', () => {
+    const f = buildFixture();
+    renderWidget(f);
+    renderUi(f);
+  });
+});
+"#,
+    );
+
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let syms = store.all_symbols().unwrap();
+    let graph = ripgraph::graph::CodeGraph::build(
+        store.all_files().unwrap(),
+        syms.clone(),
+        store.all_edges().unwrap(),
+    )
+    .with_raw_calls(store.raw_calls().unwrap());
+
+    // Verify escaping vs strictly-local markers
+    let escaping_hook = syms
+        .iter()
+        .find(|s| s.qualified_name == "createPluginHookUtils::getSortedPluginHooks")
+        .expect("getSortedPluginHooks should be indexed");
+    assert!(
+        escaping_hook.signature.starts_with("@escaping "),
+        "returned nested function must be tagged @escaping: {}",
+        escaping_hook.signature
+    );
+    let private_helper = syms
+        .iter()
+        .find(|s| s.qualified_name == "createPluginHookUtils::privateHelper")
+        .expect("privateHelper should be indexed");
+    assert!(
+        private_helper.signature.starts_with("@nested "),
+        "non-returned nested function must stay @nested: {}",
+        private_helper.signature
+    );
+
+    // Regression 1 assertions:
+    // a) consumer.ts links to createPluginHookUtils::getSortedPluginHooks & useCounter::incrementCounter
+    // b) unrelated.ts does NOT link to either (no global leak!)
+    let rep_hooks = graph
+        .compute_impact("src/hooks/pluginUtils.ts:createPluginHookUtils::getSortedPluginHooks", 2)
+        .unwrap();
+    let hook_files: Vec<String> = rep_hooks
+        .all_hop1_files
+        .iter()
+        .map(|f| f.file_path.clone())
+        .collect();
+    assert!(
+        hook_files.contains(&"src/consumer.ts".to_string()),
+        "importing consumer must link to escaping getSortedPluginHooks: {:?}",
+        hook_files
+    );
+    assert!(
+        !hook_files.contains(&"src/unrelated.ts".to_string()),
+        "non-importing file must NEVER link to escaping closure via global tier: {:?}",
+        hook_files
+    );
+
+    let rep_inc = graph
+        .compute_impact("src/hooks/counter.ts:useCounter::incrementCounter", 2)
+        .unwrap();
+    let inc_files: Vec<String> = rep_inc
+        .all_hop1_files
+        .iter()
+        .map(|f| f.file_path.clone())
+        .collect();
+    assert!(
+        inc_files.contains(&"src/consumer.ts".to_string()),
+        "useMemo-returned escaping closure must link from importing consumer: {:?}",
+        inc_files
+    );
+    assert!(
+        !inc_files.contains(&"src/unrelated.ts".to_string()),
+        "non-importing file must not link to useCounter::incrementCounter: {:?}",
+        inc_files
+    );
+
+    // Same-file nested object return `{ context: { buildBundle, cancelBundle } }`
+    let rep_build = graph
+        .compute_impact("src/hooks/optimizer.ts:prepareOptimizer::buildBundle", 2)
+        .unwrap();
+    assert!(
+        rep_build
+            .hop1_callers
+            .iter()
+            .any(|c| c.symbol.as_ref().map(|s| s.qualified_name.as_str()) == Some("runOptimizer")),
+        "same-file context.buildBundle() must link to escaping prepareOptimizer::buildBundle"
+    );
+
+    // Regression 2 assertion: test-file nested `function buildFixture()` survives & is linked
+    let fixture_sym = syms
+        .iter()
+        .find(|s| s.file_path == "src/app.spec.ts" && s.name == "buildFixture")
+        .expect("nested function declaration in TS test file must not be dropped");
+    assert!(
+        !ripgraph::model::is_nested_sig(&fixture_sym.signature),
+        "test-file function declaration must not carry @nested/@escaping marker"
+    );
+    let rep_fix = graph
+        .compute_impact("src/app.spec.ts:buildFixture", 1)
+        .unwrap();
+    assert!(
+        !rep_fix.hop1_callers.is_empty(),
+        "call to test-file helper buildFixture() must remain linked"
+    );
+
+    // Regression 3 assertions: neither `renderWidget()` nor `renderUi()` in app.spec.ts may link globally
+    let rep_render = graph
+        .compute_impact("scripts/generate-icons.ts:renderWidget", 1)
+        .unwrap();
+    assert!(
+        rep_render.all_hop1_files.is_empty(),
+        "nested renderWidget twins must block junk unique_global/low_conf_global links to generate-icons.ts: {:?}",
+        rep_render.all_hop1_files
+    );
+    let rep_render_ui = graph
+        .compute_impact("scripts/generate-icons.ts:renderUi", 1)
+        .unwrap();
+    assert!(
+        rep_render_ui.all_hop1_files.is_empty(),
+        "2 unexported top-level renderUi + 1 nested renderUi must block low_conf_global links: {:?}",
+        rep_render_ui.all_hop1_files
+    );
+
+    // Dead code must skip escaping closures too (parity between SQL and graph)
+    let dead_sql = store.compute_dead_code_sql(None, true, None).unwrap();
+    let dead_graph = graph.find_dead_symbols(None, true, None);
+    let sql_u: Vec<String> = dead_sql
+        .0
+        .unused
+        .iter()
+        .map(|d| d.symbol.qualified_name.clone())
+        .collect();
+    let graph_u: Vec<String> = dead_graph
+        .unused
+        .iter()
+        .map(|d| d.symbol.qualified_name.clone())
+        .collect();
+    assert_eq!(sql_u, graph_u);
+    assert!(!sql_u.iter().any(|q| q.contains("privateHelper") || q.contains("cancelBundle")));
+}
+
+#[test]
+fn v0130_r4_nested_collision_and_define_property_escape() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Nested function colliding with a later object-literal method of the same name in the same owner
+    //    (mirrors vite `rolldownScanPlugin::resolveId` & dify `createTranslationApiResolver::resolve`).
+    write_test_file(
+        &tmp,
+        "src/resolver_api.ts",
+        r#"export function resolveDeclaration(id: string) {
+  return id.trim();
+}
+
+export function createApiResolver() {
+  const cache = new Map<string, string>();
+
+  function resolve(id: string): string {
+    if (cache.has(id)) return cache.get(id)!;
+    return resolveDeclaration(id);
+  }
+
+  return {
+    resolve(id: string) {
+      if (!cache.has(id)) cache.set(id, resolve(id));
+      return cache.get(id)!;
+    },
+  };
+}
+"#,
+    );
+
+    // 2. Escaping closure attached via `Object.defineProperty` inside a nested proxy method
+    //    (mirrors NestJS `ServerGrpc::bufferUntilDrained` + `drainBuffer`).
+    write_test_file(
+        &tmp,
+        "src/stream_buffer.ts",
+        r#"export class StreamServer {
+  private bufferUntilDrained() {
+    function drainBuffer() {
+      return 1;
+    }
+    return {
+      subject: {
+        get(prop: string) {
+          if (prop === 'asObservable') {
+            return () => {
+              const stream: any = {};
+              Object.defineProperty(stream, drainBuffer.name, {
+                value: drainBuffer,
+              });
+              return stream;
+            };
+          }
+          return null;
+        },
+      },
+    };
+  }
+}
+"#,
+    );
+
+    write_test_file(
+        &tmp,
+        "src/stream_buffer.spec.ts",
+        r#"import { StreamServer } from './stream_buffer';
+
+describe('StreamServer', () => {
+  it('drains buffer', () => {
+    const srv = new StreamServer();
+    const s = (srv as any).bufferUntilDrained().subject.get('asObservable')();
+    s.drainBuffer();
+  });
+});
+"#,
+    );
+
+    let _ = ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let syms = store.all_symbols().unwrap();
+    let edges = store.all_edges().unwrap();
+    let graph = ripgraph::graph::CodeGraph::build(
+        store.all_files().unwrap(),
+        syms.clone(),
+        edges.clone(),
+    )
+    .with_raw_calls(store.raw_calls().unwrap());
+
+    // 1a. Both `resolve` symbols must exist with distinct qualified_names!
+    let resolve_syms: Vec<&ripgraph::model::Symbol> = syms
+        .iter()
+        .filter(|s| s.file_path == "src/resolver_api.ts" && s.name == "resolve")
+        .collect();
+    assert_eq!(
+        resolve_syms.len(),
+        2,
+        "Expected both nested fn and returned object method `resolve`: {:?}",
+        resolve_syms
+    );
+    let nested_resolve = resolve_syms
+        .iter()
+        .find(|s| ripgraph::model::is_nested_sig(&s.signature))
+        .expect("nested `resolve` must exist");
+    let method_resolve = resolve_syms
+        .iter()
+        .find(|s| !ripgraph::model::is_nested_sig(&s.signature))
+        .expect("object-literal method `resolve` must exist");
+    assert_ne!(
+        nested_resolve.qualified_name, method_resolve.qualified_name,
+        "colliding nested function must be disambiguated from object-literal method"
+    );
+    assert!(
+        nested_resolve
+            .qualified_name
+            .starts_with("createApiResolver::resolve#L"),
+        "expected disambiguated nested qname, got {}",
+        nested_resolve.qualified_name
+    );
+    assert_eq!(method_resolve.qualified_name, "createApiResolver::resolve");
+
+    // 1b. Call to `resolveDeclaration(id)` inside nested `resolve` must be attributed to nested `resolve`,
+    //     NOT to the object-literal method `createApiResolver::resolve`!
+    let rep_decl = graph
+        .compute_impact("src/resolver_api.ts:resolveDeclaration", 2)
+        .unwrap();
+    let hop1_qnames: Vec<&str> = rep_decl
+        .hop1_callers
+        .iter()
+        .filter_map(|c| c.symbol.as_ref().map(|s| s.qualified_name.as_str()))
+        .collect();
+    assert!(
+        hop1_qnames.contains(&nested_resolve.qualified_name.as_str()),
+        "resolveDeclaration caller must be nested resolve ({}), got {:?}",
+        nested_resolve.qualified_name,
+        hop1_qnames
+    );
+    assert!(
+        !hop1_qnames.contains(&"createApiResolver::resolve"),
+        "resolveDeclaration must NOT be misattributed to object-literal method: {:?}",
+        hop1_qnames
+    );
+
+    // 1c. Call `resolve(id)` inside the object-literal method must link to nested `resolve`!
+    let rep_nested = graph
+        .compute_impact(
+            &format!("src/resolver_api.ts:{}", nested_resolve.start_line),
+            2,
+        )
+        .unwrap();
+    let nested_hop1: Vec<&str> = rep_nested
+        .hop1_callers
+        .iter()
+        .filter_map(|c| c.symbol.as_ref().map(|s| s.qualified_name.as_str()))
+        .collect();
+    assert!(
+        nested_hop1.contains(&"createApiResolver::resolve"),
+        "object-literal method calling resolve(id) must link to disambiguated nested resolve: {:?}",
+        nested_hop1
+    );
+
+    // 2. `Object.defineProperty(..., { value: drainBuffer })` promotes `drainBuffer` to `@escaping `
+    //    and links the importing spec file's `s.drainBuffer()` call!
+    let drain_sym = syms
+        .iter()
+        .find(|s| s.file_path == "src/stream_buffer.ts" && s.name == "drainBuffer")
+        .expect("drainBuffer must be indexed");
+    assert!(
+        drain_sym.signature.starts_with("@escaping "),
+        "Object.defineProperty value must promote drainBuffer to @escaping: {}",
+        drain_sym.signature
+    );
+    let rep_drain = graph
+        .compute_impact(&format!("src/stream_buffer.ts:{}", drain_sym.start_line), 1)
+        .unwrap();
+    let drain_files: Vec<&str> = rep_drain
+        .all_hop1_files
+        .iter()
+        .map(|f| f.file_path.as_str())
+        .collect();
+    assert!(
+        drain_files.contains(&"src/stream_buffer.spec.ts"),
+        "importing spec file calling s.drainBuffer() must link to @escaping drainBuffer: {:?}",
+        drain_files
     );
 }

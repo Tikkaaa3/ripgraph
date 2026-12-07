@@ -1,9 +1,15 @@
 use crate::model::{Language, ParsedCall, ParsedFile, ParsedImport, ParsedSymbol, SymbolKind};
 use anyhow::Result;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use tree_sitter::{Node, Parser};
+
+thread_local! {
+    static TS_PARSER_POOL: RefCell<HashMap<Language, Parser>> = RefCell::new(HashMap::new());
+}
 
 pub fn detect_is_test(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase().replace('\\', "/");
@@ -54,7 +60,7 @@ pub fn detect_is_test(rel_path: &str) -> bool {
 }
 
 fn build_file_fts_text(source: &str, is_test: bool) -> String {
-    let max_chars = if is_test { 4_096 } else { 120_000 };
+    let max_chars = if is_test { 4_096 } else { 64_000 };
     let mut out = String::with_capacity(source.len().min(max_chars));
     let mut prev_ws = true;
     for ch in source.chars() {
@@ -126,29 +132,38 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         _ => {}
     }
 
-    let mut parser = Parser::new();
-    let ts_lang = match language {
-        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
-        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-        Language::Python => tree_sitter_python::LANGUAGE.into(),
-        Language::Go => tree_sitter_go::LANGUAGE.into(),
-        Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
-        Language::Java => tree_sitter_java::LANGUAGE.into(),
-        Language::C => tree_sitter_c::LANGUAGE.into(),
-        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-        Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
-        Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
-        Language::PowerShell
-        | Language::Shell
-        | Language::Sql
-        | Language::Markdown
-        | Language::Unknown => return Ok(None),
-    };
-    parser.set_language(&ts_lang)?;
-
-    let tree = match parser.parse(&source, None) {
+    let tree_opt = TS_PARSER_POOL.with(|pool_cell| -> Result<Option<tree_sitter::Tree>> {
+        let mut pool = pool_cell.borrow_mut();
+        let parser = match pool.entry(language) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut p = Parser::new();
+                let ts_lang = match language {
+                    Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+                    Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                    Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+                    Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+                    Language::Python => tree_sitter_python::LANGUAGE.into(),
+                    Language::Go => tree_sitter_go::LANGUAGE.into(),
+                    Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+                    Language::Java => tree_sitter_java::LANGUAGE.into(),
+                    Language::C => tree_sitter_c::LANGUAGE.into(),
+                    Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+                    Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+                    Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+                    Language::PowerShell
+                    | Language::Shell
+                    | Language::Sql
+                    | Language::Markdown
+                    | Language::Unknown => return Ok(None),
+                };
+                p.set_language(&ts_lang)?;
+                v.insert(p)
+            }
+        };
+        Ok(parser.parse(&source, None))
+    })?;
+    let tree = match tree_opt {
         Some(t) => t,
         None => return Ok(None),
     };
@@ -176,9 +191,110 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         local_reexports: std::collections::HashSet::new(),
         ts_value_idents: std::collections::HashSet::new(),
         ts_decorated_param_types: std::collections::HashSet::new(),
+        seen_nested_qnames: std::collections::HashSet::new(),
+        nested_spans: Vec::new(),
+        returned_idents: std::collections::HashSet::new(),
+        local_obj_return_idents: std::collections::HashMap::new(),
     };
 
     walk_node(tree.root_node(), &mut ctx);
+
+    // Promote `@nested ` closures that escape via their owner's `return` expression or
+    // `Object.defineProperty`/`Object.defineProperties` to `@escaping ` so they remain reachable
+    // via import/member tiers (never global tiers) without violating strict lexical isolation of
+    // non-escaping `@nested ` locals.
+    if !ctx.returned_idents.is_empty() {
+        for s in &mut ctx.symbols {
+            if let Some(rest) = s.signature.strip_prefix("@nested ") {
+                if let Some((owner_q, _)) = s.qualified_name.rsplit_once("::") {
+                    if ctx.returned_idents.contains(&(owner_q.to_string(), s.name.clone())) {
+                        s.signature = format!("@escaping {}", rest);
+                    }
+                }
+            }
+        }
+    }
+
+    // Disambiguate any `@nested ` / `@escaping ` symbol whose `qualified_name` collides with a
+    // non-nested symbol in the same file (e.g., an object-literal `method_definition` with the
+    // same name defined later in the same owner, like `createTranslationApiResolver::resolve`).
+    if !ctx.nested_spans.is_empty() {
+        let mut non_nested_qnames: std::collections::HashSet<String> = ctx
+            .symbols
+            .iter()
+            .filter(|s| !crate::model::is_nested_sig(&s.signature))
+            .map(|s| s.qualified_name.clone())
+            .collect();
+        if !non_nested_qnames.is_empty() {
+            let mut all_qnames: std::collections::HashSet<String> = ctx
+                .symbols
+                .iter()
+                .map(|s| s.qualified_name.clone())
+                .collect();
+            for span in &ctx.nested_spans {
+                let Some(sym) = ctx.symbols.get(span.sym_idx) else {
+                    continue;
+                };
+                if !crate::model::is_nested_sig(&sym.signature) {
+                    continue;
+                }
+                let old_q = sym.qualified_name.clone();
+                if !non_nested_qnames.contains(&old_q) {
+                    continue;
+                }
+                let start_line = sym.start_line;
+                let mut new_q = format!("{}#L{}", old_q, start_line);
+                let mut suffix = 2usize;
+                while all_qnames.contains(&new_q) {
+                    new_q = format!("{}#L{}_{}", old_q, start_line, suffix);
+                    suffix += 1;
+                }
+                all_qnames.insert(new_q.clone());
+                let old_prefix = format!("{}::", old_q);
+                let new_prefix = format!("{}::", new_q);
+
+                ctx.symbols[span.sym_idx].qualified_name = new_q.clone();
+                let sym_end = span.sym_end.min(ctx.symbols.len());
+                for s in &mut ctx.symbols[(span.sym_idx + 1)..sym_end] {
+                    if let Some(rest) = s.qualified_name.strip_prefix(&old_prefix) {
+                        let updated = format!("{}{}", new_prefix, rest);
+                        if !crate::model::is_nested_sig(&s.signature) {
+                            non_nested_qnames.insert(updated.clone());
+                        }
+                        all_qnames.insert(updated.clone());
+                        s.qualified_name = updated;
+                    }
+                }
+                let call_end = span.call_end.min(ctx.calls.len());
+                for c in &mut ctx.calls[span.call_start..call_end] {
+                    if c.caller_qualified_name == old_q {
+                        c.caller_qualified_name = new_q.clone();
+                    } else if let Some(rest) = c.caller_qualified_name.strip_prefix(&old_prefix) {
+                        c.caller_qualified_name = format!("{}{}", new_prefix, rest);
+                    }
+                }
+                let bind_end = span.bind_end.min(ctx.local_bindings.len());
+                for b in &mut ctx.local_bindings[span.bind_start..bind_end] {
+                    if b.0 == old_q {
+                        b.0 = new_q.clone();
+                    } else if let Some(rest) = b.0.strip_prefix(&old_prefix) {
+                        b.0 = format!("{}{}", new_prefix, rest);
+                    }
+                }
+                let old_fn_tag = format!("@fn:{}", old_q);
+                let new_fn_tag = format!("@fn:{}", new_q);
+                let old_fn_prefix = format!("@fn:{}::", old_q);
+                let new_fn_prefix = format!("@fn:{}::", new_q);
+                for b in &mut ctx.local_bindings {
+                    if b.2 == old_fn_tag {
+                        b.2 = new_fn_tag.clone();
+                    } else if let Some(rest) = b.2.strip_prefix(&old_fn_prefix) {
+                        b.2 = format!("{}{}", new_fn_prefix, rest);
+                    }
+                }
+            }
+        }
+    }
 
     // Apply bottom-of-file `export { Foo, Bar };` re-exports to top-level TS/JS symbols
     if !ctx.local_reexports.is_empty() {
@@ -850,6 +966,15 @@ fn parse_sql(
     }
 }
 
+struct NestedSpan {
+    sym_idx: usize,
+    sym_end: usize,
+    call_start: usize,
+    call_end: usize,
+    bind_start: usize,
+    bind_end: usize,
+}
+
 struct ExtractCtx<'a> {
     source: &'a str,
     lines: Vec<&'a str>,
@@ -873,6 +998,10 @@ struct ExtractCtx<'a> {
     local_reexports: std::collections::HashSet<String>,
     ts_value_idents: std::collections::HashSet<String>,
     ts_decorated_param_types: std::collections::HashSet<String>,
+    seen_nested_qnames: std::collections::HashSet<String>,
+    nested_spans: Vec<NestedSpan>,
+    returned_idents: std::collections::HashSet<(String, String)>,
+    local_obj_return_idents: std::collections::HashMap<(String, String), Vec<String>>,
 }
 
 impl<'a> ExtractCtx<'a> {
@@ -1025,6 +1154,7 @@ enum WalkEvent<'tree> {
         entered_ambient: bool,
         entered_ts_type: bool,
         entered_ts_decorated_class: bool,
+        nested_span_idx: Option<usize>,
     },
 }
 
@@ -1043,7 +1173,15 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                 entered_ambient,
                 entered_ts_type,
                 entered_ts_decorated_class,
+                nested_span_idx,
             } => {
+                if let Some(span_idx) = nested_span_idx {
+                    if let Some(span) = ctx.nested_spans.get_mut(span_idx) {
+                        span.sym_end = ctx.symbols.len();
+                        span.call_end = ctx.calls.len();
+                        span.bind_end = ctx.local_bindings.len();
+                    }
+                }
                 if pushed_fn {
                     ctx.active_fn_stack.pop();
                 }
@@ -1283,6 +1421,73 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
             ) {
                 extract_ts_value_ref(node, ctx);
             }
+            if !ctx.active_fn_stack.is_empty() && !ctx.file_is_test && ctx.in_test_depth == 0 {
+                if kind == "variable_declarator" {
+                    if let (Some(name_node), Some(val_node)) = (
+                        node.child_by_field_name("name"),
+                        node.child_by_field_name("value"),
+                    ) {
+                        if name_node.kind() == "identifier" {
+                            let vn = ctx.text(name_node).trim();
+                            let unwrapped = ts_unwrap_parens(val_node);
+                            if is_ident(vn)
+                                && matches!(
+                                    unwrapped.kind(),
+                                    "object" | "array" | "call_expression"
+                                )
+                            {
+                                let mut idents = Vec::new();
+                                collect_ts_returned_idents(unwrapped, ctx, 0, &mut idents);
+                                if !idents.is_empty() {
+                                    let owner = ctx.current_caller();
+                                    ctx.local_obj_return_idents
+                                        .insert((owner, vn.to_string()), idents);
+                                }
+                            }
+                        }
+                    }
+                } else if kind == "return_statement" {
+                    let owner = ctx.current_caller();
+                    let mut idents = Vec::new();
+                    let mut rc = node.walk();
+                    for ch in node.named_children(&mut rc) {
+                        collect_ts_returned_idents(ch, ctx, 0, &mut idents);
+                    }
+                    for id in idents {
+                        if let Some(nested_ids) =
+                            ctx.local_obj_return_idents.get(&(owner.clone(), id.clone())).cloned()
+                        {
+                            for nid in nested_ids {
+                                ctx.returned_idents.insert((owner.clone(), nid));
+                            }
+                        }
+                        ctx.returned_idents.insert((owner.clone(), id));
+                    }
+                } else if kind == "call_expression" {
+                    if let Some(callee) = node.child_by_field_name("function") {
+                        let callee_txt = ctx.text(callee).trim();
+                        let desc_idx = match callee_txt {
+                            "Object.defineProperty" => Some(2usize),
+                            "Object.defineProperties" => Some(1usize),
+                            _ => None,
+                        };
+                        if let Some(idx) = desc_idx {
+                            if let Some(desc) = node
+                                .child_by_field_name("arguments")
+                                .and_then(|a| a.named_child(idx))
+                            {
+                                let mut idents = Vec::new();
+                                collect_ts_returned_idents(desc, ctx, 0, &mut idents);
+                                for id in idents {
+                                    for enclosing in &ctx.active_fn_stack {
+                                        ctx.returned_idents.insert((enclosing.clone(), id.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         Language::Python => {
             extract_py_type_ref(node, ctx);
@@ -1404,10 +1609,15 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
     // 6. Capture symbols and manage lexical scopes
     let mut pushed_scope = false;
     let mut pushed_fn = false;
+    let mut nested_span_idx: Option<usize> = None;
 
     if let Some((sym, enters_scope, is_callable)) = extract_symbol(node, ctx) {
         let qname = sym.qualified_name.clone();
         let name = sym.name.clone();
+        let is_nested_sym = sym.signature.starts_with("@nested ");
+        if is_nested_sym {
+            ctx.seen_nested_qnames.insert(qname.clone());
+        }
         // Fold consecutive/multiple bodyless TS overload signatures (`abstract resolve(...)` x5
         // or overloaded interface methods) into a single symbol spanning all overload lines.
         let folded_ts_overload = !is_callable
@@ -1425,7 +1635,19 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                 false
             };
         if !folded_ts_overload {
+            let sym_idx = ctx.symbols.len();
             ctx.symbols.push(sym);
+            if is_nested_sym {
+                nested_span_idx = Some(ctx.nested_spans.len());
+                ctx.nested_spans.push(NestedSpan {
+                    sym_idx,
+                    sym_end: sym_idx + 1,
+                    call_start: ctx.calls.len(),
+                    call_end: ctx.calls.len(),
+                    bind_start: ctx.local_bindings.len(),
+                    bind_end: ctx.local_bindings.len(),
+                });
+            }
         }
         if enters_scope {
             ctx.scope_stack.push(name);
@@ -1514,6 +1736,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
             || entered_ambient
             || entered_ts_type
             || entered_ts_decorated_class
+            || nested_span_idx.is_some()
         {
             stack.push(WalkEvent::Exit {
                 pushed_fn,
@@ -1523,6 +1746,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                 entered_ambient,
                 entered_ts_type,
                 entered_ts_decorated_class,
+                nested_span_idx,
             });
         }
 
@@ -1649,6 +1873,26 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
             };
             match kind {
                 "function_declaration" | "generator_function_declaration" => {
+                    if let Some((name, qname)) = ts_nested_fn_info(node, ctx) {
+                        if ctx.seen_nested_qnames.contains(&qname) {
+                            return None;
+                        }
+                        let mut sym = make_sym(
+                            name,
+                            SymbolKind::Function,
+                            start_line,
+                            end_line,
+                            false,
+                            Vec::new(),
+                            node,
+                            ctx,
+                        );
+                        sym.qualified_name = qname;
+                        sym.exported = false;
+                        sym.body_snippet.clear();
+                        sym.signature = format!("@nested {}", sym.signature);
+                        return Some((sym, false, true));
+                    }
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                     let anchor = if parent_is_export {
                         node.parent().unwrap_or(node)
@@ -1894,11 +2138,31 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     ))
                 }
                 "variable_declarator" => {
-                    // Capture top-level arrow functions (`export const foo = (...) => ...`)
-                    // and exported constants (`export const STATIC_CONTEXT = ...`)
+                    // Capture nested functions inside TS/TSX/JS functions/components (`@nested `)
                     if !ctx.active_fn_stack.is_empty() {
-                        return None;
+                        let (name, qname) = ts_nested_fn_info(node, ctx)?;
+                        if ctx.seen_nested_qnames.contains(&qname) {
+                            return None;
+                        }
+                        let mut sym = make_sym(
+                            name,
+                            SymbolKind::Function,
+                            start_line,
+                            end_line,
+                            false,
+                            Vec::new(),
+                            node,
+                            ctx,
+                        );
+                        sym.qualified_name = qname;
+                        sym.exported = false;
+                        sym.body_snippet.clear();
+                        sym.signature = format!("@nested {}", sym.signature);
+                        return Some((sym, false, true));
                     }
+                    // Capture top-level arrow functions (`export const foo = (...) => ...`),
+                    // `memo`/`forwardRef`/`observer`-wrapped components (R4b),
+                    // and exported constants (`export const STATIC_CONTEXT = ...`)
                     let val = node.child_by_field_name("value")?;
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                     if !is_ident(name) {
@@ -1921,6 +2185,22 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                             finalize_ts(make_sym(
                                 name,
                                 SymbolKind::Function,
+                                start_line,
+                                end_line,
+                                exported,
+                                Vec::new(),
+                                node,
+                                ctx,
+                            )),
+                            false,
+                            true,
+                        ));
+                    }
+                    if ts_is_component_wrapper_call(val, ctx, 0) {
+                        return Some((
+                            finalize_ts(make_sym(
+                                name,
+                                SymbolKind::Constant,
                                 start_line,
                                 end_line,
                                 exported,
@@ -2760,6 +3040,245 @@ fn ts_overload_group_start_line(
         break;
     }
     start
+}
+
+fn collect_ts_returned_idents(
+    node: Node,
+    ctx: &ExtractCtx,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth >= 6 {
+        return;
+    }
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier" => {
+            let name = ctx.text(node).trim();
+            if is_ident(name) {
+                out.push(name.to_string());
+            }
+        }
+        "parenthesized_expression"
+        | "as_expression"
+        | "satisfies_expression"
+        | "type_assertion"
+        | "non_null_expression" => {
+            if let Some(inner) = node.named_child(0) {
+                collect_ts_returned_idents(inner, ctx, depth + 1, out);
+            }
+        }
+        "object" | "array" => {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                collect_ts_returned_idents(ch, ctx, depth + 1, out);
+            }
+        }
+        "pair" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                collect_ts_returned_idents(val, ctx, depth + 1, out);
+            }
+        }
+        "ternary_expression" => {
+            if let Some(cons) = node.child_by_field_name("consequence") {
+                collect_ts_returned_idents(cons, ctx, depth + 1, out);
+            }
+            if let Some(alt) = node.child_by_field_name("alternative") {
+                collect_ts_returned_idents(alt, ctx, depth + 1, out);
+            }
+        }
+        "binary_expression" => {
+            if let Some(l) = node.child_by_field_name("left") {
+                collect_ts_returned_idents(l, ctx, depth + 1, out);
+            }
+            if let Some(r) = node.child_by_field_name("right") {
+                collect_ts_returned_idents(r, ctx, depth + 1, out);
+            }
+        }
+        "call_expression" => {
+            let Some(callee) = node.child_by_field_name("function") else {
+                return;
+            };
+            let callee_txt = ctx.text(callee).trim();
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return;
+            };
+            if matches!(callee_txt, "useMemo" | "React.useMemo") {
+                if let Some(first_arg) = args.named_child(0) {
+                    let cb = ts_unwrap_parens(first_arg);
+                    if matches!(cb.kind(), "arrow_function" | "function_expression") {
+                        if let Some(body) = cb.child_by_field_name("body") {
+                            if body.kind() == "statement_block" {
+                                let mut bc = body.walk();
+                                for stmt in body.named_children(&mut bc) {
+                                    if stmt.kind() == "return_statement" {
+                                        let mut rc = stmt.walk();
+                                        for rch in stmt.named_children(&mut rc) {
+                                            collect_ts_returned_idents(rch, ctx, depth + 1, out);
+                                        }
+                                    }
+                                }
+                            } else {
+                                collect_ts_returned_idents(body, ctx, depth + 1, out);
+                            }
+                        }
+                    }
+                }
+            } else if matches!(callee_txt, "Object.freeze" | "Object.seal" | "Object.assign") {
+                let mut ac = args.walk();
+                for arg in args.named_children(&mut ac) {
+                    collect_ts_returned_idents(arg, ctx, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ts_unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn ts_nested_fn_info<'a>(node: Node<'a>, ctx: &ExtractCtx<'a>) -> Option<(&'a str, String)> {
+    if !matches!(
+        ctx.language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript
+    ) || ctx.active_fn_stack.is_empty()
+        || ctx.file_is_test
+        || ctx.in_test_depth > 0
+    {
+        return None;
+    }
+    let owner = ctx.active_fn_stack.last()?;
+    match node.kind() {
+        "function_declaration" | "generator_function_declaration" => {
+            let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+            if !is_ident(name) {
+                return None;
+            }
+            Some((name, format!("{}::{}", owner, name)))
+        }
+        "variable_declarator" => {
+            let name_node = node.child_by_field_name("name")?;
+            if name_node.kind() != "identifier" {
+                return None;
+            }
+            let name = ctx.text(name_node).trim();
+            if !is_ident(name) {
+                return None;
+            }
+            let val = ts_unwrap_parens(node.child_by_field_name("value")?);
+            let is_fn_val = match val.kind() {
+                "arrow_function" | "function_expression" | "generator_function" => true,
+                "call_expression" => {
+                    let callee = val.child_by_field_name("function")?;
+                    let hook_name = match callee.kind() {
+                        "identifier" => Some(ctx.text(callee).trim()),
+                        "member_expression" => {
+                            let obj = callee.child_by_field_name("object").map(|n| ctx.text(n).trim())?;
+                            let prop = callee
+                                .child_by_field_name("property")
+                                .map(|n| ctx.text(n).trim())?;
+                            if obj == "React" {
+                                Some(prop)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    let allowed = hook_name
+                        .map(|h| {
+                            matches!(
+                                h,
+                                "useCallback"
+                                    | "useEvent"
+                                    | "useEffectEvent"
+                                    | "useEventCallback"
+                                    | "useMemoizedFn"
+                                    | "usePersistFn"
+                                    | "useStableCallback"
+                                    | "useLatestCallback"
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !allowed {
+                        false
+                    } else if let Some(args) = val.child_by_field_name("arguments") {
+                        args.named_child(0)
+                            .map(|a| {
+                                matches!(
+                                    ts_unwrap_parens(a).kind(),
+                                    "arrow_function" | "function_expression" | "generator_function"
+                                )
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if is_fn_val {
+                Some((name, format!("{}::{}", owner, name)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn ts_is_component_wrapper_call(val: Node, ctx: &ExtractCtx, depth: usize) -> bool {
+    if depth >= 2 {
+        return false;
+    }
+    let val = ts_unwrap_parens(val);
+    if val.kind() != "call_expression" {
+        return false;
+    }
+    let Some(callee) = val.child_by_field_name("function") else {
+        return false;
+    };
+    let wrapper_name = match callee.kind() {
+        "identifier" => Some(ctx.text(callee).trim()),
+        "member_expression" => {
+            let obj = callee
+                .child_by_field_name("object")
+                .map(|n| ctx.text(n).trim())
+                .unwrap_or("");
+            let prop = callee
+                .child_by_field_name("property")
+                .map(|n| ctx.text(n).trim())
+                .unwrap_or("");
+            if is_ident(obj) {
+                Some(prop)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if !matches!(wrapper_name, Some("memo" | "forwardRef" | "observer")) {
+        return false;
+    }
+    let Some(args) = val.child_by_field_name("arguments") else {
+        return false;
+    };
+    let Some(first_arg) = args.named_child(0) else {
+        return false;
+    };
+    let arg = ts_unwrap_parens(first_arg);
+    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+        true
+    } else {
+        ts_is_component_wrapper_call(arg, ctx, depth + 1)
+    }
 }
 
 fn ts_member_is_private(node: Node, name: &str, ctx: &ExtractCtx) -> bool {
@@ -3934,8 +4453,12 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
             }
         }
         // JS/TS: `const svc = new AuthService()`, `const svc: AuthService = ...`,
-        // or local object literal `const mock = { ping: () => 5 }`
+        // nested local functions (`@fn:<qname>`), or local object literal `const mock = { ping: () => 5 }`
         (Language::TypeScript | Language::Tsx | Language::JavaScript, "variable_declarator") => {
+            if let Some((fn_name, qname)) = ts_nested_fn_info(node, ctx) {
+                ctx.bind_local(fn_name, format!("@fn:{}", qname));
+                return;
+            }
             let var_name = match node.child_by_field_name("name") {
                 Some(n) if n.kind() == "identifier" => ctx.text(n),
                 _ => return,
@@ -4031,6 +4554,15 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
                 {
                     ctx.bind_local(var_name, "@local".to_string());
                 }
+            }
+        }
+        // JS/TS nested `function f() {}` declaration binding in enclosing scope
+        (
+            Language::TypeScript | Language::Tsx | Language::JavaScript,
+            "function_declaration" | "generator_function_declaration",
+        ) => {
+            if let Some((fn_name, qname)) = ts_nested_fn_info(node, ctx) {
+                ctx.bind_local(fn_name, format!("@fn:{}", qname));
             }
         }
         // TS/JS object literal re-assignment (`let mock; mock = { findAll: () => [] }`)
@@ -4496,7 +5028,7 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
                 if !callee.is_empty()
                     && callee != "require"
                     && callee != "require_relative"
-                    && !is_noise_call(callee)
+                    && !is_noise_call(ctx.language, callee)
                 {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
@@ -4516,7 +5048,7 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
                 .or_else(|| node.child_by_field_name("scope"))
                 .map(|n| clean_receiver(ctx.text(n).trim_start_matches('$')));
             if let Some(callee) = name {
-                if !callee.is_empty() && !is_noise_call(callee) {
+                if !callee.is_empty() && !is_noise_call(ctx.language, callee) {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: obj.filter(|s| !s.is_empty()),
@@ -4532,7 +5064,7 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
             let name = node.child_by_field_name("name").map(|n| ctx.text(n));
             let obj = node.child_by_field_name("object").map(|n| clean_receiver(ctx.text(n)));
             if let Some(callee) = name {
-                if !is_noise_call(callee) {
+                if !is_noise_call(ctx.language, callee) {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: obj.filter(|s| !s.is_empty()),
@@ -4564,7 +5096,7 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
                         let task_name = ctx.text(obj_node).trim();
                         if task_name.len() >= 2
                             && is_ident(task_name)
-                            && !is_noise_call(task_name)
+                            && !is_noise_call(ctx.language, task_name)
                         {
                             ctx.calls.push(ParsedCall {
                                 caller_qualified_name: ctx.current_caller(),
@@ -4583,7 +5115,7 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
                             let recv_mod = clean_receiver(ctx.text(mod_obj).trim());
                             if task_name.len() >= 2
                                 && is_ident(task_name)
-                                && !is_noise_call(task_name)
+                                && !is_noise_call(ctx.language, task_name)
                                 && !recv_mod.is_empty()
                             {
                                 ctx.calls.push(ParsedCall {
@@ -4615,7 +5147,7 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
                         let a_callee = arhs.split('<').next().unwrap_or(arhs).trim();
                         // Lowercase tail excludes enum variants (`Option::None`) and ALL_CAPS consts (`BAR_WIDTH`)
                         let is_fn_val = is_ident(a_callee)
-                            && !is_noise_call(a_callee)
+                            && !is_noise_call(ctx.language, a_callee)
                             && a_callee
                                 .chars()
                                 .next()
@@ -4705,7 +5237,7 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
 
     // Strip generic turbofish or type args from callee (`foo::<T>` / Go `foo[T]` -> `foo`)
     let callee = callee.split(['<', '[']).next().unwrap_or(callee).trim();
-    if callee.is_empty() || !is_ident(callee) || is_noise_call(callee) {
+    if callee.is_empty() || !is_ident(callee) || is_noise_call(ctx.language, callee) {
         return;
     }
     if matches!(
@@ -4731,7 +5263,7 @@ fn extract_call(node: Node, ctx: &mut ExtractCtx) {
                         .text(child)
                         .trim_matches(|c| c == '"' || c == '\'' || c == '`')
                         .trim();
-                    if is_ident(cmd) && !is_noise_call(cmd) {
+                    if is_ident(cmd) && !is_noise_call(ctx.language, cmd) {
                         ctx.calls.push(ParsedCall {
                             caller_qualified_name: ctx.current_caller(),
                             receiver: None,
@@ -4824,7 +5356,7 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
             if let Some(call_idx) = next_call_idx {
                 let ntt = children[call_idx];
                 let callee = ctx.text(ch).trim();
-                if is_ident(callee) && !is_noise_call(callee) && !is_rust_keyword(callee) {
+                if is_ident(callee) && !is_noise_call(ctx.language, callee) && !is_rust_keyword(callee) {
                     // Look backward for `Receiver ::` or `receiver .`
                     let receiver = if i >= 2 {
                         let sep = ctx.text(children[i - 1]).trim();
@@ -5235,7 +5767,7 @@ fn extract_ts_property_read(node: Node, ctx: &mut ExtractCtx) {
         return;
     };
     let attr = ctx.text(prop_node).trim();
-    if attr.len() < 2 || !is_ident(attr) || is_noise_call(attr) {
+    if attr.len() < 2 || !is_ident(attr) || is_noise_call(ctx.language, attr) {
         return;
     }
     // Skip UpperCamelCase class/namespace accesses (`ns.MyClass`) and ALL_CAPS constants
@@ -5299,7 +5831,7 @@ fn extract_ts_destructured_property_reads(node: Node, ctx: &mut ExtractCtx) {
         if let Some(attr) = prop_name {
             if attr.len() >= 2
                 && is_ident(attr)
-                && !is_noise_call(attr)
+                && !is_noise_call(ctx.language, attr)
                 && !attr
                     .chars()
                     .next()
@@ -5384,7 +5916,7 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                 } else {
                     clean_receiver(obj_raw)
                 };
-                if prop.len() >= 2 && is_ident(prop) && !obj.is_empty() && !is_noise_call(prop) {
+                if prop.len() >= 2 && is_ident(prop) && !obj.is_empty() && !is_noise_call(ctx.language, prop) {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: Some(format!("@val:{}", obj)),
@@ -5615,7 +6147,7 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                 } else {
                     clean_receiver(obj_raw)
                 };
-                if attr.len() >= 2 && is_ident(attr) && !obj.is_empty() && !is_noise_call(attr) {
+                if attr.len() >= 2 && is_ident(attr) && !obj.is_empty() && !is_noise_call(ctx.language, attr) {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: Some(format!("@val:{}", obj)),
@@ -6014,7 +6546,7 @@ fn extract_py_property_read(node: Node, ctx: &mut ExtractCtx) {
         return;
     };
     let attr = ctx.text(attr_node).trim();
-    if attr.len() < 2 || !is_ident(attr) || attr.starts_with("__") || is_noise_call(attr) {
+    if attr.len() < 2 || !is_ident(attr) || attr.starts_with("__") || is_noise_call(ctx.language, attr) {
         return;
     }
     // Skip ALL_CAPS constants and UpperCamelCase class accesses (`httpx.Client`)
@@ -6249,6 +6781,10 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         local_reexports: std::collections::HashSet::new(),
         ts_value_idents: std::collections::HashSet::new(),
         ts_decorated_param_types: std::collections::HashSet::new(),
+        seen_nested_qnames: std::collections::HashSet::new(),
+        nested_spans: Vec::new(),
+        returned_idents: std::collections::HashSet::new(),
+        local_obj_return_idents: std::collections::HashMap::new(),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);
 
@@ -6470,7 +7006,10 @@ fn is_ident(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
-fn is_noise_call(name: &str) -> bool {
+fn is_noise_call(lang: Language, name: &str) -> bool {
+    if name == "to_string" {
+        return lang == Language::Rust;
+    }
     matches!(
         name,
         "len"
@@ -6481,7 +7020,6 @@ fn is_noise_call(name: &str) -> bool {
             | "forEach"
             | "reduce"
             | "toString"
-            | "to_string"
             | "clone"
             | "unwrap"
             | "expect"

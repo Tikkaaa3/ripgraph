@@ -5,6 +5,15 @@ use crate::model::{
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 
+#[inline]
+fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
+    src.file_id == ancestor.file_id
+        && crate::model::is_nested_sig(&src.signature)
+        && src.qualified_name.len() > ancestor.qualified_name.len() + 2
+        && src.qualified_name.starts_with(&ancestor.qualified_name)
+        && src.qualified_name.as_bytes()[ancestor.qualified_name.len()..].starts_with(b"::")
+}
+
 const STOP_WORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "this", "that", "into", "onto", "over", "under", "about",
     "what", "where", "when", "which", "how", "why", "who", "can", "should", "would", "could",
@@ -1635,6 +1644,9 @@ impl CodeGraph {
             } else if s.signature.starts_with("@setter ") {
                 rank -= 4;
             }
+            if crate::model::is_nested_sig(&s.signature) {
+                rank -= 12;
+            }
             if s.kind == SymbolKind::TypeAlias {
                 rank -= 8;
             }
@@ -1716,6 +1728,8 @@ impl CodeGraph {
                 .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
                 .then_with(|| a.4.file_path.cmp(&b.4.file_path))
+                .then_with(|| a.4.start_line.cmp(&b.4.start_line))
+                .then_with(|| a.4.id.cmp(&b.4.id))
         });
 
         scored.into_iter().map(|(_, _, _, _, s)| s.clone()).collect()
@@ -1855,6 +1869,14 @@ impl CodeGraph {
         let mut tests: Vec<Symbol> = Vec::new();
         let mut test_ids: HashSet<i64> = HashSet::new();
 
+        let is_self_or_nested_desc = |src_sid: Option<i64>| -> bool {
+            src_sid == Some(target.id)
+                || src_sid
+                    .and_then(|id| self.symbols.get(&id))
+                    .map(|s| is_nested_descendant_of(s, &target))
+                    .unwrap_or(false)
+        };
+
         // Precompute files that already have a direct call/reference/inheritance edge to `target`
         // so import/re-export lines never inflate caller lists alongside real calls!
         let direct_usage_fids: HashSet<i64> = self
@@ -1865,7 +1887,7 @@ impl CodeGraph {
                     .iter()
                     .filter_map(|&eidx| {
                         let e = &self.edges[eidx];
-                        if e.src_symbol_id != Some(target.id)
+                        if !is_self_or_nested_desc(e.src_symbol_id)
                             && matches!(
                                 e.kind,
                                 EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
@@ -1884,7 +1906,7 @@ impl CodeGraph {
         if let Some(eidxs) = self.sym_in.get(&target.id) {
             for &eidx in eidxs {
                 let e = &self.edges[eidx];
-                if e.src_symbol_id == Some(target.id) {
+                if is_self_or_nested_desc(e.src_symbol_id) {
                     continue;
                 }
                 let src_file = match self.files.get(&e.src_file_id) {
@@ -2188,8 +2210,28 @@ impl CodeGraph {
         };
 
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
+        let target_is_nested = target.signature.starts_with("@nested ");
+        let target_nested_owner = if target_is_nested {
+            target.qualified_name.rsplit_once("::").map(|(o, _)| o)
+        } else {
+            None
+        };
         if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
             for (fid, caller_qname, recv, line) in raw_list {
+                if target_is_nested {
+                    if *fid != target.file_id {
+                        continue;
+                    }
+                    if let Some(owner_q) = target_nested_owner {
+                        let in_owner_subtree = caller_qname == owner_q
+                            || (caller_qname.len() > owner_q.len() + 2
+                                && caller_qname.starts_with(owner_q)
+                                && caller_qname.as_bytes()[owner_q.len()..].starts_with(b"::"));
+                        if !in_owner_subtree {
+                            continue;
+                        }
+                    }
+                }
                 if recv.as_deref() == Some("@type")
                     || recv.as_deref() == Some("@val")
                     || recv.as_deref() == Some("@py_task")
@@ -2574,7 +2616,10 @@ impl CodeGraph {
                         let Some(h2_sid) = e.src_symbol_id else {
                             return false;
                         };
-                        if h2_sid == target.id || hop1_sym_ids.contains(&h2_sid) {
+                        if h2_sid == target.id
+                            || hop1_sym_ids.contains(&h2_sid)
+                            || is_self_or_nested_desc(Some(h2_sid))
+                        {
                             return false;
                         }
                         let Some(h2_sym) = self.symbols.get(&h2_sid) else {
@@ -2675,6 +2720,7 @@ impl CodeGraph {
                         if h3_sid == target.id
                             || hop1_sym_ids.contains(&h3_sid)
                             || hop2_sym_ids.contains(&h3_sid)
+                            || is_self_or_nested_desc(Some(h3_sid))
                         {
                             return false;
                         }
@@ -3441,6 +3487,28 @@ impl CodeGraph {
             .cloned()
     }
 
+    /// Map a `(rel_path, line)` to its narrowest non-`@nested` enclosing AST symbol (used by `diff`
+    /// so editing several handlers inside one React component collapses to the component).
+    pub fn enclosing_non_nested_symbol_at(&self, rel_path: &str, line: usize) -> Option<Symbol> {
+        let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+        let fid = self
+            .files
+            .values()
+            .find(|f| f.path.to_ascii_lowercase() == norm)
+            .map(|f| f.id)?;
+        let syms = self.symbols_by_file.get(&fid)?;
+        syms.iter()
+            .filter_map(|sid| self.symbols.get(sid))
+            .filter(|s| {
+                !crate::model::is_nested_sig(&s.signature)
+                    && s.start_line <= line
+                    && line <= s.end_line
+            })
+            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+            .cloned()
+            .or_else(|| self.enclosing_symbol_at(rel_path, line))
+    }
+
     /// Detect circular dependencies among non-test code files using Tarjan's SCC algorithm (<5ms).
     pub fn find_file_cycles(&self) -> Vec<Vec<String>> {
         self.find_file_cycles_with_options(false)
@@ -4022,7 +4090,12 @@ impl CodeGraph {
         if let Some(in_edges) = self.sym_in.get(&s.id) {
             for &eidx in in_edges {
                 let e = &self.edges[eidx];
-                if e.src_symbol_id == Some(s.id) {
+                if e.src_symbol_id == Some(s.id)
+                    || e.src_symbol_id
+                        .and_then(|id| self.symbols.get(&id))
+                        .map(|src| is_nested_descendant_of(src, s))
+                        .unwrap_or(false)
+                {
                     continue;
                 }
                 let is_reexport_edge = e.kind == EdgeKind::Imports
@@ -4330,10 +4403,14 @@ impl CodeGraph {
             // Skip Python `if TYPE_CHECKING:` stubs, TypeScript ambient `declare` / `.d.ts` declarations,
             // computed runtime method names (`[self.staticMethodKey]`, `[Symbol.iterator]`),
             // throwaway `_` names (`type _ = Assert<...>`), and interface method signatures.
-            if s.signature.starts_with("@type_checking ")
+            if crate::model::is_nested_sig(&s.signature)
+                || s.signature.starts_with("@type_checking ")
                 || s.signature.contains("@registered ")
                 || s.signature.starts_with("declare ")
                 || s.signature.starts_with("export declare ")
+                || (s.kind == SymbolKind::Method
+                    && (s.signature.starts_with("override ")
+                        || s.signature.contains(" override ")))
                 || s.file_path.ends_with(".d.ts")
                 || s.name == "_"
                 || (s.name.starts_with('[') && s.name.ends_with(']'))
@@ -4558,6 +4635,9 @@ impl CodeGraph {
 
         let mut items = Vec::new();
         for s in self.symbols.values() {
+            if name_l.is_none() && crate::model::is_nested_sig(&s.signature) {
+                continue;
+            }
             if let Some(kf) = filter.kind {
                 if s.kind != kf {
                     continue;

@@ -246,6 +246,77 @@ pub fn git_head(repo_root: &Path) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Returns true if a normalized repo-relative path is a workspace/resolver config file
+/// whose modification invalidates cross-file path alias / package resolution.
+pub fn is_config_file_path(norm: &str) -> bool {
+    let fname = norm.rsplit('/').next().unwrap_or(norm);
+    matches!(
+        fname,
+        "tsconfig.json"
+            | "jsconfig.json"
+            | "package.json"
+            | "pyproject.toml"
+            | "setup.cfg"
+            | "Cargo.toml"
+            | "go.mod"
+    ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
+}
+
+/// Return `(changed_supported_files, any_config_changed)` between two git commits using
+/// `git diff --name-only <old_head> <new_head>`. Returns `None` if git fails (e.g. pruned SHA).
+pub fn changed_files_between_commits(
+    repo_root: &Path,
+    old_head: &str,
+    new_head: &str,
+) -> Option<(Vec<String>, bool)> {
+    if old_head.is_empty()
+        || new_head.is_empty()
+        || old_head.starts_with('-')
+        || new_head.starts_with('-')
+        || !repo_root.join(".git").exists()
+    {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("diff")
+        .arg("--name-only")
+        .arg(old_head)
+        .arg(new_head)
+        .arg("--")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut changed = Vec::new();
+    let mut any_config_changed = false;
+    for line in stdout.lines() {
+        let norm = line.trim().trim_matches('"').replace('\\', "/");
+        if norm.is_empty()
+            || norm.starts_with(".ripgraph/")
+            || norm.split('/').any(|seg| SKIP_DIRS.contains(&seg))
+        {
+            continue;
+        }
+        if is_config_file_path(&norm) {
+            any_config_changed = true;
+        }
+        let ext = Path::new(&norm)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if Language::from_extension(ext) != Language::Unknown {
+            changed.push(norm);
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    Some((changed, any_config_changed))
+}
+
 /// Fast working-tree dirty check via `git status --porcelain -uall` (~25ms even on 3,000+ file repos).
 /// Returns `Some((dirty_supported_files, any_config_dirty))`, or `None` if not a git repo.
 pub fn dirty_working_tree_status(repo_root: &Path) -> Option<(Vec<String>, bool)> {
@@ -284,18 +355,7 @@ pub fn dirty_working_tree_status(repo_root: &Path) -> Option<(Vec<String>, bool)
             {
                 continue;
             }
-            let fname = norm.rsplit('/').next().unwrap_or(&norm);
-            if matches!(
-                fname,
-                "tsconfig.json"
-                    | "jsconfig.json"
-                    | "package.json"
-                    | "pyproject.toml"
-                    | "setup.cfg"
-                    | "Cargo.toml"
-                    | "go.mod"
-            ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
-            {
+            if is_config_file_path(&norm) {
                 any_config_dirty = true;
             }
             let ext = Path::new(&norm)

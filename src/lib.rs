@@ -55,8 +55,8 @@ fn dirty_files_fingerprint(repo_root: &Path, dirty: &[String]) -> String {
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0u128);
                 hasher.update(&mt.to_le_bytes());
             }
             Err(_) => {
@@ -244,51 +244,71 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         .cloned()
         .collect();
 
-    // Process parsing + FTS tokenization in parallel batches of 512 files so peak RAM stays
-    // bounded even on 20k+ file monorepos, and the SQLite writer thread does zero tokenization.
-    // On bulk empty/`--force` ingestion, defer secondary table indexes until after all inserts.
-    let defer_indexes = (force || existing.is_empty()) && to_parse.len() >= 500;
+    // Stream parsing + FTS tokenization across all CPU cores into ONE bulk SQLite transaction
+    // via a bounded `sync_channel(512)` so parsing and DB writes overlap continuously while
+    // keeping peak RAM strictly bounded. On fresh/`--force` bulk builds, defer secondary indexes
+    // and use `PRAGMA synchronous = OFF` until commit (restoring `NORMAL` immediately after).
+    let is_bulk_empty = force || existing.is_empty();
+    let defer_indexes = is_bulk_empty && to_parse.len() >= 500;
     if defer_indexes {
+        store.set_bulk_mode(true)?;
         store.drop_ingest_indexes()?;
     }
-    let mut files_parsed = 0usize;
-    for chunk in to_parse.chunks(512) {
-        let prepared: Vec<store::PreparedParsedFile> = chunk
-            .par_iter()
-            .filter_map(|(abs, rel)| {
-                parser::parse_file(repo_root, abs, rel)
-                    .ok()
-                    .flatten()
-                    .map(store::prepare_parsed_file)
-            })
-            .collect();
-        files_parsed += prepared.len();
-        if !prepared.is_empty() {
-            store.upsert_prepared_files(&prepared)?;
-        }
-    }
-    if defer_indexes {
-        store.create_ingest_indexes()?;
-    }
 
-    let cfg_fp = resolver::config_fingerprint(repo_root);
-    let config_changed = store.get_meta("config_fingerprint")?.as_deref() != Some(cfg_fp.as_str());
-    let need_edges = force
-        || files_parsed > 0
-        || files_removed > 0
-        || config_changed
-        || store.edge_count()? == 0;
-    let mut cochange_count = 0usize;
-    if need_edges {
-        let cochanges = git::extract_git_cochanges(repo_root, max_commits);
-        cochange_count = cochanges.len();
-        let edges = resolver::resolve_all_edges(repo_root, &store, &cochanges)?;
-        store.replace_edges(&edges)?;
-        store.set_meta("cochange_pairs", &cochange_count.to_string())?;
-        store.set_meta("config_fingerprint", &cfg_fp)?;
-    } else if let Some(v) = store.get_meta("cochange_pairs")? {
-        cochange_count = v.parse().unwrap_or(0);
+    let precompute_cochanges = force || !to_parse.is_empty() || files_removed > 0;
+    let bulk_res: Result<(usize, usize)> = (|| {
+        let (files_parsed, precomputed_cochanges) = if !to_parse.is_empty() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<store::PreparedParsedFile>(512);
+            std::thread::scope(|s| -> Result<(usize, Option<Vec<(String, String, f64)>>)> {
+                let cochange_handle = if precompute_cochanges {
+                    Some(s.spawn(move || git::extract_git_cochanges(repo_root, max_commits)))
+                } else {
+                    None
+                };
+                s.spawn(move || {
+                    to_parse.par_iter().for_each_with(tx, |tx, (abs, rel)| {
+                        if let Ok(Some(pf)) = parser::parse_file(repo_root, abs, rel) {
+                            let prep = store::prepare_parsed_file(pf);
+                            let _ = tx.send(prep);
+                        }
+                    });
+                });
+                let parsed_n = store.upsert_prepared_stream(is_bulk_empty, rx.iter())?;
+                let cochanges = cochange_handle.and_then(|h| h.join().ok());
+                Ok((parsed_n, cochanges))
+            })?
+        } else {
+            (0, None)
+        };
+        if defer_indexes {
+            store.create_ingest_indexes()?;
+        }
+
+        let cfg_fp = resolver::config_fingerprint(repo_root);
+        let config_changed =
+            store.get_meta("config_fingerprint")?.as_deref() != Some(cfg_fp.as_str());
+        let need_edges = force
+            || files_parsed > 0
+            || files_removed > 0
+            || config_changed
+            || store.edge_count()? == 0;
+        let mut cochange_count = 0usize;
+        if need_edges {
+            let cochanges = precomputed_cochanges
+                .unwrap_or_else(|| git::extract_git_cochanges(repo_root, max_commits));
+            cochange_count = cochanges.len();
+            resolver::resolve_and_store_all_edges(repo_root, &mut store, &cochanges)?;
+            store.set_meta("cochange_pairs", &cochange_count.to_string())?;
+            store.set_meta("config_fingerprint", &cfg_fp)?;
+        } else if let Some(v) = store.get_meta("cochange_pairs")? {
+            cochange_count = v.parse().unwrap_or(0);
+        }
+        Ok((files_parsed, cochange_count))
+    })();
+    if defer_indexes {
+        let _ = store.set_bulk_mode(false);
     }
+    let (files_parsed, cochange_count) = bulk_res?;
 
     if let Some(head) = git::git_head(repo_root) {
         let _ = store.set_meta("git_head", &head);
@@ -312,6 +332,14 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
 
 /// Fast incremental sync for specific modified file paths (or all dirty files if `paths` is empty).
 pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
+    sync_files_impl(repo_root, paths, false)
+}
+
+fn sync_files_impl(
+    repo_root: &Path,
+    paths: &[String],
+    known_cfg_unchanged: bool,
+) -> Result<IndexStats> {
     if paths.is_empty() {
         let t0 = Instant::now();
         let db_path = store::resolve_db_path(repo_root);
@@ -358,8 +386,45 @@ pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
                                     let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
                                     if !sync_targets.is_empty() {
                                         drop(store);
-                                        return sync_files(repo_root, &sync_targets);
+                                        return sync_files_impl(repo_root, &sync_targets, true);
                                     }
+                                }
+                            }
+                        } else if let (
+                            Some((commit_changed, any_commit_cfg)),
+                            Some((dirty, any_config_dirty)),
+                        ) = (
+                            git::changed_files_between_commits(repo_root, &stored_head, &cur_head),
+                            git::dirty_working_tree_status(repo_root),
+                        ) {
+                            if !any_commit_cfg && !any_config_dirty {
+                                let prev_dirty = load_prev_dirty_files(&store);
+                                let mut sync_targets = union_dirty_paths(&dirty, &prev_dirty);
+                                sync_targets.extend(commit_changed);
+                                sync_targets.sort();
+                                sync_targets.dedup();
+                                if sync_targets.is_empty() {
+                                    let _ = store.set_meta("git_head", &cur_head);
+                                    save_dirty_tree_state(&store, repo_root, &dirty);
+                                    let cochange_pairs = store
+                                        .get_meta("cochange_pairs")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or(0);
+                                    return Ok(IndexStats {
+                                        files_total,
+                                        files_parsed: 0,
+                                        files_removed: 0,
+                                        symbols_total,
+                                        edges_total,
+                                        cochange_pairs,
+                                        elapsed_ms: t0.elapsed().as_millis(),
+                                    });
+                                }
+                                if sync_targets.len() <= 100 {
+                                    drop(store);
+                                    return sync_files_impl(repo_root, &sync_targets, true);
                                 }
                             }
                         }
@@ -374,8 +439,25 @@ pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
     let mut store = GraphStore::open(repo_root)?;
     let existing = store.existing_file_hashes()?;
 
+    let is_barrel_rel = |rel: &str| -> bool {
+        rel == "__init__.py"
+            || rel.ends_with("/__init__.py")
+            || rel.ends_with("/index.ts")
+            || rel.ends_with("/index.tsx")
+            || rel.ends_with("/index.js")
+            || rel.ends_with("/index.jsx")
+            || rel.ends_with("/mod.rs")
+            || rel.ends_with("/lib.rs")
+            || rel == "src/lib.rs"
+    };
+
     let mut parsed_vec = Vec::new();
-    let mut removed = 0usize;
+    let mut deleted_rels: Vec<(i64, String)> = Vec::new();
+    let mut existing_touched_fids: Vec<i64> = Vec::new();
+    let mut existing_barrel_fids: Vec<i64> = Vec::new();
+    let mut new_file_stems: Vec<String> = Vec::new();
+    let mut touched_go_dirs: HashSet<String> = HashSet::new();
+    let mut any_path_is_cfg = false;
 
     for raw in paths {
         let candidate = Path::new(raw);
@@ -389,43 +471,195 @@ pub fn sync_files(repo_root: &Path, paths: &[String]) -> Result<IndexStats> {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| raw.replace('\\', "/"));
 
+        if git::is_config_file_path(&rel) {
+            any_path_is_cfg = true;
+        }
+        if rel.ends_with(".go") {
+            let d = rel.rsplit_once('/').map(|(x, _)| x).unwrap_or("");
+            touched_go_dirs.insert(d.to_string());
+        }
+
         if !abs.exists() {
-            if existing.contains_key(&rel) {
-                let mut keep: HashSet<String> = existing.keys().cloned().collect();
-                keep.remove(&rel);
-                removed += store.remove_missing_files(&keep)?;
+            if let Some(&(old_id, _, _)) = existing.get(&rel) {
+                deleted_rels.push((old_id, rel.clone()));
+                existing_touched_fids.push(old_id);
+                if is_barrel_rel(&rel) {
+                    existing_barrel_fids.push(old_id);
+                }
             }
             continue;
         }
 
         if let Some(pf) = parser::parse_file(repo_root, &abs, &rel)? {
-            let changed = existing
-                .get(&rel)
-                .map(|(_, old_hash, _)| *old_hash != pf.hash)
-                .unwrap_or(true);
-            if changed {
-                parsed_vec.push(pf);
+            match existing.get(&rel) {
+                Some(&(old_id, ref old_hash, _)) => {
+                    if *old_hash != pf.hash {
+                        existing_touched_fids.push(old_id);
+                        if is_barrel_rel(&rel) {
+                            existing_barrel_fids.push(old_id);
+                        }
+                        parsed_vec.push(pf);
+                    }
+                }
+                None => {
+                    if let Some(stem) = Path::new(&rel).file_stem().and_then(|s| s.to_str()) {
+                        if !stem.is_empty() {
+                            new_file_stems.push(stem.to_string());
+                        }
+                    }
+                    parsed_vec.push(pf);
+                }
             }
         }
     }
 
     let files_parsed = parsed_vec.len();
+    let total_changed = files_parsed + deleted_rels.len();
+    let can_try_scoped = !existing.is_empty()
+        && total_changed > 0
+        && total_changed <= 100
+        && !any_path_is_cfg
+        && store.edge_count()? > 0;
+
+    // Snapshot pre-edit symbol fingerprints & incoming file edges BEFORE mutating SQLite
+    let (old_sym_fps, old_importers) = if can_try_scoped && !existing_touched_fids.is_empty() {
+        (
+            store.symbol_fingerprints_for_files(&existing_touched_fids)?,
+            store.file_ids_pointing_to(&existing_touched_fids, &existing_barrel_fids)?,
+        )
+    } else {
+        (HashSet::new(), Vec::new())
+    };
+
+    let removed = if !deleted_rels.is_empty() {
+        let del_set: HashSet<&str> = deleted_rels.iter().map(|(_, r)| r.as_str()).collect();
+        let keep: HashSet<String> = existing
+            .keys()
+            .filter(|k| !del_set.contains(k.as_str()))
+            .cloned()
+            .collect();
+        store.remove_missing_files(&keep)?
+    } else {
+        0
+    };
+
     if !parsed_vec.is_empty() {
         store.upsert_parsed_files(&parsed_vec)?;
     }
 
-    let cfg_fp = resolver::config_fingerprint(repo_root);
-    let config_changed = store.get_meta("config_fingerprint")?.as_deref() != Some(cfg_fp.as_str());
-    let mut cochange_count = 0usize;
+    // Fast config check: if HEAD is unchanged and `git status` reports zero dirty config files
+    // and none of `paths` is a config file, skip walking the entire repo tree for `config_fingerprint`!
+    let cur_head = git::git_head(repo_root);
+    let stored_head = store.get_meta("git_head").ok().flatten();
+    let head_unchanged = cur_head.is_some() && cur_head == stored_head;
+    let dirty_status = git::dirty_working_tree_status(repo_root);
+    let stored_cfg_fp = store.get_meta("config_fingerprint")?;
+    let (config_changed, fresh_cfg_fp) = if !any_path_is_cfg
+        && stored_cfg_fp.is_some()
+        && (known_cfg_unchanged
+            || (head_unchanged
+                && dirty_status
+                    .as_ref()
+                    .map(|(_, any_cfg)| !*any_cfg)
+                    .unwrap_or(false)))
+    {
+        (false, None)
+    } else {
+        let fp = resolver::config_fingerprint(repo_root);
+        let ch = stored_cfg_fp.as_deref() != Some(fp.as_str());
+        (ch, Some(fp))
+    };
+
+    let mut cochange_count: usize = store
+        .get_meta("cochange_pairs")?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
     if files_parsed > 0 || removed > 0 || config_changed {
-        let cochanges = git::extract_git_cochanges(repo_root, 300);
-        cochange_count = cochanges.len();
-        let edges = resolver::resolve_all_edges(repo_root, &store, &cochanges)?;
-        store.replace_edges(&edges)?;
-        store.set_meta("config_fingerprint", &cfg_fp)?;
+        let mut did_scoped = false;
+        if can_try_scoped && !config_changed {
+            let deleted_fid_set: HashSet<i64> =
+                deleted_rels.iter().map(|(id, _)| *id).collect();
+            let parsed_paths: Vec<&str> =
+                parsed_vec.iter().map(|pf| pf.rel_path.as_str()).collect();
+            let new_fids = store.file_ids_for_paths(&parsed_paths)?;
+            let new_sym_fps = store.symbol_fingerprints_for_files(&new_fids)?;
+
+            let mut delta_names: Vec<String> = old_sym_fps
+                .symmetric_difference(&new_sym_fps)
+                .map(|(name, _, _, _)| name.clone())
+                .collect();
+            delta_names.sort();
+            delta_names.dedup();
+
+            let mut affected_set: HashSet<i64> = HashSet::new();
+            affected_set.extend(new_fids.iter().copied());
+            affected_set.extend(old_importers.iter().copied());
+            if !delta_names.is_empty() {
+                for fid in store.file_ids_referencing_names(&delta_names)? {
+                    affected_set.insert(fid);
+                }
+            }
+            if !new_file_stems.is_empty() {
+                for fid in store.file_ids_with_imports_matching_stems(&new_file_stems)? {
+                    affected_set.insert(fid);
+                }
+            }
+            if !touched_go_dirs.is_empty() {
+                for fid in store.go_file_ids_in_dirs(&touched_go_dirs)? {
+                    affected_set.insert(fid);
+                }
+            }
+            affected_set.retain(|fid| !deleted_fid_set.contains(fid));
+            if timings_enabled() {
+                eprintln!(
+                    "[ripgraph timings] cmd=sync scoped={} affected_files={} changed_files={} delta_names={}",
+                    !affected_set.is_empty() && affected_set.len() <= 1500,
+                    affected_set.len(),
+                    new_fids.len(),
+                    delta_names.len(),
+                );
+            }
+
+            if !affected_set.is_empty() && affected_set.len() <= 1500 {
+                let mut affected_vec: Vec<i64> = affected_set.into_iter().collect();
+                affected_vec.sort_unstable();
+                resolver::resolve_and_store_scoped_edges(repo_root, &mut store, &affected_vec)?;
+                if !head_unchanged {
+                    let cochanges = git::extract_git_cochanges(repo_root, 300);
+                    cochange_count = cochanges.len();
+                    let co_edges = resolver::build_cochange_edges(&store, &cochanges)?;
+                    store.replace_cochange_edges(&co_edges)?;
+                    store.set_meta("cochange_pairs", &cochange_count.to_string())?;
+                    if let Some(ref h) = cur_head {
+                        let _ = store.set_meta("git_head", h);
+                    }
+                }
+                did_scoped = true;
+            }
+        }
+
+        if !did_scoped {
+            let cochanges = git::extract_git_cochanges(repo_root, 300);
+            cochange_count = cochanges.len();
+            resolver::resolve_and_store_all_edges(repo_root, &mut store, &cochanges)?;
+            store.set_meta("cochange_pairs", &cochange_count.to_string())?;
+            if let Some(ref fp) = fresh_cfg_fp {
+                store.set_meta("config_fingerprint", fp)?;
+            }
+            if let Some(ref h) = cur_head {
+                let _ = store.set_meta("git_head", h);
+            }
+        } else if let Some(ref fp) = fresh_cfg_fp {
+            store.set_meta("config_fingerprint", fp)?;
+        }
+    } else if !head_unchanged {
+        if let Some(ref h) = cur_head {
+            let _ = store.set_meta("git_head", h);
+        }
     }
 
-    if let Some((dirty, _)) = git::dirty_working_tree_status(repo_root) {
+    if let Some((dirty, _)) = dirty_status {
         save_dirty_tree_state(&store, repo_root, &dirty);
     }
 
@@ -483,9 +717,33 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                             let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
                             if !sync_targets.is_empty() {
                                 drop(store);
-                                let _ = sync_files(repo_root, &sync_targets)?;
+                                let _ = sync_files_impl(repo_root, &sync_targets, true)?;
                                 return GraphStore::open(repo_root);
                             }
+                        }
+                    }
+                } else if let (
+                    Some((commit_changed, any_commit_cfg)),
+                    Some((dirty, any_config_dirty)),
+                ) = (
+                    git::changed_files_between_commits(repo_root, &stored_head, &cur_head),
+                    git::dirty_working_tree_status(repo_root),
+                ) {
+                    if !any_commit_cfg && !any_config_dirty {
+                        let prev_dirty = load_prev_dirty_files(&store);
+                        let mut sync_targets = union_dirty_paths(&dirty, &prev_dirty);
+                        sync_targets.extend(commit_changed);
+                        sync_targets.sort();
+                        sync_targets.dedup();
+                        if sync_targets.is_empty() {
+                            let _ = store.set_meta("git_head", &cur_head);
+                            save_dirty_tree_state(&store, repo_root, &dirty);
+                            return Ok(store);
+                        }
+                        if sync_targets.len() <= 100 {
+                            drop(store);
+                            let _ = sync_files_impl(repo_root, &sync_targets, true)?;
+                            return GraphStore::open(repo_root);
                         }
                     }
                 }
@@ -960,7 +1218,23 @@ pub fn run_multi_impact_with_options(
 
     let mut chunks = Vec::new();
     let mut seen_target_ids: HashSet<i64> = HashSet::new();
-    let mut load_ms = 0u128;
+    let t_fc = Instant::now();
+    let file_cache: Option<HashMap<i64, model::FileRecord>> = if symbol_queries.len() > 1 {
+        Some(
+            store
+                .all_files()?
+                .into_iter()
+                .map(|f| (f.id, f))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let mut load_ms = if file_cache.is_some() {
+        t_fc.elapsed().as_millis()
+    } else {
+        0u128
+    };
     let mut query_ms = 0u128;
     let mut pack_ms = 0u128;
     let mut sub_files_sum = 0usize;
@@ -969,7 +1243,7 @@ pub fn run_multi_impact_with_options(
 
     for q in symbol_queries {
         let t_load = Instant::now();
-        let graph = store.load_impact_subgraph(q, depth, direction)?;
+        let graph = store.load_impact_subgraph_cached(q, depth, direction, file_cache.as_ref())?;
         load_ms += t_load.elapsed().as_millis();
         sub_files_sum += graph.files.len();
         sub_syms_sum += graph.symbols.len();
@@ -1095,7 +1369,23 @@ pub fn run_impact_stream<W: std::io::Write>(
     let sync_ms = t_sync.elapsed().as_millis();
 
     let eff_budget = budget_per_sym.max(500);
-    let mut load_ms = 0u128;
+    let t_fc = Instant::now();
+    let file_cache: Option<HashMap<i64, model::FileRecord>> = if symbol_queries.len() > 1 {
+        Some(
+            store
+                .all_files()?
+                .into_iter()
+                .map(|f| (f.id, f))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let mut load_ms = if file_cache.is_some() {
+        t_fc.elapsed().as_millis()
+    } else {
+        0u128
+    };
     let mut query_ms = 0u128;
     let mut pack_ms = 0u128;
     let mut ok_count = 0usize;
@@ -1103,7 +1393,7 @@ pub fn run_impact_stream<W: std::io::Write>(
 
     for q in symbol_queries {
         let t_load = Instant::now();
-        let graph = store.load_impact_subgraph(q, depth, direction)?;
+        let graph = store.load_impact_subgraph_cached(q, depth, direction, file_cache.as_ref())?;
         load_ms += t_load.elapsed().as_millis();
 
         let t_q = Instant::now();
@@ -1777,7 +2067,7 @@ pub fn run_diff_with_options(
             impacted_test_files.push(rel.clone());
         }
         for &ln in lines {
-            if let Some(sym) = graph.enclosing_symbol_at(rel, ln) {
+            if let Some(sym) = graph.enclosing_non_nested_symbol_at(rel, ln) {
                 if seen_ids.insert(sym.id) {
                     changed_syms.push(sym);
                 }
@@ -2376,9 +2666,8 @@ pub fn run_dead_with_limit(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?)
-        .with_raw_calls(store.raw_calls()?);
-    let mut rep = graph.find_dead_symbols(path_prefix, include_exported, kind_filter);
+    let (mut rep, files_by_id, known_py_classes, known_ts_classes) =
+        store.compute_dead_code_sql(path_prefix, include_exported, kind_filter)?;
 
     // Filter out false positives where a function/symbol is:
     //  1) a Rust trait implementation method (`impl SomeTrait for MyType { fn ... }`), required by the trait contract
@@ -2456,15 +2745,6 @@ pub fn run_dead_with_limit(
         false
     };
 
-    let known_py_classes: std::collections::HashSet<String> = graph
-        .symbols
-        .values()
-        .filter(|sym| {
-            sym.file_path.ends_with(".py") && sym.kind == crate::model::SymbolKind::Class
-        })
-        .map(|sym| sym.name.clone())
-        .collect();
-
     let is_ts_js_path = |p: &str| {
         p.ends_with(".ts")
             || p.ends_with(".tsx")
@@ -2475,20 +2755,9 @@ pub fn run_dead_with_limit(
             || p.ends_with(".mjs")
             || p.ends_with(".cjs")
     };
-    let known_ts_classes: std::collections::HashSet<String> = graph
-        .symbols
-        .values()
-        .filter(|sym| {
-            is_ts_js_path(&sym.file_path)
-                && matches!(
-                    sym.kind,
-                    crate::model::SymbolKind::Class | crate::model::SymbolKind::Interface
-                )
-        })
-        .map(|sym| sym.name.clone())
-        .collect();
 
-    let ts_external_base_defines_method = |base_tail: &str, method_name: &str| -> bool {
+    let ts_external_base_defines_method =
+        |base_tail: &str, method_name: &str, is_test_only: bool| -> bool {
         match base_tail {
             "Transform" | "Duplex" | "Writable" | "Readable" | "PassThrough" | "Stream" => {
                 matches!(
@@ -2556,18 +2825,59 @@ pub fn run_dead_with_limit(
             ),
             "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError"
             | "AggregateError" => matches!(method_name, "toString" | "toJSON"),
+            "Object" | "Promise" | "Date" | "RegExp" => false,
             other => {
                 if other.ends_with("Error") || other.ends_with("Exception") {
                     matches!(method_name, "toString" | "toJSON")
                 } else {
-                    false
+                    // For unknown third-party external bases (e.g. Lexical `DecoratorNode`/`TextNode`,
+                    // TipTap/ProseMirror/Lit/NestJS framework classes), allow skipping zero-caller
+                    // `unused` overrides (matching Python's external-base rule), while never dropping
+                    // custom methods from `test_only`!
+                    !is_test_only
                 }
             }
         }
     };
 
+    let ts_supertypes: HashMap<String, Vec<String>> = {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        if let Ok(raw_sup) = store.raw_supertypes() {
+            for (fid, cls_name, sup_name) in raw_sup {
+                let is_ts = files_by_id
+                    .get(&fid)
+                    .map(|f| {
+                        matches!(
+                            f.language,
+                            crate::model::Language::TypeScript
+                                | crate::model::Language::Tsx
+                                | crate::model::Language::JavaScript
+                        )
+                    })
+                    .unwrap_or(false);
+                if is_ts {
+                    let cls_short = cls_name.rsplit("::").next().unwrap_or(&cls_name).trim();
+                    let sup_short = sup_name
+                        .split('<')
+                        .next()
+                        .unwrap_or(&sup_name)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&sup_name)
+                        .trim();
+                    if !cls_short.is_empty() && !sup_short.is_empty() {
+                        map.entry(cls_short.to_string())
+                            .or_default()
+                            .push(sup_short.to_string());
+                    }
+                }
+            }
+        }
+        map
+    };
+
     let is_ts_external_base_method =
-        |lines: &[String], start_line_1: usize, method_name: &str| -> bool {
+        |lines: &[String], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
             if start_line_1 == 0 || lines.is_empty() {
                 return false;
             }
@@ -2607,11 +2917,35 @@ pub fn run_dead_with_limit(
                                     .next()
                                     .unwrap_or("")
                                     .trim();
-                                if !base_tail.is_empty()
-                                    && !known_ts_classes.contains(base_tail)
-                                    && ts_external_base_defines_method(base_tail, method_name)
-                                {
-                                    return true;
+                                if !base_tail.is_empty() {
+                                    // Walk 1..=4 hops up `ts_supertypes` so both direct (`extends DecoratorNode`)
+                                    // and indirect (`extends BaseBlockNode` -> `extends DecoratorNode`) external
+                                    // framework overrides are recognized.
+                                    let mut seen_bases: HashSet<String> = HashSet::new();
+                                    let mut q: std::collections::VecDeque<(String, usize)> =
+                                        std::collections::VecDeque::new();
+                                    seen_bases.insert(base_tail.to_string());
+                                    q.push_back((base_tail.to_string(), 0));
+                                    while let Some((cur_base, depth)) = q.pop_front() {
+                                        if !known_ts_classes.contains(cur_base.as_str()) {
+                                            if ts_external_base_defines_method(
+                                                cur_base.as_str(),
+                                                method_name,
+                                                is_test_only,
+                                            ) {
+                                                return true;
+                                            }
+                                        } else if depth < 4 {
+                                            if let Some(parents) = ts_supertypes.get(cur_base.as_str())
+                                            {
+                                                for p in parents {
+                                                    if seen_bases.insert(p.clone()) {
+                                                        q.push_back((p.clone(), depth + 1));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             return false;
@@ -3015,12 +3349,12 @@ pub fn run_dead_with_limit(
                     .map(|c| c.lines().map(|l| l.to_string()).collect())
                     .unwrap_or_default()
             });
-            if is_ts_external_base_method(own_lines, s.start_line, &s.name) {
+            if is_ts_external_base_method(own_lines, s.start_line, &s.name, false) {
                 continue;
             }
         }
         let cand_fids = store
-            .fts_search_files_for_ident(&s.name, 24)
+            .fts_search_files_for_ident(&s.name, 48)
             .unwrap_or_default();
         let mut used_in_prod = false;
         let mut test_ref_files: Vec<String> = Vec::new();
@@ -3034,7 +3368,7 @@ pub fn run_dead_with_limit(
         }
 
         for fid in check_fids {
-            let Some(frec) = graph.files.get(&fid) else {
+            let Some(frec) = files_by_id.get(&fid) else {
                 continue;
             };
             if !frec.language.is_code() {
@@ -3143,7 +3477,7 @@ pub fn run_dead_with_limit(
                     .map(|c| c.lines().map(|l| l.to_string()).collect())
                     .unwrap_or_default()
             });
-            if is_ts_external_base_method(own_lines, s.start_line, &s.name) {
+            if is_ts_external_base_method(own_lines, s.start_line, &s.name, true) {
                 return false;
             }
         }
@@ -3320,7 +3654,7 @@ pub fn run_cycles_with_options(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+    let graph = store.load_cycles_graph()?;
     let is_mod = level.eq_ignore_ascii_case("module") || level.eq_ignore_ascii_case("mod");
     let cycles = if is_mod {
         graph.find_module_cycles_with_options(include_type_only)
@@ -3586,19 +3920,7 @@ pub fn run_report(
 
 pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
     let store = ensure_synced(repo_root, false)?;
-    let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
-    let edges = store.all_edges()?;
-
-    let mut langs: HashMap<&'static str, usize> = HashMap::new();
-    for f in &files {
-        *langs.entry(f.language.as_str()).or_insert(0) += 1;
-    }
-
-    let mut edge_kinds: HashMap<&'static str, usize> = HashMap::new();
-    for e in &edges {
-        *edge_kinds.entry(e.kind.as_str()).or_insert(0) += 1;
-    }
+    let (files_count, symbols_count, edges_count, langs, edge_kinds) = store.stats_summary()?;
 
     let db_bytes = fs::metadata(&store.db_path).map(|m| m.len()).unwrap_or(0);
 
@@ -3610,9 +3932,9 @@ pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
         "repo": repo_root.display().to_string(),
         "db_path": store.db_path.display().to_string(),
         "db_bytes": db_bytes,
-        "files": files.len(),
-        "symbols": symbols.len(),
-        "edges": edges.len(),
+        "files": files_count,
+        "symbols": symbols_count,
+        "edges": edges_count,
         "languages": langs,
         "edge_kinds": edge_kinds,
         "classifiers": {

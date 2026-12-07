@@ -208,18 +208,129 @@ pub struct InstallReport {
     pub git_hooks: Vec<String>,
     pub claude_hook: Option<String>,
     pub git_exclude_updated: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UninstallReport {
+    pub cleaned_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub removed_git_hooks: Vec<String>,
+    pub removed_claude_hooks: Vec<String>,
+    pub git_exclude_cleaned: bool,
+    pub index_removed: bool,
+    pub dry_run: bool,
+}
+
+fn claude_hook_rel_path(local_only: bool) -> &'static str {
+    if local_only {
+        ".claude/settings.local.json"
+    } else {
+        ".claude/settings.json"
+    }
+}
+
+fn remove_claude_post_tool_hook_from(path: &Path, dry_run: bool) -> Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(path)?;
+    if !raw.contains("ripgraph sync") {
+        return Ok(false);
+    }
+    if dry_run {
+        return Ok(true);
+    }
+    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    if let Some(obj) = root.as_object_mut() {
+        let mut drop_hooks = false;
+        if let Some(hooks_obj) = obj.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+            let mut drop_post = false;
+            if let Some(arr) = hooks_obj
+                .get_mut("PostToolUse")
+                .and_then(|v| v.as_array_mut())
+            {
+                let before = arr.len();
+                arr.retain(|item| !item.to_string().contains("ripgraph sync"));
+                if arr.len() != before {
+                    changed = true;
+                }
+                if arr.is_empty() {
+                    drop_post = true;
+                }
+            }
+            if drop_post {
+                hooks_obj.remove("PostToolUse");
+            }
+            if hooks_obj.is_empty() {
+                drop_hooks = true;
+            }
+        }
+        if drop_hooks {
+            obj.remove("hooks");
+        }
+        if changed {
+            if obj.is_empty() {
+                let _ = fs::remove_file(path);
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            } else {
+                fs::write(path, serde_json::to_string_pretty(&root)?)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn remove_git_info_exclude_entry(repo_root: &Path, dry_run: bool) -> Result<bool> {
+    let Some(common_git) = crate::git::resolve_git_common_dir(repo_root) else {
+        return Ok(false);
+    };
+    let exclude_path = common_git.join("info").join("exclude");
+    if !exclude_path.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(&exclude_path)?;
+    let has_entry = existing
+        .lines()
+        .any(|l| l.trim() == ".ripgraph" || l.trim() == ".ripgraph/");
+    if !has_entry {
+        return Ok(false);
+    }
+    if dry_run {
+        return Ok(true);
+    }
+    let filtered: Vec<&str> = existing
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t != ".ripgraph"
+                && t != ".ripgraph/"
+                && t != "# ripgraph local code graph index"
+        })
+        .collect();
+    let mut updated = filtered.join("\n");
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    fs::write(&exclude_path, updated)?;
+    Ok(true)
 }
 
 /// One-command agent & repo setup: injects idempotent `ripgraph` guidance into selected agent
 /// instruction files (`claude`, `codex`, `cursor`, `windsurf`, or `all`), configures `.git/info/exclude`,
 /// and optionally installs silent git hooks + Claude Code `PostToolUse` auto-sync hook
-/// (in committed `.claude/settings.json` by default so git worktrees inherit it).
+/// (defaulting to gitignored `.claude/settings.local.json` unless shared hooks are opted in).
 pub fn install_agent_setup(
     repo_root: &Path,
     agents: &[String],
     with_hooks: bool,
 ) -> Result<InstallReport> {
-    install_agent_setup_with_options(repo_root, agents, with_hooks, false)
+    install_agent_setup_with_options(repo_root, agents, with_hooks, true)
 }
 
 pub fn install_agent_setup_with_options(
@@ -227,6 +338,16 @@ pub fn install_agent_setup_with_options(
     agents: &[String],
     with_hooks: bool,
     local_claude_hooks: bool,
+) -> Result<InstallReport> {
+    install_agent_setup_dry_run(repo_root, agents, with_hooks, local_claude_hooks, false)
+}
+
+pub fn install_agent_setup_dry_run(
+    repo_root: &Path,
+    agents: &[String],
+    with_hooks: bool,
+    local_claude_hooks: bool,
+    dry_run: bool,
 ) -> Result<InstallReport> {
     let mut targets: Vec<PathBuf> = Vec::new();
     let mut want_claude = false;
@@ -299,42 +420,65 @@ pub fn install_agent_setup_with_options(
 
     let mut updated_files = Vec::new();
     for path in targets {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let existing = fs::read_to_string(&path).unwrap_or_default();
-        let block = if path.extension().and_then(|e| e.to_str()) == Some("mdc") && existing.is_empty() {
-            format!(
-                "---\ndescription: Use ripgraph local AST code graph for navigation and blast-radius analysis\nalwaysApply: true\n---\n\n{}",
-                AGENT_INSTRUCTIONS
-            )
-        } else {
-            AGENT_INSTRUCTIONS.to_string()
-        };
-        let updated = upsert_marked_block(&existing, DOC_START, DOC_END, &block);
-        fs::write(&path, updated).with_context(|| format!("writing {}", path.display()))?;
         let rel = path
             .strip_prefix(repo_root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.display().to_string());
+        if !dry_run {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let existing = fs::read_to_string(&path).unwrap_or_default();
+            let block =
+                if path.extension().and_then(|e| e.to_str()) == Some("mdc") && existing.is_empty() {
+                    format!(
+                        "---\ndescription: Use ripgraph local AST code graph for navigation and blast-radius analysis\nalwaysApply: true\n---\n\n{}",
+                        AGENT_INSTRUCTIONS
+                    )
+                } else {
+                    AGENT_INSTRUCTIONS.to_string()
+                };
+            let updated = upsert_marked_block(&existing, DOC_START, DOC_END, &block);
+            fs::write(&path, updated).with_context(|| format!("writing {}", path.display()))?;
+        }
         updated_files.push(rel);
     }
 
-    let git_exclude_updated = store::ensure_git_info_exclude(repo_root).unwrap_or(false);
+    let git_exclude_updated = if dry_run {
+        if let Some(common_git) = crate::git::resolve_git_common_dir(repo_root) {
+            let ex_path = common_git.join("info").join("exclude");
+            let existing = fs::read_to_string(&ex_path).unwrap_or_default();
+            !existing
+                .lines()
+                .any(|l| l.trim() == ".ripgraph" || l.trim() == ".ripgraph/")
+        } else {
+            false
+        }
+    } else {
+        store::ensure_git_info_exclude(repo_root).unwrap_or(false)
+    };
 
     let git_hooks = if with_hooks && crate::git::resolve_git_common_dir(repo_root).is_some() {
-        install_git_hooks(repo_root)?
+        if dry_run {
+            HOOK_NAMES.iter().map(|n| (*n).to_string()).collect()
+        } else {
+            install_git_hooks(repo_root)?
+        }
     } else {
         Vec::new()
     };
 
     let claude_hook = if with_hooks && want_claude {
-        let p = install_claude_post_tool_hook(repo_root, local_claude_hooks)?;
-        Some(
-            p.strip_prefix(repo_root)
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| p.display().to_string()),
-        )
+        if dry_run {
+            Some(claude_hook_rel_path(local_claude_hooks).to_string())
+        } else {
+            let p = install_claude_post_tool_hook(repo_root, local_claude_hooks)?;
+            Some(
+                p.strip_prefix(repo_root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| p.display().to_string()),
+            )
+        }
     } else {
         None
     };
@@ -344,6 +488,115 @@ pub fn install_agent_setup_with_options(
         git_hooks,
         claude_hook,
         git_exclude_updated,
+        dry_run,
+    })
+}
+
+/// Cleanly revert everything created by `ripgraph install`: strips ripgraph blocks from agent docs
+/// (deleting files that become empty), removes Claude Code PostToolUse hooks from both
+/// `.claude/settings.local.json` and `.claude/settings.json`, removes ripgraph git hooks,
+/// removes `.ripgraph/` from `.git/info/exclude`, and optionally deletes the index.
+pub fn uninstall_agent_setup(
+    repo_root: &Path,
+    remove_index: bool,
+    dry_run: bool,
+) -> Result<UninstallReport> {
+    let agent_files = [
+        ("CLAUDE.md", repo_root.join("CLAUDE.md")),
+        ("AGENTS.md", repo_root.join("AGENTS.md")),
+        (
+            ".cursor/rules/ripgraph.mdc",
+            repo_root.join(".cursor").join("rules").join("ripgraph.mdc"),
+        ),
+        (".windsurfrules", repo_root.join(".windsurfrules")),
+        ("GEMINI.md", repo_root.join("GEMINI.md")),
+        (".clinerules", repo_root.join(".clinerules")),
+        ("OPENCODE.md", repo_root.join("OPENCODE.md")),
+        (".rules", repo_root.join(".rules")),
+        ("CONVENTIONS.md", repo_root.join("CONVENTIONS.md")),
+    ];
+
+    let mut cleaned_files = Vec::new();
+    let mut deleted_files = Vec::new();
+    for (rel, path) in agent_files {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(stripped) = strip_marked_block(&content, DOC_START, DOC_END) else {
+            continue;
+        };
+        let trimmed = stripped.trim();
+        let is_only_mdc_header = rel.ends_with(".mdc")
+            && trimmed.starts_with("---")
+            && trimmed.ends_with("---")
+            && trimmed.contains("ripgraph");
+        let would_delete = trimmed.is_empty() || is_only_mdc_header;
+        if !dry_run {
+            if would_delete {
+                let _ = fs::remove_file(&path);
+                if rel.ends_with(".mdc") {
+                    if let Some(rules_dir) = path.parent() {
+                        let _ = fs::remove_dir(rules_dir);
+                        if let Some(cursor_dir) = rules_dir.parent() {
+                            let _ = fs::remove_dir(cursor_dir);
+                        }
+                    }
+                }
+            } else {
+                fs::write(&path, stripped)?;
+            }
+        }
+        if would_delete {
+            deleted_files.push(rel.to_string());
+        } else {
+            cleaned_files.push(rel.to_string());
+        }
+    }
+
+    let mut removed_claude_hooks = Vec::new();
+    for rel in [".claude/settings.local.json", ".claude/settings.json"] {
+        if remove_claude_post_tool_hook_from(&repo_root.join(rel), dry_run)? {
+            removed_claude_hooks.push(rel.to_string());
+        }
+    }
+
+    let removed_git_hooks = if dry_run {
+        git_hooks_status(repo_root)
+            .into_iter()
+            .filter_map(|(name, active)| if active { Some(name) } else { None })
+            .collect()
+    } else {
+        remove_git_hooks(repo_root)?
+    };
+
+    let git_exclude_cleaned = remove_git_info_exclude_entry(repo_root, dry_run)?;
+
+    let mut index_removed = false;
+    if remove_index {
+        let db_path = store::resolve_db_path(repo_root);
+        let local_dir = repo_root.join(".ripgraph");
+        if db_path.exists() || local_dir.is_dir() {
+            index_removed = true;
+            if !dry_run {
+                if store::is_global_storage() {
+                    if let Some(parent) = db_path.parent() {
+                        let _ = fs::remove_dir_all(parent);
+                    }
+                } else if local_dir.is_dir() {
+                    let _ = fs::remove_dir_all(&local_dir);
+                }
+            }
+        }
+    }
+
+    Ok(UninstallReport {
+        cleaned_files,
+        deleted_files,
+        removed_git_hooks,
+        removed_claude_hooks,
+        git_exclude_cleaned,
+        index_removed,
+        dry_run,
     })
 }
 
@@ -439,8 +692,8 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
     } else if is_git && hooks_installed == 0 {
         recs.push("Run `ripgraph hooks install` for silent automatic post-commit/merge/checkout sync.".to_string());
     }
-    if claude_local_hook && !claude_shared_hook {
-        recs.push("Claude PostToolUse hook is only in `.claude/settings.local.json` (not shared with git worktrees); run `ripgraph install --agent claude --hooks` to move it to `.claude/settings.json`.".to_string());
+    if !claude_local_hook && !claude_shared_hook && configured_agents.iter().any(|a| a == "CLAUDE.md") {
+        recs.push("Optional: run `ripgraph install --agent claude --hooks` to add a local PostToolUse auto-sync hook in `.claude/settings.local.json`.".to_string());
     }
     if !laya_st.running {
         recs.push("Optional: run `ripgraph laya install && ripgraph laya start` to unlock local semantic risk triage & role labels.".to_string());

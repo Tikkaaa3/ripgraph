@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+/// Returns true when a symbol signature carries a nested TS/TSX/JS function marker
+/// (`@nested ` for strictly local closures, `@escaping ` for closures returned by their owner).
+#[inline]
+pub fn is_nested_sig(sig: &str) -> bool {
+    sig.starts_with("@nested ") || sig.starts_with("@escaping ")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {

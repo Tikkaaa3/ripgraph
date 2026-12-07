@@ -46,12 +46,15 @@ cd your-project
 # Indexes the repo, adds .ripgraph/ to .git/info/exclude (keeps git status clean),
 # writes concise instructions for your AI agents, and installs silent auto-sync hooks
 ripgraph install --agent claude,codex --hooks
+# Preview changes without writing files, or remove agent instructions & hooks cleanly:
+ripgraph install --agent claude --hooks --dry-run
+ripgraph uninstall --agent claude
 
 # Verify everything is healthy
 ripgraph doctor
 ```
 
-Supported `--agent` targets: `claude` (`CLAUDE.md` + committed `.claude/settings.json` `PostToolUse` hook so git worktrees inherit it; pass `--local-hooks` for `.claude/settings.local.json`), `codex` (`AGENTS.md`), `cursor` (`.cursor/rules/ripgraph.mdc`), `windsurf` (`.windsurfrules`), `gemini` (`GEMINI.md`), `cline` (`.clinerules`), `opencode` (`OPENCODE.md`), `zed` (`.rules`), `aider` (`CONVENTIONS.md`), or `all`.
+Supported `--agent` targets: `claude` (`CLAUDE.md` + local gitignored `.claude/settings.local.json` `PostToolUse` hook by default; pass `--shared-hooks` for committed `.claude/settings.json`), `codex` (`AGENTS.md`), `cursor` (`.cursor/rules/ripgraph.mdc`), `windsurf` (`.windsurfrules`), `gemini` (`GEMINI.md`), `cline` (`.clinerules`), `opencode` (`OPENCODE.md`), `zed` (`.rules`), `aider` (`CONVENTIONS.md`), or `all`.
 
 ---
 
@@ -145,8 +148,8 @@ ripgraph ui
 ripgraph ui --export graph.html
 
 # Index maintenance & diagnostics
-ripgraph index                         # full or incremental index (BLAKE3 content-hashed)
-ripgraph sync src/auth/service.ts      # millisecond targeted sync
+ripgraph index --threads 4             # full or incremental index (BLAKE3 content-hashed; --threads optional)
+ripgraph sync src/auth/service.ts      # scoped incremental sync
 ripgraph hooks install                 # silent post-commit / post-merge / post-checkout sync
 ripgraph watch                         # optional foreground file watcher
 ripgraph doctor                        # health, freshness, git hygiene, hooks, agents & Laya check
@@ -214,7 +217,7 @@ I evaluated `ripgraph` (`v0.8.8`, before the `v0.9.0` Laya upgrade) across **12 
 - **\*Accuracy footnote:** `ripgraph` scored `140/144` perfect `8/8` runs (the highest perfect-run rate of all 4 tools). One single run (`cli/cli`) scored `1/8` due to a Claude Code runner quirk where a backgrounded `rg` timed out at 120s and overwrote the completed `8/8` final message with a 2-sentence status note. Excluding that runner overwrite, `ripgraph` accuracy was **99.5 ± 3.3%**.
 - **\*\*Wall time footnote:** One `fastapi` run experienced a `283s` Anthropic API retry stall (tool time was `3.9s`); excluding that API stall, `ripgraph` wall time was **52.7 ± 16.2s** (lowest variance across all 4 tools).
 - **Why CLI adoption mattered:** Agents called `ripgraph` in **99.3%** of runs (`143/144`, `6.2` calls/run), cutting turns by **~55%** (`11.2` vs `24.1–25.5`) and cache-normalized token cost by **~31%** vs baseline (`$0.0748` vs `$0.1079`). By contrast, Claude Haiku skipped CBM's MCP tools in `101/144` runs (`70.1%` zero-tool rate) and fell back to `Grep`/`Read`.
-- **Public zero-cost SWE-bench Verified eval & 4-tier test suite:** In addition to the 576-run agentic study above, I maintain a reproducible 4-tier benchmark stack (`49/49` deterministic CI + precision/recall/fuzz tests, a zero-cost SWE-bench Verified / LocBench retrieval harness in [`benchmarks/public_eval/`](benchmarks/public_eval/README.md) where `ripgraph` standalone beats full-repo lexical BM25 across 80 stratified issues on **File Recall@1 (`48.3%` vs `47.0%`)**, **File Recall@5 (`80.0%` vs `74.9%`)**, **File Hit@5 (`86.2%` vs `81.2%`)**, **File MRR@5 (`67.7%` vs `63.5%`)**, and **Function Recall@5 (`44.0%`)** at **-48.9% fewer tokens** (`2,385` vs `4,668`) and `76.6 ms` p50 cold CLI latency, and an engine speed benchmark in [`benchmarks/speed_bench.py`](benchmarks/speed_bench.py)). See [BENCHMARKING.md](BENCHMARKING.md) for full methodology and numbers.
+- **Public zero-cost SWE-bench Verified eval & 4-tier test suite:** In addition to the 576-run agentic study above, I maintain a reproducible 4-tier benchmark stack (`56/56` deterministic CI + precision/recall/fuzz tests, a zero-cost SWE-bench Verified / LocBench retrieval harness in [`benchmarks/public_eval/`](benchmarks/public_eval/README.md) where `ripgraph` standalone beats full-repo lexical BM25 across 80 stratified issues on **File Recall@1 (`48.3%` vs `47.0%`)**, **File Recall@5 (`80.0%` vs `74.9%`)**, **File Hit@5 (`86.2%` vs `81.2%`)**, **File MRR@5 (`67.7%` vs `63.5%`)**, and **Function Recall@5 (`44.0%`)** at **-48.9% fewer tokens** (`2,385` vs `4,668`) and `76.6 ms` p50 cold CLI latency, and an engine speed benchmark in [`benchmarks/speed_bench.py`](benchmarks/speed_bench.py)). See [BENCHMARKING.md](BENCHMARKING.md) for full methodology and numbers.
 
 ---
 
@@ -235,8 +238,8 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 | Language | Extensions | Highlights |
 | :--- | :--- | :--- |
 | **Rust** | `.rs` | `impl` methods, `pub` vs `pub(crate)`, struct/enum/type & GPUI `actions!` references, Cargo workspaces & `tests/`, `cfg_*!` / `pin_project!` re-parsing, `#[cfg(test)]` isolation |
-| **TypeScript / TSX** | `.ts`, `.mts`, `.cts`, `.tsx` | Nested `tsconfig.json`/`jsconfig.json` aliases + `"extends"` + JSONC trailing commas, monorepo workspaces, barrels, JSX & compound components, handler props, abstract/interface/overload folding, getters, DI constructor properties, type-only import elision, Jest/Vitest blocks |
-| **JavaScript / JSX** | `.js`, `.mjs`, `.cjs`, `.jsx` | ES/CommonJS imports, barrels, object-literal namespaces, test blocks |
+| **TypeScript / TSX** | `.ts`, `.mts`, `.cts`, `.tsx` | Nested `tsconfig.json`/`jsconfig.json` aliases + `"extends"` + JSONC trailing commas, monorepo workspaces, barrels, nested local functions & returned/escaping closures, `memo`/`forwardRef`/`observer` components, JSX & compound components, handler props, abstract/interface/overload folding, getters, DI constructor properties, type-only import elision, Jest/Vitest blocks |
+| **JavaScript / JSX** | `.js`, `.mjs`, `.cjs`, `.jsx` | ES/CommonJS imports, barrels, nested functions & returned closures, object-literal namespaces, test blocks |
 | **Python** | `.py`, `.pyi` | Monorepo `pyproject.toml`/`src/` roots, `__init__.py` & facade barrels, `self.*`/`cls.*`/`super().*` inheritance, callbacks/default params/value refs, Celery `.delay()`/`.apply_async()`, static class refs, framework-aware `dead` decorators |
 | **Go** | `.go` | Receiver methods, `go.mod` module prefixes, same-package sibling visibility, embedded struct fields, sentinels |
 | **C / C++** | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `#include`, pointer/reference declarators, namespaces, `Class::method`, `ptr->method()` calls |

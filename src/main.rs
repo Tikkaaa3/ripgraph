@@ -40,6 +40,9 @@ enum Commands {
         /// Force full re-parse of every file
         #[arg(long)]
         force: bool,
+        /// Limit Rayon worker threads used during parsing and resolution (useful on shared machines)
+        #[arg(long)]
+        threads: Option<usize>,
         /// Output JSON stats
         #[arg(long)]
         json: bool,
@@ -49,6 +52,9 @@ enum Commands {
     Sync {
         /// Relative or absolute file paths that changed
         files: Vec<String>,
+        /// Limit Rayon worker threads used during parsing and resolution
+        #[arg(long)]
+        threads: Option<usize>,
         /// Output JSON stats
         #[arg(long)]
         json: bool,
@@ -174,18 +180,34 @@ enum Commands {
         /// Comma-separated agent targets: claude, codex, cursor, windsurf, gemini, cline, opencode, zed, aider, all
         #[arg(long, default_value = "claude,codex")]
         agent: Vec<String>,
-        /// Also install silent git hooks (post-commit/merge/checkout) + Claude Code PostToolUse hook (.claude/settings.json)
+        /// Also install silent git hooks (post-commit/merge/checkout) + Claude Code PostToolUse hook (.claude/settings.local.json by default)
         #[arg(long)]
         hooks: bool,
-        /// Write the Claude Code PostToolUse hook to gitignored `.claude/settings.local.json` instead of `.claude/settings.json`
+        /// Write the Claude Code PostToolUse hook to gitignored `.claude/settings.local.json` (now the default)
         #[arg(long)]
         local_hooks: bool,
+        /// Write the Claude Code PostToolUse hook to tracked `.claude/settings.json` instead of `.claude/settings.local.json`
+        #[arg(long)]
+        shared_hooks: bool,
+        /// Preview all file, hook, and git exclude changes without writing anything
+        #[arg(long)]
+        dry_run: bool,
         /// Also configure & start local Laya semantic turbocharger
         #[arg(long)]
         with_laya: bool,
         /// Skip initial `ripgraph index` during install
         #[arg(long)]
         no_index: bool,
+    },
+
+    /// Revert all agent docs, Claude Code hooks, git hooks, and `.git/info/exclude` entries added by `ripgraph install`
+    Uninstall {
+        /// Also delete the local `.ripgraph/` directory (or global index DB when `--global` is set)
+        #[arg(long)]
+        remove_index: bool,
+        /// Preview what would be reverted without modifying any files
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Manage silent git auto-sync hooks (post-commit, post-merge, post-checkout)
@@ -663,30 +685,64 @@ fn handle_doctor(repo: Option<PathBuf>, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn configure_rayon_threads(threads: Option<usize>) {
+    if let Some(n) = threads {
+        let capped = n.max(1);
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(capped)
+            .build_global();
+    }
+}
+
 #[inline(never)]
 fn handle_install(
     repo: Option<PathBuf>,
     agent: Vec<String>,
     hooks: bool,
     local_hooks: bool,
+    shared_hooks: bool,
+    dry_run: bool,
     with_laya: bool,
     no_index: bool,
 ) -> Result<()> {
     let (root, _) = resolve_repo_root(repo)?;
-    let report =
-        ripgraph::setup::install_agent_setup_with_options(&root, &agent, hooks, local_hooks)?;
-    println!("ripgraph install complete for {}", root.display());
+    let use_local_hooks = local_hooks || !shared_hooks;
+    let report = ripgraph::setup::install_agent_setup_dry_run(
+        &root,
+        &agent,
+        hooks,
+        use_local_hooks,
+        dry_run,
+    )?;
+    if report.dry_run {
+        println!("ripgraph install --dry-run preview for {} (no files modified):", root.display());
+    } else {
+        println!("ripgraph install complete for {}", root.display());
+    }
     if !report.updated_files.is_empty() {
         println!("  agent docs   : {}", report.updated_files.join(", "));
     }
     if report.git_exclude_updated {
-        println!("  git hygiene  : added .ripgraph/ to .git/info/exclude");
+        println!(
+            "  git hygiene  : {} .ripgraph/ to .git/info/exclude",
+            if report.dry_run { "would add" } else { "added" }
+        );
     }
     if !report.git_hooks.is_empty() {
         println!("  git hooks    : {}", report.git_hooks.join(", "));
     }
     if let Some(ch) = &report.claude_hook {
         println!("  claude hook  : {} (PostToolUse auto-sync)", ch);
+    }
+    if report.dry_run {
+        if !no_index {
+            println!("  index        : would run `ripgraph index`");
+        }
+        if with_laya {
+            println!("  laya         : would install & start local Laya sidecar");
+        }
+        println!("Re-run without `--dry-run` to apply these changes.");
+        return Ok(());
     }
     if !no_index {
         let stats = ripgraph::index_repo(&root, 400, false)?;
@@ -705,6 +761,52 @@ fn handle_install(
             cfg.endpoint_url(),
             ms
         );
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_uninstall(repo: Option<PathBuf>, remove_index: bool, dry_run: bool) -> Result<()> {
+    let (root, _) = resolve_repo_root(repo)?;
+    let rep = ripgraph::setup::uninstall_agent_setup(&root, remove_index, dry_run)?;
+    if rep.dry_run {
+        println!(
+            "ripgraph uninstall --dry-run preview for {} (no files modified):",
+            root.display()
+        );
+    } else {
+        println!("ripgraph uninstall complete for {}", root.display());
+    }
+    let nothing = rep.cleaned_files.is_empty()
+        && rep.deleted_files.is_empty()
+        && rep.removed_git_hooks.is_empty()
+        && rep.removed_claude_hooks.is_empty()
+        && !rep.git_exclude_cleaned
+        && !rep.index_removed;
+    if nothing {
+        println!("  Nothing to remove (no ripgraph setup artifacts found).");
+        return Ok(());
+    }
+    if !rep.cleaned_files.is_empty() {
+        println!("  stripped docs: {}", rep.cleaned_files.join(", "));
+    }
+    if !rep.deleted_files.is_empty() {
+        println!("  removed docs : {}", rep.deleted_files.join(", "));
+    }
+    if !rep.removed_claude_hooks.is_empty() {
+        println!("  claude hooks : {}", rep.removed_claude_hooks.join(", "));
+    }
+    if !rep.removed_git_hooks.is_empty() {
+        println!("  git hooks    : {}", rep.removed_git_hooks.join(", "));
+    }
+    if rep.git_exclude_cleaned {
+        println!("  git hygiene  : removed .ripgraph/ from .git/info/exclude");
+    }
+    if rep.index_removed {
+        println!("  index        : removed index storage");
+    }
+    if rep.dry_run {
+        println!("Re-run without `--dry-run` to apply these removals.");
     }
     Ok(())
 }
@@ -795,8 +897,10 @@ fn run_cli() -> Result<()> {
             path,
             commits,
             force,
+            threads,
             json,
         } => {
+            configure_rayon_threads(threads);
             let (root, _) = resolve_repo_root(path.or(cli.repo))?;
             let stats = ripgraph::index_repo(&root, commits, force)?;
             if json {
@@ -827,7 +931,12 @@ fn run_cli() -> Result<()> {
                 );
             }
         }
-        Commands::Sync { files, json } => {
+        Commands::Sync {
+            files,
+            threads,
+            json,
+        } => {
+            configure_rayon_threads(threads);
             let (root, cwd) = resolve_repo_root(cli.repo)?;
             let norm_files: Vec<String> = files
                 .iter()
@@ -1006,10 +1115,27 @@ fn run_cli() -> Result<()> {
             agent,
             hooks,
             local_hooks,
+            shared_hooks,
+            dry_run,
             with_laya,
             no_index,
         } => {
-            handle_install(cli.repo, agent, hooks, local_hooks, with_laya, no_index)?;
+            handle_install(
+                cli.repo,
+                agent,
+                hooks,
+                local_hooks,
+                shared_hooks,
+                dry_run,
+                with_laya,
+                no_index,
+            )?;
+        }
+        Commands::Uninstall {
+            remove_index,
+            dry_run,
+        } => {
+            handle_uninstall(cli.repo, remove_index, dry_run)?;
         }
         Commands::Hooks { action } => {
             let (root, _) = resolve_repo_root(cli.repo)?;

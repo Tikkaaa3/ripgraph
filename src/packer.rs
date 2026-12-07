@@ -237,17 +237,30 @@ fn extract_symbol_slice(
     out
 }
 
+/// Strip internal parser marker prefixes (`@nested ` / `@escaping `) when displaying a signature.
+pub(crate) fn display_signature(sig: &str) -> &str {
+    sig.strip_prefix("@nested ")
+        .or_else(|| sig.strip_prefix("@escaping "))
+        .unwrap_or(sig)
+}
+
 /// Build an AST-only skeleton (signatures + line numbers, zero implementation bodies) for `ripgraph map`.
 pub fn build_file_skeleton(symbols: &[&Symbol], max_symbols: usize) -> String {
-    let mut sorted: Vec<&Symbol> = symbols.to_vec();
+    let mut sorted: Vec<&Symbol> = symbols
+        .iter()
+        .copied()
+        .filter(|s| !crate::model::is_nested_sig(&s.signature))
+        .collect();
     sorted.sort_by_key(|s| s.start_line);
     let mut out = String::new();
     for s in sorted.iter().take(max_symbols) {
         let exp = if s.exported { "" } else { "[internal] " };
-        let sig = if s.signature.len() > 95 {
-            format!("{}...", &s.signature[..92])
+        let clean_sig = display_signature(&s.signature);
+        let sig = if clean_sig.chars().count() > 95 {
+            let cut: String = clean_sig.chars().take(92).collect();
+            format!("{}...", cut)
         } else {
-            s.signature.clone()
+            clean_sig.to_string()
         };
         out.push_str(&format!(
             "L{}-{}: {}{}\n",
@@ -291,7 +304,9 @@ pub fn pack_query_result(
             } else {
                 format!(
                     "L{}-{}: {}",
-                    r.symbol.start_line, r.symbol.end_line, r.symbol.signature
+                    r.symbol.start_line,
+                    r.symbol.end_line,
+                    display_signature(&r.symbol.signature)
                 )
             };
             let t = estimate_tokens(&content) + 30;
@@ -513,10 +528,12 @@ pub fn pack_query_result(
             "### Related Symbols\n".to_string()
         };
         for r in remaining {
-            let sig = if r.symbol.signature.len() > 115 {
-                format!("{}...", &r.symbol.signature[..112])
+            let clean_sig = display_signature(&r.symbol.signature);
+            let sig = if clean_sig.chars().count() > 115 {
+                let cut: String = clean_sig.chars().take(112).collect();
+                format!("{}...", cut)
             } else {
-                r.symbol.signature.clone()
+                clean_sig.to_string()
             };
             let line = format!(
                 "  {}:L{}-{} | {} (rel {:.2}) | {}\n",
@@ -675,7 +692,11 @@ pub fn pack_impact_result(
             } else {
                 format!(
                     "  {}:L{}-{} | {} | {}\n",
-                    ty.file_path, ty.start_line, ty.end_line, ty.qualified_name, ty.signature
+                    ty.file_path,
+                    ty.start_line,
+                    ty.end_line,
+                    ty.qualified_name,
+                    display_signature(&ty.signature)
                 )
             };
             let it = estimate_tokens(&item);
@@ -711,7 +732,12 @@ pub fn pack_impact_result(
                 .unwrap_or_else(|| format!(" ({})", m.kind.as_str()));
             sec.push_str(&format!(
                 "  {}:L{}-{} | {}{} | {}\n",
-                m.file_path, m.start_line, m.end_line, m.qualified_name, count_str, m.signature
+                m.file_path,
+                m.start_line,
+                m.end_line,
+                m.qualified_name,
+                count_str,
+                display_signature(&m.signature)
             ));
         }
         if format == OutputFormat::Xml {
@@ -1179,10 +1205,12 @@ pub fn pack_impact_result(
                 .symbol
                 .as_ref()
                 .map(|s| {
-                    if s.signature.len() > 110 {
-                        format!("{}...", &s.signature[..107])
+                    let clean_sig = display_signature(&s.signature);
+                    if clean_sig.chars().count() > 110 {
+                        let cut: String = clean_sig.chars().take(107).collect();
+                        format!("{}...", cut)
                     } else {
-                        s.signature.clone()
+                        clean_sig.to_string()
                     }
                 })
                 .unwrap_or_default();
@@ -1334,7 +1362,10 @@ pub fn pack_impact_result(
             } else {
                 format!(
                     "  {}:L{}-{} | {}\n",
-                    dep.file_path, dep.start_line, dep.end_line, dep.signature
+                    dep.file_path,
+                    dep.start_line,
+                    dep.end_line,
+                    display_signature(&dep.signature)
                 )
             };
             if used + estimate_tokens(&sec) + estimate_tokens(&entry) + 15 > hard_limit {
@@ -1636,27 +1667,82 @@ pub fn pack_slices_with_unresolved(
     }
 }
 
+/// Group `@nested` local functions under their nearest non-nested enclosing owner symbol ID.
+fn group_nested_locals_by_owner<'a>(
+    symbols: &[&'a Symbol],
+) -> std::collections::HashMap<i64, Vec<&'a str>> {
+    let mut top_by_qname: std::collections::HashMap<&'a str, i64> =
+        std::collections::HashMap::new();
+    for s in symbols {
+        if !crate::model::is_nested_sig(&s.signature) {
+            top_by_qname.insert(s.qualified_name.as_str(), s.id);
+        }
+    }
+    let mut nested_syms: Vec<&'a Symbol> = symbols
+        .iter()
+        .copied()
+        .filter(|s| crate::model::is_nested_sig(&s.signature))
+        .collect();
+    nested_syms.sort_by_key(|s| s.start_line);
+    let mut by_owner: std::collections::HashMap<i64, Vec<&'a str>> =
+        std::collections::HashMap::new();
+    for ns in nested_syms {
+        let mut cur = ns.qualified_name.as_str();
+        while let Some((parent, _)) = cur.rsplit_once("::") {
+            if let Some(&owner_id) = top_by_qname.get(parent) {
+                by_owner.entry(owner_id).or_default().push(ns.name.as_str());
+                break;
+            }
+            cur = parent;
+        }
+    }
+    by_owner
+}
+
 /// Compact signature formatter for multi-file `--outline`: trims verbose generic/param lists to <= 72-85 chars
-/// so outlining 4+ large TypeScript/Rust files stays lean (~5-6 KB instead of 13+ KB).
-fn build_compact_outline(symbols: &[&Symbol], max_symbols: usize, max_sig_chars: usize) -> String {
-    let mut sorted: Vec<&Symbol> = symbols.to_vec();
+/// so outlining 4+ large TypeScript/Rust files stays lean (~5-6 KB instead of 13+ KB), and collapses
+/// `@nested` local functions into a compact owner suffix `(+N local: a, b, ...)`.
+fn build_compact_outline(
+    symbols: &[&Symbol],
+    nested_by_owner: &std::collections::HashMap<i64, Vec<&str>>,
+    max_symbols: usize,
+    max_sig_chars: usize,
+) -> String {
+    let mut sorted: Vec<&Symbol> = symbols
+        .iter()
+        .copied()
+        .filter(|s| !crate::model::is_nested_sig(&s.signature))
+        .collect();
     sorted.sort_by_key(|s| s.start_line);
     let mut out = String::new();
     for s in sorted.iter().take(max_symbols) {
         let exp = if s.exported { "" } else { "- " };
-        let sig = if s.signature.chars().count() > max_sig_chars {
-            let cut: String = s
-                .signature
+        let clean_sig = display_signature(&s.signature);
+        let sig = if clean_sig.chars().count() > max_sig_chars {
+            let cut: String = clean_sig
                 .chars()
                 .take(max_sig_chars.saturating_sub(3))
                 .collect();
             format!("{}...", cut.trim_end())
         } else {
-            s.signature.clone()
+            clean_sig.to_string()
+        };
+        let local_suffix = if let Some(locals) = nested_by_owner.get(&s.id) {
+            if locals.len() <= 3 {
+                format!(" (+{} local: {})", locals.len(), locals.join(", "))
+            } else {
+                format!(
+                    " (+{} local: {}, ...)",
+                    locals.len(),
+                    locals[..3].join(", ")
+                )
+            }
+        } else {
+            String::new()
         };
         out.push_str(&format!(
-            "L{}-{}: {}{}\n",
-            s.start_line, s.end_line, exp, sig
+            "L{}-{}: {}{}{}\n",
+            s.start_line, s.end_line, exp, sig, local_suffix
         ));
     }
     if sorted.len() > max_symbols {
@@ -1679,15 +1765,21 @@ pub fn pack_file_outlines(
         let items: Vec<_> = outlines
             .iter()
             .map(|(f, syms)| {
+                let nested_by_owner = group_nested_locals_by_owner(syms);
                 let sym_rows: Vec<_> = syms
                     .iter()
+                    .filter(|s| !crate::model::is_nested_sig(&s.signature))
                     .map(|s| {
-                        json!({
+                        let mut obj = json!({
                             "name": s.qualified_name,
                             "kind": s.kind.as_str(),
                             "lines": format!("{}-{}", s.start_line, s.end_line),
-                            "signature": s.signature,
-                        })
+                            "signature": display_signature(&s.signature),
+                        });
+                        if let Some(locals) = nested_by_owner.get(&s.id) {
+                            obj["local_functions"] = json!(locals);
+                        }
+                        obj
                     })
                     .collect();
                 json!({
@@ -1708,10 +1800,15 @@ pub fn pack_file_outlines(
     let sig_cap = if outlines.len() <= 2 { 85 } else { 72 };
 
     fn filter_syms<'a>(syms: &[&'a Symbol], public_only: bool) -> Vec<&'a Symbol> {
+        let non_nested: Vec<&'a Symbol> = syms
+            .iter()
+            .copied()
+            .filter(|s| !crate::model::is_nested_sig(&s.signature))
+            .collect();
         if !public_only {
-            return syms.to_vec();
+            return non_nested;
         }
-        let pub_syms: Vec<&'a Symbol> = syms
+        let pub_syms: Vec<&'a Symbol> = non_nested
             .iter()
             .copied()
             .filter(|s| {
@@ -1723,20 +1820,29 @@ pub fn pack_file_outlines(
             })
             .collect();
         if pub_syms.is_empty() {
-            syms.to_vec()
+            non_nested
         } else {
             pub_syms
         }
     }
 
-    let render_block = |f: &FileRecord, filtered: &[&Symbol], total_syms: usize, cap: usize| -> String {
-        let skel = build_compact_outline(filtered, cap, sig_cap);
+    let render_block = |f: &FileRecord,
+                        all_syms: &[&Symbol],
+                        filtered: &[&Symbol],
+                        cap: usize|
+     -> String {
+        let nested_by_owner = group_nested_locals_by_owner(all_syms);
+        let top_total = all_syms
+            .iter()
+            .filter(|s| !crate::model::is_nested_sig(&s.signature))
+            .count();
+        let skel = build_compact_outline(filtered, &nested_by_owner, cap, sig_cap);
         if format == OutputFormat::Xml {
             format!(
                 "<file_outline path=\"{}\" lines=\"{}\" symbols=\"{}\">\n{}</file_outline>\n\n",
                 xml_escape_attr(&f.path),
                 f.line_count,
-                total_syms,
+                top_total,
                 skel
             )
         } else {
@@ -1744,7 +1850,7 @@ pub fn pack_file_outlines(
                 "### `{}` ({} lines · {} symbols)\n```\n{}```\n\n",
                 f.path,
                 f.line_count,
-                total_syms,
+                top_total,
                 skel
             )
         }
@@ -1797,7 +1903,7 @@ pub fn pack_file_outlines(
     let full_blocks: Vec<String> = outlines
         .iter()
         .zip(all_filtered.iter())
-        .map(|((f, syms), filt)| render_block(f, filt, syms.len(), 250))
+        .map(|((f, syms), filt)| render_block(f, syms, filt, 250))
         .collect();
     let full_total_toks: usize = full_blocks.iter().map(|b| estimate_tokens(b)).sum();
     let compact_trigger = if outlines.len() >= 3 {
@@ -1817,7 +1923,7 @@ pub fn pack_file_outlines(
         let pub_full_blocks: Vec<String> = outlines
             .iter()
             .zip(pub_filtered.iter())
-            .map(|((f, syms), filt)| render_block(f, filt, syms.len(), 250))
+            .map(|((f, syms), filt)| render_block(f, syms, filt, 250))
             .collect();
         let pub_total_toks: usize = pub_full_blocks.iter().map(|b| estimate_tokens(b)).sum();
         if pub_total_toks <= compact_trigger {
@@ -1830,7 +1936,7 @@ pub fn pack_file_outlines(
                 .iter()
                 .zip(pub_filtered.iter())
                 .zip(caps.into_iter())
-                .map(|(((f, syms), filt), cap)| render_block(f, filt, syms.len(), cap.max(8)))
+                .map(|(((f, syms), filt), cap)| render_block(f, syms, filt, cap.max(8)))
                 .collect()
         }
     };
