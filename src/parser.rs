@@ -204,6 +204,7 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         nested_spans: Vec::new(),
         returned_idents: std::collections::HashSet::new(),
         local_obj_return_idents: std::collections::HashMap::new(),
+        ancestors: Vec::with_capacity(64),
     };
 
     let t_walk = if crate::timings_active() {
@@ -995,7 +996,7 @@ struct NestedSpan {
     bind_end: usize,
 }
 
-struct ExtractCtx<'a> {
+struct ExtractCtx<'a, 't> {
     source: &'a str,
     lines: Vec<&'a str>,
     language: Language,
@@ -1022,11 +1023,73 @@ struct ExtractCtx<'a> {
     nested_spans: Vec<NestedSpan>,
     returned_idents: std::collections::HashSet<(String, String)>,
     local_obj_return_idents: std::collections::HashMap<(String, String), Vec<String>>,
+    ancestors: Vec<(Node<'t>, usize)>,
 }
 
-impl<'a> ExtractCtx<'a> {
+impl<'a, 't> ExtractCtx<'a, 't> {
+    #[inline]
     fn text(&self, node: Node) -> &'a str {
-        node.utf8_text(self.source.as_bytes()).unwrap_or("")
+        self.source
+            .get(node.start_byte()..node.end_byte())
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn parent_of(&self, n: Node<'t>) -> Option<Node<'t>> {
+        let target_id = n.id();
+        for i in (0..self.ancestors.len()).rev() {
+            if self.ancestors[i].0.id() == target_id {
+                return if i > 0 {
+                    Some(self.ancestors[i - 1].0)
+                } else {
+                    None
+                };
+            }
+        }
+        n.parent()
+    }
+
+    #[inline]
+    fn prev_sibling_of(&self, n: Node<'t>) -> Option<Node<'t>> {
+        let target_id = n.id();
+        for i in (0..self.ancestors.len()).rev() {
+            if self.ancestors[i].0.id() == target_id {
+                if i == 0 {
+                    return None;
+                }
+                let child_idx = self.ancestors[i].1;
+                return if child_idx > 0 {
+                    self.ancestors[i - 1].0.child(child_idx - 1)
+                } else {
+                    None
+                };
+            }
+        }
+        n.prev_sibling()
+    }
+
+    #[inline]
+    fn prev_named_sibling_of(&self, n: Node<'t>) -> Option<Node<'t>> {
+        let target_id = n.id();
+        for i in (0..self.ancestors.len()).rev() {
+            if self.ancestors[i].0.id() == target_id {
+                if i == 0 {
+                    return None;
+                }
+                let parent = self.ancestors[i - 1].0;
+                let mut idx = self.ancestors[i].1;
+                while idx > 0 {
+                    idx -= 1;
+                    if let Some(ch) = parent.child(idx) {
+                        if ch.is_named() {
+                            return Some(ch);
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        n.prev_named_sibling()
     }
 
     fn current_caller(&self) -> String {
@@ -1165,7 +1228,7 @@ impl<'a> ExtractCtx<'a> {
 }
 
 enum WalkEvent<'tree> {
-    Enter(Node<'tree>),
+    Enter(Node<'tree>, usize, usize),
     Exit {
         pushed_fn: bool,
         pushed_scope: bool,
@@ -1178,13 +1241,13 @@ enum WalkEvent<'tree> {
     },
 }
 
-fn walk_node(root: Node, ctx: &mut ExtractCtx) {
-    let mut stack: Vec<WalkEvent> = Vec::with_capacity(64);
-    stack.push(WalkEvent::Enter(root));
+fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
+    let mut stack: Vec<WalkEvent<'t>> = Vec::with_capacity(64);
+    stack.push(WalkEvent::Enter(root, 0, 0));
 
     while let Some(ev) = stack.pop() {
-        let node = match ev {
-            WalkEvent::Enter(n) => n,
+        let (node, depth, child_idx) = match ev {
+            WalkEvent::Enter(n, d, ci) => (n, d, ci),
             WalkEvent::Exit {
                 pushed_fn,
                 pushed_scope,
@@ -1226,6 +1289,21 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                 continue;
             }
         };
+        ctx.ancestors.truncate(depth);
+        ctx.ancestors.push((node, child_idx));
+
+        if !node.is_named() {
+            let cc = node.child_count();
+            for i in (0..cc).rev() {
+                if let Some(ch) = node.child(i) {
+                    if ch.is_named() || ch.child_count() > 0 {
+                        stack.push(WalkEvent::Enter(ch, depth + 1, i));
+                    }
+                }
+            }
+            continue;
+        }
+
         let kind = node.kind();
 
     // 1. Capture route / event string literals (prod code only, never import/export specifiers)
@@ -1235,7 +1313,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
             kind,
             "string" | "string_literal" | "string_fragment" | "interpreted_string_literal"
         )
-        && !is_inside_import_or_export(node)
+        && !is_inside_import_or_export(node, ctx)
     {
         let raw = ctx.text(node).trim_matches(|c| c == '"' || c == '\'' || c == '`');
         if is_interesting_literal(raw) {
@@ -1390,14 +1468,14 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
     }
 
     // 3. Capture local type / constructor bindings & struct/class field types
-    extract_local_binding(node, ctx);
-    extract_field_type(node, ctx);
+    extract_local_binding(node, kind, ctx);
+    extract_field_type(node, kind, ctx);
 
     // 4. Capture calls & cross-language type/struct/enum/component/action references
-    extract_call(node, ctx);
+    extract_call(node, kind, ctx);
     match ctx.language {
         Language::Rust => {
-            extract_rust_type_ref(node, ctx);
+            extract_rust_type_ref(node, kind, ctx);
             if kind == "macro_invocation" {
                 // Capture GPUI-style `actions!(namespace, [OpenNote, CloseTab, ...])` macro definitions
                 if ctx.active_fn_stack.is_empty() && extract_rust_actions_macro(node, ctx) {
@@ -1416,7 +1494,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
             }
         }
         Language::TypeScript | Language::Tsx | Language::JavaScript => {
-            extract_ts_type_ref(node, ctx);
+            extract_ts_type_ref(node, kind, ctx);
             if matches!(kind, "jsx_opening_element" | "jsx_self_closing_element") {
                 extract_ts_jsx_call(node, ctx);
             }
@@ -1439,7 +1517,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                     | "public_field_definition"
                     | "field_definition"
             ) {
-                extract_ts_value_ref(node, ctx);
+                extract_ts_value_ref(node, kind, ctx);
             }
             if !ctx.active_fn_stack.is_empty() && !ctx.file_is_test && ctx.in_test_depth == 0 {
                 if kind == "variable_declarator" {
@@ -1510,7 +1588,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
             }
         }
         Language::Python => {
-            extract_py_type_ref(node, ctx);
+            extract_py_type_ref(node, kind, ctx);
             if kind == "attribute" {
                 extract_py_property_read(node, ctx);
             } else if kind == "decorator" {
@@ -1531,11 +1609,11 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                         | "comparison_operator"
                 )
             {
-                extract_py_value_ref(node, ctx);
+                extract_py_value_ref(node, kind, ctx);
             }
         }
         Language::Go => {
-            extract_go_type_ref(node, ctx);
+            extract_go_type_ref(node, kind, ctx);
         }
         _ => {}
     }
@@ -1613,8 +1691,8 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
                     found
                 };
                 let class_has_deco = has_deco(node)
-                    || node
-                        .parent()
+                    || ctx
+                        .parent_of(node)
                         .filter(|p| p.kind() == "export_statement")
                         .map(has_deco)
                         .unwrap_or(false);
@@ -1631,7 +1709,7 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
     let mut pushed_fn = false;
     let mut nested_span_idx: Option<usize> = None;
 
-    if let Some((sym, enters_scope, is_callable)) = extract_symbol(node, ctx) {
+    if let Some((sym, enters_scope, is_callable)) = extract_symbol(node, kind, ctx) {
         let qname = sym.qualified_name.clone();
         let name = sym.name.clone();
         let is_nested_sym = sym.signature.starts_with("@nested ");
@@ -1771,45 +1849,39 @@ fn walk_node(root: Node, ctx: &mut ExtractCtx) {
         }
 
         let child_count = node.child_count();
-        if child_count > 0 {
-            let mut cursor = node.walk();
-            let start_idx = stack.len();
-            for child in node.children(&mut cursor) {
-                stack.push(WalkEvent::Enter(child));
+        for i in (0..child_count).rev() {
+            if let Some(ch) = node.child(i) {
+                if ch.is_named() || ch.child_count() > 0 {
+                    stack.push(WalkEvent::Enter(ch, depth + 1, i));
+                }
             }
-            stack[start_idx..].reverse();
         }
     }
 }
 
-fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, bool)> {
-    let kind = node.kind();
+fn extract_symbol<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    ctx: &ExtractCtx<'a, 't>,
+) -> Option<(ParsedSymbol, bool, bool)> {
     let start_line = node.start_position().row + 1;
     let end_line = node.end_position().row + 1;
-    let parent_is_export = node
-        .parent()
-        .map(|p| {
-            p.kind() == "export_statement"
-                || (p.kind() == "ambient_declaration"
-                    && p.parent()
-                        .map(|gp| gp.kind() == "export_statement")
-                        .unwrap_or(false))
-        })
-        .unwrap_or(false);
 
     match ctx.language {
         Language::Rust => {
             // Only true public items (`pub fn`, `pub struct`, etc.) are `exported`;
             // crate/module-restricted items (`pub(crate)`, `pub(super)`, `pub(in ...)`) stay internal
             // so public API symbols always win impact tie-breaks over internal helpers.
-            let trimmed = ctx.text(node).trim_start();
-            let exported = trimmed.starts_with("pub")
-                && !trimmed.starts_with("pub(")
-                && trimmed
-                    .as_bytes()
-                    .get(3)
-                    .map(|b| b.is_ascii_whitespace())
-                    .unwrap_or(false);
+            let is_rust_pub = || {
+                let trimmed = ctx.text(node).trim_start();
+                trimmed.starts_with("pub")
+                    && !trimmed.starts_with("pub(")
+                    && trimmed
+                        .as_bytes()
+                        .get(3)
+                        .map(|b| b.is_ascii_whitespace())
+                        .unwrap_or(false)
+            };
             match kind {
                 "function_item" => {
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
@@ -1819,7 +1891,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                         SymbolKind::Method
                     };
                     Some((
-                        make_sym(name, sym_kind, start_line, end_line, exported, Vec::new(), node, ctx),
+                        make_sym(name, sym_kind, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         false,
                         true,
                     ))
@@ -1827,7 +1899,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                 "struct_item" => {
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                     Some((
-                        make_sym(name, SymbolKind::Struct, start_line, end_line, exported, Vec::new(), node, ctx),
+                        make_sym(name, SymbolKind::Struct, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         true,
                         false,
                     ))
@@ -1835,7 +1907,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                 "enum_item" => {
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                     Some((
-                        make_sym(name, SymbolKind::Enum, start_line, end_line, exported, Vec::new(), node, ctx),
+                        make_sym(name, SymbolKind::Enum, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         true,
                         false,
                     ))
@@ -1843,7 +1915,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                 "trait_item" => {
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                     Some((
-                        make_sym(name, SymbolKind::Trait, start_line, end_line, exported, Vec::new(), node, ctx),
+                        make_sym(name, SymbolKind::Trait, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         true,
                         false,
                     ))
@@ -1851,7 +1923,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                 "type_item" => {
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                     Some((
-                        make_sym(name, SymbolKind::TypeAlias, start_line, end_line, exported, Vec::new(), node, ctx),
+                        make_sym(name, SymbolKind::TypeAlias, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         false,
                         false,
                     ))
@@ -1862,7 +1934,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     }
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
                     Some((
-                        make_sym(name, SymbolKind::Constant, start_line, end_line, exported, Vec::new(), node, ctx),
+                        make_sym(name, SymbolKind::Constant, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         false,
                         false,
                     ))
@@ -1880,12 +1952,24 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
             }
         }
         Language::TypeScript | Language::Tsx | Language::JavaScript => {
-            let is_ambient = ctx.in_ambient_depth > 0
-                || node
-                    .parent()
-                    .map(|p| p.kind() == "ambient_declaration")
-                    .unwrap_or(false);
+            let check_parent_is_export = || {
+                ctx.parent_of(node)
+                    .map(|p| {
+                        p.kind() == "export_statement"
+                            || (p.kind() == "ambient_declaration"
+                                && ctx
+                                    .parent_of(p)
+                                    .map(|gp| gp.kind() == "export_statement")
+                                    .unwrap_or(false))
+                    })
+                    .unwrap_or(false)
+            };
             let finalize_ts = |mut sym: ParsedSymbol| -> ParsedSymbol {
+                let is_ambient = ctx.in_ambient_depth > 0
+                    || ctx
+                        .parent_of(node)
+                        .map(|p| p.kind() == "ambient_declaration")
+                        .unwrap_or(false);
                 if is_ambient && !sym.signature.starts_with("declare ") {
                     sym.signature = format!("declare {}", sym.signature);
                 }
@@ -1897,25 +1981,22 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                         if ctx.seen_nested_qnames.contains(&qname) {
                             return None;
                         }
-                        let mut sym = make_sym(
+                        let mut sym = make_sym_nested(
                             name,
                             SymbolKind::Function,
                             start_line,
                             end_line,
-                            false,
-                            Vec::new(),
                             node,
                             ctx,
                         );
                         sym.qualified_name = qname;
-                        sym.exported = false;
-                        sym.body_snippet.clear();
                         sym.signature = format!("@nested {}", sym.signature);
                         return Some((sym, false, true));
                     }
                     let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let parent_is_export = check_parent_is_export();
                     let anchor = if parent_is_export {
-                        node.parent().unwrap_or(node)
+                        ctx.parent_of(node).unwrap_or(node)
                     } else {
                         node
                     };
@@ -1947,8 +2028,8 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     if name.is_empty() {
                         return None;
                     }
-                    let eff_start = if node
-                        .parent()
+                    let parent_opt = ctx.parent_of(node);
+                    let eff_start = if parent_opt
                         .map(|p| p.kind() == "class_body")
                         .unwrap_or(false)
                     {
@@ -1976,14 +2057,14 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     // A shorthand method inside a nested object literal within a function/method body
                     // (e.g. `FastifyAdapter::versionConstraint::storage` returning `{ get() {} }`)
                     // must carry its enclosing callable/object path instead of clashing with `FastifyAdapter::get`!
-                    if node.parent().map(|p| p.kind() == "object").unwrap_or(false)
+                    if parent_opt.map(|p| p.kind() == "object").unwrap_or(false)
                         && !ctx.active_fn_stack.is_empty()
                     {
                         let mut parts: Vec<String> = Vec::new();
                         if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
                             parts.push(enclosing_fn.clone());
                         }
-                        if let Some(obj_parent) = node.parent().and_then(|o| o.parent()) {
+                        if let Some(obj_parent) = parent_opt.and_then(|o| ctx.parent_of(o)) {
                             let obj_label = match obj_parent.kind() {
                                 "variable_declarator" | "public_field_definition"
                                 | "field_definition" => obj_parent
@@ -2012,15 +2093,8 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     if name.is_empty() {
                         return None;
                     }
-                    // For `method_signature`:
-                    // - Inside `interface_body`: always index (`CanActivate::canActivate`).
-                    // - Inside `class_body`: skip ONLY if a sibling `method_definition` with the same
-                    //   name exists (folds concrete overloads like `NestFactoryStatic::create` into the
-                    //   implementation body!), while keeping bodyless optional base methods like
-                    //   `ContextCreator::getGlobalMetadata?<T>(...)` / `Creator::extra?()`.
-                    // - Anywhere else (inline parameter object types): skip.
                     if kind == "method_signature" {
-                        let Some(parent) = node.parent() else {
+                        let Some(parent) = ctx.parent_of(node) else {
                             return None;
                         };
                         if ctx.scope_stack.is_empty() {
@@ -2096,7 +2170,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                             SymbolKind::Class,
                             start_line,
                             end_line,
-                            parent_is_export,
+                            check_parent_is_export(),
                             supertypes,
                             node,
                             ctx,
@@ -2114,7 +2188,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                             SymbolKind::Interface,
                             start_line,
                             end_line,
-                            parent_is_export,
+                            check_parent_is_export(),
                             supertypes,
                             node,
                             ctx,
@@ -2131,7 +2205,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                             SymbolKind::TypeAlias,
                             start_line,
                             end_line,
-                            parent_is_export,
+                            check_parent_is_export(),
                             Vec::new(),
                             node,
                             ctx,
@@ -2148,7 +2222,7 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                             SymbolKind::Enum,
                             start_line,
                             end_line,
-                            parent_is_export,
+                            check_parent_is_export(),
                             Vec::new(),
                             node,
                             ctx,
@@ -2164,19 +2238,15 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                         if ctx.seen_nested_qnames.contains(&qname) {
                             return None;
                         }
-                        let mut sym = make_sym(
+                        let mut sym = make_sym_nested(
                             name,
                             SymbolKind::Function,
                             start_line,
                             end_line,
-                            false,
-                            Vec::new(),
                             node,
                             ctx,
                         );
                         sym.qualified_name = qname;
-                        sym.exported = false;
-                        sym.body_snippet.clear();
                         sym.signature = format!("@nested {}", sym.signature);
                         return Some((sym, false, true));
                     }
@@ -2188,14 +2258,14 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     if !is_ident(name) {
                         return None;
                     }
-                    let exported = node
-                        .parent()
-                        .and_then(|p| p.parent())
+                    let exported = ctx
+                        .parent_of(node)
+                        .and_then(|p| ctx.parent_of(p))
                         .map(|gp| {
                             gp.kind() == "export_statement"
                                 || (gp.kind() == "ambient_declaration"
-                                    && gp
-                                        .parent()
+                                    && ctx
+                                        .parent_of(gp)
                                         .map(|ggp| ggp.kind() == "export_statement")
                                         .unwrap_or(false))
                         })
@@ -2320,14 +2390,14 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                 // (`class A: def m: def inner:`) from a method of a class nested inside a function
                 // (`def test_x(): class Model(BaseModel): def foo(self):`).
                 let mut enclosing_def_kind = "";
-                let mut cur_p = node.parent();
+                let mut cur_p = ctx.parent_of(node);
                 while let Some(p) = cur_p {
                     let pk = p.kind();
                     if pk == "class_definition" || pk == "function_definition" {
                         enclosing_def_kind = pk;
                         break;
                     }
-                    cur_p = p.parent();
+                    cur_p = ctx.parent_of(p);
                 }
                 let is_nested_fn = enclosing_def_kind == "function_definition";
                 let sym_kind = if enclosing_def_kind == "class_definition" {
@@ -2342,8 +2412,8 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                 // Include leading `@decorator` lines (`decorated_definition` wrapper) in symbol span,
                 // and mark `@property` / `@cached_property` getters in signature so attribute reads
                 // (`client.is_closed`, `response.text`) resolve as property references!
-                let dec_parent = node
-                    .parent()
+                let dec_parent = ctx
+                    .parent_of(node)
                     .filter(|p| p.kind() == "decorated_definition");
                 // Skip `@overload` / `@typing.overload` type-stub declarations in `.py` files so
                 // they never duplicate the real implementation symbol and make calls ambiguous.
@@ -2528,8 +2598,8 @@ fn extract_symbol(node: Node, ctx: &ExtractCtx) -> Option<(ParsedSymbol, bool, b
                     }
                 }
                 let is_nested_cls = !ctx.active_fn_stack.is_empty();
-                let eff_start = node
-                    .parent()
+                let eff_start = ctx
+                    .parent_of(node)
                     .filter(|p| p.kind() == "decorated_definition")
                     .map(|p| p.start_position().row + 1)
                     .unwrap_or(start_line);
@@ -2910,8 +2980,8 @@ fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
     }
 }
 
-fn has_rust_cfg_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
-    let mut prev = node.prev_sibling();
+fn has_rust_cfg_test_attr<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> bool {
+    let mut prev = ctx.prev_sibling_of(node);
     while let Some(sib) = prev {
         if sib.kind() == "attribute_item" {
             let txt = ctx.text(sib).replace(' ', "");
@@ -2920,9 +2990,9 @@ fn has_rust_cfg_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
             {
                 return true;
             }
-            prev = sib.prev_sibling();
+            prev = ctx.prev_sibling_of(sib);
         } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
-            prev = sib.prev_sibling();
+            prev = ctx.prev_sibling_of(sib);
         } else {
             break;
         }
@@ -2930,11 +3000,11 @@ fn has_rust_cfg_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
     false
 }
 
-fn has_rust_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
+fn has_rust_test_attr<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> bool {
     if ctx.language != Language::Rust {
         return false;
     }
-    let mut prev = node.prev_sibling();
+    let mut prev = ctx.prev_sibling_of(node);
     while let Some(sib) = prev {
         if sib.kind() == "attribute_item" {
             let txt = ctx.text(sib).replace(' ', "");
@@ -2946,9 +3016,9 @@ fn has_rust_test_attr(node: Node, ctx: &ExtractCtx) -> bool {
             {
                 return true;
             }
-            prev = sib.prev_sibling();
+            prev = ctx.prev_sibling_of(sib);
         } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
-            prev = sib.prev_sibling();
+            prev = ctx.prev_sibling_of(sib);
         } else {
             break;
         }
@@ -2989,15 +3059,15 @@ fn extract_body_snippet(
     truncate_str(&collapsed, max_chars)
 }
 
-fn make_sym(
+fn make_sym<'a, 't>(
     name: &str,
     kind: SymbolKind,
     start_line: usize,
     end_line: usize,
     exported: bool,
     supertypes: Vec<String>,
-    node: Node,
-    ctx: &ExtractCtx,
+    node: Node<'t>,
+    ctx: &ExtractCtx<'a, 't>,
 ) -> ParsedSymbol {
     let sym_is_test = ctx.file_is_test || ctx.in_test_depth > 0 || has_rust_test_attr(node, ctx);
     let body_snippet = extract_body_snippet(node, kind, start_line, end_line, sym_is_test, ctx);
@@ -3016,19 +3086,45 @@ fn make_sym(
     }
 }
 
-fn ts_overload_group_start_line(
-    anchor: Node,
+/// Fast symbol constructor for `@nested` JS/TS functions: skips `extract_body_snippet`
+/// (nested symbols are never indexed in FTS) and avoids unnecessary `ctx.qualify` work.
+fn make_sym_nested<'a, 't>(
+    name: &str,
+    kind: SymbolKind,
+    start_line: usize,
+    end_line: usize,
+    node: Node<'t>,
+    ctx: &ExtractCtx<'a, 't>,
+) -> ParsedSymbol {
+    let sym_is_test = ctx.file_is_test || ctx.in_test_depth > 0;
+    ParsedSymbol {
+        name: name.to_string(),
+        qualified_name: String::new(),
+        kind,
+        start_line,
+        end_line,
+        signature: ctx.extract_signature(node),
+        doc: ctx.doc_above(start_line),
+        body_snippet: String::new(),
+        exported: false,
+        is_test: sym_is_test,
+        supertypes: Vec::new(),
+    }
+}
+
+fn ts_overload_group_start_line<'a, 't>(
+    anchor: Node<'t>,
     name: &str,
     sig_kind: &str,
     impl_start_line: usize,
-    ctx: &ExtractCtx,
+    ctx: &ExtractCtx<'a, 't>,
 ) -> usize {
     let mut start = impl_start_line;
-    let mut prev = anchor.prev_named_sibling();
+    let mut prev = ctx.prev_named_sibling_of(anchor);
     while let Some(sib) = prev {
         let sk = sib.kind();
         if sk == "comment" {
-            prev = sib.prev_named_sibling();
+            prev = ctx.prev_named_sibling_of(sib);
             continue;
         }
         let sig_node = if sk == sig_kind {
@@ -3053,7 +3149,7 @@ fn ts_overload_group_start_line(
                 .unwrap_or("");
             if sig_name == name {
                 start = start.min(sib.start_position().row + 1);
-                prev = sib.prev_named_sibling();
+                prev = ctx.prev_named_sibling_of(sib);
                 continue;
             }
         }
@@ -3164,7 +3260,7 @@ fn ts_unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     node
 }
 
-fn ts_nested_fn_info<'a>(node: Node<'a>, ctx: &ExtractCtx<'a>) -> Option<(&'a str, String)> {
+fn ts_nested_fn_info<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<(&'a str, String)> {
     if !matches!(
         ctx.language,
         Language::TypeScript | Language::Tsx | Language::JavaScript
@@ -3995,7 +4091,7 @@ fn extract_go_rhs_hint(val: Node, ctx: &ExtractCtx) -> Option<String> {
     None
 }
 
-fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
+fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     if ctx.scope_stack.is_empty() {
         return;
     }
@@ -4003,7 +4099,7 @@ fn extract_field_type(node: Node, ctx: &mut ExtractCtx) {
     if owner.is_empty() {
         return;
     }
-    match (ctx.language, node.kind()) {
+    match (ctx.language, kind) {
         // Rust struct field: `pub payload: RecordPayload`
         (Language::Rust, "field_declaration") => {
             if let (Some(n), Some(t)) = (
@@ -4445,8 +4541,7 @@ fn extract_ts_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Strin
     Some((fname.to_string(), fty))
 }
 
-fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
-    let kind = node.kind();
+fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     match (ctx.language, kind) {
         // TS generic type parameter bounds: `<TInjector extends Injector = Injector>` -> bind `TInjector -> Injector`
         (Language::TypeScript | Language::Tsx, "type_parameter") => {
@@ -4624,9 +4719,9 @@ fn extract_local_binding(node: Node, ctx: &mut ExtractCtx) {
             Language::TypeScript | Language::Tsx | Language::JavaScript,
             "required_parameter" | "optional_parameter",
         ) => {
-            let in_callable_owner = node
-                .parent()
-                .and_then(|fp| fp.parent())
+            let in_callable_owner = ctx
+                .parent_of(node)
+                .and_then(|fp| ctx.parent_of(fp))
                 .map(|owner| {
                     matches!(
                         owner.kind(),
@@ -5023,8 +5118,7 @@ fn strip_rust_turbofish(raw: &str) -> &str {
     trimmed
 }
 
-fn extract_call(node: Node, ctx: &mut ExtractCtx) {
-    let kind = node.kind();
+fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     let line = node.start_position().row + 1;
 
     let fn_node = match (ctx.language, kind) {
@@ -5591,8 +5685,7 @@ fn emit_rust_type_ref(name: &str, line: usize, ctx: &mut ExtractCtx) {
 /// Extract Rust type/struct/enum/action usages (`TreeUndo { ... }`, `TreeUndo::Delete`,
 /// `|_: &OpenNote, ...|`, `Vec<TreeUndo>`) as `@type` references so `ripgraph impact`
 /// answers cross-file "who uses this type/enum/action?" with exact enclosing functions and lines.
-fn extract_rust_type_ref(node: Node, ctx: &mut ExtractCtx) {
-    let kind = node.kind();
+fn extract_rust_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     let line = node.start_position().row + 1;
     match kind {
         "struct_expression" => {
@@ -5613,7 +5706,7 @@ fn extract_rust_type_ref(node: Node, ctx: &mut ExtractCtx) {
         }
         "scoped_identifier" => {
             // Skip `use ...;` declarations (handled by Layer 1 imports)
-            let mut cur = node.parent();
+            let mut cur = ctx.parent_of(node);
             while let Some(p) = cur {
                 if p.kind() == "use_declaration" {
                     return;
@@ -5621,7 +5714,7 @@ fn extract_rust_type_ref(node: Node, ctx: &mut ExtractCtx) {
                 if matches!(p.kind(), "function_item" | "block" | "impl_item" | "source_file") {
                     break;
                 }
-                cur = p.parent();
+                cur = ctx.parent_of(p);
             }
             let raw = ctx.text(node).trim();
             for seg in raw.split("::") {
@@ -5631,7 +5724,7 @@ fn extract_rust_type_ref(node: Node, ctx: &mut ExtractCtx) {
         "type_identifier" => {
             // Skip the defining name of `struct Foo` / `enum Foo` / `trait Foo` / `type Foo`
             // and the `impl Foo` header target (methods inside `impl Foo` already link to `Foo`).
-            if let Some(parent) = node.parent() {
+            if let Some(parent) = ctx.parent_of(node) {
                 if matches!(
                     parent.kind(),
                     "struct_item" | "enum_item" | "trait_item" | "type_item"
@@ -5662,12 +5755,11 @@ fn extract_rust_type_ref(node: Node, ctx: &mut ExtractCtx) {
 
 /// Extract TypeScript/TSX/JS type, interface, and class references
 /// (`foo: AuthConfig`, `new AuthService()`) as `@type` references.
-fn extract_ts_type_ref(node: Node, ctx: &mut ExtractCtx) {
-    let kind = node.kind();
+fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     let line = node.start_position().row + 1;
     match kind {
         "type_identifier" => {
-            if let Some(parent) = node.parent() {
+            if let Some(parent) = ctx.parent_of(node) {
                 if matches!(
                     parent.kind(),
                     "interface_declaration"
@@ -5746,9 +5838,9 @@ fn extract_ts_jsx_call(node: Node, ctx: &mut ExtractCtx) {
 
 /// Extract TypeScript/JS getter reads (`moduleRef.middlewares`, `this.value`, `holder?.value`)
 /// as `@prop:<receiver>` and setter writes (`holder.value = 5`, `this.value = 5`) as `@prop_set:<receiver>`.
-fn extract_ts_property_read(node: Node, ctx: &mut ExtractCtx) {
+fn extract_ts_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let mut is_lhs_write = false;
-    if let Some(parent) = node.parent() {
+    if let Some(parent) = ctx.parent_of(node) {
         let pk = parent.kind();
         // Skip `obj.method(...)` — already captured by `extract_call`
         if pk == "call_expression"
@@ -6000,8 +6092,8 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
 /// (e.g. `setTimeout(useLater, 10)`, `onClick={handleSave}`, `onContextMenu={this.handleMenu}`,
 /// `const x = React.useSyncExternalStore || polyfill`, `{ value: drainBuffer }`, `@Sealed`)
 /// using strict `@val` / `@val:<recv>` tags resolved ONLY against lexical imports & same-file symbols.
-fn extract_ts_value_ref(node: Node, ctx: &mut ExtractCtx) {
-    match node.kind() {
+fn extract_ts_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
+    match kind {
         "call_expression" => {
             if let Some(args) = node.child_by_field_name("arguments") {
                 let mut cursor = args.walk();
@@ -6206,8 +6298,8 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
 /// returns, assignments, or collection entries (e.g. `asyncio.to_thread(generate_pdf_response, ...)`,
 /// `tasks.add_task(fn)`, `Depends(get_db)`, `HANDLERS = [fn]`, `return fn`) using strict `@val` /
 /// `@val:<recv>` tags resolved ONLY against lexical imports & same-file symbols.
-fn extract_py_value_ref(node: Node, ctx: &mut ExtractCtx) {
-    match node.kind() {
+fn extract_py_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
+    match kind {
         "call" => {
             if let Some(args) = node.child_by_field_name("arguments") {
                 let mut cursor = args.walk();
@@ -6269,8 +6361,7 @@ fn extract_py_value_ref(node: Node, ctx: &mut ExtractCtx) {
     }
 }
 
-fn extract_py_type_ref(node: Node, ctx: &mut ExtractCtx) {
-    let kind = node.kind();
+fn extract_py_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     let line = node.start_position().row + 1;
     match kind {
         "type" => {
@@ -6494,9 +6585,9 @@ fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
 /// as `@prop:<receiver>` and LHS attribute writes (`self.base_url = ...`, `self.is_closed = False`)
 /// as `@prop_set:<receiver>` so resolver.rs can link getters/setters AND distinguish plain attributes
 /// (`Response.is_closed`) from `@property` getters (`BaseClient.is_closed`).
-fn extract_py_property_read(node: Node, ctx: &mut ExtractCtx) {
+fn extract_py_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let mut is_lhs_write = false;
-    if let Some(parent) = node.parent() {
+    if let Some(parent) = ctx.parent_of(node) {
         let pk = parent.kind();
         // Skip `obj.method(...)` — already captured by `extract_call`
         if pk == "call"
@@ -6546,11 +6637,12 @@ fn extract_py_property_read(node: Node, ctx: &mut ExtractCtx) {
         let mut anc = Some(parent);
         while let Some(a) = anc {
             if a.kind() == "attribute" {
-                anc = a.parent();
+                anc = ctx.parent_of(a);
                 continue;
             }
             if a.kind() == "argument_list"
-                && a.parent()
+                && ctx
+                    .parent_of(a)
                     .map(|gp| gp.kind() == "class_definition")
                     .unwrap_or(false)
             {
@@ -6597,12 +6689,11 @@ fn extract_py_property_read(node: Node, ctx: &mut ExtractCtx) {
 }
 
 /// Extract Go struct/interface type references (`cfg Config`, `Server{...}`) as `@type` references.
-fn extract_go_type_ref(node: Node, ctx: &mut ExtractCtx) {
-    let kind = node.kind();
+fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     let line = node.start_position().row + 1;
     match kind {
         "type_identifier" => {
-            if let Some(parent) = node.parent() {
+            if let Some(parent) = ctx.parent_of(node) {
                 if parent.kind() == "type_spec"
                     && parent
                         .child_by_field_name("name")
@@ -6691,17 +6782,17 @@ fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
     found
 }
 
-fn has_rust_macro_export_attr(node: Node, ctx: &ExtractCtx) -> bool {
-    let mut cur = node.prev_sibling();
+fn has_rust_macro_export_attr<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> bool {
+    let mut cur = ctx.prev_sibling_of(node);
     while let Some(sib) = cur {
         if sib.kind() == "attribute_item" {
             let txt = ctx.text(sib);
             if txt.contains("macro_export") {
                 return true;
             }
-            cur = sib.prev_sibling();
+            cur = ctx.prev_sibling_of(sib);
         } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
-            cur = sib.prev_sibling();
+            cur = ctx.prev_sibling_of(sib);
         } else {
             break;
         }
@@ -6805,6 +6896,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         nested_spans: Vec::new(),
         returned_idents: std::collections::HashSet::new(),
         local_obj_return_idents: std::collections::HashMap::new(),
+        ancestors: Vec::with_capacity(64),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);
 
@@ -7072,8 +7164,8 @@ fn is_noise_call(lang: Language, name: &str) -> bool {
     )
 }
 
-fn is_inside_import_or_export(node: Node) -> bool {
-    let mut cur = node.parent();
+fn is_inside_import_or_export<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> bool {
+    let mut cur = ctx.parent_of(node);
     for _ in 0..4 {
         let Some(p) = cur else {
             break;
@@ -7088,7 +7180,7 @@ fn is_inside_import_or_export(node: Node) -> bool {
         ) {
             return true;
         }
-        cur = p.parent();
+        cur = ctx.parent_of(p);
     }
     false
 }
