@@ -1907,11 +1907,40 @@ pub fn run_map_with_options(
 ) -> Result<String> {
     let mut store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
     let edges = store.all_edges()?;
+    let pr = CodeGraph::compute_file_pagerank(&files, &edges, None, 0.85, 20);
+    drop(edges);
 
-    let graph = CodeGraph::build(files.clone(), symbols.clone(), edges);
-    let pr = graph.file_pagerank(None, 0.85, 20);
+    // Rank filtered files first so we only load symbols for files that can possibly fit
+    // inside `budget_tokens` (each file entry consumes >= 20 tokens; 10 tok/file is a safe
+    // upper bound, slashing `map` symbol load from 190k to ~2k on large repos).
+    let mut ranked: Vec<(&model::FileRecord, f64)> = files
+        .iter()
+        .filter(|f| {
+            if let Some(pref) = focus {
+                let p = pref.trim().replace('\\', "/").to_ascii_lowercase();
+                if !p.is_empty() {
+                    return f.path.to_ascii_lowercase().contains(&p);
+                }
+            }
+            true
+        })
+        .map(|f| {
+            let mut r = pr.get(&f.id).copied().unwrap_or(0.0);
+            if f.is_test {
+                r *= 0.4;
+            }
+            (f, r)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.path.cmp(&b.0.path))
+    });
+    let max_needed = ((budget_tokens.max(300) / 10).max(120)).min(ranked.len());
+    let top_fids: Vec<i64> = ranked.iter().take(max_needed).map(|(f, _)| f.id).collect();
+    let symbols = store.symbols_for_file_ids(&top_fids)?;
 
     let (file_roles, role_source): (Option<HashMap<String, (String, f64)>>, Option<String>) =
         if semantic {
@@ -1919,32 +1948,8 @@ pub fn run_map_with_options(
             for s in &symbols {
                 syms_by_file.entry(s.file_id).or_default().push(s);
             }
-            let mut ranked: Vec<(&model::FileRecord, f64)> = files
-                .iter()
-                .filter(|f| {
-                    if let Some(pref) = focus {
-                        let p = pref.trim().replace('\\', "/").to_ascii_lowercase();
-                        if !p.is_empty() {
-                            return f.path.to_ascii_lowercase().contains(&p);
-                        }
-                    }
-                    true
-                })
-                .map(|f| {
-                    let mut r = pr.get(&f.id).copied().unwrap_or(0.0);
-                    if f.is_test {
-                        r *= 0.4;
-                    }
-                    (f, r)
-                })
-                .collect();
-            ranked.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.path.cmp(&b.0.path))
-            });
             let top_files: Vec<&model::FileRecord> =
-                ranked.into_iter().take(12).map(|(f, _)| f).collect();
+                ranked.iter().take(12).map(|(f, _)| *f).collect();
 
             let cached = store.get_file_roles().unwrap_or_default();
             let (clf_name, newly) =
@@ -2068,7 +2073,10 @@ pub fn run_path(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+    let files = store.all_files()?;
+    let symbols = store.all_symbols_lite(&files, true)?;
+    let edges = store.all_edges()?;
+    let graph = CodeGraph::build(files, symbols, edges);
     let (from_sym, to_sym, paths) = graph.find_shortest_paths(from_query, to_query, max_hops)?;
 
     if format == OutputFormat::Json {
@@ -2207,8 +2215,10 @@ pub fn run_diff_with_options(
     }
 
     let store = ensure_synced(repo_root, auto_sync)?;
-    let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?)
-        .with_raw_calls(store.raw_calls()?);
+    let files = store.all_files()?;
+    let symbols = store.all_symbols_lite(&files, true)?;
+    let edges = store.all_edges()?;
+    let mut graph = CodeGraph::build(files, symbols, edges);
 
     let mut changed_syms: Vec<model::Symbol> = Vec::new();
     let mut seen_ids: HashSet<i64> = HashSet::new();
@@ -2230,6 +2240,16 @@ pub fn run_diff_with_options(
         }
     }
     changed_syms.truncate(if tests_only { 24 } else { 12 });
+
+    // Load only the raw calls for the changed symbol names (<= 24 names) instead of all 2.5M calls.
+    if !changed_syms.is_empty() {
+        let mut names: Vec<&str> = changed_syms.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        if let Ok(raw_calls) = store.raw_calls_for_callees(&names) {
+            graph.insert_raw_calls(raw_calls);
+        }
+    }
 
     let mut entries = Vec::new();
     for sym in &changed_syms {
@@ -2433,7 +2453,10 @@ pub fn run_arch_with_options(
 ) -> Result<String> {
     if clusters {
         let store = ensure_synced(repo_root, auto_sync)?;
-        let graph = CodeGraph::build(store.all_files()?, store.all_symbols()?, store.all_edges()?);
+        let files = store.all_files()?;
+        let symbols = store.all_symbols_lite(&files, false)?;
+        let edges = store.all_edges()?;
+        let graph = CodeGraph::build(files, symbols, edges);
         let (mut comms, mut cross_edges, god_nodes) = graph.detect_louvain_communities(focus);
         let cycles = graph.find_file_cycles();
         let max_c = (budget_tokens / 100).clamp(6, 25);
@@ -2536,10 +2559,9 @@ pub fn run_arch_with_options(
     }
     let mut store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
+    let symbols = store.all_symbols_lite(&files, semantic)?;
     let edges = store.all_edges()?;
-    let graph = CodeGraph::build(files.clone(), symbols.clone(), edges.clone());
-    let pr = graph.file_pagerank(None, 0.85, 20);
+    let pr = CodeGraph::compute_file_pagerank(&files, &edges, None, 0.85, 20);
 
     let file_by_id: HashMap<i64, &model::FileRecord> = files.iter().map(|f| (f.id, f)).collect();
     let mut syms_by_file: HashMap<i64, Vec<&model::Symbol>> = HashMap::new();
@@ -3936,16 +3958,13 @@ pub fn run_report(
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
+    let symbols = store.all_symbols_lite(&files, true)?;
     let edges = store.all_edges()?;
-    let raw_calls = store.raw_calls()?;
     let cached_roles = store.get_file_roles().unwrap_or_default();
 
-    let graph = CodeGraph::build(files.clone(), symbols.clone(), edges.clone())
-        .with_raw_calls(raw_calls);
-    let (clusters, cross_edges, god_nodes) = graph.detect_louvain_communities(None);
-    let file_cycles = graph.find_file_cycles();
-    let dead = graph.find_dead_symbols(None, false, None);
+    let files_len = files.len();
+    let symbols_len = symbols.len();
+    let edges_len = edges.len();
 
     let mut lang_counts: HashMap<&'static str, usize> = HashMap::new();
     for f in &files {
@@ -3962,13 +3981,37 @@ pub fn run_report(
     entrypoints.sort();
     entrypoints.dedup();
 
+    let mut graph = CodeGraph::build(files, symbols, edges);
+    let (clusters, cross_edges, god_nodes) = graph.detect_louvain_communities(None);
+    let file_cycles = graph.find_file_cycles();
+
+    // Two-pass targeted raw_calls for dead-code check: pass 1 with empty raw_calls yields a strict
+    // superset of candidate names; load raw calls ONLY for those names instead of all 2.5M calls!
+    let dead_cand = graph.find_dead_symbols(None, false, None);
+    let mut cand_names: Vec<String> = dead_cand
+        .unused
+        .iter()
+        .chain(dead_cand.test_only.iter())
+        .map(|d| d.symbol.name.clone())
+        .collect();
+    cand_names.sort();
+    cand_names.dedup();
+    let dead = if !cand_names.is_empty() {
+        let name_refs: Vec<&str> = cand_names.iter().map(|s| s.as_str()).collect();
+        let raw_calls = store.raw_calls_for_callees(&name_refs)?;
+        graph.insert_raw_calls(raw_calls);
+        graph.find_dead_symbols(None, false, None)
+    } else {
+        dead_cand
+    };
+
     let mut md = String::new();
     md.push_str(&format!("# Repository Graph Report: `{}`\n\n", repo_display_name(repo_root)));
     md.push_str(&format!(
         "- **Files:** {} · **Symbols:** {} · **Edges:** {}\n",
-        files.len(),
-        symbols.len(),
-        edges.len()
+        files_len,
+        symbols_len,
+        edges_len
     ));
     let langs_str: Vec<String> = lang_vec
         .iter()

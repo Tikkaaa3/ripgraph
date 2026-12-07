@@ -237,7 +237,31 @@ impl CodeGraph {
         damping: f64,
         iters: usize,
     ) -> HashMap<i64, f64> {
-        let n = self.files.len();
+        Self::file_pagerank_from_ids(self.files.keys().copied(), self.files.len(), &self.edges, seeds, damping, iters)
+    }
+
+    /// Standalone file PageRank over raw `files` and `edges` without building a full `CodeGraph`.
+    pub fn compute_file_pagerank(
+        files: &[FileRecord],
+        edges: &[GraphEdge],
+        seeds: Option<&HashMap<i64, f64>>,
+        damping: f64,
+        iters: usize,
+    ) -> HashMap<i64, f64> {
+        Self::file_pagerank_from_ids(files.iter().map(|f| f.id), files.len(), edges, seeds, damping, iters)
+    }
+
+    fn file_pagerank_from_ids<I>(
+        file_ids: I,
+        n: usize,
+        edges: &[GraphEdge],
+        seeds: Option<&HashMap<i64, f64>>,
+        damping: f64,
+        iters: usize,
+    ) -> HashMap<i64, f64>
+    where
+        I: Iterator<Item = i64>,
+    {
         if n == 0 {
             return HashMap::new();
         }
@@ -245,7 +269,7 @@ impl CodeGraph {
         let mut out_links: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
         let mut out_weight_sum: HashMap<i64, f64> = HashMap::new();
 
-        for e in &self.edges {
+        for e in edges {
             if e.src_file_id == e.dst_file_id {
                 continue;
             }
@@ -270,19 +294,19 @@ impl CodeGraph {
         if let Some(s) = seeds {
             let sum: f64 = s.values().copied().filter(|v| *v > 0.0).sum();
             if sum > 0.0 {
-                for &fid in self.files.keys() {
+                for fid in file_ids {
                     let v = s.get(&fid).copied().unwrap_or(0.0).max(0.0) / sum;
                     teleport.insert(fid, v);
                 }
             } else {
                 let u = 1.0 / (n as f64);
-                for &fid in self.files.keys() {
+                for fid in file_ids {
                     teleport.insert(fid, u);
                 }
             }
         } else {
             let u = 1.0 / (n as f64);
-            for &fid in self.files.keys() {
+            for fid in file_ids {
                 teleport.insert(fid, u);
             }
         }

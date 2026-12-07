@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Returns true when a symbol signature carries a nested TS/TSX/JS function marker
 /// (`@nested ` for strictly local closures, `@escaping ` for closures returned by their owner).
@@ -273,6 +274,69 @@ pub struct ParsedFile {
     pub file_fts_text: String,
 }
 
+/// Intern common static edge detail strings into `Cow::Borrowed` to eliminate hundreds of
+/// thousands of duplicate heap `String` allocations when loading `edges` from SQLite (Phase 5.2).
+#[inline]
+pub fn intern_edge_detail(s: &str) -> Cow<'static, str> {
+    match s {
+        "" => Cow::Borrowed(""),
+        "imported_symbol" => Cow::Borrowed("imported_symbol"),
+        "same_file" => Cow::Borrowed("same_file"),
+        "test_call" => Cow::Borrowed("test_call"),
+        "ts_value_ref" => Cow::Borrowed("ts_value_ref"),
+        "same_file_type_ref" => Cow::Borrowed("same_file_type_ref"),
+        "imported_type_ref" => Cow::Borrowed("imported_type_ref"),
+        "global_type_ref" => Cow::Borrowed("global_type_ref"),
+        "test_import" => Cow::Borrowed("test_import"),
+        "test_value_ref" => Cow::Borrowed("test_value_ref"),
+        "test_type_ref" => Cow::Borrowed("test_type_ref"),
+        "test_inherits" => Cow::Borrowed("test_inherits"),
+        "test_property_read" => Cow::Borrowed("test_property_read"),
+        "test_property_write" => Cow::Borrowed("test_property_write"),
+        "test_static_class_ref" => Cow::Borrowed("test_static_class_ref"),
+        "test_celery_task_call" => Cow::Borrowed("test_celery_task_call"),
+        "local_fn" => Cow::Borrowed("local_fn"),
+        "local_fn_ref" => Cow::Borrowed("local_fn_ref"),
+        "escaping_fn" => Cow::Borrowed("escaping_fn"),
+        "nested_def" => Cow::Borrowed("nested_def"),
+        "self_method" => Cow::Borrowed("self_method"),
+        "inherited_self_method" => Cow::Borrowed("inherited_self_method"),
+        "super_method" => Cow::Borrowed("super_method"),
+        "subclass_method" => Cow::Borrowed("subclass_method"),
+        "polymorphic_override" => Cow::Borrowed("polymorphic_override"),
+        "typed_recv_scoped" => Cow::Borrowed("typed_recv_scoped"),
+        "typed_recv_global" => Cow::Borrowed("typed_recv_global"),
+        "typed_recv_inherited" => Cow::Borrowed("typed_recv_inherited"),
+        "imported_file_method" => Cow::Borrowed("imported_file_method"),
+        "imported_file_method_multi" => Cow::Borrowed("imported_file_method_multi"),
+        "imported_type_method" => Cow::Borrowed("imported_type_method"),
+        "imported_ns_barrel" => Cow::Borrowed("imported_ns_barrel"),
+        "imported_ns_call" => Cow::Borrowed("imported_ns_call"),
+        "unique_global" => Cow::Borrowed("unique_global"),
+        "low_conf_global" => Cow::Borrowed("low_conf_global"),
+        "static_class_ref" => Cow::Borrowed("static_class_ref"),
+        "celery_task_call" => Cow::Borrowed("celery_task_call"),
+        "py_property_self" => Cow::Borrowed("py_property_self"),
+        "py_property_imported" => Cow::Borrowed("py_property_imported"),
+        "py_property_typed" => Cow::Borrowed("py_property_typed"),
+        "py_property_typed_inherited" => Cow::Borrowed("py_property_typed_inherited"),
+        "py_property_unique_global" => Cow::Borrowed("py_property_unique_global"),
+        "py_property_same_file" => Cow::Borrowed("py_property_same_file"),
+        "git_cochange" => Cow::Borrowed("git_cochange"),
+        "go_same_pkg_test" => Cow::Borrowed("go_same_pkg_test"),
+        "go_pkg_test_import" => Cow::Borrowed("go_pkg_test_import"),
+        "module" => Cow::Borrowed("module"),
+        "import" => Cow::Borrowed("import"),
+        "mod_decl:" => Cow::Borrowed("mod_decl:"),
+        "reexport:" => Cow::Borrowed("reexport:"),
+        "lazy_import:" => Cow::Borrowed("lazy_import:"),
+        "barrel_resolved:" => Cow::Borrowed("barrel_resolved:"),
+        "type_checking:" => Cow::Borrowed("type_checking:"),
+        "type_only:" => Cow::Borrowed("type_only:"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphEdge {
     pub src_file_id: i64,
@@ -282,7 +346,7 @@ pub struct GraphEdge {
     pub kind: EdgeKind,
     pub weight: f64,
     pub line: Option<usize>,
-    pub detail: String,
+    pub detail: Cow<'static, str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

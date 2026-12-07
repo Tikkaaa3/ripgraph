@@ -10261,7 +10261,7 @@ function unusedInternalTs(): number { return 7; }
                         .unwrap_or_default(),
                     e.kind.as_str().to_string(),
                     e.line,
-                    e.detail,
+                    e.detail.into_owned(),
                 )
             })
             .collect()

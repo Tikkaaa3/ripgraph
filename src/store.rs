@@ -2106,6 +2106,77 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// Leaner symbol loader (Phase 5.2): avoids SQL `JOIN files` and skips `doc` (and optionally
+    /// `signature`), filling `file_path` from the already-loaded `files` slice. Preserves
+    /// per-file `start_line` ordering.
+    pub fn all_symbols_lite(
+        &self,
+        files: &[FileRecord],
+        include_signature: bool,
+    ) -> Result<Vec<Symbol>> {
+        let mut path_by_fid: HashMap<i64, &str> = HashMap::with_capacity(files.len());
+        for f in files {
+            path_by_fid.insert(f.id, f.path.as_str());
+        }
+        let mut out = Vec::new();
+        if include_signature {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, signature, exported, is_test
+                 FROM symbols
+                 ORDER BY file_id, start_line",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let file_id: i64 = r.get(1)?;
+                let Some(&fp) = path_by_fid.get(&file_id) else {
+                    continue;
+                };
+                out.push(Symbol {
+                    id: r.get(0)?,
+                    file_id,
+                    file_path: fp.to_string(),
+                    name: r.get(2)?,
+                    qualified_name: r.get(3)?,
+                    kind: SymbolKind::from_str(r.get_ref(4)?.as_str()?),
+                    start_line: r.get::<_, i64>(5)? as usize,
+                    end_line: r.get::<_, i64>(6)? as usize,
+                    signature: r.get(7)?,
+                    doc: String::new(),
+                    exported: r.get::<_, i64>(8)? != 0,
+                    is_test: r.get::<_, i64>(9)? != 0,
+                });
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, exported, is_test
+                 FROM symbols
+                 ORDER BY file_id, start_line",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let file_id: i64 = r.get(1)?;
+                let Some(&fp) = path_by_fid.get(&file_id) else {
+                    continue;
+                };
+                out.push(Symbol {
+                    id: r.get(0)?,
+                    file_id,
+                    file_path: fp.to_string(),
+                    name: r.get(2)?,
+                    qualified_name: r.get(3)?,
+                    kind: SymbolKind::from_str(r.get_ref(4)?.as_str()?),
+                    start_line: r.get::<_, i64>(5)? as usize,
+                    end_line: r.get::<_, i64>(6)? as usize,
+                    signature: String::new(),
+                    doc: String::new(),
+                    exported: r.get::<_, i64>(7)? != 0,
+                    is_test: r.get::<_, i64>(8)? != 0,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn file_count(&self) -> Result<usize> {
         let n: i64 = self
             .conn
@@ -2175,10 +2246,10 @@ impl GraphStore {
                 dst_file_id: r.get(1)?,
                 src_symbol_id: r.get(2)?,
                 dst_symbol_id: r.get(3)?,
-                kind: EdgeKind::from_str(&r.get::<_, String>(4)?),
+                kind: EdgeKind::from_str(r.get_ref(4)?.as_str()?),
                 weight: r.get(5)?,
                 line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
-                detail: r.get(7)?,
+                detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
             })
         })?;
         let mut out = Vec::new();
@@ -2188,41 +2259,50 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Fast file-scoped symbol loader for `slice` and `slice --outline` (avoids loading all 46K+ symbols!).
+    /// Fast file-scoped symbol loader for `slice`, `slice --outline`, and `map` (avoids loading all 46K+ symbols!).
     pub fn symbols_for_file_ids(&self, file_ids: &[i64]) -> Result<Vec<Symbol>> {
         if file_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = vec!["?"; file_ids.len()].join(",");
-        let sql = format!(
-            "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
-             FROM symbols s
-             JOIN files f ON f.id = s.file_id
-             WHERE s.file_id IN ({})
-             ORDER BY f.path, s.start_line",
-            placeholders
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let params_iter = rusqlite::params_from_iter(file_ids.iter());
-        let rows = stmt.query_map(params_iter, |r| {
-            Ok(Symbol {
-                id: r.get(0)?,
-                file_id: r.get(1)?,
-                file_path: r.get(2)?,
-                name: r.get(3)?,
-                qualified_name: r.get(4)?,
-                kind: SymbolKind::from_str(&r.get::<_, String>(5)?),
-                start_line: r.get::<_, i64>(6)? as usize,
-                end_line: r.get::<_, i64>(7)? as usize,
-                signature: r.get(8)?,
-                doc: r.get(9)?,
-                exported: r.get::<_, i64>(10)? != 0,
-                is_test: r.get::<_, i64>(11)? != 0,
-            })
-        })?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        for chunk in file_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.file_id IN ({})
+                 ORDER BY f.path, s.start_line",
+                placeholders
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_iter = rusqlite::params_from_iter(chunk.iter());
+            let rows = stmt.query_map(params_iter, |r| {
+                Ok(Symbol {
+                    id: r.get(0)?,
+                    file_id: r.get(1)?,
+                    file_path: r.get(2)?,
+                    name: r.get(3)?,
+                    qualified_name: r.get(4)?,
+                    kind: SymbolKind::from_str(r.get_ref(5)?.as_str()?),
+                    start_line: r.get::<_, i64>(6)? as usize,
+                    end_line: r.get::<_, i64>(7)? as usize,
+                    signature: r.get(8)?,
+                    doc: r.get(9)?,
+                    exported: r.get::<_, i64>(10)? != 0,
+                    is_test: r.get::<_, i64>(11)? != 0,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        if file_ids.len() > 500 {
+            out.sort_by(|a, b| {
+                a.file_path
+                    .cmp(&b.file_path)
+                    .then_with(|| a.start_line.cmp(&b.start_line))
+            });
         }
         Ok(out)
     }
@@ -2237,10 +2317,10 @@ impl GraphStore {
                 dst_file_id: r.get(1)?,
                 src_symbol_id: r.get(2)?,
                 dst_symbol_id: r.get(3)?,
-                kind: EdgeKind::from_str(&r.get::<_, String>(4)?),
+                kind: EdgeKind::from_str(r.get_ref(4)?.as_str()?),
                 weight: r.get(5)?,
                 line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
-                detail: r.get(7)?,
+                detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
             })
         })?;
         let mut out = Vec::new();
@@ -2377,10 +2457,10 @@ impl GraphStore {
                     dst_file_id: r.get(1)?,
                     src_symbol_id: r.get(2)?,
                     dst_symbol_id: r.get(3)?,
-                    kind: EdgeKind::from_str(&r.get::<_, String>(4)?),
+                    kind: EdgeKind::from_str(r.get_ref(4)?.as_str()?),
                     weight: r.get(5)?,
                     line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
-                    detail: r.get(7)?,
+                    detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
                 })
             })?;
             for er in erows {
@@ -3020,10 +3100,10 @@ impl GraphStore {
             dst_file_id: r.get(1)?,
             src_symbol_id: r.get(2)?,
             dst_symbol_id: r.get(3)?,
-            kind: EdgeKind::from_str(&r.get::<_, String>(4)?),
+            kind: EdgeKind::from_str(r.get_ref(4)?.as_str()?),
             weight: r.get(5)?,
             line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
-            detail: r.get(7)?,
+            detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
         })
     }
 
@@ -3574,12 +3654,27 @@ impl GraphStore {
         let mut sym_map: HashMap<i64, Symbol> = HashMap::new();
         let mut file_map: HashMap<i64, FileRecord> = HashMap::new();
         let mut all_edges: Vec<GraphEdge> = Vec::new();
-        let mut seen_edges: HashSet<(i64, i64, Option<i64>, Option<i64>, EdgeKind, Option<usize>, String)> =
-            HashSet::new();
+        let mut seen_edges: HashSet<(
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            EdgeKind,
+            Option<usize>,
+            Cow<'static, str>,
+        )> = HashSet::new();
 
         fn push_unique_edges(
             all_edges: &mut Vec<GraphEdge>,
-            seen_edges: &mut HashSet<(i64, i64, Option<i64>, Option<i64>, EdgeKind, Option<usize>, String)>,
+            seen_edges: &mut HashSet<(
+                i64,
+                i64,
+                Option<i64>,
+                Option<i64>,
+                EdgeKind,
+                Option<usize>,
+                Cow<'static, str>,
+            )>,
             new_edges: Vec<GraphEdge>,
         ) {
             for e in new_edges {
@@ -4135,10 +4230,10 @@ impl GraphStore {
                 dst_file_id: r.get(1)?,
                 src_symbol_id: None,
                 dst_symbol_id: None,
-                kind: EdgeKind::from_str(&r.get::<_, String>(2)?),
+                kind: EdgeKind::from_str(r.get_ref(2)?.as_str()?),
                 weight: 1.0,
                 line: None,
-                detail: r.get(3)?,
+                detail: crate::model::intern_edge_detail(r.get_ref(3)?.as_str()?),
             })
         })?;
         let mut edges = Vec::new();
