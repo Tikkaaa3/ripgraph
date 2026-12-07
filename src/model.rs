@@ -374,6 +374,10 @@ pub struct ImpactCaller {
     pub edge_weight: f64,
     pub relevance: f64,
     pub call_path: String,
+    /// Hop-1 caller linked only by name (`unique_global`, `low_conf_global`,
+    /// `py_property_unique_global`): no import, receiver type or same-file scope backs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +385,9 @@ pub struct CallerFunctionGroup {
     pub caller_qname: String,
     pub def_lines: Option<(usize, usize)>,
     pub call_lines: Vec<usize>,
+    /// At least one of these call sites links to the target by name only (see `ImpactCaller::name_only`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,6 +463,10 @@ pub struct UnresolvedVerdict {
 pub struct ImpactReport {
     pub target: Symbol,
     pub coverage: String,
+    /// Distinct hop-1 callers (caller symbol, or file for module-level code) linked only by name.
+    /// Any such caller makes `coverage` `partial`.
+    #[serde(default)]
+    pub name_only_callers: usize,
     pub unresolved_same_name: Vec<(String, Vec<usize>)>,
     #[serde(default)]
     pub unresolved_verdicts: Vec<UnresolvedVerdict>,

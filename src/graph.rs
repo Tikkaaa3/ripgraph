@@ -6,6 +6,14 @@ use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 
 #[inline]
+/// Edge details produced by the bare-name global tiers: the link rests on a name match alone.
+pub fn is_name_only_detail(detail: &str) -> bool {
+    matches!(
+        detail,
+        "unique_global" | "low_conf_global" | "py_property_unique_global"
+    )
+}
+
 fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
     src.file_id == ancestor.file_id
         && crate::model::is_nested_sig(&src.signature)
@@ -1975,8 +1983,11 @@ impl CodeGraph {
         // (file_path, is_test) -> caller_qname -> (def_lines, Vec<call_line>)
         let mut all_hop1_map: HashMap<
             (String, bool),
-            HashMap<String, (Option<(usize, usize)>, Vec<usize>)>,
+            HashMap<String, (Option<(usize, usize)>, Vec<usize>, bool)>,
         > = HashMap::new();
+        // Distinct hop-1 callers whose edge to `target` is a name-only match (no import, receiver
+        // type or same-file scope backs it). Keyed by (caller file, caller symbol) for determinism.
+        let mut name_only_caller_keys: HashSet<(i64, Option<i64>)> = HashSet::new();
         let mut tests: Vec<Symbol> = Vec::new();
         let mut test_ids: HashSet<i64> = HashSet::new();
 
@@ -2078,6 +2089,11 @@ impl CodeGraph {
                     e.kind,
                     EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
                 ) || (is_type_or_const && e.kind == EdgeKind::Imports);
+                let name_only = matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
+                    && is_name_only_detail(&e.detail);
+                if name_only {
+                    name_only_caller_keys.insert((src_file.id, e.src_symbol_id));
+                }
                 if count_as_direct_consumer {
                     let (qname, def_lines) = match &src_sym {
                         Some(s) => (s.qualified_name.clone(), Some((s.start_line, s.end_line))),
@@ -2095,8 +2111,9 @@ impl CodeGraph {
                         .or_default();
                     let g_entry = f_entry
                         .entry(qname)
-                        .or_insert_with(|| (def_lines, Vec::new()));
+                        .or_insert_with(|| (def_lines, Vec::new(), false));
                     g_entry.1.push(line);
+                    g_entry.2 |= name_only;
                 }
 
                 if let Some(ref s) = src_sym {
@@ -2121,6 +2138,7 @@ impl CodeGraph {
                     edge_weight: e.weight,
                     relevance: e.weight,
                     call_path,
+                    name_only,
                 });
             }
         }
@@ -2154,6 +2172,7 @@ impl CodeGraph {
                                 "{}:{} --[route {}]--> {}",
                                 src_file.path, line, e.detail, target.file_path
                             ),
+                            name_only: false,
                         });
                     }
                 } else if e.kind == EdgeKind::TestOf {
@@ -2250,13 +2269,14 @@ impl CodeGraph {
             .map(|((file_path, is_test), grp_map)| {
                 let mut groups: Vec<CallerFunctionGroup> = grp_map
                     .into_iter()
-                    .map(|(caller_qname, (def_lines, mut call_lines))| {
+                    .map(|(caller_qname, (def_lines, mut call_lines, name_only))| {
                         call_lines.sort_unstable();
                         call_lines.dedup();
                         CallerFunctionGroup {
                             caller_qname,
                             def_lines,
                             call_lines,
+                            name_only,
                         }
                     })
                     .collect();
@@ -2693,7 +2713,10 @@ impl CodeGraph {
             })
             .collect();
         unresolved_same_name.sort_by(|a, b| a.0.cmp(&b.0));
-        let coverage = if unresolved_same_name.is_empty() {
+        // Name-only hop-1 links are guesses, so they make coverage `partial` just like unresolved
+        // same-name call sites do.
+        let name_only_callers = name_only_caller_keys.len();
+        let coverage = if unresolved_same_name.is_empty() && name_only_callers == 0 {
             "exact".to_string()
         } else {
             "partial".to_string()
@@ -2791,6 +2814,7 @@ impl CodeGraph {
                         edge_weight: w,
                         relevance: w,
                         call_path,
+                        name_only: false,
                     });
                 }
             }
@@ -2894,6 +2918,7 @@ impl CodeGraph {
                         edge_weight: w,
                         relevance: w,
                         call_path,
+                        name_only: false,
                     });
                 }
             }
@@ -3123,6 +3148,7 @@ impl CodeGraph {
         Ok(ImpactReport {
             target,
             coverage,
+            name_only_callers,
             unresolved_same_name,
             unresolved_verdicts: Vec::new(),
             risk_triage: Vec::new(),

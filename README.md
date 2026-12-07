@@ -70,7 +70,7 @@ ripgraph impact Handle::current \
 
 ```xml
 <impact_pack target="tokio/src/runtime/handle.rs:Handle::current"
-             coverage="exact" classifier="laya(risk-triage)"
+             coverage="exact" name_only_callers="0" classifier="laya(risk-triage)"
              prod_hop1="12" hop1_truncated="2" hop2="16" hop3="16" deeper="15"
              budget="3000" used_tokens="2949">
 
@@ -107,7 +107,13 @@ ripgraph impact Handle::current \
 </impact_pack>
 ```
 
-Note the `coverage` attribute: `ripgraph` is explicit about static certainty (`exact`, `semantic-verified`, or `partial` with `<unresolved_same_name>` listing any dynamically-typed callsites it could not prove statically).
+Note the `coverage` attribute: `ripgraph` is explicit about static certainty:
+
+- `exact`: every direct caller is backed by an import, a receiver type or same-file scope, and no unresolved call site shares the target's name.
+- `partial`: at least one of these holds:
+  - `<unresolved_same_name>` lists dynamically typed call sites that could not be proven statically.
+  - Some direct callers are linked **by name only** (a unique or low-confidence global name match in another file, with no import behind it). `name_only_callers="N"` counts them (a JSON field, and a line in Markdown output), and each one is marked `match="name"` (`[match=name]` in `<all_caller_files>`).
+- `semantic-verified`: Laya confirmed that every unresolved same-name site is noise **and** there are no name-only callers. Laya never upgrades past name-only links.
 
 ---
 
@@ -174,7 +180,7 @@ When Laya is running, `ripgraph` auto-detects it and unlocks 4 capabilities whil
 
 1. **Semantic Risk Triage (`ripgraph impact <sym> --task "<change>"`)** — inspects 5-line code windows around real Hop-1 production call sites and classifies each into `[HIGH]`, `[MEDIUM]`, or `[SAFE]` with calibrated scores, moving high-risk callers to the top.
 2. **Zero-Identifier Intent Search (`ripgraph query`)** — engages on pure natural-language conceptual queries with scattered lexical hits while leaving exact/identifier queries untouched.
-3. **Dynamic-Call Disambiguation (`<unresolved_same_name>`)** — annotates untyped same-name callsites as `[likely]` or `[unlikely]` without hiding any site, upgrading `coverage` to `"semantic-verified"` when all remaining untyped sites are confirmed noise.
+3. **Dynamic-Call Disambiguation (`<unresolved_same_name>`)** — annotates untyped same-name callsites as `[likely]` or `[unlikely]` without hiding any site, upgrading `coverage` to `"semantic-verified"` when all remaining untyped sites are confirmed noise and no direct caller is a name-only match.
 4. **SQLite-Cached Architectural Role Labeling (`ripgraph map --semantic`, `ripgraph arch --semantic`)** — classifies top files into `entrypoint`, `routing`, `auth`, `storage`, `worker`, `config`, `errors`, or `core` and caches results in SQLite keyed by `(file_path, file_hash)` so repeat runs hit cache with zero model calls.
 
 Pass `--classifier none` on any command to force pure structural mode.
@@ -290,7 +296,7 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 ## Design Principles
 
 1. **Zero daemon by default** — no background process eating RAM when you aren't using it.
-2. **Honest static coverage** — never silently pretend a dynamic call graph is 100% complete; report `exact`, `semantic-verified`, or `partial` with explicit `<unresolved_same_name>` pointers.
+2. **Honest static coverage** — never silently pretend a dynamic call graph is 100% complete; report `exact`, `semantic-verified`, or `partial` with explicit `<unresolved_same_name>` pointers and a `name_only_callers` count of callers linked by name alone.
 3. **Hard token budgets** — every context-packing command respects `--budget` so agents never blow up context windows on large hubs or 1,000-line files.
 4. **Local-first privacy** — your source code never leaves your machine (including when Laya is enabled).
 

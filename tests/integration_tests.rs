@@ -9498,6 +9498,11 @@ fn v0125_batch3_sqlite_subgraph_parity_stdin_jsonl_and_budget_per_symbol() {
     assert_eq!(sub_rep.hop2_callers.len(), full_rep.hop2_callers.len());
     assert_eq!(sub_rep.hop3_callers.len(), full_rep.hop3_callers.len());
     assert_eq!(sub_rep.coverage, full_rep.coverage);
+    assert_eq!(sub_rep.name_only_callers, full_rep.name_only_callers);
+    assert_eq!(
+        sub_rep.hop1_callers.iter().filter(|c| c.name_only).count(),
+        full_rep.hop1_callers.iter().filter(|c| c.name_only).count()
+    );
     assert_eq!(sub_rep.related_types.len(), full_rep.related_types.len());
 
     // 2. Streaming batch mode (`--stdin` JSONL): handles missing symbol cleanly without aborting batch
@@ -10496,6 +10501,11 @@ def _test_only_py_helper():
         assert_eq!(
             sub_rep.coverage, full_rep.coverage,
             "cached subgraph coverage mismatch for {}",
+            query
+        );
+        assert_eq!(
+            sub_rep.name_only_callers, full_rep.name_only_callers,
+            "cached subgraph name_only_callers mismatch for {}",
             query
         );
     }
@@ -12946,4 +12956,95 @@ fn prec_module_script_flip_sync_matches_fresh_index() {
     prec_assert_absent(&e3, "u/user2.ts", "*", "g/exp.ts", "toggled");
     let e4 = step("g/exp.ts", "export function toggled() { return 1; }\nexport const other = 1;\n");
     prec_assert_present(&e4, "u/user2.ts", "toggledUser", "g/exp.ts", "toggled", Some("unique_global"));
+}
+
+/// Step 5: hop-1 callers linked only by name make `coverage` partial, are counted in
+/// `name_only_callers`, are marked `match="name"`, and the SQL subgraph path agrees with the full graph.
+#[test]
+fn prec_name_only_callers_make_coverage_partial() {
+    let (tmp, e) = prec_index(&[
+        // TS script global: its only callers link by name (unique_global)
+        ("g/legacy.ts", "function scriptGlobal() { return 1; }\n"),
+        ("h/use.ts", "export function useA() { return scriptGlobal(); }\nexport function useB() { scriptGlobal(); return scriptGlobal(); }\n"),
+        // import-backed only
+        ("g/list.ts", "export function listed(x: number) { return x; }\n"),
+        ("h/use2.ts", "import { listed } from '../g/list';\nexport function use2() { return listed(1); }\n"),
+        // mixed: one import-backed caller and one name-only caller of an exported function
+        ("g/mixed.ts", "export function mixedFn() { return 1; }\n"),
+        ("h/use3.ts", "import { mixedFn } from '../g/mixed';\nexport function viaImport() { return mixedFn(); }\n"),
+        ("h/use4.ts", "export function viaName() { return mixedFn(); }\n"),
+        // brief fixture: on 0.14.0 `Page`'s useState setter linked to this `setTitle` by name.
+        // Step 2 removes that false link, so no name-only caller is left; the local call still shows
+        // up in the (unchanged) `<unresolved_same_name>` diagnostic, which keeps coverage partial.
+        ("c/rename.ts", "function setTitle(x: string) { return x; }\nexport const z = () => setTitle('a');\n"),
+        ("d/page.tsx", "import { useState } from 'react';\nexport function Page() {\n  const [title, setTitle] = useState('');\n  setTitle('x');\n  return title;\n}\n"),
+    ]);
+    prec_assert_present(&e, "h/use4.ts", "viaName", "g/mixed.ts", "mixedFn", Some("unique_global"));
+    prec_assert_present(&e, "h/use.ts", "useA", "g/legacy.ts", "scriptGlobal", Some("unique_global"));
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let full = CodeGraph::build(
+        store.all_files().unwrap(),
+        store.all_symbols().unwrap(),
+        store.all_edges().unwrap(),
+    )
+    .with_raw_calls(store.raw_calls().unwrap());
+
+    let check_parity = |q: &str| -> ripgraph::model::ImpactReport {
+        let full_rep = full.compute_impact(q, 2).unwrap();
+        for dir in [ImpactDirection::Callers, ImpactDirection::Both] {
+            let sub = store.load_impact_subgraph(q, 2, dir).unwrap();
+            let sub_rep = sub.compute_impact(q, 2).unwrap();
+            assert_eq!(sub_rep.target.id, full_rep.target.id, "{q}");
+            assert_eq!(sub_rep.coverage, full_rep.coverage, "coverage parity for {q}");
+            assert_eq!(sub_rep.name_only_callers, full_rep.name_only_callers, "name_only parity for {q}");
+            let flags = |r: &ripgraph::model::ImpactReport| -> Vec<(String, usize, bool)> {
+                let mut v: Vec<_> = r.hop1_callers.iter().map(|c| (c.file_path.clone(), c.line, c.name_only)).collect();
+                v.sort();
+                v
+            };
+            assert_eq!(flags(&sub_rep), flags(&full_rep), "per-caller match flags parity for {q}");
+        }
+        full_rep
+    };
+
+    // two distinct callers (useA, useB), three call sites
+    let rep = check_parity("g/legacy.ts:scriptGlobal");
+    assert_eq!(rep.coverage, "partial");
+    assert_eq!(rep.name_only_callers, 2);
+    assert!(rep.hop1_callers.iter().all(|c| c.name_only));
+    assert!(rep.all_hop1_files.iter().flat_map(|f| f.groups.iter()).all(|g| g.name_only));
+
+    let rep = check_parity("g/list.ts:listed");
+    assert_eq!(rep.coverage, "exact");
+    assert_eq!(rep.name_only_callers, 0);
+    assert!(rep.hop1_callers.iter().all(|c| !c.name_only));
+
+    let rep = check_parity("g/mixed.ts:mixedFn");
+    assert_eq!(rep.coverage, "partial");
+    assert_eq!(rep.name_only_callers, 1);
+    let marked: Vec<(&str, bool)> = rep.hop1_callers.iter().map(|c| (c.file_path.as_str(), c.name_only)).collect();
+    assert!(marked.contains(&("h/use3.ts", false)) && marked.contains(&("h/use4.ts", true)), "{marked:?}");
+
+    let rep = check_parity("c/rename.ts:setTitle");
+    assert_eq!(rep.coverage, "partial");
+    assert_eq!(rep.name_only_callers, 0);
+    assert_eq!(rep.unresolved_same_name, vec![("d/page.tsx".to_string(), vec![4])]);
+    assert!(rep.hop1_callers.iter().all(|c| c.file_path == "c/rename.ts"));
+
+    let run = |q: &str, fmt: OutputFormat| {
+        ripgraph::run_impact(tmp.path(), q, None, 2, 10, 3000, ClassifierBackend::None, fmt, false).unwrap()
+    };
+    let xml = run("g/legacy.ts:scriptGlobal", OutputFormat::Xml);
+    assert!(xml.contains("coverage=\"partial\" name_only_callers=\"2\""), "{xml}");
+    assert!(xml.contains("match=\"name\""), "{xml}");
+    assert!(xml.contains("[match=name]"), "{xml}");
+    let xml = run("g/list.ts:listed", OutputFormat::Xml);
+    assert!(xml.contains("coverage=\"exact\" name_only_callers=\"0\""), "{xml}");
+    assert!(!xml.contains("match=\"name\"") && !xml.contains("[match=name]"), "{xml}");
+    let json: serde_json::Value = serde_json::from_str(&run("g/legacy.ts:scriptGlobal", OutputFormat::Json)).unwrap();
+    assert_eq!(json["report"]["coverage"], "partial");
+    assert_eq!(json["report"]["name_only_callers"], 2);
+    assert_eq!(json["report"]["hop1_callers"][0]["name_only"], true);
+    let md = run("g/legacy.ts:scriptGlobal", OutputFormat::Markdown);
+    assert!(md.contains("coverage: partial · name_only_callers: 2"), "{md}");
 }

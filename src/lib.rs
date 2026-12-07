@@ -1974,7 +1974,9 @@ pub fn run_multi_impact_with_options(
                     classifier,
                 );
                 if !verdicts.is_empty() {
-                    if verdicts.iter().all(|v| !v.likely_match) {
+                    // Laya only vets unresolved call sites; name-only resolved callers keep
+                    // coverage `partial`.
+                    if verdicts.iter().all(|v| !v.likely_match) && report.name_only_callers == 0 {
                         report.coverage = "semantic-verified".to_string();
                     }
                     report.unresolved_verdicts = verdicts;
@@ -2133,7 +2135,9 @@ pub fn run_impact_stream<W: std::io::Write>(
                     classifier,
                 );
                 if !verdicts.is_empty() {
-                    if verdicts.iter().all(|v| !v.likely_match) {
+                    // Laya only vets unresolved call sites; name-only resolved callers keep
+                    // coverage `partial`.
+                    if verdicts.iter().all(|v| !v.likely_match) && report.name_only_callers == 0 {
                         report.coverage = "semantic-verified".to_string();
                     }
                     report.unresolved_verdicts = verdicts;

@@ -826,10 +826,11 @@ pub fn pack_impact_result(
                     sample_lines.push(format!("+{}", file_sites - 5));
                 }
                 let compact = format!(
-                    "  {} [test] ({} sites: {})\n",
+                    "  {} [test] ({} sites: {}){}\n",
                     f.file_path,
                     file_sites,
-                    sample_lines.join(", ")
+                    sample_lines.join(", "),
+                    if f.groups.iter().any(|g| g.name_only) { " [match=name]" } else { "" }
                 );
                 if estimate_tokens(&sec) + estimate_tokens(&compact) + 25 > sec_cap
                     || used + estimate_tokens(&sec) + estimate_tokens(&compact) + 25 > hard_limit
@@ -893,7 +894,15 @@ pub fn pack_impact_result(
                     None => String::new(),
                 };
                 let lines: Vec<String> = g.call_lines.iter().map(|l| format!("L{}", l)).collect();
-                let row = format!("    {}{}: {}\n", g.caller_qname, def_str, lines.join(", "));
+                // `[match=name]`: linked by name only (unique/low-conf global match), not by an
+                // import, receiver type or same-file scope.
+                let row = format!(
+                    "    {}{}: {}{}\n",
+                    g.caller_qname,
+                    def_str,
+                    lines.join(", "),
+                    if g.name_only { " [match=name]" } else { "" }
+                );
                 if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > sec_cap
                     || used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit
                 {
@@ -1119,17 +1128,23 @@ pub fn pack_impact_result(
 
             let full_item = if format == OutputFormat::Xml {
                 format!(
-                    "  <caller path=\"{}\" line=\"{}\" symbol=\"{}\" rel=\"{:.2}\">\n{}  </caller>\n",
+                    "  <caller path=\"{}\" line=\"{}\" symbol=\"{}\" rel=\"{:.2}\"{}>\n{}  </caller>\n",
                     xml_escape_attr(&c.file_path),
                     c.line,
                     xml_escape_attr(sym_name),
                     c.relevance,
+                    if c.name_only { " match=\"name\"" } else { "" },
                     snippet
                 )
             } else {
                 format!(
-                    "- `{}:L{}` (`{}` · rel {:.2})\n```\n{}```\n",
-                    c.file_path, c.line, sym_name, c.relevance, snippet
+                    "- `{}:L{}` (`{}` · rel {:.2}{})\n```\n{}```\n",
+                    c.file_path,
+                    c.line,
+                    sym_name,
+                    c.relevance,
+                    if c.name_only { " · match: name" } else { "" },
+                    snippet
                 )
             };
             let item_toks = estimate_tokens(&full_item);
@@ -1421,10 +1436,11 @@ pub fn pack_impact_result(
     };
     if format == OutputFormat::Xml {
         format!(
-            "<impact_pack target=\"{}:{}\" coverage=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
+            "<impact_pack target=\"{}:{}\" coverage=\"{}\" name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
             xml_escape_attr(&report.target.file_path),
             xml_escape_attr(&report.target.qualified_name),
             xml_escape_attr(&report.coverage),
+            report.name_only_callers,
             xml_escape_attr(classifier_used),
             report.prod_hop1_count,
             report.hop1_truncated,
@@ -1444,7 +1460,7 @@ pub fn pack_impact_result(
             ""
         };
         format!(
-            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\n{}",
+            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {} · name_only_callers: {}\n\n{}",
             report.target.file_path,
             report.target.qualified_name,
             report.prod_hop1_count,
@@ -1453,6 +1469,8 @@ pub fn pack_impact_result(
             classifier_used,
             final_used,
             budget,
+            report.coverage,
+            report.name_only_callers,
             body
         )
     }
