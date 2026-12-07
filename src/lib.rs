@@ -754,10 +754,12 @@ fn sync_files_with_timer(
             if will_scope {
                 let mut affected_vec: Vec<i64> = affected_set.into_iter().collect();
                 affected_vec.sort_unstable();
+                let files_added_or_deleted = !new_file_stems.is_empty() || !deleted_rels.is_empty();
                 resolver::resolve_and_store_scoped_edges(
                     repo_root,
                     &mut store,
                     &affected_vec,
+                    files_added_or_deleted,
                     sync_cfg_scan.clone(),
                     timer,
                 )?;

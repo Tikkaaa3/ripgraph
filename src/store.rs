@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: &str = "40";
+const SCHEMA_VERSION: &str = "41";
 
 pub const SYM_FLAG_TYPE_CHECKING: u8 = 1 << 0;
 pub const SYM_FLAG_PROPERTY: u8 = 1 << 1;
@@ -106,6 +106,67 @@ impl<'conn> EdgeBatchWriter<'conn> {
                 e.line.map(|l| l as i64),
                 e.detail.as_ref()
             ])?;
+        }
+        Ok(())
+    }
+
+    pub fn replace_all_barrel_exports(
+        &mut self,
+        stars: &[(i64, i64)],
+        named: &[((i64, String), (i64, String))],
+        rust_reexp: &[((i64, String), i64)],
+    ) -> Result<()> {
+        self.tx.execute("DELETE FROM barrel_exports", [])?;
+        self.insert_barrel_exports(stars, named, rust_reexp)?;
+        self.tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('barrel_exports_ready', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_scoped_barrel_exports(
+        &mut self,
+        target_fids: &[i64],
+        stars: &[(i64, i64)],
+        named: &[((i64, String), (i64, String))],
+        rust_reexp: &[((i64, String), i64)],
+    ) -> Result<()> {
+        for chunk in target_fids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!("DELETE FROM barrel_exports WHERE src_file_id IN ({})", ph);
+            self.tx
+                .execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+        }
+        self.insert_barrel_exports(stars, named, rust_reexp)?;
+        Ok(())
+    }
+
+    fn insert_barrel_exports(
+        &mut self,
+        stars: &[(i64, i64)],
+        named: &[((i64, String), (i64, String))],
+        rust_reexp: &[((i64, String), i64)],
+    ) -> Result<()> {
+        if stars.is_empty() && named.is_empty() && rust_reexp.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.tx.prepare_cached(
+            "INSERT INTO barrel_exports (src_file_id, kind, exported_as, dst_file_id, dst_name)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for &(src, dst) in stars {
+            stmt.execute(params![src, 0i64, Option::<&str>::None, dst, Option::<&str>::None])?;
+        }
+        for ((src, exp_as), (dst, dst_name)) in named {
+            stmt.execute(params![src, 1i64, Some(exp_as.as_str()), dst, Some(dst_name.as_str())])?;
+        }
+        for ((src, exp_as), dst) in rust_reexp {
+            stmt.execute(params![src, 2i64, Some(exp_as.as_str()), dst, Option::<&str>::None])?;
         }
         Ok(())
     }
@@ -477,6 +538,7 @@ impl GraphStore {
             "
             PRAGMA foreign_keys = OFF;
             DROP TABLE IF EXISTS main.edges;
+            DROP TABLE IF EXISTS main.barrel_exports;
             DROP TABLE IF EXISTS main.supertypes;
             DROP TABLE IF EXISTS main.literals;
             DROP TABLE IF EXISTS main.field_types;
@@ -490,7 +552,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.files_fts;
             DROP TABLE IF EXISTS main.symbols;
             DROP TABLE IF EXISTS main.files;
-            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation');
+            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation', 'barrel_exports_ready');
             PRAGMA foreign_keys = ON;
             ",
         )?;
@@ -555,6 +617,7 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
             CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
             CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
+            CREATE INDEX IF NOT EXISTS idx_barrel_exports_src ON barrel_exports(src_file_id);
             ",
         )?;
         Ok(())
@@ -704,6 +767,15 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link';
             CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
             CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
+
+            CREATE TABLE IF NOT EXISTS barrel_exports (
+                src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                kind INTEGER NOT NULL,
+                exported_as TEXT,
+                dst_file_id INTEGER NOT NULL,
+                dst_name TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_barrel_exports_src ON barrel_exports(src_file_id);
 
             CREATE TABLE IF NOT EXISTS file_roles (
                 file_path TEXT PRIMARY KEY,
@@ -1556,6 +1628,47 @@ impl GraphStore {
             }
         }
         Ok((default_exports, member_bindings, module_bindings))
+    }
+
+    /// Load persisted Pass 1a barrel exports (`kind`: 0=star, 1=named, 2=rust_mod) in insertion order.
+    pub fn load_barrel_exports(
+        &self,
+    ) -> Result<(
+        Vec<(i64, i64)>,
+        Vec<((i64, String), (i64, String))>,
+        Vec<((i64, String), i64)>,
+    )> {
+        let mut stmt = self.conn.prepare(
+            "SELECT src_file_id, kind, exported_as, dst_file_id, dst_name
+             FROM barrel_exports
+             ORDER BY rowid",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut stars = Vec::new();
+        let mut named = Vec::new();
+        let mut rust_reexp = Vec::new();
+        while let Some(r) = rows.next()? {
+            let src: i64 = r.get(0)?;
+            let kind: i64 = r.get(1)?;
+            let exp_as: Option<String> = r.get(2)?;
+            let dst: i64 = r.get(3)?;
+            let dst_name: Option<String> = r.get(4)?;
+            match kind {
+                0 => stars.push((src, dst)),
+                1 => {
+                    if let (Some(ea), Some(dn)) = (exp_as, dst_name) {
+                        named.push(((src, ea), (dst, dn)));
+                    }
+                }
+                2 => {
+                    if let Some(ea) = exp_as {
+                        rust_reexp.push(((src, ea), dst));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((stars, named, rust_reexp))
     }
 
     /// Load ONLY `@prop_set:self/cls/this` rows from `py_prop_sets` in insertion order.

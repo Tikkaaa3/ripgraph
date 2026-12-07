@@ -2175,6 +2175,7 @@ enum ResolveScope<'a> {
     },
     Scoped {
         target_fids: &'a [i64],
+        files_added_or_deleted: bool,
     },
 }
 
@@ -2304,6 +2305,7 @@ pub fn resolve_and_store_scoped_edges(
     repo_root: &Path,
     store: &mut GraphStore,
     target_fids: &[i64],
+    files_added_or_deleted: bool,
     cfg: Option<Arc<ConfigScan>>,
     timer: &mut crate::StageTimer,
 ) -> Result<()> {
@@ -2318,7 +2320,10 @@ pub fn resolve_and_store_scoped_edges(
             repo_root,
             &reader,
             writer,
-            ResolveScope::Scoped { target_fids },
+            ResolveScope::Scoped {
+                target_fids,
+                files_added_or_deleted,
+            },
             &cfg_scan,
             timer,
         )
@@ -2348,7 +2353,19 @@ fn resolve_and_store_edges_impl(
 ) -> Result<()> {
     let scoped_set: Option<HashSet<i64>> = match scope {
         ResolveScope::Full { .. } => None,
-        ResolveScope::Scoped { target_fids } => Some(target_fids.iter().copied().collect()),
+        ResolveScope::Scoped { target_fids, .. } => Some(target_fids.iter().copied().collect()),
+    };
+    let use_persisted_barrels = match scope {
+        ResolveScope::Scoped {
+            files_added_or_deleted: false,
+            ..
+        } => reader
+            .get_meta("barrel_exports_ready")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1"),
+        _ => false,
     };
 
     let files = reader.all_files()?;
@@ -2539,10 +2556,18 @@ fn resolve_and_store_edges_impl(
             _ => (6, parent_dir(&src_file.path)),
         }
     }
+    let member_binding_fids: HashSet<i64> = member_bindings.keys().map(|(fid, _)| *fid).collect();
     let (mod_resolve_cache, py_sub_resolve_cache) = {
         let mut mod_keys: HashMap<(u8, &str, &str), &FileRecord> = HashMap::new();
         let mut py_sub_keys: HashMap<(&str, &str, &str), &FileRecord> = HashMap::new();
         for (file_id, raw_module_orig, imported_name, _, _) in &raw_imports {
+            if use_persisted_barrels {
+                if let Some(ref sset) = scoped_set {
+                    if !sset.contains(file_id) && !member_binding_fids.contains(file_id) {
+                        continue;
+                    }
+                }
+            }
             let Some(&src_file) = file_by_id.get(file_id) else {
                 continue;
             };
@@ -2638,18 +2663,29 @@ fn resolve_and_store_edges_impl(
             )
         };
 
-    // Pass 1a: Collect barrel re-export graph in parallel across chunks of `raw_imports`
+    // Pass 1a: Collect barrel re-export graph (scoped to `target_fids` when persisted barrels are valid!)
+    let barrel_input: Vec<usize> = if use_persisted_barrels {
+        let sset = scoped_set.as_ref().unwrap();
+        raw_imports
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (fid, _, _, _, _))| if sset.contains(fid) { Some(i) } else { None })
+            .collect()
+    } else {
+        (0..raw_imports.len()).collect()
+    };
     let barrel_chunks: Vec<(
         Vec<(i64, i64)>,
         Vec<((i64, String), (i64, String))>,
         Vec<((i64, String), i64)>,
-    )> = raw_imports
+    )> = barrel_input
         .par_chunks(1024)
         .map(|chunk| {
             let mut stars = Vec::new();
             let mut named = Vec::new();
             let mut rust_reexp = Vec::new();
-            for (file_id, raw_module_orig, imported_name, alias, _line) in chunk {
+            for &ridx in chunk {
+                let (file_id, raw_module_orig, imported_name, alias, _line) = &raw_imports[ridx];
                 if raw_module_orig.starts_with("@lazy:") {
                     continue;
                 }
@@ -2729,19 +2765,55 @@ fn resolve_and_store_edges_impl(
         })
         .collect();
 
+    let mut fresh_stars: Vec<(i64, i64)> = Vec::new();
+    let mut fresh_named: Vec<((i64, String), (i64, String))> = Vec::new();
+    let mut fresh_rust: Vec<((i64, String), i64)> = Vec::new();
+    for (mut stars, mut named, mut rust_reexp) in barrel_chunks {
+        fresh_stars.append(&mut stars);
+        fresh_named.append(&mut named);
+        fresh_rust.append(&mut rust_reexp);
+    }
+
     let mut barrel_star: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut barrel_named: HashMap<(i64, String), (i64, String)> = HashMap::new();
     let mut rust_mod_reexports: HashMap<(i64, String), i64> = HashMap::new();
-    for (stars, named, rust_reexp) in barrel_chunks {
-        for (fid, dst_fid) in stars {
-            barrel_star.entry(fid).or_default().push(dst_fid);
+    if use_persisted_barrels {
+        let sset = scoped_set.as_ref().unwrap();
+        let (p_stars, p_named, p_rust) = reader.load_barrel_exports()?;
+        for (fid, dst_fid) in p_stars {
+            if !sset.contains(&fid) {
+                barrel_star.entry(fid).or_default().push(dst_fid);
+            }
         }
-        for (k, v) in named {
-            barrel_named.insert(k, v);
+        for ((fid, exp_as), dst) in p_named {
+            if !sset.contains(&fid) {
+                barrel_named.insert((fid, exp_as), dst);
+            }
         }
-        for (k, v) in rust_reexp {
-            rust_mod_reexports.insert(k, v);
+        for ((fid, exp_as), dst_fid) in p_rust {
+            if !sset.contains(&fid) {
+                rust_mod_reexports.insert((fid, exp_as), dst_fid);
+            }
         }
+        if let ResolveScope::Scoped { target_fids, .. } = scope {
+            writer.replace_scoped_barrel_exports(
+                target_fids,
+                &fresh_stars,
+                &fresh_named,
+                &fresh_rust,
+            )?;
+        }
+    } else {
+        writer.replace_all_barrel_exports(&fresh_stars, &fresh_named, &fresh_rust)?;
+    }
+    for (fid, dst_fid) in fresh_stars {
+        barrel_star.entry(fid).or_default().push(dst_fid);
+    }
+    for (k, v) in fresh_named {
+        barrel_named.insert(k, v);
+    }
+    for (k, v) in fresh_rust {
+        rust_mod_reexports.insert(k, v);
     }
     for (&fid, def_name) in &default_exports {
         barrel_named
@@ -2807,7 +2879,6 @@ fn resolve_and_store_edges_impl(
     }
 
     // Group `raw_imports` by `file_id` and run Layer 1 resolution in parallel across files!
-    let member_binding_fids: HashSet<i64> = member_bindings.keys().map(|(fid, _)| *fid).collect();
     let mut imports_by_file: HashMap<i64, Vec<usize>> = HashMap::new();
     for (idx, (fid, _, _, _, _)) in raw_imports.iter().enumerate() {
         let needed = match &scoped_set {
@@ -3360,8 +3431,6 @@ fn resolve_and_store_edges_impl(
     }
     // Free Layer 1 raw import buffers before Layer 2!
     drop(imports_work);
-    drop(resolve_mod_cached);
-    drop(resolve_py_sub_cached);
     drop(mod_resolve_cache);
     drop(py_sub_resolve_cache);
     drop(raw_imports);
@@ -3777,7 +3846,7 @@ fn resolve_and_store_edges_impl(
     timer.mark("layer1b", &[]);
     let mut all_target_fids: Vec<i64> = match scope {
         ResolveScope::Full { .. } => files.iter().map(|f| f.id).collect(),
-        ResolveScope::Scoped { target_fids } => target_fids.to_vec(),
+        ResolveScope::Scoped { target_fids, .. } => target_fids.to_vec(),
     };
     all_target_fids.sort_unstable();
     all_target_fids.dedup();
@@ -7110,7 +7179,7 @@ fn resolve_and_store_edges_impl(
     {
         let raw_literals = match scope {
             ResolveScope::Full { .. } => reader.raw_literals()?,
-            ResolveScope::Scoped { target_fids } => {
+            ResolveScope::Scoped { target_fids, .. } => {
                 reader.raw_literals_touching_files(target_fids)?
             }
         };
