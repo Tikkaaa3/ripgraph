@@ -3606,7 +3606,10 @@ fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
                     }
                 }
                 if trimmed.starts_with("export default ") {
-                    if let Some(val) = node.child_by_field_name("value") {
+                    if let Some(val) = node
+                        .child_by_field_name("value")
+                        .map(|v| unwrap_component_wrappers(v, ctx))
+                    {
                         if val.kind() == "identifier" {
                             let def_ident = ctx.text(val).trim();
                             if is_ident(def_ident) {
@@ -4709,6 +4712,46 @@ fn ts_file_is_es_module(root: Node, rel_path: &str, ctx: &ExtractCtx) -> bool {
         }
     }
     has_esm
+}
+
+/// Component wrappers that return the wrapped component (`React.memo`, `forwardRef`, mobx `observer`).
+const TS_COMPONENT_WRAPPERS: &[&str] = &["memo", "forwardRef", "observer"];
+
+/// `memo(X)`, `React.memo(X, areEqual)`, `memo(forwardRef(X))`, `(memo(X))` -> the `X` node;
+/// any other expression is returned unchanged. `export default memo(X)` exports `X` exactly like
+/// `export default X`.
+fn unwrap_component_wrappers<'t>(val: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Node<'t> {
+    let mut v = val;
+    loop {
+        match v.kind() {
+            "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
+                let Some(inner) = v.named_child(0) else {
+                    return v;
+                };
+                v = inner;
+            }
+            "call_expression" => {
+                let Some(f) = v.child_by_field_name("function") else {
+                    return v;
+                };
+                let callee = ctx.text(f).trim();
+                let last = callee.rsplit('.').next().unwrap_or(callee);
+                if !matches!(f.kind(), "identifier" | "member_expression")
+                    || !TS_COMPONENT_WRAPPERS.contains(&last)
+                {
+                    return v;
+                }
+                let Some(first) = v
+                    .child_by_field_name("arguments")
+                    .and_then(|args| args.named_child(0))
+                else {
+                    return v;
+                };
+                v = first;
+            }
+            _ => return v,
+        }
+    }
 }
 
 /// `true` when a TS/JS destructuring source is a module load (`require('./x')`, `await import('./x')`,

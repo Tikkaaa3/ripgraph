@@ -13048,3 +13048,46 @@ fn prec_name_only_callers_make_coverage_partial() {
     let md = run("g/legacy.ts:scriptGlobal", OutputFormat::Markdown);
     assert!(md.contains("coverage: partial · name_only_callers: 2"), "{md}");
 }
+
+#[test]
+fn prec_wrapped_default_export_is_exported() {
+    let (t, e) = prec_index(&[
+        // excalidraw canvases: barrel re-exports a default import of a memo()-wrapped component
+        ("c/InteractiveCanvas.tsx", "import React from 'react';\nconst InteractiveCanvas = () => <canvas />;\nconst areEqual = () => true;\nexport default React.memo(InteractiveCanvas, areEqual);\n"),
+        ("c/StaticCanvas.tsx", "import { memo, forwardRef } from 'react';\nconst StaticCanvas = () => <canvas />;\nexport default memo(forwardRef(StaticCanvas));\n"),
+        ("c/Panel.tsx", "import { observer } from 'mobx-react';\nfunction Panel() { return <div />; }\nexport default observer(Panel);\n"),
+        ("c/index.tsx", "import InteractiveCanvas from './InteractiveCanvas';\nimport StaticCanvas from './StaticCanvas';\nexport { InteractiveCanvas, StaticCanvas };\n"),
+        ("c/App.tsx", "import { InteractiveCanvas, StaticCanvas } from './index';\nimport Panel from './Panel';\n\
+export function App() {\n  return [<InteractiveCanvas />, <StaticCanvas />, <Panel />];\n}\n"),
+        // dify workflow-panel.tsx: next/dynamic of a memo()-wrapped default export
+        ("d/chat-record.tsx", "import { memo } from 'react';\nconst ChatRecord = () => <div />;\nexport default memo(ChatRecord);\n"),
+        ("d/panel.tsx", "import dynamic from 'next/dynamic';\nconst ChatRecord = dynamic(() => import('./chat-record'), { ssr: false });\n\
+export function Panel() {\n  return <ChatRecord />;\n}\n"),
+        // dify streamdown-wrapper-form.spec.tsx: `{ default: X } = await import()`
+        ("d/streamdown-wrapper.tsx", "import { memo } from 'react';\nconst StreamdownWrapper = () => <div />;\nexport default memo(StreamdownWrapper);\n"),
+        ("d/form.spec.tsx", "import { it } from 'vitest';\nit('renders', async () => {\n  const { default: StreamdownWrapper } = await import('./streamdown-wrapper');\n  return <StreamdownWrapper />;\n});\n"),
+        // a call that is not a component wrapper exports nothing
+        ("d/hoc.tsx", "const withTheme = (c: any) => c;\nconst Themed = () => <div />;\nexport default withTheme(Themed);\n"),
+    ]);
+    let conn = rusqlite::Connection::open(t.path().join(".ripgraph").join("index.db")).unwrap();
+    let exported = |path: &str, name: &str| -> bool {
+        conn.query_row(
+            "SELECT s.exported FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = ?1 AND s.qualified_name = ?2",
+            rusqlite::params![path, name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            != 0
+    };
+    assert!(exported("c/InteractiveCanvas.tsx", "InteractiveCanvas"), "React.memo(X, eq) exports X");
+    assert!(exported("c/StaticCanvas.tsx", "StaticCanvas"), "memo(forwardRef(X)) exports X");
+    assert!(exported("c/Panel.tsx", "Panel"), "observer(X) exports X");
+    assert!(exported("d/chat-record.tsx", "ChatRecord"));
+    assert!(!exported("d/hoc.tsx", "Themed"), "an arbitrary HOC is not a component wrapper");
+    prec_assert_present(&e, "c/App.tsx", "App", "c/InteractiveCanvas.tsx", "InteractiveCanvas", None);
+    prec_assert_present(&e, "c/App.tsx", "App", "c/StaticCanvas.tsx", "StaticCanvas", None);
+    prec_assert_present(&e, "c/App.tsx", "App", "c/Panel.tsx", "Panel", None);
+    prec_assert_present(&e, "d/panel.tsx", "Panel", "d/chat-record.tsx", "ChatRecord", None);
+    prec_assert_present(&e, "d/form.spec.tsx", "*", "d/streamdown-wrapper.tsx", "StreamdownWrapper", None);
+}
+
