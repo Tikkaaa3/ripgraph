@@ -242,7 +242,7 @@ On dify, a one-file edit now syncs in 1.0 s (was 3.1 s). `find --name` takes 145
 
 - **The same input always gives the same output.** Two fresh indexes of each of 14 repos (Python, TS/TSX, JS, Rust, Go, Java, C#, C, C++, Ruby, PHP) give identical graphs and byte-identical output for 11 commands. Every ranking tie is broken by file path, line and name, never by database row order.
 - **Incremental sync matches a fresh index.** Randomized edit sequences (renames with cross-file callers, deletes, moves, new directories, barrel re-exports, config changes) on excalidraw, django and dify, each compared to a fresh `index --force`: 0 differences.
-- **Test suite:** 73 tests, including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
+- **Test suite:** 84 tests (3 unit, 77 integration, 4 precision/recall), including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
 
 ### Public retrieval benchmark (SWE-bench Verified)
 
