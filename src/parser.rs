@@ -4826,7 +4826,9 @@ fn ts_pattern_key<'a>(pair: Node, ctx: &ExtractCtx<'a, '_>) -> Option<&'a str> {
 /// Where a TS/JS destructuring pattern takes its values from (selects the binding tag).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TsPatternSource {
-    /// `const { k: v } = x`, `const [a, setA] = useA()`: `@destr:<key>` (array elements use their own name).
+    /// `const { k: v } = x`: `@destr:<key>`. Array elements (`const [a, setA] = useA()`) use their own
+    /// name, marked `@destr:[]<name><-<fn>`, and only when the value comes from a plain call `fn(...)`;
+    /// any other array element is `@local:pattern`.
     Value,
     /// `function f({ onSave }) {}`: object-pattern names `@param:<key>`, everything else `@local:pattern`.
     Param,
@@ -4837,6 +4839,11 @@ enum TsPatternSource {
 /// Tag for pattern-bound locals that have no key to follow (`catch`, `for-of`, rest, array params):
 /// skipped by bare calls exactly like `@local`, but transparent to receiver lookups.
 pub const TS_PATTERN_LOCAL_TAG: &str = "@local:pattern";
+
+/// Key prefix inside a `@destr:` tag marking an array element (`@destr:[]startTransition<-useTransition`):
+/// the element is positional, so its own name is followed only to closures in a file that declares
+/// the hook `<fn>` it came from.
+pub const TS_ARRAY_ELEM_MARK: &str = "[]";
 
 /// Bind every identifier introduced by a TS/JS destructuring pattern in the current function scope.
 /// The resolver follows `@destr:<key>` / `@param:<key>` ONLY by the destructured key (never by the
@@ -4893,11 +4900,16 @@ fn bind_ts_pattern_from<'a, 't>(
         ctx.bind_local(var, tag);
     }
     match pat.kind() {
-        // Array element (or a bare identifier): only a value-destructured element has a usable name.
+        // Array element: positional, so there is no key. A value-destructured element straight from a
+        // plain call (`const [, startTransition] = useTransition()`) is tagged by its own name with the
+        // array mark and its source function; any other element is `@local:pattern`.
         "identifier" => {
             let name = ctx.text(pat).trim();
-            let key = (src == TsPatternSource::Value).then_some(name);
-            bind_keyed(pat, key, src, hint, ctx);
+            let key = match (src, hint) {
+                (TsPatternSource::Value, Some(_)) => Some(format!("{}{}", TS_ARRAY_ELEM_MARK, name)),
+                _ => None,
+            };
+            bind_keyed(pat, key.as_deref(), src, hint, ctx);
         }
         "shorthand_property_identifier_pattern" => {
             let name = ctx.text(pat).trim();

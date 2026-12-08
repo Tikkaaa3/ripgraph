@@ -4975,8 +4975,18 @@ fn resolve_and_store_edges_impl(
                     // name a declaration nested in a same-file factory that returns it. Follow the KEY
                     // to nested same-file declarations only (never the caller's own closures); no
                     // top-level or cross-file name lookup.
-                    Some(ref tag) if tag.starts_with("@destr:") => {
+                    // An array element (`@destr:[]<name><-<fn>`) follows its own name here only when this
+                    // file declares the hook it came from; otherwise it is skipped like `@local:pattern`.
+                    Some(ref tag)
+                        if tag.starts_with("@destr:")
+                            && destr_value_ref_allowed(&tag["@destr:".len()..], |h| {
+                                syms_by_file_name
+                                    .get(&(*file_id, h))
+                                    .is_some_and(|list| list.iter().any(|s| s.qualified_name == h))
+                            }) =>
+                    {
                         let (key, _) = split_destr_tag(&tag["@destr:".len()..]);
+                        let key = key.strip_prefix(crate::parser::TS_ARRAY_ELEM_MARK).unwrap_or(key);
                         let hits: Vec<&ResolverSymbol> = syms_by_file_name
                             .get(&(*file_id, key))
                             .map(|list| {
@@ -6524,8 +6534,8 @@ fn resolve_and_store_edges_impl(
             }
             // Destructured local: `(key, from_value)` for `@destr:<key>` (true) / `@param:<key>` (false).
             // Only the property key is ever looked up, never the local name.
-            // (key, value-destructured, function the value came from)
-            let mut destr_key: Option<(String, bool, Option<String>)> = None;
+            // (key, value-destructured, function the value came from, array element)
+            let mut destr_key: Option<(String, bool, Option<String>, bool)> = None;
             // 0b: In TS/TSX/JS, skip bare calls to external package imports or local parameters/variables
             // (e.g. `new Promise((resolve) => { resolve(1); })`, `<ExternalDialog />`)
             if matches!(
@@ -6560,9 +6570,13 @@ fn resolve_and_store_edges_impl(
                         continue;
                     } else if let Some(key) = local_tag.strip_prefix("@destr:") {
                         let (key, hint) = split_destr_tag(key);
-                        destr_key = Some((key.to_string(), true, hint.map(str::to_string)));
+                        let (key, array) = match key.strip_prefix(crate::parser::TS_ARRAY_ELEM_MARK) {
+                            Some(elem) => (elem, true),
+                            None => (key, false),
+                        };
+                        destr_key = Some((key.to_string(), true, hint.map(str::to_string), array));
                     } else if let Some(key) = local_tag.strip_prefix("@param:") {
-                        destr_key = Some((key.to_string(), false, None));
+                        destr_key = Some((key.to_string(), false, None, false));
                     } else if matches!(local_tag.as_str(), "any" | "unknown")
                         && is_fn_scope_bound(callee_name)
                     {
@@ -6573,11 +6587,12 @@ fn resolve_and_store_edges_impl(
                 }
             }
             // 1a: Explicit imported symbol binding (a renamed destructured local never names an import;
-            // `const { t } = useI18n()` next to `import { t }` keeps today's import link)
+            // `const { t } = useI18n()` next to `import { t }` keeps today's import link; an array
+            // element is positional and never names an import)
             if resolved.is_empty()
                 && destr_key
                     .as_ref()
-                    .is_none_or(|(k, _, _)| k.as_str() == callee_name.as_str())
+                    .is_none_or(|(k, _, _, array)| !*array && k.as_str() == callee_name.as_str())
             {
                 if let Some(binds) = file_imp_binds {
                     if let Some((dst_fid, orig_name)) = binds.get(callee_name) {
@@ -6615,9 +6630,66 @@ fn resolve_and_store_edges_impl(
             // follow ONLY the destructured key into escaping closures (same file, then imported files);
             // a value-destructured key (`@destr:`) may also name an exported symbol of an imported file
             // (directly or through a re-export barrel). No match means no edge.
-            if let Some((key, from_value, hint)) =
-                destr_key.as_ref().map(|(k, v, h)| (k.as_str(), *v, h.as_deref()))
+            if let Some((key, from_value, hint, array)) =
+                destr_key.as_ref().map(|(k, v, h, a)| (k.as_str(), *v, h.as_deref(), *a))
             {
+                // Array element `const [, startTransition] = useTransition()`: positional, so its own
+                // name is followed ONLY to escaping closures in a file that declares the source hook
+                // (any top-level symbol named `useTransition`, an alias constant included): the same
+                // file first, then imported files. No test-nested helpers, exports or barrels; no hook,
+                // or a hook declared elsewhere (`useNodesState()` from a package), means no edge.
+                if resolved.is_empty() && array {
+                    let declares_hook = |fid: i64| -> bool {
+                        hint.is_some_and(|h| {
+                            syms_by_file_name
+                                .get(&(fid, h))
+                                .is_some_and(|list| list.iter().any(|s| s.qualified_name == h))
+                        })
+                    };
+                    let closures_in = |fid: i64| -> Vec<&ResolverSymbol> {
+                        if !declares_hook(fid) {
+                            return Vec::new();
+                        }
+                        escaping_by_file_name
+                            .get(&(fid, key))
+                            .map(|list| {
+                                list.iter()
+                                    .copied()
+                                    .filter(|dst| {
+                                        Some(dst.id) != src_sym_id
+                                            && dst.qualified_name.rsplit_once("::").is_some_and(
+                                                |(owner, _)| {
+                                                    caller_qname.as_str() != owner
+                                                        && !caller_qname
+                                                            .strip_prefix(owner)
+                                                            .is_some_and(|rest| rest.starts_with("::"))
+                                                },
+                                            )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let same = closures_in(*file_id);
+                    if !same.is_empty() {
+                        if same.len() == 1 {
+                            resolved.push((same[0], 0.88, "same_file"));
+                        }
+                    } else if let Some(imps) = file_imports {
+                        let mut hits: Vec<&ResolverSymbol> = Vec::new();
+                        for dst_fid in imps {
+                            hits.extend(closures_in(*dst_fid));
+                        }
+                        if !hits.is_empty() && hits.len() <= 3 {
+                            for dst in hits {
+                                resolved.push((dst, 0.85, "imported_file"));
+                            }
+                        }
+                    }
+                    if resolved.is_empty() {
+                        continue;
+                    }
+                }
                 if resolved.is_empty() {
                     // `{ mutate: save } = useSave()` where the file holding an escaping closure also
                     // declares a top-level FUNCTION `useSave` (an alias constant such as
@@ -8587,6 +8659,16 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
         return None;
     }
     Some(leaf.to_string())
+}
+
+/// `true` unless the `@destr:` payload is an array element (`[]<name><-<fn>`) whose source hook the
+/// current file does not declare (or that has no recorded hook).
+fn destr_value_ref_allowed(payload: &str, file_declares: impl Fn(&str) -> bool) -> bool {
+    let (key, hint) = split_destr_tag(payload);
+    if !key.starts_with(crate::parser::TS_ARRAY_ELEM_MARK) {
+        return true;
+    }
+    hint.is_some_and(file_declares)
 }
 
 /// Split the payload of a `@destr:` binding tag into the destructured key and, when recorded, the

@@ -12588,8 +12588,8 @@ export function f({ newId, a: { deep } }: any, [first]: any[], ...rest: any[]) {
     assert_eq!(tag(u, "f", "deleteItem").as_deref(), Some("@destr:mutate<-useCrud"));
     assert_eq!(tag(u, "f", "setInputs").as_deref(), Some("@destr:setInputs<-useCrud"));
     assert_eq!(tag(u, "f", "others").as_deref(), Some("@local:pattern"));
-    assert_eq!(tag(u, "f", "title").as_deref(), Some("@destr:title<-useState"));
-    assert_eq!(tag(u, "f", "setTitle").as_deref(), Some("@destr:setTitle<-useState"));
+    assert_eq!(tag(u, "f", "title").as_deref(), Some("@destr:[]title<-useState"));
+    assert_eq!(tag(u, "f", "setTitle").as_deref(), Some("@destr:[]setTitle<-useState"));
     assert_eq!(tag(u, "f", "itemValue").as_deref(), Some("@local:pattern"));
     assert_eq!(tag(u, "f", "onErrorCb").as_deref(), Some("@local:pattern"));
     assert_eq!(tag(u, "f", "_l").as_deref(), Some("@destr:listener"));
@@ -13091,3 +13091,27 @@ export function Panel() {\n  return <ChatRecord />;\n}\n"),
     prec_assert_present(&e, "d/form.spec.tsx", "*", "d/streamdown-wrapper.tsx", "StreamdownWrapper", None);
 }
 
+
+#[test]
+fn prec_array_element_follows_only_the_declaring_hook_file() {
+    let (_t, e) = prec_index(&[
+        // excalidraw useTransition.ts: the hook is an alias constant; the closure lives in the polyfill
+        ("h/useTransition.ts", "import React, { useCallback } from 'react';\nfunction useTransitionPolyfill() {\n  const startTransition = useCallback((cb: () => void) => cb(), []);\n  return [false, startTransition] as const;\n}\nexport const useTransition = (React as any).useTransition || useTransitionPolyfill;\n"),
+        ("h/Section.tsx", "import { useTransition } from './useTransition';\nexport function Section() {\n  const [, startTransition] = useTransition();\n  startTransition(() => {});\n  return null;\n}\n"),
+        // dify workflow/index.tsx: setNodes comes from reactflow's useNodesState, not the imported hook file
+        ("w/use-collaborative-workflow.ts", "export function useCollaborativeWorkflow() {\n  const setNodes = (n: any) => n;\n  const setEdges = (e: any) => e;\n  return { setNodes, setEdges };\n}\n"),
+        ("w/index.tsx", "import { useNodesState } from 'reactflow';\nimport { useCollaborativeWorkflow } from './use-collaborative-workflow';\n\
+export function Workflow() {\n  const collaborative = useCollaborativeWorkflow();\n  const [nodes, setNodes] = useNodesState([]);\n  setNodes([]);\n  return <div onClick={() => setNodes(nodes)} data-c={collaborative} />;\n}\n"),
+        // no source hook (`Promise.all`, a plain value): behaves like `@local:pattern`
+        ("w/pairs.ts", "import { useCollaborativeWorkflow } from './use-collaborative-workflow';\n\
+export async function pairs(p: any) {\n  const [setNodes] = await Promise.all([p]);\n  setNodes(1);\n  const [setEdges] = p;\n  setEdges(2);\n  return useCollaborativeWorkflow;\n}\n"),
+        // the hook declared in the same file: the element reaches that file's closure
+        ("s/counter.ts", "export function useCounter() {\n  const bump = () => 1;\n  return [0, bump] as const;\n}\nexport function Counter() {\n  const [, bump] = useCounter();\n  return bump();\n}\n"),
+    ]);
+    prec_assert_present(&e, "h/Section.tsx", "Section", "h/useTransition.ts", "useTransitionPolyfill::startTransition", Some("imported_file"));
+    prec_assert_absent(&e, "w/index.tsx", "Workflow", "w/use-collaborative-workflow.ts", "useCollaborativeWorkflow::setNodes");
+    prec_assert_absent(&e, "w/index.tsx", "*", "w/use-collaborative-workflow.ts", "useCollaborativeWorkflow::setNodes");
+    prec_assert_absent(&e, "w/pairs.ts", "pairs", "w/use-collaborative-workflow.ts", "useCollaborativeWorkflow::setNodes");
+    prec_assert_absent(&e, "w/pairs.ts", "pairs", "w/use-collaborative-workflow.ts", "useCollaborativeWorkflow::setEdges");
+    prec_assert_present(&e, "s/counter.ts", "Counter", "s/counter.ts", "useCounter::bump", Some("same_file"));
+}
