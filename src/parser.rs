@@ -128,6 +128,79 @@ pub fn parse_file_with_bytes(
     parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
 }
 
+/// tree-sitter-typescript cannot read `typeof import('x')` as a type argument: it parses
+/// `importOriginal<typeof import('x')>()` as comparisons and the empty `()` then breaks the parse of
+/// the rest of the file (every later declaration is lost). Blank those type-argument lists before
+/// parsing, keeping byte length and newlines so node positions still index the original source.
+/// Only lists that start with `typeof import(`, follow an identifier and are followed by `(` (a
+/// generic call) are blanked. `None` when nothing changes.
+fn ts_blank_typeof_import_type_args(src: &str) -> Option<String> {
+    const PAT: &str = "<typeof import(";
+    if !src.contains(PAT) {
+        return None;
+    }
+    let b = src.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut from = 0usize;
+    while let Some(off) = src[from..].find(PAT) {
+        let start = from + off;
+        from = start + 1;
+        if start == 0 || !(b[start - 1].is_ascii_alphanumeric() || matches!(b[start - 1], b'_' | b'$')) {
+            continue;
+        }
+        let (mut angle, mut nest, mut quote, mut end) = (0i32, 0i32, None::<u8>, None);
+        let mut j = start;
+        while j < b.len() && j - start < 2000 {
+            let c = b[j];
+            if let Some(q) = quote {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                j += 1;
+                continue;
+            }
+            match c {
+                b'\'' | b'"' | b'`' => quote = Some(c),
+                b'(' | b'[' | b'{' => nest += 1,
+                b')' | b']' | b'}' => {
+                    nest -= 1;
+                    if nest < 0 {
+                        break;
+                    }
+                }
+                b'<' if nest == 0 => angle += 1,
+                b'>' if nest == 0 && b[j - 1] != b'=' => {
+                    angle -= 1;
+                    if angle == 0 {
+                        end = Some(j);
+                        break;
+                    }
+                }
+                b';' => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(end) = end else { continue };
+        let next = b[end + 1..].iter().find(|c| !c.is_ascii_whitespace());
+        if next != Some(&b'(') {
+            continue;
+        }
+        let o = out.get_or_insert_with(|| b.to_vec());
+        for byte in &mut o[start..=end] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+        from = end + 1;
+    }
+    out.map(|o| String::from_utf8(o).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 fn parse_file_from_bytes(
     repo_root: &Path,
     language: Language,
@@ -215,7 +288,13 @@ fn parse_file_from_bytes(
         };
         let timed = crate::timings_active();
         let t_parse = if timed { Some(std::time::Instant::now()) } else { None };
-        let parsed = parser.parse(&source, None);
+        let parsed = match language {
+            Language::TypeScript | Language::Tsx => match ts_blank_typeof_import_type_args(&source) {
+                Some(blanked) => parser.parse(&blanked, None),
+                None => parser.parse(&source, None),
+            },
+            _ => parser.parse(&source, None),
+        };
         if let Some(tp) = t_parse {
             crate::PARSE_CPU_NS.fetch_add(
                 tp.elapsed().as_nanos() as u64,
@@ -383,6 +462,34 @@ fn parse_file_from_bytes(
                 s.exported = true;
             }
         }
+        // `import X from './X'; export { X }` (or `import { X } ...; export { X }`): a barrel that
+        // re-exports an imported binding. Record it like `export { default as X } from './X'` so
+        // barrel resolution follows it to the declaration.
+        let top_names: std::collections::HashSet<&str> = ctx
+            .symbols
+            .iter()
+            .filter(|s| !s.qualified_name.contains("::"))
+            .map(|s| s.name.as_str())
+            .collect();
+        let mut extra: Vec<ParsedImport> = Vec::new();
+        for imp in &ctx.imports {
+            let Some(iname) = imp.imported_name.as_deref() else {
+                continue;
+            };
+            if iname.starts_with("__reexport__") || iname == "*" || imp.raw_module.starts_with("@lazy:") {
+                continue;
+            }
+            let local = imp.alias.as_deref().unwrap_or(iname);
+            if ctx.local_reexports.contains(local) && !top_names.contains(local) {
+                extra.push(ParsedImport {
+                    raw_module: imp.raw_module.clone(),
+                    imported_name: Some(format!("__reexport__:{}", iname)),
+                    alias: Some(local.to_string()),
+                    line: imp.line,
+                });
+            }
+        }
+        ctx.imports.extend(extra);
     }
 
     // TypeScript import elision: an `import { Foo } from './bar'` whose local binding is NEVER
@@ -2338,7 +2445,12 @@ fn extract_symbol<'a, 't>(
                 "variable_declarator" => {
                     // Capture nested functions inside TS/TSX/JS functions/components (`@nested `)
                     if !ctx.active_fn_stack.is_empty() {
-                        let (name, qname) = ts_nested_fn_info(node, ctx)?;
+                        let (name, qname) = if ts_test_factory_local_fn(node, ctx) {
+                            let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                            (name, format!("{}::{}", ctx.active_fn_stack.last()?, name))
+                        } else {
+                            ts_nested_fn_info(node, ctx)?
+                        };
                         if ctx.seen_nested_qnames.contains(&qname) {
                             return None;
                         }
@@ -3362,6 +3474,73 @@ fn ts_unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {
         node = inner;
     }
     node
+}
+
+/// Test files skip `@nested` symbols, but an arrow/function const declared directly in the body of
+/// a top-level factory (`const createWrapper = () => { const Wrapper = (p) => ...; return { Wrapper } }`)
+/// and RETURNED by it is a declaration callers reach through `const { Wrapper } = createWrapper()`:
+/// index it as `@nested` `owner::name` (never promoted to `@escaping` in a test file, so no name,
+/// import or method tier sees it; only the same-file factory-destructuring rule does). Every other
+/// nested arrow in a test file (not returned, or inside `it(...)` / `test(...)`) stays unindexed.
+fn ts_test_factory_local_fn(node: Node, ctx: &ExtractCtx) -> bool {
+    if !ctx.file_is_test
+        || ctx.in_test_depth > 0
+        || ctx.active_fn_stack.len() != 1
+        || !matches!(ctx.language, Language::TypeScript | Language::Tsx | Language::JavaScript)
+    {
+        return false;
+    }
+    if !node.child_by_field_name("name").is_some_and(|n| n.kind() == "identifier") {
+        return false;
+    }
+    let is_fn_value = node
+        .child_by_field_name("value")
+        .is_some_and(|v| matches!(ts_unwrap_parens(v).kind(), "arrow_function" | "function_expression"));
+    if !is_fn_value {
+        return false;
+    }
+    let Some(decl) = node.parent().filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration")) else {
+        return false;
+    };
+    let Some(block) = decl.parent().filter(|b| b.kind() == "statement_block") else {
+        return false;
+    };
+    let Some(func) = block.parent() else {
+        return false;
+    };
+    let owner_stmt = match func.kind() {
+        "function_declaration" => Some(func),
+        "arrow_function" | "function_expression" => func
+            .parent()
+            .filter(|d| d.kind() == "variable_declarator")
+            .and_then(|d| d.parent())
+            .filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration")),
+        _ => None,
+    };
+    let Some(owner_stmt) = owner_stmt else {
+        return false;
+    };
+    let top = match owner_stmt.parent() {
+        Some(p) if p.kind() == "export_statement" => p.parent(),
+        p => p,
+    };
+    if !top.is_some_and(|t| t.kind() == "program") {
+        return false;
+    }
+    // Only a local the factory returns (`return { Wrapper, queryClient }`) is reachable by callers.
+    let Some(name) = node.child_by_field_name("name").map(|n| ctx.text(n).trim()) else {
+        return false;
+    };
+    let mut bc = block.walk();
+    let returned = block.named_children(&mut bc).filter(|st| st.kind() == "return_statement").any(|st| {
+        let mut idents = Vec::new();
+        let mut rc = st.walk();
+        for ch in st.named_children(&mut rc) {
+            collect_ts_returned_idents(ch, ctx, 0, &mut idents);
+        }
+        idents.iter().any(|i| i == name)
+    });
+    returned
 }
 
 fn ts_nested_fn_info<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<(&'a str, String)> {
@@ -4759,11 +4938,39 @@ fn unwrap_component_wrappers<'t>(val: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Nod
 /// those destructured names keep
 /// resolving through the import/global tiers.
 fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
+    const TEST_LOADERS: &[&str] = &[
+        "vi.importActual",
+        "vi.importMock",
+        "vitest.importActual",
+        "jest.requireActual",
+        "jest.requireMock",
+        "importOriginal",
+    ];
+    // tree-sitter-typescript reads `await vi.importActual<typeof import('x')>('x')` as the comparisons
+    // `(await vi.importActual) < typeof import('x') > ('x')`: follow the leftmost operand.
+    if val.kind() == "binary_expression" {
+        let mut l = val;
+        while l.kind() == "binary_expression" {
+            match l.child_by_field_name("left") {
+                Some(x) => l = x,
+                None => break,
+            }
+        }
+        while matches!(l.kind(), "await_expression" | "parenthesized_expression") {
+            match l.named_child(0) {
+                Some(x) => l = x,
+                None => break,
+            }
+        }
+        return TEST_LOADERS.contains(&ctx.text(l).trim());
+    }
     let mut v = val;
+    let mut awaited = false;
     loop {
         match v.kind() {
             "parenthesized_expression" | "await_expression" | "as_expression"
             | "non_null_expression" | "satisfies_expression" => {
+                awaited |= v.kind() == "await_expression";
                 let Some(inner) = v.named_child(0) else {
                     return false;
                 };
@@ -4776,10 +4983,29 @@ fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
                 v = obj;
             }
             "call_expression" => {
-                let Some(f) = v.child_by_field_name("function") else {
+                let Some(mut f) = v.child_by_field_name("function") else {
                     return false;
                 };
+                // `vi.importActual<typeof import('x')>('x')`: the callee is an instantiation expression.
+                if f.kind() == "instantiation_expression" {
+                    if let Some(inner) = f.named_child(0) {
+                        f = inner;
+                    }
+                }
                 if f.kind() == "import" || ctx.text(f).trim() == "require" {
+                    return true;
+                }
+                // Test-runner module loaders: `await vi.importActual<typeof import('x')>('x')`,
+                // `jest.requireActual('x')`, and the `importOriginal()` parameter of a `vi.mock` factory.
+                if TEST_LOADERS.contains(&ctx.text(f).trim()) {
+                    return true;
+                }
+                // `await importFresh()` where this file declares `const importFresh = async () => {
+                // vi.resetModules(); return import('./x') }` (or a function declaration doing the same).
+                if awaited
+                    && f.kind() == "identifier"
+                    && ts_helper_returns_module(ctx.text(f).trim(), v, ctx)
+                {
                     return true;
                 }
                 // `await Promise.all([import('./a'), import('./b')])`: every element is a module load.
@@ -4810,6 +5036,75 @@ fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
             _ => return false,
         }
     }
+}
+
+/// `true` when the file declares a top-level helper `name` (arrow const or function declaration)
+/// whose body is `import(...)` or ends in `return import(...)` / `return require(...)`.
+fn ts_helper_returns_module(name: &str, at: Node, ctx: &ExtractCtx) -> bool {
+    if !is_ident(name) {
+        return false;
+    }
+    let mut root = at;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let is_load = |n: Node| -> bool {
+        let mut x = n;
+        while matches!(x.kind(), "await_expression" | "parenthesized_expression") {
+            match x.named_child(0) {
+                Some(i) => x = i,
+                None => return false,
+            }
+        }
+        x.kind() == "call_expression"
+            && x.child_by_field_name("function")
+                .is_some_and(|f| f.kind() == "import" || ctx.text(f).trim() == "require")
+    };
+    let body_returns_load = |body: Node| -> bool {
+        if body.kind() != "statement_block" {
+            return is_load(body);
+        }
+        let mut c = body.walk();
+        let last = body.named_children(&mut c).filter(|n| n.kind() != "comment").last();
+        last.is_some_and(|st| {
+            st.kind() == "return_statement" && st.named_child(0).is_some_and(is_load)
+        })
+    };
+    let mut c = root.walk();
+    for st in root.named_children(&mut c) {
+        let st = if st.kind() == "export_statement" {
+            match st.child_by_field_name("declaration") {
+                Some(d) => d,
+                None => continue,
+            }
+        } else {
+            st
+        };
+        match st.kind() {
+            "function_declaration" => {
+                if st.child_by_field_name("name").is_some_and(|n| ctx.text(n).trim() == name) {
+                    return st.child_by_field_name("body").is_some_and(body_returns_load);
+                }
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                let mut dc = st.walk();
+                for d in st.named_children(&mut dc) {
+                    if d.kind() != "variable_declarator"
+                        || !d.child_by_field_name("name").is_some_and(|n| ctx.text(n).trim() == name)
+                    {
+                        continue;
+                    }
+                    let Some(val) = d.child_by_field_name("value") else {
+                        return false;
+                    };
+                    return matches!(val.kind(), "arrow_function" | "function_expression" | "function")
+                        && val.child_by_field_name("body").is_some_and(body_returns_load);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Destructuring key of a TS/JS `pair_pattern` (`{ key: local }`), if it is a plain identifier name.
@@ -5033,6 +5328,14 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 ctx.bind_local(fn_name, format!("@fn:{}", qname));
                 return;
             }
+            if ts_test_factory_local_fn(node, ctx) {
+                if let (Some(n), Some(owner)) = (node.child_by_field_name("name"), ctx.active_fn_stack.last()) {
+                    let fn_name = ctx.text(n).trim();
+                    let tag = format!("@fn:{}::{}", owner, fn_name);
+                    ctx.bind_local(fn_name, tag);
+                    return;
+                }
+            }
             // Destructuring declarators (`const { mutate: del } = useX()`, `const [v, setV] = useState()`),
             // in functions and at module level. Names loaded from `require(...)` / `await import(...)`
             // stay unbound so they keep resolving through the import / global tiers.
@@ -5130,6 +5433,34 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 if let Some(t) = extract_js_rhs_type(val, ctx) {
                     ctx.bind_local(var_name, t);
                     return;
+                }
+                // `const env = server.environments.ssr` with `server: ViteDevServer`: a property value
+                // of a typed object, whose own type is unknown. Recorded so method calls on it never
+                // fall back to guessing a same-named method from the imported files.
+                if !ctx.active_fn_stack.is_empty() && val.kind() == "member_expression" {
+                    let mut root = val;
+                    while root.kind() == "member_expression" {
+                        match root.child_by_field_name("object") {
+                            Some(o) => root = o,
+                            None => break,
+                        }
+                    }
+                    if root.kind() == "identifier" {
+                        let rname = ctx.text(root).trim();
+                        let root_ty = ctx
+                            .lookup_local_type(rname)
+                            .or_else(|| {
+                                ctx.local_binding_index
+                                    .get("<module>")
+                                    .and_then(|m| m.get(rname))
+                                    .map(|&i| ctx.local_bindings[i].2.clone())
+                            })
+                            .filter(|t| !t.starts_with('@') && t.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+                        if let Some(t) = root_ty {
+                            ctx.bind_local(var_name, format!("@member:{}", t));
+                            return;
+                        }
+                    }
                 }
                 if !ctx.active_fn_stack.is_empty()
                     && matches!(
@@ -6621,6 +6952,16 @@ fn extract_ts_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx
                 let mut cursor = args.walk();
                 for ch in args.named_children(&mut cursor) {
                     emit_ts_value_expr(ch, ctx, 0);
+                }
+            }
+            // `(useExplicit ? createExplicitOptimizer : createOptimizer)(env)`: the chosen function is
+            // called, so each branch is a reference.
+            if let Some(f) = node.child_by_field_name("function") {
+                if f.kind() == "parenthesized_expression"
+                    && f.named_child(0)
+                        .is_some_and(|i| matches!(i.kind(), "ternary_expression" | "binary_expression"))
+                {
+                    emit_ts_value_expr(f, ctx, 0);
                 }
             }
         }

@@ -2342,6 +2342,29 @@ impl CodeGraph {
         };
 
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
+        // A non-exported top-level TS/JS function / constant / class of a (non-test) ES module cannot be
+        // reached from another TS/JS file at all, so same-name calls there are never its callers (they are
+        // locals, other modules' functions, or framework globals). Same rule as the resolver's visibility gate.
+        let is_js_lang = |l: crate::model::Language| {
+            matches!(
+                l,
+                crate::model::Language::TypeScript
+                    | crate::model::Language::Tsx
+                    | crate::model::Language::JavaScript
+            )
+        };
+        let target_unimportable = self.files.get(&target.file_id).is_some_and(|f| {
+            is_js_lang(f.language) && f.is_module && !f.is_test
+        }) && !target.exported
+            && matches!(
+                target.kind,
+                SymbolKind::Function | SymbolKind::Constant | SymbolKind::Class
+            )
+            && !target.qualified_name.contains("::")
+            && !target.signature.starts_with("@nested ")
+            && !target.signature.starts_with("@escaping ")
+            && !target.signature.starts_with("declare ")
+            && !target.signature.contains("export default");
         let target_is_nested = target.signature.starts_with("@nested ");
         let target_nested_owner = if target_is_nested {
             target.qualified_name.rsplit_once("::").map(|(o, _)| o)
@@ -2350,6 +2373,20 @@ impl CodeGraph {
         };
         if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
             for (fid, caller_qname, recv, line) in raw_list {
+                if target_unimportable
+                    && *fid != target.file_id
+                    && self.files.get(fid).is_some_and(|f| is_js_lang(f.language))
+                {
+                    continue;
+                }
+                // A bare recursive call inside another file's same-named function calls that function
+                // (the resolver omits self-edges), never this target.
+                if recv.is_none()
+                    && *fid != target.file_id
+                    && caller_qname.rsplit("::").next() == Some(target.name.as_str())
+                {
+                    continue;
+                }
                 if target_is_nested {
                     if *fid != target.file_id {
                         continue;

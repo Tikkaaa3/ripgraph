@@ -3502,7 +3502,7 @@ impl GraphStore {
             mtime: r.get(4)?,
             line_count: r.get::<_, i64>(5)? as usize,
             is_test: r.get::<_, i64>(6)? != 0,
-            // Subgraph queries select the first 7 columns only; `impact` never reads `is_module`.
+            // `impact` reads `is_module` to drop impossible cross-file same-name sites.
             is_module: r.get::<_, i64>(7).map(|v| v != 0).unwrap_or(false),
         })
     }

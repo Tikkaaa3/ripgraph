@@ -664,6 +664,25 @@ fn collect_pkg_export_targets(val: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+/// Monorepo build-output entry (`./dist/node/index.js`, `build/index.mjs`, `lib/x.cjs`) -> the source
+/// path it is compiled from (`src/node/index`, extension resolved later). Workspace packages are
+/// indexed from source, where `dist/` does not exist.
+fn pkg_build_target_to_src(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_start_matches("./");
+    let rest = ["dist/", "build/", "lib/", "out/", "esm/", "cjs/"]
+        .iter()
+        .find_map(|p| t.strip_prefix(p))?;
+    let rest = rest.strip_prefix("esm/").or_else(|| rest.strip_prefix("cjs/")).unwrap_or(rest);
+    let stem = [".d.ts", ".d.mts", ".d.cts", ".mjs", ".cjs", ".js", ".jsx"]
+        .iter()
+        .find_map(|e| rest.strip_suffix(e))
+        .unwrap_or(rest);
+    if stem.is_empty() || stem.contains('*') && !stem.ends_with('*') {
+        return None;
+    }
+    Some(format!("src/{}", stem))
+}
+
 fn common_dir_prefix_len(a: &str, b: &str) -> usize {
     let mut matched = 0usize;
     for (sa, sb) in a.split('/').zip(b.split('/')) {
@@ -888,6 +907,9 @@ fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> TsConfigPaths
         if let Some(exports) = val.get("exports") {
             match exports {
                 serde_json::Value::String(s) => {
+                    if let Some(src) = pkg_build_target_to_src(s) {
+                        push_ws(pkg_name.to_string(), join_ts_target_prefix(rel_base, &src));
+                    }
                     let t = join_ts_target_prefix(rel_base, s);
                     if !t.is_empty() {
                         push_ws(pkg_name.to_string(), t);
@@ -899,6 +921,9 @@ fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> TsConfigPaths
                         let mut targets = Vec::new();
                         collect_pkg_export_targets(exports, &mut targets);
                         for raw_t in targets {
+                            if let Some(src) = pkg_build_target_to_src(&raw_t) {
+                                push_ws(pkg_name.to_string(), join_ts_target_prefix(rel_base, &src));
+                            }
                             let t = join_ts_target_prefix(rel_base, &raw_t);
                             if !t.is_empty() {
                                 push_ws(pkg_name.to_string(), t);
@@ -910,6 +935,12 @@ fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> TsConfigPaths
                             collect_pkg_export_targets(ev, &mut targets);
                             if ek == "." {
                                 for raw_t in targets {
+                                    if let Some(src) = pkg_build_target_to_src(&raw_t) {
+                                        push_ws(
+                                            pkg_name.to_string(),
+                                            join_ts_target_prefix(rel_base, &src),
+                                        );
+                                    }
                                     let t = join_ts_target_prefix(rel_base, &raw_t);
                                     if !t.is_empty() {
                                         push_ws(pkg_name.to_string(), t);
@@ -918,6 +949,9 @@ fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> TsConfigPaths
                             } else if let Some(sub) = ek.strip_prefix("./") {
                                 let prefix = format!("{}/{}", pkg_name, sub.trim_end_matches('*'));
                                 for raw_t in targets {
+                                    if let Some(src) = pkg_build_target_to_src(&raw_t) {
+                                        push_ws(prefix.clone(), join_ts_target_prefix(rel_base, &src));
+                                    }
                                     let t = join_ts_target_prefix(rel_base, &raw_t);
                                     if !t.is_empty() {
                                         push_ws(prefix.clone(), t);
@@ -940,6 +974,8 @@ fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> TsConfigPaths
                     if !t.is_empty() {
                         push_ws(pkg_name.to_string(), t);
                     }
+                } else if let Some(src) = pkg_build_target_to_src(norm_m) {
+                    push_ws(pkg_name.to_string(), join_ts_target_prefix(rel_base, &src));
                 }
             }
         }
@@ -2116,6 +2152,30 @@ fn resolve_module_to_file(
                             }
                         }
                         cur = parent_dir(cur);
+                    }
+                }
+
+                // 2b. A file under a `tests/` / `test/` directory importing the module under test by
+                // its bare name (`svc/tests/test_main.py: import main` -> `svc/main.py`): pytest puts
+                // the directory holding `tests/` on `sys.path` (`conftest.py` / `pythonpath`).
+                if !is_multi_seg && !is_stdlib {
+                    let mut cur = src_dir;
+                    while !cur.is_empty() {
+                        let (parent, last) = cur.rsplit_once('/').unwrap_or(("", cur));
+                        if matches!(last, "tests" | "test") {
+                            let cand = if parent.is_empty() {
+                                mod_path.to_string()
+                            } else {
+                                format!("{}/{}", parent, mod_path)
+                            };
+                            if let Some(id) = try_match_file(&cand, path_to_id) {
+                                if id != src_file.id {
+                                    return Some(id);
+                                }
+                            }
+                            break;
+                        }
+                        cur = parent;
                     }
                 }
 
@@ -5017,6 +5077,27 @@ fn resolve_and_store_edges_impl(
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let (_, hint) = split_destr_tag(&tag["@destr:".len()..]);
+                        let hits = if (hits.is_empty() || hits.len() > 3)
+                            && !tag["@destr:".len()..].starts_with(crate::parser::TS_ARRAY_ELEM_MARK)
+                        {
+                            same_file_factory_hits(
+                                *file_id,
+                                &[key, callee_name],
+                                hint,
+                                hint.is_some_and(|h| {
+                                    file_imp_binds.is_some_and(|m| m.contains_key(h))
+                                        || ts_external_bindings
+                                            .get(file_id)
+                                            .is_some_and(|s| s.contains(h))
+                                }),
+                                src_sym_id,
+                                &syms_by_file_name,
+                                &nested_by_file,
+                            )
+                        } else {
+                            hits
+                        };
                         if hits.len() <= 3 {
                             for dst in hits {
                                 val_hits.push((dst, 0.78, "ts_value_ref"));
@@ -5223,6 +5304,11 @@ fn resolve_and_store_edges_impl(
         let mut resolved: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
         let mut is_self_recv_call = false;
         let mut has_known_external_type = false;
+        // Receiver is `@member:<T>` (`const env = server.environments.ssr`, `server: T`): a property
+        // value of a `T`. Typed and field-inference tiers still apply (`const c = runner.hmrClient` ->
+        // `HMRClient`); the untyped guess from imported files is dropped when it would pick a method of
+        // `T` itself (a property of a `ViteDevServer` is not a `ViteDevServer`).
+        let mut recv_member_root: Option<String> = None;
         // Track the static receiver type `T` (exact `sym_id` when lexically resolved, plus short name)
         // so inherited method lookup and polymorphic override dispatch stay strictly scoped to `T`!
         let mut dispatch_type: Option<String> = None;
@@ -6001,6 +6087,10 @@ fn resolve_and_store_edges_impl(
                 };
 
                 let raw_local_bind = lookup_recv_bind(recv_tail);
+                recv_member_root = raw_local_bind
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("@member:"))
+                    .map(str::to_string);
 
                 // Local object literal (`const mock = { ping: () => 5 }; mock.ping()` or
                 // `let catsService = { findAll: () => ['test'] }; catsService.findAll()`):
@@ -6024,7 +6114,10 @@ fn resolve_and_store_edges_impl(
 
                 let resolved_local_bind: Option<String> = match raw_local_bind {
                     Some(ref s)
-                        if s.starts_with("@obj") || s == "@local" || s.starts_with("@fn:") =>
+                        if s.starts_with("@obj")
+                            || s == "@local"
+                            || s.starts_with("@fn:")
+                            || s.starts_with("@member:") =>
                     {
                         None
                     }
@@ -6359,6 +6452,21 @@ fn resolve_and_store_edges_impl(
                     {
                         has_known_external_type = true;
                     }
+                    // TS/JS: the receiver's type is imported from an external package
+                    // (`import { Worker } from 'node:worker_threads'; new Worker(..).on(..)`), even if the
+                    // repo has its own symbols of that name.
+                    if resolved.is_empty()
+                        && matches!(
+                            src_file.language,
+                            Language::TypeScript | Language::Tsx | Language::JavaScript
+                        )
+                        && ts_external_bindings
+                            .get(file_id)
+                            .is_some_and(|s| s.contains(clean_type.as_str()))
+                        && file_imp_binds.and_then(|m| m.get(clean_type.as_str())).is_none()
+                    {
+                        has_known_external_type = true;
+                    }
                 }
             }
 
@@ -6496,6 +6604,16 @@ fn resolve_and_store_edges_impl(
                                     imp_hits.push(*dst);
                                 }
                             }
+                        }
+                    }
+                    if let Some(root) = recv_member_root.as_deref() {
+                        let owned_by_root = imp_hits.iter().any(|d| {
+                            d.qualified_name
+                                .rsplit_once("::")
+                                .is_some_and(|(owner, _)| owner.rsplit("::").next() == Some(root))
+                        });
+                        if owned_by_root {
+                            imp_hits.clear();
                         }
                     }
                     if imp_hits.len() == 1 {
@@ -6756,8 +6874,28 @@ fn resolve_and_store_edges_impl(
                     } else {
                         Vec::new()
                     };
+                    let factory_same: Vec<&ResolverSymbol> = if esc_same.len() == 1 || !from_value {
+                        Vec::new()
+                    } else {
+                        same_file_factory_hits(
+                            *file_id,
+                            &[key, callee_name.as_str()],
+                            hint,
+                            hint.is_some_and(|h| {
+                                file_imp_binds.is_some_and(|m| m.contains_key(h))
+                                    || ts_external_bindings.get(file_id).is_some_and(|s| s.contains(h))
+                            }),
+                            src_sym_id,
+                            &syms_by_file_name,
+                            &nested_by_file,
+                        )
+                    };
                     if esc_same.len() == 1 {
                         resolved.push((esc_same.remove(0), 0.88, "same_file"));
+                    } else if !factory_same.is_empty() {
+                        for dst in factory_same {
+                            resolved.push((dst, 0.92, "same_file"));
+                        }
                     } else if !test_nested_same.is_empty() && test_nested_same.len() <= 3 {
                         // Test-nested helpers sit in `syms_by_file_name`, so the plain
                         // same-file tier would give them 0.92; keep that weight.
@@ -8669,6 +8807,89 @@ fn destr_value_ref_allowed(payload: &str, file_declares: impl Fn(&str) -> bool) 
         return true;
     }
     hint.is_some_and(file_declares)
+}
+
+/// Declarations named by a key destructured from a SAME-FILE factory call. `names` is the key first,
+/// then the local name (`{ wrapper: EditorWrapper } = createWrapper()` returns `EditorWrapper`).
+/// - The factory `hint` is a function of this file: only declarations INSIDE its body count, so
+///   `const { Example } = await setupForm()` picks the `Example` declared in `setupForm`, not one of
+///   14 same-named helpers elsewhere in the file (at most 3 hits).
+/// - The factory is called but is neither a symbol of this file nor imported (a parse error dropped
+///   it): a single same-file top-level declaration of that name is what it returns.
+fn same_file_factory_hits<'a>(
+    file_id: i64,
+    names: &[&str],
+    hint: Option<&str>,
+    hint_known_elsewhere: bool,
+    src_sym_id: Option<i64>,
+    syms_by_file_name: &HashMap<(i64, &str), Vec<&'a ResolverSymbol>>,
+    nested_by_file: &HashMap<i64, Vec<&'a ResolverSymbol>>,
+) -> Vec<&'a ResolverSymbol> {
+    let Some(h) = hint else {
+        return Vec::new();
+    };
+    // A test file indexes the factory's local `Wrapper` as the non-escaping `@nested`
+    // `createWrapper::Wrapper`, which only this rule reaches.
+    if let Some(nested) = nested_by_file.get(&file_id) {
+        for name in names {
+            let hits: Vec<&ResolverSymbol> = nested
+                .iter()
+                .copied()
+                .filter(|s| {
+                    s.name == *name
+                        && Some(s.id) != src_sym_id
+                        && s.qualified_name.strip_suffix(*name).and_then(|o| o.strip_suffix("::")) == Some(h)
+                })
+                .collect();
+            if hits.len() == 1 {
+                return hits;
+            }
+        }
+    }
+    let decl = |s: &&ResolverSymbol| {
+        matches!(s.kind, SymbolKind::Function | SymbolKind::Class | SymbolKind::Constant)
+            && Some(s.id) != src_sym_id
+    };
+    let factories: Vec<&ResolverSymbol> = syms_by_file_name
+        .get(&(file_id, h))
+        .map(|l| l.iter().copied().filter(|s| s.kind == SymbolKind::Function).collect())
+        .unwrap_or_default();
+    for name in names {
+        if !factories.is_empty() {
+            let hits: Vec<&ResolverSymbol> = syms_by_file_name
+                .get(&(file_id, *name))
+                .map(|l| {
+                    l.iter()
+                        .copied()
+                        .filter(decl)
+                        .filter(|s| {
+                            factories.iter().any(|f| {
+                                f.id != s.id && s.start_line > f.start_line && s.end_line <= f.end_line
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !hits.is_empty() && hits.len() <= 3 {
+                return hits;
+            }
+        } else if !hint_known_elsewhere {
+            let hits: Vec<&ResolverSymbol> = syms_by_file_name
+                .get(&(file_id, *name))
+                .map(|l| {
+                    l.iter()
+                        .copied()
+                        .filter(decl)
+                        .filter(|s| !s.qualified_name.contains("::"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if hits.len() == 1 {
+                return hits;
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// Split the payload of a `@destr:` binding tag into the destructured key and, when recorded, the

@@ -12974,8 +12974,8 @@ fn prec_name_only_callers_make_coverage_partial() {
         ("h/use3.ts", "import { mixedFn } from '../g/mixed';\nexport function viaImport() { return mixedFn(); }\n"),
         ("h/use4.ts", "export function viaName() { return mixedFn(); }\n"),
         // brief fixture: on 0.14.0 `Page`'s useState setter linked to this `setTitle` by name.
-        // Step 2 removes that false link, so no name-only caller is left; the local call still shows
-        // up in the (unchanged) `<unresolved_same_name>` diagnostic, which keeps coverage partial.
+        // Step 2 removes that false link, and a non-exported function of an ES module cannot be
+        // called from another file, so `Page`'s local call is not a same-name site: coverage is exact.
         ("c/rename.ts", "function setTitle(x: string) { return x; }\nexport const z = () => setTitle('a');\n"),
         ("d/page.tsx", "import { useState } from 'react';\nexport function Page() {\n  const [title, setTitle] = useState('');\n  setTitle('x');\n  return title;\n}\n"),
     ]);
@@ -13026,9 +13026,9 @@ fn prec_name_only_callers_make_coverage_partial() {
     assert!(marked.contains(&("h/use3.ts", false)) && marked.contains(&("h/use4.ts", true)), "{marked:?}");
 
     let rep = check_parity("c/rename.ts:setTitle");
-    assert_eq!(rep.coverage, "partial");
+    assert_eq!(rep.coverage, "exact");
     assert_eq!(rep.name_only_callers, 0);
-    assert_eq!(rep.unresolved_same_name, vec![("d/page.tsx".to_string(), vec![4])]);
+    assert!(rep.unresolved_same_name.is_empty(), "{:?}", rep.unresolved_same_name);
     assert!(rep.hop1_callers.iter().all(|c| c.file_path == "c/rename.ts"));
 
     let run = |q: &str, fmt: OutputFormat| {
@@ -13114,4 +13114,278 @@ export async function pairs(p: any) {\n  const [setNodes] = await Promise.all([p
     prec_assert_absent(&e, "w/pairs.ts", "pairs", "w/use-collaborative-workflow.ts", "useCollaborativeWorkflow::setNodes");
     prec_assert_absent(&e, "w/pairs.ts", "pairs", "w/use-collaborative-workflow.ts", "useCollaborativeWorkflow::setEdges");
     prec_assert_present(&e, "s/counter.ts", "Counter", "s/counter.ts", "useCounter::bump", Some("same_file"));
+}
+
+/// Impact report from the full graph, checked for parity against the impact subgraph loads.
+fn prec_impact(root: &std::path::Path, q: &str) -> ripgraph::model::ImpactReport {
+    let store = GraphStore::open(root).unwrap();
+    let full = CodeGraph::build(
+        store.all_files().unwrap(),
+        store.all_symbols().unwrap(),
+        store.all_edges().unwrap(),
+    )
+    .with_raw_calls(store.raw_calls().unwrap());
+    let full_rep = full.compute_impact(q, 2).unwrap();
+    for dir in [ImpactDirection::Callers, ImpactDirection::Both] {
+        let sub_rep = store.load_impact_subgraph(q, 2, dir).unwrap().compute_impact(q, 2).unwrap();
+        assert_eq!(sub_rep.target.id, full_rep.target.id, "{q}");
+        assert_eq!(sub_rep.coverage, full_rep.coverage, "coverage parity for {q}");
+        assert_eq!(sub_rep.unresolved_same_name, full_rep.unresolved_same_name, "unresolved parity for {q}");
+    }
+    full_rep
+}
+
+/// The four cases from the external precision bench, verbatim: every target is a non-exported
+/// function of an ES module (or a self-recursive exported one), so no call in another file can
+/// reach it. Impact must list only the real callers and report `exact`.
+#[test]
+fn prec_unimportable_targets_report_exact_impact() {
+    let (t, e) = prec_index(&[
+        ("a/useItems.ts", "async function deleteItem(id: string) { return id; }\nexport function useDeleteItem() {\n  return { mutate: (id: string) => deleteItem(id) };\n}\n"),
+        ("b/ItemCard.tsx", "import { useDeleteItem } from '../a/useItems';\nexport function ItemCard() {\n  const { mutate: deleteItem } = useDeleteItem();\n  return deleteItem('1');\n}\n"),
+        ("c/rename.ts", "function setTitle(x: string) { return x; }\nexport const z = () => setTitle('a');\n"),
+        ("d/page.tsx", "import { useState } from 'react';\nexport function Page() {\n  const [title, setTitle] = useState('');\n  setTitle('x');\n  return title;\n}\n"),
+        ("c/ids.ts", "function newId() { return 1; }\nexport const y = () => newId();\n"),
+        ("d/Watch.tsx", "export function Watch({ newId }: { newId: () => number }) {\n  return newId();\n}\n"),
+        ("a/data-access.ts", "export function errorCodeOf(e: any, depth = 0): string {\n  if (!e) return '';\n  return errorCodeOf(e.cause, depth + 1);\n}\n"),
+        ("b/data-access.ts", "export function errorCodeOf(e: any, depth = 0): string {\n  if (!e) return '';\n  return errorCodeOf(e.cause, depth + 1);\n}\n"),
+        // control: a script file (no import/export) is a real global, so a name-only call stays partial
+        ("g/legacy.ts", "function scriptGlobal() { return 1; }\n"),
+        ("h/use.ts", "export function useA() { return scriptGlobal(); }\n"),
+    ]);
+    prec_assert_absent(&e, "b/ItemCard.tsx", "*", "a/useItems.ts", "deleteItem");
+    prec_assert_absent(&e, "d/page.tsx", "*", "c/rename.ts", "*");
+    prec_assert_absent(&e, "d/Watch.tsx", "*", "c/ids.ts", "*");
+    prec_assert_absent(&e, "a/data-access.ts", "*", "b/data-access.ts", "*");
+    prec_assert_absent(&e, "b/data-access.ts", "*", "a/data-access.ts", "*");
+    for (q, own) in [
+        ("a/useItems.ts:deleteItem", "a/useItems.ts"),
+        ("c/rename.ts:setTitle", "c/rename.ts"),
+        ("c/ids.ts:newId", "c/ids.ts"),
+        ("a/data-access.ts:errorCodeOf", "a/data-access.ts"),
+        ("b/data-access.ts:errorCodeOf", "b/data-access.ts"),
+    ] {
+        let rep = prec_impact(t.path(), q);
+        assert_eq!(rep.coverage, "exact", "{q}: {:?}", rep.unresolved_same_name);
+        assert!(rep.unresolved_same_name.is_empty(), "{q}: {:?}", rep.unresolved_same_name);
+        assert_eq!(rep.name_only_callers, 0, "{q}");
+        assert!(rep.hop1_callers.iter().all(|c| c.file_path == own), "{q}");
+    }
+    let rep = prec_impact(t.path(), "g/legacy.ts:scriptGlobal");
+    assert_eq!(rep.coverage, "partial");
+    assert!(rep.hop1_callers.iter().any(|c| c.file_path == "h/use.ts"));
+}
+
+/// Destructuring from a test-runner module loader is a module load, not a local binding:
+/// the names keep resolving to the loaded module's exports.
+#[test]
+fn prec_test_runner_module_loaders_keep_import_tiers() {
+    let (_t, e) = prec_index(&[
+        ("svc/es.ts", "export function streamEvents(a: any) { return a }\nexport const helper = 1\n"),
+        // tree-sitter-typescript misparses the generic call as a comparison chain
+        ("t/a.spec.ts", "import { vi } from 'vitest'\nasync function runA() {\n  const { streamEvents } =\n    await vi.importActual<typeof import('../svc/es')>('../svc/es')\n  streamEvents(1)\n}\n"),
+        ("t/b.spec.tsx", "import { vi } from 'vitest'\nasync function runB() {\n  const { streamEvents } =\n    await vi.importActual<typeof import('../svc/es')>('../svc/es')\n  streamEvents(1)\n}\n"),
+        ("t/c.test.js", "function runC() {\n  const { streamEvents } = jest.requireActual('../svc/es')\n  streamEvents(1)\n}\n"),
+        ("t/d.spec.ts", "import { vi } from 'vitest'\nvi.mock('../svc/es', async (importOriginal) => {\n  const { streamEvents } = (await importOriginal()) as any\n  return { streamEvents: () => streamEvents(1) }\n})\n"),
+        // a local helper that returns `import()`
+        ("t/e.spec.ts", "const loadEs = async () => {\n  return import('../svc/es')\n}\nasync function runE() {\n  const { streamEvents } = await loadEs()\n  streamEvents(1)\n}\n"),
+        ("t/f.spec.ts", "function loadEs() { return import('../svc/es') }\nasync function runF() {\n  const { streamEvents } = await loadEs()\n  streamEvents(1)\n}\n"),
+        // control: an ordinary local factory stays a local binding
+        ("t/g.spec.ts", "function makeLocal() { return { streamEvents: (x: number) => x } }\nfunction runG() {\n  const { streamEvents } = makeLocal()\n  streamEvents(1)\n}\n"),
+    ]);
+    for f in ["t/a.spec.ts", "t/b.spec.tsx", "t/c.test.js", "t/d.spec.ts", "t/e.spec.ts", "t/f.spec.ts"] {
+        prec_assert_present(&e, f, "*", "svc/es.ts", "streamEvents", None);
+    }
+    prec_assert_absent(&e, "t/g.spec.ts", "*", "svc/es.ts", "*");
+}
+
+/// `const { Wrapper } = createWrapper()` where `createWrapper` is a same-file factory that declares
+/// `Wrapper` inside its body links to that declaration, not to same-named symbols elsewhere.
+#[test]
+fn prec_same_file_factory_destructuring_links_inner_declaration() {
+    let src = "import { x } from '../lib'\nconst createWrapper = (searchParams = '') => {\n  const q = 1\n  const Wrapper = ({ children }: { children: any }) => (<div>{children}</div>)\n  return { Wrapper, q }\n}\nconst makeB = () => {\n  function Inner() { return 1 }\n  return { Inner }\n}\ndescribe('t', () => {\n  it('a', () => {\n    const { Wrapper } = createWrapper('?')\n    const { Inner } = makeB()\n    render(<Wrapper />)\n    Inner()\n  })\n})\n";
+    let (_t, e) = prec_index(&[
+        ("src/lib.ts", "export const x = 1\n"),
+        ("src/__tests__/a.spec.tsx", src),
+        ("src/b.tsx", src),
+        // decoys with the same names
+        ("src/other.tsx", "export function Inner() { return 2 }\nexport const Wrapper = ({ children }: { children: any }) => (<span>{children}</span>)\n"),
+    ]);
+    for f in ["src/__tests__/a.spec.tsx", "src/b.tsx"] {
+        prec_assert_absent(&e, f, "*", "src/other.tsx", "*");
+        let is = |q: &str, n: &str| q == n || q.ends_with(&format!("::{n}"));
+        let inner: Vec<_> = e.iter().filter(|x| x.0 == f && x.2 == f && is(&x.3, "Inner") && x.1 != "makeB").collect();
+        let wrapper: Vec<_> = e.iter().filter(|x| x.0 == f && x.2 == f && is(&x.3, "Wrapper") && x.1 != "createWrapper").collect();
+        assert!(!inner.is_empty(), "{f}: Inner() must link to the factory's Inner: {e:#?}");
+        assert!(!wrapper.is_empty(), "{f}: <Wrapper /> must link to the factory's Wrapper: {e:#?}");
+    }
+}
+
+/// A factory-local function in an imported test fixture is `@nested`: it must not capture
+/// `result.current.submit()` from the real hook's `submit`.
+#[test]
+fn prec_test_fixture_factory_local_does_not_capture_methods() {
+    let (_t, e) = prec_index(&[
+        ("src/use-session.ts", "export function useSession() {
+  const submit = (v: string) => v
+  return { submit }
+}
+"),
+        ("src/__tests__/fixtures/transport.ts", "export const createTransport = () => {
+  const submit = (v: string) => v
+  return { submit }
+}
+"),
+        ("src/__tests__/session.spec.ts", "import { useSession } from '../use-session'
+import { createTransport } from './fixtures/transport'
+it('a', () => {
+  const t = createTransport()
+  const result = { current: useSession() }
+  result.current.submit('x')
+})
+"),
+    ]);
+    prec_assert_absent(&e, "src/__tests__/session.spec.ts", "*", "src/__tests__/fixtures/transport.ts", "createTransport::submit");
+    prec_assert_absent(&e, "src/__tests__/session.spec.ts", "*", "src/__tests__/fixtures/transport.ts", "submit");
+}
+
+/// `import Welcome from './comp/Welcome'; export { Welcome }` is a barrel re-export of a default export.
+#[test]
+fn prec_barrel_reexport_of_default_import() {
+    let (_t, e) = prec_index(&[
+        ("pkg/comp/Welcome.tsx", "import { memo } from 'react'\nconst Welcome = () => <div />\nWelcome.displayName = 'Welcome'\nexport default memo(Welcome)\n"),
+        ("pkg/index.tsx", "import Welcome from './comp/Welcome'\nexport { Welcome }\n"),
+        ("app/use.tsx", "import { Welcome } from '../pkg'\nexport function App() { return <Welcome /> }\n"),
+    ]);
+    prec_assert_present(&e, "app/use.tsx", "App", "pkg/comp/Welcome.tsx", "*", None);
+}
+
+/// A workspace package whose `exports` / `main` point at build output (`./dist/index.js`)
+/// resolves to the package's `src/` sources.
+#[test]
+fn prec_workspace_package_dist_entry_maps_to_src() {
+    let (_t, e) = prec_index(&[
+        ("packages/core/package.json", "{\n  \"name\": \"@acme/core\",\n  \"main\": \"./dist/index.js\",\n  \"exports\": {\n    \".\": { \"types\": \"./dist/index.d.ts\", \"import\": \"./dist/index.mjs\" },\n    \"./util\": \"./dist/util.js\"\n  }\n}\n"),
+        ("packages/core/src/index.ts", "export function coreFn() { return 1 }\n"),
+        ("packages/core/src/util.ts", "export function utilFn() { return 2 }\n"),
+        ("packages/legacy/package.json", "{ \"name\": \"@acme/legacy\", \"main\": \"build/main.js\" }\n"),
+        ("packages/legacy/src/main.ts", "export function legacyFn() { return 3 }\n"),
+        ("packages/app/package.json", "{ \"name\": \"@acme/app\", \"dependencies\": { \"@acme/core\": \"*\", \"@acme/legacy\": \"*\" } }\n"),
+        ("packages/app/src/run.ts", "import { coreFn } from '@acme/core'\nimport { utilFn } from '@acme/core/util'\nimport { legacyFn } from '@acme/legacy'\nexport function run() { return coreFn() + utilFn() + legacyFn() }\n"),
+    ]);
+    prec_assert_present(&e, "packages/app/src/run.ts", "run", "packages/core/src/index.ts", "coreFn", Some("imported_symbol"));
+    prec_assert_present(&e, "packages/app/src/run.ts", "run", "packages/core/src/util.ts", "utilFn", Some("imported_symbol"));
+    prec_assert_present(&e, "packages/app/src/run.ts", "run", "packages/legacy/src/main.ts", "legacyFn", Some("imported_symbol"));
+}
+
+/// `(cond ? a : b)(x)` references both branches.
+#[test]
+fn prec_ternary_callee_references_both_branches() {
+    let (_t, e) = prec_index(&[
+        ("m.ts", "export function createA(x: number) { return x }\nexport function createB(x: number) { return x }\n"),
+        ("use.ts", "import { createA, createB } from './m'\nexport function pick(c: boolean) { return (c ? createA : createB)(1) }\nexport function pick2(c: boolean) { return (c && createA || createB)(1) }\n"),
+    ]);
+    prec_assert_present(&e, "use.ts", "pick", "m.ts", "createA", None);
+    prec_assert_present(&e, "use.ts", "pick", "m.ts", "createB", None);
+    prec_assert_present(&e, "use.ts", "pick2", "m.ts", "createA", None);
+    prec_assert_present(&e, "use.ts", "pick2", "m.ts", "createB", None);
+}
+
+/// A receiver whose class comes from an external module (`node:worker_threads`) must not link
+/// its methods to same-named repo methods.
+#[test]
+fn prec_external_receiver_type_does_not_link_repo_methods() {
+    let (_t, e) = prec_index(&[
+        ("src/emitter.ts", "export class Emitter {\n  on(ev: string, cb: () => void) { return this }\n  terminate() { return 1 }\n}\n"),
+        ("src/pool.ts", "import { Worker } from 'node:worker_threads'\nexport function spawn() {\n  const w = new Worker('./w.js')\n  w.on('message', () => {})\n  return w.terminate()\n}\n"),
+        // control: a repo-typed receiver still links
+        ("src/own.ts", "import { Emitter } from './emitter'\nexport function own() {\n  const m = new Emitter()\n  m.on('x', () => {})\n}\n"),
+    ]);
+    prec_assert_absent(&e, "src/pool.ts", "*", "src/emitter.ts", "*");
+    prec_assert_present(&e, "src/own.ts", "own", "src/emitter.ts", "Emitter::on", None);
+}
+
+/// `importOriginal<typeof import('x')>()` used to break tree-sitter's parse of the rest of the file,
+/// dropping every later declaration. The type argument is now blanked before parsing.
+#[test]
+fn prec_typeof_import_type_argument_keeps_rest_of_file_parsed() {
+    let spec = "import { vi } from 'vitest'\nvi.mock('../svc/env', async (importOriginal) => {\n  const actual = await importOriginal<typeof import('../svc/env')>()\n  return { ...actual }\n})\nvi.mock('../svc/es', async () => {\n  const { streamEvents } = await vi.importActual<typeof import('../svc/es')>('../svc/es')\n  return { streamEvents }\n})\nconst createWrapper = (q = '') => {\n  const Wrapper = ({ children }: { children: any }) => (<div>{children}</div>)\n  return { Wrapper, q }\n}\nfunction laterHelper() { return 'ok' }\ndescribe('t', () => {\n  it('a', () => {\n    const { Wrapper } = createWrapper('?')\n    render(<Wrapper />)\n    laterHelper()\n  })\n})\n";
+    let (t, e) = prec_index(&[
+        ("svc/env.ts", "export const env = 1\n"),
+        ("svc/es.ts", "export function streamEvents(a: any) { return a }\n"),
+        ("t/state.spec.tsx", spec),
+    ]);
+    let store = GraphStore::open(t.path()).unwrap();
+    let names: Vec<(String, String, usize)> = store
+        .all_symbols()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.file_path == "t/state.spec.tsx")
+        .map(|s| (s.name.clone(), s.qualified_name.clone(), s.start_line))
+        .collect();
+    assert!(names.iter().any(|n| n.0 == "createWrapper" && n.2 == 10), "{names:?}");
+    assert!(names.iter().any(|n| n.0 == "laterHelper" && n.2 == 14), "{names:?}");
+    assert!(names.iter().any(|n| n.1 == "createWrapper::Wrapper" && n.2 == 11), "{names:?}");
+    prec_assert_present(&e, "t/state.spec.tsx", "*", "t/state.spec.tsx", "laterHelper", Some("same_file"));
+    prec_assert_present(&e, "t/state.spec.tsx", "createWrapper", "t/state.spec.tsx", "createWrapper::Wrapper", Some("local_fn_ref"));
+    let wrapper: Vec<_> = e
+        .iter()
+        .filter(|x| x.0 == "t/state.spec.tsx" && x.2 == "t/state.spec.tsx" && x.3 == "createWrapper::Wrapper" && x.1 != "createWrapper")
+        .collect();
+    assert!(!wrapper.is_empty(), "{e:#?}");
+}
+
+/// pytest layout: `svc/tests/test_main.py` does `import main` (the directory holding `tests/` is on
+/// `sys.path`), so `main.handler()` is a call of `svc/main.py:handler`.
+#[test]
+fn prec_python_test_imports_module_under_test_by_bare_name() {
+    let (t, e) = prec_index(&[
+        ("svc/main.py", "def handler(event):\n    return event\n"),
+        ("svc/tests/test_main.py", "import main\n\ndef test_handler():\n    assert main.handler(1) == 1\n"),
+        // control: a stdlib name never resolves to a local file this way
+        ("svc/logging.py", "def info(x):\n    return x\n"),
+        ("svc/tests/test_log.py", "import logging\n\ndef test_log():\n    logging.info('x')\n"),
+    ]);
+    prec_assert_present(&e, "svc/tests/test_main.py", "test_handler", "svc/main.py", "handler", None);
+    prec_assert_absent(&e, "svc/tests/test_log.py", "*", "svc/logging.py", "*");
+    let rep = prec_impact(t.path(), "svc/main.py:handler");
+    assert_eq!(rep.coverage, "exact", "{:?}", rep.unresolved_same_name);
+    assert!(rep.hop1_callers.iter().any(|c| c.file_path == "svc/tests/test_main.py"));
+}
+
+/// `const env = server.environments.ssr` (with `server: DevServer`) is a property value of unknown
+/// type: `env.transformRequest()` must not guess `DevServer::transformRequest` from imported files.
+#[test]
+fn prec_member_value_local_does_not_guess_imported_methods() {
+    let (_t, e) = prec_index(&[
+        ("src/server.ts", "export interface DevServer {\n  environments: Record<string, any>\n  transformRequest(url: string): void\n  listen(): void\n}\n"),
+        ("src/env.ts", "export class DevEnvironment {\n  transformRequest(url: string) { return url }\n}\n"),
+        ("t/a.spec.ts", "import type { DevServer } from '../src/server'\nlet server: DevServer\nfunction setup() {\n  const env = server.environments.ssr\n  env.transformRequest('x')\n  server.listen()\n}\n"),
+    ]);
+    prec_assert_absent(&e, "t/a.spec.ts", "*", "src/server.ts", "DevServer::transformRequest");
+    prec_assert_present(&e, "t/a.spec.ts", "setup", "src/server.ts", "DevServer::listen", None);
+}
+
+/// A property-value local is still typed by field inference: `const c = runner.hmrClient` where a
+/// class declares `hmrClient: HMRClient` links `c.notify()` to `HMRClient::notify`.
+#[test]
+fn prec_member_value_local_keeps_field_type_inference() {
+    let (_t, e) = prec_index(&[
+        ("src/client.ts", "export class HMRClient {\n  notify(x: string) { return x }\n}\n"),
+        ("src/runner.ts", "import { HMRClient } from './client'\nexport class Runner {\n  hmrClient: HMRClient = new HMRClient()\n}\n"),
+        ("src/handler.ts", "import type { Runner } from './runner'\nexport function handle(runner: Runner) {\n  const hmrClient = runner.hmrClient\n  hmrClient.notify('x')\n}\n"),
+    ]);
+    prec_assert_present(&e, "src/handler.ts", "handle", "src/client.ts", "HMRClient::notify", None);
+}
+
+/// A property-value local whose guessed method belongs to another class keeps the guess:
+/// `const environment = ctx.environment; environment.getTopLevelConfig()` (vite `asset.ts`).
+#[test]
+fn prec_member_value_local_keeps_guess_of_other_class() {
+    let (_t, e) = prec_index(&[
+        ("src/env.ts", "export class PartialEnvironment {\n  getTopLevelConfig() { return 1 }\n}\n"),
+        ("src/ctx.ts", "import { PartialEnvironment } from './env'\nexport interface PluginContext {\n  environment: any\n}\nexport type E = PartialEnvironment\n"),
+        ("src/asset.ts", "import type { PluginContext } from './ctx'\nimport { PartialEnvironment } from './env'\nexport function toUrl(pluginContext: PluginContext) {\n  const environment = pluginContext.environment\n  return environment.getTopLevelConfig()\n}\n"),
+    ]);
+    prec_assert_present(&e, "src/asset.ts", "toUrl", "src/env.ts", "PartialEnvironment::getTopLevelConfig", None);
 }
