@@ -110,6 +110,7 @@ ripgraph impact Handle::current \
 Note the `coverage` attribute: `ripgraph` is explicit about static certainty:
 
 - `exact`: every direct caller is backed by an import, a receiver type or same-file scope, and no unresolved call site shares the target's name.
+  A non-exported function of an ES module can't be called from another file, so same-name call sites in other files never make it `partial`.
 - `partial`: at least one of these holds:
   - `<unresolved_same_name>` lists dynamically typed call sites that could not be proven statically.
   - Some direct callers are linked **by name only** (a unique or low-confidence global name match in another file, with no import behind it). `name_only_callers="N"` counts them (a JSON field, and a line in Markdown output), and each one is marked `match="name"` (`[match=name]` in `<all_caller_files>`).
@@ -238,11 +239,38 @@ Median of 2–3 fresh `index --force` runs per build, same machine, same checkou
 
 On dify, a one-file edit now syncs in 1.0 s (was 3.1 s). `find --name` takes 145 ms (was 1,248 ms) and peaks at 62 MB of RAM (was 399 MB). `map` takes 0.49 s (was 1.53 s), `arch` is at least 2× faster, and `report` peaks at 495 MB of RAM (was 1.44 GB).
 
+### `v0.14.0` → `v0.14.1` precision
+
+`v0.14.1` removes wrong name-only links and adds links that `v0.14.0` missed. Same machine, same checkouts.
+
+**Noise.** Impact on every non-exported function of an ES module (these can't be called from another file):
+
+| Repository | Targets | `partial` coverage | Wrong same-name sites listed from other files |
+| :--- | ---: | :--- | :--- |
+| `langgenius/dify` | 4,357 | 149 → **2** | 13,458 → **0** |
+| `vitejs/vite` | 640 | 46 → **3** | 1,247 → **0** |
+| `excalidraw/excalidraw` | 976 | 23 → **0** | 240 → **0** |
+| `nestjs/nest` | 262 | 11 → **0** | 48 → **0** |
+
+**Recall.** Files that import an exported function by name and use it, and are linked to it: vite 1,088 → **1,242** of 1,368 (79.5% → 90.8%), because workspace packages whose `exports` point at `dist/` now resolve to `src/`. dify (2,127/2,139), excalidraw (1,473/1,483) and nest (1,372/1,384) are unchanged.
+
+**What changed.**
+- Recursive functions no longer link to an identical function in another file.
+- A destructured local only follows its key.
+- `vi.importActual`, `jest.requireActual`, `importOriginal` and local `import()` helpers count as module loads.
+- `importOriginal<typeof import('x')>()` no longer breaks parsing of the rest of a test file: 54 more symbols and 318 call sites moved to the right caller on dify.
+- `import X from './X'; export { X }` re-exports work.
+- `(cond ? a : b)(x)` links both functions.
+- Methods called on external types (`node:worker_threads` `Worker`) don't link to repo methods.
+- pytest tests that `import main` from a `tests/` folder resolve the module.
+
+**Cost.** Indexing time is within 1% (dify 13.5 → 13.7 s, summed index stages). Peak RAM is up to 3% higher, and the index DB is up to 3% larger.
+
 ### Correctness and determinism
 
 - **The same input always gives the same output.** Two fresh indexes of each of 14 repos (Python, TS/TSX, JS, Rust, Go, Java, C#, C, C++, Ruby, PHP) give identical graphs and byte-identical output for 11 commands. Every ranking tie is broken by file path, line and name, never by database row order.
 - **Incremental sync matches a fresh index.** Randomized edit sequences (renames with cross-file callers, deletes, moves, new directories, barrel re-exports, config changes) on excalidraw, django and dify, each compared to a fresh `index --force`: 0 differences.
-- **Test suite:** 85 tests (3 unit, 78 integration, 4 precision/recall), including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
+- **Test suite:** 99 tests (3 unit, 92 integration, 4 precision/recall), including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
 
 ### Public retrieval benchmark (SWE-bench Verified)
 
