@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod sync;
+
 const SCHEMA_VERSION: &str = "44";
 
 /// Exact per-kind edge counts for `stats`, maintained by row triggers on edge writes/deletes

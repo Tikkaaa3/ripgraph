@@ -578,6 +578,15 @@ fn repo_display_name(repo_root: &Path) -> String {
         .to_string()
 }
 
+// Even a commit with no indexed files can evict pairs from the history window.
+fn refresh_cochanges(repo_root: &Path, store: &mut GraphStore, limit: usize) -> Result<usize> {
+    let pairs = git::extract_git_cochanges(repo_root, limit);
+    let edges = resolver::build_cochange_edges(store, &pairs)?;
+    store.replace_cochange_edges(&edges)?;
+    store.set_meta("cochange_pairs", &pairs.len().to_string())?;
+    Ok(pairs.len())
+}
+
 /// Full or incremental repository index: walks files, parses only changed files in parallel with Rayon,
 /// extracts git co-change history, resolves 3-layer edges, and writes to `.ripgraph/index.db`.
 pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<IndexStats> {
@@ -705,6 +714,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             )?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
             store.set_meta("config_fingerprint", cfg_fp)?;
+        } else if git::git_head(repo_root) != store.get_meta("git_head")? {
+            cochange_count = refresh_cochanges(repo_root, &mut store, max_commits)?;
         } else if let Some(v) = store.get_meta("cochange_pairs")? {
             cochange_count = v.parse().unwrap_or(0);
         }
@@ -953,14 +964,10 @@ fn sync_files_with_timer(
                                 sync_targets.sort();
                                 sync_targets.dedup();
                                 if sync_targets.is_empty() {
-                                    let _ = store.set_meta("git_head", &cur_head);
+                                    let cochange_pairs = refresh_cochanges(repo_root, &mut store, 300)?;
+                                    store.set_meta("git_head", &cur_head)?;
                                     save_dirty_tree_state(&store, repo_root, &dirty);
-                                    let cochange_pairs = store
-                                        .get_meta("cochange_pairs")
-                                        .ok()
-                                        .flatten()
-                                        .and_then(|v| v.parse().ok())
-                                        .unwrap_or(0);
+                                    let edges_total = store.edge_count()?;
                                     return Ok(IndexStats {
                                         files_total,
                                         files_parsed: 0,
@@ -1080,14 +1087,13 @@ fn sync_files_with_timer(
         && !any_path_is_cfg
         && store.edge_count()? > 0;
 
-    // Snapshot pre-edit symbol fingerprints & incoming file edges BEFORE mutating SQLite
-    let (old_sym_fps, old_importers) = if can_try_scoped && !existing_touched_fids.is_empty() {
-        (
-            store.symbol_fingerprints_for_files(&existing_touched_fids)?,
-            store.file_ids_pointing_to(&existing_touched_fids, &existing_barrel_fids)?,
-        )
+    // Snapshot dependencies before replacing symbols cascades to incoming edges.
+    let (old_inputs, old_importers) = if can_try_scoped && !existing_touched_fids.is_empty() {
+        let mut importers = store.file_ids_pointing_to(&existing_touched_fids, &existing_barrel_fids)?;
+        importers.extend(store.inherited_callers(&existing_touched_fids)?);
+        (store.sync_inputs(&existing_touched_fids)?, importers)
     } else {
-        (HashSet::new(), Vec::new())
+        (Default::default(), Vec::new())
     };
 
     let removed = if !deleted_rels.is_empty() {
@@ -1159,23 +1165,11 @@ fn sync_files_with_timer(
             let parsed_paths: Vec<&str> =
                 parsed_vec.iter().map(|pf| pf.rel_path.as_str()).collect();
             let new_fids = store.file_ids_for_paths(&parsed_paths)?;
-            let new_sym_fps = store.symbol_fingerprints_for_files(&new_fids)?;
-
-            let mut delta_names: Vec<String> = old_sym_fps
-                .symmetric_difference(&new_sym_fps)
-                .map(|(name, _, _, _)| name.clone())
-                .collect();
-            delta_names.sort();
-            delta_names.dedup();
-
+            let new_inputs = store.sync_inputs(&new_fids)?;
             let mut affected_set: HashSet<i64> = HashSet::new();
             affected_set.extend(new_fids.iter().copied());
             affected_set.extend(old_importers.iter().copied());
-            if !delta_names.is_empty() {
-                for fid in store.file_ids_referencing_names(&delta_names)? {
-                    affected_set.insert(fid);
-                }
-            }
+            let delta_names = store.extend_sync_scope(&old_inputs, &new_inputs, &mut affected_set)?;
             if !new_file_stems.is_empty() {
                 for fid in store.file_ids_with_imports_matching_stems(&new_file_stems)? {
                     affected_set.insert(fid);
@@ -1194,7 +1188,7 @@ fn sync_files_with_timer(
                     ("scoped", if will_scope { 1 } else { 0 }),
                     ("affected_files", affected_set.len() as u128),
                     ("changed_files", new_fids.len() as u128),
-                    ("delta_names", delta_names.len() as u128),
+                    ("delta_names", delta_names as u128),
                 ],
             );
 
@@ -1211,11 +1205,7 @@ fn sync_files_with_timer(
                     timer,
                 )?;
                 if !head_unchanged {
-                    let cochanges = git::extract_git_cochanges(repo_root, 300);
-                    cochange_count = cochanges.len();
-                    let co_edges = resolver::build_cochange_edges(&store, &cochanges)?;
-                    store.replace_cochange_edges(&co_edges)?;
-                    store.set_meta("cochange_pairs", &cochange_count.to_string())?;
+                    cochange_count = refresh_cochanges(repo_root, &mut store, 300)?;
                     if let Some(ref h) = cur_head {
                         let _ = store.set_meta("git_head", h);
                     }
@@ -1245,6 +1235,7 @@ fn sync_files_with_timer(
             store.set_meta("config_fingerprint", fp)?;
         }
     } else if !head_unchanged {
+        cochange_count = refresh_cochanges(repo_root, &mut store, 300)?;
         if let Some(ref h) = cur_head {
             let _ = store.set_meta("git_head", h);
         }
@@ -1381,7 +1372,8 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                         sync_targets.sort();
                         sync_targets.dedup();
                         if sync_targets.is_empty() {
-                            let _ = store.set_meta("git_head", &cur_head);
+                            refresh_cochanges(repo_root, &mut store, 300)?;
+                            store.set_meta("git_head", &cur_head)?;
                             save_dirty_tree_state(&store, repo_root, &dirty);
                             return Ok(store);
                         }

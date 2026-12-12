@@ -2403,6 +2403,14 @@ fn persist_config_files_meta(store: &GraphStore, cfg_scan: &ConfigScan) {
     }
 }
 
+pub(crate) const MAX_ROUTE_FILES: usize = 12;
+
+pub(crate) fn mention_tokens<'a>(name: &'a str, doc: &'a str) -> impl Iterator<Item = &'a str> {
+    [name, doc].into_iter()
+        .flat_map(|s| s.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .filter(|s| s.len() >= 6)
+}
+
 fn resolve_and_store_edges_impl(
     repo_root: &Path,
     reader: &GraphStore,
@@ -3108,9 +3116,9 @@ fn resolve_and_store_edges_impl(
         ts_ext: HashSet<String>,
     }
 
-    let layer1_results: Vec<FileLayer1Out> = imports_work
-        .par_iter()
-        .filter_map(|(file_id, idxs)| {
+    type ImportRow = (i64, String, Option<String>, Option<String>, usize);
+    let resolve_file_imports =
+        |file_id: &i64, idxs: &[usize], raw_imports: &[ImportRow]| {
             let src_file = *file_by_id.get(file_id)?;
             let emit_edges = scoped_set
                 .as_ref()
@@ -3596,8 +3604,33 @@ fn resolve_and_store_edges_impl(
                 py_ext: f_py_ext,
                 ts_ext: f_ts_ext,
             })
-        })
+        };
+    let layer1_results: Vec<FileLayer1Out> = imports_work
+        .par_iter()
+        .filter_map(|(fid, idxs)| resolve_file_imports(fid, idxs, &raw_imports))
         .collect();
+
+    // Inherited calls on an imported class or singleton are resolved in the
+    // defining file's import scope. Load that second scope without rewriting its edges.
+    if let Some(targets) = &scoped_set {
+        let mut missing = HashSet::new();
+        for out in &layer1_results {
+            if targets.contains(&out.fid) {
+                missing.extend(out.imp_files.iter().copied());
+            }
+        }
+        missing.retain(|fid| !targets.contains(fid) && !member_binding_fids.contains(fid));
+        let extra = reader.raw_imports_for_file_ids(&missing.into_iter().collect::<Vec<_>>())?;
+        let mut by_file: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (i, row) in extra.iter().enumerate() {
+            by_file.entry(row.0).or_default().push(i);
+        }
+        for (fid, idxs) in by_file {
+            if let Some(out) = resolve_file_imports(&fid, &idxs, &extra) {
+                imported_files.entry(fid).or_default().extend(out.imp_files);
+            }
+        }
+    }
 
     for out in layer1_results {
         if !out.edges.is_empty() {
@@ -7915,7 +7948,7 @@ fn resolve_and_store_edges_impl(
                     .and_modify(|l| *l = (*l).min(line))
                     .or_insert(line);
             }
-            if by_file.len() < 2 || by_file.len() > 12 {
+            if by_file.len() < 2 || by_file.len() > MAX_ROUTE_FILES {
                 continue;
             }
             let mut pairs: Vec<(i64, usize)> = by_file.into_iter().collect();
@@ -7978,11 +8011,7 @@ fn resolve_and_store_edges_impl(
                     continue;
                 }
             }
-            let text = format!("{} {}", h_name, h_doc);
-            let tokens: HashSet<&str> = text
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .filter(|t| t.len() >= 6)
-                .collect();
+            let tokens: HashSet<&str> = mention_tokens(h_name, h_doc).collect();
             for tok in tokens {
                 if let Some(targets) = notable_syms.get(tok) {
                     if targets.len() <= 2 {

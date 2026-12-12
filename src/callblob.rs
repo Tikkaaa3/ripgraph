@@ -110,6 +110,30 @@ fn parse_string_table<'a>(blob: &'a [u8], pos: &mut usize) -> Result<Vec<&'a str
     Ok(strings)
 }
 
+/// Inspect receiver references without allocating per-call strings.
+pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>) -> Result<bool> {
+    if blob.is_empty() {
+        return Ok(false);
+    }
+    let mut pos = 0;
+    let strings = parse_string_table(blob, &mut pos)?;
+    let n = read_varint(blob, &mut pos)?;
+    for _ in 0..n {
+        read_varint(blob, &mut pos)?;
+        let recv = read_varint(blob, &mut pos)?;
+        read_varint(blob, &mut pos)?;
+        read_varint(blob, &mut pos)?;
+        if recv != 0 {
+            let value = strings.get(recv - 1).ok_or_else(|| anyhow::anyhow!("invalid receiver id"))?;
+            let tail = value.trim().trim_end_matches("::").rsplit(['.', ':']).next().unwrap_or("");
+            if names.contains(tail) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Decode all calls from a format-v1 blob into `out`, preserving exact call order.
 pub fn decode(
     blob: &[u8],

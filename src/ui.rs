@@ -154,7 +154,7 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
     modules.truncate(48);
 
     let mut mod_edges: Vec<((String, String), usize)> = mod_edges_map.into_iter().collect();
-    mod_edges.sort_by(|a, b| b.1.cmp(&a.1));
+    mod_edges.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     mod_edges.truncate(80);
     let mod_edges_json: Vec<Value> = mod_edges
         .into_iter()
@@ -174,7 +174,7 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
             }
             let dom_role = rcounts
                 .into_iter()
-                .max_by_key(|(_, cnt)| *cnt)
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
                 .map(|(r, _)| r.to_string());
             json!({
                 "id": c.id,
@@ -285,7 +285,10 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         }
     }
     let mut link_vec: Vec<((i64, i64, &'static str), usize)> = link_counts.into_iter().collect();
-    link_vec.sort_by(|a, b| b.1.cmp(&a.1));
+    // Break ties before truncation, independent of both hash order and database IDs.
+    link_vec.sort_by_key(|&((src, dst, kind), count)| {
+        (std::cmp::Reverse(count), &file_by_id[&src].path, &file_by_id[&dst].path, kind)
+    });
     link_vec.truncate(1500);
     let links: Vec<Value> = link_vec
         .into_iter()
