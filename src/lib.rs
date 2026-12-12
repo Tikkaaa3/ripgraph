@@ -4,6 +4,8 @@ pub mod graph;
 pub mod laya;
 pub mod model;
 pub mod packer;
+#[cfg(windows)]
+mod loopback;
 pub mod parser;
 pub mod reranker;
 pub mod resolver;
@@ -22,6 +24,24 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
+
+thread_local! {
+    static ONE_SHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only for the binary's single-command thread. Never set on server or watch paths.
+#[doc(hidden)]
+pub fn enable_one_shot_graph_cleanup() {
+    ONE_SHOT.set(true);
+}
+
+fn release_graph(graph: CodeGraph) {
+    // The OS reclaims these heap-only data structures on exit. SQLite handles,
+    // output streams and other resources still run their normal destructors.
+    if ONE_SHOT.get() && (graph.edges.len() >= 10_000 || graph.symbols.len() >= 10_000) {
+        std::mem::forget(graph);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct IndexStats {
@@ -699,7 +719,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             || files_parsed > 0
             || files_removed > 0
             || config_changed
-            || store.edge_count()? == 0;
+            || !store.has_edges()?;
         let mut cochange_count = 0usize;
         if need_edges {
             let cochanges = precomputed_cochanges
@@ -1085,7 +1105,7 @@ fn sync_files_with_timer(
         && total_changed > 0
         && total_changed <= 100
         && !any_path_is_cfg
-        && store.edge_count()? > 0;
+        && store.has_edges()?;
 
     // Snapshot dependencies before replacing symbols cascades to incoming edges.
     let (old_inputs, old_importers) = if can_try_scoped && !existing_touched_fids.is_empty() {
@@ -1285,7 +1305,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
         let mut store = GraphStore::open(repo_root)?;
         // After a schema upgrade (or interrupted first build), the DB file exists but `files` is empty:
         // always rebuild automatically so upgrades never require a manual `ripgraph index`.
-        if store.counts()?.0 == 0 {
+        if !store.has_files()? {
             drop(store);
             let _ = index_repo(repo_root, 400, false)?;
             return GraphStore::open(repo_root);
@@ -1802,6 +1822,7 @@ pub fn run_query(
         depth,
         40,
     );
+    release_graph(graph);
 
     let clf_used =
         reranker::rerank_query_candidates(repo_root, task, &mut candidates, has_exact, classifier);
@@ -2609,6 +2630,7 @@ pub fn run_path(
     let edges = store.all_edges()?;
     let graph = CodeGraph::build(files, symbols, edges);
     let (from_sym, to_sym, paths) = graph.find_shortest_paths(from_query, to_query, max_hops)?;
+    release_graph(graph);
 
     if format == OutputFormat::Json {
         let json_paths: Vec<Vec<serde_json::Value>> = paths
@@ -2818,6 +2840,7 @@ pub fn run_diff_with_options(
             entries.push((sym.clone(), rep.prod_hop1_count, prod_files, test_files, rep.coverage));
         }
     }
+    release_graph(graph);
     impacted_test_files.sort();
     impacted_test_syms.sort();
 
@@ -2990,6 +3013,7 @@ pub fn run_arch_with_options(
         let graph = CodeGraph::build(files, symbols, edges);
         let (mut comms, mut cross_edges, god_nodes) = graph.detect_louvain_communities(focus);
         let cycles = graph.find_file_cycles();
+        release_graph(graph);
         let max_c = (budget_tokens / 100).clamp(6, 25);
         comms.truncate(max_c);
         cross_edges.truncate(24);
@@ -4406,6 +4430,7 @@ pub fn run_cycles_with_options(
     } else {
         graph.find_file_cycles_with_options(include_type_only)
     };
+    release_graph(graph);
 
     if format == OutputFormat::Json {
         let out = serde_json::to_string_pretty(&serde_json::json!({
@@ -4478,14 +4503,18 @@ pub fn run_find(
             let symbols = store.all_symbols_lite(&files, true)?;
             let edges = store.all_edges()?;
             let graph = CodeGraph::build(files, symbols, edges);
-            graph.find_symbols_filtered(filter)
+            let items = graph.find_symbols_filtered(filter);
+            release_graph(graph);
+            items
         }
     } else {
         let files = store.all_files()?;
         let symbols = store.all_symbols_lite(&files, true)?;
         let edges = store.all_edges()?;
         let graph = CodeGraph::build(files, symbols, edges);
-        graph.find_symbols_filtered(filter)
+        let items = graph.find_symbols_filtered(filter);
+        release_graph(graph);
+        items
     };
 
     if format == OutputFormat::Json {
@@ -4594,6 +4623,7 @@ pub fn run_report(
     } else {
         dead_cand
     };
+    release_graph(graph);
 
     let mut md = String::new();
     md.push_str(&format!("# Repository Graph Report: `{}`\n\n", repo_display_name(repo_root)));
@@ -4716,8 +4746,7 @@ pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
 
     let db_bytes = fs::metadata(&store.db_path).map(|m| m.len()).unwrap_or(0);
 
-    let laya_up = reranker::detect_classifier(ClassifierBackend::Laya).is_some();
-    let clef_up = reranker::detect_classifier(ClassifierBackend::Clef).is_some();
+    let (laya_up, clef_up) = reranker::classifier_status();
 
     let _ = EdgeKind::Calls;
     Ok(serde_json::json!({

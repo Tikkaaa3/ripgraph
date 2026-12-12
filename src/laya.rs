@@ -149,6 +149,10 @@ pub fn effective_laya_url() -> String {
 }
 
 pub fn check_health_latency(base_url: &str) -> Option<u128> {
+    #[cfg(windows)]
+    if crate::loopback::closed(base_url) {
+        return None;
+    }
     let url = format!("{}/health", base_url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(250))

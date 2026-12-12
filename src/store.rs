@@ -379,6 +379,25 @@ fn new_fts_generation() -> String {
     h.finalize().to_hex().to_string()
 }
 
+// Keep WAL sidecars across short-lived CLI connections. A VFS without
+// this optional control retains SQLite's normal close behavior.
+fn persist_wal(conn: &Connection, schema: &std::ffi::CStr) -> Result<()> {
+    use rusqlite::ffi;
+    let mut enabled = 1_i32;
+    // SAFETY: the live connection owns the file and SQLite only borrows
+    // the schema name and integer for this synchronous call.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(), schema.as_ptr(), ffi::SQLITE_FCNTL_PERSIST_WAL,
+            std::ptr::addr_of_mut!(enabled).cast(),
+        )
+    };
+    if rc != ffi::SQLITE_OK && rc != ffi::SQLITE_NOTFOUND {
+        return Err(ffi::Error::new(rc).into());
+    }
+    Ok(())
+}
+
 fn create_fts_schema_standalone(fts_path: &Path) -> Result<()> {
     let conn = Connection::open(fts_path)
         .with_context(|| format!("opening FTS SQLite db {}", fts_path.display()))?;
@@ -406,7 +425,7 @@ fn create_fts_schema_standalone(fts_path: &Path) -> Result<()> {
         );
         ",
     )?;
-    Ok(())
+    persist_wal(&conn, c"main")
 }
 
 fn create_fts_schema_attached(conn: &Connection) -> Result<()> {
@@ -485,6 +504,23 @@ pub fn ensure_git_info_exclude(repo_root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+// Configure the sorter before opening the edge transaction. SQLite cannot
+// switch temp_store inside a transaction once the TEMP database is open.
+struct IndexSort<'a>(&'a mut Connection);
+
+impl<'a> IndexSort<'a> {
+    fn new(conn: &'a mut Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA threads = 0; PRAGMA temp_store = FILE;")?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for IndexSort<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("PRAGMA temp_store = MEMORY;");
+    }
+}
+
 struct FkOffGuard<'a> {
     conn: &'a mut Connection,
     active: bool,
@@ -542,6 +578,8 @@ impl GraphStore {
             params![fts_db_path.to_string_lossy().as_ref()],
         )?;
 
+        persist_wal(&conn, c"main")?;
+        persist_wal(&conn, c"fts")?;
         let mut store = Self {
             conn,
             db_path,
@@ -556,7 +594,7 @@ impl GraphStore {
             "ATTACH DATABASE ?1 AS fts",
             params![self.fts_db_path.to_string_lossy().as_ref()],
         )?;
-        Ok(())
+        persist_wal(&self.conn, c"fts")
     }
 
     fn detach_fts(&self) {
@@ -715,7 +753,8 @@ impl GraphStore {
 
     /// Recreate secondary ingestion indexes in one sequential pass after bulk full-repo writes.
     pub fn create_ingest_indexes(&mut self) -> Result<()> {
-        self.conn.execute_batch(
+        let sort = IndexSort::new(&mut self.conn)?;
+        sort.0.execute_batch(
             "
             CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
             CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
@@ -766,8 +805,9 @@ impl GraphStore {
         Ok(())
     }
 
-    fn create_data_tables(&self) -> Result<()> {
-        self.conn.execute_batch(
+    fn create_data_tables(&mut self) -> Result<()> {
+        let sort = IndexSort::new(&mut self.conn)?;
+        sort.0.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -864,7 +904,6 @@ impl GraphStore {
                 detail TEXT NOT NULL DEFAULT ''
             );
 
-            CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
             CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
             CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
             CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
@@ -919,7 +958,7 @@ impl GraphStore {
             );
             ",
         )?;
-        self.conn.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
+        sort.0.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
 
         Ok(())
     }
@@ -1262,6 +1301,7 @@ impl GraphStore {
                 PRAGMA cache_size = -32768;
                 ",
             )?;
+            persist_wal(&fconn, c"main")?;
             let tx = fconn.transaction()?;
             {
                 let mut file_fts_stmt = tx.prepare(
@@ -1478,7 +1518,13 @@ impl GraphStore {
     pub fn replace_edges(&mut self, edges: &[GraphEdge]) -> Result<()> {
         let mut kind_counts: HashMap<&'static str, usize> = HashMap::new();
         let bulk = edges.len() >= 10_000;
-        let tx = self.conn.transaction()?;
+        let sort;
+        let tx = if bulk {
+            sort = IndexSort::new(&mut self.conn)?;
+            sort.0.transaction()?
+        } else {
+            self.conn.transaction()?
+        };
         if bulk {
             tx.execute_batch(
                 "
@@ -1543,7 +1589,13 @@ impl GraphStore {
         F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
     {
         let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
-        let tx = fk_guard.conn.transaction()?;
+        let sort;
+        let tx = if drop_indexes {
+            sort = IndexSort::new(fk_guard.conn)?;
+            sort.0.transaction()?
+        } else {
+            fk_guard.conn.transaction()?
+        };
         if drop_indexes {
             tx.execute_batch(
                 "
@@ -2146,7 +2198,7 @@ impl GraphStore {
         Ok(out.into_iter().collect())
     }
 
-    /// Look up `file_id`s for exact repo-relative paths (`idx_files_path`).
+    /// Look up `file_id`s for exact repo-relative paths (the UNIQUE path index).
     pub fn file_ids_for_paths(&self, rel_paths: &[&str]) -> Result<Vec<i64>> {
         let mut out = Vec::with_capacity(rel_paths.len());
         let mut stmt = self
@@ -2184,9 +2236,17 @@ impl GraphStore {
         Ok(out)
     }
 
+    pub(crate) fn has_files(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))?)
+    }
+
+    pub(crate) fn has_edges(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM edges)", [], |r| r.get(0))?)
+    }
+
     pub fn counts(&self) -> Result<(usize, usize, usize)> {
         let row = self.conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM files), (SELECT COUNT(*) FROM symbols), (SELECT COUNT(*) FROM edges)",
+            "SELECT (SELECT COUNT(*) FROM files), (SELECT COUNT(*) FROM symbols), (SELECT COALESCE(SUM(n), 0) FROM edge_kind_counts)",
             [],
             |r| {
                 Ok((
@@ -2202,7 +2262,7 @@ impl GraphStore {
     pub fn edge_count(&self) -> Result<usize> {
         let n: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
+            .query_row("SELECT COALESCE(SUM(n), 0) FROM edge_kind_counts", [], |r| r.get(0))?;
         Ok(n as usize)
     }
 
@@ -3170,8 +3230,8 @@ impl GraphStore {
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE lower(s.name) = ?1 OR lower(s.qualified_name) = ?2
-             ORDER BY s.is_test ASC, s.exported DESC, f.path ASC, s.start_line ASC
+             WHERE s.name = ?1 COLLATE NOCASE OR s.qualified_name = ?2 COLLATE NOCASE
+             ORDER BY s.is_test ASC, s.exported DESC, f.path ASC, s.start_line ASC, s.id ASC
              LIMIT ?3",
         )?;
         let q_colon = norm.replace('.', "::");
@@ -5503,7 +5563,7 @@ impl GraphStore {
     pub fn stats_summary(
         &self,
     ) -> Result<(usize, usize, usize, HashMap<String, usize>, HashMap<String, usize>)> {
-        let (files_total, symbols_total, edges_total) = self.counts()?;
+        let (files_total, symbols_total, _) = self.counts()?;
         let mut langs = HashMap::new();
         {
             let mut stmt = self
@@ -5526,11 +5586,11 @@ impl GraphStore {
                 edge_kinds.insert(k, v as usize);
             }
         }
-        if edge_kinds.values().sum::<usize>() != edges_total {
+        if edge_kinds.is_empty() && self.has_edges()? {
             // Counts table missing rows (e.g. a write path that bypassed the triggers): repair it.
             edge_kinds = self.compute_and_cache_edge_kind_counts()?;
         }
-        Ok((files_total, symbols_total, edges_total, langs, edge_kinds))
+        Ok((files_total, symbols_total, edge_kinds.values().sum(), langs, edge_kinds))
     }
 
     fn compute_and_cache_edge_kind_counts(&self) -> Result<HashMap<String, usize>> {
