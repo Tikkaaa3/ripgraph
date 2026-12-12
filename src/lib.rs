@@ -651,12 +651,14 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         store.clear_all_data()?;
     }
     timer.mark("open", &[]);
-    if !force && store.get_meta("config_fingerprint")?.is_some()
-        && git::git_head(repo_root) == store.get_meta("git_head")?
-        && store.has_edges()?
-    {
+    if !force && store.get_meta("config_fingerprint")?.is_some() {
+        // Explicit sync invalidates these inputs. Skip the Git process when
+        // a full walk is already required.
         if let Some(inputs) = index_inputs(&store, repo_root) {
-            if matches!(check_stat_cache(&store, repo_root), StatCacheCheck::Clean) {
+            if git::git_head(repo_root) == store.get_meta("git_head")?
+                && store.has_edges()?
+                && matches!(check_stat_cache(&store, repo_root), StatCacheCheck::Clean)
+            {
                 timer.mark("list_files", &[("stat_cache", 1)]);
                 // The old walk retried skipped files on every index. Retain
                 // those timing slots, explicitly labelling the work skipped.
@@ -1373,19 +1375,27 @@ fn sync_files_with_timer(
 }
 
 fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
+    ensure_synced_with(repo_root, auto_sync, GraphStore::open)
+}
+
+fn ensure_synced_with(
+    repo_root: &Path,
+    auto_sync: bool,
+    open: fn(&Path) -> Result<GraphStore>,
+) -> Result<GraphStore> {
     let db_path = store::resolve_db_path(repo_root);
     if !db_path.exists() {
         let _ = index_repo(repo_root, 400, false)?;
-        return GraphStore::open(repo_root);
+        return open(repo_root);
     }
     if auto_sync {
-        let mut store = GraphStore::open(repo_root)?;
+        let mut store = open(repo_root)?;
         // After a schema upgrade (or interrupted first build), the DB file exists but `files` is empty:
         // always rebuild automatically so upgrades never require a manual `ripgraph index`.
         if !store.has_files()? {
             drop(store);
             let _ = index_repo(repo_root, 400, false)?;
-            return GraphStore::open(repo_root);
+            return open(repo_root);
         }
         // Fast path on git repos: if HEAD matches last indexed commit, check the parallel stat
         // cache first (Phase 5.3: ~25-40ms vs ~115ms for `git status`), falling back to git status
@@ -1420,7 +1430,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                                 SyncDirtyMode::StatCacheVerified,
                                 &mut timer,
                             )?;
-                            return GraphStore::open(repo_root);
+                            return open(repo_root);
                         }
                         StatCacheCheck::Fallback => {}
                     }
@@ -1451,7 +1461,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                                     SyncDirtyMode::Precomputed(dirty, any_config_dirty),
                                     &mut timer,
                                 )?;
-                                return GraphStore::open(repo_root);
+                                return open(repo_root);
                             }
                         }
                     }
@@ -1485,7 +1495,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                                 SyncDirtyMode::Precomputed(dirty, any_config_dirty),
                                 &mut timer,
                             )?;
-                            return GraphStore::open(repo_root);
+                            return open(repo_root);
                         }
                     }
                 }
@@ -1515,7 +1525,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                         if !sync_targets.is_empty() {
                             drop(store);
                             let _ = sync_files(repo_root, &sync_targets)?;
-                            return GraphStore::open(repo_root);
+                            return open(repo_root);
                         }
                     }
                 }
@@ -1524,7 +1534,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
         drop(store);
         let _ = index_repo(repo_root, 400, false)?;
     }
-    GraphStore::open(repo_root)
+    open(repo_root)
 }
 
 /// Extract hyphenated CLI flags / config options / error codes (e.g. `unused-import`,
@@ -1974,7 +1984,11 @@ pub fn run_multi_impact_with_options(
 ) -> Result<String> {
     let t_total = Instant::now();
     let t_sync = Instant::now();
-    let store = ensure_synced(repo_root, auto_sync)?;
+    let store = if symbol_queries.len() == 1 {
+        ensure_synced_with(repo_root, auto_sync, GraphStore::open_for_lookup)?
+    } else {
+        ensure_synced(repo_root, auto_sync)?
+    };
     let sync_ms = t_sync.elapsed().as_millis();
 
     let per_budget = if budget_per_symbol {
@@ -2134,7 +2148,11 @@ pub fn run_impact_stream<W: std::io::Write>(
 ) -> Result<()> {
     let t_total = Instant::now();
     let t_sync = Instant::now();
-    let store = ensure_synced(repo_root, auto_sync)?;
+    let store = if symbol_queries.len() == 1 {
+        ensure_synced_with(repo_root, auto_sync, GraphStore::open_for_lookup)?
+    } else {
+        ensure_synced(repo_root, auto_sync)?
+    };
     let sync_ms = t_sync.elapsed().as_millis();
 
     let eff_budget = budget_per_sym.max(500);

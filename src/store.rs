@@ -332,6 +332,10 @@ struct FtsFileBatch {
     symbols: Vec<(i64, String, String, String, String)>,
 }
 
+// Rebuilds can move the edges table beyond 256 MiB. Let broad scans
+// read up to 1 GiB directly from the file without private page copies.
+const SCAN_MAPPING: &str = "PRAGMA mmap_size = 1073741824;";
+
 pub struct GraphStore {
     conn: Connection,
     pub db_path: PathBuf,
@@ -560,6 +564,16 @@ impl Drop for FkOffGuard<'_> {
 
 impl GraphStore {
     pub fn open(repo_root: &Path) -> Result<Self> {
+        Self::open_with_mapping(repo_root, true)
+    }
+
+    pub(crate) fn open_for_lookup(repo_root: &Path) -> Result<Self> {
+        // A single indexed lookup touches few pages. On Windows even an
+        // untouched mapping consumes private commit for its page tables.
+        Self::open_with_mapping(repo_root, false)
+    }
+
+    fn open_with_mapping(repo_root: &Path, map: bool) -> Result<Self> {
         let db_path = resolve_db_path(repo_root);
         let fts_db_path = fts_db_path_for(&db_path);
         if let Some(dir) = db_path.parent() {
@@ -582,9 +596,11 @@ impl GraphStore {
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -65536;
-            PRAGMA mmap_size = 268435456;
             ",
         )?;
+        if map {
+            conn.execute_batch(SCAN_MAPPING)?;
+        }
         conn.execute(
             "ATTACH DATABASE ?1 AS fts",
             params![fts_db_path.to_string_lossy().as_ref()],
@@ -650,9 +666,9 @@ impl GraphStore {
             "
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -32768;
-            PRAGMA mmap_size = 268435456;
             ",
         )?;
+        conn.execute_batch(SCAN_MAPPING)?;
         Ok(Self {
             conn,
             db_path: self.db_path.clone(),
