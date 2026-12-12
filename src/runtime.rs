@@ -34,6 +34,16 @@ pub fn init() {
             ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0 as c_int),
             ffi::SQLITE_OK
         );
+        // The sys crate exposes the option API but not these two constants.
+        // Values are from c_src/mimalloc/v3/include/mimalloc.h in 0.1.49.
+        // Respect explicit MIMALLOC_* overrides.
+        #[cfg(windows)]
+        {
+            const PURGE_DELAY: mi::mi_option_t = 15;
+            const PAGE_COMMIT_ON_DEMAND: mi::mi_option_t = 40;
+            mi::mi_option_set_default(PAGE_COMMIT_ON_DEMAND, 1);
+            mi::mi_option_set_default(PURGE_DELAY, 0);
+        }
         tree_sitter::set_allocator(
             Some(mi::mi_malloc),
             Some(mi::mi_calloc),

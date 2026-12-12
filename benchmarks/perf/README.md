@@ -124,3 +124,27 @@ architecture output. E12 alternates no-op syncs on separate indexes with
 persistent WAL disabled and enabled on both databases. It checks sidecar
 state after each run. Keep timing gates local. CI runs correctness tests
 and verifies the five release targets without publishing artifacts.
+
+## Allocator comparison (E2)
+
+Use PowerShell 7 from the repository root with a local Step 2 release binary,
+the Step 2 commit available in Git, and no allocator environment overrides.
+For timing builds, match CI by setting
+`$env:LIBSQLITE3_FLAGS = '-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT'`
+before building the candidate. Keep the saved Step 2 reference unchanged.
+
+```powershell
+$dir = 'bench/perf-plan'
+./benchmarks/perf/build-grid.ps1
+python benchmarks/perf/grid.py $base $dir ../dify "$dir/grid"
+python benchmarks/perf/grid.py $base $dir ../dify "$dir/grid-demand" --on-demand
+```
+
+The build script adds the allocator and SQLite configuration to a disposable
+copy of Step 2, isolating them from the other Tier 0 changes. It builds v3,
+v2, and v3 with Windows direct TLS. The runner discards one warmup per case,
+then measures forced indexes in forward and reverse order. Each grid ranks
+median wall time among configurations within 5% of that run's reference peak
+private bytes. A null winner means none met the memory limit. The second grid
+tests committing pages on demand, immediate or delayed purging, and routing
+SQLite separately. The final gate compares the full CLI with Step 2.

@@ -18,7 +18,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 mimalloc = "0.1.52"
-libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+# runtime.rs uses option IDs from the bundled v3 header.
+libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 ignore = "0.4"
