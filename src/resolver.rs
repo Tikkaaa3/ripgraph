@@ -2229,9 +2229,16 @@ fn resolve_module_to_file(
     }
 }
 
+type ChangePair = (String, String, f64);
+
+pub(crate) enum History<'a> {
+    Ready(&'a [ChangePair]),
+    Pending(std::thread::ScopedJoinHandle<'a, Vec<ChangePair>>, &'a mut usize),
+}
+
 enum ResolveScope<'a> {
     Full {
-        cochange_pairs: &'a [(String, String, f64)],
+        history: History<'a>,
     },
     Scoped {
         target_fids: &'a [i64],
@@ -2340,6 +2347,16 @@ pub fn resolve_and_store_all_edges(
     cfg: Option<Arc<ConfigScan>>,
     timer: &mut crate::StageTimer,
 ) -> Result<()> {
+    resolve_with_history(repo_root, store, History::Ready(cochange_pairs), cfg, timer)
+}
+
+pub(crate) fn resolve_with_history(
+    repo_root: &Path,
+    store: &mut GraphStore,
+    history: History<'_>,
+    cfg: Option<Arc<ConfigScan>>,
+    timer: &mut crate::StageTimer,
+) -> Result<()> {
     let drop_indexes = store.file_count().unwrap_or(0) >= 200;
     let reader = store.open_readonly()?;
     let cfg_scan = cfg.unwrap_or_else(|| config_scan(repo_root));
@@ -2348,7 +2365,7 @@ pub fn resolve_and_store_all_edges(
             repo_root,
             &reader,
             writer,
-            ResolveScope::Full { cochange_pairs },
+            ResolveScope::Full { history },
             &cfg_scan,
             timer,
         )
@@ -8054,7 +8071,17 @@ fn resolve_and_store_edges_impl(
     // =========================================================================
     // LAYER 3D: Git Co-Change Edges (Full mode only; Scoped preserves existing co_change)
     // =========================================================================
-    if let ResolveScope::Full { cochange_pairs, .. } = scope {
+    if let ResolveScope::Full { history } = scope {
+        // Join only when the writer needs the pairs, still inside the bulk transaction.
+        let loaded;
+        let cochange_pairs = match history {
+            History::Ready(pairs) => pairs,
+            History::Pending(worker, count) => {
+                loaded = worker.join().map_err(|_| anyhow::anyhow!("Git history worker panicked"))?;
+                *count = loaded.len();
+                &loaded[..]
+            }
+        };
         if !cochange_pairs.is_empty() {
             let mut co_edges: Vec<ResolvedEdge> = Vec::with_capacity(cochange_pairs.len() * 2);
             for (p1, p2, weight) in cochange_pairs {

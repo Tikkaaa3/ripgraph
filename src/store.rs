@@ -12,8 +12,8 @@ const SCHEMA_VERSION: &str = "44";
 
 /// Exact per-kind edge counts for `stats`, maintained by row triggers on edge writes/deletes
 /// (including `ON DELETE CASCADE` from files/symbols). Bulk writers suspend the triggers inside
-/// their transaction for speed: full rebuilds write the counts they tally
-/// (`write_edge_kind_counts`), scoped sync writers apply exact deltas (`apply_edge_kind_deltas`).
+/// their transaction and write the counts they tally. Scoped writes leave the triggers
+/// active so that only genuinely added and removed rows contribute deltas.
 const EDGE_KIND_TRIGGERS_SQL: &str = "
     CREATE TRIGGER IF NOT EXISTS trg_edges_kind_ai AFTER INSERT ON edges BEGIN
         INSERT INTO edge_kind_counts (kind, n) VALUES (new.kind, 1)
@@ -48,52 +48,73 @@ fn write_edge_kind_counts<K: AsRef<str>>(
     Ok(())
 }
 
-/// Delete the edges matching `cond`, adding their per-kind counts to `deleted` (one pass via
-/// `RETURNING`), so incremental writers keep `edge_kind_counts` exact without per-row triggers.
-fn delete_edges_counting_kinds(
-    tx: &rusqlite::Transaction<'_>,
-    cond: &str,
-    params: &[i64],
-    deleted: &mut HashMap<String, i64>,
-) -> Result<()> {
-    let sql = format!("DELETE FROM edges WHERE {cond} RETURNING kind");
-    let mut stmt = tx.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-    while let Some(r) = rows.next()? {
-        let k = r.get_ref(0)?.as_str()?;
-        match deleted.get_mut(k) {
-            Some(n) => *n += 1,
-            None => {
-                deleted.insert(k.to_string(), 1);
-            }
-        }
-    }
-    Ok(())
+// A scoped replacement is a multiset difference. Retain one row id per
+// occurrence, including parallel edges with identical content.
+#[derive(Hash, PartialEq, Eq)]
+struct EdgeKey {
+    src: i64,
+    dst: i64,
+    src_symbol: Option<i64>,
+    dst_symbol: Option<i64>,
+    kind: EdgeKind,
+    weight: u64,
+    line: Option<i64>,
+    detail: Cow<'static, str>,
 }
 
-/// Apply signed per-kind deltas to `edge_kind_counts`.
-fn apply_edge_kind_deltas(
-    tx: &rusqlite::Transaction<'_>,
-    deleted: &HashMap<String, i64>,
-    inserted: &HashMap<&'static str, usize>,
-) -> Result<()> {
-    let mut delta: HashMap<&str, i64> = HashMap::new();
-    for (k, n) in deleted {
-        *delta.entry(k.as_str()).or_insert(0) -= *n;
-    }
-    for (k, n) in inserted {
-        *delta.entry(k).or_insert(0) += *n as i64;
-    }
-    let mut stmt = tx.prepare_cached(
-        "INSERT INTO edge_kind_counts (kind, n) VALUES (?1, ?2)
-         ON CONFLICT(kind) DO UPDATE SET n = n + excluded.n",
-    )?;
-    for (k, d) in delta {
-        if d != 0 {
-            stmt.execute(params![k, d])?;
+#[derive(Default)]
+struct EdgeDiff {
+    remaining: HashMap<EdgeKey, Vec<i64>>,
+}
+
+impl EdgeDiff {
+    fn load(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        condition: &str,
+        ids: &[i64],
+        seen: &mut std::collections::HashSet<i64>,
+    ) -> Result<()> {
+        let sql = format!(
+            "SELECT id, src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind,
+                    weight, line, detail FROM edges WHERE {condition}"
+        );
+        let mut stmt = tx.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            // A route may be selected by both source and destination.
+            if !seen.insert(id) {
+                continue;
+            }
+            let key = EdgeKey {
+                src: row.get(1)?,
+                dst: row.get(2)?,
+                src_symbol: row.get(3)?,
+                dst_symbol: row.get(4)?,
+                kind: EdgeKind::from_str(row.get_ref(5)?.as_str()?),
+                weight: row.get::<_, f64>(6)?.to_bits(),
+                line: row.get(7)?,
+                detail: crate::model::intern_edge_detail(row.get_ref(8)?.as_str()?),
+            };
+            self.remaining.entry(key).or_default().push(id);
         }
+        Ok(())
     }
-    Ok(())
+
+    fn keep(&mut self, edge: &ResolvedEdge) -> bool {
+        let key = EdgeKey {
+            src: edge.src_file_id,
+            dst: edge.dst_file_id,
+            src_symbol: edge.src_symbol_id,
+            dst_symbol: edge.dst_symbol_id,
+            kind: edge.kind,
+            weight: edge.weight.to_bits(),
+            line: edge.line.map(|line| line as i64),
+            detail: edge.detail.clone(),
+        };
+        self.remaining.get_mut(&key).and_then(Vec::pop).is_some()
+    }
 }
 
 pub const SYM_FLAG_TYPE_CHECKING: u16 = 1 << 0;
@@ -176,6 +197,7 @@ pub struct ResolvedEdge {
 pub struct EdgeBatchWriter<'conn> {
     tx: rusqlite::Transaction<'conn>,
     kind_counts: HashMap<&'static str, usize>,
+    diff: Option<EdgeDiff>,
 }
 
 impl<'conn> EdgeBatchWriter<'conn> {
@@ -189,7 +211,13 @@ impl<'conn> EdgeBatchWriter<'conn> {
         )?;
         for e in edges {
             let ks = e.kind.as_str();
-            *self.kind_counts.entry(ks).or_insert(0) += 1;
+            if let Some(diff) = &mut self.diff {
+                if diff.keep(e) {
+                    continue;
+                }
+            } else {
+                *self.kind_counts.entry(ks).or_insert(0) += 1;
+            }
             stmt.execute(params![
                 e.src_file_id,
                 e.dst_file_id,
@@ -201,6 +229,19 @@ impl<'conn> EdgeBatchWriter<'conn> {
                 e.detail.as_ref()
             ])?;
         }
+        Ok(())
+    }
+
+    fn finish_diff(self) -> Result<()> {
+        let diff = self.diff.expect("incremental writer");
+        {
+            let mut delete = self.tx.prepare_cached("DELETE FROM edges WHERE id = ?1")?;
+            for id in diff.remaining.into_values().flatten() {
+                delete.execute([id])?;
+            }
+        }
+        bump_graph_gen_in_tx(&self.tx)?;
+        self.tx.commit()?;
         Ok(())
     }
 
@@ -949,7 +990,7 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-            CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link';
+            CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link' OR kind = 'inherits';
             CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
             CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
 
@@ -1612,7 +1653,7 @@ impl GraphStore {
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link';
+                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link' OR kind = 'inherits';
                 ",
             )?;
         }
@@ -1659,6 +1700,7 @@ impl GraphStore {
         let mut writer = EdgeBatchWriter {
             tx,
             kind_counts: HashMap::new(),
+            diff: None,
         };
         f(&mut writer, timer)?;
         if drop_indexes {
@@ -1668,7 +1710,7 @@ impl GraphStore {
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link';
+                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link' OR kind = 'inherits';
                 ",
             )?;
             timer.mark("edge_indexes", &[]);
@@ -1694,59 +1736,44 @@ impl GraphStore {
         F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
     {
         let tx = self.conn.transaction()?;
-        // Rewriting edges of the affected files fires the per-row `edge_kind_counts` triggers
-        // tens of thousands of times (+50 ms per 1-file sync on excalidraw). Suspend them in
-        // this transaction and apply exact deltas instead: deleted kinds returned by each DELETE,
-        // inserted kinds tallied by the writer. DDL here rolls back with the transaction.
-        tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
-        let mut deleted: HashMap<String, i64> = HashMap::new();
+        let mut diff = EdgeDiff::default();
+        let mut seen = std::collections::HashSet::new();
         for chunk in replace_src_fids.chunks(400) {
-            if chunk.is_empty() {
-                continue;
-            }
             let ph = vec!["?"; chunk.len()].join(",");
-            let cond = format!("src_file_id IN ({}) AND kind != 'co_change'", ph);
-            delete_edges_counting_kinds(&tx, &cond, chunk, &mut deleted)?;
+            let cond = format!("src_file_id IN ({ph}) AND kind != 'co_change'");
+            diff.load(&tx, &cond, chunk, &mut seen)?;
         }
         for chunk in clear_route_dst_fids.chunks(400) {
-            if chunk.is_empty() {
-                continue;
-            }
             let ph = vec!["?"; chunk.len()].join(",");
-            let cond = format!("dst_file_id IN ({}) AND kind = 'route_link'", ph);
-            delete_edges_counting_kinds(&tx, &cond, chunk, &mut deleted)?;
+            let cond = format!("dst_file_id IN ({ph}) AND kind = 'route_link'");
+            diff.load(&tx, &cond, chunk, &mut seen)?;
         }
+        drop(seen);
+        // Keep the existing timing boundary for comparison with the old delete pass.
         timer.mark("edge_delete", &[]);
         let mut writer = EdgeBatchWriter {
             tx,
             kind_counts: HashMap::new(),
+            diff: Some(diff),
         };
         f(&mut writer, timer)?;
-        apply_edge_kind_deltas(&writer.tx, &deleted, &writer.kind_counts)?;
-        writer.tx.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
-        bump_graph_gen_in_tx(&writer.tx)?;
-        writer.tx.commit()?;
+        writer.finish_diff()?;
         timer.mark("edge_commit", &[]);
         Ok(())
     }
 
-    /// Replace only `co_change` edges (used when `git HEAD` moved during a small incremental sync).
+    /// Replace only co-change rows, preserving unchanged pairs and their weights.
     pub fn replace_cochange_edges(&mut self, edges: &[ResolvedEdge]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        // Same trigger suspension + exact deltas as `with_scoped_edge_writer`.
-        tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
-        let mut deleted: HashMap<String, i64> = HashMap::new();
-        delete_edges_counting_kinds(&tx, "kind = 'co_change'", &[], &mut deleted)?;
+        let mut diff = EdgeDiff::default();
+        diff.load(&tx, "kind = 'co_change'", &[], &mut Default::default())?;
         let mut writer = EdgeBatchWriter {
             tx,
             kind_counts: HashMap::new(),
+            diff: Some(diff),
         };
         writer.write_edges(edges)?;
-        apply_edge_kind_deltas(&writer.tx, &deleted, &writer.kind_counts)?;
-        writer.tx.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
-        bump_graph_gen_in_tx(&writer.tx)?;
-        writer.tx.commit()?;
-        Ok(())
+        writer.finish_diff()
     }
 
     /// Load slim `ResolverSymbol` rows without `JOIN files` or `ORDER BY`, extracting signature
