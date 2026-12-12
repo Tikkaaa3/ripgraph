@@ -315,6 +315,10 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 
 ## Storage Hygiene & Daily Maintenance
 
+On Windows 11, consider a [Dev Drive with Microsoft Defender performance mode](https://learn.microsoft.com/en-us/windows/dev-drive/) for large repositories. A cold index opens many source files. Performance mode lets Defender scan them asynchronously. Follow your organization’s security policy. Ripgraph makes no changes to antivirus settings.
+
+SQLite may keep `-wal` and `-shm` files next to both index databases between runs. Leave them with their databases, including when moving the index.
+
 - **Clean `git status`:** By default, `ripgraph` stores its index at `.ripgraph/index.db` and automatically adds `.ripgraph/` to `.git/info/exclude` (never modifying your tracked `.gitignore`).
 - **Global storage option:** Pass `--global` (or set `RIPGRAPH_STORAGE=global`) to keep all indexes outside your repo under `~/.ripgraph/repos/<repo-hash>/index.db`.
 - **Zero manual re-indexing:** Every read command (`query`, `impact`, `slice`, `diff`, `path`, `arch`, `map`) automatically checks `HEAD` + dirty files and incrementally syncs only changed files in milliseconds. Add `ripgraph hooks install` (or `ripgraph install --hooks`) for silent background sync on `git commit`, `merge`, `checkout`, and Claude Code edits.
