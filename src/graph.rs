@@ -4015,7 +4015,7 @@ impl CodeGraph {
         let n = fids.len();
 
         // Build undirected weighted adjacency for Louvain modularity + directed degree counts for God Nodes
-        let mut adj: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n];
+        let mut adj: Vec<HashMap<usize, FixedSum>> = vec![HashMap::new(); n];
         let mut in_deg = vec![0usize; n];
         let mut out_deg = vec![0usize; n];
         for e in self.edges_ordered() {
@@ -4037,19 +4037,23 @@ impl CodeGraph {
                 EdgeKind::CoChange => e.weight * 0.5,
                 EdgeKind::TestOf | EdgeKind::DocMentions => continue,
             };
-            *adj[u].entry(v).or_insert(0.0) += w;
-            *adj[v].entry(u).or_insert(0.0) += w;
+            adj[u].entry(v).or_default().add(w);
+            adj[v].entry(u).or_default().add(w);
             out_deg[u] += 1;
             in_deg[v] += 1;
         }
 
-        let mut ki = vec![0.0_f64; n];
-        let mut total_m2 = 0.0_f64;
-        for i in 0..n {
-            let s: f64 = adj[i].values().sum();
-            ki[i] = s;
-            total_m2 += s;
+        // Keep weights in the same fixed-point units through node moves. Only
+        // the modularity formula needs floating point.
+        let mut ki = vec![FixedSum::default(); n];
+        let mut total = FixedSum::default();
+        for (degree, neighbors) in ki.iter_mut().zip(&adj) {
+            for weight in neighbors.values() {
+                degree.0 += weight.0;
+            }
+            total.0 += degree.0;
         }
+        let total_m2 = total.value();
 
         let mut comm: Vec<usize> = (0..n).collect();
         if total_m2 > 1e-9 {
@@ -4061,19 +4065,19 @@ impl CodeGraph {
                         continue;
                     }
                     let c_old = comm[i];
-                    sigma_tot[c_old] -= ki[i];
+                    sigma_tot[c_old].0 -= ki[i].0;
 
-                    let mut neigh_weights: HashMap<usize, f64> = HashMap::new();
+                    let mut neigh_weights: HashMap<usize, FixedSum> = HashMap::new();
                     for (&nbr, &w) in &adj[i] {
-                        *neigh_weights.entry(comm[nbr]).or_insert(0.0) += w;
+                        neigh_weights.entry(comm[nbr]).or_default().0 += w.0;
                     }
 
                     let mut best_c = c_old;
                     let mut best_gain = 0.0_f64;
-                    let mut cand_comms: Vec<(usize, f64)> = neigh_weights.into_iter().collect();
+                    let mut cand_comms: Vec<(usize, FixedSum)> = neigh_weights.into_iter().collect();
                     cand_comms.sort_by_key(|(c, _)| *c);
                     for (c, k_i_in) in cand_comms {
-                        let gain = k_i_in - (sigma_tot[c] * ki[i]) / total_m2;
+                        let gain = k_i_in.value() - (sigma_tot[c].value() * ki[i].value()) / total_m2;
                         if gain > best_gain + 1e-9 {
                             best_gain = gain;
                             best_c = c;
@@ -4081,7 +4085,7 @@ impl CodeGraph {
                     }
 
                     comm[i] = best_c;
-                    sigma_tot[best_c] += ki[i];
+                    sigma_tot[best_c].0 += ki[i].0;
                     if best_c != c_old {
                         moved = true;
                     }

@@ -96,3 +96,62 @@ fn edge_limit_breaks_ties_by_endpoint_before_trimming() {
         }
     }
 }
+
+#[test]
+fn weighted_communities_survive_permuted_ids_and_edge_order() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for name in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
+        std::fs::write(root.join(format!("{name}.rs")), format!("fn {name}() {{}}")).unwrap();
+    }
+    index_repo(root, 0, true).unwrap();
+    let db = GraphStore::open(root).unwrap();
+    let mut files = db.all_files().unwrap();
+    let mut symbols = db.all_symbols().unwrap();
+    symbols.sort_by(|a, b| a.name.cmp(&b.name));
+    for reverse in [false, true] {
+        let mut edges = Vec::new();
+        for i in 0..6 {
+            for j in i + 1..6 {
+                for weight in [0.1, 0.2, 0.3, 1e-12] {
+                    let mut e = call(&symbols[i], &symbols[j]);
+                    e.weight = if i / 3 == j / 3 {
+                        weight
+                    } else {
+                        weight * 0.01
+                    };
+                    edges.push(e);
+                }
+            }
+        }
+        if reverse {
+            edges.reverse();
+        }
+        let graph = CodeGraph::build(files.clone(), symbols.clone(), edges);
+        for _ in 0..8 {
+            let (clusters, _, _) = graph.detect_louvain_communities(None);
+            let mut groups: Vec<_> = clusters
+                .into_iter()
+                .map(|mut c| {
+                    c.files.sort();
+                    c.files
+                })
+                .collect();
+            groups.sort();
+            assert_eq!(
+                groups,
+                [
+                    ["alpha.rs", "bravo.rs", "charlie.rs"],
+                    ["delta.rs", "echo.rs", "foxtrot.rs"]
+                ]
+            );
+        }
+        for f in &mut files {
+            f.id = 100 - f.id;
+        }
+        for s in &mut symbols {
+            s.id = 100 - s.id;
+            s.file_id = 100 - s.file_id;
+        }
+    }
+}
