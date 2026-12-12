@@ -2440,15 +2440,32 @@ impl GraphStore {
                 let mut part = self.edges_where(&format!("{col} = ?"), &[fid])?;
                 part.retain(|e| !skip_dup(e));
                 let peer = |e: &GraphEdge| if outgoing { e.dst_file_id } else { e.src_file_id };
-                part.sort_by(|a, b| {
+                let rank = |a: &GraphEdge, b: &GraphEdge| {
                     a.line
                         .cmp(&b.line)
                         .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
                         .then_with(|| path_of(peer(a)).cmp(path_of(peer(b))))
                         .then_with(|| a.detail.cmp(&b.detail))
                         .then_with(|| b.weight.total_cmp(&a.weight))
-                });
-                part.truncate(limit.saturating_sub(out.len()));
+                };
+                part.sort_by(rank);
+                let keep = limit.saturating_sub(out.len());
+                // Only hydrate symbols when the cut splits a tied group.
+                if keep > 0 && keep < part.len() && rank(&part[keep - 1], &part[keep]).is_eq() {
+                    let first = part.partition_point(|e| rank(e, &part[keep]).is_lt());
+                    let end = part.partition_point(|e| !rank(e, &part[keep]).is_gt());
+                    let tied = &mut part[first..end];
+                    let mut ids: Vec<_> = tied.iter()
+                        .flat_map(|e| [e.src_symbol_id, e.dst_symbol_id])
+                        .flatten().collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let symbols: HashMap<_, _> = self.symbols_by_ids(&ids)?
+                        .into_iter().map(|s| (s.id, s)).collect();
+                    let key = |id: Option<i64>| id.and_then(|id| symbols.get(&id)).map(Symbol::content_key);
+                    tied.sort_by_key(|e| (key(e.src_symbol_id), key(e.dst_symbol_id)));
+                }
+                part.truncate(keep);
                 out.extend(part);
             }
             if out.len() >= limit {

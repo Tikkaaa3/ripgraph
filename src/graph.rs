@@ -3405,12 +3405,13 @@ impl CodeGraph {
         let lower = norm.trim_start_matches("./").to_ascii_lowercase();
         self.files
             .values()
-            .find(|f| f.path.to_ascii_lowercase() == lower)
+            .filter(|f| f.path.eq_ignore_ascii_case(&lower))
+            .min_by_key(|f| &f.path)
             .or_else(|| {
                 self.files
                     .values()
                     .filter(|f| f.path.to_ascii_lowercase().ends_with(&format!("/{}", lower)))
-                    .min_by_key(|f| f.path.len())
+                    .min_by_key(|f| (f.path.len(), &f.path))
             })
     }
 
@@ -3434,7 +3435,7 @@ impl CodeGraph {
             })
             .map(|f| f.path.as_str())
             .collect();
-        hits.sort_by_key(|p| (usize::from(!p.to_ascii_lowercase().ends_with(tail)), p.len()));
+        hits.sort_by_key(|p| (usize::from(!p.to_ascii_lowercase().ends_with(tail)), p.len(), *p));
         hits.into_iter().take(limit).map(|s| s.to_string()).collect()
     }
 
@@ -3452,7 +3453,8 @@ impl CodeGraph {
             let matched = self
                 .files
                 .values()
-                .find(|f| f.path.to_ascii_lowercase() == lower)
+                .filter(|f| f.path.eq_ignore_ascii_case(&lower))
+                .min_by_key(|f| &f.path)
                 .or_else(|| {
                     self.files
                         .values()
@@ -3460,7 +3462,7 @@ impl CodeGraph {
                             let fp = f.path.to_ascii_lowercase();
                             fp.ends_with(&lower) || fp.contains(&lower)
                         })
-                        .min_by_key(|f| f.path.len())
+                        .min_by_key(|f| (f.path.len(), &f.path))
                 });
             if let Some(file) = matched {
                 if !seen_fids.insert(file.id) {
@@ -3471,7 +3473,7 @@ impl CodeGraph {
                     .get(&file.id)
                     .map(|ids| ids.iter().filter_map(|id| self.symbols.get(id)).collect())
                     .unwrap_or_default();
-                syms.sort_by_key(|s| s.start_line);
+                syms.sort_by_key(|s| s.content_key());
                 out.push((file, syms));
             }
         }
@@ -3586,8 +3588,10 @@ impl CodeGraph {
                         }
                         nexts.push((dst, e.line));
                     }
-                    nexts.sort_by_key(|(id, ln)| (*id, ln.unwrap_or(0)));
+                    // Keep the earliest call site per destination before the three-path cap.
+                    nexts.sort_by_key(|(id, ln)| (*id, *ln));
                     nexts.dedup_by_key(|(id, _)| *id);
+                    nexts.sort_by_key(|(id, ln)| (self.symbols.get(id).map(Symbol::content_key), *ln));
 
                     for (dst, line) in nexts {
                         let next_hops = cur_hops + 1;
@@ -4685,7 +4689,7 @@ impl CodeGraph {
         let mut scanned = 0usize;
 
         let mut syms: Vec<&Symbol> = self.symbols.values().collect();
-        syms.sort_by(|a, b| a.file_path.cmp(&b.file_path).then_with(|| a.start_line.cmp(&b.start_line)));
+        syms.sort_by_key(|s| s.content_key());
 
         for s in syms {
             if matches!(s.kind, SymbolKind::Heading | SymbolKind::Module) {

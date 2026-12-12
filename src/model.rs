@@ -225,6 +225,15 @@ pub struct Symbol {
     pub is_test: bool,
 }
 
+impl Symbol {
+    pub(crate) fn content_key(&self) -> (&str, usize, &str, &str, usize, &str, &str, &str, bool, bool) {
+        (
+            &self.file_path, self.start_line, &self.qualified_name, self.kind.as_str(),
+            self.end_line, &self.name, &self.signature, &self.doc, self.exported, self.is_test,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedImport {
     pub raw_module: String,
