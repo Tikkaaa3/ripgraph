@@ -1,0 +1,118 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -45,6 +45,10 @@
+
+ pub(crate) static TIMINGS_ACTIVE: std::sync::atomic::AtomicBool =
+     std::sync::atomic::AtomicBool::new(false);
++pub(crate) static READ_NS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++pub(crate) static TREE_DROP_NS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
+ pub(crate) static PARSE_CPU_NS: std::sync::atomic::AtomicU64 =
+     std::sync::atomic::AtomicU64::new(0);
+ pub(crate) static WALK_CPU_NS: std::sync::atomic::AtomicU64 =
+@@ -580,3 +584,33 @@
++pub fn bench_workers(repo_root: &Path) -> Result<()> {
++    let _timer = StageTimer::new();
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    let files = git::list_repo_files(repo_root)?;
++    let prepare = AtomicU64::new(0);
++    let discard = AtomicU64::new(0);
++    let start = Instant::now();
++    let n: usize = files.par_iter().map(|(abs, rel)| {
++        let Ok(Some(file)) = parser::parse_file(repo_root, abs, rel) else { return 0 };
++        let t = Instant::now();
++        let item = store::prepare_parsed_file(file);
++        prepare.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
++        let t = Instant::now();
++        drop(std::hint::black_box(item));
++        discard.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
++        1
++    }).sum();
++    println!("{}", serde_json::json!({
++        "files": n,
++        "stream_ms": start.elapsed().as_millis(),
++        "read_ns": READ_NS.load(Relaxed),
++        "parse_ns": PARSE_CPU_NS.load(Relaxed),
++        "walk_ns": WALK_CPU_NS.load(Relaxed),
++        "tree_drop_ns": TREE_DROP_NS.load(Relaxed),
++        "prepare_ns": prepare.load(Relaxed),
++        "discard_ns": discard.load(Relaxed)
++    }));
++    Ok(())
++}
++
+ /// Full or incremental repository index: walks files, parses only changed files in parallel with Rayon,
+ /// extracts git co-change history, resolves 3-layer edges, and writes to `.ripgraph/index.db`.
+ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<IndexStats> {
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -946,6 +946,9 @@
+         } => {
+             configure_rayon_threads(threads);
+             let (root, _) = resolve_repo_root(path.or(cli.repo))?;
++            if std::env::var_os("RIPGRAPH_BENCH_DROP").is_some() {
++                return ripgraph::bench_workers(&root);
++            }
+             let stats = ripgraph::index_repo(&root, commits, force)?;
+             if json {
+                 println!(
+diff --git a/src/parser.rs b/src/parser.rs
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -90,6 +90,7 @@
+         return Ok(None);
+     }
+
++    let read = std::time::Instant::now();
+     let mut file = fs::File::open(abs_path)?;
+     let meta = file.metadata()?;
+     // Skip very large generated/minified files (>1.5 MB) before reading
+@@ -105,6 +106,7 @@
+         .unwrap_or((0, 0));
+     let mut bytes = Vec::with_capacity(meta.len() as usize);
+     std::io::Read::read_to_end(&mut file, &mut bytes)?;
++    crate::READ_NS.fetch_add(read.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+     parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
+ }
+
+@@ -309,6 +311,16 @@
+         Some(t) => t,
+         None => return Ok(None),
+     };
++    struct TimedTree(Option<tree_sitter::Tree>);
++    impl Drop for TimedTree {
++        fn drop(&mut self) {
++            let start = std::time::Instant::now();
++            drop(self.0.take());
++            crate::TREE_DROP_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++        }
++    }
++    let owner = TimedTree(Some(tree));
++    let tree = owner.0.as_ref().unwrap();
+
+     let mut ctx = ExtractCtx {
+         source: &source,
+diff --git a/src/store.rs b/src/store.rs
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -539,6 +539,17 @@
+             "ATTACH DATABASE ?1 AS fts",
+             params![fts_db_path.to_string_lossy().as_ref()],
+         )?;
++        if let Ok(mode) = std::env::var("RIPGRAPH_BENCH_WAL") {
++            for schema in [c"main", c"fts"] {
++                let mut flag: i32 = mode.parse()?;
++                let rc = unsafe {
++                    rusqlite::ffi::sqlite3_file_control(
++                        conn.handle(), schema.as_ptr(), rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
++                        std::ptr::addr_of_mut!(flag).cast())
++                };
++                anyhow::ensure!(rc == 0, "PERSIST_WAL failed: {}", rc);
++            }
++        }
+
+         let mut store = Self {
+             conn,

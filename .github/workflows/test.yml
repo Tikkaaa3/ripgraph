@@ -1,0 +1,74 @@
+name: Test ripgraph
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Several integration tests temporarily change process-wide environment variables.
+      - run: cargo test --all-targets -- --test-threads=1
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.13'
+      - if: runner.os == 'Windows'
+        run: python -m unittest discover -s benchmarks/perf
+
+  # Match the release targets and Linux glibc floors without packaging or publishing.
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            zigbuild_target: x86_64-unknown-linux-gnu.2.17
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            zigbuild_target: aarch64-unknown-linux-gnu.2.28
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig (for portable glibc Linux builds)
+        if: matrix.zigbuild_target != ''
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.zigbuild_target != ''
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build release binary (Linux portable glibc)
+        if: matrix.zigbuild_target != ''
+        run: cargo zigbuild --release --target ${{ matrix.zigbuild_target }}
+
+      - name: Build release binary
+        if: matrix.zigbuild_target == ''
+        run: cargo build --release --target ${{ matrix.target }}
