@@ -899,7 +899,10 @@ fn is_broken_pipe_err(err: &anyhow::Error) -> bool {
     })
 }
 
+mod runtime;
+
 fn main() -> Result<()> {
+    runtime::init();
     // A closed downstream pipe is a normal way for a CLI's output to end: exit 0 silently
     // instead of printing a panic backtrace with status 101.
     let default_hook = std::panic::take_hook();
@@ -936,6 +939,9 @@ fn run_cli() -> Result<()> {
         std::env::set_var("RIPGRAPH_TIMINGS", "1");
     }
 
+    if !matches!(&cli.command, Commands::Watch { .. } | Commands::Ui { export: None, .. }) {
+        ripgraph::enable_one_shot_graph_cleanup();
+    }
     match cli.command {
         Commands::Index {
             path,

@@ -98,10 +98,9 @@ diff --git a/src/parser.rs b/src/parser.rs
 diff --git a/src/store.rs b/src/store.rs
 --- a/src/store.rs
 +++ b/src/store.rs
-@@ -539,6 +539,17 @@
-             "ATTACH DATABASE ?1 AS fts",
-             params![fts_db_path.to_string_lossy().as_ref()],
-         )?;
+@@ -579,5 +579,16 @@
+         persist_wal(&conn, c"main")?;
+         persist_wal(&conn, c"fts")?;
 +        if let Ok(mode) = std::env::var("RIPGRAPH_BENCH_WAL") {
 +            for schema in [c"main", c"fts"] {
 +                let mut flag: i32 = mode.parse()?;
@@ -113,6 +112,6 @@ diff --git a/src/store.rs b/src/store.rs
 +                anyhow::ensure!(rc == 0, "PERSIST_WAL failed: {}", rc);
 +            }
 +        }
-
          let mut store = Self {
              conn,
+             db_path,

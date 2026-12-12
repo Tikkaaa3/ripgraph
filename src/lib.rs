@@ -4,6 +4,8 @@ pub mod graph;
 pub mod laya;
 pub mod model;
 pub mod packer;
+#[cfg(windows)]
+mod loopback;
 pub mod parser;
 pub mod reranker;
 pub mod resolver;
@@ -22,6 +24,24 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
+
+thread_local! {
+    static ONE_SHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only for the binary's single-command thread. Never set on server or watch paths.
+#[doc(hidden)]
+pub fn enable_one_shot_graph_cleanup() {
+    ONE_SHOT.set(true);
+}
+
+fn release_graph(graph: CodeGraph) {
+    // The OS reclaims these heap-only data structures on exit. SQLite handles,
+    // output streams and other resources still run their normal destructors.
+    if ONE_SHOT.get() && (graph.edges.len() >= 10_000 || graph.symbols.len() >= 10_000) {
+        std::mem::forget(graph);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct IndexStats {
@@ -221,6 +241,16 @@ fn hash_entry_name(name: &str) -> u64 {
     h
 }
 
+fn entry_fingerprint(entry: &fs::DirEntry, name: &str) -> u64 {
+    let mut hash = hash_entry_name(name);
+    if matches!(name, ".gitignore" | ".ignore") {
+        if let Some((m, size)) = path_mtime_ns_and_size(&entry.path()) {
+            hash ^= (m as u64).rotate_left(17) ^ size as u64;
+        }
+    }
+    hash
+}
+
 fn dir_entries_hash(abs_dir: &Path) -> Option<i64> {
     let rd = fs::read_dir(abs_dir).ok()?;
     let mut xor_acc: u64 = 0;
@@ -232,7 +262,7 @@ fn dir_entries_hash(abs_dir: &Path) -> Option<i64> {
         if git::SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
-        xor_acc ^= hash_entry_name(&name);
+        xor_acc ^= entry_fingerprint(&entry_res, &name);
         count += 1;
     }
     let combined = xor_acc ^ count.wrapping_mul(0x9e3779b97f4a7c15);
@@ -377,7 +407,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                 if git::SKIP_DIRS.contains(&name.as_str()) {
                     continue;
                 }
-                xor_acc ^= hash_entry_name(&name);
+                xor_acc ^= entry_fingerprint(&entry_res, &name);
                 count += 1;
                 if want_files {
                     if let Ok(meta) = entry_res.metadata() {
@@ -587,6 +617,28 @@ fn refresh_cochanges(repo_root: &Path, store: &mut GraphStore, limit: usize) -> 
     Ok(pairs.len())
 }
 
+// A directory name hash alone cannot detect an edited ignore rule or a
+// previously skipped (e.g. oversized) source becoming indexable.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexInputs {
+    skipped: Vec<(String, i64, i64)>,
+    exclude: Option<(i64, i64)>,
+}
+
+fn exclude_stat(root: &Path) -> Option<(i64, i64)> {
+    path_mtime_ns_and_size(&git::resolve_git_common_dir(root)?.join("info/exclude"))
+}
+
+fn index_inputs(store: &GraphStore, root: &Path) -> Option<IndexInputs> {
+    let inputs: IndexInputs = serde_json::from_str(&store.get_meta("index_inputs").ok()??).ok()?;
+    if inputs.exclude != exclude_stat(root) || inputs.skipped.iter().any(|(rel, m, size)| {
+        *m <= 0 || path_mtime_ns_and_size(&root.join(rel)) != Some((*m, *size))
+    }) {
+        return None;
+    }
+    Some(inputs)
+}
+
 /// Full or incremental repository index: walks files, parses only changed files in parallel with Rayon,
 /// extracts git co-change history, resolves 3-layer edges, and writes to `.ripgraph/index.db`.
 pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<IndexStats> {
@@ -598,12 +650,36 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     if force {
         store.clear_all_data()?;
     }
-    let existing = if force {
-        HashMap::new()
-    } else {
-        store.existing_file_hashes()?
-    };
     timer.mark("open", &[]);
+    if !force && store.get_meta("config_fingerprint")?.is_some() {
+        // Explicit sync invalidates these inputs. Skip the Git process when
+        // a full walk is already required.
+        if let Some(inputs) = index_inputs(&store, repo_root) {
+            if git::git_head(repo_root) == store.get_meta("git_head")?
+                && store.has_edges()?
+                && matches!(check_stat_cache(&store, repo_root), StatCacheCheck::Clean)
+            {
+                timer.mark("list_files", &[("stat_cache", 1)]);
+                // The old walk retried skipped files on every index. Retain
+                // those timing slots, explicitly labelling the work skipped.
+                if !inputs.skipped.is_empty() {
+                    timer.mark("parse_write_stream", &[("skipped", 1)]);
+                    timer.mark("ingest_commit", &[("skipped", 1)]);
+                }
+                let (files_total, symbols_total, edges_total) = store.counts()?;
+                let cochange_pairs = store.get_meta("cochange_pairs")?
+                    .and_then(|v| v.parse().ok()).unwrap_or(0);
+                timer.mark("meta", &[]);
+                return Ok(IndexStats {
+                    files_total, files_parsed: 0, files_removed: 0, symbols_total, edges_total,
+                    cochange_pairs, elapsed_ms: t0.elapsed().as_millis(),
+                });
+            }
+        }
+    }
+    let existing = if force { HashMap::new() } else { store.index_file_stats()? };
+    let skipped = std::sync::Mutex::new(Vec::new());
+    store.set_meta("index_inputs", "")?;
 
     let (repo_files, repo_configs, repo_dirs) = git::list_repo_files_configs_and_dirs(repo_root)?;
     let cfg_scan = resolver::seed_config_scan(repo_root, repo_configs);
@@ -622,9 +698,10 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             }
             match existing.get(rel) {
                 None => Some((abs.clone(), rel.clone(), None)),
-                Some((_, old_hash, old_mtime)) => {
-                    let (cur_mtime, cur_mtime_ns) = file_mtime_and_ns(abs);
-                    if cur_mtime == *old_mtime {
+                Some((old_hash, old_ns, old_size)) => {
+                    let (cur_mtime_ns, size) = path_mtime_ns_and_size(abs).unwrap_or_default();
+                    let cur_mtime = cur_mtime_ns / 1_000_000_000;
+                    if cur_mtime_ns > 0 && cur_mtime_ns == *old_ns && size == *old_size {
                         return None;
                     }
                     match fs::read(abs) {
@@ -633,6 +710,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                             if h != *old_hash {
                                 Some((abs.clone(), rel.clone(), Some((bytes, cur_mtime, cur_mtime_ns))))
                             } else {
+                                let _ = store.refresh_unchanged_stat(rel, &h, cur_mtime_ns, size);
                                 None
                             }
                         }
@@ -666,6 +744,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                 } else {
                     None
                 };
+                let skipped = &skipped;
                 s.spawn(move || {
                     to_parse.into_par_iter().for_each_with(tx, |tx, (abs, rel, preloaded)| {
                         let parsed = match preloaded {
@@ -677,6 +756,13 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                         if let Ok(Some(pf)) = parsed {
                             let prep = store::prepare_parsed_file(pf);
                             let _ = tx.send(prep);
+                        } else {
+                            let (m, size) = if parsed.is_ok() {
+                                path_mtime_ns_and_size(&abs).unwrap_or_default()
+                            } else {
+                                (0, 0) // Retry transient read errors on the next walk.
+                            };
+                            skipped.lock().unwrap().push((rel, m, size));
                         }
                     });
                 });
@@ -699,7 +785,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             || files_parsed > 0
             || files_removed > 0
             || config_changed
-            || store.edge_count()? == 0;
+            || !store.has_edges()?;
         let mut cochange_count = 0usize;
         if need_edges {
             let cochanges = precomputed_cochanges
@@ -743,8 +829,15 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             dir_entries_hash(&abs).map(|h| (rel.clone(), h))
         })
         .collect();
-    let _ = store.replace_dir_stats(&dir_hashes);
+    store.replace_dir_stats(&dir_hashes)?;
     save_config_file_stats(&store, &cfg_scan.files);
+    if dir_hashes.len() == repo_dirs.len() {
+        let inputs = IndexInputs {
+            skipped: skipped.into_inner().unwrap(),
+            exclude: exclude_stat(repo_root),
+        };
+        store.set_meta("index_inputs", &serde_json::to_string(&inputs)?)?;
+    }
 
     let (files_total, symbols_total, edges_total) = store.counts()?;
     timer.mark("meta", &[]);
@@ -1065,6 +1158,8 @@ fn sync_files_with_timer(
                             existing_barrel_fids.push(old_id);
                         }
                         parsed_vec.push(pf);
+                    } else {
+                        store.refresh_unchanged_stat(&rel, old_hash, pf.mtime_ns, pf.file_size)?;
                     }
                 }
                 None => {
@@ -1085,7 +1180,7 @@ fn sync_files_with_timer(
         && total_changed > 0
         && total_changed <= 100
         && !any_path_is_cfg
-        && store.edge_count()? > 0;
+        && store.has_edges()?;
 
     // Snapshot dependencies before replacing symbols cascades to incoming edges.
     let (old_inputs, old_importers) = if can_try_scoped && !existing_touched_fids.is_empty() {
@@ -1119,6 +1214,10 @@ fn sync_files_with_timer(
     let stored_head = store.get_meta("git_head").ok().flatten();
     let head_unchanged = cur_head.is_some() && cur_head == stored_head;
     let stat_cache_verified = matches!(dirty_mode, SyncDirtyMode::StatCacheVerified);
+    if !stat_cache_verified {
+        // Explicit sync can refresh directory hashes without visiting every new sibling.
+        store.set_meta("index_inputs", "")?;
+    }
     let dirty_status = match dirty_mode {
         SyncDirtyMode::RunGit => git::dirty_working_tree_status(repo_root),
         SyncDirtyMode::Precomputed(dirty, any_cfg) => Some((dirty, any_cfg)),
@@ -1276,19 +1375,27 @@ fn sync_files_with_timer(
 }
 
 fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
+    ensure_synced_with(repo_root, auto_sync, GraphStore::open)
+}
+
+fn ensure_synced_with(
+    repo_root: &Path,
+    auto_sync: bool,
+    open: fn(&Path) -> Result<GraphStore>,
+) -> Result<GraphStore> {
     let db_path = store::resolve_db_path(repo_root);
     if !db_path.exists() {
         let _ = index_repo(repo_root, 400, false)?;
-        return GraphStore::open(repo_root);
+        return open(repo_root);
     }
     if auto_sync {
-        let mut store = GraphStore::open(repo_root)?;
+        let mut store = open(repo_root)?;
         // After a schema upgrade (or interrupted first build), the DB file exists but `files` is empty:
         // always rebuild automatically so upgrades never require a manual `ripgraph index`.
-        if store.counts()?.0 == 0 {
+        if !store.has_files()? {
             drop(store);
             let _ = index_repo(repo_root, 400, false)?;
-            return GraphStore::open(repo_root);
+            return open(repo_root);
         }
         // Fast path on git repos: if HEAD matches last indexed commit, check the parallel stat
         // cache first (Phase 5.3: ~25-40ms vs ~115ms for `git status`), falling back to git status
@@ -1323,7 +1430,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                                 SyncDirtyMode::StatCacheVerified,
                                 &mut timer,
                             )?;
-                            return GraphStore::open(repo_root);
+                            return open(repo_root);
                         }
                         StatCacheCheck::Fallback => {}
                     }
@@ -1354,7 +1461,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                                     SyncDirtyMode::Precomputed(dirty, any_config_dirty),
                                     &mut timer,
                                 )?;
-                                return GraphStore::open(repo_root);
+                                return open(repo_root);
                             }
                         }
                     }
@@ -1388,7 +1495,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                                 SyncDirtyMode::Precomputed(dirty, any_config_dirty),
                                 &mut timer,
                             )?;
-                            return GraphStore::open(repo_root);
+                            return open(repo_root);
                         }
                     }
                 }
@@ -1418,7 +1525,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
                         if !sync_targets.is_empty() {
                             drop(store);
                             let _ = sync_files(repo_root, &sync_targets)?;
-                            return GraphStore::open(repo_root);
+                            return open(repo_root);
                         }
                     }
                 }
@@ -1427,7 +1534,7 @@ fn ensure_synced(repo_root: &Path, auto_sync: bool) -> Result<GraphStore> {
         drop(store);
         let _ = index_repo(repo_root, 400, false)?;
     }
-    GraphStore::open(repo_root)
+    open(repo_root)
 }
 
 /// Extract hyphenated CLI flags / config options / error codes (e.g. `unused-import`,
@@ -1705,21 +1812,15 @@ pub fn run_query(
         if cand_fids.is_empty() {
             CodeGraph::build(Vec::new(), Vec::new(), Vec::new())
         } else {
-            let all_files = store.all_files()?;
-            let path_of: HashMap<i64, &str> =
-                all_files.iter().map(|f| (f.id, f.path.as_str())).collect();
+            // Only paths are needed to select candidates and break ties.
+            let path_of = store.file_paths_by_id()?;
+            let path_fn = |id: i64| path_of.get(&id).map(String::as_str).unwrap_or("");
             let mut fid_vec: Vec<i64> = cand_fids.iter().copied().collect();
             // `edges_for_file_ids` only scans the first 200 ids: order by path (content-stable)
             // rather than by row id, which differs between a fresh index and a synced DB.
             fid_vec.sort_unstable_by(|a, b| {
-                path_of
-                    .get(a)
-                    .copied()
-                    .unwrap_or("")
-                    .cmp(path_of.get(b).copied().unwrap_or(""))
-                    .then(a.cmp(b))
+                path_fn(*a).cmp(path_fn(*b)).then(a.cmp(b))
             });
-            let path_fn = |id: i64| path_of.get(&id).copied().unwrap_or("");
             let edges = store.edges_for_file_ids(&fid_vec, 3500, &path_fn)?;
             // Pull top 1-hop neighbor files connected to our candidate set (capped at 35)
             let mut neighbor_counts: std::collections::HashMap<i64, usize> =
@@ -1735,24 +1836,17 @@ pub fn run_query(
             let mut nb_vec: Vec<(i64, usize)> = neighbor_counts.into_iter().collect();
             // Tie-break equal neighbor counts by path so the 35-file cut is deterministic.
             nb_vec.sort_by(|a, b| {
-                b.1.cmp(&a.1).then_with(|| {
-                    path_of
-                        .get(&a.0)
-                        .copied()
-                        .unwrap_or("")
-                        .cmp(path_of.get(&b.0).copied().unwrap_or(""))
-                })
+                b.1.cmp(&a.1).then_with(|| path_fn(a.0).cmp(path_fn(b.0)))
             });
+            drop(path_of);
             for (nfid, _) in nb_vec.into_iter().take(35) {
                 cand_fids.insert(nfid);
             }
 
             let mut all_fids: Vec<i64> = cand_fids.iter().copied().collect();
             all_fids.sort_unstable();
-            let files: Vec<crate::model::FileRecord> = all_files
-                .into_iter()
-                .filter(|f| cand_fids.contains(&f.id))
-                .collect();
+            let mut files = store.files_by_ids(&all_fids)?;
+            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
             let symbols = store.symbols_for_file_ids(&all_fids)?;
             let filtered_edges: Vec<crate::model::GraphEdge> = edges
                 .into_iter()
@@ -1802,6 +1896,7 @@ pub fn run_query(
         depth,
         40,
     );
+    release_graph(graph);
 
     let clf_used =
         reranker::rerank_query_candidates(repo_root, task, &mut candidates, has_exact, classifier);
@@ -1889,7 +1984,11 @@ pub fn run_multi_impact_with_options(
 ) -> Result<String> {
     let t_total = Instant::now();
     let t_sync = Instant::now();
-    let store = ensure_synced(repo_root, auto_sync)?;
+    let store = if symbol_queries.len() == 1 {
+        ensure_synced_with(repo_root, auto_sync, GraphStore::open_for_lookup)?
+    } else {
+        ensure_synced(repo_root, auto_sync)?
+    };
     let sync_ms = t_sync.elapsed().as_millis();
 
     let per_budget = if budget_per_symbol {
@@ -2049,7 +2148,11 @@ pub fn run_impact_stream<W: std::io::Write>(
 ) -> Result<()> {
     let t_total = Instant::now();
     let t_sync = Instant::now();
-    let store = ensure_synced(repo_root, auto_sync)?;
+    let store = if symbol_queries.len() == 1 {
+        ensure_synced_with(repo_root, auto_sync, GraphStore::open_for_lookup)?
+    } else {
+        ensure_synced(repo_root, auto_sync)?
+    };
     let sync_ms = t_sync.elapsed().as_millis();
 
     let eff_budget = budget_per_sym.max(500);
@@ -2401,9 +2504,13 @@ pub fn run_outline(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
-    let (store, files, fids) = ensure_files_fresh(repo_root, specs, auto_sync)?;
+    let (store, mut files, fids) = ensure_files_fresh(repo_root, specs, auto_sync)?;
     let symbols = store.symbols_for_file_ids(&fids)?;
 
+    // Path matching already selected one file per spec. Only those files
+    // have symbols, so avoid building a repository-wide map for the outline.
+    let matched: HashSet<_> = fids.into_iter().collect();
+    files.retain(|file| matched.contains(&file.id));
     let graph = CodeGraph::build(files, symbols, Vec::new());
     let outlines = graph.resolve_file_outlines(specs);
     Ok(packer::pack_file_outlines(&outlines, budget_tokens, format))
@@ -2541,48 +2648,31 @@ pub fn run_watch(repo_root: &Path, interval_ms: u64, max_ticks: Option<usize>) -
         ticks += 1;
 
         let store = GraphStore::open(repo_root)?;
-        let existing = store.existing_file_hashes()?;
-        let cur_head = git::git_head(repo_root);
-        let stored_head = store.get_meta("git_head").ok().flatten();
+        let head_changed = git::git_head(repo_root) != store.get_meta("git_head")?;
+        let check = if head_changed || index_inputs(&store, repo_root).is_none() {
+            StatCacheCheck::Fallback
+        } else {
+            check_stat_cache(&store, repo_root)
+        };
         drop(store);
-
-        let head_changed = cur_head.is_some() && cur_head != stored_head;
-        if head_changed {
-            let stats = index_repo(repo_root, 400, false)?;
+        let stats = match check {
+            StatCacheCheck::Clean => None,
+            StatCacheCheck::DirtyTargets { targets, refreshed_dirs } if refreshed_dirs.is_empty() => {
+                Some(sync_files_with_timer(
+                    repo_root, &targets, true, SyncDirtyMode::StatCacheVerified, &mut StageTimer::new(),
+                )?)
+            }
+            // Re-evaluate ignore rules, config and repository membership on directory changes.
+            _ => Some(index_repo(repo_root, 400, false)?),
+        };
+        if let Some(stats) = stats {
             if stats.files_parsed > 0 || stats.files_removed > 0 {
                 total_synced += stats.files_parsed + stats.files_removed;
+                let prefix = if head_changed { "HEAD changed -> " } else { "" };
                 eprintln!(
-                    "[ripgraph watch] HEAD changed -> synced {} parsed, {} removed in {} ms",
+                    "[ripgraph watch] {prefix}synced {} parsed, {} removed in {} ms",
                     stats.files_parsed, stats.files_removed, stats.elapsed_ms
                 );
-            }
-        } else {
-            let repo_files = git::list_repo_files(repo_root)?;
-            let mut changed_paths: Vec<String> = Vec::new();
-            let mut seen_rel: HashSet<String> = HashSet::new();
-            for (abs, rel) in &repo_files {
-                seen_rel.insert(rel.clone());
-                let cur_m = file_mtime(abs);
-                match existing.get(rel) {
-                    None => changed_paths.push(rel.clone()),
-                    Some((_, _, old_m)) if cur_m != *old_m => changed_paths.push(rel.clone()),
-                    _ => {}
-                }
-            }
-            for old_rel in existing.keys() {
-                if !seen_rel.contains(old_rel) {
-                    changed_paths.push(old_rel.clone());
-                }
-            }
-            if !changed_paths.is_empty() {
-                let stats = sync_files(repo_root, &changed_paths)?;
-                if stats.files_parsed > 0 || stats.files_removed > 0 {
-                    total_synced += stats.files_parsed + stats.files_removed;
-                    eprintln!(
-                        "[ripgraph watch] synced {} parsed, {} removed in {} ms",
-                        stats.files_parsed, stats.files_removed, stats.elapsed_ms
-                    );
-                }
             }
         }
 
@@ -2609,6 +2699,7 @@ pub fn run_path(
     let edges = store.all_edges()?;
     let graph = CodeGraph::build(files, symbols, edges);
     let (from_sym, to_sym, paths) = graph.find_shortest_paths(from_query, to_query, max_hops)?;
+    release_graph(graph);
 
     if format == OutputFormat::Json {
         let json_paths: Vec<Vec<serde_json::Value>> = paths
@@ -2818,6 +2909,7 @@ pub fn run_diff_with_options(
             entries.push((sym.clone(), rep.prod_hop1_count, prod_files, test_files, rep.coverage));
         }
     }
+    release_graph(graph);
     impacted_test_files.sort();
     impacted_test_syms.sort();
 
@@ -2990,6 +3082,7 @@ pub fn run_arch_with_options(
         let graph = CodeGraph::build(files, symbols, edges);
         let (mut comms, mut cross_edges, god_nodes) = graph.detect_louvain_communities(focus);
         let cycles = graph.find_file_cycles();
+        release_graph(graph);
         let max_c = (budget_tokens / 100).clamp(6, 25);
         comms.truncate(max_c);
         cross_edges.truncate(24);
@@ -4406,6 +4499,7 @@ pub fn run_cycles_with_options(
     } else {
         graph.find_file_cycles_with_options(include_type_only)
     };
+    release_graph(graph);
 
     if format == OutputFormat::Json {
         let out = serde_json::to_string_pretty(&serde_json::json!({
@@ -4478,14 +4572,18 @@ pub fn run_find(
             let symbols = store.all_symbols_lite(&files, true)?;
             let edges = store.all_edges()?;
             let graph = CodeGraph::build(files, symbols, edges);
-            graph.find_symbols_filtered(filter)
+            let items = graph.find_symbols_filtered(filter);
+            release_graph(graph);
+            items
         }
     } else {
         let files = store.all_files()?;
         let symbols = store.all_symbols_lite(&files, true)?;
         let edges = store.all_edges()?;
         let graph = CodeGraph::build(files, symbols, edges);
-        graph.find_symbols_filtered(filter)
+        let items = graph.find_symbols_filtered(filter);
+        release_graph(graph);
+        items
     };
 
     if format == OutputFormat::Json {
@@ -4594,6 +4692,7 @@ pub fn run_report(
     } else {
         dead_cand
     };
+    release_graph(graph);
 
     let mut md = String::new();
     md.push_str(&format!("# Repository Graph Report: `{}`\n\n", repo_display_name(repo_root)));
@@ -4716,8 +4815,7 @@ pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
 
     let db_bytes = fs::metadata(&store.db_path).map(|m| m.len()).unwrap_or(0);
 
-    let laya_up = reranker::detect_classifier(ClassifierBackend::Laya).is_some();
-    let clef_up = reranker::detect_classifier(ClassifierBackend::Clef).is_some();
+    let (laya_up, clef_up) = reranker::classifier_status();
 
     let _ = EdgeKind::Calls;
     Ok(serde_json::json!({

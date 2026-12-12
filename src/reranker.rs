@@ -98,6 +98,10 @@ fn cached_probe_result(entry: Option<&ProbeEntry>, url: &str, now: u64) -> Optio
 }
 
 fn is_healthy(base_url: &str) -> bool {
+    #[cfg(windows)]
+    if crate::loopback::closed(base_url) {
+        return false;
+    }
     let url = format!("{}/health", base_url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(200))
@@ -107,6 +111,40 @@ fn is_healthy(base_url: &str) -> bool {
         Ok(resp) => resp.status() == 200,
         Err(_) => false,
     }
+}
+
+// Probe missing entries concurrently, then save both results together. Two
+// independent detect_classifier calls could overwrite each other's cache.
+pub(crate) fn classifier_status() -> (bool, bool) {
+    let (laya, clef) = (laya_url(), clef_url());
+    let now = now_unix_secs();
+    let mut cache = load_probe_cache();
+    let l = cached_probe_result(cache.laya.as_ref(), &laya, now);
+    let c = cached_probe_result(cache.clef.as_ref(), &clef, now);
+    probe_both(l, c, laya, clef, now, &mut cache)
+}
+
+fn probe_both(
+    l: Option<bool>, c: Option<bool>, laya: String, clef: String, now: u64, cache: &mut ProbeCache,
+) -> (bool, bool) {
+    let (l_ok, c_ok) = match (l, c) {
+        (Some(a), Some(b)) => return (a, b),
+        (Some(a), None) => (a, is_healthy(&clef)),
+        (None, Some(b)) => (is_healthy(&laya), b),
+        (None, None) => thread::scope(|scope| {
+            let other = scope.spawn(|| is_healthy(&laya));
+            let b = is_healthy(&clef);
+            (other.join().unwrap_or(false), b)
+        }),
+    };
+    if l.is_none() {
+        cache.laya = Some(ProbeEntry { url: laya, ok: l_ok, checked_at: now });
+    }
+    if c.is_none() {
+        cache.clef = Some(ProbeEntry { url: clef, ok: c_ok, checked_at: now });
+    }
+    save_probe_cache(cache);
+    (l_ok, c_ok)
 }
 
 pub fn detect_classifier(preferred: ClassifierBackend) -> Option<ActiveClassifier> {
@@ -182,53 +220,7 @@ pub fn detect_classifier(preferred: ClassifierBackend) -> Option<ActiveClassifie
                 });
             }
 
-            let mut dirty = false;
-            let (laya_ok, clef_ok) = match (laya_cached, clef_cached) {
-                (None, None) => {
-                    dirty = true;
-                    let l_url = laya.clone();
-                    let c_url = clef.clone();
-                    let t_l = thread::spawn(move || is_healthy(&l_url));
-                    let t_c = thread::spawn(move || is_healthy(&c_url));
-                    let l_ok = t_l.join().unwrap_or(false);
-                    let c_ok = t_c.join().unwrap_or(false);
-                    cache.laya = Some(ProbeEntry {
-                        url: laya.clone(),
-                        ok: l_ok,
-                        checked_at: now,
-                    });
-                    cache.clef = Some(ProbeEntry {
-                        url: clef.clone(),
-                        ok: c_ok,
-                        checked_at: now,
-                    });
-                    (l_ok, c_ok)
-                }
-                (None, Some(c_ok)) => {
-                    dirty = true;
-                    let l_ok = is_healthy(&laya);
-                    cache.laya = Some(ProbeEntry {
-                        url: laya.clone(),
-                        ok: l_ok,
-                        checked_at: now,
-                    });
-                    (l_ok, c_ok)
-                }
-                (Some(l_ok), None) => {
-                    dirty = true;
-                    let c_ok = is_healthy(&clef);
-                    cache.clef = Some(ProbeEntry {
-                        url: clef.clone(),
-                        ok: c_ok,
-                        checked_at: now,
-                    });
-                    (l_ok, c_ok)
-                }
-                (Some(l_ok), Some(c_ok)) => (l_ok, c_ok),
-            };
-            if dirty {
-                save_probe_cache(&cache);
-            }
+            let (laya_ok, clef_ok) = probe_both(laya_cached, clef_cached, laya.clone(), clef.clone(), now, &mut cache);
 
             if laya_ok {
                 return Some(ActiveClassifier {

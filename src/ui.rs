@@ -33,6 +33,7 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
     let (clusters, cluster_edges, god_nodes) = graph.detect_louvain_communities(None);
     let file_cycles = graph.find_file_cycles();
     let module_cycles = graph.find_module_cycles();
+    crate::release_graph(graph);
 
     let mut file_to_cluster: HashMap<String, (usize, String)> = HashMap::new();
     for c in &clusters {
