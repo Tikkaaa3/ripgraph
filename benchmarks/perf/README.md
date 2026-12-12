@@ -148,3 +148,8 @@ median wall time among configurations within 5% of that run's reference peak
 private bytes. A null winner means none met the memory limit. The second grid
 tests committing pages on demand, immediate or delayed purging, and routing
 SQLite separately. The final gate compares the full CLI with Step 2.
+
+The CLI uses the system allocator. The on-demand mimalloc variant met the
+forced-index budget but increased peak private memory across smaller commands.
+Keep the allocator hooks in `grid_runtime.rs` for reproducing that experiment.
+Check the full command set before promoting a grid winner.

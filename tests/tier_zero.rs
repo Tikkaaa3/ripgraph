@@ -34,6 +34,22 @@ fn cli(root: &Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn bulk_wal_space_is_reused_until_last_close() {
+    let dir = fixture();
+    let store = GraphStore::open(dir.path()).unwrap();
+    let wal = store.db_path.with_extension("db-wal");
+    // Exceed SQLite's automatic checkpoint threshold, then restart the WAL
+    // with a small transaction like the metadata update between bulk writes.
+    store.set_meta("bulk", &"x".repeat(8 * 1024 * 1024)).unwrap();
+    let bulk_size = fs::metadata(&wal).unwrap().len();
+    assert!(bulk_size >= 8 * 1024 * 1024);
+    store.set_meta("small", "1").unwrap();
+    assert_eq!(fs::metadata(&wal).unwrap().len(), bulk_size);
+    drop(store);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+}
+
+#[test]
 fn cli_reopens_both_wals_and_fast_index_checks_skipped_files() {
     let d = fixture();
     let root = d.path();

@@ -10,19 +10,14 @@ if ($LASTEXITCODE) { throw 'Fetch the Step 2 commit before running the grid' }
 Expand-Archive -LiteralPath "$source.zip" -DestinationPath $source
 Copy-Item Cargo.lock $source
 $manifest = Get-Content "$source/Cargo.toml" -Raw
-$deps = Get-Content Cargo.toml | Where-Object { $_ -match '^(libmimalloc-sys|mimalloc) =' }
-if ($deps.Count -ne 2) { throw 'Expected both allocator dependencies' }
+$deps = @'
+mimalloc = "0.1.52"
+libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
+'@
 Set-Content "$source/Cargo.toml" $manifest.Replace('[dependencies]', "[dependencies]`n$($deps -join "`n")") -Encoding utf8
 $main = Get-Content "$source/src/main.rs" -Raw
 Set-Content "$source/src/main.rs" $main.Replace('fn main() -> Result<()> {', "mod runtime;`nfn main() -> Result<()> {`n    runtime::init();") -Encoding utf8
-$runtime = Get-Content src/runtime.rs -Raw
-$begin = $runtime.IndexOf('// The sys crate')
-$end = $runtime.IndexOf('tree_sitter::set_allocator(')
-if ($begin -lt 0 -or $end -le $begin -or !$runtime.Contains('let mut methods =')) { throw 'Update the allocator probe' }
-# The grid owns the purge setting. In particular v2 uses its own defaults.
-$runtime = $runtime.Remove($begin, $end - $begin)
-$runtime = $runtime.Replace('let mut methods =', 'if std::env::var_os("RIPGRAPH_GRID_SYSTEM_SQLITE").is_some() { return; } let mut methods =')
-Set-Content "$source/src/runtime.rs" $runtime -Encoding utf8
+Copy-Item benchmarks/perf/grid_runtime.rs "$source/src/runtime.rs"
 $env:LIBSQLITE3_FLAGS = '-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT'
 foreach ($variant in 'v3','v2','win_direct_tls') {
     $features = @()

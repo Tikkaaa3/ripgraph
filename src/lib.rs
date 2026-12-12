@@ -1802,21 +1802,15 @@ pub fn run_query(
         if cand_fids.is_empty() {
             CodeGraph::build(Vec::new(), Vec::new(), Vec::new())
         } else {
-            let all_files = store.all_files()?;
-            let path_of: HashMap<i64, &str> =
-                all_files.iter().map(|f| (f.id, f.path.as_str())).collect();
+            // Only paths are needed to select candidates and break ties.
+            let path_of = store.file_paths_by_id()?;
+            let path_fn = |id: i64| path_of.get(&id).map(String::as_str).unwrap_or("");
             let mut fid_vec: Vec<i64> = cand_fids.iter().copied().collect();
             // `edges_for_file_ids` only scans the first 200 ids: order by path (content-stable)
             // rather than by row id, which differs between a fresh index and a synced DB.
             fid_vec.sort_unstable_by(|a, b| {
-                path_of
-                    .get(a)
-                    .copied()
-                    .unwrap_or("")
-                    .cmp(path_of.get(b).copied().unwrap_or(""))
-                    .then(a.cmp(b))
+                path_fn(*a).cmp(path_fn(*b)).then(a.cmp(b))
             });
-            let path_fn = |id: i64| path_of.get(&id).copied().unwrap_or("");
             let edges = store.edges_for_file_ids(&fid_vec, 3500, &path_fn)?;
             // Pull top 1-hop neighbor files connected to our candidate set (capped at 35)
             let mut neighbor_counts: std::collections::HashMap<i64, usize> =
@@ -1832,24 +1826,17 @@ pub fn run_query(
             let mut nb_vec: Vec<(i64, usize)> = neighbor_counts.into_iter().collect();
             // Tie-break equal neighbor counts by path so the 35-file cut is deterministic.
             nb_vec.sort_by(|a, b| {
-                b.1.cmp(&a.1).then_with(|| {
-                    path_of
-                        .get(&a.0)
-                        .copied()
-                        .unwrap_or("")
-                        .cmp(path_of.get(&b.0).copied().unwrap_or(""))
-                })
+                b.1.cmp(&a.1).then_with(|| path_fn(a.0).cmp(path_fn(b.0)))
             });
+            drop(path_of);
             for (nfid, _) in nb_vec.into_iter().take(35) {
                 cand_fids.insert(nfid);
             }
 
             let mut all_fids: Vec<i64> = cand_fids.iter().copied().collect();
             all_fids.sort_unstable();
-            let files: Vec<crate::model::FileRecord> = all_files
-                .into_iter()
-                .filter(|f| cand_fids.contains(&f.id))
-                .collect();
+            let mut files = store.files_by_ids(&all_fids)?;
+            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
             let symbols = store.symbols_for_file_ids(&all_fids)?;
             let filtered_edges: Vec<crate::model::GraphEdge> = edges
                 .into_iter()
@@ -2499,9 +2486,13 @@ pub fn run_outline(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
-    let (store, files, fids) = ensure_files_fresh(repo_root, specs, auto_sync)?;
+    let (store, mut files, fids) = ensure_files_fresh(repo_root, specs, auto_sync)?;
     let symbols = store.symbols_for_file_ids(&fids)?;
 
+    // Path matching already selected one file per spec. Only those files
+    // have symbols, so avoid building a repository-wide map for the outline.
+    let matched: HashSet<_> = fids.into_iter().collect();
+    files.retain(|file| matched.contains(&file.id));
     let graph = CodeGraph::build(files, symbols, Vec::new());
     let outlines = graph.resolve_file_outlines(specs);
     Ok(packer::pack_file_outlines(&outlines, budget_tokens, format))

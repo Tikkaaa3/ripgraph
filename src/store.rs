@@ -393,13 +393,15 @@ fn persist_wal(conn: &Connection, schema: &std::ffi::CStr) -> Result<()> {
         )
     };
     if rc == ffi::SQLITE_OK {
+        // Allow reuse of up to 256 MiB between transactions. A zero limit
+        // truncates on WAL restart and makes the next bulk write regrow it.
         // With a nonnegative limit SQLite truncates a persistent WAL after
         // the last connection checkpoints it. Otherwise every new process
         // can end up scanning hundreds of MB of already-committed frames.
         let pragma = if schema == c"main" {
-            "PRAGMA main.journal_size_limit = 0"
+            "PRAGMA main.journal_size_limit = 268435456"
         } else {
-            "PRAGMA fts.journal_size_limit = 0"
+            "PRAGMA fts.journal_size_limit = 268435456"
         };
         conn.query_row(pragma, [], |_| Ok(()))?;
     } else if rc != ffi::SQLITE_NOTFOUND {
@@ -2294,6 +2296,12 @@ impl GraphStore {
         Ok(n as usize)
     }
 
+    pub(crate) fn file_paths_by_id(&self) -> Result<HashMap<i64, String>> {
+        let mut stmt = self.conn.prepare("SELECT id, path FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn all_files(&self) -> Result<Vec<FileRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, path, language, hash, mtime, line_count, is_test, is_module FROM files ORDER BY path",
@@ -2634,6 +2642,10 @@ impl GraphStore {
     }
 
     pub fn all_edges(&self) -> Result<Vec<GraphEdge>> {
+        // Avoid holding both the old and new buffers during geometric growth.
+        // The count is only a hint. A concurrent write can change the row count.
+        let mut out = Vec::new();
+        let _ = out.try_reserve_exact(self.edge_count()?);
         let mut stmt = self.conn.prepare(
             "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail FROM edges",
         )?;
@@ -2649,7 +2661,6 @@ impl GraphStore {
                 detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
             })
         })?;
-        let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
