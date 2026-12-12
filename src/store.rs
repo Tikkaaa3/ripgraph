@@ -7,6 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod sync;
+pub(crate) use sync::ChangeSet;
+pub(crate) mod interface;
+use interface::Fingerprints;
 
 const SCHEMA_VERSION: &str = "44";
 
@@ -310,6 +313,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
 use std::sync::Arc;
 
 pub struct PreparedParsedFile {
+    pub(crate) fingerprints: Fingerprints,
     pub parsed: ParsedFile,
     pub path_tokens: Arc<str>,
     pub file_content_tokens: String,
@@ -355,6 +359,7 @@ pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
     let mut call_names: Vec<String> = name_set.into_iter().map(|s| s.to_string()).collect();
     call_names.sort_unstable();
     PreparedParsedFile {
+        fingerprints: Fingerprints::new(&pf, &py_prop_sets, &call_blob),
         parsed: pf,
         path_tokens,
         file_content_tokens,
@@ -757,6 +762,7 @@ impl GraphStore {
             "
             PRAGMA foreign_keys = OFF;
             DROP TABLE IF EXISTS main.cmd_cache;
+            DROP TABLE IF EXISTS main.resolver_inputs;
             DROP TABLE IF EXISTS main.dir_stats;
             DROP TABLE IF EXISTS main.edges;
             DROP TABLE IF EXISTS main.edge_kind_counts;
@@ -774,7 +780,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.files_fts;
             DROP TABLE IF EXISTS main.symbols;
             DROP TABLE IF EXISTS main.files;
-            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'config_file_stats', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation', 'barrel_exports_ready', 'graph_gen', 'index_inputs');
+            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'cochange_limit', 'config_fingerprint', 'config_files', 'config_file_stats', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation', 'barrel_exports_ready', 'graph_gen', 'index_inputs');
             PRAGMA foreign_keys = ON;
             ",
         )?;
@@ -1106,6 +1112,14 @@ impl GraphStore {
         Ok(())
     }
 
+    pub(crate) fn write_changes(
+        &mut self,
+        files: &[PreparedParsedFile],
+        timer: &mut crate::StageTimer,
+    ) -> Result<usize> {
+        self.upsert_prepared_impl(false, files.iter(), timer)
+    }
+
     pub fn upsert_prepared_files(&mut self, prepared_files: &[PreparedParsedFile]) -> Result<()> {
         let mut no_timer = crate::StageTimer::disabled();
         self.upsert_prepared_impl(false, prepared_files.iter(), &mut no_timer)?;
@@ -1145,6 +1159,7 @@ impl GraphStore {
         let timed = timer.enabled();
         let tx = self.conn.transaction()?;
         {
+            let mut save_inputs = interface::writer(&tx)?;
             let mut find_file_stmt = tx.prepare("SELECT id FROM files WHERE path = ?1")?;
             let mut del_sym_fts_stmt = tx.prepare(
                 "DELETE FROM fts.symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?1)",
@@ -1221,10 +1236,16 @@ impl GraphStore {
                 let old_id: Option<i64> = find_file_stmt
                     .query_row(params![pf.rel_path], |r| r.get(0))
                     .optional()?;
+                let mut old_symbols = Vec::new();
                 let file_id = if let Some(id) = old_id {
+                    if interface::matches(&tx, id, &prep.fingerprints)?.is_some() {
+                        old_symbols = interface::symbol_ids(&tx, id, pf)?;
+                    }
                     del_sym_fts_stmt.execute(params![id])?;
                     del_file_fts_stmt.execute(params![id])?;
-                    del_syms_stmt.execute(params![id])?;
+                    if old_symbols.is_empty() {
+                        del_syms_stmt.execute(params![id])?;
+                    }
                     del_imps_stmt.execute(params![id])?;
                     del_file_calls_stmt.execute(params![id])?;
                     del_call_names_stmt.execute(params![id])?;
@@ -1260,6 +1281,8 @@ impl GraphStore {
                     tx.last_insert_rowid()
                 };
 
+                save_inputs.execute(params![file_id, &prep.fingerprints.0[..]])?;
+                let mut previous = old_symbols.into_iter();
                 file_fts_stmt.execute(params![
                     file_id,
                     prep.path_tokens.as_ref(),
@@ -1281,6 +1304,9 @@ impl GraphStore {
                         if s.is_test { 1 } else { 0 }
                     ])?;
                     let sym_id = tx.last_insert_rowid();
+                    if let Some(old) = previous.next() {
+                        interface::remap(&tx, old, sym_id)?;
+                    }
                     if !crate::model::is_nested_sig(&s.signature) {
                         fts_stmt.execute(params![
                             sym_id,
@@ -1431,6 +1457,7 @@ impl GraphStore {
             let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
             let tx = fk_guard.conn.transaction()?;
             {
+                let mut save_inputs = interface::writer(&tx)?;
                 let mut ins_file_stmt = tx.prepare(
                     "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
@@ -1495,6 +1522,7 @@ impl GraphStore {
                     ])?;
                     let file_id = tx.last_insert_rowid();
 
+                    save_inputs.execute(params![file_id, &prep.fingerprints.0[..]])?;
                     let mut fts_syms = Vec::with_capacity(pf.symbols.len());
                     for (s, (name_tokens, sig_tokens, body_tokens)) in
                         pf.symbols.iter().zip(prep.sym_tokens.iter())
@@ -1811,39 +1839,9 @@ impl GraphStore {
                 headings.push((file_id, id, start_line, name.clone(), doc));
             }
 
-            let mut flags = 0u16;
-            if sig.starts_with("@type_checking ") {
-                flags |= SYM_FLAG_TYPE_CHECKING;
-            }
-            if sig.starts_with("@property ") {
-                flags |= SYM_FLAG_PROPERTY;
-            }
-            if sig.starts_with("@setter ") {
-                flags |= SYM_FLAG_SETTER;
-            }
-            if sig.starts_with("@nested ") {
-                flags |= SYM_FLAG_NESTED_LOCAL;
-            } else if sig.starts_with("@escaping ") {
-                flags |= SYM_FLAG_NESTED_LOCAL | SYM_FLAG_ESCAPING;
-            }
-            if kind != SymbolKind::Method && sig.contains("export default") {
-                flags |= SYM_FLAG_EXPORT_DEFAULT;
-            }
-            if sig.trim_start().starts_with("pub(") {
-                flags |= SYM_FLAG_PUB_VIS;
-            }
-            if sig.starts_with("declare ") {
-                flags |= SYM_FLAG_AMBIENT;
-            }
-            if matches!(kind, SymbolKind::Function | SymbolKind::Method) {
-                if crate::resolver::rust_sig_has_self_param(&sig) {
-                    flags |= SYM_FLAG_RUST_SELF_PARAM;
-                }
-                if (flags & SYM_FLAG_NESTED_LOCAL) == 0 {
-                    if let Some(rty) = crate::resolver::extract_signature_return_type(&sig) {
-                        fn_returns.push((file_id, name.clone(), qualified_name.clone(), rty));
-                    }
-                }
+            let (flags, return_type) = interface::signature_inputs(kind, &sig);
+            if let Some(rty) = return_type {
+                fn_returns.push((file_id, name.clone(), qualified_name.clone(), rty));
             }
 
             syms.push(ResolverSymbol {

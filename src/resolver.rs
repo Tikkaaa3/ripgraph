@@ -2664,39 +2664,11 @@ fn resolve_and_store_edges_impl(
             let Some(f) = file_by_id.get(fid) else {
                 continue;
             };
-            if !f.is_test
-                || !matches!(
-                    f.language,
-                    Language::TypeScript | Language::Tsx | Language::JavaScript
-                )
-            {
-                continue;
-            }
-            let mut fns: Vec<&ResolverSymbol> = list
-                .iter()
-                .copied()
-                .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
-                .collect();
-            fns.sort_by(|a, b| {
-                a.start_line
-                    .cmp(&b.start_line)
-                    .then(b.end_line.cmp(&a.end_line))
-                    .then(a.qualified_name.cmp(&b.qualified_name))
-            });
-            let mut open: Vec<&ResolverSymbol> = Vec::new();
-            for s in fns {
-                while open.last().is_some_and(|o| o.end_line < s.start_line) {
-                    open.pop();
-                }
-                if s.kind == SymbolKind::Function
-                    && open
-                        .last()
-                        .is_some_and(|o| o.start_line < s.start_line && s.end_line <= o.end_line)
-                {
-                    out.insert(s.id);
-                }
-                open.push(s);
-            }
+            out.extend(crate::store::interface::nested_test_functions(
+                f.language, f.is_test, list.iter().map(|s| {
+                    (s.id, s.kind, s.start_line, s.end_line, s.qualified_name.as_str())
+                }),
+            ));
         }
         out
     };
