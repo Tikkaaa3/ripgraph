@@ -1,4 +1,4 @@
-"""Replay first-parent commits through sync and a new database at the same HEAD."""
+"""Replay first-parent commits through sync or incremental index and a new database at the same HEAD."""
 import argparse
 from collections import Counter
 from contextlib import closing
@@ -32,7 +32,7 @@ def graph(repo):
             occurrences[key] += 1
             identities[sid] = identity
             symbols[identity] = (name, sig, export, test, start, end, doc)
-            # Conservative proxy for S0 until the resolver exposes its actual interface.
+            # Keep the original independent projection for validating stored rows.
             interfaces[path].append((name, qname, kind, sig, export, test))
         for table, columns in (
             ("imports", "raw_module,imported_name,alias"),
@@ -51,16 +51,26 @@ def graph(repo):
                 "SELECT src_file_id,dst_file_id,src_symbol_id,dst_symbol_id,kind,weight,line,detail FROM edges"
             )
         )
-        return dict(files=files, symbols=symbols, interfaces=interfaces, edges=edges)
+        hashes = {}
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='resolver_inputs'").fetchone():
+            hashes = {paths[fid]: digest.hex() for fid, digest in db.execute(
+                "SELECT file_id, hashes FROM resolver_inputs")}
+            if hashes.keys() != files.keys() or any(len(h) != 128 for h in hashes.values()):
+                raise ValueError("Missing or incomplete resolver fingerprints")
+        return dict(files=files, symbols=symbols, interfaces=interfaces, hashes=hashes, edges=edges)
 
 
 def compare(before, synced, fresh):
     edited = {p for p in before["files"].keys() & fresh["files"].keys()
               if before["files"][p][0] != fresh["files"][p][0]}
-    preserved = sum(before["interfaces"][p] == fresh["interfaces"][p] for p in edited)
+    if before.get("hashes") and fresh.get("hashes"):
+        # The first 32 bytes describe the cross-file interface.
+        preserved = sum(before["hashes"][p][:64] == fresh["hashes"][p][:64] for p in edited)
+    else:
+        preserved = sum(before["interfaces"][p] == fresh["interfaces"][p] for p in edited)
     diff = {}
-    for table in ("files", "symbols", "interfaces"):
-        a, b = synced[table], fresh[table]
+    for table in ("files", "symbols", "interfaces", "hashes"):
+        a, b = synced.get(table, {}), fresh.get(table, {})
         changed = [key for key in a.keys() | b.keys() if a.get(key) != b.get(key)]
         if changed:
             diff[table] = dict(count=len(changed), sample=sorted(changed)[:3])
@@ -74,8 +84,9 @@ def compare(before, synced, fresh):
                 unchanged_edges=(before["edges"] & synced["edges"]).total())
 
 
-def step(runner, repo, name, before, paths=()):
-    runner.run(repo, ["sync", "--json", *paths], name + "/sync")
+def step(runner, repo, name, before, paths=(), incremental_index=False):
+    args = ["index", "--commits", "300", "--json"] if incremental_index else ["sync", "--json", *paths]
+    runner.run(repo, args, name + "/" + args[0])
     synced = graph(repo)
     # Keep the incremental DB across commits, including its FTS sidecar.
     with tempfile.TemporaryDirectory(dir=repo.parent) as tmp:
@@ -116,7 +127,7 @@ def cases():
                            "middle.py": "from parent import Other\nclass Middle(Other): pass\n"}
 
 
-def fixtures(runner):
+def fixtures(runner, incremental_index=False):
     # A missing baseline edge would let a broken fixture pass vacuously.
     expected = {"doc": ("doc_mentions", 2), "route": ("route_link", 132),
                 "imported": ("calls", 1), "ancestor": ("calls", 1)}
@@ -136,10 +147,10 @@ def fixtures(runner):
                 raise ValueError(f"{name}: expected {count} initial {kind} edges, found {actual}")
             for path, text in changes.items():
                 (repo / path).write_text(text, encoding="utf-8")
-            yield step(runner, repo, name, before, changes)[1]
+            yield step(runner, repo, name, before, changes, incremental_index)[1]
 
 
-def commits(runner, source, count):
+def commits(runner, source, count, incremental_index=False):
     with checkout(source) as repo:
         revisions = git(repo, "rev-list", "--first-parent", f"-{count + 1}", "HEAD").splitlines()
         if len(revisions) <= count:
@@ -149,7 +160,7 @@ def commits(runner, source, count):
         before = graph(repo)
         for rev in reversed(revisions):
             git(repo, "checkout", "-q", "--detach", rev)
-            before, result = step(runner, repo, rev, before)
+            before, result = step(runner, repo, rev, before, incremental_index=incremental_index)
             yield result
 
 
@@ -159,13 +170,15 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--repo", type=Path, help="Omit to run only the four synthetic cases")
     parser.add_argument("--count", type=int, default=200)
+    parser.add_argument("--incremental-index", action="store_true",
+                        help="Exercise non-forced index instead of sync on each revision")
     args = parser.parse_args()
     if args.count < 1:
         parser.error("--count must be positive")
     args.out.mkdir(parents=True)
     runner = Runner(args.exe, args.out)
-    results = list(fixtures(runner))
-    history = list(commits(runner, args.repo, args.count)) if args.repo else []
+    results = list(fixtures(runner, args.incremental_index))
+    history = list(commits(runner, args.repo, args.count, args.incremental_index)) if args.repo else []
     totals = {k: sum(row[k] for row in history)
               for k in ("edited", "preserved", "previous_edges", "unchanged_edges")}
     totals.update(commits=len(history), mismatches=sum(bool(row["diff"]) for row in history),

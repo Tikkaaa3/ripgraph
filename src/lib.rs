@@ -115,6 +115,18 @@ impl StageTimer {
         self.enabled
     }
 
+    // Preserve stage coverage on the no-work path. The elapsed time for
+    // comparing inputs stays in the surrounding measured stages.
+    fn skip_resolution(&self, index: bool) {
+        if !self.enabled { return; }
+        let total = self.t0.elapsed().as_millis();
+        for name in [if index { "edge_indexes" } else { "edge_delete" },
+            "resolver_load","resolver_order","resolver_configs","resolver_maps",
+            "layer1a","layer1","layer1b","layer2","layer3","edge_commit"] {
+            eprintln!("[ripgraph timings] stage={name} ms=0 total_ms={total} skipped=1");
+        }
+    }
+
     pub fn mark(&mut self, name: &str, extra: &[(&str, u128)]) {
         if !self.enabled {
             return;
@@ -644,6 +656,7 @@ fn store_cochanges(store: &mut GraphStore, pairs: &[(String, String, f64)]) -> R
     let edges = resolver::build_cochange_edges(store, pairs)?;
     store.replace_cochange_edges(&edges)?;
     store.set_meta("cochange_pairs", &pairs.len().to_string())?;
+    store.set_meta("cochange_limit", "")?;
     Ok(pairs.len())
 }
 
@@ -713,11 +726,11 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
 
     let (repo_files, repo_configs, repo_dirs) = git::list_repo_files_configs_and_dirs(repo_root)?;
     let cfg_scan = resolver::seed_config_scan(repo_root, repo_configs);
-    let files_removed = if force {
-        0
+    let removed_paths: Vec<_> = if existing.is_empty() {
+        Vec::new()
     } else {
-        let keep_paths: HashSet<String> = repo_files.iter().map(|(_, rel)| rel.clone()).collect();
-        store.remove_missing_files(&keep_paths)?
+        let keep: HashSet<_> = repo_files.iter().map(|(_, rel)| rel.as_str()).collect();
+        existing.keys().filter(|rel| !keep.contains(rel.as_str())).cloned().collect()
     };
 
     // Keep SQLite writes on the owning thread. Indexed parallel collection
@@ -766,41 +779,60 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         store.drop_ingest_indexes()?;
     }
 
-    let precompute_cochanges = force || !to_parse.is_empty() || files_removed > 0;
-    let bulk_res: Result<(usize, usize)> = (|| {
-        let (files_parsed, precomputed_cochanges) = if !to_parse.is_empty() {
+    let config_changed =
+        store.get_meta("config_fingerprint")?.as_deref() != Some(&cfg_scan.fingerprint);
+    let small = !is_bulk_empty && !config_changed && to_parse.len() + removed_paths.len() <= 100;
+    let parse = |(abs, rel, preloaded): (PathBuf, String, Option<(Vec<u8>, i64, i64)>)| {
+        let parsed = match preloaded {
+            Some((bytes, mtime, mtime_ns)) => {
+                parser::parse_file_with_bytes(repo_root, &abs, &rel, bytes, mtime, mtime_ns)
+            }
+            None => parser::parse_file(repo_root, &abs, &rel),
+        };
+        if let Ok(Some(pf)) = parsed {
+            Some(store::prepare_parsed_file(pf))
+        } else {
+            let (m, size) = if parsed.is_ok() {
+                path_mtime_ns_and_size(&abs).unwrap_or_default()
+            } else {
+                (0, 0) // Retry transient read errors on the next walk.
+            };
+            skipped.lock().unwrap().push((rel, m, size));
+            None
+        }
+    };
+    let bulk_res: Result<(usize, usize, usize)> = (|| {
+        // Only a bounded batch is materialized. Large indexes keep the streaming writer.
+        let batch: Vec<_> = if small {
+            std::mem::take(&mut to_parse).into_par_iter().filter_map(parse).collect()
+        } else {
+            Vec::new()
+        };
+        let changes = if small {
+            store::ChangeSet::capture(&store, &batch, &removed_paths)?
+        } else {
+            None
+        };
+        let files_removed = if removed_paths.is_empty() {
+            0
+        } else {
+            let keep = repo_files.iter().map(|(_, rel)| rel.clone()).collect();
+            store.remove_missing_files(&keep)?
+        };
+        let (files_parsed, precomputed_cochanges) = if !batch.is_empty() {
+            (store.write_changes(&batch, &mut timer)?, None)
+        } else if !to_parse.is_empty() {
             let chan_cap = std::cmp::max(32, 2 * rayon::current_num_threads());
             let (tx, rx) = std::sync::mpsc::sync_channel::<store::PreparedParsedFile>(chan_cap);
             std::thread::scope(|s| -> Result<(usize, Option<Vec<(String, String, f64)>>)> {
-                let cochange_handle = if precompute_cochanges {
-                    Some(s.spawn(move || git::extract_git_cochanges(repo_root, max_commits)))
-                } else {
-                    None
-                };
-                let skipped = &skipped;
+                let cochange_handle = s.spawn(move || git::extract_git_cochanges(repo_root, max_commits));
                 s.spawn(move || {
-                    to_parse.into_par_iter().for_each_with(tx, |tx, (abs, rel, preloaded)| {
-                        let parsed = match preloaded {
-                            Some((bytes, mtime, mtime_ns)) => {
-                                parser::parse_file_with_bytes(repo_root, &abs, &rel, bytes, mtime, mtime_ns)
-                            }
-                            None => parser::parse_file(repo_root, &abs, &rel),
-                        };
-                        if let Ok(Some(pf)) = parsed {
-                            let prep = store::prepare_parsed_file(pf);
-                            let _ = tx.send(prep);
-                        } else {
-                            let (m, size) = if parsed.is_ok() {
-                                path_mtime_ns_and_size(&abs).unwrap_or_default()
-                            } else {
-                                (0, 0) // Retry transient read errors on the next walk.
-                            };
-                            skipped.lock().unwrap().push((rel, m, size));
-                        }
+                    to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
+                        let _ = tx.send(prep);
                     });
                 });
                 let parsed_n = store.upsert_prepared_stream(is_bulk_empty, rx.iter(), &mut timer)?;
-                let cochanges = cochange_handle.and_then(|h| h.join().ok());
+                let cochanges = cochange_handle.join().ok();
                 Ok((parsed_n, cochanges))
             })?
         } else {
@@ -812,15 +844,25 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         }
 
         let cfg_fp = &cfg_scan.fingerprint;
-        let config_changed =
-            store.get_meta("config_fingerprint")?.as_deref() != Some(cfg_fp.as_str());
-        let need_edges = force
-            || files_parsed > 0
-            || files_removed > 0
-            || config_changed
-            || !store.has_edges()?;
+        let need_edges = force || files_parsed > 0 || files_removed > 0
+            || config_changed || !store.has_edges()?;
+        let mut scoped = false;
+        if let Some(changes) = changes {
+            let membership = changes.membership_changed();
+            if let Some(targets) = changes.targets(&store, &batch, None)? {
+                if targets.is_empty() {
+                    timer.skip_resolution(true);
+                } else {
+                    resolver::resolve_and_store_scoped_edges(
+                        repo_root, &mut store, &targets, membership,
+                        Some(std::sync::Arc::clone(&cfg_scan)), &mut timer,
+                    )?;
+                }
+                scoped = true;
+            }
+        }
         let mut cochange_count = 0usize;
-        if need_edges {
+        if need_edges && !scoped {
             let cochanges = precomputed_cochanges
                 .unwrap_or_else(|| git::extract_git_cochanges(repo_root, max_commits));
             cochange_count = cochanges.len();
@@ -833,17 +875,23 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             )?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
             store.set_meta("config_fingerprint", cfg_fp)?;
-        } else if git::git_head(repo_root) != store.get_meta("git_head")? {
+        } else if git::git_head(repo_root) != store.get_meta("git_head")?
+            || (scoped && (files_removed > 0 || batch.iter().any(|f| !existing.contains_key(&f.parsed.rel_path))
+                || store.get_meta("cochange_limit")?.as_deref() != Some(&max_commits.to_string())))
+        {
             cochange_count = refresh_cochanges(repo_root, &mut store, max_commits)?;
         } else if let Some(v) = store.get_meta("cochange_pairs")? {
             cochange_count = v.parse().unwrap_or(0);
         }
-        Ok((files_parsed, cochange_count))
+        if need_edges {
+            store.set_meta("cochange_limit", &max_commits.to_string())?;
+        }
+        Ok((files_parsed, files_removed, cochange_count))
     })();
     if defer_indexes {
         let _ = store.set_bulk_mode(false);
     }
-    let (files_parsed, cochange_count) = bulk_res?;
+    let (files_parsed, files_removed, cochange_count) = bulk_res?;
 
     if let Some(head) = git::git_head(repo_root) {
         let _ = store.set_meta("git_head", &head);
@@ -1128,24 +1176,8 @@ fn sync_files_with_timer(
     let mut store = GraphStore::open(repo_root)?;
     let existing = store.existing_file_hashes()?;
 
-    let is_barrel_rel = |rel: &str| -> bool {
-        rel == "__init__.py"
-            || rel.ends_with("/__init__.py")
-            || rel.ends_with("/index.ts")
-            || rel.ends_with("/index.tsx")
-            || rel.ends_with("/index.js")
-            || rel.ends_with("/index.jsx")
-            || rel.ends_with("/mod.rs")
-            || rel.ends_with("/lib.rs")
-            || rel == "src/lib.rs"
-    };
-
     let mut parsed_vec = Vec::new();
-    let mut deleted_rels: Vec<(i64, String)> = Vec::new();
-    let mut existing_touched_fids: Vec<i64> = Vec::new();
-    let mut existing_barrel_fids: Vec<i64> = Vec::new();
-    let mut new_file_stems: Vec<String> = Vec::new();
-    let mut touched_go_dirs: HashSet<String> = HashSet::new();
+    let mut deleted_rels = Vec::new();
     let mut any_path_is_cfg = false;
 
     // Case-only renames (`a.ts` -> `A.ts`) on case-insensitive filesystems: the old path still
@@ -1178,66 +1210,31 @@ fn sync_files_with_timer(
         if git::is_config_file_path(&rel) {
             any_path_is_cfg = true;
         }
-        if rel.ends_with(".go") {
-            let d = rel.rsplit_once('/').map(|(x, _)| x).unwrap_or("");
-            touched_go_dirs.insert(d.to_string());
-        }
-
         if missing {
-            if let Some(&(old_id, _, _)) = existing.get(&rel) {
-                deleted_rels.push((old_id, rel.clone()));
-                existing_touched_fids.push(old_id);
-                if is_barrel_rel(&rel) {
-                    existing_barrel_fids.push(old_id);
+            if existing.contains_key(&rel) {
+                deleted_rels.push(rel);
+            }
+        } else if let Some(pf) = parsed {
+            if let Some((_, hash, _)) = existing.get(&rel) {
+                if hash == &pf.hash {
+                    store.refresh_unchanged_stat(&rel, hash, pf.mtime_ns, pf.file_size)?;
+                    continue;
                 }
             }
-            continue;
-        }
-
-        if let Some(pf) = parsed {
-            match existing.get(&rel) {
-                Some(&(old_id, ref old_hash, _)) => {
-                    if *old_hash != pf.hash {
-                        existing_touched_fids.push(old_id);
-                        if is_barrel_rel(&rel) {
-                            existing_barrel_fids.push(old_id);
-                        }
-                        parsed_vec.push(pf);
-                    } else {
-                        store.refresh_unchanged_stat(&rel, old_hash, pf.mtime_ns, pf.file_size)?;
-                    }
-                }
-                None => {
-                    if let Some(stem) = Path::new(&rel).file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() {
-                            new_file_stems.push(stem.to_string());
-                        }
-                    }
-                    parsed_vec.push(pf);
-                }
-            }
+            parsed_vec.push(pf);
         }
     }
 
     let files_parsed = parsed_vec.len();
-    let total_changed = files_parsed + deleted_rels.len();
-    let can_try_scoped = !existing.is_empty()
-        && total_changed > 0
-        && total_changed <= 100
-        && !any_path_is_cfg
-        && store.has_edges()?;
-
-    // Snapshot dependencies before replacing symbols cascades to incoming edges.
-    let (old_inputs, old_importers) = if can_try_scoped && !existing_touched_fids.is_empty() {
-        let mut importers = store.file_ids_pointing_to(&existing_touched_fids, &existing_barrel_fids)?;
-        importers.extend(store.inherited_callers(&existing_touched_fids)?);
-        (store.sync_inputs(&existing_touched_fids)?, importers)
+    let prepared: Vec<_> = parsed_vec.into_iter().map(store::prepare_parsed_file).collect();
+    let changes = if !any_path_is_cfg && !existing.is_empty() {
+        store::ChangeSet::capture(&store, &prepared, &deleted_rels)?
     } else {
-        (Default::default(), Vec::new())
+        None
     };
 
     let removed = if !deleted_rels.is_empty() {
-        let del_set: HashSet<&str> = deleted_rels.iter().map(|(_, r)| r.as_str()).collect();
+        let del_set: HashSet<&str> = deleted_rels.iter().map(String::as_str).collect();
         let keep: HashSet<String> = existing
             .keys()
             .filter(|k| !del_set.contains(k.as_str()))
@@ -1248,8 +1245,8 @@ fn sync_files_with_timer(
         0
     };
 
-    if !parsed_vec.is_empty() {
-        store.upsert_parsed_files(&parsed_vec)?;
+    if !prepared.is_empty() {
+        store.upsert_prepared_files(&prepared)?;
     }
     timer.mark("parse_upsert", &[("parsed", files_parsed as u128), ("removed", removed as u128)]);
 
@@ -1303,43 +1300,12 @@ fn sync_files_with_timer(
 
     if files_parsed > 0 || removed > 0 || config_changed {
         let mut did_scoped = false;
-        if can_try_scoped && !config_changed {
-            let deleted_fid_set: HashSet<i64> =
-                deleted_rels.iter().map(|(id, _)| *id).collect();
-            let parsed_paths: Vec<&str> =
-                parsed_vec.iter().map(|pf| pf.rel_path.as_str()).collect();
-            let new_fids = store.file_ids_for_paths(&parsed_paths)?;
-            let new_inputs = store.sync_inputs(&new_fids)?;
-            let mut affected_set: HashSet<i64> = HashSet::new();
-            affected_set.extend(new_fids.iter().copied());
-            affected_set.extend(old_importers.iter().copied());
-            let delta_names = store.extend_sync_scope(&old_inputs, &new_inputs, &mut affected_set)?;
-            if !new_file_stems.is_empty() {
-                for fid in store.file_ids_with_imports_matching_stems(&new_file_stems)? {
-                    affected_set.insert(fid);
+        if let Some(changes) = changes.filter(|_| !config_changed) {
+            let files_added_or_deleted = changes.membership_changed();
+            if let Some(affected_vec) = changes.targets(&store, &prepared, Some(timer))? {
+                if affected_vec.is_empty() {
+                    timer.skip_resolution(false);
                 }
-            }
-            if !touched_go_dirs.is_empty() {
-                for fid in store.go_file_ids_in_dirs(&touched_go_dirs)? {
-                    affected_set.insert(fid);
-                }
-            }
-            affected_set.retain(|fid| !deleted_fid_set.contains(fid));
-            let will_scope = !affected_set.is_empty() && affected_set.len() <= 1500;
-            timer.mark(
-                "affected_set",
-                &[
-                    ("scoped", if will_scope { 1 } else { 0 }),
-                    ("affected_files", affected_set.len() as u128),
-                    ("changed_files", new_fids.len() as u128),
-                    ("delta_names", delta_names as u128),
-                ],
-            );
-
-            if will_scope {
-                let mut affected_vec: Vec<i64> = affected_set.into_iter().collect();
-                affected_vec.sort_unstable();
-                let files_added_or_deleted = !new_file_stems.is_empty() || !deleted_rels.is_empty();
                 let pairs = std::thread::scope(|scope| -> Result<_> {
                     let log = (!head_unchanged).then(|| {
                         scope.spawn(|| git::extract_git_cochanges(repo_root, 300))
@@ -1377,6 +1343,7 @@ fn sync_files_with_timer(
                 )
             })?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
+            store.set_meta("cochange_limit", "300")?;
             if let Some(ref fp) = fresh_cfg_fp {
                 store.set_meta("config_fingerprint", fp)?;
             }
@@ -1396,14 +1363,14 @@ fn sync_files_with_timer(
     if let Some((dirty, _)) = dirty_status {
         save_dirty_tree_state(&store, repo_root, &dirty);
     } else if stat_cache_verified {
-        let mut touched_rels: Vec<String> = parsed_vec.iter().map(|p| p.rel_path.clone()).collect();
-        touched_rels.extend(deleted_rels.iter().map(|(_, r)| r.clone()));
+        let mut touched_rels: Vec<String> = prepared.iter().map(|p| p.parsed.rel_path.clone()).collect();
+        touched_rels.extend(deleted_rels.iter().cloned());
         if !touched_rels.is_empty() {
             append_prev_dirty_files(&store, &touched_rels);
         }
     }
-    let mut dir_refresh_rels: Vec<String> = parsed_vec.iter().map(|p| p.rel_path.clone()).collect();
-    dir_refresh_rels.extend(deleted_rels.iter().map(|(_, r)| r.clone()));
+    let mut dir_refresh_rels: Vec<String> = prepared.iter().map(|p| p.parsed.rel_path.clone()).collect();
+    dir_refresh_rels.extend(deleted_rels.iter().cloned());
     if !dir_refresh_rels.is_empty() {
         refresh_dir_stats_for_paths(&mut store, repo_root, &dir_refresh_rels);
     }

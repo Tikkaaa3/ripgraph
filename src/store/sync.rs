@@ -214,3 +214,157 @@ impl GraphStore {
         Ok(ids)
     }
 }
+
+// Capture dependencies before replacing symbols or deleting files. Sync and
+// incremental index use the same rules, including the expansion limits.
+pub(crate) struct ChangeSet {
+    before: SyncInputs,
+    importers: HashSet<i64>,
+    matching: HashMap<i64, bool>,
+    deleted: HashSet<i64>,
+    stems: Vec<String>,
+    go_dirs: HashSet<String>,
+    added: bool,
+}
+
+impl ChangeSet {
+    pub(crate) fn capture(
+        store: &GraphStore,
+        files: &[super::PreparedParsedFile],
+        removed: &[String],
+    ) -> Result<Option<Self>> {
+        if !(1..=100).contains(&(files.len() + removed.len())) || !store.has_edges()? {
+            return Ok(None);
+        }
+        let matching = store.matching_inputs(files)?;
+        let mut changed = Vec::new();
+        let mut barrels = Vec::new();
+        let mut deleted = HashSet::new();
+        let mut stems = Vec::new();
+        let mut go_dirs = HashSet::new();
+        let mut added = false;
+        let mut find = store
+            .conn
+            .prepare_cached("SELECT id FROM files WHERE path=?1")?;
+        use rusqlite::OptionalExtension;
+        for (rel, removing) in files
+            .iter()
+            .map(|f| (&f.parsed.rel_path, false))
+            .chain(removed.iter().map(|p| (p, true)))
+        {
+            if let Some(id) = find
+                .query_row([rel], |row| row.get::<_, i64>(0))
+                .optional()?
+            {
+                if removing {
+                    deleted.insert(id);
+                } else if matching.contains_key(&id) {
+                    continue;
+                }
+                changed.push(id);
+                if matches!(
+                    rel.rsplit('/').next(),
+                    Some(
+                        "__init__.py"
+                            | "index.ts"
+                            | "index.tsx"
+                            | "index.js"
+                            | "index.jsx"
+                            | "mod.rs"
+                            | "lib.rs"
+                    )
+                ) {
+                    barrels.push(id);
+                }
+            } else if !removing {
+                added = true;
+                if let Some(stem) = std::path::Path::new(rel)
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                {
+                    if !stem.is_empty() {
+                        stems.push(stem.to_owned());
+                    }
+                }
+            }
+            if rel.ends_with(".go") {
+                go_dirs.insert(rel.rsplit_once('/').map_or("", |p| p.0).to_owned());
+            }
+        }
+        let mut importers: HashSet<_> = store
+            .file_ids_pointing_to(&changed, &barrels)?
+            .into_iter()
+            .collect();
+        importers.extend(store.inherited_callers(&changed)?);
+        Ok(Some(Self {
+            before: store.sync_inputs(&changed)?,
+            importers,
+            matching,
+            deleted,
+            stems,
+            go_dirs,
+            added,
+        }))
+    }
+
+    pub(crate) fn membership_changed(&self) -> bool {
+        self.added || !self.deleted.is_empty()
+    }
+
+    // None means full resolution. An empty scope is safe only when every
+    // edited file also preserves the inputs for its own outgoing edges.
+    pub(crate) fn targets(
+        self,
+        store: &GraphStore,
+        files: &[super::PreparedParsedFile],
+        timer: Option<&mut crate::StageTimer>,
+    ) -> Result<Option<Vec<i64>>> {
+        let paths: Vec<_> = files.iter().map(|f| f.parsed.rel_path.as_str()).collect();
+        let ids = store.file_ids_for_paths(&paths)?;
+        if ids.len() != files.len() {
+            return Ok(None);
+        }
+        let unchanged =
+            !self.membership_changed() && ids.iter().all(|id| self.matching.get(id) == Some(&true));
+        let changed: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.matching.contains_key(id))
+            .collect();
+        let mut affected = self.importers;
+        if !unchanged {
+            affected.extend(ids.iter().copied());
+        }
+        let delta_names = if changed.is_empty() && self.deleted.is_empty() {
+            0
+        } else {
+            store.extend_sync_scope(&self.before, &store.sync_inputs(&changed)?, &mut affected)?
+        };
+        if !self.stems.is_empty() {
+            affected.extend(store.file_ids_with_imports_matching_stems(&self.stems)?);
+        }
+        if !self.go_dirs.is_empty() {
+            affected.extend(store.go_file_ids_in_dirs(&self.go_dirs)?);
+        }
+        affected.retain(|fid| !self.deleted.contains(fid));
+        let scoped = unchanged || (1..=1500).contains(&affected.len());
+        if let Some(timer) = timer {
+            timer.mark(
+                "affected_set",
+                &[
+                    ("scoped", scoped as u128),
+                    ("affected_files", affected.len() as u128),
+                    ("changed_files", ids.len() as u128),
+                    ("delta_names", delta_names as u128),
+                    ("matching_interfaces", self.matching.len() as u128),
+                ],
+            );
+        }
+        if !scoped {
+            return Ok(None);
+        }
+        let mut targets: Vec<_> = affected.into_iter().collect();
+        targets.sort_unstable();
+        Ok(Some(targets))
+    }
+}

@@ -54,8 +54,14 @@ does not round scores or sort away tied results.
 
 ```powershell
 python benchmarks/perf/replay.py $base bench/perf/replay --repo ../tokio --count 200
+python benchmarks/perf/replay.py $new bench/perf/replay-index --repo ../tokio --count 200 --incremental-index
 python benchmarks/perf/replay.py $new bench/perf/cases
 ```
+
+The `--incremental-index` run compares non-forced indexing against a fresh build.
+For binaries with stored resolver fingerprints, both runs compare the full fingerprints
+and count preserved interfaces using their first 32 bytes. Older binaries use the
+original conservative estimate. The independent graph comparison remains active.
 
 Every run exercises the documentation and route thresholds, ambiguous
 imported bases and transitive inheritance. With a repo it also walks
