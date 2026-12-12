@@ -1,0 +1,2 @@
+# Git patch syntax requires LF even on Windows checkouts.
+benchmarks/perf/probes.patch text eol=lf

@@ -317,35 +317,55 @@ pub fn resolve_git_common_dir(repo_root: &Path) -> Option<PathBuf> {
     Some(git_dir)
 }
 
-/// Return current git HEAD commit hash without spawning `git` on the common `.git/HEAD` path (<0.2ms),
-/// supporting git worktrees and falling back to `git rev-parse HEAD` for packed-refs edge cases.
-pub fn git_head(repo_root: &Path) -> Option<String> {
-    let dot_git = repo_root.join(".git");
-    if !dot_git.exists() {
+fn valid_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn packed_head(common: &Path, name: &str) -> Option<String> {
+    // Reftable uses a sentinel HEAD. Let Git interpret the repository format.
+    if name == "refs/heads/.invalid" || common.join("reftable").is_dir() {
         return None;
     }
-    // Fast native read of `<git_dir>/HEAD` -> `<git_dir or common_dir>/refs/...`
-    if let Some(git_dir) = resolve_git_dir(repo_root) {
-        if let Ok(head_raw) = std::fs::read_to_string(git_dir.join("HEAD")) {
-            let head = head_raw.trim();
-            if let Some(ref_rel) = head.strip_prefix("ref: ") {
-                let ref_rel = ref_rel.trim();
-                let candidates = [
-                    git_dir.join(ref_rel),
-                    resolve_git_common_dir(repo_root)
-                        .unwrap_or_else(|| git_dir.clone())
-                        .join(ref_rel),
-                ];
-                for ref_path in candidates {
-                    if let Ok(sha_raw) = std::fs::read_to_string(ref_path) {
-                        let sha = sha_raw.trim();
-                        if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Some(sha.to_string());
+    let refs = std::fs::read(common.join("packed-refs")).ok()?;
+    for line in refs.split(|&b| b == b'\n') {
+        let Some(space) = line.iter().position(|&b| b == b' ') else { continue };
+        let reference = &line[space + 1..];
+        if reference.strip_suffix(b"\r").unwrap_or(reference) == name.as_bytes() {
+            let oid = std::str::from_utf8(&line[..space]).ok()?;
+            return valid_oid(oid).then(|| oid.to_owned());
+        }
+    }
+    None
+}
+
+/// Read detached, loose and packed HEADs. Worktrees share their common refs.
+pub fn git_head(repo_root: &Path) -> Option<String> {
+    if !repo_root.join(".git").exists() {
+        return None;
+    }
+    if let Some(dir) = resolve_git_dir(repo_root) {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("HEAD")) {
+            let head = raw.trim();
+            if let Some(name) = head.strip_prefix("ref: ") {
+                let common = resolve_git_common_dir(repo_root).unwrap_or_else(|| dir.clone());
+                let loose = std::fs::read_to_string(dir.join(name)).or_else(|e| {
+                    if dir != common && e.kind() == std::io::ErrorKind::NotFound {
+                        std::fs::read_to_string(common.join(name))
+                    } else {
+                        Err(e)
+                    }
+                });
+                match loose {
+                    Ok(oid) if valid_oid(oid.trim()) => return Some(oid.trim().to_owned()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if let Some(oid) = packed_head(&common, name) {
+                            return Some(oid);
                         }
                     }
+                    _ => {}
                 }
-            } else if head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(head.to_string());
+            } else if valid_oid(head) {
+                return Some(head.to_owned());
             }
         }
     }

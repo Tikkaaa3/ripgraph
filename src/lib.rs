@@ -280,6 +280,32 @@ fn save_config_file_stats(store: &GraphStore, cfg_files: &[(PathBuf, String)]) {
     }
 }
 
+// A root entry or a touched config can force the cache to fall back to
+// Git indefinitely. Verify membership and config content before accepting
+// new timestamps: a changed ignore rule can hide an indexed source from Git.
+fn refresh_clean_cache(store: &mut GraphStore, root: &Path) -> Result<()> {
+    let (files, configs, dirs) = git::list_repo_files_configs_and_dirs(root)?;
+    let mut known: HashSet<_> = store.file_stat_cache()?.into_iter().map(|r| r.0).collect();
+    if let Some(inputs) = index_inputs(store, root) {
+        known.extend(inputs.skipped.into_iter().map(|r| r.0));
+    }
+    if files.len() != known.len() || files.iter().any(|(_, rel)| !known.contains(rel)) {
+        return Ok(());
+    }
+    let scan = resolver::seed_config_scan(root, configs);
+    if store.get_meta("config_fingerprint")?.as_deref() != Some(scan.fingerprint.as_str()) {
+        return Ok(());
+    }
+    let hashes: Option<Vec<_>> = dirs.into_par_iter().map(|(rel, _)| {
+        dir_entries_hash(&root.join(&rel)).map(|hash| (rel, hash))
+    }).collect();
+    if let Some(hashes) = hashes {
+        store.replace_dir_stats(&hashes)?;
+        save_config_file_stats(store, &scan.files);
+    }
+    Ok(())
+}
+
 fn refresh_dir_stats_for_paths(store: &mut GraphStore, repo_root: &Path, rel_paths: &[String]) {
     let mut dirs: HashSet<String> = HashSet::new();
     for rel in rel_paths {
@@ -611,7 +637,11 @@ fn repo_display_name(repo_root: &Path) -> String {
 // Even a commit with no indexed files can evict pairs from the history window.
 fn refresh_cochanges(repo_root: &Path, store: &mut GraphStore, limit: usize) -> Result<usize> {
     let pairs = git::extract_git_cochanges(repo_root, limit);
-    let edges = resolver::build_cochange_edges(store, &pairs)?;
+    store_cochanges(store, &pairs)
+}
+
+fn store_cochanges(store: &mut GraphStore, pairs: &[(String, String, f64)]) -> Result<usize> {
+    let edges = resolver::build_cochange_edges(store, pairs)?;
     store.replace_cochange_edges(&edges)?;
     store.set_meta("cochange_pairs", &pairs.len().to_string())?;
     Ok(pairs.len())
@@ -690,36 +720,39 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         store.remove_missing_files(&keep_paths)?
     };
 
-    let to_parse: Vec<(PathBuf, String, Option<(Vec<u8>, i64, i64)>)> = repo_files
-        .iter()
-        .filter_map(|(abs, rel)| {
-            if force {
-                return Some((abs.clone(), rel.clone(), None));
+    // Keep SQLite writes on the owning thread. Indexed parallel collection
+    // preserves walk order even when file reads finish out of order.
+    let mut to_parse = Vec::new();
+    if force {
+        to_parse.extend(repo_files.iter().map(|(abs, rel)| (abs.clone(), rel.clone(), None)));
+    } else {
+        enum Check {
+            Clean,
+            Refresh(i64, i64),
+            Parse(Option<(Vec<u8>, i64, i64)>),
+        }
+        let checks: Vec<_> = repo_files.par_iter().map(|(abs, rel)| {
+            let Some((hash, old_ns, old_size)) = existing.get(rel) else {
+                return Check::Parse(None);
+            };
+            let (ns, size) = path_mtime_ns_and_size(abs).unwrap_or_default();
+            if ns > 0 && ns == *old_ns && size == *old_size {
+                return Check::Clean;
             }
-            match existing.get(rel) {
-                None => Some((abs.clone(), rel.clone(), None)),
-                Some((old_hash, old_ns, old_size)) => {
-                    let (cur_mtime_ns, size) = path_mtime_ns_and_size(abs).unwrap_or_default();
-                    let cur_mtime = cur_mtime_ns / 1_000_000_000;
-                    if cur_mtime_ns > 0 && cur_mtime_ns == *old_ns && size == *old_size {
-                        return None;
-                    }
-                    match fs::read(abs) {
-                        Ok(bytes) => {
-                            let h = blake3::hash(&bytes).to_hex().to_string();
-                            if h != *old_hash {
-                                Some((abs.clone(), rel.clone(), Some((bytes, cur_mtime, cur_mtime_ns))))
-                            } else {
-                                let _ = store.refresh_unchanged_stat(rel, &h, cur_mtime_ns, size);
-                                None
-                            }
-                        }
-                        Err(_) => Some((abs.clone(), rel.clone(), None)),
-                    }
-                }
+            match fs::read(abs) {
+                Ok(bytes) if blake3::hash(&bytes).to_hex().as_str() == hash => Check::Refresh(ns, size),
+                Ok(bytes) => Check::Parse(Some((bytes, ns / 1_000_000_000, ns))),
+                Err(_) => Check::Parse(None),
             }
-        })
-        .collect();
+        }).collect();
+        for ((abs, rel), check) in repo_files.iter().zip(checks) {
+            match check {
+                Check::Clean => {}
+                Check::Refresh(ns, size) => store.refresh_unchanged_stat(rel, &existing[rel].0, ns, size)?,
+                Check::Parse(data) => to_parse.push((abs.clone(), rel.clone(), data)),
+            }
+        }
+    }
     timer.mark("list_files", &[]);
 
     // Stream parsing + FTS tokenization across all CPU cores into ONE bulk SQLite transaction
@@ -1013,6 +1046,7 @@ fn sync_files_with_timer(
                                     };
                                     timer.mark("git_status", &[]);
                                     if unchanged {
+                                        refresh_clean_cache(&mut store, repo_root)?;
                                         let cochange_pairs = store
                                             .get_meta("cochange_pairs")
                                             .ok()
@@ -1118,7 +1152,7 @@ fn sync_files_with_timer(
     // "exists" through the OS, so treat it as deleted and index the on-disk spelling instead.
     let (paths, case_stale_rels) = expand_case_only_renames(repo_root, paths);
 
-    for raw in &paths {
+    let parse = |raw: &String| -> Result<_> {
         let candidate = Path::new(raw);
         let abs = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -1130,6 +1164,17 @@ fn sync_files_with_timer(
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| raw.replace('\\', "/"));
 
+        let missing = case_stale_rels.contains(&rel) || !abs.exists();
+        let parsed = if missing { None } else { parser::parse_file(repo_root, &abs, &rel)? };
+        Ok((rel, missing, parsed))
+    };
+    let results: Vec<_> = if paths.len() > 1 {
+        paths.par_iter().map(parse).collect()
+    } else {
+        paths.iter().map(parse).collect()
+    };
+    for result in results {
+        let (rel, missing, parsed) = result?;
         if git::is_config_file_path(&rel) {
             any_path_is_cfg = true;
         }
@@ -1138,7 +1183,7 @@ fn sync_files_with_timer(
             touched_go_dirs.insert(d.to_string());
         }
 
-        if !abs.exists() || case_stale_rels.contains(&rel) {
+        if missing {
             if let Some(&(old_id, _, _)) = existing.get(&rel) {
                 deleted_rels.push((old_id, rel.clone()));
                 existing_touched_fids.push(old_id);
@@ -1149,7 +1194,7 @@ fn sync_files_with_timer(
             continue;
         }
 
-        if let Some(pf) = parser::parse_file(repo_root, &abs, &rel)? {
+        if let Some(pf) = parsed {
             match existing.get(&rel) {
                 Some(&(old_id, ref old_hash, _)) => {
                     if *old_hash != pf.hash {
@@ -1295,16 +1340,23 @@ fn sync_files_with_timer(
                 let mut affected_vec: Vec<i64> = affected_set.into_iter().collect();
                 affected_vec.sort_unstable();
                 let files_added_or_deleted = !new_file_stems.is_empty() || !deleted_rels.is_empty();
-                resolver::resolve_and_store_scoped_edges(
-                    repo_root,
-                    &mut store,
-                    &affected_vec,
-                    files_added_or_deleted,
-                    sync_cfg_scan.clone(),
-                    timer,
-                )?;
-                if !head_unchanged {
-                    cochange_count = refresh_cochanges(repo_root, &mut store, 300)?;
+                let pairs = std::thread::scope(|scope| -> Result<_> {
+                    let log = (!head_unchanged).then(|| {
+                        scope.spawn(|| git::extract_git_cochanges(repo_root, 300))
+                    });
+                    resolver::resolve_and_store_scoped_edges(
+                        repo_root,
+                        &mut store,
+                        &affected_vec,
+                        files_added_or_deleted,
+                        sync_cfg_scan.clone(),
+                        timer,
+                    )?;
+                    log.map(|h| h.join().map_err(|_| anyhow::anyhow!("Git history worker panicked")))
+                        .transpose()
+                })?;
+                if let Some(pairs) = pairs {
+                    cochange_count = store_cochanges(&mut store, &pairs)?;
                     if let Some(ref h) = cur_head {
                         let _ = store.set_meta("git_head", h);
                     }
@@ -1314,15 +1366,16 @@ fn sync_files_with_timer(
         }
 
         if !did_scoped {
-            let cochanges = git::extract_git_cochanges(repo_root, 300);
-            cochange_count = cochanges.len();
-            resolver::resolve_and_store_all_edges(
-                repo_root,
-                &mut store,
-                &cochanges,
-                sync_cfg_scan.clone(),
-                timer,
-            )?;
+            std::thread::scope(|scope| {
+                let log = scope.spawn(|| git::extract_git_cochanges(repo_root, 300));
+                resolver::resolve_with_history(
+                    repo_root,
+                    &mut store,
+                    resolver::History::Pending(log, &mut cochange_count),
+                    sync_cfg_scan.clone(),
+                    timer,
+                )
+            })?;
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
             if let Some(ref fp) = fresh_cfg_fp {
                 store.set_meta("config_fingerprint", fp)?;
@@ -1447,6 +1500,7 @@ fn ensure_synced_with(
                                 None => dirty.is_empty() && prev_dirty.is_empty(),
                             };
                             if unchanged {
+                                refresh_clean_cache(&mut store, repo_root)?;
                                 return Ok(store);
                             }
                             let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
