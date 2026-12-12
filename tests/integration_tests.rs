@@ -11983,19 +11983,19 @@ fn perf_p1_5_partial_edge_kind_index_and_cached_stats() {
 
     // Verify EXPLAIN QUERY PLAN uses partial index `idx_edges_kind_rare`
     let plan_co = store
-        .explain_query_plan("DELETE FROM edges WHERE kind = 'co_change'")
+        .explain_query_plan("DELETE FROM edges WHERE kind = 1")
         .unwrap();
     assert!(
         plan_co.iter().any(|l| l.contains("idx_edges_kind_rare")),
-        "DELETE WHERE kind = 'co_change' must use idx_edges_kind_rare: {:?}",
+        "DELETE WHERE kind = 1 (co_change) must use idx_edges_kind_rare: {:?}",
         plan_co
     );
     let plan_route = store
-        .explain_query_plan("SELECT id FROM edges WHERE kind = 'route_link'")
+        .explain_query_plan("SELECT id FROM edges WHERE kind = 6")
         .unwrap();
     assert!(
         plan_route.iter().any(|l| l.contains("idx_edges_kind_rare")),
-        "SELECT WHERE kind = 'route_link' must use idx_edges_kind_rare: {:?}",
+        "SELECT WHERE kind = 6 (route_link) must use idx_edges_kind_rare: {:?}",
         plan_route
     );
 
@@ -12562,22 +12562,17 @@ export function f({ newId, a: { deep } }: any, [first]: any[], ...rest: any[]) {
     );
     write_test_file(&tmp, "app/plain.js", "export function g({ onDone }, [x]) { onDone(x); }\n");
     ripgraph::index_repo(tmp.path(), 0, true).unwrap();
-    let conn = rusqlite::Connection::open(tmp.path().join(".ripgraph").join("index.db")).unwrap();
-    let mut stmt = conn
-        .prepare(
-            "SELECT f.path, b.scope_qname, b.var_name, b.type_hint FROM bindings b JOIN files f ON f.id = b.file_id",
-        )
-        .unwrap();
-    let rows: Vec<(String, String, String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let store = ripgraph::store::GraphStore::open(tmp.path()).unwrap();
+    let files = store.all_files().unwrap();
+    let fids: std::collections::HashMap<String, i64> =
+        files.into_iter().map(|f| (f.path, f.id)).collect();
+    let bindings = store.raw_bindings().unwrap();
     let tag = |path: &str, scope: &str, var: &str| -> Option<String> {
-        rows.iter()
-            .filter(|r| r.0 == path && r.1 == scope && r.2 == var)
-            .map(|r| r.3.clone())
-            .last()
+        let fid = *fids.get(path)?;
+        bindings
+            .get(&(fid, scope.to_string()))
+            .and_then(|m| m.get(var))
+            .cloned()
     };
     let u = "app/uses.ts";
     assert_eq!(tag(u, "<module>", "loadConfig").as_deref(), Some("@destr:loadConfig"));

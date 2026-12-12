@@ -2347,7 +2347,32 @@ pub fn resolve_and_store_all_edges(
     cfg: Option<Arc<ConfigScan>>,
     timer: &mut crate::StageTimer,
 ) -> Result<()> {
-    resolve_with_history(repo_root, store, History::Ready(cochange_pairs), cfg, timer)
+    resolve_with_history_opts(
+        repo_root,
+        store,
+        History::Ready(cochange_pairs),
+        cfg,
+        false,
+        timer,
+    )
+}
+
+pub(crate) fn resolve_and_store_all_edges_bulk(
+    repo_root: &Path,
+    store: &mut GraphStore,
+    cochange_pairs: &[(String, String, f64)],
+    cfg: Option<Arc<ConfigScan>>,
+    build_ingest_indexes: bool,
+    timer: &mut crate::StageTimer,
+) -> Result<()> {
+    resolve_with_history_opts(
+        repo_root,
+        store,
+        History::Ready(cochange_pairs),
+        cfg,
+        build_ingest_indexes,
+        timer,
+    )
 }
 
 pub(crate) fn resolve_with_history(
@@ -2357,19 +2382,36 @@ pub(crate) fn resolve_with_history(
     cfg: Option<Arc<ConfigScan>>,
     timer: &mut crate::StageTimer,
 ) -> Result<()> {
+    resolve_with_history_opts(repo_root, store, history, cfg, false, timer)
+}
+
+fn resolve_with_history_opts(
+    repo_root: &Path,
+    store: &mut GraphStore,
+    history: History<'_>,
+    cfg: Option<Arc<ConfigScan>>,
+    build_ingest_indexes: bool,
+    timer: &mut crate::StageTimer,
+) -> Result<()> {
     let drop_indexes = store.file_count().unwrap_or(0) >= 200;
-    let reader = store.open_readonly()?;
+    let reader = if build_ingest_indexes {
+        store.open_readonly_bulk()?
+    } else {
+        store.open_readonly()?
+    };
     let cfg_scan = cfg.unwrap_or_else(|| config_scan(repo_root));
-    let res = store.with_bulk_edge_writer(drop_indexes, timer, |writer, timer| {
-        resolve_and_store_edges_impl(
-            repo_root,
-            &reader,
-            writer,
-            ResolveScope::Full { history },
-            &cfg_scan,
-            timer,
-        )
-    });
+    let res = resolve_and_store_edges_impl(
+        repo_root,
+        &reader,
+        EdgeWriteMode::Bulk {
+            store,
+            drop_indexes,
+            build_ingest_indexes,
+        },
+        ResolveScope::Full { history },
+        &cfg_scan,
+        timer,
+    );
     drop(reader);
     res?;
     persist_config_files_meta(store, &cfg_scan);
@@ -2392,25 +2434,35 @@ pub fn resolve_and_store_scoped_edges(
     let reader = store.open_readonly()?;
     let used_persisted = cfg.is_some();
     let cfg_scan = cfg.unwrap_or_else(|| config_scan(repo_root));
-    let res = store.with_scoped_edge_writer(target_fids, target_fids, timer, |writer, timer| {
-        resolve_and_store_edges_impl(
-            repo_root,
-            &reader,
-            writer,
-            ResolveScope::Scoped {
-                target_fids,
-                files_added_or_deleted,
-            },
-            &cfg_scan,
-            timer,
-        )
-    });
+    let res = resolve_and_store_edges_impl(
+        repo_root,
+        &reader,
+        EdgeWriteMode::Scoped { store, target_fids },
+        ResolveScope::Scoped {
+            target_fids,
+            files_added_or_deleted,
+        },
+        &cfg_scan,
+        timer,
+    );
     drop(reader);
     res?;
     if !used_persisted {
         persist_config_files_meta(store, &cfg_scan);
     }
     Ok(())
+}
+
+enum EdgeWriteMode<'a> {
+    Bulk {
+        store: &'a mut GraphStore,
+        drop_indexes: bool,
+        build_ingest_indexes: bool,
+    },
+    Scoped {
+        store: &'a mut GraphStore,
+        target_fids: &'a [i64],
+    },
 }
 
 fn persist_config_files_meta(store: &GraphStore, cfg_scan: &ConfigScan) {
@@ -2431,11 +2483,26 @@ pub(crate) fn mention_tokens<'a>(name: &'a str, doc: &'a str) -> impl Iterator<I
 fn resolve_and_store_edges_impl(
     repo_root: &Path,
     reader: &GraphStore,
-    writer: &mut EdgeBatchWriter<'_>,
+    write_mode: EdgeWriteMode<'_>,
     scope: ResolveScope<'_>,
     cfg_scan: &ConfigScan,
     timer: &mut crate::StageTimer,
 ) -> Result<()> {
+    // W7: when ingest indexes were deferred on a bulk full-repo build, build them on an
+    // independent writer connection while the resolver loads and builds maps on `reader`.
+    let idx_handle = match &write_mode {
+        EdgeWriteMode::Bulk {
+            store,
+            build_ingest_indexes: true,
+            ..
+        } => {
+            let db_path = store.db_path.clone();
+            Some(std::thread::spawn(move || {
+                GraphStore::create_ingest_indexes_on_path(&db_path)
+            }))
+        }
+        _ => None,
+    };
     let scoped_set: Option<HashSet<i64>> = match scope {
         ResolveScope::Full { .. } => None,
         ResolveScope::Scoped { target_fids, .. } => Some(target_fids.iter().copied().collect()),
@@ -2720,6 +2787,27 @@ fn resolve_and_store_edges_impl(
     };
     timer.mark("resolver_maps", &[]);
 
+    // Join deferred ingest index build (W7) before starting the edge write transaction,
+    // then overlap a non-blocking PASSIVE WAL checkpoint (W6) with edge resolution.
+    if let Some(handle) = idx_handle {
+        match handle.join() {
+            Ok(res) => res?,
+            Err(_) => anyhow::bail!("ingest index builder thread panicked"),
+        }
+        timer.mark("ingest_indexes", &[]);
+    }
+
+    let ckpt_db_path = match &write_mode {
+        EdgeWriteMode::Bulk {
+            store,
+            build_ingest_indexes: true,
+            ..
+        } => Some(store.db_path.clone()),
+        _ => None,
+    };
+    let mut ckpt_handle: Option<std::thread::JoinHandle<Result<()>>> = None;
+
+    let run_layers = |writer: &mut EdgeBatchWriter<'_>, timer: &mut crate::StageTimer| -> Result<()> {
     // =========================================================================
     // LAYER 1: Parallel Imports & Transitive Barrel Re-Exports
     // =========================================================================
@@ -4114,6 +4202,13 @@ fn resolve_and_store_edges_impl(
     // LAYER 2: Streamed Scoped Call Resolution (2,000-file slices in parallel -> SQLite)
     // =========================================================================
     timer.mark("layer1b", &[]);
+    // W6: overlap a non-blocking PASSIVE WAL checkpoint with Layer 2..3 + edge index builds.
+    if let Some(ref db_path) = ckpt_db_path {
+        let p = db_path.clone();
+        ckpt_handle = Some(std::thread::spawn(move || {
+            GraphStore::checkpoint_passive_on_path(&p)
+        }));
+    }
     let mut all_target_fids: Vec<i64> = match scope {
         ResolveScope::Full { .. } => files.iter().map(|f| f.id).collect(),
         ResolveScope::Scoped { target_fids, .. } => target_fids.to_vec(),
@@ -8094,6 +8189,22 @@ fn resolve_and_store_edges_impl(
 
     let _ = file_stem_path;
     Ok(())
+    };
+
+    let write_res = match write_mode {
+        EdgeWriteMode::Bulk {
+            store,
+            drop_indexes,
+            ..
+        } => store.with_bulk_edge_writer(drop_indexes, timer, run_layers),
+        EdgeWriteMode::Scoped { store, target_fids } => {
+            store.with_scoped_edge_writer(target_fids, target_fids, timer, run_layers)
+        }
+    };
+    if let Some(handle) = ckpt_handle {
+        let _ = handle.join();
+    }
+    write_res
 }
 
 /// Resolve an exact Rust submodule path (`super::state`, `crate::tabs::saved`, `self::state`, `state`)

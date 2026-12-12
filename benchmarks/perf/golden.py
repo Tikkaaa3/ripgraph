@@ -18,7 +18,7 @@ def commands(repo):
             SELECT f.path, a.name, g.path, b.name FROM edges e
             JOIN symbols a ON a.id=e.src_symbol_id JOIN symbols b ON b.id=e.dst_symbol_id
             JOIN files f ON f.id=a.file_id JOIN files g ON g.id=b.file_id
-            WHERE e.kind='calls' AND f.is_test=0 AND g.is_test=0 AND a.name<>b.name
+            WHERE e.kind IN ('calls', 0) AND f.is_test=0 AND g.is_test=0 AND a.name<>b.name
               AND a.name GLOB '[A-Za-z]*' AND b.name GLOB '[A-Za-z]*'
             ORDER BY (a.file_id=b.file_id), length(b.name) < 6, f.path, a.name, g.path, b.name LIMIT 1
         """).fetchone()

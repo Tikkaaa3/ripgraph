@@ -689,7 +689,11 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let mut timer = StageTimer::new();
     reset_parse_timings();
     resolver::invalidate_config_scan(repo_root);
-    let mut store = GraphStore::open(repo_root)?;
+    let mut store = if force {
+        GraphStore::open_for_bulk(repo_root)?
+    } else {
+        GraphStore::open(repo_root)?
+    };
     if force {
         store.clear_all_data()?;
     }
@@ -838,10 +842,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         } else {
             (0, None)
         };
-        if defer_indexes {
-            store.create_ingest_indexes()?;
-            timer.mark("ingest_indexes", &[]);
-        }
+        let mut ingest_indexes_built = !defer_indexes;
 
         let cfg_fp = &cfg_scan.fingerprint;
         let need_edges = force || files_parsed > 0 || files_removed > 0
@@ -866,13 +867,17 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             let cochanges = precomputed_cochanges
                 .unwrap_or_else(|| git::extract_git_cochanges(repo_root, max_commits));
             cochange_count = cochanges.len();
-            resolver::resolve_and_store_all_edges(
+            resolver::resolve_and_store_all_edges_bulk(
                 repo_root,
                 &mut store,
                 &cochanges,
                 Some(std::sync::Arc::clone(&cfg_scan)),
+                defer_indexes,
                 &mut timer,
             )?;
+            if defer_indexes {
+                ingest_indexes_built = true;
+            }
             store.set_meta("cochange_pairs", &cochange_count.to_string())?;
             store.set_meta("config_fingerprint", cfg_fp)?;
         } else if git::git_head(repo_root) != store.get_meta("git_head")?
@@ -883,45 +888,70 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         } else if let Some(v) = store.get_meta("cochange_pairs")? {
             cochange_count = v.parse().unwrap_or(0);
         }
+        if !ingest_indexes_built {
+            store.create_ingest_indexes()?;
+            timer.mark("ingest_indexes", &[]);
+        }
         if need_edges {
             store.set_meta("cochange_limit", &max_commits.to_string())?;
         }
         Ok((files_parsed, files_removed, cochange_count))
     })();
+    let (files_parsed, files_removed, cochange_count) = match bulk_res {
+        Ok(v) => v,
+        Err(e) => {
+            if defer_indexes {
+                let _ = store.set_bulk_mode(false);
+            }
+            return Err(e);
+        }
+    };
+
+    let post_res: Result<(usize, usize, usize)> = (|| {
+        let head = git::git_head(repo_root);
+        let (dirty_res, dir_hashes): (Option<(Vec<String>, bool)>, Vec<(String, i64)>) =
+            std::thread::scope(|s| {
+                let dirty_h = head
+                    .as_ref()
+                    .map(|_| s.spawn(|| git::dirty_working_tree_status(repo_root)));
+                let hashes: Vec<(String, i64)> = repo_dirs
+                    .par_iter()
+                    .filter_map(|(rel, _)| {
+                        let abs = if rel.is_empty() {
+                            repo_root.to_path_buf()
+                        } else {
+                            repo_root.join(rel)
+                        };
+                        dir_entries_hash(&abs).map(|h| (rel.clone(), h))
+                    })
+                    .collect();
+                let dirty = dirty_h.and_then(|h| h.join().ok()).flatten();
+                (dirty, hashes)
+            });
+        if let Some(head) = head {
+            let _ = store.set_meta("git_head", &head);
+            if let Some((dirty, _)) = dirty_res {
+                save_dirty_tree_state(&store, repo_root, &dirty);
+            }
+        }
+        store.replace_dir_stats(&dir_hashes)?;
+        save_config_file_stats(&store, &cfg_scan.files);
+        if dir_hashes.len() == repo_dirs.len() {
+            let inputs = IndexInputs {
+                skipped: skipped.into_inner().unwrap(),
+                exclude: exclude_stat(repo_root),
+            };
+            store.set_meta("index_inputs", &serde_json::to_string(&inputs)?)?;
+        }
+
+        let counts = store.counts()?;
+        timer.mark("meta", &[]);
+        Ok(counts)
+    })();
     if defer_indexes {
         let _ = store.set_bulk_mode(false);
     }
-    let (files_parsed, files_removed, cochange_count) = bulk_res?;
-
-    if let Some(head) = git::git_head(repo_root) {
-        let _ = store.set_meta("git_head", &head);
-        if let Some((dirty, _)) = git::dirty_working_tree_status(repo_root) {
-            save_dirty_tree_state(&store, repo_root, &dirty);
-        }
-    }
-    let dir_hashes: Vec<(String, i64)> = repo_dirs
-        .par_iter()
-        .filter_map(|(rel, _)| {
-            let abs = if rel.is_empty() {
-                repo_root.to_path_buf()
-            } else {
-                repo_root.join(rel)
-            };
-            dir_entries_hash(&abs).map(|h| (rel.clone(), h))
-        })
-        .collect();
-    store.replace_dir_stats(&dir_hashes)?;
-    save_config_file_stats(&store, &cfg_scan.files);
-    if dir_hashes.len() == repo_dirs.len() {
-        let inputs = IndexInputs {
-            skipped: skipped.into_inner().unwrap(),
-            exclude: exclude_stat(repo_root),
-        };
-        store.set_meta("index_inputs", &serde_json::to_string(&inputs)?)?;
-    }
-
-    let (files_total, symbols_total, edges_total) = store.counts()?;
-    timer.mark("meta", &[]);
+    let (files_total, symbols_total, edges_total) = post_res?;
 
     Ok(IndexStats {
         files_total,

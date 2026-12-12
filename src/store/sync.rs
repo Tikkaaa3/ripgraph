@@ -188,6 +188,21 @@ impl GraphStore {
                     affected.insert(row.get(0)?);
                 }
             }
+            let mut stmt = self
+                .conn
+                .prepare("SELECT file_id, blob FROM file_bindings")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let fid = row.get(0)?;
+                if !affected.contains(&fid)
+                    && super::bindblob::uses_ret_or_field_hint(
+                        row.get_ref(1)?.as_blob()?,
+                        &types,
+                    )?
+                {
+                    affected.insert(fid);
+                }
+            }
         }
         Ok(names.len())
     }
@@ -199,12 +214,13 @@ impl GraphStore {
             return Ok(Vec::new());
         }
         let ph = vec!["?"; changed.len()].join(",");
+        let inherits_code = crate::model::EdgeKind::Inherits.as_code();
         let mut stmt = self.conn.prepare(&format!(
             "WITH RECURSIVE descendants(fid) AS (
-                SELECT src_file_id FROM edges WHERE kind='inherits' AND dst_file_id IN ({ph})
+                SELECT src_file_id FROM edges WHERE kind={inherits_code} AND dst_file_id IN ({ph})
                 UNION
                 SELECT e.src_file_id FROM edges e JOIN descendants d ON e.dst_file_id=d.fid
-                WHERE e.kind='inherits'
+                WHERE e.kind={inherits_code}
              ) SELECT fid FROM descendants"
         ))?;
         let mut ids = stmt

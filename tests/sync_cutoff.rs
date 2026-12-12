@@ -44,7 +44,7 @@ fn inbound(root: &Path) -> (i64, i64, usize) {
     c.query_row(
         "SELECT e.id,s.id,s.start_line FROM edges e JOIN symbols s ON e.dst_symbol_id=s.id
           JOIN symbols caller ON caller.id=e.src_symbol_id
-          WHERE e.kind='calls' AND s.name='target' AND caller.name='caller'",
+          WHERE e.kind=0 AND s.name='target' AND caller.name='caller'",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
@@ -120,7 +120,7 @@ fn local_call_change_replaces_only_outgoing_edges() {
         "{log}"
     );
     assert_eq!(old.0, inbound(root).0);
-    let dst:String=db(root).query_row("SELECT b.name FROM edges e JOIN symbols a ON a.id=e.src_symbol_id JOIN symbols b ON b.id=e.dst_symbol_id WHERE e.kind='calls' AND a.name='target'",[],|r|r.get(0)).unwrap();
+    let dst:String=db(root).query_row("SELECT b.name FROM edges e JOIN symbols a ON a.id=e.src_symbol_id JOIN symbols b ON b.id=e.dst_symbol_id WHERE e.kind=0 AND a.name='target'",[],|r|r.get(0)).unwrap();
     assert_eq!(dst, "two");
 }
 

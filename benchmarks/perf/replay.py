@@ -45,12 +45,25 @@ def graph(repo):
                      "OR scope_qname LIKE '@member:%'") if table == "bindings" else ""
             for fid, *values in db.execute(f"SELECT file_id,{columns} FROM {table}{where} ORDER BY rowid"):
                 interfaces[paths[fid]].append((table, *values))
-        edges = Counter(
-            (paths[src], paths[dst], identities[a], identities[b], kind, weight, line, detail)
-            for src, dst, a, b, kind, weight, line, detail in db.execute(
-                "SELECT src_file_id,dst_file_id,src_symbol_id,dst_symbol_id,kind,weight,line,detail FROM edges"
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='edge_details'").fetchone():
+            kind_names = {
+                0: "calls", 1: "co_change", 2: "doc_mentions", 3: "imports",
+                4: "inherits", 5: "references", 6: "route_link", 7: "test_of",
+            }
+            details = dict(db.execute("SELECT id, text FROM edge_details"))
+            edges = Counter(
+                (paths[src], paths[dst], identities[a], identities[b], kind_names[kind], weight, line, details[did])
+                for src, dst, a, b, kind, weight, line, did in db.execute(
+                    "SELECT src_file_id,dst_file_id,src_symbol_id,dst_symbol_id,kind,weight,line,detail_id FROM edges"
+                )
             )
-        )
+        else:
+            edges = Counter(
+                (paths[src], paths[dst], identities[a], identities[b], kind, weight, line, detail)
+                for src, dst, a, b, kind, weight, line, detail in db.execute(
+                    "SELECT src_file_id,dst_file_id,src_symbol_id,dst_symbol_id,kind,weight,line,detail FROM edges"
+                )
+            )
         hashes = {}
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='resolver_inputs'").fetchone():
             hashes = {paths[fid]: digest.hex() for fid, digest in db.execute(

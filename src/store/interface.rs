@@ -143,9 +143,7 @@ impl Fingerprints {
             put(&mut local, ("import", imp.line));
         }
         for binding in &pf.local_bindings {
-            if matches!(binding.0.as_str(), "<module>" | "@default_export")
-                || binding.0.starts_with("@member:")
-            {
+            if super::bindblob::is_crossfile_scope(binding.0.as_str()) {
                 put(&mut public, ("binding", binding));
             } else {
                 put(&mut local, ("binding", binding));
