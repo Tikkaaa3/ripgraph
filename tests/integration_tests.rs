@@ -12010,6 +12010,8 @@ fn perf_p1_5_partial_edge_kind_index_and_cached_stats() {
             *expected.entry(e.kind.as_str().to_string()).or_insert(0) += 1;
         }
         assert_eq!(edges_total, all.len(), "{label}: total");
+        assert_eq!(store.edge_count().unwrap(), all.len(), "{label}: edge_count");
+        assert_eq!(store.counts().unwrap().2, all.len(), "{label}: counts");
         assert_eq!(cached_kinds, expected, "{label}: per-kind counts");
     };
     check(&store, "fresh index");

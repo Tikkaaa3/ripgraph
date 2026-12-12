@@ -705,7 +705,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.files_fts;
             DROP TABLE IF EXISTS main.symbols;
             DROP TABLE IF EXISTS main.files;
-            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'config_file_stats', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation', 'barrel_exports_ready', 'graph_gen');
+            DELETE FROM meta WHERE key IN ('git_head', 'cochange_pairs', 'config_fingerprint', 'config_files', 'config_file_stats', 'edge_kind_counts', 'dirty_tree_fp', 'dirty_files_list', 'fts_generation', 'barrel_exports_ready', 'graph_gen', 'index_inputs');
             PRAGMA foreign_keys = ON;
             ",
         )?;
@@ -961,6 +961,12 @@ impl GraphStore {
         sort.0.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
 
         Ok(())
+    }
+
+    pub(crate) fn index_file_stats(&self) -> Result<HashMap<String, (String, i64, i64)>> {
+        let mut stmt = self.conn.prepare("SELECT path, hash, mtime_ns, size FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn existing_file_hashes(&self) -> Result<HashMap<String, (i64, String, i64)>> {
