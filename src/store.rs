@@ -963,6 +963,18 @@ impl GraphStore {
         Ok(())
     }
 
+    /// A touch or checkout can change timestamps while preserving content.
+    /// Guard the update against a concurrent replacement of the indexed row.
+    pub(crate) fn refresh_unchanged_stat(
+        &self, path: &str, hash: &str, ns: i64, size: i64,
+    ) -> Result<()> {
+        self.conn.prepare_cached(
+            "UPDATE files SET mtime = ?3 / 1000000000, mtime_ns = ?3, size = ?4
+             WHERE path = ?1 AND hash = ?2 AND (mtime_ns != ?3 OR size != ?4)",
+        )?.execute(params![path, hash, ns, size])?;
+        Ok(())
+    }
+
     pub(crate) fn index_file_stats(&self) -> Result<HashMap<String, (String, i64, i64)>> {
         let mut stmt = self.conn.prepare("SELECT path, hash, mtime_ns, size FROM files")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;

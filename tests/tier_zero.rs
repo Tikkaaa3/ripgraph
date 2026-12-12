@@ -47,6 +47,16 @@ fn cli_reopens_both_wals_and_fast_index_checks_skipped_files() {
     }
     let out = cli(root, &["index", "--json"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("stat_cache=1"));
+    let file = root.join("a.ts");
+    fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1700000000))
+        .unwrap();
+    cli(root, &["index", "--json"]);
+    let after_touch = cli(root, &["index", "--json"]);
+    assert!(String::from_utf8_lossy(&after_touch.stderr).contains("stat_cache=1"));
     fs::write(large, "export function smaller() {}").unwrap();
     let out = cli(root, &["index", "--json"]);
     let stats: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();

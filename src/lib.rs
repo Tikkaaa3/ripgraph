@@ -708,6 +708,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                             if h != *old_hash {
                                 Some((abs.clone(), rel.clone(), Some((bytes, cur_mtime, cur_mtime_ns))))
                             } else {
+                                let _ = store.refresh_unchanged_stat(rel, &h, cur_mtime_ns, size);
                                 None
                             }
                         }
@@ -1155,6 +1156,8 @@ fn sync_files_with_timer(
                             existing_barrel_fids.push(old_id);
                         }
                         parsed_vec.push(pf);
+                    } else {
+                        store.refresh_unchanged_stat(&rel, old_hash, pf.mtime_ns, pf.file_size)?;
                     }
                 }
                 None => {
