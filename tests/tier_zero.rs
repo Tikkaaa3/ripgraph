@@ -42,7 +42,11 @@ fn cli_reopens_both_wals_and_fast_index_checks_skipped_files() {
     cli(root, &["index", "--force", "--json"]);
     for db in ["index.db", "index-fts.db"] {
         for suffix in ["wal", "shm"] {
-            assert!(root.join(format!(".ripgraph/{db}-{suffix}")).exists());
+            let sidecar = root.join(format!(".ripgraph/{db}-{suffix}"));
+            assert!(sidecar.exists());
+            if suffix == "wal" {
+                assert_eq!(fs::metadata(&sidecar).unwrap().len(), 0, "{db}");
+            }
         }
     }
     let out = cli(root, &["index", "--json"]);

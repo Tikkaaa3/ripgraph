@@ -392,7 +392,17 @@ fn persist_wal(conn: &Connection, schema: &std::ffi::CStr) -> Result<()> {
             std::ptr::addr_of_mut!(enabled).cast(),
         )
     };
-    if rc != ffi::SQLITE_OK && rc != ffi::SQLITE_NOTFOUND {
+    if rc == ffi::SQLITE_OK {
+        // With a nonnegative limit SQLite truncates a persistent WAL after
+        // the last connection checkpoints it. Otherwise every new process
+        // can end up scanning hundreds of MB of already-committed frames.
+        let pragma = if schema == c"main" {
+            "PRAGMA main.journal_size_limit = 0"
+        } else {
+            "PRAGMA fts.journal_size_limit = 0"
+        };
+        conn.query_row(pragma, [], |_| Ok(()))?;
+    } else if rc != ffi::SQLITE_NOTFOUND {
         return Err(ffi::Error::new(rc).into());
     }
     Ok(())
