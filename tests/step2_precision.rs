@@ -155,3 +155,48 @@ fn weighted_communities_survive_permuted_ids_and_edge_order() {
         }
     }
 }
+
+#[test]
+fn scoped_callers_share_the_compound_component_import_scope() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("item.tsx"),
+        "export function MenuItem() { return <li/>; }",
+    )
+    .unwrap();
+    std::fs::write(root.join("menu.tsx"), "import { MenuItem as Entry } from './item';\nexport function Menu() { return <ul/>; }\nMenu.Item = Entry;").unwrap();
+    let callers = ["a.tsx", "b.tsx"];
+    let source = "import {Menu} from './menu';\nexport function App() { return <Menu.Item/>; }";
+    for f in callers {
+        std::fs::write(root.join(f), source).unwrap();
+    }
+    for i in 0..8 {
+        std::fs::write(
+            root.join(format!("unrelated{i}.tsx")),
+            "export const unrelated = 0;",
+        )
+        .unwrap();
+    }
+    index_repo(root, 0, true).unwrap();
+    let check = || {
+        let db = GraphStore::open(root).unwrap();
+        let files = db.all_files().unwrap();
+        let path = |id| files.iter().find(|f| f.id == id).unwrap().path.as_str();
+        let mut hits: Vec<_> = db
+            .all_edges()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.detail == "compound_member_call" && path(e.dst_file_id) == "item.tsx")
+            .map(|e| path(e.src_file_id))
+            .collect();
+        hits.sort();
+        assert_eq!(hits, callers);
+    };
+    check();
+    for f in callers {
+        std::fs::write(root.join(f), format!("\n{source}")).unwrap();
+    }
+    ripgraph::sync_files(root, &callers.map(String::from)).unwrap();
+    check();
+}

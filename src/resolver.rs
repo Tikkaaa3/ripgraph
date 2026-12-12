@@ -2441,14 +2441,7 @@ fn resolve_and_store_edges_impl(
     let (default_exports, member_bindings, module_bindings) = reader.raw_crossfile_bindings()?;
     let mut raw_imports = if use_persisted_barrels {
         if let Some(ref sset) = scoped_set {
-            let mut needed_fids: Vec<i64> = sset
-                .iter()
-                .copied()
-                .chain(member_bindings.keys().map(|(fid, _)| *fid))
-                .collect();
-            needed_fids.sort_unstable();
-            needed_fids.dedup();
-            reader.raw_imports_for_file_ids(&needed_fids)?
+            reader.raw_imports_for_file_ids(&sset.iter().copied().collect::<Vec<_>>())?
         } else {
             reader.raw_imports()?
         }
@@ -2756,18 +2749,10 @@ fn resolve_and_store_edges_impl(
             _ => (6, parent_dir(&src_file.path)),
         }
     }
-    let member_binding_fids: HashSet<i64> = member_bindings.keys().map(|(fid, _)| *fid).collect();
     let (mod_resolve_cache, py_sub_resolve_cache) = {
         let mut mod_keys: HashMap<(u8, &str, &str), &FileRecord> = HashMap::new();
         let mut py_sub_keys: HashMap<(&str, &str, &str), &FileRecord> = HashMap::new();
         for (file_id, raw_module_orig, imported_name, _, _) in &raw_imports {
-            if use_persisted_barrels {
-                if let Some(ref sset) = scoped_set {
-                    if !sset.contains(file_id) && !member_binding_fids.contains(file_id) {
-                        continue;
-                    }
-                }
-            }
             let Some(&src_file) = file_by_id.get(file_id) else {
                 continue;
             };
@@ -2835,7 +2820,9 @@ fn resolve_and_store_edges_impl(
             .collect();
         (mod_cache, py_sub_cache)
     };
-    let resolve_mod_cached = |src_file: &FileRecord, raw_module: &str| -> Option<i64> {
+    type ModuleCache<'a> = HashMap<(u8, &'a str, &'a str), Option<i64>>;
+    type PythonCache<'a> = HashMap<(&'a str, &'a str, &'a str), Option<i64>>;
+    let resolve_mod_cached = |mod_resolve_cache: &ModuleCache, src_file: &FileRecord, raw_module: &str| -> Option<i64> {
         let (lb, sc) = lang_bucket_and_scope(src_file);
         if let Some(&res) = mod_resolve_cache.get(&(lb, sc, raw_module)) {
             if res != Some(src_file.id) {
@@ -2854,7 +2841,7 @@ fn resolve_and_store_edges_impl(
         )
     };
     let resolve_py_sub_cached =
-        |src_file: &FileRecord, raw_module: &str, iname: &str| -> Option<i64> {
+        |py_sub_resolve_cache: &PythonCache, src_file: &FileRecord, raw_module: &str, iname: &str| -> Option<i64> {
             if !all_path_segments.contains(iname) {
                 return None;
             }
@@ -2909,7 +2896,7 @@ fn resolve_and_store_edges_impl(
                     continue;
                 };
                 if src_file.language == Language::Rust && iname == "__rust_mod__" {
-                    if let Some(mod_fid) = resolve_mod_cached(src_file, raw_module) {
+                    if let Some(mod_fid) = resolve_mod_cached(&mod_resolve_cache, src_file, raw_module) {
                         if mod_fid != *file_id {
                             let key = alias.as_deref().unwrap_or(raw_module);
                             rust_reexp.push(((*file_id, key.to_string()), mod_fid));
@@ -2944,10 +2931,10 @@ fn resolve_and_store_edges_impl(
                     }
                 }
                 let dst_file_id = if (is_py_init || is_py_module_reexport) && iname != "*" {
-                    resolve_py_sub_cached(src_file, raw_module, iname)
-                        .or_else(|| resolve_mod_cached(src_file, raw_module))
+                    resolve_py_sub_cached(&py_sub_resolve_cache, src_file, raw_module, iname)
+                        .or_else(|| resolve_mod_cached(&mod_resolve_cache, src_file, raw_module))
                 } else {
-                    resolve_mod_cached(src_file, raw_module)
+                    resolve_mod_cached(&mod_resolve_cache, src_file, raw_module)
                 };
                 let Some(dst_file_id) = dst_file_id else {
                     continue;
@@ -3093,7 +3080,7 @@ fn resolve_and_store_edges_impl(
     for (idx, (fid, _, _, _, _)) in raw_imports.iter().enumerate() {
         let needed = match &scoped_set {
             None => true,
-            Some(set) => set.contains(fid) || member_binding_fids.contains(fid),
+            Some(set) => set.contains(fid),
         };
         if needed {
             imports_by_file.entry(*fid).or_default().push(idx);
@@ -3101,7 +3088,6 @@ fn resolve_and_store_edges_impl(
     }
     let imports_work: Vec<(i64, Vec<usize>)> = imports_by_file.into_iter().collect();
     let imports_work_len = imports_work.len() as u128;
-    let member_binding_fids_len = member_binding_fids.len() as u128;
 
     struct FileLayer1Out {
         fid: i64,
@@ -3118,7 +3104,9 @@ fn resolve_and_store_edges_impl(
 
     type ImportRow = (i64, String, Option<String>, Option<String>, usize);
     let resolve_file_imports =
-        |file_id: &i64, idxs: &[usize], raw_imports: &[ImportRow]| {
+        |file_id: &i64, idxs: &[usize], raw_imports: &[ImportRow],
+         mod_resolve_cache: &ModuleCache, py_sub_resolve_cache: &PythonCache,
+         default_exports: &HashMap<i64, String>| {
             let src_file = *file_by_id.get(file_id)?;
             let emit_edges = scoped_set
                 .as_ref()
@@ -3217,7 +3205,7 @@ fn resolve_and_store_edges_impl(
                     imported_name
                         .as_deref()
                         .filter(|s| *s != "*")
-                        .and_then(|iname| resolve_py_sub_cached(src_file, raw_module, iname))
+                        .and_then(|iname| resolve_py_sub_cached(py_sub_resolve_cache, src_file, raw_module, iname))
                 } else if src_file.language == Language::Rust && !is_reexport && !is_rust_mod_decl {
                     imported_name
                         .as_deref()
@@ -3232,7 +3220,7 @@ fn resolve_and_store_edges_impl(
                             let joined = format!("{}::{}", raw_module.trim_end_matches("::"), iname);
                             resolve_rust_exact_submodule(src_file, &joined, &path_to_id, &rust_crates)
                                 .or_else(|| {
-                                    let parent_fid = resolve_mod_cached(src_file, raw_module)?;
+                                    let parent_fid = resolve_mod_cached(mod_resolve_cache, src_file, raw_module)?;
                                     let mut visited = HashSet::new();
                                     let mut queue = std::collections::VecDeque::new();
                                     visited.insert(parent_fid);
@@ -3277,7 +3265,7 @@ fn resolve_and_store_edges_impl(
                 };
 
                 let Some(dst_file_id) = submod_fid.or_else(|| {
-                    resolve_mod_cached(src_file, raw_module)
+                    resolve_mod_cached(mod_resolve_cache, src_file, raw_module)
                 }) else {
                     if src_file.language == Language::Rust && !is_reexport {
                         let first_seg = raw_module
@@ -3607,28 +3595,26 @@ fn resolve_and_store_edges_impl(
         };
     let layer1_results: Vec<FileLayer1Out> = imports_work
         .par_iter()
-        .filter_map(|(fid, idxs)| resolve_file_imports(fid, idxs, &raw_imports))
+        .filter_map(|(fid, idxs)| {
+            resolve_file_imports(fid, idxs, &raw_imports, &mod_resolve_cache,
+                                 &py_sub_resolve_cache, &default_exports)
+        })
         .collect();
 
-    // Inherited calls on an imported class or singleton are resolved in the
-    // defining file's import scope. Load that second scope without rewriting its edges.
+    // Only targets emit edges. Batch-read reachable defining files here so Rayon
+    // workers can resolve their imports on demand without touching SQLite.
+    let mut deferred = HashMap::new();
+    let mut extra = Vec::new();
     if let Some(targets) = &scoped_set {
-        let mut missing = HashSet::new();
-        for out in &layer1_results {
-            if targets.contains(&out.fid) {
-                missing.extend(out.imp_files.iter().copied());
-            }
-        }
-        missing.retain(|fid| !targets.contains(fid) && !member_binding_fids.contains(fid));
-        let extra = reader.raw_imports_for_file_ids(&missing.into_iter().collect::<Vec<_>>())?;
-        let mut by_file: HashMap<i64, Vec<usize>> = HashMap::new();
+        let missing: HashSet<_> = layer1_results.iter()
+            .flat_map(|out| out.imp_files.iter().copied())
+            .filter(|fid| !targets.contains(fid))
+            .collect();
+        extra = reader.raw_imports_for_file_ids(&missing.into_iter().collect::<Vec<_>>())?;
         for (i, row) in extra.iter().enumerate() {
-            by_file.entry(row.0).or_default().push(i);
-        }
-        for (fid, idxs) in by_file {
-            if let Some(out) = resolve_file_imports(&fid, &idxs, &extra) {
-                imported_files.entry(fid).or_default().extend(out.imp_files);
-            }
+            let (idxs, _) = deferred.entry(row.0)
+                .or_insert_with(|| (Vec::new(), std::sync::OnceLock::new()));
+            idxs.push(i);
         }
     }
 
@@ -3669,7 +3655,35 @@ fn resolve_and_store_edges_impl(
     drop(mod_resolve_cache);
     drop(py_sub_resolve_cache);
     drop(raw_imports);
-    drop(default_exports);
+    // Module caches borrow the target import rows. Deferred rows use the same
+    // uncached resolution fallback, and are evaluated at most once per file.
+    let defaults = if deferred.is_empty() {
+        drop(default_exports);
+        HashMap::new()
+    } else {
+        default_exports
+    };
+    let no_modules = ModuleCache::new();
+    let no_python = PythonCache::new();
+    let defining_scope = |fid: &i64| {
+        let (idxs, cell) = deferred.get(fid)?;
+        cell.get_or_init(|| {
+            let mut out = resolve_file_imports(
+                fid, idxs, &extra, &no_modules, &no_python, &defaults,
+            )?;
+            // Go sees both explicit imports and implicit same-package siblings.
+            if let Some(siblings) = imported_files.get(fid) {
+                out.imp_files.extend(siblings);
+            }
+            Some(out)
+        }).as_ref()
+    };
+    let defining_imports = |fid: &i64| {
+        defining_scope(fid)
+            .map(|out| &out.imp_files)
+            .or_else(|| imported_files.get(fid))
+            .filter(|files| !files.is_empty())
+    };
 
     let is_class_like = |s: &ResolverSymbol| -> bool {
         matches!(
@@ -3705,7 +3719,7 @@ fn resolve_and_store_edges_impl(
         "layer1",
         &[
             ("imports_work", imports_work_len),
-            ("member_binding_fids", member_binding_fids_len),
+            ("deferred_files", deferred.len() as u128),
         ],
     );
     let mut resolved_bases_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -5845,7 +5859,7 @@ fn resolve_and_store_edges_impl(
                                             orig,
                                             callee_name,
                                             cls.file_id,
-                                            imported_files.get(&cls.file_id),
+                                            defining_imports(&cls.file_id),
                                             &supertypes_by_class,
                                             &class_bases,
                                             &syms_by_type_method,
@@ -5884,6 +5898,7 @@ fn resolve_and_store_edges_impl(
                                     if resolved.is_empty() {
                                         if let Some((imp_fid, imp_orig)) = import_bindings
                                             .get(dst_fid)
+                                            .or_else(|| defining_scope(dst_fid).map(|out| &out.imp_binds))
                                             .and_then(|m| m.get(member_target))
                                         {
                                             let tname = imp_orig.as_deref().unwrap_or(member_target);
@@ -5952,7 +5967,7 @@ fn resolve_and_store_edges_impl(
                                             singleton_ty,
                                             callee_name,
                                             *dst_fid,
-                                            imported_files.get(dst_fid),
+                                            defining_imports(dst_fid),
                                             &supertypes_by_class,
                                             &class_bases,
                                             &syms_by_type_method,
