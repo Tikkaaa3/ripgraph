@@ -54,6 +54,9 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.13.0
+          # Restoring .zig-cache across runs causes ld.lld missing-object errors
+          # when cargo-zigbuild compiles tree-sitter C parsers on a fresh runner.
+          use-cache: false
 
       - name: Install cargo-zigbuild
         if: matrix.zigbuild_target != ''
