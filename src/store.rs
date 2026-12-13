@@ -14,7 +14,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "47";
+const SCHEMA_VERSION: &str = "48";
 const BULK_BATCH_ROWS: usize = 64;
 
 fn multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
@@ -713,34 +713,16 @@ fn new_fts_generation() -> String {
     h.finalize().to_hex().to_string()
 }
 
-// Keep WAL sidecars across short-lived CLI connections. A VFS without
-// this optional control retains SQLite's normal close behavior.
+// Allow WAL space reuse up to 256 MiB between transactions within a live process while
+// letting SQLite remove `-wal` and `-shm` sidecars on last connection close (avoiding
+// 64 KB of lingering `-shm` files on tiny/unparsed repos and up to 256 MiB of idle WALs).
 fn persist_wal(conn: &Connection, schema: &std::ffi::CStr) -> Result<()> {
-    use rusqlite::ffi;
-    let mut enabled = 1_i32;
-    // SAFETY: the live connection owns the file and SQLite only borrows
-    // the schema name and integer for this synchronous call.
-    let rc = unsafe {
-        ffi::sqlite3_file_control(
-            conn.handle(), schema.as_ptr(), ffi::SQLITE_FCNTL_PERSIST_WAL,
-            std::ptr::addr_of_mut!(enabled).cast(),
-        )
+    let pragma = if schema == c"main" {
+        "PRAGMA main.journal_size_limit = 268435456"
+    } else {
+        "PRAGMA fts.journal_size_limit = 268435456"
     };
-    if rc == ffi::SQLITE_OK {
-        // Allow reuse of up to 256 MiB between transactions. A zero limit
-        // truncates on WAL restart and makes the next bulk write regrow it.
-        // With a nonnegative limit SQLite truncates a persistent WAL after
-        // the last connection checkpoints it. Otherwise every new process
-        // can end up scanning hundreds of MB of already-committed frames.
-        let pragma = if schema == c"main" {
-            "PRAGMA main.journal_size_limit = 268435456"
-        } else {
-            "PRAGMA fts.journal_size_limit = 268435456"
-        };
-        conn.query_row(pragma, [], |_| Ok(()))?;
-    } else if rc != ffi::SQLITE_NOTFOUND {
-        return Err(ffi::Error::new(rc).into());
-    }
+    conn.query_row(pragma, [], |_| Ok(()))?;
     Ok(())
 }
 
@@ -751,7 +733,7 @@ fn create_fts_schema_standalone(fts_path: &Path) -> Result<()> {
         "
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
-        CREATE TABLE IF NOT EXISTS fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
         CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
             name_text,
             path_text,
@@ -777,7 +759,7 @@ fn create_fts_schema_standalone(fts_path: &Path) -> Result<()> {
 fn create_fts_schema_attached(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS fts.fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS fts.fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
         CREATE VIRTUAL TABLE IF NOT EXISTS fts.symbols_fts USING fts5(
             name_text,
             path_text,
@@ -1356,7 +1338,7 @@ impl GraphStore {
             }
         }
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
         )?;
 
         let cur_ver = self.get_meta("schema_version")?;
@@ -1511,18 +1493,18 @@ impl GraphStore {
                 file_hash TEXT NOT NULL,
                 role TEXT NOT NULL,
                 confidence REAL NOT NULL
-            );
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS dir_stats (
                 dir_rel TEXT PRIMARY KEY,
                 mtime_ns INTEGER NOT NULL
-            );
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS cmd_cache (
                 key TEXT PRIMARY KEY,
                 graph_gen INTEGER NOT NULL,
                 payload BLOB NOT NULL
-            );
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS edge_kind_counts (
                 kind INTEGER PRIMARY KEY,
@@ -3001,6 +2983,20 @@ impl GraphStore {
             });
         }
         Ok((syms, headings, fn_returns))
+    }
+
+    /// Load `doc` prose only for Markdown `heading` rows (typically tens of rows per repo) so
+    /// S2 `resolver_inputs` blobs do not duplicate raw Markdown text on disk.
+    pub(crate) fn load_heading_docs(&self) -> Result<crate::model::FastMap<i64, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, doc FROM symbols WHERE kind = 'heading' AND doc != ''")?;
+        let mut rows = stmt.query([])?;
+        let mut out = crate::model::FastMap::default();
+        while let Some(r) = rows.next()? {
+            out.insert(r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
+        }
+        Ok(out)
     }
 
     /// Load ONLY `@default_export`, `@member:*`, and `<module>` bindings across the repo
@@ -5319,6 +5315,8 @@ impl GraphStore {
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
                 .then_with(|| a.4.file_path.cmp(&b.4.file_path))
                 .then_with(|| a.4.start_line.cmp(&b.4.start_line))
+                .then_with(|| a.4.qualified_name.cmp(&b.4.qualified_name))
+                .then_with(|| a.4.signature.cmp(&b.4.signature))
                 .then_with(|| a.4.id.cmp(&b.4.id))
         });
         if limit > 0 {

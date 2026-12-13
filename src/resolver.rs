@@ -2331,10 +2331,10 @@ fn dedup_resolved_edges(edges: Vec<ResolvedEdge>) -> Vec<ResolvedEdge> {
             2
         }
     };
-    let mut best: HashMap<
+    let mut best: crate::model::FastMap<
         (i64, i64, Option<i64>, Option<i64>, EdgeKind, Option<usize>),
         ResolvedEdge,
-    > = HashMap::with_capacity(edges.len());
+    > = crate::model::FastMap::with_capacity_and_hasher(edges.len(), Default::default());
     for e in edges {
         let key = (
             e.src_file_id,
@@ -2352,9 +2352,13 @@ fn dedup_resolved_edges(edges: Vec<ResolvedEdge>) -> Vec<ResolvedEdge> {
                 } else if e.weight < prev.weight {
                     false
                 } else if e.kind == EdgeKind::Imports {
-                    import_detail_prio(&e.detail) > import_detail_prio(&prev.detail)
+                    let np = import_detail_prio(&e.detail);
+                    let pp = import_detail_prio(&prev.detail);
+                    np > pp || (np == pp && e.detail.as_ref() < prev.detail.as_ref())
                 } else {
-                    !prev.detail.starts_with("reexport:") && e.detail.starts_with("reexport:")
+                    let nr = e.detail.starts_with("reexport:");
+                    let pr = prev.detail.starts_with("reexport:");
+                    (nr && !pr) || (nr == pr && e.detail.as_ref() < prev.detail.as_ref())
                 }
             }
         };
@@ -2362,7 +2366,18 @@ fn dedup_resolved_edges(edges: Vec<ResolvedEdge>) -> Vec<ResolvedEdge> {
             best.insert(key, e);
         }
     }
-    best.into_values().collect()
+    let mut out: Vec<ResolvedEdge> = best.into_values().collect();
+    out.sort_unstable_by(|a, b| {
+        a.src_file_id
+            .cmp(&b.src_file_id)
+            .then_with(|| a.dst_file_id.cmp(&b.dst_file_id))
+            .then_with(|| a.src_symbol_id.cmp(&b.src_symbol_id))
+            .then_with(|| a.dst_symbol_id.cmp(&b.dst_symbol_id))
+            .then_with(|| a.kind.as_code().cmp(&b.kind.as_code()))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.detail.as_ref().cmp(b.detail.as_ref()))
+    });
+    out
 }
 
 pub fn build_cochange_edges(
@@ -2742,6 +2757,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
         drop(blobs);
+        if !headings.is_empty() {
+            let h_docs = reader.load_heading_docs()?;
+            for h in &mut headings {
+                if let Some(doc) = h_docs.get(&h.1) {
+                    h.4 = doc.clone();
+                }
+            }
+        }
         timer.mark("resolver_load", &[]);
         timer.mark("resolver_order", &[]);
         (
@@ -3531,7 +3554,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             imports_by_file.entry(*fid).or_default().push(idx);
         }
     }
-    let imports_work: Vec<(i64, Vec<usize>)> = imports_by_file.into_iter().collect();
+    let mut imports_work: Vec<(i64, Vec<usize>)> = imports_by_file.into_iter().collect();
+    imports_work.sort_unstable_by_key(|(fid, _)| *fid);
     let imports_work_len = imports_work.len() as u128;
 
     struct FileLayer1Out {
@@ -4511,6 +4535,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 entry.push(child.clone());
             }
         }
+    }
+    for subs in subclasses_by_base.values_mut() {
+        subs.sort_unstable();
     }
 
     let mut py_property_ids: HashSet<i64> = HashSet::new();

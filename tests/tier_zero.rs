@@ -46,7 +46,11 @@ fn bulk_wal_space_is_reused_until_last_close() {
     store.set_meta("small", "1").unwrap();
     assert_eq!(fs::metadata(&wal).unwrap().len(), bulk_size);
     drop(store);
-    assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+    // Without PERSIST_WAL, SQLite checkpoints and removes the WAL/SHM sidecars on last close.
+    assert!(
+        !wal.exists() || fs::metadata(&wal).unwrap().len() == 0,
+        "WAL must be cleaned up on last close"
+    );
 }
 
 #[test]
@@ -59,10 +63,10 @@ fn cli_reopens_both_wals_and_fast_index_checks_skipped_files() {
     for db in ["index.db", "index-fts.db"] {
         for suffix in ["wal", "shm"] {
             let sidecar = root.join(format!(".ripgraph/{db}-{suffix}"));
-            assert!(sidecar.exists());
-            if suffix == "wal" {
-                assert_eq!(fs::metadata(&sidecar).unwrap().len(), 0, "{db}");
-            }
+            assert!(
+                !sidecar.exists(),
+                "sidecar {db}-{suffix} should be cleaned up on last close"
+            );
         }
     }
     let out = cli(root, &["index", "--json"]);
