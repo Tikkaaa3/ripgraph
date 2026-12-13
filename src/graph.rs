@@ -284,7 +284,16 @@ impl CodeGraph {
         damping: f64,
         iters: usize,
     ) -> HashMap<i64, f64> {
-        Self::file_pagerank_from_ids(self.files.keys().copied(), self.files.len(), &self.edges, seeds, damping, iters)
+        Self::file_pagerank_from_ids(
+            self.files.keys().copied(),
+            self.files.len(),
+            self.edges
+                .iter()
+                .map(|e| (e.src_file_id, e.dst_file_id, e.kind, e.weight)),
+            seeds,
+            damping,
+            iters,
+        )
     }
 
     /// Standalone file PageRank over raw `files` and `edges` without building a full `CodeGraph`.
@@ -295,19 +304,46 @@ impl CodeGraph {
         damping: f64,
         iters: usize,
     ) -> HashMap<i64, f64> {
-        Self::file_pagerank_from_ids(files.iter().map(|f| f.id), files.len(), edges, seeds, damping, iters)
+        Self::file_pagerank_from_ids(
+            files.iter().map(|f| f.id),
+            files.len(),
+            edges
+                .iter()
+                .map(|e| (e.src_file_id, e.dst_file_id, e.kind, e.weight)),
+            seeds,
+            damping,
+            iters,
+        )
     }
 
-    fn file_pagerank_from_ids<I>(
+    /// Standalone file PageRank over slim `(src_file_id, dst_file_id, kind, weight)` tuples.
+    pub(crate) fn compute_file_pagerank_slim(
+        files: &[FileRecord],
+        edges: &[(i64, i64, EdgeKind, f64)],
+        damping: f64,
+        iters: usize,
+    ) -> HashMap<i64, f64> {
+        Self::file_pagerank_from_ids(
+            files.iter().map(|f| f.id),
+            files.len(),
+            edges.iter().copied(),
+            None,
+            damping,
+            iters,
+        )
+    }
+
+    fn file_pagerank_from_ids<I, E>(
         file_ids: I,
         n: usize,
-        edges: &[GraphEdge],
+        edges: E,
         seeds: Option<&HashMap<i64, f64>>,
         damping: f64,
         iters: usize,
     ) -> HashMap<i64, f64>
     where
         I: Iterator<Item = i64>,
+        E: IntoIterator<Item = (i64, i64, EdgeKind, f64)>,
     {
         if n == 0 {
             return HashMap::new();
@@ -331,19 +367,19 @@ impl CodeGraph {
         let n_files = ids.len();
         let mut is_dst = vec![false; n_files];
         let mut links: Vec<(u32, u32, f64)> = Vec::new();
-        for e in edges {
-            if e.src_file_id == e.dst_file_id {
+        for (src_file_id, dst_file_id, kind, weight) in edges {
+            if src_file_id == dst_file_id {
                 continue;
             }
-            let w = match e.kind {
-                EdgeKind::Calls => e.weight * 1.2,
-                EdgeKind::References => e.weight * 1.05,
-                EdgeKind::Imports => e.weight * 1.0,
-                EdgeKind::Inherits => e.weight * 1.1,
-                EdgeKind::RouteLink => e.weight * 0.9,
-                EdgeKind::CoChange => e.weight * 0.6,
-                EdgeKind::TestOf => e.weight * 0.3,
-                EdgeKind::DocMentions => e.weight * 0.4,
+            let w = match kind {
+                EdgeKind::Calls => weight * 1.2,
+                EdgeKind::References => weight * 1.05,
+                EdgeKind::Imports => weight * 1.0,
+                EdgeKind::Inherits => weight * 1.1,
+                EdgeKind::RouteLink => weight * 0.9,
+                EdgeKind::CoChange => weight * 0.6,
+                EdgeKind::TestOf => weight * 0.3,
+                EdgeKind::DocMentions => weight * 0.4,
             };
             let mut slot = |id: i64, ids: &mut Vec<i64>, is_dst: &mut Vec<bool>| -> u32 {
                 *idx_of.entry(id).or_insert_with(|| {
@@ -352,8 +388,8 @@ impl CodeGraph {
                     (ids.len() - 1) as u32
                 })
             };
-            let s_i = slot(e.src_file_id, &mut ids, &mut is_dst);
-            let d_i = slot(e.dst_file_id, &mut ids, &mut is_dst);
+            let s_i = slot(src_file_id, &mut ids, &mut is_dst);
+            let d_i = slot(dst_file_id, &mut ids, &mut is_dst);
             is_dst[d_i as usize] = true;
             links.push((s_i, d_i, w));
         }

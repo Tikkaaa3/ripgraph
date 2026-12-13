@@ -1,5 +1,57 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
+
+/// Deterministic fast hasher backed by `foldhash::fast::FixedState`.
+/// Used in resolver/blob maps (never replacing `graph::IdMap`, whose order is output-visible).
+#[derive(Clone, Copy, Debug)]
+pub struct FastBuildHasher(foldhash::fast::FixedState);
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(foldhash::fast::FixedState::with_seed(0x9e37_79b9_7f4a_7c15))
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = <foldhash::fast::FixedState as BuildHasher>::Hasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        self.0.build_hasher()
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub type FastSet<T> = HashSet<T, FastBuildHasher>;
+
+pub trait FastCollectionExt {
+    fn new() -> Self;
+    fn with_capacity(capacity: usize) -> Self;
+}
+
+impl<K, V> FastCollectionExt for FastMap<K, V> {
+    #[inline]
+    fn new() -> Self {
+        HashMap::with_hasher(FastBuildHasher::default())
+    }
+    #[inline]
+    fn with_capacity(capacity: usize) -> Self {
+        HashMap::with_capacity_and_hasher(capacity, FastBuildHasher::default())
+    }
+}
+
+impl<T> FastCollectionExt for FastSet<T> {
+    #[inline]
+    fn new() -> Self {
+        HashSet::with_hasher(FastBuildHasher::default())
+    }
+    #[inline]
+    fn with_capacity(capacity: usize) -> Self {
+        HashSet::with_capacity_and_hasher(capacity, FastBuildHasher::default())
+    }
+}
 
 /// Returns true when a symbol signature carries a nested TS/TSX/JS function marker
 /// (`@nested ` for strictly local closures, `@escaping ` for closures returned by their owner).
@@ -100,6 +152,52 @@ impl Language {
     pub fn is_code(&self) -> bool {
         !matches!(self, Language::Markdown | Language::Unknown)
     }
+
+    #[inline]
+    pub fn as_code(&self) -> u8 {
+        match self {
+            Language::Rust => 0,
+            Language::TypeScript => 1,
+            Language::Tsx => 2,
+            Language::JavaScript => 3,
+            Language::Python => 4,
+            Language::Go => 5,
+            Language::CSharp => 6,
+            Language::Java => 7,
+            Language::C => 8,
+            Language::Cpp => 9,
+            Language::Ruby => 10,
+            Language::Php => 11,
+            Language::PowerShell => 12,
+            Language::Shell => 13,
+            Language::Sql => 14,
+            Language::Markdown => 15,
+            Language::Unknown => 16,
+        }
+    }
+
+    #[inline]
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0 => Language::Rust,
+            1 => Language::TypeScript,
+            2 => Language::Tsx,
+            3 => Language::JavaScript,
+            4 => Language::Python,
+            5 => Language::Go,
+            6 => Language::CSharp,
+            7 => Language::Java,
+            8 => Language::C,
+            9 => Language::Cpp,
+            10 => Language::Ruby,
+            11 => Language::Php,
+            12 => Language::PowerShell,
+            13 => Language::Shell,
+            14 => Language::Sql,
+            15 => Language::Markdown,
+            _ => Language::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -148,6 +246,41 @@ impl SymbolKind {
             "const" => SymbolKind::Constant,
             "module" => SymbolKind::Module,
             "heading" => SymbolKind::Heading,
+            _ => SymbolKind::Function,
+        }
+    }
+
+    #[inline]
+    pub fn as_code(&self) -> u8 {
+        match self {
+            SymbolKind::Function => 0,
+            SymbolKind::Method => 1,
+            SymbolKind::Class => 2,
+            SymbolKind::Struct => 3,
+            SymbolKind::Interface => 4,
+            SymbolKind::Trait => 5,
+            SymbolKind::Enum => 6,
+            SymbolKind::TypeAlias => 7,
+            SymbolKind::Constant => 8,
+            SymbolKind::Module => 9,
+            SymbolKind::Heading => 10,
+        }
+    }
+
+    #[inline]
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0 => SymbolKind::Function,
+            1 => SymbolKind::Method,
+            2 => SymbolKind::Class,
+            3 => SymbolKind::Struct,
+            4 => SymbolKind::Interface,
+            5 => SymbolKind::Trait,
+            6 => SymbolKind::Enum,
+            7 => SymbolKind::TypeAlias,
+            8 => SymbolKind::Constant,
+            9 => SymbolKind::Module,
+            10 => SymbolKind::Heading,
             _ => SymbolKind::Function,
         }
     }

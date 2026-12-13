@@ -1,6 +1,5 @@
-use crate::model::ParsedCall;
+use crate::model::{FastMap, ParsedCall};
 use anyhow::{bail, Result};
-use std::collections::HashMap;
 
 const FORMAT_VERSION: u8 = 1;
 
@@ -46,7 +45,7 @@ pub fn encode<'a>(calls: &'a [ParsedCall]) -> Vec<u8> {
         return Vec::new();
     }
     let mut strings: Vec<&'a str> = Vec::new();
-    let mut str_idx: HashMap<&'a str, usize> = HashMap::new();
+    let mut str_idx: FastMap<&'a str, usize> = FastMap::default();
     let mut intern = |s: &'a str| -> usize {
         if let Some(&id) = str_idx.get(s) {
             id
@@ -132,6 +131,44 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
         }
     }
     Ok(false)
+}
+
+/// Decode all calls from a format-v1 blob into borrowed `&str` tuples (zero String allocations),
+/// preserving exact call order. Used by Layer 2 workers (R-a).
+pub fn decode_borrowed<'a>(
+    blob: &'a [u8],
+    out: &mut Vec<(&'a str, Option<&'a str>, &'a str, usize)>,
+) -> Result<()> {
+    out.clear();
+    if blob.is_empty() {
+        return Ok(());
+    }
+    let mut pos = 0usize;
+    let strings = parse_string_table(blob, &mut pos)?;
+    let n_calls = read_varint(blob, &mut pos)?;
+    out.reserve(n_calls);
+    for _ in 0..n_calls {
+        let caller_sid = read_varint(blob, &mut pos)?;
+        let recv_plus1 = read_varint(blob, &mut pos)?;
+        let callee_sid = read_varint(blob, &mut pos)?;
+        let line = read_varint(blob, &mut pos)?;
+        let caller = *strings
+            .get(caller_sid)
+            .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
+        let recv = if recv_plus1 == 0 {
+            None
+        } else {
+            let r = *strings.get(recv_plus1 - 1).ok_or_else(|| {
+                anyhow::anyhow!("invalid receiver_sid {} in call blob", recv_plus1 - 1)
+            })?;
+            Some(r)
+        };
+        let callee = *strings
+            .get(callee_sid)
+            .ok_or_else(|| anyhow::anyhow!("invalid callee_sid {} in call blob", callee_sid))?;
+        out.push((caller, recv, callee, line));
+    }
+    Ok(())
 }
 
 /// Decode all calls from a format-v1 blob into `out`, preserving exact call order.

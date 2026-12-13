@@ -383,33 +383,54 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
         }
     }
 
-    let mut files_by_dir: HashMap<&str, Vec<(&str, i64, i64)>> =
-        HashMap::with_capacity(dir_stats.len());
-    let mut known_dirs: HashSet<&str> = HashSet::with_capacity(dir_stats.len());
-    for (d, _) in &dir_stats {
-        known_dirs.insert(d.as_str());
+    let mut dir_idx: crate::model::FastMap<&str, usize> =
+        crate::model::FastMap::with_capacity_and_hasher(dir_stats.len(), Default::default());
+    for (i, (d, _)) in dir_stats.iter().enumerate() {
+        dir_idx.insert(d.as_str(), i);
     }
-    for (rel, old_m, old_sz) in &file_stats {
+    let mut dir_counts = vec![0usize; dir_stats.len()];
+    for (rel, old_m, _) in &file_stats {
         if *old_m <= 0 {
             return StatCacheCheck::Fallback;
         }
+        let dir_rel = match rel.rsplit_once('/') {
+            Some((d, _)) => d,
+            None => "",
+        };
+        let Some(&idx) = dir_idx.get(dir_rel) else {
+            return StatCacheCheck::Fallback;
+        };
+        dir_counts[idx] += 1;
+    }
+    let mut dir_offsets = Vec::with_capacity(dir_stats.len() + 1);
+    let mut running = 0usize;
+    dir_offsets.push(0);
+    for &c in &dir_counts {
+        running += c;
+        dir_offsets.push(running);
+    }
+    let mut flat_files: Vec<(&str, i64, i64)> = vec![("", 0, 0); running];
+    let mut write_pos = dir_offsets[..dir_stats.len()].to_vec();
+    for (rel, old_m, old_sz) in &file_stats {
         let (dir_rel, fname) = match rel.rsplit_once('/') {
             Some((d, f)) => (d, f),
             None => ("", rel.as_str()),
         };
-        if !known_dirs.contains(dir_rel) {
-            return StatCacheCheck::Fallback;
-        }
-        files_by_dir
-            .entry(dir_rel)
-            .or_default()
-            .push((fname, *old_m, *old_sz));
+        let idx = dir_idx[dir_rel];
+        let pos = write_pos[idx];
+        flat_files[pos] = (fname, *old_m, *old_sz);
+        write_pos[idx] = pos + 1;
     }
+    drop(dir_idx);
+    drop(dir_counts);
+    drop(write_pos);
 
     let scan_results: Vec<(Vec<String>, Option<(String, Option<i64>)>)> = dir_stats
         .par_iter()
-        .filter_map(|(dir_rel, old_dir_hash)| {
-            let exp_files = files_by_dir.get(dir_rel.as_str());
+        .enumerate()
+        .filter_map(|(i, (dir_rel, old_dir_hash))| {
+            let ef = &flat_files[dir_offsets[i]..dir_offsets[i + 1]];
+            let exp_files = (!ef.is_empty()).then_some(ef);
             let abs_dir = if dir_rel.is_empty() {
                 repo_root.to_path_buf()
             } else {
@@ -435,8 +456,11 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
             let mut xor_acc: u64 = 0;
             let mut count: u64 = 0;
             let want_files = exp_files.is_some();
-            let mut seen_files: HashMap<String, (i64, i64)> =
-                HashMap::with_capacity(exp_files.map(|v| v.len()).unwrap_or(0));
+            let mut seen_files: crate::model::FastMap<String, (i64, i64)> =
+                crate::model::FastMap::with_capacity_and_hasher(
+                    exp_files.map(|v| v.len()).unwrap_or(0),
+                    Default::default(),
+                );
 
             for entry_res in rd.flatten() {
                 let Ok(name) = entry_res.file_name().into_string() else {
@@ -1224,8 +1248,8 @@ fn sync_files_with_timer(
     }
 
     let t0 = Instant::now();
-    let mut store = GraphStore::open(repo_root)?;
-    let existing = store.existing_file_hashes()?;
+    let mut store = GraphStore::open_for_lookup(repo_root)?;
+    let has_existing_files = store.has_files()?;
 
     let mut parsed_vec = Vec::new();
     let mut deleted_rels = Vec::new();
@@ -1256,8 +1280,11 @@ fn sync_files_with_timer(
     } else {
         paths.iter().map(parse).collect()
     };
-    for result in results {
-        let (rel, missing, parsed) = result?;
+    let parsed_items: Vec<_> = results.into_iter().collect::<Result<_>>()?;
+    let existing = store.existing_file_hashes_for_paths(
+        parsed_items.iter().map(|(rel, _, _)| rel.as_str()),
+    )?;
+    for (rel, missing, parsed) in parsed_items {
         if git::is_config_file_path(&rel) {
             any_path_is_cfg = true;
         }
@@ -1278,20 +1305,14 @@ fn sync_files_with_timer(
 
     let files_parsed = parsed_vec.len();
     let prepared: Vec<_> = parsed_vec.into_iter().map(store::prepare_parsed_file).collect();
-    let changes = if !any_path_is_cfg && !existing.is_empty() {
+    let changes = if !any_path_is_cfg && has_existing_files {
         store::ChangeSet::capture(&store, &prepared, &deleted_rels)?
     } else {
         None
     };
 
     let removed = if !deleted_rels.is_empty() {
-        let del_set: HashSet<&str> = deleted_rels.iter().map(String::as_str).collect();
-        let keep: HashSet<String> = existing
-            .keys()
-            .filter(|k| !del_set.contains(k.as_str()))
-            .cloned()
-            .collect();
-        store.remove_missing_files(&keep)?
+        store.remove_files_by_paths(&deleted_rels)?
     } else {
         0
     };
@@ -2618,7 +2639,7 @@ pub fn run_map_with_options(
     let mut store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
     let edges = store.all_edges_for_pagerank()?;
-    let pr = CodeGraph::compute_file_pagerank(&files, &edges, None, 0.85, 20);
+    let pr = CodeGraph::compute_file_pagerank_slim(&files, &edges, 0.85, 20);
     drop(edges);
 
     // Rank filtered files first so we only load symbols for files that can possibly fit
@@ -4882,17 +4903,35 @@ pub fn run_report(
 }
 
 pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
-    let store = ensure_synced(repo_root, false)?;
-    let (files_count, symbols_count, edges_count, langs, edge_kinds) = store.stats_summary()?;
+    let db_path = store::resolve_db_path(repo_root);
+    let ro_result = if db_path.exists() {
+        GraphStore::open_readonly_main(repo_root).ok().and_then(|ro| {
+            if ro.schema_is_current() && ro.has_files().unwrap_or(false) {
+                ro.stats_summary().ok().map(|s| (ro.db_path.clone(), s))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let (db_path, (files_count, symbols_count, edges_count, langs, edge_kinds)) =
+        if let Some(res) = ro_result {
+            res
+        } else {
+            let store = ensure_synced(repo_root, false)?;
+            let summary = store.stats_summary()?;
+            (store.db_path.clone(), summary)
+        };
 
-    let db_bytes = fs::metadata(&store.db_path).map(|m| m.len()).unwrap_or(0);
+    let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
     let (laya_up, clef_up) = reranker::classifier_status();
 
     let _ = EdgeKind::Calls;
     Ok(serde_json::json!({
         "repo": repo_root.display().to_string(),
-        "db_path": store.db_path.display().to_string(),
+        "db_path": db_path.display().to_string(),
         "db_bytes": db_bytes,
         "files": files_count,
         "symbols": symbols_count,

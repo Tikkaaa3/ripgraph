@@ -1,6 +1,7 @@
 //! Compact per-file binary blob for function-scoped local variable bindings.
 //! Cross-file scopes (`<module>`, `@default_export`, `@member:*`) remain in the
 //! small `bindings` table; all other scopes are interned per file here.
+use crate::model::FastMap;
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 
@@ -51,7 +52,7 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<usize> {
 /// in exact input order.
 pub(crate) fn encode<'a>(bindings: &'a [(String, String, String)]) -> Vec<u8> {
     let mut strings: Vec<&'a str> = Vec::new();
-    let mut str_idx: HashMap<&'a str, usize> = HashMap::new();
+    let mut str_idx: FastMap<&'a str, usize> = FastMap::default();
     let mut intern = |s: &'a str| -> usize {
         if let Some(&id) = str_idx.get(s) {
             id
@@ -115,6 +116,37 @@ fn parse_string_table<'a>(blob: &'a [u8], pos: &mut usize) -> Result<Vec<&'a str
         strings.push(s);
     }
     Ok(strings)
+}
+
+/// Decode all function-scoped bindings into borrowed `scope -> var -> type_hint` maps
+/// (zero String allocations), preserving last-wins order. Used by Layer 2 workers (R-a).
+pub(crate) fn decode_borrowed_into<'a>(
+    blob: &'a [u8],
+    out: &mut FastMap<&'a str, FastMap<&'a str, &'a str>>,
+) -> Result<()> {
+    out.clear();
+    if blob.is_empty() {
+        return Ok(());
+    }
+    let mut pos = 0;
+    let strings = parse_string_table(blob, &mut pos)?;
+    let n = read_varint(blob, &mut pos)?;
+    for _ in 0..n {
+        let sid = read_varint(blob, &mut pos)?;
+        let vid = read_varint(blob, &mut pos)?;
+        let hid = read_varint(blob, &mut pos)?;
+        let scope = *strings
+            .get(sid)
+            .ok_or_else(|| anyhow::anyhow!("invalid scope id {} in binding blob", sid))?;
+        let var = *strings
+            .get(vid)
+            .ok_or_else(|| anyhow::anyhow!("invalid var id {} in binding blob", vid))?;
+        let hint = *strings
+            .get(hid)
+            .ok_or_else(|| anyhow::anyhow!("invalid hint id {} in binding blob", hid))?;
+        out.entry(scope).or_default().insert(var, hint);
+    }
+    Ok(())
 }
 
 /// Decode all function-scoped bindings into `scope -> var -> type_hint` preserving last-wins order.

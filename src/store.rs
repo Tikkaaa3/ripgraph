@@ -6,13 +6,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-mod bindblob;
+pub(crate) mod bindblob;
 mod sync;
 pub(crate) use sync::ChangeSet;
 pub(crate) mod interface;
+pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "45";
+const SCHEMA_VERSION: &str = "46";
 const BULK_BATCH_ROWS: usize = 64;
 
 fn multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
@@ -248,6 +249,7 @@ pub const SYM_FLAG_NESTED_LOCAL: u16 = 1 << 6;
 pub const SYM_FLAG_ESCAPING: u16 = 1 << 7;
 /// TS ambient declaration (`declare ...`, incl. members of `declare global {}` / `declare module`).
 pub const SYM_FLAG_AMBIENT: u16 = 1 << 8;
+pub const SYM_FLAG_TEST_NESTED: u16 = 1 << 9;
 
 /// Lightweight symbol representation for `resolver.rs` (omits `doc`, duplicated `file_path`,
 /// and full `signature` strings — cuts resolver symbol memory by ~70%).
@@ -300,6 +302,10 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_escaping_nested(&self) -> bool {
         (self.flags & SYM_FLAG_ESCAPING) != 0
+    }
+    #[inline]
+    pub fn is_test_nested(&self) -> bool {
+        (self.flags & SYM_FLAG_TEST_NESTED) != 0
     }
 }
 
@@ -526,6 +532,7 @@ pub struct PreparedParsedFile {
     pub call_names: Vec<String>,
     pub py_prop_sets: Vec<(String, String)>,
     pub binding_blob: Vec<u8>,
+    pub resolver_blob: Vec<u8>,
 }
 
 pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
@@ -553,8 +560,8 @@ pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
         .collect();
     let n_calls = pf.calls.len();
     let call_blob = crate::callblob::encode(&pf.calls);
-    let mut name_set: std::collections::HashSet<&str> =
-        std::collections::HashSet::with_capacity(pf.calls.len().min(256));
+    let mut name_set: crate::model::FastSet<&str> =
+        crate::model::FastSet::with_capacity_and_hasher(pf.calls.len().min(256), Default::default());
     let mut py_prop_sets: Vec<(String, String)> = Vec::new();
     for c in &pf.calls {
         name_set.insert(c.callee_name.as_str());
@@ -569,10 +576,11 @@ pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
     call_names.sort_unstable();
     // W1: free ParsedCall structs on the parse worker thread.
     pf.calls = Vec::new();
-    // Compute fingerprints before splitting function-scoped bindings out of `pf.local_bindings`.
-    let fingerprints = Fingerprints::new(&pf, &py_prop_sets, &call_blob);
-    // W4: encode function-scoped bindings into one per-file blob on the worker and retain only cross-file rows.
+    // W4: encode function-scoped bindings into one per-file blob before stripping non-crossfile rows.
     let binding_blob = bindblob::encode(&pf.local_bindings);
+    // S2 + R-b: precompute flags, return types, S2 resolver blob, and S0 fingerprints on the worker.
+    let (resolver_blob, fingerprints) =
+        resblob::encode_with_fingerprints(&pf, &py_prop_sets, &binding_blob, &call_blob);
     pf.local_bindings
         .retain(|(scope, _, _)| bindblob::is_crossfile_scope(scope));
     PreparedParsedFile {
@@ -586,6 +594,7 @@ pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
         call_names,
         py_prop_sets,
         binding_blob,
+        resolver_blob,
     }
 }
 
@@ -605,6 +614,18 @@ pub struct GraphStore {
     pub db_path: PathBuf,
     pub fts_db_path: PathBuf,
     last_bulk_symbols: usize,
+    last_bulk_resolver_blobs: Vec<(FileRecord, i64, Vec<u8>)>,
+    bulk_ingest_indexes_deferred: bool,
+    pending_ingest_indexes: Option<std::thread::JoinHandle<Result<()>>>,
+    pending_fts_gen: Option<String>,
+}
+
+impl Drop for GraphStore {
+    fn drop(&mut self) {
+        if let Some(h) = self.pending_ingest_indexes.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 pub fn resolve_fts_db_path(repo_root: &Path) -> PathBuf {
@@ -829,24 +850,62 @@ impl Drop for FkOffGuard<'_> {
 
 const INGEST_INDEXES_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_call_names_name ON call_names(callee_name);
+    CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
+    CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+    CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
+    CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
+    CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
     CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
     CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
-    CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
     CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
     CREATE INDEX IF NOT EXISTS idx_bindings_file ON bindings(file_id);
     CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
     CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
     CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
     CREATE INDEX IF NOT EXISTS idx_barrel_exports_src ON barrel_exports(src_file_id);
-    CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
-    CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-    CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
-    CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
 ";
 
 impl GraphStore {
     pub fn open(repo_root: &Path) -> Result<Self> {
         Self::open_with_mapping(repo_root, true)
+    }
+
+    /// Read-only main-DB handle without attaching `fts` (used by `stats` so it reads from
+    /// shared OS mmap without mapping or parsing the separate FTS database).
+    pub(crate) fn open_readonly_main(repo_root: &Path) -> Result<Self> {
+        let db_path = resolve_db_path(repo_root);
+        let fts_db_path = fts_db_path_for(&db_path);
+        let conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening read-only SQLite db {}", db_path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA query_only = ON;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16384;
+            ",
+        )?;
+        conn.execute_batch(SCAN_MAPPING)?;
+        Ok(Self {
+            conn,
+            db_path,
+            fts_db_path,
+            last_bulk_symbols: 0,
+            last_bulk_resolver_blobs: Vec::new(),
+            bulk_ingest_indexes_deferred: false,
+            pending_ingest_indexes: None,
+            pending_fts_gen: None,
+        })
+    }
+
+    pub(crate) fn schema_is_current(&self) -> bool {
+        self.get_meta("schema_version")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(SCHEMA_VERSION)
     }
 
     pub(crate) fn open_for_lookup(repo_root: &Path) -> Result<Self> {
@@ -901,6 +960,10 @@ impl GraphStore {
             db_path,
             fts_db_path,
             last_bulk_symbols: 0,
+            last_bulk_resolver_blobs: Vec::new(),
+            bulk_ingest_indexes_deferred: false,
+            pending_ingest_indexes: None,
+            pending_fts_gen: None,
         };
         store.init_schema(fts_existed)?;
         Ok(store)
@@ -977,6 +1040,36 @@ impl GraphStore {
             db_path: self.db_path.clone(),
             fts_db_path: self.fts_db_path.clone(),
             last_bulk_symbols: 0,
+            last_bulk_resolver_blobs: Vec::new(),
+            bulk_ingest_indexes_deferred: false,
+            pending_ingest_indexes: None,
+            pending_fts_gen: None,
+        })
+    }
+
+    /// R-a: open an independent read-only WAL connection from `db_path` for Layer 2 prefetching.
+    pub(crate) fn open_readonly_from_path(db_path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening read-only SQLite db {}", db_path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16384;
+            ",
+        )?;
+        conn.execute_batch(SCAN_MAPPING)?;
+        Ok(Self {
+            conn,
+            db_path: db_path.to_path_buf(),
+            fts_db_path: fts_db_path_for(db_path),
+            last_bulk_symbols: 0,
+            last_bulk_resolver_blobs: Vec::new(),
+            bulk_ingest_indexes_deferred: false,
+            pending_ingest_indexes: None,
+            pending_fts_gen: None,
         })
     }
 
@@ -1117,18 +1210,37 @@ impl GraphStore {
             DROP INDEX IF EXISTS idx_literals_val;
             ",
         )?;
+        self.bulk_ingest_indexes_deferred = true;
         Ok(())
     }
 
     /// Recreate secondary ingestion indexes in one sequential pass after bulk full-repo writes.
     pub fn create_ingest_indexes(&mut self) -> Result<()> {
-        let sort = IndexSort::new(&mut self.conn)?;
-        sort.0.execute_batch(INGEST_INDEXES_SQL)?;
+        self.bulk_ingest_indexes_deferred = false;
+        if let Some(handle) = self.pending_ingest_indexes.take() {
+            match handle.join() {
+                Ok(res) => res?,
+                Err(_) => anyhow::bail!("ingest index builder thread panicked"),
+            }
+        } else {
+            let sort = IndexSort::new(&mut self.conn)?;
+            sort.0.execute_batch(INGEST_INDEXES_SQL)?;
+        }
+        if let Some(gen) = self.pending_fts_gen.take() {
+            self.set_meta("fts_generation", &gen)?;
+        }
         Ok(())
     }
 
+    pub(crate) fn take_pending_ingest_indexes(
+        &mut self,
+    ) -> Option<std::thread::JoinHandle<Result<()>>> {
+        self.bulk_ingest_indexes_deferred = false;
+        self.pending_ingest_indexes.take()
+    }
+
     /// W7: build deferred ingestion indexes on an independent writer connection while
-    /// the resolver loads and builds maps on its read-only WAL connection.
+    /// FTS finishes committing and the resolver decodes S2 blobs and builds maps.
     pub(crate) fn create_ingest_indexes_on_path(db_path: &Path) -> Result<()> {
         let mut conn = Connection::open_with_flags(
             db_path,
@@ -1383,6 +1495,69 @@ impl GraphStore {
         Ok(map)
     }
 
+    /// Point-lookup variant of `existing_file_hashes` for incremental `sync` of a bounded path set.
+    pub(crate) fn existing_file_hashes_for_paths<'a, I>(
+        &self,
+        paths: I,
+    ) -> Result<HashMap<String, (i64, String, i64)>>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, hash, mtime FROM files WHERE path = ?1")?;
+        let mut map = HashMap::new();
+        for p in paths {
+            if map.contains_key(p) {
+                continue;
+            }
+            if let Some(row) = stmt
+                .query_row(params![p], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .optional()?
+            {
+                map.insert(p.to_string(), row);
+            }
+        }
+        Ok(map)
+    }
+
+    pub(crate) fn remove_files_by_paths(&mut self, paths: &[String]) -> Result<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut removed = 0usize;
+        for path in paths {
+            let id_opt: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM files WHERE path = ?1",
+                    params![path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id_opt {
+                tx.execute(
+                    "DELETE FROM fts.symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?1)",
+                    params![id],
+                )?;
+                tx.execute("DELETE FROM fts.files_fts WHERE rowid = ?1", params![id])?;
+                tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            bump_graph_gen_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn remove_missing_files(
         &mut self,
         keep_paths: &std::collections::HashSet<String>,
@@ -1592,15 +1767,15 @@ impl GraphStore {
                     tx.last_insert_rowid()
                 };
 
-                save_inputs.execute(params![file_id, &prep.fingerprints.0[..]])?;
                 let mut previous = old_symbols.into_iter();
                 file_fts_stmt.execute(params![
                     file_id,
                     prep.path_tokens.as_ref(),
                     &prep.file_content_tokens
                 ])?;
-                for (s, (name_tokens, sig_tokens, body_tokens)) in
-                    pf.symbols.iter().zip(prep.sym_tokens.iter())
+                let mut first_sym_id = 0i64;
+                for (sym_idx, (s, (name_tokens, sig_tokens, body_tokens))) in
+                    pf.symbols.iter().zip(prep.sym_tokens.iter()).enumerate()
                 {
                     sym_stmt.execute(params![
                         file_id,
@@ -1615,6 +1790,17 @@ impl GraphStore {
                         if s.is_test { 1 } else { 0 }
                     ])?;
                     let sym_id = tx.last_insert_rowid();
+                    if sym_idx == 0 {
+                        first_sym_id = sym_id;
+                    } else {
+                        anyhow::ensure!(
+                            sym_id == first_sym_id + sym_idx as i64,
+                            "non-contiguous symbol id {} (expected {}) for file {}",
+                            sym_id,
+                            first_sym_id + sym_idx as i64,
+                            pf.rel_path
+                        );
+                    }
                     if let Some(old) = previous.next() {
                         interface::remap(&tx, old, sym_id)?;
                     }
@@ -1632,6 +1818,12 @@ impl GraphStore {
                         sup_stmt.execute(params![file_id, s.qualified_name, sup])?;
                     }
                 }
+                save_inputs.execute(params![
+                    file_id,
+                    &prep.fingerprints.0[..],
+                    first_sym_id,
+                    prep.resolver_blob.as_slice()
+                ])?;
                 for imp in &pf.imports {
                     imp_stmt.execute(params![
                         file_id,
@@ -1797,8 +1989,10 @@ impl GraphStore {
             Ok(())
         });
 
+        self.last_bulk_resolver_blobs.clear();
         let mut count = 0usize;
         let mut sym_count = 0usize;
+        let mut bulk_blobs: Vec<(FileRecord, i64, Vec<u8>)> = Vec::new();
         let main_res: Result<()> = (|| {
             let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
             let tx = fk_guard.conn.transaction()?;
@@ -1927,6 +2121,7 @@ impl GraphStore {
                         call_names,
                         py_prop_sets,
                         binding_blob,
+                        resolver_blob,
                     } = prep;
 
                     ins_file_stmt.execute(params![
@@ -1942,12 +2137,12 @@ impl GraphStore {
                     ])?;
                     let file_id = tx.last_insert_rowid();
 
-                    save_inputs.execute(params![file_id, &fingerprints.0[..]])?;
                     sym_count += pf.symbols.len();
                     let mut fts_syms = Vec::with_capacity(pf.symbols.len());
+                    let mut first_sym_id = 0i64;
                     // W1: move per-symbol token Strings and `doc` into FtsFileBatch with zero clones.
-                    for (s, (name_tokens, sig_tokens, body_tokens)) in
-                        pf.symbols.into_iter().zip(sym_tokens.into_iter())
+                    for (sym_idx, (s, (name_tokens, sig_tokens, body_tokens))) in
+                        pf.symbols.into_iter().zip(sym_tokens.into_iter()).enumerate()
                     {
                         sym_stmt.execute(params![
                             file_id,
@@ -1962,6 +2157,17 @@ impl GraphStore {
                             if s.is_test { 1 } else { 0 }
                         ])?;
                         let sym_id = tx.last_insert_rowid();
+                        if sym_idx == 0 {
+                            first_sym_id = sym_id;
+                        } else {
+                            anyhow::ensure!(
+                                sym_id == first_sym_id + sym_idx as i64,
+                                "non-contiguous symbol id {} (expected {}) for file {}",
+                                sym_id,
+                                first_sym_id + sym_idx as i64,
+                                pf.rel_path
+                            );
+                        }
                         if !crate::model::is_nested_sig(&s.signature) {
                             fts_syms.push((
                                 sym_id,
@@ -1985,6 +2191,27 @@ impl GraphStore {
                             }
                         }
                     }
+                    save_inputs.execute(params![
+                        file_id,
+                        &fingerprints.0[..],
+                        first_sym_id,
+                        resolver_blob.as_slice()
+                    ])?;
+                    // R-d: hand compact per-file S2 blobs directly to the resolver.
+                    bulk_blobs.push((
+                        FileRecord {
+                            id: file_id,
+                            path: pf.rel_path,
+                            language: pf.language,
+                            hash: String::new(),
+                            mtime: 0,
+                            line_count: 0,
+                            is_test: pf.is_test,
+                            is_module: pf.is_es_module,
+                        },
+                        first_sym_id,
+                        resolver_blob,
+                    ));
                     let _ = fts_tx.send(FtsFileBatch {
                         file_id,
                         path_tokens,
@@ -2138,22 +2365,47 @@ impl GraphStore {
             Ok(())
         })();
 
+        // W7: start building deferred ingest indexes immediately after main DB commits so
+        // they overlap with the FTS thread's flush/commit (~300ms uncontended) AND resolver load/maps.
+        if main_res.is_ok() && self.bulk_ingest_indexes_deferred {
+            let p = self.db_path.clone();
+            self.pending_ingest_indexes =
+                Some(std::thread::spawn(move || GraphStore::create_ingest_indexes_on_path(&p)));
+        }
+
         let fts_res = match fts_handle.join() {
             Ok(r) => r,
             Err(_) => Err(anyhow::anyhow!("FTS writer thread panicked")),
         };
         let attach_res = self.attach_fts();
+        if main_res.is_err() || fts_res.is_err() || attach_res.is_err() {
+            if let Some(h) = self.pending_ingest_indexes.take() {
+                let _ = h.join();
+            }
+        }
         main_res?;
         fts_res?;
         attach_res?;
         self.last_bulk_symbols = sym_count;
-        self.set_meta("fts_generation", &new_gen)?;
+        self.last_bulk_resolver_blobs = bulk_blobs;
+        if self.pending_ingest_indexes.is_some() {
+            // Defer stamping `fts_generation` until after `pending_ingest_indexes` releases the
+            // write lock on `index.db` (stamped inside `begin_bulk_edge_tx` or `create_ingest_indexes`).
+            self.pending_fts_gen = Some(new_gen);
+        } else {
+            self.set_meta("fts_generation", &new_gen)?;
+        }
         timer.mark("ingest_commit", &[]);
         Ok(count)
     }
 
     pub(crate) fn last_bulk_symbols(&self) -> usize {
         self.last_bulk_symbols
+    }
+
+    /// R-d: take the compact per-file S2 blobs captured during bulk ingest (emptying the cache).
+    pub(crate) fn take_bulk_resolver_blobs(&mut self) -> Vec<(FileRecord, i64, Vec<u8>)> {
+        std::mem::take(&mut self.last_bulk_resolver_blobs)
     }
 
     pub fn replace_edges(&mut self, edges: &[GraphEdge]) -> Result<()> {
@@ -2275,12 +2527,20 @@ impl GraphStore {
         &'a mut self,
         drop_indexes: bool,
     ) -> Result<EdgeBatchWriter<'a>> {
+        let pending_fts_gen = self.pending_fts_gen.take();
         self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
         if drop_indexes {
             self.conn
                 .execute_batch("PRAGMA threads = 0; PRAGMA temp_store = FILE;")?;
         }
         let tx = self.conn.transaction()?;
+        if let Some(gen) = pending_fts_gen {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('fts_generation', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![gen],
+            )?;
+        }
         if drop_indexes {
             tx.execute_batch(
                 "
@@ -2383,6 +2643,126 @@ impl GraphStore {
         let mut writer = EdgeBatchWriter::new(tx, Some(diff), EdgeDetailCache::new_incremental());
         writer.write_edges(edges)?;
         writer.finish_diff()
+    }
+
+    /// S2: load all files and their compact per-file resolver blobs in one table scan.
+    /// Returns `Ok(None)` if `resolver_inputs` is absent or any file lacks an S2 blob,
+    /// allowing fallback to the legacy 6-table loader (e.g., tests dropping `resolver_inputs`).
+    pub(crate) fn load_resolver_blobs(&self) -> Result<Option<Vec<(FileRecord, i64, Vec<u8>)>>> {
+        let has_table: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='resolver_inputs')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_table {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.path, f.language, f.is_test, f.is_module, ri.first_sym_id, ri.blob
+             FROM files f
+             LEFT JOIN resolver_inputs ri ON ri.file_id = f.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let blob_ref = r.get_ref(6)?;
+            let blob_bytes = match blob_ref {
+                rusqlite::types::ValueRef::Blob(b) if !b.is_empty() => b.to_vec(),
+                _ => return Ok(None),
+            };
+            let first_sym_id: i64 = r.get(5)?;
+            let lang = Language::from_str(r.get_ref(2)?.as_str()?);
+            let file = FileRecord {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                language: lang,
+                hash: String::new(),
+                mtime: 0,
+                line_count: 0,
+                is_test: r.get::<_, i64>(3)? != 0,
+                is_module: r.get::<_, i64>(4)? != 0,
+            };
+            out.push((file, first_sym_id, blob_bytes));
+        }
+        Ok(Some(out))
+    }
+
+    /// R-a: fetch raw `file_calls` and `file_bindings` blobs for a contiguous `file_id` range
+    /// without decoding strings on the reader thread. Merges both PK-ordered streams in O(N).
+    pub(crate) fn raw_call_and_binding_blobs_for_range(
+        &self,
+        min_fid: i64,
+        max_fid: i64,
+    ) -> Result<Vec<(i64, Vec<u8>, Vec<u8>)>> {
+        let mut call_stmt = self.conn.prepare_cached(
+            "SELECT file_id, blob FROM file_calls WHERE file_id BETWEEN ?1 AND ?2 ORDER BY file_id",
+        )?;
+        let mut bind_stmt = self.conn.prepare_cached(
+            "SELECT file_id, blob FROM file_bindings WHERE file_id BETWEEN ?1 AND ?2 ORDER BY file_id",
+        )?;
+        let mut calls: Vec<(i64, Vec<u8>)> = Vec::new();
+        {
+            let mut rows = call_stmt.query(params![min_fid, max_fid])?;
+            while let Some(r) = rows.next()? {
+                let fid: i64 = r.get(0)?;
+                let blob = r.get_ref(1)?.as_blob()?.to_vec();
+                calls.push((fid, blob));
+            }
+        }
+        let mut binds: Vec<(i64, Vec<u8>)> = Vec::new();
+        {
+            let mut rows = bind_stmt.query(params![min_fid, max_fid])?;
+            while let Some(r) = rows.next()? {
+                let fid: i64 = r.get(0)?;
+                let blob = r.get_ref(1)?.as_blob()?.to_vec();
+                binds.push((fid, blob));
+            }
+        }
+        // Two-pointer merge by ascending file_id (we only need bindings for files that have calls).
+        let mut out = Vec::with_capacity(calls.len());
+        let mut bi = 0usize;
+        for (fid, cblob) in calls {
+            while bi < binds.len() && binds[bi].0 < fid {
+                bi += 1;
+            }
+            let bblob = if bi < binds.len() && binds[bi].0 == fid {
+                let b = std::mem::take(&mut binds[bi].1);
+                bi += 1;
+                b
+            } else {
+                Vec::new()
+            };
+            out.push((fid, cblob, bblob));
+        }
+        Ok(out)
+    }
+
+    /// R-a: fetch raw `file_calls` and `file_bindings` blobs for specific `file_ids` (scoped sync).
+    pub(crate) fn raw_call_and_binding_blobs_for_files(
+        &self,
+        fids: &[i64],
+    ) -> Result<Vec<(i64, Vec<u8>, Vec<u8>)>> {
+        let mut call_stmt = self
+            .conn
+            .prepare_cached("SELECT blob FROM file_calls WHERE file_id = ?1")?;
+        let mut bind_stmt = self
+            .conn
+            .prepare_cached("SELECT blob FROM file_bindings WHERE file_id = ?1")?;
+        let mut out = Vec::with_capacity(fids.len());
+        for &fid in fids {
+            let cblob: Option<Vec<u8>> = call_stmt
+                .query_row(params![fid], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
+                .optional()?;
+            let Some(cblob) = cblob else {
+                continue;
+            };
+            let bblob: Vec<u8> = bind_stmt
+                .query_row(params![fid], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
+                .optional()?
+                .unwrap_or_default();
+            out.push((fid, cblob, bblob));
+        }
+        Ok(out)
     }
 
     /// Load slim `ResolverSymbol` rows without `JOIN files` or `ORDER BY`, extracting signature
@@ -2640,9 +3020,9 @@ impl GraphStore {
     }
 
     /// Load existing `inherits` `(src_symbol_id, dst_symbol_id)` pairs from files NOT in `exclude_fids`.
-    pub fn existing_inherits_edges_excluding(
+    pub fn existing_inherits_edges_excluding<S: std::hash::BuildHasher>(
         &self,
-        exclude_fids: &std::collections::HashSet<i64>,
+        exclude_fids: &std::collections::HashSet<i64, S>,
     ) -> Result<Vec<(i64, i64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT src_file_id, src_symbol_id, dst_symbol_id
@@ -3250,8 +3630,9 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Slim cross-file edge load for `map` PageRank (omits `detail` dictionary and self-file edges).
-    pub(crate) fn all_edges_for_pagerank(&self) -> Result<Vec<GraphEdge>> {
+    /// Slim cross-file edge load for `map` PageRank (omits `detail` dictionary, unused `GraphEdge`
+    /// fields, and self-file edges — 24 B/edge instead of 96 B).
+    pub(crate) fn all_edges_for_pagerank(&self) -> Result<Vec<(i64, i64, EdgeKind, f64)>> {
         let mut out = Vec::new();
         let _ = out.try_reserve_exact(self.edge_count()?);
         let mut stmt = self.conn.prepare(
@@ -3259,16 +3640,12 @@ impl GraphStore {
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            out.push(GraphEdge {
-                src_file_id: r.get(0)?,
-                dst_file_id: r.get(1)?,
-                src_symbol_id: None,
-                dst_symbol_id: None,
-                kind: EdgeKind::from_code(r.get(2)?),
-                weight: r.get(3)?,
-                line: None,
-                detail: Cow::Borrowed(""),
-            });
+            out.push((
+                r.get(0)?,
+                r.get(1)?,
+                EdgeKind::from_code(r.get(2)?),
+                r.get(3)?,
+            ));
         }
         Ok(out)
     }
@@ -5397,7 +5774,6 @@ impl GraphStore {
     /// Load ONLY non-test files and deduplicated high-confidence cross-file structural edges
     /// for `ripgraph cycles` (0 symbols loaded, ~10–20 MB RAM instead of full-graph load).
     pub fn load_cycles_graph(&self) -> Result<crate::graph::CodeGraph> {
-        let files = self.all_files()?;
         // Pre-classify detail prefixes once over the small dictionary table (1 byte/id, no per-edge LIKE).
         const CYCLE_CLASSES: [&str; 7] = [
             "",
@@ -5408,76 +5784,102 @@ impl GraphStore {
             "type_checking:",
             "type_only:",
         ];
-        let detail_classes: Vec<u8> = {
-            let max_id: i64 = self.conn.query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM edge_details",
-                [],
-                |r| r.get(0),
+        // Scan and deduplicate edges first so `detail_classes`, `seen_cycles`, and SQLite cursor
+        // state are all freed before loading `files` and building `CodeGraph`.
+        let edges = {
+            let detail_classes: Vec<u8> = {
+                let max_id: i64 = self.conn.query_row(
+                    "SELECT COALESCE(MAX(id), 0) FROM edge_details",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let mut v = vec![0u8; (max_id as usize) + 1];
+                let mut dstmt = self.conn.prepare("SELECT id, text FROM edge_details")?;
+                let mut drows = dstmt.query([])?;
+                while let Some(r) = drows.next()? {
+                    let id = r.get::<_, i64>(0)? as usize;
+                    let txt = r.get_ref(1)?.as_str()?;
+                    let cls = if txt.starts_with("mod_decl:") {
+                        1
+                    } else if txt.starts_with("reexport:") {
+                        2
+                    } else if txt.starts_with("lazy_import:") {
+                        3
+                    } else if txt.starts_with("barrel_resolved:") {
+                        4
+                    } else if txt.starts_with("type_checking:") {
+                        5
+                    } else if txt.starts_with("type_only:") {
+                        6
+                    } else {
+                        0
+                    };
+                    if id < v.len() {
+                        v[id] = cls;
+                    }
+                }
+                v
+            };
+            let mut stmt = self.conn.prepare(
+                "SELECT e.src_file_id, e.dst_file_id, e.kind, e.detail_id
+                 FROM edges e
+                 JOIN files sf ON sf.id = e.src_file_id
+                 JOIN files df ON df.id = e.dst_file_id
+                 WHERE e.src_file_id != e.dst_file_id
+                   AND e.weight >= 0.80
+                   AND e.kind IN (0, 3, 4, 5)
+                   AND sf.is_test = 0 AND df.is_test = 0
+                   AND (
+                       sf.language NOT IN ('python', 'typescript', 'tsx', 'javascript')
+                       OR e.kind = 3
+                   )",
             )?;
-            let mut v = vec![0u8; (max_id as usize) + 1];
-            let mut dstmt = self.conn.prepare("SELECT id, text FROM edge_details")?;
-            let mut drows = dstmt.query([])?;
-            while let Some(r) = drows.next()? {
-                let id = r.get::<_, i64>(0)? as usize;
-                let txt = r.get_ref(1)?.as_str()?;
-                let cls = if txt.starts_with("mod_decl:") {
-                    1
-                } else if txt.starts_with("reexport:") {
-                    2
-                } else if txt.starts_with("lazy_import:") {
-                    3
-                } else if txt.starts_with("barrel_resolved:") {
-                    4
-                } else if txt.starts_with("type_checking:") {
-                    5
-                } else if txt.starts_with("type_only:") {
-                    6
-                } else {
-                    0
-                };
-                if id < v.len() {
-                    v[id] = cls;
+            let mut seen_cycles: crate::model::FastSet<(i32, i32, u8, u8)> =
+                crate::model::FastSet::default();
+            let mut edges = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let src_fid: i64 = r.get(0)?;
+                let dst_fid: i64 = r.get(1)?;
+                let kind_code: i64 = r.get(2)?;
+                let did = r.get::<_, i64>(3)? as usize;
+                let cls_id = detail_classes.get(did).copied().unwrap_or(0);
+                if seen_cycles.insert((src_fid as i32, dst_fid as i32, kind_code as u8, cls_id)) {
+                    edges.push(GraphEdge {
+                        src_file_id: src_fid,
+                        dst_file_id: dst_fid,
+                        src_symbol_id: None,
+                        dst_symbol_id: None,
+                        kind: EdgeKind::from_code(kind_code),
+                        weight: 1.0,
+                        line: None,
+                        detail: Cow::Borrowed(CYCLE_CLASSES[cls_id as usize]),
+                    });
                 }
             }
-            v
+            edges
         };
-        let mut stmt = self.conn.prepare(
-            "SELECT e.src_file_id, e.dst_file_id, e.kind, e.detail_id
-             FROM edges e
-             JOIN files sf ON sf.id = e.src_file_id
-             JOIN files df ON df.id = e.dst_file_id
-             WHERE e.src_file_id != e.dst_file_id
-               AND e.weight >= 0.80
-               AND e.kind IN (0, 3, 4, 5)
-               AND sf.is_test = 0 AND df.is_test = 0
-               AND (
-                   sf.language NOT IN ('python', 'typescript', 'tsx', 'javascript')
-                   OR e.kind = 3
-               )",
-        )?;
-        let mut seen_cycles: std::collections::HashSet<(i32, i32, u8, u8)> =
-            std::collections::HashSet::new();
-        let mut edges = Vec::new();
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let src_fid: i64 = r.get(0)?;
-            let dst_fid: i64 = r.get(1)?;
-            let kind_code: i64 = r.get(2)?;
-            let did = r.get::<_, i64>(3)? as usize;
-            let cls_id = detail_classes.get(did).copied().unwrap_or(0);
-            if seen_cycles.insert((src_fid as i32, dst_fid as i32, kind_code as u8, cls_id)) {
-                edges.push(GraphEdge {
-                    src_file_id: src_fid,
-                    dst_file_id: dst_fid,
-                    src_symbol_id: None,
-                    dst_symbol_id: None,
-                    kind: EdgeKind::from_code(kind_code),
-                    weight: 1.0,
-                    line: None,
-                    detail: Cow::Borrowed(CYCLE_CLASSES[cls_id as usize]),
+        let files = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, path, language FROM files WHERE is_test = 0")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let lang_s = r.get_ref(2)?.as_str()?;
+                out.push(FileRecord {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    language: Language::from_str(lang_s),
+                    hash: String::new(),
+                    mtime: 0,
+                    line_count: 0,
+                    is_test: false,
+                    is_module: false,
                 });
             }
-        }
+            out
+        };
         Ok(crate::graph::CodeGraph::build(files, Vec::new(), edges))
     }
 
