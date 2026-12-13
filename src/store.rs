@@ -4123,6 +4123,27 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// Stream `(path, mtime_ns, size)` directly from SQLite without allocating a heap `String` per
+    /// row. Stops early and returns `Ok(false)` if `f` returns `false`.
+    pub(crate) fn for_each_file_stat<F>(&self, mut f: F) -> Result<bool>
+    where
+        F: FnMut(&str, i64, i64) -> bool,
+    {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mtime_ns, size FROM files")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let path = r.get_ref(0)?.as_str()?;
+            let mtime_ns: i64 = r.get(1)?;
+            let size: i64 = r.get(2)?;
+            if !f(path, mtime_ns, size) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Load `(dir_rel, mtime_ns)` for all tracked repository directories (Phase 5.3).
     pub fn dir_stat_cache(&self) -> Result<Vec<(String, i64)>> {
         let mut stmt = self
