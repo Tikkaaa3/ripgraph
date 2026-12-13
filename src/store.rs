@@ -4559,11 +4559,17 @@ impl GraphStore {
         if leaf.is_empty() {
             return Ok(Vec::new());
         }
+        // SQLite 3.55+ does not apply multi-index OR across COLLATE NOCASE indexes,
+        // so express the disjunction as a covering-index UNION subquery.
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 COLLATE NOCASE OR s.qualified_name = ?2 COLLATE NOCASE
+             WHERE s.id IN (
+                 SELECT id FROM symbols WHERE name = ?1 COLLATE NOCASE
+                 UNION
+                 SELECT id FROM symbols WHERE qualified_name = ?2 COLLATE NOCASE
+             )
              ORDER BY s.is_test ASC, s.exported DESC, f.path ASC, s.start_line ASC, s.id ASC
              LIMIT ?3",
         )?;
@@ -6204,12 +6210,16 @@ impl GraphStore {
         // 2. Unqualified / `Type::method` / `mod::fn` query: indexed exact case-insensitive lookup first!
         let sym_colon = orig_sym_query.replace('.', "::");
         let leaf = sym_colon.rsplit("::").next().unwrap_or(&sym_colon);
+        // SQLite 3.55+ does not apply multi-index OR across COLLATE NOCASE indexes;
+        // a covering-index UNION subquery guarantees O(log N) lookup on both indexes.
         let mut exact_stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
              FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 COLLATE NOCASE
-                OR s.qualified_name = ?2 COLLATE NOCASE
-                OR s.name = ?3 COLLATE NOCASE",
+             WHERE s.id IN (
+                 SELECT id FROM symbols WHERE name COLLATE NOCASE IN (?1, ?3)
+                 UNION
+                 SELECT id FROM symbols WHERE qualified_name = ?2 COLLATE NOCASE
+             )",
         )?;
         let mut exact: Vec<Symbol> = exact_stmt
             .query_map(params![orig_sym_query, sym_colon, leaf], Self::row_to_symbol)?
