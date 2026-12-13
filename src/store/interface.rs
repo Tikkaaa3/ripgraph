@@ -78,100 +78,19 @@ pub(crate) fn nested_test_functions<'a>(
 #[derive(Clone, Debug)]
 pub(crate) struct Fingerprints(pub(super) [u8; 64]);
 
-impl Fingerprints {
-    pub(super) fn new(pf: &ParsedFile, setters: &[(String, String)], calls: &[u8]) -> Self {
-        let nested = nested_test_functions(
-            pf.language,
-            pf.is_test,
-            pf.symbols.iter().enumerate().map(|(i, s)| {
-                (
-                    i as i64,
-                    s.kind,
-                    s.start_line,
-                    s.end_line,
-                    s.qualified_name.as_str(),
-                )
-            }),
-        );
-        let mut public = blake3::Hasher::new();
-        let mut local = blake3::Hasher::new();
-        // JSON arrays delimit variable length fields. All projections are ordered
-        // and contain only strings, integers, booleans and options.
-        fn put(h: &mut blake3::Hasher, item: impl serde::Serialize) {
-            serde_json::to_writer(h, &item).expect("serializable resolver inputs");
-        }
-        put(
-            &mut public,
-            (
-                "v1",
-                pf.language,
-                pf.is_test,
-                pf.is_es_module,
-                &pf.field_types,
-                setters,
-            ),
-        );
-        for (i, s) in pf.symbols.iter().enumerate() {
-            put(
-                &mut public,
-                (
-                    "symbol",
-                    &s.name,
-                    &s.qualified_name,
-                    s.kind,
-                    s.exported,
-                    s.is_test,
-                    signature_inputs(s.kind, &s.signature),
-                    nested.contains(&(i as i64)),
-                    &s.supertypes,
-                ),
-            );
-            put(
-                &mut local,
-                (
-                    s.start_line,
-                    s.end_line,
-                    (s.kind == SymbolKind::Heading).then_some(&s.doc),
-                ),
-            );
-        }
-        for imp in &pf.imports {
-            put(
-                &mut public,
-                ("import", &imp.raw_module, &imp.imported_name, &imp.alias),
-            );
-            put(&mut local, ("import", imp.line));
-        }
-        for binding in &pf.local_bindings {
-            if super::bindblob::is_crossfile_scope(binding.0.as_str()) {
-                put(&mut public, ("binding", binding));
-            } else {
-                put(&mut local, ("binding", binding));
-            }
-        }
-        // Literal membership can move untouched peers across the route fan-out cap.
-        for (value, line) in &pf.literals {
-            put(&mut public, ("literal", value));
-            put(&mut local, ("literal", line));
-        }
-        put(&mut local, ("calls", calls.len()));
-        local.update(calls);
-        let mut bytes = [0; 64];
-        bytes[..32].copy_from_slice(public.finalize().as_bytes());
-        bytes[32..].copy_from_slice(local.finalize().as_bytes());
-        Self(bytes)
-    }
-}
-
-// Create lazily on the first write to an older index. Absent fingerprints
+// Create lazily on the first write (or after a test drops resolver_inputs). Absent fingerprints
 // take the original dependency walk, including after an upgrade.
 pub(super) fn writer<'a>(tx: &'a rusqlite::Transaction<'_>) -> Result<rusqlite::Statement<'a>> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS resolver_inputs (
         file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
-        hashes BLOB NOT NULL)",
+        hashes BLOB NOT NULL,
+        first_sym_id INTEGER NOT NULL DEFAULT 0,
+        blob BLOB NOT NULL DEFAULT X'')",
     )?;
-    Ok(tx.prepare("INSERT OR REPLACE INTO resolver_inputs(file_id, hashes) VALUES (?1,?2)")?)
+    Ok(tx.prepare(
+        "INSERT OR REPLACE INTO resolver_inputs(file_id, hashes, first_sym_id, blob) VALUES (?1,?2,?3,?4)",
+    )?)
 }
 
 pub(super) fn matches(conn: &Connection, id: i64, inputs: &Fingerprints) -> Result<Option<bool>> {
