@@ -689,7 +689,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let mut timer = StageTimer::new();
     reset_parse_timings();
     resolver::invalidate_config_scan(repo_root);
-    let mut store = if force {
+    let mut store = if force && !store::resolve_db_path(repo_root).exists() {
         GraphStore::open_for_bulk(repo_root)?
     } else {
         GraphStore::open(repo_root)?
@@ -928,23 +928,44 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                 let dirty = dirty_h.and_then(|h| h.join().ok()).flatten();
                 (dirty, hashes)
             });
+        let mut meta_owned: Vec<(&'static str, String)> = Vec::with_capacity(6);
         if let Some(head) = head {
-            let _ = store.set_meta("git_head", &head);
+            meta_owned.push(("git_head", head));
             if let Some((dirty, _)) = dirty_res {
-                save_dirty_tree_state(&store, repo_root, &dirty);
+                let dfp = dirty_files_fingerprint(repo_root, &dirty);
+                let mut sorted = dirty;
+                sorted.sort();
+                sorted.dedup();
+                meta_owned.push(("dirty_tree_fp", dfp));
+                meta_owned.push(("dirty_files_list", sorted.join("\n")));
             }
         }
-        store.replace_dir_stats(&dir_hashes)?;
-        save_config_file_stats(&store, &cfg_scan.files);
+        let mut cfg_stats: Vec<(String, i64, i64)> = Vec::with_capacity(cfg_scan.files.len());
+        for (abs, rel) in &cfg_scan.files {
+            let (m, sz) = path_mtime_ns_and_size(abs).unwrap_or((0, 0));
+            cfg_stats.push((rel.clone(), m, sz));
+        }
+        if let Ok(json) = serde_json::to_string(&cfg_stats) {
+            meta_owned.push(("config_file_stats", json));
+        }
         if dir_hashes.len() == repo_dirs.len() {
             let inputs = IndexInputs {
                 skipped: skipped.into_inner().unwrap(),
                 exclude: exclude_stat(repo_root),
             };
-            store.set_meta("index_inputs", &serde_json::to_string(&inputs)?)?;
+            meta_owned.push(("index_inputs", serde_json::to_string(&inputs)?));
         }
+        let meta_refs: Vec<(&str, &str)> = meta_owned
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        store.replace_dir_stats_and_meta(&dir_hashes, &meta_refs)?;
 
-        let counts = store.counts()?;
+        let counts = if is_bulk_empty && files_removed == 0 {
+            (files_parsed, store.last_bulk_symbols(), store.edge_count()?)
+        } else {
+            store.counts()?
+        };
         timer.mark("meta", &[]);
         Ok(counts)
     })();
@@ -2596,7 +2617,7 @@ pub fn run_map_with_options(
 ) -> Result<String> {
     let mut store = ensure_synced(repo_root, auto_sync)?;
     let files = store.all_files()?;
-    let edges = store.all_edges()?;
+    let edges = store.all_edges_for_pagerank()?;
     let pr = CodeGraph::compute_file_pagerank(&files, &edges, None, 0.85, 20);
     drop(edges);
 

@@ -124,19 +124,46 @@ impl EdgeDetailCache {
     }
 }
 
-fn load_detail_table(conn: &Connection) -> Result<Vec<Cow<'static, str>>> {
-    let mut stmt = conn.prepare("SELECT id, text FROM edge_details")?;
-    let mut rows = stmt.query([])?;
-    let mut out: Vec<Cow<'static, str>> = vec![Cow::Borrowed("")];
-    while let Some(r) = rows.next()? {
-        let id = r.get::<_, i64>(0)? as usize;
-        let text = crate::model::intern_edge_detail(r.get_ref(1)?.as_str()?);
-        if id >= out.len() {
-            out.resize(id + 1, Cow::Borrowed(""));
+struct DetailArena {
+    buf: String,
+    spans: Vec<(u32, u32)>,
+}
+
+impl DetailArena {
+    fn load(conn: &Connection) -> Result<Self> {
+        let max_id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM edge_details",
+            [],
+            |r| r.get(0),
+        )?;
+        let len = (max_id as usize) + 1;
+        let mut spans = vec![(0u32, 0u32); len];
+        let mut buf = String::new();
+        let mut stmt = conn.prepare("SELECT id, text FROM edge_details")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id = r.get::<_, i64>(0)? as usize;
+            let text = r.get_ref(1)?.as_str()?;
+            if !text.is_empty() && id < spans.len() {
+                let start = buf.len() as u32;
+                buf.push_str(text);
+                let end = buf.len() as u32;
+                spans[id] = (start, end);
+            }
         }
-        out[id] = text;
+        Ok(Self { buf, spans })
     }
-    Ok(out)
+
+    #[inline]
+    fn get_cow(&self, id: usize) -> Cow<'static, str> {
+        let Some(&(start, end)) = self.spans.get(id) else {
+            return Cow::Borrowed("");
+        };
+        if start == end {
+            return Cow::Borrowed("");
+        }
+        crate::model::intern_edge_detail(&self.buf[start as usize..end as usize])
+    }
 }
 
 // A scoped replacement is a multiset difference. Retain one row id per
@@ -577,6 +604,7 @@ pub struct GraphStore {
     conn: Connection,
     pub db_path: PathBuf,
     pub fts_db_path: PathBuf,
+    last_bulk_symbols: usize,
 }
 
 pub fn resolve_fts_db_path(repo_root: &Path) -> PathBuf {
@@ -872,6 +900,7 @@ impl GraphStore {
             conn,
             db_path,
             fts_db_path,
+            last_bulk_symbols: 0,
         };
         store.init_schema(fts_existed)?;
         Ok(store)
@@ -947,6 +976,7 @@ impl GraphStore {
             conn,
             db_path: self.db_path.clone(),
             fts_db_path: self.fts_db_path.clone(),
+            last_bulk_symbols: 0,
         })
     }
 
@@ -1768,6 +1798,7 @@ impl GraphStore {
         });
 
         let mut count = 0usize;
+        let mut sym_count = 0usize;
         let main_res: Result<()> = (|| {
             let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
             let tx = fk_guard.conn.transaction()?;
@@ -1912,6 +1943,7 @@ impl GraphStore {
                     let file_id = tx.last_insert_rowid();
 
                     save_inputs.execute(params![file_id, &fingerprints.0[..]])?;
+                    sym_count += pf.symbols.len();
                     let mut fts_syms = Vec::with_capacity(pf.symbols.len());
                     // W1: move per-symbol token Strings and `doc` into FtsFileBatch with zero clones.
                     for (s, (name_tokens, sig_tokens, body_tokens)) in
@@ -2114,9 +2146,14 @@ impl GraphStore {
         main_res?;
         fts_res?;
         attach_res?;
+        self.last_bulk_symbols = sym_count;
         self.set_meta("fts_generation", &new_gen)?;
         timer.mark("ingest_commit", &[]);
         Ok(count)
+    }
+
+    pub(crate) fn last_bulk_symbols(&self) -> usize {
+        self.last_bulk_symbols
     }
 
     pub fn replace_edges(&mut self, edges: &[GraphEdge]) -> Result<()> {
@@ -2188,6 +2225,24 @@ impl GraphStore {
     where
         F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
     {
+        self.with_bulk_edge_session(drop_indexes, timer, |writer, timer| {
+            f(writer, timer)?;
+            Ok(())
+        })
+    }
+
+    /// Start a bulk edge transaction (dropping secondary edge indexes when `drop_indexes` is true)
+    /// without coupling index recreation/commit to the caller's stack frame, so large resolver
+    /// maps can be dropped before `edge_indexes` and `edge_commit`.
+    pub(crate) fn with_bulk_edge_session<F>(
+        &mut self,
+        drop_indexes: bool,
+        timer: &mut crate::StageTimer,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
+    {
         let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
         let sort;
         let tx = if drop_indexes {
@@ -2213,6 +2268,49 @@ impl GraphStore {
         let details = EdgeDetailCache::new_bulk(&tx)?;
         let mut writer = EdgeBatchWriter::new(tx, None, details);
         f(&mut writer, timer)?;
+        Self::finish_bulk_edge_writer(writer, drop_indexes, timer)
+    }
+
+    pub(crate) fn begin_bulk_edge_tx<'a>(
+        &'a mut self,
+        drop_indexes: bool,
+    ) -> Result<EdgeBatchWriter<'a>> {
+        self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        if drop_indexes {
+            self.conn
+                .execute_batch("PRAGMA threads = 0; PRAGMA temp_store = FILE;")?;
+        }
+        let tx = self.conn.transaction()?;
+        if drop_indexes {
+            tx.execute_batch(
+                "
+                DROP INDEX IF EXISTS idx_edges_src_file;
+                DROP INDEX IF EXISTS idx_edges_dst_file;
+                DROP INDEX IF EXISTS idx_edges_src_sym;
+                DROP INDEX IF EXISTS idx_edges_dst_sym;
+                DROP INDEX IF EXISTS idx_edges_kind;
+                DROP INDEX IF EXISTS idx_edges_kind_rare;
+                ",
+            )?;
+        }
+        tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
+        tx.execute("DELETE FROM edges", [])?;
+        let details = EdgeDetailCache::new_bulk(&tx)?;
+        Ok(EdgeBatchWriter::new(tx, None, details))
+    }
+
+    pub(crate) fn restore_after_bulk_edge_tx(&mut self, drop_indexes: bool) {
+        if drop_indexes {
+            let _ = self.conn.execute_batch("PRAGMA temp_store = MEMORY;");
+        }
+        let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
+    }
+
+    pub(crate) fn finish_bulk_edge_writer(
+        mut writer: EdgeBatchWriter<'_>,
+        drop_indexes: bool,
+        timer: &mut crate::StageTimer,
+    ) -> Result<()> {
         writer.flush_remaining()?;
         if drop_indexes {
             writer.tx.execute_batch(
@@ -3129,7 +3227,7 @@ impl GraphStore {
     pub fn all_edges(&self) -> Result<Vec<GraphEdge>> {
         // Avoid holding both the old and new buffers during geometric growth.
         // The count is only a hint. A concurrent write can change the row count.
-        let details = load_detail_table(&self.conn)?;
+        let details = DetailArena::load(&self.conn)?;
         let mut out = Vec::new();
         let _ = out.try_reserve_exact(self.edge_count()?);
         let mut stmt = self.conn.prepare(
@@ -3138,7 +3236,6 @@ impl GraphStore {
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let did = r.get::<_, i64>(7)? as usize;
-            let detail = details.get(did).cloned().unwrap_or(Cow::Borrowed(""));
             out.push(GraphEdge {
                 src_file_id: r.get(0)?,
                 dst_file_id: r.get(1)?,
@@ -3147,7 +3244,30 @@ impl GraphStore {
                 kind: EdgeKind::from_code(r.get(4)?),
                 weight: r.get(5)?,
                 line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
-                detail,
+                detail: details.get_cow(did),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Slim cross-file edge load for `map` PageRank (omits `detail` dictionary and self-file edges).
+    pub(crate) fn all_edges_for_pagerank(&self) -> Result<Vec<GraphEdge>> {
+        let mut out = Vec::new();
+        let _ = out.try_reserve_exact(self.edge_count()?);
+        let mut stmt = self.conn.prepare(
+            "SELECT src_file_id, dst_file_id, kind, weight FROM edges WHERE src_file_id != dst_file_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            out.push(GraphEdge {
+                src_file_id: r.get(0)?,
+                dst_file_id: r.get(1)?,
+                src_symbol_id: None,
+                dst_symbol_id: None,
+                kind: EdgeKind::from_code(r.get(2)?),
+                weight: r.get(3)?,
+                line: None,
+                detail: Cow::Borrowed(""),
             });
         }
         Ok(out)
@@ -3443,6 +3563,14 @@ impl GraphStore {
 
     /// Replace all `dir_stats` rows after a full index walk (Phase 5.3).
     pub fn replace_dir_stats(&mut self, dirs: &[(String, i64)]) -> Result<()> {
+        self.replace_dir_stats_and_meta(dirs, &[])
+    }
+
+    pub(crate) fn replace_dir_stats_and_meta(
+        &mut self,
+        dirs: &[(String, i64)],
+        meta: &[(&str, &str)],
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM dir_stats", [])?;
         {
@@ -3466,6 +3594,15 @@ impl GraphStore {
             }
             for (rel, mtime_ns) in chunks.remainder() {
                 stmt.execute(params![rel, mtime_ns])?;
+            }
+        }
+        if !meta.is_empty() {
+            let mut mstmt = tx.prepare(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for &(k, v) in meta {
+                mstmt.execute(params![k, v])?;
             }
         }
         tx.commit()?;
@@ -5261,33 +5398,46 @@ impl GraphStore {
     /// for `ripgraph cycles` (0 symbols loaded, ~10–20 MB RAM instead of full-graph load).
     pub fn load_cycles_graph(&self) -> Result<crate::graph::CodeGraph> {
         let files = self.all_files()?;
-        // Pre-classify detail prefixes once over the small dictionary table (avoids per-edge LIKE).
-        let detail_classes: Vec<&'static str> = {
+        // Pre-classify detail prefixes once over the small dictionary table (1 byte/id, no per-edge LIKE).
+        const CYCLE_CLASSES: [&str; 7] = [
+            "",
+            "mod_decl:",
+            "reexport:",
+            "lazy_import:",
+            "barrel_resolved:",
+            "type_checking:",
+            "type_only:",
+        ];
+        let detail_classes: Vec<u8> = {
+            let max_id: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM edge_details",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut v = vec![0u8; (max_id as usize) + 1];
             let mut dstmt = self.conn.prepare("SELECT id, text FROM edge_details")?;
             let mut drows = dstmt.query([])?;
-            let mut v = vec![""; 1];
             while let Some(r) = drows.next()? {
                 let id = r.get::<_, i64>(0)? as usize;
                 let txt = r.get_ref(1)?.as_str()?;
                 let cls = if txt.starts_with("mod_decl:") {
-                    "mod_decl:"
+                    1
                 } else if txt.starts_with("reexport:") {
-                    "reexport:"
+                    2
                 } else if txt.starts_with("lazy_import:") {
-                    "lazy_import:"
+                    3
                 } else if txt.starts_with("barrel_resolved:") {
-                    "barrel_resolved:"
+                    4
                 } else if txt.starts_with("type_checking:") {
-                    "type_checking:"
+                    5
                 } else if txt.starts_with("type_only:") {
-                    "type_only:"
+                    6
                 } else {
-                    ""
+                    0
                 };
-                if id >= v.len() {
-                    v.resize(id + 1, "");
+                if id < v.len() {
+                    v[id] = cls;
                 }
-                v[id] = cls;
             }
             v
         };
@@ -5305,7 +5455,7 @@ impl GraphStore {
                    OR e.kind = 3
                )",
         )?;
-        let mut seen_cycles: std::collections::HashSet<(i64, i64, i64, &'static str)> =
+        let mut seen_cycles: std::collections::HashSet<(i32, i32, u8, u8)> =
             std::collections::HashSet::new();
         let mut edges = Vec::new();
         let mut rows = stmt.query([])?;
@@ -5314,8 +5464,8 @@ impl GraphStore {
             let dst_fid: i64 = r.get(1)?;
             let kind_code: i64 = r.get(2)?;
             let did = r.get::<_, i64>(3)? as usize;
-            let cls = detail_classes.get(did).copied().unwrap_or("");
-            if seen_cycles.insert((src_fid, dst_fid, kind_code, cls)) {
+            let cls_id = detail_classes.get(did).copied().unwrap_or(0);
+            if seen_cycles.insert((src_fid as i32, dst_fid as i32, kind_code as u8, cls_id)) {
                 edges.push(GraphEdge {
                     src_file_id: src_fid,
                     dst_file_id: dst_fid,
@@ -5324,7 +5474,7 @@ impl GraphStore {
                     kind: EdgeKind::from_code(kind_code),
                     weight: 1.0,
                     line: None,
-                    detail: Cow::Borrowed(cls),
+                    detail: Cow::Borrowed(CYCLE_CLASSES[cls_id as usize]),
                 });
             }
         }
