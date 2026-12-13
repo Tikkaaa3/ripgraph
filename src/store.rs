@@ -585,8 +585,13 @@ pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
             let tokens = if crate::model::is_nested_sig(&s.signature) {
                 (String::new(), String::new(), String::new())
             } else {
+                let mut name_q = String::with_capacity(
+                    (s.name.len() + s.qualified_name.len() + 2) * 3 / 2,
+                );
+                split_code_tokens_into(&s.name, &mut name_q);
+                split_code_tokens_into(&s.qualified_name, &mut name_q);
                 (
-                    split_code_tokens(&format!("{} {}", s.name, s.qualified_name)),
+                    name_q,
                     split_code_tokens(&s.signature),
                     split_code_tokens(&s.body_snippet),
                 )
@@ -8089,16 +8094,21 @@ fn push_expanded_word(word: &str, out: &mut String) {
 /// Expand camelCase, PascalCase, snake_case, and path delimiters into space-separated tokens
 /// while keeping the original identifier so SQLite FTS5 `porter unicode61` matches both exact
 /// code identifiers (`CircularDependencyException`) and stemmed sub-words (`circular dependency`).
+#[inline]
+fn split_code_tokens_into(raw: &str, out: &mut String) {
+    for word in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if !word.is_empty() {
+            push_expanded_word(word, out);
+        }
+    }
+}
+
 fn split_code_tokens(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
     let mut out = String::with_capacity(raw.len() + raw.len() / 2);
-    for word in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
-        if !word.is_empty() {
-            push_expanded_word(word, &mut out);
-        }
-    }
+    split_code_tokens_into(raw, &mut out);
     out
 }
 
@@ -8112,18 +8122,30 @@ fn prepare_file_content_tokens(raw: &str) -> String {
         return String::new();
     }
     let mut out = String::with_capacity(raw.len().min(32_768));
-    let mut counts: HashMap<String, u8> = HashMap::with_capacity(256);
+    let mut counts: crate::model::FastMap<String, u8> =
+        crate::model::FastMap::with_capacity_and_hasher(256, Default::default());
+    let mut scratch = String::with_capacity(64);
     for unit in raw.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
         let trimmed = unit.trim_matches('-');
         if trimmed.len() < 2 {
             continue;
         }
-        let key = trimmed.to_ascii_lowercase();
-        let entry = counts.entry(key).or_insert(0);
-        if *entry >= 3 {
-            continue;
+        let key: &str = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            scratch.clear();
+            scratch.push_str(trimmed);
+            scratch.make_ascii_lowercase();
+            scratch.as_str()
+        } else {
+            trimmed
+        };
+        if let Some(entry) = counts.get_mut(key) {
+            if *entry >= 3 {
+                continue;
+            }
+            *entry += 1;
+        } else {
+            counts.insert(key.to_string(), 1);
         }
-        *entry += 1;
         if trimmed.contains('-') {
             for sub in trimmed.split('-') {
                 if !sub.is_empty() {

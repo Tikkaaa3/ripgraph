@@ -38,25 +38,28 @@ pub(crate) fn is_resolver_config_filename(fname: &str) -> bool {
     ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
 }
 
-/// Walk the repository in parallel, returning `(source_files, config_files, dir_stats)` in one pass.
+/// Walk the repository in parallel, returning `(source_files_with_stats, config_files, dir_stats)` in one pass.
 /// `dir_stats` holds `(normalized_dir_rel, mtime_ns)` for every visited non-ignored directory (with
 /// `""` for `repo_root`) so `ensure_synced` can detect added/deleted/renamed files via parallel stat.
 #[allow(clippy::type_complexity)]
-pub fn list_repo_files_configs_and_dirs(
+pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
     repo_root: &Path,
-) -> Result<(Vec<(PathBuf, String)>, Vec<(PathBuf, String)>, Vec<(String, i64)>)> {
+) -> Result<(
+    Vec<(PathBuf, String, i64, i64)>,
+    Vec<(PathBuf, String)>,
+    Vec<(String, i64)>,
+)> {
     use ignore::WalkState;
     use std::sync::Mutex;
-
-    let files_acc: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let files_acc: Mutex<Vec<(PathBuf, String, i64, i64)>> = Mutex::new(Vec::new());
     let configs_acc: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
     let dirs_acc: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
 
     struct ThreadBuf<'a> {
-        files: Vec<(PathBuf, String)>,
+        files: Vec<(PathBuf, String, i64, i64)>,
         configs: Vec<(PathBuf, String)>,
         dirs: Vec<(String, i64)>,
-        files_acc: &'a Mutex<Vec<(PathBuf, String)>>,
+        files_acc: &'a Mutex<Vec<(PathBuf, String, i64, i64)>>,
         configs_acc: &'a Mutex<Vec<(PathBuf, String)>>,
         dirs_acc: &'a Mutex<Vec<(String, i64)>>,
     }
@@ -136,7 +139,34 @@ pub fn list_repo_files_configs_and_dirs(
                                 let rel_norm = rel.to_string_lossy().replace('\\', "/");
                                 if !rel_norm.is_empty() {
                                     if is_src {
-                                        buf.files.push((abs.to_path_buf(), rel_norm.clone()));
+                                        let (mtime_ns, size) = if !entry.path_is_symlink() {
+                                            entry
+                                                .metadata()
+                                                .ok()
+                                                .map(|m| {
+                                                    let ns = m
+                                                        .modified()
+                                                        .ok()
+                                                        .and_then(|t| {
+                                                            t.duration_since(
+                                                                std::time::UNIX_EPOCH,
+                                                            )
+                                                            .ok()
+                                                        })
+                                                        .map(|d| d.as_nanos() as i64)
+                                                        .unwrap_or(0);
+                                                    (ns, m.len() as i64)
+                                                })
+                                                .unwrap_or((0, 0))
+                                        } else {
+                                            (0, 0)
+                                        };
+                                        buf.files.push((
+                                            abs.to_path_buf(),
+                                            rel_norm.clone(),
+                                            mtime_ns,
+                                            size,
+                                        ));
                                     }
                                     if is_cfg {
                                         buf.configs.push((abs.to_path_buf(), rel_norm));
@@ -158,6 +188,19 @@ pub fn list_repo_files_configs_and_dirs(
     configs.sort_by(|a, b| a.1.cmp(&b.1));
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
     dirs.dedup_by(|a, b| a.0 == b.0);
+    Ok((files, configs, dirs))
+}
+
+#[allow(clippy::type_complexity)]
+pub fn list_repo_files_configs_and_dirs(
+    repo_root: &Path,
+) -> Result<(
+    Vec<(PathBuf, String)>,
+    Vec<(PathBuf, String)>,
+    Vec<(String, i64)>,
+)> {
+    let (files, configs, dirs) = list_repo_files_with_stats_configs_and_dirs(repo_root)?;
+    let files = files.into_iter().map(|(abs, rel, _, _)| (abs, rel)).collect();
     Ok((files, configs, dirs))
 }
 
