@@ -193,6 +193,36 @@ impl EdgeKind {
             _ => EdgeKind::Calls,
         }
     }
+
+    /// Integer storage code in strict ASCII/BINARY sort order of `as_str()`.
+    #[inline]
+    pub const fn as_code(&self) -> i64 {
+        match self {
+            EdgeKind::Calls => 0,       // "calls"
+            EdgeKind::CoChange => 1,    // "co_change"
+            EdgeKind::DocMentions => 2, // "doc_mentions"
+            EdgeKind::Imports => 3,     // "imports"
+            EdgeKind::Inherits => 4,    // "inherits"
+            EdgeKind::References => 5,  // "references"
+            EdgeKind::RouteLink => 6,   // "route_link"
+            EdgeKind::TestOf => 7,      // "test_of"
+        }
+    }
+
+    #[inline]
+    pub const fn from_code(code: i64) -> Self {
+        match code {
+            0 => EdgeKind::Calls,
+            1 => EdgeKind::CoChange,
+            2 => EdgeKind::DocMentions,
+            3 => EdgeKind::Imports,
+            4 => EdgeKind::Inherits,
+            5 => EdgeKind::References,
+            6 => EdgeKind::RouteLink,
+            7 => EdgeKind::TestOf,
+            _ => EdgeKind::Calls,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

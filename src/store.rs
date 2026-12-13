@@ -6,12 +6,34 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod bindblob;
 mod sync;
 pub(crate) use sync::ChangeSet;
 pub(crate) mod interface;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "44";
+const SCHEMA_VERSION: &str = "45";
+const BULK_BATCH_ROWS: usize = 64;
+
+fn multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
+    let mut sql = String::with_capacity(prefix.len() + rows * (cols * 2 + 3));
+    sql.push_str(prefix);
+    sql.push_str(" VALUES ");
+    for r in 0..rows {
+        if r > 0 {
+            sql.push(',');
+        }
+        sql.push('(');
+        for c in 0..cols {
+            if c > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push(')');
+    }
+    sql
+}
 
 /// Exact per-kind edge counts for `stats`, maintained by row triggers on edge writes/deletes
 /// (including `ON DELETE CASCADE` from files/symbols). Bulk writers suspend the triggers inside
@@ -37,18 +59,111 @@ const DROP_EDGE_KIND_TRIGGERS_SQL: &str = "
     DROP TRIGGER IF EXISTS trg_edges_kind_au;
 ";
 
-fn write_edge_kind_counts<K: AsRef<str>>(
+fn write_edge_kind_counts(
     tx: &rusqlite::Transaction<'_>,
-    counts: &HashMap<K, usize>,
+    counts: &[usize; 8],
 ) -> Result<()> {
     tx.execute("DELETE FROM edge_kind_counts", [])?;
     let mut stmt = tx.prepare("INSERT INTO edge_kind_counts (kind, n) VALUES (?1, ?2)")?;
-    for (k, n) in counts {
-        if *n > 0 {
-            stmt.execute(params![k.as_ref(), *n as i64])?;
+    for (code, &n) in counts.iter().enumerate() {
+        if n > 0 {
+            stmt.execute(params![code as i64, n as i64])?;
         }
     }
     Ok(())
+}
+
+struct EdgeDetailCache {
+    bulk: bool,
+    ids: HashMap<String, i64>,
+    next_id: i64,
+}
+
+impl EdgeDetailCache {
+    fn new_bulk(tx: &rusqlite::Transaction<'_>) -> Result<Self> {
+        tx.execute("DELETE FROM edge_details", [])?;
+        tx.execute("INSERT INTO edge_details (id, text) VALUES (0, '')", [])?;
+        Ok(Self {
+            bulk: true,
+            ids: HashMap::new(),
+            next_id: 1,
+        })
+    }
+
+    fn new_incremental() -> Self {
+        Self {
+            bulk: false,
+            ids: HashMap::new(),
+            next_id: 0,
+        }
+    }
+
+    fn get_or_insert(&mut self, tx: &rusqlite::Transaction<'_>, text: &str) -> Result<i64> {
+        if text.is_empty() {
+            return Ok(0);
+        }
+        if let Some(&id) = self.ids.get(text) {
+            return Ok(id);
+        }
+        let id = if self.bulk {
+            let id = self.next_id;
+            self.next_id += 1;
+            let mut ins =
+                tx.prepare_cached("INSERT INTO edge_details (id, text) VALUES (?1, ?2)")?;
+            ins.execute(params![id, text])?;
+            id
+        } else {
+            let mut ins =
+                tx.prepare_cached("INSERT OR IGNORE INTO edge_details (text) VALUES (?1)")?;
+            ins.execute(params![text])?;
+            let mut sel = tx.prepare_cached("SELECT id FROM edge_details WHERE text = ?1")?;
+            sel.query_row(params![text], |r| r.get::<_, i64>(0))?
+        };
+        self.ids.insert(text.to_string(), id);
+        Ok(id)
+    }
+}
+
+struct DetailArena {
+    buf: String,
+    spans: Vec<(u32, u32)>,
+}
+
+impl DetailArena {
+    fn load(conn: &Connection) -> Result<Self> {
+        let max_id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM edge_details",
+            [],
+            |r| r.get(0),
+        )?;
+        let len = (max_id as usize) + 1;
+        let mut spans = vec![(0u32, 0u32); len];
+        let mut buf = String::new();
+        let mut stmt = conn.prepare("SELECT id, text FROM edge_details")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id = r.get::<_, i64>(0)? as usize;
+            let text = r.get_ref(1)?.as_str()?;
+            if !text.is_empty() && id < spans.len() {
+                let start = buf.len() as u32;
+                buf.push_str(text);
+                let end = buf.len() as u32;
+                spans[id] = (start, end);
+            }
+        }
+        Ok(Self { buf, spans })
+    }
+
+    #[inline]
+    fn get_cow(&self, id: usize) -> Cow<'static, str> {
+        let Some(&(start, end)) = self.spans.get(id) else {
+            return Cow::Borrowed("");
+        };
+        if start == end {
+            return Cow::Borrowed("");
+        }
+        crate::model::intern_edge_detail(&self.buf[start as usize..end as usize])
+    }
 }
 
 // A scoped replacement is a multiset difference. Retain one row id per
@@ -79,8 +194,11 @@ impl EdgeDiff {
         seen: &mut std::collections::HashSet<i64>,
     ) -> Result<()> {
         let sql = format!(
-            "SELECT id, src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind,
-                    weight, line, detail FROM edges WHERE {condition}"
+            "SELECT e.id, e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind,
+                    e.weight, e.line, d.text
+             FROM edges e
+             JOIN edge_details d ON d.id = e.detail_id
+             WHERE {condition}"
         );
         let mut stmt = tx.prepare_cached(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
@@ -95,7 +213,7 @@ impl EdgeDiff {
                 dst: row.get(2)?,
                 src_symbol: row.get(3)?,
                 dst_symbol: row.get(4)?,
-                kind: EdgeKind::from_str(row.get_ref(5)?.as_str()?),
+                kind: EdgeKind::from_code(row.get(5)?),
                 weight: row.get::<_, f64>(6)?.to_bits(),
                 line: row.get(7)?,
                 detail: crate::model::intern_edge_detail(row.get_ref(8)?.as_str()?),
@@ -197,45 +315,130 @@ pub struct ResolvedEdge {
     pub detail: Cow<'static, str>,
 }
 
+type EncodedEdgeRow = (i64, i64, Option<i64>, Option<i64>, i64, f64, Option<i64>, i64);
+
+const EDGE_INSERT_PREFIX: &str =
+    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)";
+
 pub struct EdgeBatchWriter<'conn> {
     tx: rusqlite::Transaction<'conn>,
-    kind_counts: HashMap<&'static str, usize>,
+    kind_counts: [usize; 8],
     diff: Option<EdgeDiff>,
+    details: EdgeDetailCache,
+    buf: Vec<EncodedEdgeRow>,
+    batch_sql: String,
 }
 
 impl<'conn> EdgeBatchWriter<'conn> {
-    pub fn write_edges(&mut self, edges: &[ResolvedEdge]) -> Result<()> {
-        if edges.is_empty() {
+    fn new(
+        tx: rusqlite::Transaction<'conn>,
+        diff: Option<EdgeDiff>,
+        details: EdgeDetailCache,
+    ) -> Self {
+        let batch_sql = if diff.is_none() {
+            multi_insert_sql(EDGE_INSERT_PREFIX, 8, BULK_BATCH_ROWS)
+        } else {
+            String::new()
+        };
+        Self {
+            tx,
+            kind_counts: [0; 8],
+            diff,
+            details,
+            buf: Vec::with_capacity(if batch_sql.is_empty() { 0 } else { BULK_BATCH_ROWS }),
+            batch_sql,
+        }
+    }
+
+    fn flush_full_batch(&mut self) -> Result<()> {
+        debug_assert_eq!(self.buf.len(), BULK_BATCH_ROWS);
+        let mut stmt = self.tx.prepare_cached(&self.batch_sql)?;
+        for (i, r) in self.buf.iter().enumerate() {
+            let base = i * 8;
+            stmt.raw_bind_parameter(base + 1, r.0)?;
+            stmt.raw_bind_parameter(base + 2, r.1)?;
+            stmt.raw_bind_parameter(base + 3, r.2)?;
+            stmt.raw_bind_parameter(base + 4, r.3)?;
+            stmt.raw_bind_parameter(base + 5, r.4)?;
+            stmt.raw_bind_parameter(base + 6, r.5)?;
+            stmt.raw_bind_parameter(base + 7, r.6)?;
+            stmt.raw_bind_parameter(base + 8, r.7)?;
+        }
+        stmt.raw_execute()?;
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn flush_remaining(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
             return Ok(());
         }
         let mut stmt = self.tx.prepare_cached(
-            "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail)
+            "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
-        for e in edges {
-            let ks = e.kind.as_str();
-            if let Some(diff) = &mut self.diff {
-                if diff.keep(e) {
-                    continue;
-                }
-            } else {
-                *self.kind_counts.entry(ks).or_insert(0) += 1;
-            }
-            stmt.execute(params![
-                e.src_file_id,
-                e.dst_file_id,
-                e.src_symbol_id,
-                e.dst_symbol_id,
-                ks,
-                e.weight,
-                e.line.map(|l| l as i64),
-                e.detail.as_ref()
-            ])?;
+        for r in self.buf.drain(..) {
+            stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7])?;
         }
         Ok(())
     }
 
-    fn finish_diff(self) -> Result<()> {
+    pub fn write_edges(&mut self, edges: &[ResolvedEdge]) -> Result<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        if self.diff.is_some() {
+            let mut pending: Vec<EncodedEdgeRow> = Vec::new();
+            for e in edges {
+                if self.diff.as_mut().unwrap().keep(e) {
+                    continue;
+                }
+                let detail_id = self.details.get_or_insert(&self.tx, e.detail.as_ref())?;
+                pending.push((
+                    e.src_file_id,
+                    e.dst_file_id,
+                    e.src_symbol_id,
+                    e.dst_symbol_id,
+                    e.kind.as_code(),
+                    e.weight,
+                    e.line.map(|l| l as i64),
+                    detail_id,
+                ));
+            }
+            if !pending.is_empty() {
+                let mut stmt = self.tx.prepare_cached(
+                    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+                for r in pending {
+                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7])?;
+                }
+            }
+            return Ok(());
+        }
+        for e in edges {
+            let code = e.kind.as_code();
+            self.kind_counts[code as usize] += 1;
+            let detail_id = self.details.get_or_insert(&self.tx, e.detail.as_ref())?;
+            self.buf.push((
+                e.src_file_id,
+                e.dst_file_id,
+                e.src_symbol_id,
+                e.dst_symbol_id,
+                code,
+                e.weight,
+                e.line.map(|l| l as i64),
+                detail_id,
+            ));
+            if self.buf.len() == BULK_BATCH_ROWS {
+                self.flush_full_batch()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_diff(mut self) -> Result<()> {
+        self.flush_remaining()?;
         let diff = self.diff.expect("incremental writer");
         {
             let mut delete = self.tx.prepare_cached("DELETE FROM edges WHERE id = ?1")?;
@@ -322,16 +525,19 @@ pub struct PreparedParsedFile {
     pub n_calls: usize,
     pub call_names: Vec<String>,
     pub py_prop_sets: Vec<(String, String)>,
+    pub binding_blob: Vec<u8>,
 }
 
-pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
+pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
     let path_tokens: Arc<str> = Arc::from(split_code_tokens(&pf.rel_path));
     let file_content_tokens = prepare_file_content_tokens(&pf.file_fts_text);
+    // W1: free raw full-file text on the parse worker thread.
+    pf.file_fts_text = String::new();
     let sym_tokens: Vec<(String, String, String)> = pf
         .symbols
-        .iter()
+        .iter_mut()
         .map(|s| {
-            if crate::model::is_nested_sig(&s.signature) {
+            let tokens = if crate::model::is_nested_sig(&s.signature) {
                 (String::new(), String::new(), String::new())
             } else {
                 (
@@ -339,7 +545,10 @@ pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
                     split_code_tokens(&s.signature),
                     split_code_tokens(&s.body_snippet),
                 )
-            }
+            };
+            // W1: free raw body snippets on the parse worker thread.
+            s.body_snippet = String::new();
+            tokens
         })
         .collect();
     let n_calls = pf.calls.len();
@@ -358,8 +567,16 @@ pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
     }
     let mut call_names: Vec<String> = name_set.into_iter().map(|s| s.to_string()).collect();
     call_names.sort_unstable();
+    // W1: free ParsedCall structs on the parse worker thread.
+    pf.calls = Vec::new();
+    // Compute fingerprints before splitting function-scoped bindings out of `pf.local_bindings`.
+    let fingerprints = Fingerprints::new(&pf, &py_prop_sets, &call_blob);
+    // W4: encode function-scoped bindings into one per-file blob on the worker and retain only cross-file rows.
+    let binding_blob = bindblob::encode(&pf.local_bindings);
+    pf.local_bindings
+        .retain(|(scope, _, _)| bindblob::is_crossfile_scope(scope));
     PreparedParsedFile {
-        fingerprints: Fingerprints::new(&pf, &py_prop_sets, &call_blob),
+        fingerprints,
         parsed: pf,
         path_tokens,
         file_content_tokens,
@@ -368,6 +585,7 @@ pub fn prepare_parsed_file(pf: ParsedFile) -> PreparedParsedFile {
         n_calls,
         call_names,
         py_prop_sets,
+        binding_blob,
     }
 }
 
@@ -386,6 +604,7 @@ pub struct GraphStore {
     conn: Connection,
     pub db_path: PathBuf,
     pub fts_db_path: PathBuf,
+    last_bulk_symbols: usize,
 }
 
 pub fn resolve_fts_db_path(repo_root: &Path) -> PathBuf {
@@ -608,6 +827,23 @@ impl Drop for FkOffGuard<'_> {
     }
 }
 
+const INGEST_INDEXES_SQL: &str = "
+    CREATE INDEX IF NOT EXISTS idx_call_names_name ON call_names(callee_name);
+    CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
+    CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
+    CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
+    CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
+    CREATE INDEX IF NOT EXISTS idx_bindings_file ON bindings(file_id);
+    CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
+    CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
+    CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
+    CREATE INDEX IF NOT EXISTS idx_barrel_exports_src ON barrel_exports(src_file_id);
+    CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
+    CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+    CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
+    CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
+";
+
 impl GraphStore {
     pub fn open(repo_root: &Path) -> Result<Self> {
         Self::open_with_mapping(repo_root, true)
@@ -616,6 +852,12 @@ impl GraphStore {
     pub(crate) fn open_for_lookup(repo_root: &Path) -> Result<Self> {
         // A single indexed lookup touches few pages. On Windows even an
         // untouched mapping consumes private commit for its page tables.
+        Self::open_with_mapping(repo_root, false)
+    }
+
+    /// W9: bulk fresh/forced index opens with mmap_size = 0 so Windows does not
+    /// map database views during append-heavy writes.
+    pub(crate) fn open_for_bulk(repo_root: &Path) -> Result<Self> {
         Self::open_with_mapping(repo_root, false)
     }
 
@@ -658,6 +900,7 @@ impl GraphStore {
             conn,
             db_path,
             fts_db_path,
+            last_bulk_symbols: 0,
         };
         store.init_schema(fts_existed)?;
         Ok(store)
@@ -700,34 +943,82 @@ impl GraphStore {
     }
 
     /// Open a lightweight read-only WAL snapshot connection to the same SQLite database so
-    /// streamed edge resolution can read `file_calls`/`bindings` slices while the primary
+    /// streamed edge resolution can read `file_calls`/`file_bindings` slices while the primary
     /// connection holds an open bulk write transaction on `edges`.
     pub fn open_readonly(&self) -> Result<Self> {
+        self.open_readonly_with_options(true, -32768)
+    }
+
+    /// W9: read-only resolver connection for bulk full-repo indexing (16 MiB cache;
+    /// writer and FTS connections use mmap_size = 0 while reader keeps fast mapped reads).
+    pub(crate) fn open_readonly_bulk(&self) -> Result<Self> {
+        self.open_readonly_with_options(true, -16384)
+    }
+
+    fn open_readonly_with_options(&self, map: bool, cache_size: i64) -> Result<Self> {
         let conn = Connection::open_with_flags(
             &self.db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("opening read-only SQLite db {}", self.db_path.display()))?;
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "
             PRAGMA temp_store = MEMORY;
-            PRAGMA cache_size = -32768;
-            ",
-        )?;
-        conn.execute_batch(SCAN_MAPPING)?;
+            PRAGMA cache_size = {cache_size};
+            "
+        ))?;
+        if map {
+            conn.execute_batch(SCAN_MAPPING)?;
+        } else {
+            conn.execute_batch("PRAGMA mmap_size = 0;")?;
+        }
         Ok(Self {
             conn,
             db_path: self.db_path.clone(),
             fts_db_path: self.fts_db_path.clone(),
+            last_bulk_symbols: 0,
         })
     }
 
-    /// Toggle `PRAGMA synchronous = OFF` during fresh/forced bulk indexing, restoring `NORMAL` after.
+    /// W6: run a non-blocking PASSIVE WAL checkpoint on an independent connection
+    /// so committed ingest frames flush to the main DB while the resolver runs.
+    pub(crate) fn checkpoint_passive_on_path(db_path: &Path) -> Result<()> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening checkpoint connection {}", db_path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA mmap_size = 0;
+            PRAGMA cache_size = -4096;
+            PRAGMA busy_timeout = 0;
+            PRAGMA wal_checkpoint(PASSIVE);
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// W6 + W9: configure bulk mode (`synchronous=OFF`, `wal_autocheckpoint=0`,
+    /// `mmap_size=0`, 16 MiB page cache) during fresh/forced bulk indexing, restoring
+    /// normal durability and autocheckpoint afterward.
     pub fn set_bulk_mode(&mut self, enabled: bool) -> Result<()> {
         if enabled {
-            self.conn.execute_batch("PRAGMA synchronous = OFF;")?;
+            self.conn.execute_batch(
+                "
+                PRAGMA synchronous = OFF;
+                PRAGMA wal_autocheckpoint = 0;
+                PRAGMA mmap_size = 0;
+                PRAGMA cache_size = -16384;
+                ",
+            )?;
         } else {
-            self.conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+            self.conn.execute_batch(
+                "
+                PRAGMA synchronous = NORMAL;
+                PRAGMA wal_autocheckpoint = 1000;
+                ",
+            )?;
         }
         Ok(())
     }
@@ -765,11 +1056,13 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.resolver_inputs;
             DROP TABLE IF EXISTS main.dir_stats;
             DROP TABLE IF EXISTS main.edges;
+            DROP TABLE IF EXISTS main.edge_details;
             DROP TABLE IF EXISTS main.edge_kind_counts;
             DROP TABLE IF EXISTS main.barrel_exports;
             DROP TABLE IF EXISTS main.supertypes;
             DROP TABLE IF EXISTS main.literals;
             DROP TABLE IF EXISTS main.field_types;
+            DROP TABLE IF EXISTS main.file_bindings;
             DROP TABLE IF EXISTS main.bindings;
             DROP TABLE IF EXISTS main.py_prop_sets;
             DROP TABLE IF EXISTS main.call_names;
@@ -816,6 +1109,7 @@ impl GraphStore {
             DROP INDEX IF EXISTS idx_calls_callee;
             DROP INDEX IF EXISTS idx_calls_file;
             DROP INDEX IF EXISTS idx_bindings_file_scope;
+            DROP INDEX IF EXISTS idx_bindings_file;
             DROP INDEX IF EXISTS idx_field_types_file;
             DROP INDEX IF EXISTS idx_field_types_name;
             DROP INDEX IF EXISTS idx_supertypes_file;
@@ -829,26 +1123,29 @@ impl GraphStore {
     /// Recreate secondary ingestion indexes in one sequential pass after bulk full-repo writes.
     pub fn create_ingest_indexes(&mut self) -> Result<()> {
         let sort = IndexSort::new(&mut self.conn)?;
-        sort.0.execute_batch(
+        sort.0.execute_batch(INGEST_INDEXES_SQL)?;
+        Ok(())
+    }
+
+    /// W7: build deferred ingestion indexes on an independent writer connection while
+    /// the resolver loads and builds maps on its read-only WAL connection.
+    pub(crate) fn create_ingest_indexes_on_path(db_path: &Path) -> Result<()> {
+        let mut conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening index builder connection {}", db_path.display()))?;
+        conn.execute_batch(
             "
-            CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
-            CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-            CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
-            CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(qualified_name);
-            CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
-            CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
-            CREATE INDEX IF NOT EXISTS idx_call_names_name ON call_names(callee_name);
-            CREATE INDEX IF NOT EXISTS idx_call_names_file ON call_names(file_id);
-            CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
-            CREATE INDEX IF NOT EXISTS idx_bindings_file_scope ON bindings(file_id, scope_qname);
-            CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
-            CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
-            CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
-            CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
-            CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
-            CREATE INDEX IF NOT EXISTS idx_barrel_exports_src ON barrel_exports(src_file_id);
+            PRAGMA synchronous = OFF;
+            PRAGMA wal_autocheckpoint = 0;
+            PRAGMA mmap_size = 0;
+            PRAGMA cache_size = -65536;
+            PRAGMA busy_timeout = 5000;
             ",
         )?;
+        let sort = IndexSort::new(&mut conn)?;
+        sort.0.execute_batch(INGEST_INDEXES_SQL)?;
         Ok(())
     }
 
@@ -912,7 +1209,7 @@ impl GraphStore {
             );
 
             CREATE TABLE IF NOT EXISTS imports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id INTEGER PRIMARY KEY,
                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
                 raw_module TEXT NOT NULL,
                 imported_name TEXT,
@@ -928,8 +1225,9 @@ impl GraphStore {
 
             CREATE TABLE IF NOT EXISTS call_names (
                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                callee_name TEXT NOT NULL
-            );
+                callee_name TEXT NOT NULL,
+                PRIMARY KEY (file_id, callee_name)
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS py_prop_sets (
                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -938,15 +1236,20 @@ impl GraphStore {
             );
 
             CREATE TABLE IF NOT EXISTS bindings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id INTEGER PRIMARY KEY,
                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
                 scope_qname TEXT NOT NULL DEFAULT '<module>',
                 var_name TEXT NOT NULL,
                 type_hint TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS file_bindings (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                blob BLOB NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS field_types (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id INTEGER PRIMARY KEY,
                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
                 owner_type TEXT NOT NULL,
                 field_name TEXT NOT NULL,
@@ -954,41 +1257,45 @@ impl GraphStore {
             );
 
             CREATE TABLE IF NOT EXISTS literals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id INTEGER PRIMARY KEY,
                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
                 value TEXT NOT NULL,
                 line INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS supertypes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id INTEGER PRIMARY KEY,
                 file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
                 symbol_qname TEXT NOT NULL,
                 supertype_name TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS edge_details (
+                id INTEGER PRIMARY KEY,
+                text TEXT NOT NULL UNIQUE
+            );
+            INSERT OR IGNORE INTO edge_details (id, text) VALUES (0, '');
+
             CREATE TABLE IF NOT EXISTS edges (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id INTEGER PRIMARY KEY,
                 src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
                 dst_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
                 src_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
                 dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
-                kind TEXT NOT NULL,
+                kind INTEGER NOT NULL,
                 weight REAL NOT NULL,
                 line INTEGER,
-                detail TEXT NOT NULL DEFAULT ''
+                detail_id INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
             CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
             CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
-            CREATE INDEX IF NOT EXISTS idx_symbols_qname ON symbols(qualified_name);
             CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
             CREATE INDEX IF NOT EXISTS idx_call_names_name ON call_names(callee_name);
-            CREATE INDEX IF NOT EXISTS idx_call_names_file ON call_names(file_id);
             CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
-            CREATE INDEX IF NOT EXISTS idx_bindings_file_scope ON bindings(file_id, scope_qname);
+            CREATE INDEX IF NOT EXISTS idx_bindings_file ON bindings(file_id);
             CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
             CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
             CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
@@ -996,7 +1303,7 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-            CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link' OR kind = 'inherits';
+            CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
             CREATE INDEX IF NOT EXISTS idx_literals_file ON literals(file_id);
             CREATE INDEX IF NOT EXISTS idx_literals_val ON literals(value);
 
@@ -1028,7 +1335,7 @@ impl GraphStore {
             );
 
             CREATE TABLE IF NOT EXISTS edge_kind_counts (
-                kind TEXT PRIMARY KEY,
+                kind INTEGER PRIMARY KEY,
                 n INTEGER NOT NULL
             );
             ",
@@ -1117,12 +1424,12 @@ impl GraphStore {
         files: &[PreparedParsedFile],
         timer: &mut crate::StageTimer,
     ) -> Result<usize> {
-        self.upsert_prepared_impl(false, files.iter(), timer)
+        self.upsert_prepared_impl(files.iter(), timer)
     }
 
     pub fn upsert_prepared_files(&mut self, prepared_files: &[PreparedParsedFile]) -> Result<()> {
         let mut no_timer = crate::StageTimer::disabled();
-        self.upsert_prepared_impl(false, prepared_files.iter(), &mut no_timer)?;
+        self.upsert_prepared_impl(prepared_files.iter(), &mut no_timer)?;
         Ok(())
     }
 
@@ -1139,12 +1446,14 @@ impl GraphStore {
     where
         I: IntoIterator<Item = PreparedParsedFile>,
     {
-        self.upsert_prepared_impl(is_bulk_empty, prepared_iter, timer)
+        if is_bulk_empty {
+            return self.upsert_prepared_bulk_parallel_fts(prepared_iter, timer);
+        }
+        self.upsert_prepared_impl(prepared_iter, timer)
     }
 
     fn upsert_prepared_impl<I, B>(
         &mut self,
-        is_bulk_empty: bool,
         prepared_iter: I,
         timer: &mut crate::StageTimer,
     ) -> Result<usize>
@@ -1152,9 +1461,6 @@ impl GraphStore {
         I: IntoIterator<Item = B>,
         B: std::borrow::Borrow<PreparedParsedFile>,
     {
-        if is_bulk_empty {
-            return self.upsert_prepared_bulk_parallel_fts(prepared_iter, timer);
-        }
         let mut count = 0usize;
         let timed = timer.enabled();
         let tx = self.conn.transaction()?;
@@ -1171,6 +1477,7 @@ impl GraphStore {
             let mut del_call_names_stmt = tx.prepare("DELETE FROM call_names WHERE file_id = ?1")?;
             let mut del_py_props_stmt = tx.prepare("DELETE FROM py_prop_sets WHERE file_id = ?1")?;
             let mut del_binds_stmt = tx.prepare("DELETE FROM bindings WHERE file_id = ?1")?;
+            let mut del_file_binds_stmt = tx.prepare("DELETE FROM file_bindings WHERE file_id = ?1")?;
             let mut del_ft_stmt = tx.prepare("DELETE FROM field_types WHERE file_id = ?1")?;
             let mut del_lit_stmt = tx.prepare("DELETE FROM literals WHERE file_id = ?1")?;
             let mut del_sup_stmt = tx.prepare("DELETE FROM supertypes WHERE file_id = ?1")?;
@@ -1207,6 +1514,9 @@ impl GraphStore {
             )?;
             let mut bind_stmt = tx.prepare(
                 "INSERT INTO bindings (file_id, scope_qname, var_name, type_hint) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut file_binds_stmt = tx.prepare(
+                "INSERT INTO file_bindings (file_id, blob) VALUES (?1, ?2)",
             )?;
             let mut ft_stmt = tx.prepare(
                 "INSERT INTO field_types (file_id, owner_type, field_name, field_type) VALUES (?1, ?2, ?3, ?4)",
@@ -1251,6 +1561,7 @@ impl GraphStore {
                     del_call_names_stmt.execute(params![id])?;
                     del_py_props_stmt.execute(params![id])?;
                     del_binds_stmt.execute(params![id])?;
+                    del_file_binds_stmt.execute(params![id])?;
                     del_ft_stmt.execute(params![id])?;
                     del_lit_stmt.execute(params![id])?;
                     del_sup_stmt.execute(params![id])?;
@@ -1346,6 +1657,9 @@ impl GraphStore {
                 for (scope, k, v) in &pf.local_bindings {
                     bind_stmt.execute(params![file_id, scope, k, v])?;
                 }
+                if !prep.binding_blob.is_empty() {
+                    file_binds_stmt.execute(params![file_id, prep.binding_blob.as_slice()])?;
+                }
                 for (owner, fname, fty) in &pf.field_types {
                     ft_stmt.execute(params![file_id, owner, fname, fty])?;
                 }
@@ -1382,14 +1696,13 @@ impl GraphStore {
     /// Bulk-empty ingest path: detaches `index-fts.db` and streams FTS5 writes to a dedicated
     /// background SQLite writer thread concurrently with main-DB writes, joining and stamping a
     /// matching `fts_generation` in both DBs once both transactions commit.
-    fn upsert_prepared_bulk_parallel_fts<I, B>(
+    fn upsert_prepared_bulk_parallel_fts<I>(
         &mut self,
         prepared_iter: I,
         timer: &mut crate::StageTimer,
     ) -> Result<usize>
     where
-        I: IntoIterator<Item = B>,
-        B: std::borrow::Borrow<PreparedParsedFile>,
+        I: IntoIterator<Item = PreparedParsedFile>,
     {
         let timed = timer.enabled();
         let new_gen = new_fts_generation();
@@ -1406,17 +1719,34 @@ impl GraphStore {
         let fts_handle = std::thread::spawn(move || -> Result<()> {
             let mut fconn = Connection::open(&fts_path)
                 .with_context(|| format!("opening FTS writer db {}", fts_path.display()))?;
+            // W2 + W9: always-fresh FTS file uses MEMORY journal, mmap_size=0, 16 MiB cache during bulk.
+            // If another handle keeps `index-fts.db` open in WAL mode (e.g. concurrent reader on Windows),
+            // switching out of WAL returns SQLITE_BUSY; fall back cleanly to WAL mode in that case.
+            let switched_to_memory = fconn
+                .query_row("PRAGMA journal_mode = MEMORY", [], |r| r.get::<_, String>(0))
+                .map(|m| m.eq_ignore_ascii_case("memory"))
+                .unwrap_or(false);
             fconn.execute_batch(
                 "
-                PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = OFF;
                 PRAGMA temp_store = MEMORY;
-                PRAGMA cache_size = -32768;
+                PRAGMA cache_size = -16384;
+                PRAGMA mmap_size = 0;
                 ",
             )?;
-            persist_wal(&fconn, c"main")?;
             let tx = fconn.transaction()?;
             {
+                // W2: larger hashsize (16 MiB per table), automerge=0, crisismerge=64 during bulk only.
+                tx.execute_batch(
+                    "
+                    INSERT INTO symbols_fts(symbols_fts, rank) VALUES('automerge', 0);
+                    INSERT INTO symbols_fts(symbols_fts, rank) VALUES('crisismerge', 64);
+                    INSERT INTO symbols_fts(symbols_fts, rank) VALUES('hashsize', 16777216);
+                    INSERT INTO files_fts(files_fts, rank) VALUES('automerge', 0);
+                    INSERT INTO files_fts(files_fts, rank) VALUES('crisismerge', 64);
+                    INSERT INTO files_fts(files_fts, rank) VALUES('hashsize', 16777216);
+                    ",
+                )?;
                 let mut file_fts_stmt = tx.prepare(
                     "INSERT INTO files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
                 )?;
@@ -1441,6 +1771,17 @@ impl GraphStore {
                         ])?;
                     }
                 }
+                // W2: restore default FTS5 merge/hash settings before commit so future syncs stay bounded.
+                tx.execute_batch(
+                    "
+                    INSERT INTO symbols_fts(symbols_fts, rank) VALUES('automerge', 4);
+                    INSERT INTO symbols_fts(symbols_fts, rank) VALUES('crisismerge', 16);
+                    INSERT INTO symbols_fts(symbols_fts, rank) VALUES('hashsize', 1048576);
+                    INSERT INTO files_fts(files_fts, rank) VALUES('automerge', 4);
+                    INSERT INTO files_fts(files_fts, rank) VALUES('crisismerge', 16);
+                    INSERT INTO files_fts(files_fts, rank) VALUES('hashsize', 1048576);
+                    ",
+                )?;
                 tx.execute(
                     "INSERT INTO fts_meta (key, value) VALUES ('fts_generation', ?1)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1448,11 +1789,16 @@ impl GraphStore {
                 )?;
             }
             tx.commit()?;
-            let _ = fconn.execute_batch("PRAGMA synchronous = NORMAL;");
+            if switched_to_memory {
+                fconn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            }
+            fconn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+            persist_wal(&fconn, c"main")?;
             Ok(())
         });
 
         let mut count = 0usize;
+        let mut sym_count = 0usize;
         let main_res: Result<()> = (|| {
             let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
             let tx = fk_guard.conn.transaction()?;
@@ -1465,30 +1811,93 @@ impl GraphStore {
                     "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
-                let mut sup_stmt = tx.prepare(
-                    "INSERT INTO supertypes (file_id, symbol_qname, supertype_name) VALUES (?1, ?2, ?3)",
-                )?;
-                let mut imp_stmt = tx.prepare(
-                    "INSERT INTO imports (file_id, raw_module, imported_name, alias, line) VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?;
                 let mut file_calls_stmt = tx.prepare(
                     "INSERT INTO file_calls (file_id, n_calls, blob) VALUES (?1, ?2, ?3)",
                 )?;
+                let mut file_binds_stmt = tx.prepare(
+                    "INSERT INTO file_bindings (file_id, blob) VALUES (?1, ?2)",
+                )?;
+
+                // W4: 64-row multi-VALUES bulk insert statements + 1-row tails.
+                let sup_batch_sql = multi_insert_sql(
+                    "INSERT INTO supertypes (file_id, symbol_qname, supertype_name)",
+                    3,
+                    BULK_BATCH_ROWS,
+                );
+                let mut sup_batch = tx.prepare(&sup_batch_sql)?;
+                let mut sup_stmt = tx.prepare(
+                    "INSERT INTO supertypes (file_id, symbol_qname, supertype_name) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut sup_buf: Vec<(i64, String, String)> = Vec::with_capacity(BULK_BATCH_ROWS);
+
+                let imp_batch_sql = multi_insert_sql(
+                    "INSERT INTO imports (file_id, raw_module, imported_name, alias, line)",
+                    5,
+                    BULK_BATCH_ROWS,
+                );
+                let mut imp_batch = tx.prepare(&imp_batch_sql)?;
+                let mut imp_stmt = tx.prepare(
+                    "INSERT INTO imports (file_id, raw_module, imported_name, alias, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                let mut imp_buf: Vec<(i64, String, Option<String>, Option<String>, i64)> =
+                    Vec::with_capacity(BULK_BATCH_ROWS);
+
+                let cn_batch_sql = multi_insert_sql(
+                    "INSERT INTO call_names (file_id, callee_name)",
+                    2,
+                    BULK_BATCH_ROWS,
+                );
+                let mut cn_batch = tx.prepare(&cn_batch_sql)?;
                 let mut call_names_stmt = tx.prepare(
                     "INSERT INTO call_names (file_id, callee_name) VALUES (?1, ?2)",
                 )?;
+                let mut cn_buf: Vec<(i64, String)> = Vec::with_capacity(BULK_BATCH_ROWS);
+
+                let pp_batch_sql = multi_insert_sql(
+                    "INSERT INTO py_prop_sets (file_id, caller_qname, callee_name)",
+                    3,
+                    BULK_BATCH_ROWS,
+                );
+                let mut pp_batch = tx.prepare(&pp_batch_sql)?;
                 let mut py_props_stmt = tx.prepare(
                     "INSERT INTO py_prop_sets (file_id, caller_qname, callee_name) VALUES (?1, ?2, ?3)",
                 )?;
+                let mut pp_buf: Vec<(i64, String, String)> = Vec::with_capacity(BULK_BATCH_ROWS);
+
+                let bind_batch_sql = multi_insert_sql(
+                    "INSERT INTO bindings (file_id, scope_qname, var_name, type_hint)",
+                    4,
+                    BULK_BATCH_ROWS,
+                );
+                let mut bind_batch = tx.prepare(&bind_batch_sql)?;
                 let mut bind_stmt = tx.prepare(
                     "INSERT INTO bindings (file_id, scope_qname, var_name, type_hint) VALUES (?1, ?2, ?3, ?4)",
                 )?;
+                let mut bind_buf: Vec<(i64, String, String, String)> =
+                    Vec::with_capacity(BULK_BATCH_ROWS);
+
+                let ft_batch_sql = multi_insert_sql(
+                    "INSERT INTO field_types (file_id, owner_type, field_name, field_type)",
+                    4,
+                    BULK_BATCH_ROWS,
+                );
+                let mut ft_batch = tx.prepare(&ft_batch_sql)?;
                 let mut ft_stmt = tx.prepare(
                     "INSERT INTO field_types (file_id, owner_type, field_name, field_type) VALUES (?1, ?2, ?3, ?4)",
                 )?;
+                let mut ft_buf: Vec<(i64, String, String, String)> =
+                    Vec::with_capacity(BULK_BATCH_ROWS);
+
+                let lit_batch_sql = multi_insert_sql(
+                    "INSERT INTO literals (file_id, value, line)",
+                    3,
+                    BULK_BATCH_ROWS,
+                );
+                let mut lit_batch = tx.prepare(&lit_batch_sql)?;
                 let mut lit_stmt = tx.prepare(
                     "INSERT INTO literals (file_id, value, line) VALUES (?1, ?2, ?3)",
                 )?;
+                let mut lit_buf: Vec<(i64, String, i64)> = Vec::with_capacity(BULK_BATCH_ROWS);
 
                 let mut iter = prepared_iter.into_iter();
                 loop {
@@ -1503,12 +1912,23 @@ impl GraphStore {
                     } else {
                         iter.next()
                     };
-                    let Some(item) = next_item else {
+                    let Some(prep) = next_item else {
                         break;
                     };
-                    let prep = item.borrow();
                     count += 1;
-                    let pf = &prep.parsed;
+                    let PreparedParsedFile {
+                        fingerprints,
+                        parsed: pf,
+                        path_tokens,
+                        file_content_tokens,
+                        sym_tokens,
+                        call_blob,
+                        n_calls,
+                        call_names,
+                        py_prop_sets,
+                        binding_blob,
+                    } = prep;
+
                     ins_file_stmt.execute(params![
                         pf.rel_path,
                         pf.language.as_str(),
@@ -1522,10 +1942,12 @@ impl GraphStore {
                     ])?;
                     let file_id = tx.last_insert_rowid();
 
-                    save_inputs.execute(params![file_id, &prep.fingerprints.0[..]])?;
+                    save_inputs.execute(params![file_id, &fingerprints.0[..]])?;
+                    sym_count += pf.symbols.len();
                     let mut fts_syms = Vec::with_capacity(pf.symbols.len());
+                    // W1: move per-symbol token Strings and `doc` into FtsFileBatch with zero clones.
                     for (s, (name_tokens, sig_tokens, body_tokens)) in
-                        pf.symbols.iter().zip(prep.sym_tokens.iter())
+                        pf.symbols.into_iter().zip(sym_tokens.into_iter())
                     {
                         sym_stmt.execute(params![
                             file_id,
@@ -1543,54 +1965,153 @@ impl GraphStore {
                         if !crate::model::is_nested_sig(&s.signature) {
                             fts_syms.push((
                                 sym_id,
-                                name_tokens.clone(),
-                                sig_tokens.clone(),
-                                s.doc.clone(),
-                                body_tokens.clone(),
+                                name_tokens,
+                                sig_tokens,
+                                s.doc,
+                                body_tokens,
                             ));
                         }
-                        for sup in &s.supertypes {
-                            sup_stmt.execute(params![file_id, s.qualified_name, sup])?;
+                        for sup in s.supertypes {
+                            sup_buf.push((file_id, s.qualified_name.clone(), sup));
+                            if sup_buf.len() == BULK_BATCH_ROWS {
+                                for (i, r) in sup_buf.iter().enumerate() {
+                                    let b = i * 3;
+                                    sup_batch.raw_bind_parameter(b + 1, r.0)?;
+                                    sup_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                                    sup_batch.raw_bind_parameter(b + 3, r.2.as_str())?;
+                                }
+                                sup_batch.raw_execute()?;
+                                sup_buf.clear();
+                            }
                         }
                     }
                     let _ = fts_tx.send(FtsFileBatch {
                         file_id,
-                        path_tokens: Arc::clone(&prep.path_tokens),
-                        file_content_tokens: prep.file_content_tokens.clone(),
+                        path_tokens,
+                        file_content_tokens,
                         symbols: fts_syms,
                     });
 
-                    for imp in &pf.imports {
-                        imp_stmt.execute(params![
+                    for imp in pf.imports {
+                        imp_buf.push((
                             file_id,
                             imp.raw_module,
                             imp.imported_name,
                             imp.alias,
-                            imp.line as i64
-                        ])?;
+                            imp.line as i64,
+                        ));
+                        if imp_buf.len() == BULK_BATCH_ROWS {
+                            for (i, r) in imp_buf.iter().enumerate() {
+                                let b = i * 5;
+                                imp_batch.raw_bind_parameter(b + 1, r.0)?;
+                                imp_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                                imp_batch.raw_bind_parameter(b + 3, r.2.as_deref())?;
+                                imp_batch.raw_bind_parameter(b + 4, r.3.as_deref())?;
+                                imp_batch.raw_bind_parameter(b + 5, r.4)?;
+                            }
+                            imp_batch.raw_execute()?;
+                            imp_buf.clear();
+                        }
                     }
-                    if prep.n_calls > 0 {
+                    if n_calls > 0 {
                         file_calls_stmt.execute(params![
                             file_id,
-                            prep.n_calls as i64,
-                            prep.call_blob.as_slice()
+                            n_calls as i64,
+                            call_blob.as_slice()
                         ])?;
-                        for cn in &prep.call_names {
-                            call_names_stmt.execute(params![file_id, cn])?;
+                        for cn in call_names {
+                            cn_buf.push((file_id, cn));
+                            if cn_buf.len() == BULK_BATCH_ROWS {
+                                for (i, r) in cn_buf.iter().enumerate() {
+                                    let b = i * 2;
+                                    cn_batch.raw_bind_parameter(b + 1, r.0)?;
+                                    cn_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                                }
+                                cn_batch.raw_execute()?;
+                                cn_buf.clear();
+                            }
                         }
-                        for (cq, cn) in &prep.py_prop_sets {
-                            py_props_stmt.execute(params![file_id, cq, cn])?;
+                        for (cq, cn) in py_prop_sets {
+                            pp_buf.push((file_id, cq, cn));
+                            if pp_buf.len() == BULK_BATCH_ROWS {
+                                for (i, r) in pp_buf.iter().enumerate() {
+                                    let b = i * 3;
+                                    pp_batch.raw_bind_parameter(b + 1, r.0)?;
+                                    pp_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                                    pp_batch.raw_bind_parameter(b + 3, r.2.as_str())?;
+                                }
+                                pp_batch.raw_execute()?;
+                                pp_buf.clear();
+                            }
                         }
                     }
-                    for (scope, k, v) in &pf.local_bindings {
-                        bind_stmt.execute(params![file_id, scope, k, v])?;
+                    for (scope, k, v) in pf.local_bindings {
+                        bind_buf.push((file_id, scope, k, v));
+                        if bind_buf.len() == BULK_BATCH_ROWS {
+                            for (i, r) in bind_buf.iter().enumerate() {
+                                let b = i * 4;
+                                bind_batch.raw_bind_parameter(b + 1, r.0)?;
+                                bind_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                                bind_batch.raw_bind_parameter(b + 3, r.2.as_str())?;
+                                bind_batch.raw_bind_parameter(b + 4, r.3.as_str())?;
+                            }
+                            bind_batch.raw_execute()?;
+                            bind_buf.clear();
+                        }
                     }
-                    for (owner, fname, fty) in &pf.field_types {
-                        ft_stmt.execute(params![file_id, owner, fname, fty])?;
+                    if !binding_blob.is_empty() {
+                        file_binds_stmt.execute(params![file_id, binding_blob.as_slice()])?;
                     }
-                    for (val, line) in &pf.literals {
-                        lit_stmt.execute(params![file_id, val, *line as i64])?;
+                    for (owner, fname, fty) in pf.field_types {
+                        ft_buf.push((file_id, owner, fname, fty));
+                        if ft_buf.len() == BULK_BATCH_ROWS {
+                            for (i, r) in ft_buf.iter().enumerate() {
+                                let b = i * 4;
+                                ft_batch.raw_bind_parameter(b + 1, r.0)?;
+                                ft_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                                ft_batch.raw_bind_parameter(b + 3, r.2.as_str())?;
+                                ft_batch.raw_bind_parameter(b + 4, r.3.as_str())?;
+                            }
+                            ft_batch.raw_execute()?;
+                            ft_buf.clear();
+                        }
                     }
+                    for (val, line) in pf.literals {
+                        lit_buf.push((file_id, val, line as i64));
+                        if lit_buf.len() == BULK_BATCH_ROWS {
+                            for (i, r) in lit_buf.iter().enumerate() {
+                                let b = i * 3;
+                                lit_batch.raw_bind_parameter(b + 1, r.0)?;
+                                lit_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                                lit_batch.raw_bind_parameter(b + 3, r.2)?;
+                            }
+                            lit_batch.raw_execute()?;
+                            lit_buf.clear();
+                        }
+                    }
+                }
+
+                // Flush remaining <64-row tails.
+                for r in sup_buf.drain(..) {
+                    sup_stmt.execute(params![r.0, r.1, r.2])?;
+                }
+                for r in imp_buf.drain(..) {
+                    imp_stmt.execute(params![r.0, r.1, r.2, r.3, r.4])?;
+                }
+                for r in cn_buf.drain(..) {
+                    call_names_stmt.execute(params![r.0, r.1])?;
+                }
+                for r in pp_buf.drain(..) {
+                    py_props_stmt.execute(params![r.0, r.1, r.2])?;
+                }
+                for r in bind_buf.drain(..) {
+                    bind_stmt.execute(params![r.0, r.1, r.2, r.3])?;
+                }
+                for r in ft_buf.drain(..) {
+                    ft_stmt.execute(params![r.0, r.1, r.2, r.3])?;
+                }
+                for r in lit_buf.drain(..) {
+                    lit_stmt.execute(params![r.0, r.1, r.2])?;
                 }
             }
             drop(fts_tx);
@@ -1625,13 +2146,17 @@ impl GraphStore {
         main_res?;
         fts_res?;
         attach_res?;
+        self.last_bulk_symbols = sym_count;
         self.set_meta("fts_generation", &new_gen)?;
         timer.mark("ingest_commit", &[]);
         Ok(count)
     }
 
+    pub(crate) fn last_bulk_symbols(&self) -> usize {
+        self.last_bulk_symbols
+    }
+
     pub fn replace_edges(&mut self, edges: &[GraphEdge]) -> Result<()> {
-        let mut kind_counts: HashMap<&'static str, usize> = HashMap::new();
         let bulk = edges.len() >= 10_000;
         let sort;
         let tx = if bulk {
@@ -1654,47 +2179,62 @@ impl GraphStore {
         }
         tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
         tx.execute("DELETE FROM edges", [])?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            for e in edges {
-                let ks = e.kind.as_str();
-                *kind_counts.entry(ks).or_insert(0) += 1;
-                stmt.execute(params![
-                    e.src_file_id,
-                    e.dst_file_id,
-                    e.src_symbol_id,
-                    e.dst_symbol_id,
-                    ks,
-                    e.weight,
-                    e.line.map(|l| l as i64),
-                    e.detail
-                ])?;
-            }
-        }
+        let details = EdgeDetailCache::new_bulk(&tx)?;
+        let mut writer = EdgeBatchWriter::new(tx, None, details);
+        let batch_edges: Vec<ResolvedEdge> = edges
+            .iter()
+            .map(|e| ResolvedEdge {
+                src_file_id: e.src_file_id,
+                dst_file_id: e.dst_file_id,
+                src_symbol_id: e.src_symbol_id,
+                dst_symbol_id: e.dst_symbol_id,
+                kind: e.kind,
+                weight: e.weight,
+                line: e.line,
+                detail: e.detail.clone(),
+            })
+            .collect();
+        writer.write_edges(&batch_edges)?;
+        writer.flush_remaining()?;
         if bulk {
-            tx.execute_batch(
+            writer.tx.execute_batch(
                 "
                 CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link' OR kind = 'inherits';
+                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
                 ",
             )?;
         }
-        write_edge_kind_counts(&tx, &kind_counts)?;
-        tx.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
-        bump_graph_gen_in_tx(&tx)?;
-        tx.commit()?;
+        write_edge_kind_counts(&writer.tx, &writer.kind_counts)?;
+        writer.tx.execute_batch(EDGE_KIND_TRIGGERS_SQL)?;
+        bump_graph_gen_in_tx(&writer.tx)?;
+        writer.tx.commit()?;
         Ok(())
     }
 
     /// Stream edges directly into SQLite inside one transaction (optionally dropping/recreating
     /// all 5 secondary indexes on `edges` for bulk full-repo rebuilds).
     pub fn with_bulk_edge_writer<F>(
+        &mut self,
+        drop_indexes: bool,
+        timer: &mut crate::StageTimer,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut EdgeBatchWriter<'_>, &mut crate::StageTimer) -> Result<()>,
+    {
+        self.with_bulk_edge_session(drop_indexes, timer, |writer, timer| {
+            f(writer, timer)?;
+            Ok(())
+        })
+    }
+
+    /// Start a bulk edge transaction (dropping secondary edge indexes when `drop_indexes` is true)
+    /// without coupling index recreation/commit to the caller's stack frame, so large resolver
+    /// maps can be dropped before `edge_indexes` and `edge_commit`.
+    pub(crate) fn with_bulk_edge_session<F>(
         &mut self,
         drop_indexes: bool,
         timer: &mut crate::StageTimer,
@@ -1725,12 +2265,53 @@ impl GraphStore {
         }
         tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
         tx.execute("DELETE FROM edges", [])?;
-        let mut writer = EdgeBatchWriter {
-            tx,
-            kind_counts: HashMap::new(),
-            diff: None,
-        };
+        let details = EdgeDetailCache::new_bulk(&tx)?;
+        let mut writer = EdgeBatchWriter::new(tx, None, details);
         f(&mut writer, timer)?;
+        Self::finish_bulk_edge_writer(writer, drop_indexes, timer)
+    }
+
+    pub(crate) fn begin_bulk_edge_tx<'a>(
+        &'a mut self,
+        drop_indexes: bool,
+    ) -> Result<EdgeBatchWriter<'a>> {
+        self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        if drop_indexes {
+            self.conn
+                .execute_batch("PRAGMA threads = 0; PRAGMA temp_store = FILE;")?;
+        }
+        let tx = self.conn.transaction()?;
+        if drop_indexes {
+            tx.execute_batch(
+                "
+                DROP INDEX IF EXISTS idx_edges_src_file;
+                DROP INDEX IF EXISTS idx_edges_dst_file;
+                DROP INDEX IF EXISTS idx_edges_src_sym;
+                DROP INDEX IF EXISTS idx_edges_dst_sym;
+                DROP INDEX IF EXISTS idx_edges_kind;
+                DROP INDEX IF EXISTS idx_edges_kind_rare;
+                ",
+            )?;
+        }
+        tx.execute_batch(DROP_EDGE_KIND_TRIGGERS_SQL)?;
+        tx.execute("DELETE FROM edges", [])?;
+        let details = EdgeDetailCache::new_bulk(&tx)?;
+        Ok(EdgeBatchWriter::new(tx, None, details))
+    }
+
+    pub(crate) fn restore_after_bulk_edge_tx(&mut self, drop_indexes: bool) {
+        if drop_indexes {
+            let _ = self.conn.execute_batch("PRAGMA temp_store = MEMORY;");
+        }
+        let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
+    }
+
+    pub(crate) fn finish_bulk_edge_writer(
+        mut writer: EdgeBatchWriter<'_>,
+        drop_indexes: bool,
+        timer: &mut crate::StageTimer,
+    ) -> Result<()> {
+        writer.flush_remaining()?;
         if drop_indexes {
             writer.tx.execute_batch(
                 "
@@ -1738,7 +2319,7 @@ impl GraphStore {
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
-                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 'co_change' OR kind = 'route_link' OR kind = 'inherits';
+                CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
                 ",
             )?;
             timer.mark("edge_indexes", &[]);
@@ -1766,24 +2347,22 @@ impl GraphStore {
         let tx = self.conn.transaction()?;
         let mut diff = EdgeDiff::default();
         let mut seen = std::collections::HashSet::new();
+        let cochange_code = EdgeKind::CoChange.as_code();
+        let route_code = EdgeKind::RouteLink.as_code();
         for chunk in replace_src_fids.chunks(400) {
             let ph = vec!["?"; chunk.len()].join(",");
-            let cond = format!("src_file_id IN ({ph}) AND kind != 'co_change'");
+            let cond = format!("e.src_file_id IN ({ph}) AND e.kind != {cochange_code}");
             diff.load(&tx, &cond, chunk, &mut seen)?;
         }
         for chunk in clear_route_dst_fids.chunks(400) {
             let ph = vec!["?"; chunk.len()].join(",");
-            let cond = format!("dst_file_id IN ({ph}) AND kind = 'route_link'");
+            let cond = format!("e.dst_file_id IN ({ph}) AND e.kind = {route_code}");
             diff.load(&tx, &cond, chunk, &mut seen)?;
         }
         drop(seen);
         // Keep the existing timing boundary for comparison with the old delete pass.
         timer.mark("edge_delete", &[]);
-        let mut writer = EdgeBatchWriter {
-            tx,
-            kind_counts: HashMap::new(),
-            diff: Some(diff),
-        };
+        let mut writer = EdgeBatchWriter::new(tx, Some(diff), EdgeDetailCache::new_incremental());
         f(&mut writer, timer)?;
         writer.finish_diff()?;
         timer.mark("edge_commit", &[]);
@@ -1794,12 +2373,14 @@ impl GraphStore {
     pub fn replace_cochange_edges(&mut self, edges: &[ResolvedEdge]) -> Result<()> {
         let tx = self.conn.transaction()?;
         let mut diff = EdgeDiff::default();
-        diff.load(&tx, "kind = 'co_change'", &[], &mut Default::default())?;
-        let mut writer = EdgeBatchWriter {
-            tx,
-            kind_counts: HashMap::new(),
-            diff: Some(diff),
-        };
+        let cochange_code = EdgeKind::CoChange.as_code();
+        diff.load(
+            &tx,
+            &format!("e.kind = {cochange_code}"),
+            &[],
+            &mut Default::default(),
+        )?;
+        let mut writer = EdgeBatchWriter::new(tx, Some(diff), EdgeDetailCache::new_incremental());
         writer.write_edges(edges)?;
         writer.finish_diff()
     }
@@ -1875,8 +2456,7 @@ impl GraphStore {
         let mut module_bindings: HashMap<i64, HashMap<String, String>> = HashMap::new();
         let mut stmt = self.conn.prepare(
             "SELECT file_id, scope_qname, var_name, type_hint
-             FROM bindings
-             WHERE scope_qname IN ('@default_export', '<module>') OR scope_qname LIKE '@member:%'",
+             FROM bindings",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -1973,7 +2553,7 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Stream function-scoped `bindings` for a contiguous `file_id` range (`idx_bindings_file_scope`),
+    /// Stream function-scoped bindings for a contiguous `file_id` range from `file_bindings` blobs,
     /// nested as `file_id -> scope_qname -> var_name -> type_hint` for zero-alloc `&str` lookups.
     pub fn raw_fn_bindings_for_file_id_range(
         &self,
@@ -1981,61 +2561,32 @@ impl GraphStore {
         max_fid: i64,
     ) -> Result<HashMap<i64, HashMap<String, HashMap<String, String>>>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT file_id, scope_qname, var_name, type_hint
-             FROM bindings
-             WHERE file_id BETWEEN ?1 AND ?2
-               AND scope_qname NOT IN ('<module>', '@default_export')
-               AND scope_qname NOT LIKE '@member:%'",
+            "SELECT file_id, blob FROM file_bindings WHERE file_id BETWEEN ?1 AND ?2 ORDER BY file_id",
         )?;
-        let rows = stmt.query_map(params![min_fid, max_fid], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
+        let mut rows = stmt.query(params![min_fid, max_fid])?;
         let mut map: HashMap<i64, HashMap<String, HashMap<String, String>>> = HashMap::new();
-        for r in rows {
-            let (fid, scope, k, v) = r?;
-            map.entry(fid)
-                .or_default()
-                .entry(scope)
-                .or_default()
-                .insert(k, v);
+        while let Some(r) = rows.next()? {
+            let fid: i64 = r.get(0)?;
+            let blob = r.get_ref(1)?.as_blob()?;
+            bindblob::decode_into(blob, map.entry(fid).or_default())?;
         }
         Ok(map)
     }
 
-    /// Indexed function-scoped `bindings` lookup for specific `file_ids` (used by Tier 2 scoped sync).
+    /// Indexed function-scoped bindings lookup for specific `file_ids` (used by Tier 2 scoped sync).
     pub fn raw_fn_bindings_for_files(
         &self,
         fids: &[i64],
     ) -> Result<HashMap<i64, HashMap<String, HashMap<String, String>>>> {
         let mut map: HashMap<i64, HashMap<String, HashMap<String, String>>> = HashMap::new();
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT file_id, scope_qname, var_name, type_hint
-             FROM bindings
-             WHERE file_id = ?1
-               AND scope_qname NOT IN ('<module>', '@default_export')
-               AND scope_qname NOT LIKE '@member:%'",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT blob FROM file_bindings WHERE file_id = ?1")?;
         for &fid in fids {
-            let rows = stmt.query_map(params![fid], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for r in rows {
-                let (fid, scope, k, v) = r?;
-                map.entry(fid)
-                    .or_default()
-                    .entry(scope)
-                    .or_default()
-                    .insert(k, v);
+            let mut rows = stmt.query(params![fid])?;
+            while let Some(r) = rows.next()? {
+                let blob = r.get_ref(0)?.as_blob()?;
+                bindblob::decode_into(blob, map.entry(fid).or_default())?;
             }
         }
         Ok(map)
@@ -2096,7 +2647,7 @@ impl GraphStore {
         let mut stmt = self.conn.prepare(
             "SELECT src_file_id, src_symbol_id, dst_symbol_id
              FROM edges
-             WHERE kind = 'inherits' AND src_symbol_id IS NOT NULL AND dst_symbol_id IS NOT NULL",
+             WHERE kind = 4 AND src_symbol_id IS NOT NULL AND dst_symbol_id IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -2166,7 +2717,7 @@ impl GraphStore {
             }
             let ph = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id IN ({}) AND kind != 'co_change'",
+                "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id IN ({}) AND kind != 1",
                 ph
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -2188,7 +2739,7 @@ impl GraphStore {
                 for chunk in frontier.chunks(400) {
                     let ph = vec!["?"; chunk.len()].join(",");
                     let sql = format!(
-                        "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id IN ({}) AND kind = 'imports'",
+                        "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id IN ({}) AND kind = 3",
                         ph
                     );
                     let mut stmt = self.conn.prepare(&sql)?;
@@ -2569,12 +3120,12 @@ impl GraphStore {
             let skip_dup = |e: &GraphEdge| !outgoing && in_set.contains(&e.src_file_id);
             for c in whole.chunks(500) {
                 let ph = vec!["?"; c.len()].join(",");
-                let mut part = self.edges_where(&format!("{col} IN ({ph})"), c)?;
+                let mut part = self.edges_where(&format!("e.{col} IN ({ph})"), c)?;
                 part.retain(|e| !skip_dup(e));
                 out.extend(part);
             }
             if let Some(fid) = cut {
-                let mut part = self.edges_where(&format!("{col} = ?"), &[fid])?;
+                let mut part = self.edges_where(&format!("e.{col} = ?"), &[fid])?;
                 part.retain(|e| !skip_dup(e));
                 let peer = |e: &GraphEdge| if outgoing { e.dst_file_id } else { e.src_file_id };
                 let rank = |a: &GraphEdge, b: &GraphEdge| {
@@ -2615,22 +3166,13 @@ impl GraphStore {
 
     fn edges_where(&self, cond: &str, params: &[i64]) -> Result<Vec<GraphEdge>> {
         let sql = format!(
-            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail
-             FROM edges WHERE {cond}"
+            "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
+             FROM edges e
+             JOIN edge_details d ON d.id = e.detail_id
+             WHERE {cond}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok(GraphEdge {
-                src_file_id: r.get(0)?,
-                dst_file_id: r.get(1)?,
-                src_symbol_id: r.get(2)?,
-                dst_symbol_id: r.get(3)?,
-                kind: EdgeKind::from_str(r.get_ref(4)?.as_str()?),
-                weight: r.get(5)?,
-                line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
-                detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
-            })
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_edge)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
@@ -2685,25 +3227,48 @@ impl GraphStore {
     pub fn all_edges(&self) -> Result<Vec<GraphEdge>> {
         // Avoid holding both the old and new buffers during geometric growth.
         // The count is only a hint. A concurrent write can change the row count.
+        let details = DetailArena::load(&self.conn)?;
         let mut out = Vec::new();
         let _ = out.try_reserve_exact(self.edge_count()?);
         let mut stmt = self.conn.prepare(
-            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail FROM edges",
+            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id FROM edges",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(GraphEdge {
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let did = r.get::<_, i64>(7)? as usize;
+            out.push(GraphEdge {
                 src_file_id: r.get(0)?,
                 dst_file_id: r.get(1)?,
                 src_symbol_id: r.get(2)?,
                 dst_symbol_id: r.get(3)?,
-                kind: EdgeKind::from_str(r.get_ref(4)?.as_str()?),
+                kind: EdgeKind::from_code(r.get(4)?),
                 weight: r.get(5)?,
                 line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
-                detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
-            })
-        })?;
-        for r in rows {
-            out.push(r?);
+                detail: details.get_cow(did),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Slim cross-file edge load for `map` PageRank (omits `detail` dictionary and self-file edges).
+    pub(crate) fn all_edges_for_pagerank(&self) -> Result<Vec<GraphEdge>> {
+        let mut out = Vec::new();
+        let _ = out.try_reserve_exact(self.edge_count()?);
+        let mut stmt = self.conn.prepare(
+            "SELECT src_file_id, dst_file_id, kind, weight FROM edges WHERE src_file_id != dst_file_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            out.push(GraphEdge {
+                src_file_id: r.get(0)?,
+                dst_file_id: r.get(1)?,
+                src_symbol_id: None,
+                dst_symbol_id: None,
+                kind: EdgeKind::from_code(r.get(2)?),
+                weight: r.get(3)?,
+                line: None,
+                detail: Cow::Borrowed(""),
+            });
         }
         Ok(out)
     }
@@ -2823,24 +3388,14 @@ impl GraphStore {
         for chunk in cand_vec.chunks(500) {
             let ph = vec!["?"; chunk.len()].join(",");
             let esql = format!(
-                "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail
-                 FROM edges
-                 WHERE dst_symbol_id IN ({})",
+                "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
+                 FROM edges e
+                 JOIN edge_details d ON d.id = e.detail_id
+                 WHERE e.dst_symbol_id IN ({})",
                 ph
             );
             let mut estmt = self.conn.prepare(&esql)?;
-            let erows = estmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-                Ok(GraphEdge {
-                    src_file_id: r.get(0)?,
-                    dst_file_id: r.get(1)?,
-                    src_symbol_id: r.get(2)?,
-                    dst_symbol_id: r.get(3)?,
-                    kind: EdgeKind::from_str(r.get_ref(4)?.as_str()?),
-                    weight: r.get(5)?,
-                    line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
-                    detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
-                })
-            })?;
+            let erows = estmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::row_to_edge)?;
             for er in erows {
                 let e = er?;
                 needed_fids.insert(e.src_file_id);
@@ -3008,14 +3563,46 @@ impl GraphStore {
 
     /// Replace all `dir_stats` rows after a full index walk (Phase 5.3).
     pub fn replace_dir_stats(&mut self, dirs: &[(String, i64)]) -> Result<()> {
+        self.replace_dir_stats_and_meta(dirs, &[])
+    }
+
+    pub(crate) fn replace_dir_stats_and_meta(
+        &mut self,
+        dirs: &[(String, i64)],
+        meta: &[(&str, &str)],
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM dir_stats", [])?;
         {
+            let batch_sql = multi_insert_sql(
+                "INSERT OR REPLACE INTO dir_stats (dir_rel, mtime_ns)",
+                2,
+                BULK_BATCH_ROWS,
+            );
+            let mut batch_stmt = tx.prepare(&batch_sql)?;
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO dir_stats (dir_rel, mtime_ns) VALUES (?1, ?2)",
             )?;
-            for (rel, mtime_ns) in dirs {
+            let mut chunks = dirs.chunks_exact(BULK_BATCH_ROWS);
+            for chunk in &mut chunks {
+                for (i, (rel, mtime_ns)) in chunk.iter().enumerate() {
+                    let b = i * 2;
+                    batch_stmt.raw_bind_parameter(b + 1, rel.as_str())?;
+                    batch_stmt.raw_bind_parameter(b + 2, *mtime_ns)?;
+                }
+                batch_stmt.raw_execute()?;
+            }
+            for (rel, mtime_ns) in chunks.remainder() {
                 stmt.execute(params![rel, mtime_ns])?;
+            }
+        }
+        if !meta.is_empty() {
+            let mut mstmt = tx.prepare(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for &(k, v) in meta {
+                mstmt.execute(params![k, v])?;
             }
         }
         tx.commit()?;
@@ -3117,23 +3704,38 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Per-function scoped bindings: `(file_id, scope_qname) -> var_name -> type_hint`.
+    /// All bindings (cross-file + per-file function-scoped): `(file_id, scope_qname) -> var_name -> type_hint`.
     pub fn raw_bindings(&self) -> Result<HashMap<(i64, String), HashMap<String, String>>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT file_id, scope_qname, var_name, type_hint FROM bindings")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
         let mut map: HashMap<(i64, String), HashMap<String, String>> = HashMap::new();
-        for r in rows {
-            let (fid, scope, k, v) = r?;
-            map.entry((fid, scope)).or_default().insert(k, v);
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT file_id, scope_qname, var_name, type_hint FROM bindings")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (fid, scope, k, v) = r?;
+                map.entry((fid, scope)).or_default().insert(k, v);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare("SELECT file_id, blob FROM file_bindings")?;
+            let mut rows = stmt.query([])?;
+            let mut triples = Vec::new();
+            while let Some(r) = rows.next()? {
+                let fid: i64 = r.get(0)?;
+                triples.clear();
+                bindblob::decode_triples(r.get_ref(1)?.as_blob()?, &mut triples)?;
+                for (scope, k, v) in triples.drain(..) {
+                    map.entry((fid, scope)).or_default().insert(k, v);
+                }
+            }
         }
         Ok(map)
     }
@@ -3689,7 +4291,7 @@ impl GraphStore {
             dst_file_id: r.get(1)?,
             src_symbol_id: r.get(2)?,
             dst_symbol_id: r.get(3)?,
-            kind: EdgeKind::from_str(r.get_ref(4)?.as_str()?),
+            kind: EdgeKind::from_code(r.get(4)?),
             weight: r.get(5)?,
             line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
             detail: crate::model::intern_edge_detail(r.get_ref(7)?.as_str()?),
@@ -3898,13 +4500,17 @@ impl GraphStore {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = match kinds_sql {
                 Some(kf) => format!(
-                    "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail
-                     FROM edges WHERE {} IN ({}) AND kind IN ({})",
+                    "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
+                     FROM edges e
+                     JOIN edge_details d ON d.id = e.detail_id
+                     WHERE e.{} IN ({}) AND e.kind IN ({})",
                     col, placeholders, kf
                 ),
                 None => format!(
-                    "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail
-                     FROM edges WHERE {} IN ({})",
+                    "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
+                     FROM edges e
+                     JOIN edge_details d ON d.id = e.detail_id
+                     WHERE e.{} IN ({})",
                     col, placeholders
                 ),
             };
@@ -3954,8 +4560,7 @@ impl GraphStore {
         }
         if dst_sids.len() <= 64 {
             let src_set: std::collections::HashSet<i64> = src_fids.iter().copied().collect();
-            let edges =
-                self.edges_by_id_col("dst_symbol_id", &dst_sids, Some("'calls', 'references'"))?;
+            let edges = self.edges_by_id_col("dst_symbol_id", &dst_sids, Some("0, 5"))?;
             for e in edges {
                 if src_set.contains(&e.src_file_id) {
                     out.push(e);
@@ -3969,11 +4574,12 @@ impl GraphStore {
         for chunk in src_fids.chunks(300) {
             let fid_placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, e.detail
+                "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
                  FROM edges e
+                 JOIN edge_details d ON d.id = e.detail_id
                  JOIN symbols ds ON ds.id = e.dst_symbol_id
                  WHERE e.src_file_id IN ({})
-                   AND e.kind IN ('calls', 'references')
+                   AND e.kind IN (0, 5)
                    AND ds.name IN ({})",
                 fid_placeholders, name_placeholders
             );
@@ -4414,7 +5020,7 @@ impl GraphStore {
                 let tie_file_in = self.edges_by_id_col(
                     "dst_file_id",
                     &tied_fids,
-                    Some("'imports', 'calls', 'references', 'inherits', 'route_link', 'test_of'"),
+                    Some("0, 3, 4, 5, 6, 7"),
                 )?;
                 let tie_src_fids: Vec<i64> = tie_file_in.iter().map(|e| e.src_file_id).collect();
                 hydrate_files(self, &mut file_map, &tie_src_fids)?;
@@ -4441,7 +5047,7 @@ impl GraphStore {
             let target_file_in = self.edges_by_id_col(
                 "dst_file_id",
                 &[target.file_id],
-                Some("'imports', 'route_link', 'test_of'"),
+                Some("3, 6, 7"),
             )?;
             let tf_src_fids: Vec<i64> = target_file_in.iter().map(|e| e.src_file_id).collect();
             hydrate_files(self, &mut file_map, &tf_src_fids)?;
@@ -4519,8 +5125,8 @@ impl GraphStore {
         }
 
         // Upstream BFS for Hop 2..=eff_depth and Deeper frontier (Hop eff_depth + 1)
-        let up_kinds = "'calls', 'references', 'inherits'";
-        let deeper_kinds = "'calls', 'inherits'";
+        let up_kinds = "0, 4, 5";
+        let deeper_kinds = "0, 4";
         for hop in 2..=(eff_depth + 1) {
             if frontier.is_empty() {
                 break;
@@ -4610,7 +5216,7 @@ impl GraphStore {
         push_unique_edges(
             &mut all_edges,
             &mut seen_edges,
-            self.edges_by_id_col("src_file_id", &[target.file_id], Some("'imports'"))?,
+            self.edges_by_id_col("src_file_id", &[target.file_id], Some("3"))?,
         );
         let mut sig_type_names: Vec<String> = Vec::new();
         let mut seen_tnames: HashSet<String> = HashSet::new();
@@ -4792,44 +5398,85 @@ impl GraphStore {
     /// for `ripgraph cycles` (0 symbols loaded, ~10–20 MB RAM instead of full-graph load).
     pub fn load_cycles_graph(&self) -> Result<crate::graph::CodeGraph> {
         let files = self.all_files()?;
+        // Pre-classify detail prefixes once over the small dictionary table (1 byte/id, no per-edge LIKE).
+        const CYCLE_CLASSES: [&str; 7] = [
+            "",
+            "mod_decl:",
+            "reexport:",
+            "lazy_import:",
+            "barrel_resolved:",
+            "type_checking:",
+            "type_only:",
+        ];
+        let detail_classes: Vec<u8> = {
+            let max_id: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM edge_details",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut v = vec![0u8; (max_id as usize) + 1];
+            let mut dstmt = self.conn.prepare("SELECT id, text FROM edge_details")?;
+            let mut drows = dstmt.query([])?;
+            while let Some(r) = drows.next()? {
+                let id = r.get::<_, i64>(0)? as usize;
+                let txt = r.get_ref(1)?.as_str()?;
+                let cls = if txt.starts_with("mod_decl:") {
+                    1
+                } else if txt.starts_with("reexport:") {
+                    2
+                } else if txt.starts_with("lazy_import:") {
+                    3
+                } else if txt.starts_with("barrel_resolved:") {
+                    4
+                } else if txt.starts_with("type_checking:") {
+                    5
+                } else if txt.starts_with("type_only:") {
+                    6
+                } else {
+                    0
+                };
+                if id < v.len() {
+                    v[id] = cls;
+                }
+            }
+            v
+        };
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT e.src_file_id, e.dst_file_id, e.kind,
-                CASE
-                    WHEN e.detail LIKE 'mod_decl:%' THEN 'mod_decl:'
-                    WHEN e.detail LIKE 'reexport:%' THEN 'reexport:'
-                    WHEN e.detail LIKE 'lazy_import:%' THEN 'lazy_import:'
-                    WHEN e.detail LIKE 'barrel_resolved:%' THEN 'barrel_resolved:'
-                    WHEN e.detail LIKE 'type_checking:%' THEN 'type_checking:'
-                    WHEN e.detail LIKE 'type_only:%' THEN 'type_only:'
-                    ELSE ''
-                END
+            "SELECT e.src_file_id, e.dst_file_id, e.kind, e.detail_id
              FROM edges e
              JOIN files sf ON sf.id = e.src_file_id
              JOIN files df ON df.id = e.dst_file_id
              WHERE e.src_file_id != e.dst_file_id
                AND e.weight >= 0.80
-               AND e.kind IN ('imports', 'calls', 'references', 'inherits')
+               AND e.kind IN (0, 3, 4, 5)
                AND sf.is_test = 0 AND df.is_test = 0
                AND (
                    sf.language NOT IN ('python', 'typescript', 'tsx', 'javascript')
-                   OR e.kind = 'imports'
+                   OR e.kind = 3
                )",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(GraphEdge {
-                src_file_id: r.get(0)?,
-                dst_file_id: r.get(1)?,
-                src_symbol_id: None,
-                dst_symbol_id: None,
-                kind: EdgeKind::from_str(r.get_ref(2)?.as_str()?),
-                weight: 1.0,
-                line: None,
-                detail: crate::model::intern_edge_detail(r.get_ref(3)?.as_str()?),
-            })
-        })?;
+        let mut seen_cycles: std::collections::HashSet<(i32, i32, u8, u8)> =
+            std::collections::HashSet::new();
         let mut edges = Vec::new();
-        for r in rows {
-            edges.push(r?);
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let src_fid: i64 = r.get(0)?;
+            let dst_fid: i64 = r.get(1)?;
+            let kind_code: i64 = r.get(2)?;
+            let did = r.get::<_, i64>(3)? as usize;
+            let cls_id = detail_classes.get(did).copied().unwrap_or(0);
+            if seen_cycles.insert((src_fid as i32, dst_fid as i32, kind_code as u8, cls_id)) {
+                edges.push(GraphEdge {
+                    src_file_id: src_fid,
+                    dst_file_id: dst_fid,
+                    src_symbol_id: None,
+                    dst_symbol_id: None,
+                    kind: EdgeKind::from_code(kind_code),
+                    weight: 1.0,
+                    line: None,
+                    detail: Cow::Borrowed(CYCLE_CLASSES[cls_id as usize]),
+                });
+            }
         }
         Ok(crate::graph::CodeGraph::build(files, Vec::new(), edges))
     }
@@ -4872,7 +5519,7 @@ impl GraphStore {
         let route_target_files: HashSet<i64> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT DISTINCT dst_file_id FROM edges WHERE kind = 'route_link'")?;
+                .prepare("SELECT DISTINCT dst_file_id FROM edges WHERE kind = 6")?;
             let set: HashSet<i64> = stmt
                 .query_map([], |r| r.get::<_, i64>(0))?
                 .filter_map(|r| r.ok())
@@ -4958,13 +5605,23 @@ impl GraphStore {
         let mut prod_import: HashSet<i64> = HashSet::new();
         let mut test_direct: HashSet<i64> = HashSet::new();
         let mut test_import: HashSet<i64> = HashSet::new();
+        let reexport_detail_ids: HashSet<i64> = {
+            let mut dstmt = self
+                .conn
+                .prepare("SELECT id FROM edge_details WHERE text LIKE 'reexport:%'")?;
+            let set: HashSet<i64> = dstmt
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            set
+        };
         {
+            let imports_code = EdgeKind::Imports.as_code();
             let mut estmt = self.conn.prepare(
-                "SELECT dst_symbol_id, src_file_id, src_symbol_id, kind,
-                        CASE WHEN kind = 'imports' AND detail LIKE 'reexport:%' THEN 1 ELSE 0 END
+                "SELECT dst_symbol_id, src_file_id, src_symbol_id, kind, detail_id
                  FROM edges
                  WHERE dst_symbol_id IS NOT NULL
-                   AND kind IN ('calls', 'references', 'inherits', 'imports')",
+                   AND kind IN (0, 3, 4, 5)",
             )?;
             let mut rows = estmt.query([])?;
             while let Some(r) = rows.next()? {
@@ -4981,11 +5638,12 @@ impl GraphStore {
                         continue;
                     }
                 }
-                let kind_s: String = r.get(3)?;
-                let is_reexp: i64 = r.get(4)?;
+                let kind_code: i64 = r.get(3)?;
+                let detail_id: i64 = r.get(4)?;
                 let is_test = test_file_ids.contains(&src_fid)
                     || src_sid.map(|id| test_sym_ids.contains(&id)).unwrap_or(false);
-                let is_direct_or_reexp = kind_s != "imports" || is_reexp != 0;
+                let is_direct_or_reexp =
+                    kind_code != imports_code || reexport_detail_ids.contains(&detail_id);
                 if is_test {
                     if is_direct_or_reexp {
                         test_direct.insert(dst_sid);
@@ -5303,7 +5961,7 @@ impl GraphStore {
             let to_in_edges = self.edges_by_id_col(
                 "dst_symbol_id",
                 &to_sids,
-                Some("'calls', 'references', 'inherits', 'imports'"),
+                Some("0, 3, 4, 5"),
             )?;
             let mut caller_sids: Vec<i64> = to_in_edges
                 .iter()
@@ -5324,7 +5982,7 @@ impl GraphStore {
             }
 
             // Importing files for each `test_only` symbol's file
-            let imp_edges = self.edges_by_id_col("dst_file_id", &to_fids, Some("'imports'"))?;
+            let imp_edges = self.edges_by_id_col("dst_file_id", &to_fids, Some("3"))?;
             let mut importers_by_file: HashMap<i64, HashSet<i64>> = HashMap::new();
             for e in &imp_edges {
                 importers_by_file
@@ -5660,10 +6318,10 @@ impl GraphStore {
             let mut stmt = self
                 .conn
                 .prepare("SELECT kind, n FROM edge_kind_counts WHERE n > 0")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
             for r in rows {
                 let (k, v) = r?;
-                edge_kinds.insert(k, v as usize);
+                edge_kinds.insert(EdgeKind::from_code(k).as_str().to_string(), v as usize);
             }
         }
         if edge_kinds.is_empty() && self.has_edges()? {
@@ -5674,15 +6332,17 @@ impl GraphStore {
     }
 
     fn compute_and_cache_edge_kind_counts(&self) -> Result<HashMap<String, usize>> {
+        let mut by_code: Vec<(i64, usize)> = Vec::new();
         let mut edge_kinds = HashMap::new();
         {
             let mut stmt = self
                 .conn
                 .prepare("SELECT kind, COUNT(*) FROM edges GROUP BY kind")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize)))?;
             for r in rows {
                 let (k, v) = r?;
-                edge_kinds.insert(k, v);
+                by_code.push((k, v));
+                edge_kinds.insert(EdgeKind::from_code(k).as_str().to_string(), v);
             }
         }
         let _ = self.conn.execute_batch("BEGIN IMMEDIATE");
@@ -5691,8 +6351,8 @@ impl GraphStore {
             let mut stmt = self
                 .conn
                 .prepare("INSERT INTO edge_kind_counts (kind, n) VALUES (?1, ?2)")?;
-            for (k, n) in &edge_kinds {
-                stmt.execute(params![k, *n as i64])?;
+            for &(k, n) in &by_code {
+                stmt.execute(params![k, n as i64])?;
             }
             Ok(())
         })();

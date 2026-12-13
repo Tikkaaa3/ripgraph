@@ -64,7 +64,7 @@ fn scoped_diff_preserves_duplicates_counts_and_rollback() {
         stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
+                r.get::<_, i64>(1)?,
                 r.get::<_, f64>(2)?,
             ))
         })
@@ -116,7 +116,7 @@ fn scoped_diff_preserves_duplicates_counts_and_rollback() {
     assert!(err.is_err());
     assert_eq!(after, snapshots());
     assert_eq!(store.edge_count().unwrap(), 4);
-    let plan=store.explain_query_plan("SELECT src_file_id, src_symbol_id, dst_symbol_id FROM edges WHERE kind='inherits' AND src_symbol_id IS NOT NULL AND dst_symbol_id IS NOT NULL").unwrap();
+    let plan=store.explain_query_plan("SELECT src_file_id, src_symbol_id, dst_symbol_id FROM edges WHERE kind=4 AND src_symbol_id IS NOT NULL AND dst_symbol_id IS NOT NULL").unwrap();
     assert!(
         plan.iter().any(|s| s.contains("idx_edges_kind_rare")),
         "{plan:?}"
