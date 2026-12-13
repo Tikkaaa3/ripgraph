@@ -4123,6 +4123,27 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// Stream `(path, mtime_ns, size)` directly from SQLite without allocating a heap `String` per
+    /// row. Stops early and returns `Ok(false)` if `f` returns `false`.
+    pub(crate) fn for_each_file_stat<F>(&self, mut f: F) -> Result<bool>
+    where
+        F: FnMut(&str, i64, i64) -> bool,
+    {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mtime_ns, size FROM files")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let path = r.get_ref(0)?.as_str()?;
+            let mtime_ns: i64 = r.get(1)?;
+            let size: i64 = r.get(2)?;
+            if !f(path, mtime_ns, size) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Load `(dir_rel, mtime_ns)` for all tracked repository directories (Phase 5.3).
     pub fn dir_stat_cache(&self) -> Result<Vec<(String, i64)>> {
         let mut stmt = self
@@ -4559,11 +4580,17 @@ impl GraphStore {
         if leaf.is_empty() {
             return Ok(Vec::new());
         }
+        // SQLite 3.55+ does not apply multi-index OR across COLLATE NOCASE indexes,
+        // so express the disjunction as a covering-index UNION subquery.
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 COLLATE NOCASE OR s.qualified_name = ?2 COLLATE NOCASE
+             WHERE s.id IN (
+                 SELECT id FROM symbols WHERE name = ?1 COLLATE NOCASE
+                 UNION
+                 SELECT id FROM symbols WHERE qualified_name = ?2 COLLATE NOCASE
+             )
              ORDER BY s.is_test ASC, s.exported DESC, f.path ASC, s.start_line ASC, s.id ASC
              LIMIT ?3",
         )?;
@@ -6204,12 +6231,16 @@ impl GraphStore {
         // 2. Unqualified / `Type::method` / `mod::fn` query: indexed exact case-insensitive lookup first!
         let sym_colon = orig_sym_query.replace('.', "::");
         let leaf = sym_colon.rsplit("::").next().unwrap_or(&sym_colon);
+        // SQLite 3.55+ does not apply multi-index OR across COLLATE NOCASE indexes;
+        // a covering-index UNION subquery guarantees O(log N) lookup on both indexes.
         let mut exact_stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
              FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 COLLATE NOCASE
-                OR s.qualified_name = ?2 COLLATE NOCASE
-                OR s.name = ?3 COLLATE NOCASE",
+             WHERE s.id IN (
+                 SELECT id FROM symbols WHERE name COLLATE NOCASE IN (?1, ?3)
+                 UNION
+                 SELECT id FROM symbols WHERE qualified_name = ?2 COLLATE NOCASE
+             )",
         )?;
         let mut exact: Vec<Symbol> = exact_stmt
             .query_map(params![orig_sym_query, sym_colon, leaf], Self::row_to_symbol)?

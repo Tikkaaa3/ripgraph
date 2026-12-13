@@ -46,7 +46,7 @@ fn inbound(root: &Path) -> (i64, i64, usize) {
           JOIN symbols caller ON caller.id=e.src_symbol_id
           WHERE e.kind=0 AND s.name='target' AND caller.name='caller'",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as usize)),
     )
     .unwrap()
 }
@@ -75,7 +75,7 @@ fn matching_interfaces_remap_incoming_calls_and_refresh_fts() {
             fts.query_row(
                 "SELECT count(*) FROM symbols_fts WHERE rowid=?1",
                 [id],
-                |r| r.get::<_, usize>(0),
+                |r| Ok(r.get::<_, i64>(0)? as usize),
             )
             .unwrap()
         };
@@ -153,7 +153,7 @@ fn changed_interface_or_missing_hash_uses_conservative_scope() {
         c.query_row(
             "SELECT count(*) FROM symbols WHERE name='target'",
             [],
-            |r| r.get::<_, usize>(0)
+            |r| Ok(r.get::<_, i64>(0)? as usize)
         )
         .unwrap(),
         0

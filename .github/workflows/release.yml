@@ -48,6 +48,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: llvm-tools
 
       - name: Install Zig (for portable glibc Linux builds)
         if: matrix.zigbuild_target != ''
@@ -62,13 +63,17 @@ jobs:
         if: matrix.zigbuild_target != ''
         uses: taiki-e/install-action@cargo-zigbuild
 
-      - name: Build release binary (Linux portable glibc)
+      - name: Build PGO release binary (Linux portable glibc)
         if: matrix.zigbuild_target != ''
-        run: cargo zigbuild --release --target ${{ matrix.zigbuild_target }}
+        run: python3 scripts/pgo_build.py --target ${{ matrix.target }} --zigbuild-target ${{ matrix.zigbuild_target }}
 
-      - name: Build release binary
-        if: matrix.zigbuild_target == ''
-        run: cargo build --release --target ${{ matrix.target }}
+      - name: Build PGO release binary (macOS)
+        if: matrix.zigbuild_target == '' && runner.os != 'Windows'
+        run: python3 scripts/pgo_build.py --target ${{ matrix.target }}
+
+      - name: Build PGO release binary (Windows)
+        if: runner.os == 'Windows'
+        run: python scripts/pgo_build.py --target ${{ matrix.target }}
 
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'

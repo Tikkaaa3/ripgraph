@@ -5,7 +5,7 @@ use std::hash::BuildHasher;
 
 /// Deterministic fast hasher backed by `foldhash::fast::FixedState`.
 /// Used in resolver/blob maps (never replacing `graph::IdMap`, whose order is output-visible).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct FastBuildHasher(foldhash::fast::FixedState);
 
 impl Default for FastBuildHasher {

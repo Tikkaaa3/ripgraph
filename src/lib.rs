@@ -359,13 +359,10 @@ enum StatCacheCheck {
 /// order-independent `dir_entries_hash` catches creates/deletes/renames/new-subdirs reliably
 /// across NTFS/APFS/ext4 without relying on lazy parent dir mtime propagation.
 fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
-    let Ok(file_stats) = store.file_stat_cache() else {
-        return StatCacheCheck::Fallback;
-    };
     let Ok(dir_stats) = store.dir_stat_cache() else {
         return StatCacheCheck::Fallback;
     };
-    if dir_stats.is_empty() || file_stats.is_empty() {
+    if dir_stats.is_empty() {
         return StatCacheCheck::Fallback;
     }
     let Some(cfg_stats_raw) = store.get_meta("config_file_stats").ok().flatten() else {
@@ -384,25 +381,41 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
         }
     }
 
-    let mut dir_idx: crate::model::FastMap<&str, usize> =
+    let file_cap = store.file_count().unwrap_or(0);
+    if file_cap == 0 {
+        return StatCacheCheck::Fallback;
+    }
+    let mut dir_idx: crate::model::FastMap<&str, u32> =
         crate::model::FastMap::with_capacity_and_hasher(dir_stats.len(), Default::default());
     for (i, (d, _)) in dir_stats.iter().enumerate() {
-        dir_idx.insert(d.as_str(), i);
+        dir_idx.insert(d.as_str(), i as u32);
     }
     let mut dir_counts = vec![0usize; dir_stats.len()];
-    for (rel, old_m, _) in &file_stats {
-        if *old_m <= 0 {
-            return StatCacheCheck::Fallback;
+    let mut fname_buf = String::with_capacity(file_cap.saturating_mul(20));
+    let mut raw_entries: Vec<(u32, u32, u32, i64, i64)> = Vec::with_capacity(file_cap);
+    let stream_ok = store.for_each_file_stat(|rel, old_m, old_sz| {
+        if old_m <= 0 {
+            return false;
         }
-        let dir_rel = match rel.rsplit_once('/') {
-            Some((d, _)) => d,
-            None => "",
+        let (dir_rel, fname) = match rel.rsplit_once('/') {
+            Some((d, f)) => (d, f),
+            None => ("", rel),
         };
         let Some(&idx) = dir_idx.get(dir_rel) else {
-            return StatCacheCheck::Fallback;
+            return false;
         };
-        dir_counts[idx] += 1;
+        let start = fname_buf.len() as u32;
+        fname_buf.push_str(fname);
+        let end = fname_buf.len() as u32;
+        dir_counts[idx as usize] += 1;
+        raw_entries.push((idx, start, end, old_m, old_sz));
+        true
+    });
+    drop(dir_idx);
+    if !matches!(stream_ok, Ok(true)) || raw_entries.is_empty() {
+        return StatCacheCheck::Fallback;
     }
+
     let mut dir_offsets = Vec::with_capacity(dir_stats.len() + 1);
     let mut running = 0usize;
     dir_offsets.push(0);
@@ -410,21 +423,23 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
         running += c;
         dir_offsets.push(running);
     }
-    let mut flat_files: Vec<(&str, i64, i64)> = vec![("", 0, 0); running];
+    let mut flat_files: Vec<(u32, u32, i64, i64)> = vec![(0, 0, 0, 0); running];
     let mut write_pos = dir_offsets[..dir_stats.len()].to_vec();
-    for (rel, old_m, old_sz) in &file_stats {
-        let (dir_rel, fname) = match rel.rsplit_once('/') {
-            Some((d, f)) => (d, f),
-            None => ("", rel.as_str()),
-        };
-        let idx = dir_idx[dir_rel];
-        let pos = write_pos[idx];
-        flat_files[pos] = (fname, *old_m, *old_sz);
-        write_pos[idx] = pos + 1;
+    for (idx, start, end, old_m, old_sz) in raw_entries {
+        let pos = write_pos[idx as usize];
+        flat_files[pos] = (start, end, old_m, old_sz);
+        write_pos[idx as usize] = pos + 1;
     }
-    drop(dir_idx);
     drop(dir_counts);
     drop(write_pos);
+    for i in 0..dir_stats.len() {
+        let slice = &mut flat_files[dir_offsets[i]..dir_offsets[i + 1]];
+        if slice.len() > 8 {
+            slice.sort_unstable_by(|a, b| {
+                fname_buf[a.0 as usize..a.1 as usize].cmp(&fname_buf[b.0 as usize..b.1 as usize])
+            });
+        }
+    }
 
     let scan_results: Vec<(Vec<String>, Option<(String, Option<i64>)>)> = dir_stats
         .par_iter()
@@ -442,9 +457,10 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                 Err(_) => {
                     let mut df = Vec::new();
                     if let Some(ef) = exp_files {
-                        for (fname, _, _) in ef {
+                        for &(start, end, _, _) in ef {
+                            let fname = &fname_buf[start as usize..end as usize];
                             df.push(if dir_rel.is_empty() {
-                                (*fname).to_string()
+                                fname.to_string()
                             } else {
                                 format!("{}/{}", dir_rel, fname)
                             });
@@ -456,12 +472,11 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
 
             let mut xor_acc: u64 = 0;
             let mut count: u64 = 0;
-            let want_files = exp_files.is_some();
-            let mut seen_files: crate::model::FastMap<String, (i64, i64)> =
-                crate::model::FastMap::with_capacity_and_hasher(
-                    exp_files.map(|v| v.len()).unwrap_or(0),
-                    Default::default(),
-                );
+            let mut matched_mask: u64 = 0;
+            let mut matched_vec: Vec<bool> = match exp_files {
+                Some(ef) if ef.len() > 64 => vec![false; ef.len()],
+                _ => Vec::new(),
+            };
 
             for entry_res in rd.flatten() {
                 let Ok(name) = entry_res.file_name().into_string() else {
@@ -472,16 +487,34 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                 }
                 xor_acc ^= entry_fingerprint(&entry_res, &name);
                 count += 1;
-                if want_files {
-                    if let Ok(meta) = entry_res.metadata() {
-                        if !meta.is_dir() {
-                            let mtime_ns = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos() as i64)
-                                .unwrap_or(0);
-                            seen_files.insert(name, (mtime_ns, meta.len() as i64));
+                if let Some(ef) = exp_files {
+                    let found = if ef.len() <= 8 {
+                        ef.iter()
+                            .position(|&(s, e, _, _)| &fname_buf[s as usize..e as usize] == name.as_str())
+                    } else {
+                        ef.binary_search_by(|&(s, e, _, _)| {
+                            fname_buf[s as usize..e as usize].cmp(name.as_str())
+                        })
+                        .ok()
+                    };
+                    if let Some(pos) = found {
+                        let (_, _, old_m, old_sz) = ef[pos];
+                        if let Ok(meta) = entry_res.metadata() {
+                            if !meta.is_dir() {
+                                let mtime_ns = meta
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                    .map(|d| d.as_nanos() as i64)
+                                    .unwrap_or(0);
+                                if mtime_ns == old_m && meta.len() as i64 == old_sz {
+                                    if ef.len() <= 64 {
+                                        matched_mask |= 1u64 << pos;
+                                    } else {
+                                        matched_vec[pos] = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -496,12 +529,27 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
 
             let mut d_files: Vec<String> = Vec::new();
             if let Some(ef) = exp_files {
-                for (fname, old_m, old_sz) in ef {
-                    match seen_files.get(*fname) {
-                        Some(&(cm, csz)) if cm == *old_m && csz == *old_sz => {}
-                        _ => {
+                let all_matched = if ef.len() <= 64 {
+                    let full_mask = if ef.len() == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << ef.len()) - 1
+                    };
+                    matched_mask == full_mask
+                } else {
+                    false
+                };
+                if !all_matched {
+                    for (pos, &(start, end, _, _)) in ef.iter().enumerate() {
+                        let ok = if ef.len() <= 64 {
+                            (matched_mask & (1u64 << pos)) != 0
+                        } else {
+                            matched_vec[pos]
+                        };
+                        if !ok {
+                            let fname = &fname_buf[start as usize..end as usize];
                             d_files.push(if dir_rel.is_empty() {
-                                (*fname).to_string()
+                                fname.to_string()
                             } else {
                                 format!("{}/{}", dir_rel, fname)
                             });
@@ -1871,39 +1919,52 @@ pub fn run_query(
     let store = ensure_synced(repo_root, auto_sync)?;
     let q_tokens = graph::tokenize_query(task);
     let hyphen_phrases = extract_hyphenated_phrases(task);
-    // Q5: Run symbol FTS and file FTS (+ optional phrase FTS) concurrently.
-    let (fts_hits, mut file_fts_hits, phrase_hits) = std::thread::scope(|scope| {
-        let db_path = &store.db_path;
-        let q_toks = &q_tokens;
-        let h_phrases = &hyphen_phrases;
-        let file_handle = scope.spawn(move || {
-            let Ok(ro) = GraphStore::open_readonly_with_fts(db_path) else {
-                return None;
-            };
-            let fh = ro.fts_search_files(q_toks, 60).unwrap_or_default();
-            let ph = if !h_phrases.is_empty() {
-                ro.fts_search_file_phrases(h_phrases, 35).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            Some((fh, ph))
-        });
-        let sh = store.fts_search_symbols(&q_tokens, 200).unwrap_or_default();
-        let (fh, ph) = match file_handle.join().ok().flatten() {
-            Some(pair) => pair,
-            None => (
+    // Q5: Run symbol FTS and file FTS (+ optional phrase FTS) concurrently for heavier multi-term
+    // or phrase queries. For short 1-2 term queries without hyphen phrases, `fts_search_files`
+    // completes in <1 ms on the already-open connection, whereas opening a second WAL+FTS handle
+    // incurs ~10 ms of SQLite 3.54+ Windows SHM open/close overhead.
+    let (fts_hits, mut file_fts_hits, phrase_hits) =
+        if q_tokens.len() <= 2 && hyphen_phrases.is_empty() {
+            (
+                store.fts_search_symbols(&q_tokens, 200).unwrap_or_default(),
                 store.fts_search_files(&q_tokens, 60).unwrap_or_default(),
-                if !hyphen_phrases.is_empty() {
-                    store
-                        .fts_search_file_phrases(&hyphen_phrases, 35)
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                },
-            ),
+                Vec::new(),
+            )
+        } else {
+            std::thread::scope(|scope| {
+                let db_path = &store.db_path;
+                let q_toks = &q_tokens;
+                let h_phrases = &hyphen_phrases;
+                let file_handle = scope.spawn(move || {
+                    let Ok(ro) = GraphStore::open_readonly_with_fts(db_path) else {
+                        return None;
+                    };
+                    let fh = ro.fts_search_files(q_toks, 60).unwrap_or_default();
+                    let ph = if !h_phrases.is_empty() {
+                        ro.fts_search_file_phrases(h_phrases, 35)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Some((fh, ph))
+                });
+                let sh = store.fts_search_symbols(&q_tokens, 200).unwrap_or_default();
+                let (fh, ph) = match file_handle.join().ok().flatten() {
+                    Some(pair) => pair,
+                    None => (
+                        store.fts_search_files(&q_tokens, 60).unwrap_or_default(),
+                        if !hyphen_phrases.is_empty() {
+                            store
+                                .fts_search_file_phrases(&hyphen_phrases, 35)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        },
+                    ),
+                };
+                (sh, fh, ph)
+            })
         };
-        (sh, fh, ph)
-    });
 
     // Fuse exact hyphenated phrase hits (`unused-import`, `ignore-paths`, `private-members`)
     if !phrase_hits.is_empty() {

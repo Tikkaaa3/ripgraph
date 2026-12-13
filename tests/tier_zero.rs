@@ -141,8 +141,41 @@ fn explicit_sync_cannot_hide_new_siblings_or_edits_to_ignore_rules() {
         db.find_symbols_by_name_ci("AlPhA", 1).unwrap()[0].name,
         "alpha"
     );
-    let plan=db.explain_query_plan("SELECT id FROM symbols WHERE name='AlPhA' COLLATE NOCASE OR qualified_name='Alpha' COLLATE NOCASE").unwrap();
+    let plan = db
+        .explain_query_plan(
+            "SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.id IN (
+                 SELECT id FROM symbols WHERE name='AlPhA' COLLATE NOCASE
+                 UNION
+                 SELECT id FROM symbols WHERE qualified_name='Alpha' COLLATE NOCASE
+             )",
+        )
+        .unwrap();
     for index in ["idx_symbols_name_nocase", "idx_symbols_qname_nocase"] {
         assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
     }
+    assert!(
+        !plan.iter().any(|line| line.starts_with("SCAN symbols")),
+        "{plan:?}"
+    );
+    let exact_plan = db
+        .explain_query_plan(
+            "SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.id IN (
+                 SELECT id FROM symbols WHERE name COLLATE NOCASE IN ('AlPhA', 'alpha')
+                 UNION
+                 SELECT id FROM symbols WHERE qualified_name='Alpha' COLLATE NOCASE
+             )",
+        )
+        .unwrap();
+    for index in ["idx_symbols_name_nocase", "idx_symbols_qname_nocase"] {
+        assert!(
+            exact_plan.iter().any(|line| line.contains(index)),
+            "{exact_plan:?}"
+        );
+    }
+    assert!(
+        !exact_plan.iter().any(|line| line.starts_with("SCAN symbols")),
+        "{exact_plan:?}"
+    );
 }
