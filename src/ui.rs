@@ -24,42 +24,53 @@ pub fn build_ui_overview(repo_root: &Path) -> Result<Value> {
 pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) -> Result<Value> {
     let store = GraphStore::open(repo_root)?;
     let files = store.all_files()?;
-    let symbols = store.all_symbols()?;
-    let edges = store.all_edges()?;
+    let (_, _, edges_len) = store.counts()?;
+    let symbols = store.all_symbols_lite(&files, true)?;
+    let agg = store.load_file_edge_agg()?;
     let cached_roles = store.get_file_roles().unwrap_or_default();
 
-    let graph = CodeGraph::build(files.clone(), symbols.clone(), edges.clone());
-    let pr = graph.file_pagerank(None, 0.85, 20);
-    let (clusters, cluster_edges, god_nodes) = graph.detect_louvain_communities(None);
-    let file_cycles = graph.find_file_cycles();
-    let module_cycles = graph.find_module_cycles();
-    crate::release_graph(graph);
+    let pr = CodeGraph::compute_file_pagerank_agg(&files, &agg, 0.85, 20);
+    let mut sym_info: crate::model::FastMap<i64, (usize, Vec<String>)> =
+        crate::model::FastMap::default();
+    let mut syms_by_file: crate::model::FastMap<i64, Vec<&crate::model::Symbol>> =
+        crate::model::FastMap::default();
+    for s in &symbols {
+        syms_by_file.entry(s.file_id).or_default().push(s);
+        let entry = sym_info.entry(s.file_id).or_default();
+        entry.0 += 1;
+        if s.exported && !s.is_test && s.kind != crate::model::SymbolKind::Heading {
+            entry.1.push(s.qualified_name.clone());
+        }
+    }
+    let (clusters, cluster_edges, god_nodes) =
+        CodeGraph::detect_louvain_communities_from_agg(&files, &sym_info, &agg, None, Some(&pr));
+    drop(sym_info);
+    let file_cycles = CodeGraph::find_cycles_from_agg(&files, &agg, false, false);
+    let module_cycles = CodeGraph::find_cycles_from_agg(&files, &agg, true, false);
 
-    let mut file_to_cluster: HashMap<String, (usize, String)> = HashMap::new();
+    let mut file_to_cluster: crate::model::FastMap<&str, (usize, &str)> =
+        crate::model::FastMap::default();
     for c in &clusters {
         for fp in &c.files {
-            file_to_cluster.insert(fp.clone(), (c.id, c.name.clone()));
+            file_to_cluster.insert(fp.as_str(), (c.id, c.name.as_str()));
         }
     }
 
-    let file_by_id: HashMap<i64, &crate::model::FileRecord> =
+    let file_by_id: crate::model::FastMap<i64, &crate::model::FileRecord> =
         files.iter().map(|f| (f.id, f)).collect();
-    let mut syms_by_file: HashMap<i64, Vec<&crate::model::Symbol>> = HashMap::new();
-    for s in &symbols {
-        syms_by_file.entry(s.file_id).or_default().push(s);
-    }
 
     let mod_key = |path: &str| -> String {
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() <= 1 {
-            "<root>".to_string()
-        } else if parts.len() == 2 {
-            parts[0].to_string()
-        } else {
-            format!("{}/{}", parts[0], parts[1])
+        let mut parts = path.split('/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), Some(_)) => format!("{}/{}", a, b),
+            (Some(a), Some(_), None) => a.to_string(),
+            _ => "<root>".to_string(),
         }
     };
 
+    // Precompute module key once per file (Q7).
+    let mut file_mod: crate::model::FastMap<i64, String> =
+        crate::model::FastMap::with_capacity_and_hasher(files.len(), Default::default());
     // Modules summary
     let mut mod_files: HashMap<String, usize> = HashMap::new();
     let mut mod_lines: HashMap<String, usize> = HashMap::new();
@@ -70,6 +81,7 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
 
     for f in &files {
         let mk = mod_key(&f.path);
+        file_mod.insert(f.id, mk.clone());
         *mod_files.entry(mk.clone()).or_insert(0) += 1;
         *mod_lines.entry(mk.clone()).or_insert(0) += f.line_count;
         mod_pr_fx
@@ -96,28 +108,30 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         }
     }
 
-    let mut mod_edges_map: HashMap<(String, String), usize> = HashMap::new();
-    let mut file_in_deg: HashMap<i64, usize> = HashMap::new();
-    let mut file_out_deg: HashMap<i64, usize> = HashMap::new();
-    for e in &edges {
+    let mut mod_edges_map: crate::model::FastMap<(&str, &str), usize> =
+        crate::model::FastMap::default();
+    let mut file_in_deg: crate::model::FastMap<i64, usize> = crate::model::FastMap::default();
+    let mut file_out_deg: crate::model::FastMap<i64, usize> = crate::model::FastMap::default();
+    for e in &agg {
         if !matches!(
             e.kind,
             EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
-        ) {
+        ) || e.count == 0
+        {
             continue;
         }
-        let (Some(sf), Some(df)) = (file_by_id.get(&e.src_file_id), file_by_id.get(&e.dst_file_id))
-        else {
+        let (Some(sm), Some(dm)) = (
+            file_mod.get(&e.src_file_id),
+            file_mod.get(&e.dst_file_id),
+        ) else {
             continue;
         };
         if e.src_file_id != e.dst_file_id {
-            *file_out_deg.entry(e.src_file_id).or_insert(0) += 1;
-            *file_in_deg.entry(e.dst_file_id).or_insert(0) += 1;
+            *file_out_deg.entry(e.src_file_id).or_insert(0) += e.count as usize;
+            *file_in_deg.entry(e.dst_file_id).or_insert(0) += e.count as usize;
         }
-        let sm = mod_key(&sf.path);
-        let dm = mod_key(&df.path);
         if sm != dm {
-            *mod_edges_map.entry((sm, dm)).or_insert(0) += 1;
+            *mod_edges_map.entry((sm.as_str(), dm.as_str())).or_insert(0) += e.count as usize;
         }
     }
 
@@ -154,7 +168,10 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
     });
     modules.truncate(48);
 
-    let mut mod_edges: Vec<((String, String), usize)> = mod_edges_map.into_iter().collect();
+    let mut mod_edges: Vec<((String, String), usize)> = mod_edges_map
+        .into_iter()
+        .map(|((a, b), c)| ((a.to_string(), b.to_string()), c))
+        .collect();
     mod_edges.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     mod_edges.truncate(80);
     let mod_edges_json: Vec<Value> = mod_edges
@@ -219,11 +236,8 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
     });
     ranked_files.truncate(400);
 
-    let included_fids: HashMap<i64, usize> = ranked_files
-        .iter()
-        .enumerate()
-        .map(|(idx, (f, _))| (f.id, idx))
-        .collect();
+    let included_fids: crate::model::FastSet<i64> =
+        ranked_files.iter().map(|(f, _)| f.id).collect();
 
     let nodes: Vec<Value> = ranked_files
         .iter()
@@ -232,10 +246,11 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
                 .get(&f.path)
                 .filter(|(h, _, _)| h == &f.hash)
                 .map(|(_, role, _)| role.clone());
+            let mk = file_mod.get(&f.id).map(|s| s.as_str()).unwrap_or("<root>");
             let (cid, cname) = file_to_cluster
-                .get(&f.path)
-                .cloned()
-                .unwrap_or_else(|| (0, mod_key(&f.path)));
+                .get(f.path.as_str())
+                .copied()
+                .unwrap_or((0, mk));
             let top_syms: Vec<Value> = syms_by_file
                 .get(&f.id)
                 .map(|v| {
@@ -256,7 +271,7 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
             json!({
                 "id": f.id,
                 "path": f.path,
-                "module": mod_key(&f.path),
+                "module": mk,
                 "cluster_id": cid,
                 "cluster": cname,
                 "lang": f.language.as_str(),
@@ -272,17 +287,17 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         })
         .collect();
 
-    // Deduplicated file-to-file links among included nodes (up to 1500)
-    let mut link_counts: HashMap<(i64, i64, &'static str), usize> = HashMap::new();
-    for e in &edges {
-        if e.src_file_id == e.dst_file_id {
+    // Deduplicated file-to-file links among included nodes (up to 1500) directly from Q2 agg.
+    let mut link_counts: crate::model::FastMap<(i64, i64, &'static str), usize> =
+        crate::model::FastMap::default();
+    for e in &agg {
+        if e.src_file_id == e.dst_file_id || e.count == 0 {
             continue;
         }
-        if included_fids.contains_key(&e.src_file_id) && included_fids.contains_key(&e.dst_file_id)
-        {
+        if included_fids.contains(&e.src_file_id) && included_fids.contains(&e.dst_file_id) {
             *link_counts
                 .entry((e.src_file_id, e.dst_file_id, e.kind.as_str()))
-                .or_insert(0) += 1;
+                .or_insert(0) += e.count as usize;
         }
     }
     let mut link_vec: Vec<((i64, i64, &'static str), usize)> = link_counts.into_iter().collect();
@@ -348,7 +363,7 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         "counts": {
             "files": files.len(),
             "symbols": symbols.len(),
-            "edges": edges.len(),
+            "edges": edges_len,
             "clusters": clusters.len(),
             "file_cycles": file_cycles.len(),
             "module_cycles": module_cycles.len(),
@@ -493,6 +508,7 @@ pub fn serve_ui(repo_root: &Path, port: u16, auto_open: bool) -> Result<()> {
         open_browser(&url);
     }
 
+    let mut cached_overview: Option<(i64, i64, Value)> = None;
     for stream in listener.incoming().flatten() {
         let mut stream = stream;
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
@@ -541,22 +557,45 @@ pub fn serve_ui(repo_root: &Path, port: u16, auto_open: bool) -> Result<()> {
                     UI_HTML_TEMPLATE.as_bytes(),
                 );
             }
-            "/api/overview" => match build_ui_overview_with_options(repo_root, true) {
-                Ok(val) => {
-                    let body = serde_json::to_vec(&val).unwrap_or_default();
-                    write_http_response(&mut stream, "200 OK", "application/json", &body);
+            "/api/overview" => {
+                let cur_gens = GraphStore::open_readonly_main(repo_root)
+                    .ok()
+                    .map(|st| (st.graph_gen().unwrap_or(0), st.file_roles_gen().unwrap_or(0)));
+                let overview_res = match (&mut cached_overview, cur_gens) {
+                    (Some((gg, rg, val)), Some((cgg, crg))) if *gg == cgg && *rg == crg => {
+                        let laya_on = crate::laya::check_health_latency(
+                            &crate::laya::effective_laya_url(),
+                        )
+                        .is_some();
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("laya_online".to_string(), json!(laya_on));
+                        }
+                        Ok(val.clone())
+                    }
+                    _ => build_ui_overview_with_options(repo_root, true).map(|val| {
+                        if let Some((cgg, crg)) = cur_gens {
+                            cached_overview = Some((cgg, crg, val.clone()));
+                        }
+                        val
+                    }),
+                };
+                match overview_res {
+                    Ok(val) => {
+                        let body = serde_json::to_vec(&val).unwrap_or_default();
+                        write_http_response(&mut stream, "200 OK", "application/json", &body);
+                    }
+                    Err(e) => {
+                        let body =
+                            serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
+                        write_http_response(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            &body,
+                        );
+                    }
                 }
-                Err(e) => {
-                    let body =
-                        serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
-                    write_http_response(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        "application/json",
-                        &body,
-                    );
-                }
-            },
+            }
             "/api/search" => {
                 let q = params.get("q").map(|s| s.as_str()).unwrap_or("");
                 let clf = params

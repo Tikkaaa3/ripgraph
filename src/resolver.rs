@@ -3163,7 +3163,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             drop_indexes,
             slot,
         } => {
-            *slot = Some(store.begin_bulk_edge_tx(drop_indexes)?);
+            let agg = crate::store::readagg::BulkAggAccumulator::new_from_resolver(&files, &symbols);
+            *slot = Some(store.begin_bulk_edge_tx(drop_indexes, Some(agg))?);
             slot.as_mut().unwrap()
         }
     };

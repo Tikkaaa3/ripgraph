@@ -608,14 +608,20 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
     let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
     let (files, symbols, edges, stored_head) = if db_exists {
-        match GraphStore::open(repo_root) {
-            Ok(st) => (
-                st.all_files().map(|v| v.len()).unwrap_or(0),
-                st.all_symbols().map(|v| v.len()).unwrap_or(0),
-                st.all_edges().map(|v| v.len()).unwrap_or(0),
-                st.get_meta("git_head").ok().flatten(),
-            ),
-            Err(_) => (0, 0, 0, None),
+        let ro_opt = GraphStore::open_readonly_main(repo_root)
+            .ok()
+            .filter(|ro| ro.schema_is_current());
+        if let Some(st) = ro_opt {
+            let (f, s, e) = st.counts().unwrap_or((0, 0, 0));
+            (f, s, e, st.get_meta("git_head").ok().flatten())
+        } else {
+            match GraphStore::open(repo_root) {
+                Ok(st) => {
+                    let (f, s, e) = st.counts().unwrap_or((0, 0, 0));
+                    (f, s, e, st.get_meta("git_head").ok().flatten())
+                }
+                Err(_) => (0, 0, 0, None),
+            }
         }
     } else {
         (0, 0, 0, None)

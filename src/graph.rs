@@ -238,10 +238,22 @@ impl CodeGraph {
         &mut self,
         raw_calls: Vec<(i64, String, Option<String>, String, usize)>,
     ) {
+        if raw_calls.is_empty() {
+            return;
+        }
+        let mut seen: crate::model::FastMap<String, crate::model::FastSet<(i64, String, Option<String>, usize)>> =
+            crate::model::FastMap::default();
         for (fid, caller, recv, callee, line) in raw_calls {
-            let entry = self.raw_calls_by_callee.entry(callee).or_default();
+            let entry = self.raw_calls_by_callee.entry(callee.clone()).or_default();
+            let set = seen.entry(callee).or_insert_with(|| {
+                let mut s = crate::model::FastSet::with_capacity_and_hasher(entry.len(), Default::default());
+                for existing in entry.iter() {
+                    s.insert(existing.clone());
+                }
+                s
+            });
             let item = (fid, caller, recv, line);
-            if !entry.contains(&item) {
+            if set.insert(item.clone()) {
                 entry.push(item);
             }
         }
@@ -316,21 +328,234 @@ impl CodeGraph {
         )
     }
 
-    /// Standalone file PageRank over slim `(src_file_id, dst_file_id, kind, weight)` tuples.
-    pub(crate) fn compute_file_pagerank_slim(
+    /// Streaming Q2 PageRank over `for_each_file_edge_agg` (avoids allocating a giant `Vec<FileAggEntry>`).
+    pub(crate) fn compute_file_pagerank_stream(
         files: &[FileRecord],
-        edges: &[(i64, i64, EdgeKind, f64)],
+        store: &crate::store::GraphStore,
+        damping: f64,
+        iters: usize,
+    ) -> anyhow::Result<HashMap<i64, f64>> {
+        let n = files.len();
+        if n == 0 {
+            return Ok(HashMap::new());
+        }
+        const RSCALE: f64 = 72_057_594_037_927_936.0; // 2^56
+        const WSCALE: f64 = 1_073_741_824.0; // 2^30
+        let q = |x: f64| (x * RSCALE) as i64;
+
+        let mut idx_of: crate::model::FastMap<i64, u32> =
+            crate::model::FastMap::with_capacity_and_hasher(n, Default::default());
+        let mut ids: Vec<i64> = Vec::with_capacity(n);
+        for f in files {
+            idx_of.entry(f.id).or_insert_with(|| {
+                ids.push(f.id);
+                (ids.len() - 1) as u32
+            });
+        }
+        let n_files = ids.len();
+        let mut is_dst = vec![false; n_files];
+        let mut links: Vec<(u32, u32, f64, i64)> = Vec::new();
+        store.for_each_file_edge_agg(|entries| {
+            for e in entries {
+                if e.src_file_id == e.dst_file_id || e.count == 0 {
+                    continue;
+                }
+                let ew = f64::from_bits(e.weight_bits);
+                let w = match e.kind {
+                    EdgeKind::Calls => ew * 1.2,
+                    EdgeKind::References => ew * 1.05,
+                    EdgeKind::Imports => ew * 1.0,
+                    EdgeKind::Inherits => ew * 1.1,
+                    EdgeKind::RouteLink => ew * 0.9,
+                    EdgeKind::CoChange => ew * 0.6,
+                    EdgeKind::TestOf => ew * 0.3,
+                    EdgeKind::DocMentions => ew * 0.4,
+                };
+                let s_i = *idx_of.entry(e.src_file_id).or_insert_with(|| {
+                    ids.push(e.src_file_id);
+                    is_dst.push(false);
+                    (ids.len() - 1) as u32
+                });
+                let d_i = *idx_of.entry(e.dst_file_id).or_insert_with(|| {
+                    ids.push(e.dst_file_id);
+                    is_dst.push(false);
+                    (ids.len() - 1) as u32
+                });
+                is_dst[d_i as usize] = true;
+                links.push((s_i, d_i, w, e.count as i64));
+            }
+        })?;
+        drop(idx_of);
+        let m = ids.len();
+        let mut out_w = vec![0i64; m];
+        let mut has_out = vec![false; m];
+        for &(s_i, _, w, cnt) in &links {
+            out_w[s_i as usize] += cnt * ((w * WSCALE) as i64);
+            has_out[s_i as usize] = true;
+        }
+        let share: Vec<f64> = links
+            .iter()
+            .map(|&(s_i, _, w, _)| {
+                let total = (out_w[s_i as usize] as f64 / WSCALE).max(1e-9);
+                damping * (w / total)
+            })
+            .collect();
+
+        let mut teleport = vec![0.0f64; m];
+        let uniform = 1.0 / (n as f64);
+        teleport[..n_files].iter_mut().for_each(|t| *t = uniform);
+
+        let mut rank = teleport.clone();
+        let mut next = vec![0i64; m];
+        for _ in 0..iters {
+            let mut dangling_q: i64 = 0;
+            for i in 0..m {
+                if !has_out[i] {
+                    dangling_q += q(rank[i]);
+                }
+            }
+            let dangling_mass = dangling_q as f64 / RSCALE;
+            for (i, slot) in next.iter_mut().enumerate() {
+                *slot = if i < n_files {
+                    q((1.0 - damping) * teleport[i] + damping * dangling_mass * teleport[i])
+                } else {
+                    0
+                };
+            }
+            for (&(s_i, d_i, _, cnt), &sh) in links.iter().zip(&share) {
+                next[d_i as usize] += cnt * q(rank[s_i as usize] * sh);
+            }
+            for i in 0..m {
+                rank[i] = next[i] as f64 / RSCALE;
+            }
+        }
+
+        let mut out: HashMap<i64, f64> = HashMap::with_capacity(m);
+        let max_v = (0..m)
+            .filter(|&i| i < n_files || is_dst[i])
+            .map(|i| rank[i])
+            .fold(0.0_f64, f64::max)
+            .max(1e-12);
+        for i in 0..m {
+            if i < n_files || is_dst[i] {
+                out.insert(ids[i], rank[i] / max_v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Standalone file PageRank over Q2 per-source-file aggregated edge blobs (`count * trunc` exact).
+    pub(crate) fn compute_file_pagerank_agg(
+        files: &[FileRecord],
+        agg: &[crate::store::readagg::FileAggEntry],
         damping: f64,
         iters: usize,
     ) -> HashMap<i64, f64> {
-        Self::file_pagerank_from_ids(
-            files.iter().map(|f| f.id),
-            files.len(),
-            edges.iter().copied(),
-            None,
-            damping,
-            iters,
-        )
+        let n = files.len();
+        if n == 0 {
+            return HashMap::new();
+        }
+        const RSCALE: f64 = 72_057_594_037_927_936.0; // 2^56
+        const WSCALE: f64 = 1_073_741_824.0; // 2^30
+        let q = |x: f64| (x * RSCALE) as i64;
+
+        let mut idx_of: crate::model::FastMap<i64, u32> =
+            crate::model::FastMap::with_capacity_and_hasher(n, Default::default());
+        let mut ids: Vec<i64> = Vec::with_capacity(n);
+        for f in files {
+            idx_of.entry(f.id).or_insert_with(|| {
+                ids.push(f.id);
+                (ids.len() - 1) as u32
+            });
+        }
+        let n_files = ids.len();
+        let mut is_dst = vec![false; n_files];
+        // Each link carries its exact multiplicity `count` (100% identical to adding `count` copies).
+        let mut links: Vec<(u32, u32, f64, i64)> = Vec::with_capacity(agg.len());
+        for e in agg {
+            if e.src_file_id == e.dst_file_id || e.count == 0 {
+                continue;
+            }
+            let ew = f64::from_bits(e.weight_bits);
+            let w = match e.kind {
+                EdgeKind::Calls => ew * 1.2,
+                EdgeKind::References => ew * 1.05,
+                EdgeKind::Imports => ew * 1.0,
+                EdgeKind::Inherits => ew * 1.1,
+                EdgeKind::RouteLink => ew * 0.9,
+                EdgeKind::CoChange => ew * 0.6,
+                EdgeKind::TestOf => ew * 0.3,
+                EdgeKind::DocMentions => ew * 0.4,
+            };
+            let mut slot = |id: i64, ids: &mut Vec<i64>, is_dst: &mut Vec<bool>| -> u32 {
+                *idx_of.entry(id).or_insert_with(|| {
+                    ids.push(id);
+                    is_dst.push(false);
+                    (ids.len() - 1) as u32
+                })
+            };
+            let s_i = slot(e.src_file_id, &mut ids, &mut is_dst);
+            let d_i = slot(e.dst_file_id, &mut ids, &mut is_dst);
+            is_dst[d_i as usize] = true;
+            links.push((s_i, d_i, w, e.count as i64));
+        }
+        let m = ids.len();
+        let mut out_w = vec![0i64; m];
+        let mut has_out = vec![false; m];
+        for &(s_i, _, w, cnt) in &links {
+            // Truncate per-link before multiplying by count: exact integer equality with unaggregated loop.
+            out_w[s_i as usize] += cnt * ((w * WSCALE) as i64);
+            has_out[s_i as usize] = true;
+        }
+        let share: Vec<f64> = links
+            .iter()
+            .map(|&(s_i, _, w, _)| {
+                let total = (out_w[s_i as usize] as f64 / WSCALE).max(1e-9);
+                damping * (w / total)
+            })
+            .collect();
+
+        let mut teleport = vec![0.0f64; m];
+        let uniform = 1.0 / (n as f64);
+        teleport[..n_files].iter_mut().for_each(|t| *t = uniform);
+
+        let mut rank = teleport.clone();
+        let mut next = vec![0i64; m];
+        for _ in 0..iters {
+            let mut dangling_q: i64 = 0;
+            for i in 0..m {
+                if !has_out[i] {
+                    dangling_q += q(rank[i]);
+                }
+            }
+            let dangling_mass = dangling_q as f64 / RSCALE;
+            for (i, slot) in next.iter_mut().enumerate() {
+                *slot = if i < n_files {
+                    q((1.0 - damping) * teleport[i] + damping * dangling_mass * teleport[i])
+                } else {
+                    0
+                };
+            }
+            for (&(s_i, d_i, _, cnt), &sh) in links.iter().zip(&share) {
+                next[d_i as usize] += cnt * q(rank[s_i as usize] * sh);
+            }
+            for i in 0..m {
+                rank[i] = next[i] as f64 / RSCALE;
+            }
+        }
+
+        let mut out: HashMap<i64, f64> = HashMap::with_capacity(m);
+        let max_v = (0..m)
+            .filter(|&i| i < n_files || is_dst[i])
+            .map(|i| rank[i])
+            .fold(0.0_f64, f64::max)
+            .max(1e-12);
+        for i in 0..m {
+            if i < n_files || is_dst[i] {
+                out.insert(ids[i], rank[i] / max_v);
+            }
+        }
+        out
     }
 
     fn file_pagerank_from_ids<I, E>(
@@ -697,32 +922,87 @@ impl CodeGraph {
         // so rare domain terms (`idempotency`, `replay`, `freshness`) massively outweigh common
         // repo-wide words (`directory`, `server`, `http`).
         let total_syms = (self.symbols.len().max(1)) as f64;
-        let mut df_map: HashMap<&str, usize> = HashMap::new();
+        let has_short_token = tokens.iter().any(|t| t.len() < 3);
+
+        let expand_zero_stripped = |parts: &mut crate::model::FastSet<String>| {
+            let extras: Vec<String> = parts
+                .iter()
+                .filter(|t| t.len() >= 2 && t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit()))
+                .filter_map(|t| {
+                    let s = t.trim_start_matches('0');
+                    if s.is_empty() { None } else { Some(s.to_string()) }
+                })
+                .collect();
+            for e in extras {
+                parts.insert(e);
+            }
+        };
+
+        // Q5: Lowercase and tokenize each file path ONCE per file instead of once per symbol.
+        let mut file_path_cache: crate::model::FastMap<
+            i64,
+            (String, crate::model::FastSet<String>),
+        > = crate::model::FastMap::with_capacity_and_hasher(self.files.len(), Default::default());
+        for (&fid, f) in &self.files {
+            let pl = f.path.to_ascii_lowercase();
+            let mut pp: crate::model::FastSet<String> =
+                tokenize_identifier(&f.path).into_iter().collect();
+            expand_zero_stripped(&mut pp);
+            file_path_cache.insert(fid, (pl, pp));
+        }
+        let mut df_counts = vec![0usize; tokens.len()];
         for s in self.symbols.values() {
             let name_l = s.name.to_ascii_lowercase();
-            let path_l = s.file_path.to_ascii_lowercase();
             let sig_l = s.signature.to_ascii_lowercase();
-            let name_parts: HashSet<String> = tokenize_identifier(&s.name).into_iter().collect();
-            let path_parts: HashSet<String> = tokenize_identifier(&s.file_path).into_iter().collect();
-            for tok in &tokens {
+            let (path_l, path_parts_opt) = match file_path_cache.get(&s.file_id) {
+                Some((pl, pp)) => (pl.as_str(), Some(pp)),
+                None => ("", None),
+            };
+            let fallback_path_l;
+            let path_l = if path_parts_opt.is_some() {
+                path_l
+            } else {
+                fallback_path_l = s.file_path.to_ascii_lowercase();
+                fallback_path_l.as_str()
+            };
+            let name_parts: Option<crate::model::FastSet<String>> = if has_short_token {
+                Some(tokenize_identifier(&s.name).into_iter().collect())
+            } else {
+                None
+            };
+            let fallback_path_parts: Option<crate::model::FastSet<String>> =
+                if has_short_token && path_parts_opt.is_none() {
+                    Some(tokenize_identifier(&s.file_path).into_iter().collect())
+                } else {
+                    None
+                };
+            for (ti, tok) in tokens.iter().enumerate() {
                 let hit = if tok.len() < 3 {
-                    name_l == *tok || name_parts.contains(tok) || path_parts.contains(tok)
+                    name_l == *tok
+                        || name_parts
+                            .as_ref()
+                            .is_some_and(|np| np.contains(tok.as_str()))
+                        || path_parts_opt
+                            .or(fallback_path_parts.as_ref())
+                            .is_some_and(|pp| pp.contains(tok.as_str()))
                 } else {
                     name_l.contains(tok.as_str())
                         || path_l.contains(tok.as_str())
                         || sig_l.contains(tok.as_str())
                 };
                 if hit {
-                    *df_map.entry(tok.as_str()).or_insert(0) += 1;
+                    df_counts[ti] += 1;
                 }
             }
         }
-        let idf_map: HashMap<&str, f64> = tokens
+        // Q5: Precompute `(tok, idf, idf^1.35)` once per query token.
+        let tok_weights: Vec<(&str, f64, f64)> = tokens
             .iter()
-            .map(|t| {
-                let df = *df_map.get(t.as_str()).unwrap_or(&0) as f64;
+            .enumerate()
+            .map(|(ti, t)| {
+                let df = df_counts[ti] as f64;
                 let idf = ((total_syms + 1.0) / (df + 1.0)).ln() + 1.0;
-                (t.as_str(), idf)
+                (t.as_str(), idf, idf.powf(1.35))
             })
             .collect();
 
@@ -736,10 +1016,6 @@ impl CodeGraph {
             || task_lower.contains("sql")
             || task_lower.contains("schema")
             || task_lower.contains("table");
-        // Detect natural-language sentence queries (e.g. "where are unused images deleted at launch")
-        // vs exact identifier lookups (e.g. "border_hex", "cleanUnusedImages"): on pure prose
-        // questions that do not ask about SQL/migrations, dampen SQL migration tables so code
-        // implementation functions stay #1 and #2.
         let has_code_ident = task.split_whitespace().any(|raw_w| {
             let w = raw_w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
             w.contains('_')
@@ -748,25 +1024,27 @@ impl CodeGraph {
                     && w.chars().any(|c| c.is_ascii_lowercase()))
         });
         let is_nl_sentence = tokens.len() >= 4 && !has_code_ident;
-
-        let expand_zero_stripped = |parts: &mut HashSet<String>| {
-            let extras: Vec<String> = parts
-                .iter()
-                .filter(|t| t.len() >= 2 && t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit()))
-                .filter_map(|t| {
-                    let s = t.trim_start_matches('0');
-                    if s.is_empty() { None } else { Some(s.to_string()) }
-                })
-                .collect();
-            for e in extras {
-                parts.insert(e);
-            }
-        };
         let asks_consts_or_errors = task_lower.contains("const")
             || task_lower.contains("lifetime")
             || task_lower.contains("limit")
             || task_lower.contains("error")
             || task_lower.contains("variant");
+
+        // Q5: Hoist query-invariant flags and token sets out of the per-symbol loop.
+        let long_nl_query = tokens.len() >= 6;
+        let task_lower_trimmed = task_lower.trim();
+        let task_trimmed_canon = canonical_ident(task.trim());
+        let raw_words_lower: crate::model::FastSet<&str> = task_lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let is_code_shaped_query = task.split_whitespace().any(|raw_w| {
+            let w = raw_w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '.');
+            w.contains('_')
+                || w.contains("::")
+                || (w.chars().any(|c| c.is_ascii_lowercase())
+                    && w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+        });
 
         // Track the best production symbol per rare query token so a single huge file matching
         // generic terms never hides sibling subsystems (e.g. DB repository / correlation / errors).
@@ -775,11 +1053,25 @@ impl CodeGraph {
 
         for s in self.symbols.values() {
             let name_l = s.name.to_ascii_lowercase();
+            let sig_l = s.signature.to_ascii_lowercase();
             let qname_l = s.qualified_name.to_ascii_lowercase();
             let name_canon = canonical_ident(&s.name);
-            let sig_l = s.signature.to_ascii_lowercase();
-            let doc_l = s.doc.to_ascii_lowercase();
-            let path_l = s.file_path.to_ascii_lowercase();
+            let doc_l = if s.doc.is_empty() {
+                String::new()
+            } else {
+                s.doc.to_ascii_lowercase()
+            };
+            let fallback_path;
+            let (path_l, path_parts): (&str, &crate::model::FastSet<String>) =
+                if let Some((pl, pp)) = file_path_cache.get(&s.file_id) {
+                    (pl.as_str(), pp)
+                } else {
+                    let mut pp: crate::model::FastSet<String> =
+                        tokenize_identifier(&s.file_path).into_iter().collect();
+                    expand_zero_stripped(&mut pp);
+                    fallback_path = (s.file_path.to_ascii_lowercase(), pp);
+                    (fallback_path.0.as_str(), &fallback_path.1)
+                };
 
             let mut score = 0.0;
             let mut matched_terms = 0usize;
@@ -787,29 +1079,10 @@ impl CodeGraph {
             let mut matched_toks: Vec<&str> = Vec::new();
 
             let qname_dot_l = qname_l.replace("::", ".");
-            // Exact code-identifier match (supports camelCase <-> snake_case and Class.method <-> Class::method).
-            // On targeted lookups (<= 5 tokens) give exact `Class.method` (+140.0) and exact whole-symbol
-            // code-shaped matches (+110.0, e.g. `model_validate`, `model_dump`, or single-word `DigestAuth`)
-            // enough weight to decisively outrank partial-word BM25 matches in other crates/langs
-            // (e.g. `BaseModel.model_validate` vs Rust `ModelValidator::validate`).
-            // Never give a substring match (`"validate"` inside `"model_validate"`) or a multi-word prose
-            // token (`"digest"` in `"digest auth"`) the full exact-identifier bonus!
-            let long_nl_query = tokens.len() >= 6;
-            let raw_words_lower: HashSet<&str> = task_lower
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .filter(|w| !w.is_empty())
-                .collect();
             let is_nested_local_fn =
                 s.kind == SymbolKind::Function && !s.exported && s.qualified_name.contains("::");
             let is_exact_whole_query_name =
-                name_l == task_lower.trim() || name_canon == canonical_ident(task.trim());
-            let is_code_shaped_query = task.split_whitespace().any(|raw_w| {
-                let w = raw_w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '.');
-                w.contains('_')
-                    || w.contains("::")
-                    || (w.chars().any(|c| c.is_ascii_lowercase())
-                        && w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
-            });
+                name_l == task_lower_trimmed || name_canon == task_trimmed_canon;
             if !dotted_code_words.is_empty() && dotted_code_words.contains(&qname_dot_l) {
                 score += if long_nl_query { 55.0 } else { 140.0 };
                 matched_terms += 2;
@@ -849,25 +1122,16 @@ impl CodeGraph {
                 exact_hit = true;
             }
 
-            let mut name_parts: HashSet<String> = tokenize_identifier(&s.name).into_iter().collect();
-            let qname_owner_parts: HashSet<String> = s
-                .qualified_name
-                .rsplit_once("::")
-                .map(|(o, _)| tokenize_identifier(o).into_iter().collect())
-                .unwrap_or_default();
-            let mut path_parts: HashSet<String> = tokenize_identifier(&s.file_path).into_iter().collect();
+            let mut name_parts: crate::model::FastSet<String> =
+                tokenize_identifier(&s.name).into_iter().collect();
             expand_zero_stripped(&mut name_parts);
-            expand_zero_stripped(&mut path_parts);
 
             let mut path_matched_terms = 0usize;
             let mut name_matched_any = false;
-            for tok in &tokens {
-                let idf = *idf_map.get(tok.as_str()).unwrap_or(&1.0);
-                // Emphasize rare domain tokens super-linearly (`idf^1.35`)
-                let w = idf.powf(1.35);
+            for &(tok, _, w) in &tok_weights {
                 let mut hit_this_tok = false;
 
-                if name_l == *tok {
+                if name_l == tok {
                     let mult = if tokens.len() >= 2 && name_l == "constructor" {
                         0.45
                     } else {
@@ -882,7 +1146,7 @@ impl CodeGraph {
                     score += 2.2 * w;
                     hit_this_tok = true;
                     name_matched_any = true;
-                } else if tok.len() >= 3 && name_l.contains(tok.as_str()) {
+                } else if tok.len() >= 3 && name_l.contains(tok) {
                     score += 1.2 * w;
                     hit_this_tok = true;
                     name_matched_any = true;
@@ -892,34 +1156,36 @@ impl CodeGraph {
                     score += 0.65 * w;
                     path_matched_terms += 1;
                     hit_this_tok = true;
-                } else if tok.len() >= 3 && path_l.contains(tok.as_str()) {
+                } else if tok.len() >= 3 && path_l.contains(tok) {
                     score += 0.25 * w;
                 }
 
-                if tok.len() >= 3 && sig_l.contains(tok.as_str()) {
+                if tok.len() >= 3 && sig_l.contains(tok) {
                     score += 0.75 * w;
                     hit_this_tok = true;
                 }
-                if tok.len() >= 3 && !doc_l.is_empty() && doc_l.contains(tok.as_str()) {
+                if tok.len() >= 3 && !doc_l.is_empty() && doc_l.contains(tok) {
                     score += 0.65 * w;
                     hit_this_tok = true;
                 }
                 if hit_this_tok {
                     matched_terms += 1;
-                    matched_toks.push(tok.as_str());
+                    matched_toks.push(tok);
                 }
             }
-            // If a non-constructor method already matched part of its own name (e.g.
-            // `Injector::resolveConstructorParams` matching `resolve` + `constructor`), also reward
-            // query tokens matching its owning class (`Injector`), without boosting `::constructor` stubs!
-            if name_matched_any && name_l != "constructor" && !qname_owner_parts.is_empty() {
-                for tok in &tokens {
-                    if qname_owner_parts.contains(tok) && !name_parts.contains(tok) {
-                        let idf = *idf_map.get(tok.as_str()).unwrap_or(&1.0);
-                        score += 1.1 * idf.powf(1.35);
-                        if !matched_toks.contains(&tok.as_str()) {
-                            matched_terms += 1;
-                            matched_toks.push(tok.as_str());
+            if name_matched_any && name_l != "constructor" {
+                if let Some((owner, _)) = s.qualified_name.rsplit_once("::") {
+                    let qname_owner_parts: crate::model::FastSet<String> =
+                        tokenize_identifier(owner).into_iter().collect();
+                    if !qname_owner_parts.is_empty() {
+                        for &(tok, _, w) in &tok_weights {
+                            if qname_owner_parts.contains(tok) && !name_parts.contains(tok) {
+                                score += 1.1 * w;
+                                if !matched_toks.contains(&tok) {
+                                    matched_terms += 1;
+                                    matched_toks.push(tok);
+                                }
+                            }
                         }
                     }
                 }
@@ -1292,7 +1558,8 @@ impl CodeGraph {
         let mut rare_coverage_sids: HashSet<i64> = HashSet::new();
         if tokens.len() >= 4 && !all_seeds.is_empty() {
             let top_raw = all_seeds[0].1;
-            let mut sorted_toks: Vec<(&str, f64)> = idf_map.iter().map(|(&t, &v)| (t, v)).collect();
+            let mut sorted_toks: Vec<(&str, f64)> =
+                tok_weights.iter().map(|&(t, idf, _)| (t, idf)).collect();
             sorted_toks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
             for (tok, idf) in sorted_toks.into_iter().take(6) {
                 if tok.len() < 5 || idf < 2.2 {
@@ -4016,6 +4283,826 @@ impl CodeGraph {
         cycles
     }
 
+    /// Streaming Q2 fast path for `ripgraph cycles` (streams `file_edge_agg` per file into a tiny
+    /// reusable buffer so peak private RAM stays ~11 MB instead of materializing all 350k agg entries).
+    pub(crate) fn find_cycles_stream(
+        files: &[FileRecord],
+        store: &crate::store::GraphStore,
+        module_level: bool,
+        include_type_only: bool,
+    ) -> anyhow::Result<Vec<Vec<String>>> {
+        use crate::store::readagg::{
+            DETAIL_CLASS_BARREL_RESOLVED, DETAIL_CLASS_LAZY_IMPORT, DETAIL_CLASS_MOD_DECL,
+            DETAIL_CLASS_REEXPORT, DETAIL_CLASS_TYPE_CHECKING, DETAIL_CLASS_TYPE_ONLY,
+        };
+        let is_js = |l: crate::model::Language| {
+            matches!(
+                l,
+                crate::model::Language::TypeScript
+                    | crate::model::Language::Tsx
+                    | crate::model::Language::JavaScript
+            )
+        };
+        let is_c = |l: crate::model::Language| {
+            matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
+        };
+
+        let mut file_by_id: crate::model::FastMap<i64, &FileRecord> =
+            crate::model::FastMap::with_capacity_and_hasher(files.len(), Default::default());
+        for f in files {
+            if !f.is_test && f.language.is_code() {
+                file_by_id.insert(f.id, f);
+            }
+        }
+
+        if !module_level {
+            let mut nodes: Vec<i64> = file_by_id.keys().copied().collect();
+            nodes.sort_unstable();
+            let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+            store.for_each_file_edge_agg(|entries| {
+                for e in entries {
+                    if e.src_file_id == e.dst_file_id {
+                        continue;
+                    }
+                    if !matches!(
+                        e.kind,
+                        EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+                    ) || f64::from_bits(e.weight_bits) < 0.80
+                    {
+                        continue;
+                    }
+                    let (Some(&sf), Some(&df)) = (
+                        file_by_id.get(&e.src_file_id),
+                        file_by_id.get(&e.dst_file_id),
+                    ) else {
+                        continue;
+                    };
+                    if sf.language == crate::model::Language::Python
+                        && df.language == crate::model::Language::Python
+                    {
+                        if e.kind != EdgeKind::Imports
+                            || e.detail_class == DETAIL_CLASS_LAZY_IMPORT
+                            || (!include_type_only && e.detail_class == DETAIL_CLASS_TYPE_CHECKING)
+                        {
+                            continue;
+                        }
+                    }
+                    if is_js(sf.language) && is_js(df.language) {
+                        if e.kind != EdgeKind::Imports
+                            || e.detail_class == DETAIL_CLASS_LAZY_IMPORT
+                            || e.detail_class == DETAIL_CLASS_BARREL_RESOLVED
+                            || (!include_type_only
+                                && (e.detail_class == DETAIL_CLASS_TYPE_CHECKING
+                                    || e.detail_class == DETAIL_CLASS_TYPE_ONLY))
+                        {
+                            continue;
+                        }
+                    }
+                    if sf.language == crate::model::Language::Go
+                        && df.language == crate::model::Language::Go
+                    {
+                        let sp = sf.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                        let dp = df.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                        if sp == dp {
+                            continue;
+                        }
+                    }
+                    if e.kind == EdgeKind::Imports {
+                        if e.detail_class == DETAIL_CLASS_MOD_DECL {
+                            continue;
+                        }
+                        let is_barrel_file = sf.path.ends_with("/lib.rs")
+                            || sf.path == "src/lib.rs"
+                            || sf.path.ends_with("/mod.rs")
+                            || sf.path.ends_with("/__init__.py");
+                        if is_barrel_file && e.detail_class == DETAIL_CLASS_REEXPORT {
+                            continue;
+                        }
+                    }
+                    if !(sf.language == df.language
+                        || (is_js(sf.language) && is_js(df.language))
+                        || (is_c(sf.language) && is_c(df.language)))
+                    {
+                        continue;
+                    }
+                    adj.entry(e.src_file_id).or_default().push(e.dst_file_id);
+                }
+            })?;
+            for list in adj.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+            let sccs = tarjan_sccs(&nodes, &adj);
+            let mut cycles: Vec<Vec<String>> = sccs
+                .into_iter()
+                .filter(|scc| scc.len() >= 2)
+                .map(|scc| {
+                    let mut paths: Vec<String> = scc
+                        .into_iter()
+                        .filter_map(|id| file_by_id.get(&id).map(|f| f.path.clone()))
+                        .collect();
+                    paths.sort();
+                    paths
+                })
+                .collect();
+            cycles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            return Ok(cycles);
+        }
+
+        let mut mod_to_id: crate::model::FastMap<String, i64> = crate::model::FastMap::default();
+        let mut id_to_mod: Vec<String> = Vec::new();
+        let mut file_mod: crate::model::FastMap<i64, i64> =
+            crate::model::FastMap::with_capacity_and_hasher(file_by_id.len(), Default::default());
+        for (&fid, &f) in &file_by_id {
+            let mut parts = f.path.split('/');
+            let m = match (parts.next(), parts.next(), parts.next()) {
+                (Some(a), Some(b), Some(_)) => format!("{}/{}", a, b),
+                (Some(a), Some(_), None) => a.to_string(),
+                _ => "<root>".to_string(),
+            };
+            let mid = if let Some(&id) = mod_to_id.get(&m) {
+                id
+            } else {
+                let id = id_to_mod.len() as i64;
+                id_to_mod.push(m.clone());
+                mod_to_id.insert(m, id);
+                id
+            };
+            file_mod.insert(fid, mid);
+        }
+
+        let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+        store.for_each_file_edge_agg(|entries| {
+            for e in entries {
+                if !matches!(
+                    e.kind,
+                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+                ) || f64::from_bits(e.weight_bits) < 0.80
+                {
+                    continue;
+                }
+                let (Some(&sf), Some(&df)) = (
+                    file_by_id.get(&e.src_file_id),
+                    file_by_id.get(&e.dst_file_id),
+                ) else {
+                    continue;
+                };
+                if sf.language == crate::model::Language::Python
+                    && df.language == crate::model::Language::Python
+                {
+                    if e.kind != EdgeKind::Imports
+                        || e.detail_class == DETAIL_CLASS_LAZY_IMPORT
+                        || (!include_type_only && e.detail_class == DETAIL_CLASS_TYPE_CHECKING)
+                    {
+                        continue;
+                    }
+                }
+                if is_js(sf.language) && is_js(df.language) {
+                    if e.kind != EdgeKind::Imports
+                        || e.detail_class == DETAIL_CLASS_LAZY_IMPORT
+                        || e.detail_class == DETAIL_CLASS_BARREL_RESOLVED
+                        || (!include_type_only
+                            && (e.detail_class == DETAIL_CLASS_TYPE_CHECKING
+                                || e.detail_class == DETAIL_CLASS_TYPE_ONLY))
+                    {
+                        continue;
+                    }
+                }
+                if sf.language == crate::model::Language::Go
+                    && df.language == crate::model::Language::Go
+                {
+                    let sp = sf.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    let dp = df.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    if sp == dp {
+                        continue;
+                    }
+                }
+                if e.kind == EdgeKind::Imports {
+                    if e.detail_class == DETAIL_CLASS_MOD_DECL {
+                        continue;
+                    }
+                    let is_barrel_file = sf.path.ends_with("/lib.rs")
+                        || sf.path == "src/lib.rs"
+                        || sf.path.ends_with("/mod.rs")
+                        || sf.path.ends_with("/__init__.py");
+                    if is_barrel_file && e.detail_class == DETAIL_CLASS_REEXPORT {
+                        continue;
+                    }
+                }
+                if !(sf.language == df.language
+                    || (is_js(sf.language) && is_js(df.language))
+                    || (is_c(sf.language) && is_c(df.language)))
+                {
+                    continue;
+                }
+                let sm = file_mod[&e.src_file_id];
+                let dm = file_mod[&e.dst_file_id];
+                if sm != dm {
+                    adj.entry(sm).or_default().push(dm);
+                }
+            }
+        })?;
+        for list in adj.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let nodes: Vec<i64> = (0..id_to_mod.len() as i64).collect();
+        let sccs = tarjan_sccs(&nodes, &adj);
+        let mut cycles: Vec<Vec<String>> = sccs
+            .into_iter()
+            .filter(|scc| scc.len() >= 2)
+            .map(|scc| {
+                let mut mods: Vec<String> = scc
+                    .into_iter()
+                    .filter_map(|id| id_to_mod.get(id as usize).cloned())
+                    .collect();
+                mods.sort();
+                mods
+            })
+            .collect();
+        cycles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        Ok(cycles)
+    }
+
+    /// Q2 fast path: detect file or module cycles directly from `files` + `file_edge_agg`
+    /// without scanning `edges` or building `CodeGraph`.
+    pub(crate) fn find_cycles_from_agg(
+        files: &[FileRecord],
+        agg: &[crate::store::readagg::FileAggEntry],
+        module_level: bool,
+        include_type_only: bool,
+    ) -> Vec<Vec<String>> {
+        use crate::store::readagg::{
+            DETAIL_CLASS_BARREL_RESOLVED, DETAIL_CLASS_LAZY_IMPORT, DETAIL_CLASS_MOD_DECL,
+            DETAIL_CLASS_REEXPORT, DETAIL_CLASS_TYPE_CHECKING, DETAIL_CLASS_TYPE_ONLY,
+        };
+        let is_js = |l: crate::model::Language| {
+            matches!(
+                l,
+                crate::model::Language::TypeScript
+                    | crate::model::Language::Tsx
+                    | crate::model::Language::JavaScript
+            )
+        };
+        let is_c = |l: crate::model::Language| {
+            matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
+        };
+
+        let mut file_by_id: crate::model::FastMap<i64, &FileRecord> =
+            crate::model::FastMap::with_capacity_and_hasher(files.len(), Default::default());
+        for f in files {
+            if !f.is_test && f.language.is_code() {
+                file_by_id.insert(f.id, f);
+            }
+        }
+
+        if !module_level {
+            let mut nodes: Vec<i64> = file_by_id.keys().copied().collect();
+            nodes.sort_unstable();
+            let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+            for e in agg {
+                if e.src_file_id == e.dst_file_id {
+                    continue;
+                }
+                if !matches!(
+                    e.kind,
+                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+                ) || f64::from_bits(e.weight_bits) < 0.80
+                {
+                    continue;
+                }
+                let (Some(&sf), Some(&df)) = (
+                    file_by_id.get(&e.src_file_id),
+                    file_by_id.get(&e.dst_file_id),
+                ) else {
+                    continue;
+                };
+                if sf.language == crate::model::Language::Python
+                    && df.language == crate::model::Language::Python
+                {
+                    if e.kind != EdgeKind::Imports
+                        || e.detail_class == DETAIL_CLASS_LAZY_IMPORT
+                        || (!include_type_only && e.detail_class == DETAIL_CLASS_TYPE_CHECKING)
+                    {
+                        continue;
+                    }
+                }
+                if is_js(sf.language) && is_js(df.language) {
+                    if e.kind != EdgeKind::Imports
+                        || e.detail_class == DETAIL_CLASS_LAZY_IMPORT
+                        || e.detail_class == DETAIL_CLASS_BARREL_RESOLVED
+                        || (!include_type_only
+                            && (e.detail_class == DETAIL_CLASS_TYPE_CHECKING
+                                || e.detail_class == DETAIL_CLASS_TYPE_ONLY))
+                    {
+                        continue;
+                    }
+                }
+                if sf.language == crate::model::Language::Go
+                    && df.language == crate::model::Language::Go
+                {
+                    let sp = sf.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    let dp = df.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    if sp == dp {
+                        continue;
+                    }
+                }
+                if e.kind == EdgeKind::Imports {
+                    if e.detail_class == DETAIL_CLASS_MOD_DECL {
+                        continue;
+                    }
+                    let is_barrel_file = sf.path.ends_with("/lib.rs")
+                        || sf.path == "src/lib.rs"
+                        || sf.path.ends_with("/mod.rs")
+                        || sf.path.ends_with("/__init__.py");
+                    if is_barrel_file && e.detail_class == DETAIL_CLASS_REEXPORT {
+                        continue;
+                    }
+                }
+                if !(sf.language == df.language
+                    || (is_js(sf.language) && is_js(df.language))
+                    || (is_c(sf.language) && is_c(df.language)))
+                {
+                    continue;
+                }
+                adj.entry(e.src_file_id).or_default().push(e.dst_file_id);
+            }
+            for list in adj.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+            let sccs = tarjan_sccs(&nodes, &adj);
+            let mut cycles: Vec<Vec<String>> = sccs
+                .into_iter()
+                .filter(|scc| scc.len() >= 2)
+                .map(|scc| {
+                    let mut paths: Vec<String> = scc
+                        .into_iter()
+                        .filter_map(|id| file_by_id.get(&id).map(|f| f.path.clone()))
+                        .collect();
+                    paths.sort();
+                    paths
+                })
+                .collect();
+            cycles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            return cycles;
+        }
+
+        // Module-level cycles: precompute module id per file once (Q7).
+        let mut mod_to_id: crate::model::FastMap<String, i64> = crate::model::FastMap::default();
+        let mut id_to_mod: Vec<String> = Vec::new();
+        let mut file_mod: crate::model::FastMap<i64, i64> =
+            crate::model::FastMap::with_capacity_and_hasher(file_by_id.len(), Default::default());
+        for (&fid, &f) in &file_by_id {
+            let mut parts = f.path.split('/');
+            let p0 = parts.next();
+            let p1 = parts.next();
+            let p2 = parts.next();
+            let m = match (p0, p1, p2) {
+                (Some(a), Some(b), Some(_)) => format!("{}/{}", a, b),
+                (Some(a), Some(_), None) => a.to_string(),
+                _ => "<root>".to_string(),
+            };
+            let mid = if let Some(&id) = mod_to_id.get(&m) {
+                id
+            } else {
+                let id = id_to_mod.len() as i64;
+                id_to_mod.push(m.clone());
+                mod_to_id.insert(m, id);
+                id
+            };
+            file_mod.insert(fid, mid);
+        }
+
+        let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
+        for e in agg {
+            if !matches!(
+                e.kind,
+                EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+            ) || f64::from_bits(e.weight_bits) < 0.80
+            {
+                continue;
+            }
+            let (Some(&sf), Some(&df)) = (
+                file_by_id.get(&e.src_file_id),
+                file_by_id.get(&e.dst_file_id),
+            ) else {
+                continue;
+            };
+            if sf.language == crate::model::Language::Python
+                && df.language == crate::model::Language::Python
+            {
+                if e.kind != EdgeKind::Imports
+                    || e.detail_class == DETAIL_CLASS_LAZY_IMPORT
+                    || (!include_type_only && e.detail_class == DETAIL_CLASS_TYPE_CHECKING)
+                {
+                    continue;
+                }
+            }
+            if is_js(sf.language) && is_js(df.language) {
+                if e.kind != EdgeKind::Imports
+                    || e.detail_class == DETAIL_CLASS_LAZY_IMPORT
+                    || e.detail_class == DETAIL_CLASS_BARREL_RESOLVED
+                    || (!include_type_only
+                        && (e.detail_class == DETAIL_CLASS_TYPE_CHECKING
+                            || e.detail_class == DETAIL_CLASS_TYPE_ONLY))
+                {
+                    continue;
+                }
+            }
+            if sf.language == crate::model::Language::Go
+                && df.language == crate::model::Language::Go
+            {
+                let sp = sf.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let dp = df.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if sp == dp {
+                    continue;
+                }
+            }
+            if e.kind == EdgeKind::Imports {
+                if e.detail_class == DETAIL_CLASS_MOD_DECL {
+                    continue;
+                }
+                let is_barrel_file = sf.path.ends_with("/lib.rs")
+                    || sf.path == "src/lib.rs"
+                    || sf.path.ends_with("/mod.rs")
+                    || sf.path.ends_with("/__init__.py");
+                if is_barrel_file && e.detail_class == DETAIL_CLASS_REEXPORT {
+                    continue;
+                }
+            }
+            if !(sf.language == df.language
+                || (is_js(sf.language) && is_js(df.language))
+                || (is_c(sf.language) && is_c(df.language)))
+            {
+                continue;
+            }
+            let sm = file_mod[&e.src_file_id];
+            let dm = file_mod[&e.dst_file_id];
+            if sm != dm {
+                adj.entry(sm).or_default().push(dm);
+            }
+        }
+        for list in adj.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let nodes: Vec<i64> = (0..id_to_mod.len() as i64).collect();
+        let sccs = tarjan_sccs(&nodes, &adj);
+        let mut cycles: Vec<Vec<String>> = sccs
+            .into_iter()
+            .filter(|scc| scc.len() >= 2)
+            .map(|scc| {
+                let mut mods: Vec<String> = scc
+                    .into_iter()
+                    .filter_map(|id| id_to_mod.get(id as usize).cloned())
+                    .collect();
+                mods.sort();
+                mods
+            })
+            .collect();
+        cycles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        cycles
+    }
+
+    /// Q6: Dense Louvain modularity move loop with sorted neighbor lists and reused scratch buffer
+    /// (bit-identical to original `Vec<HashMap<usize, FixedSum>>` loop).
+    fn run_louvain_dense_moves(adj: &[Vec<(usize, FixedSum)>]) -> Vec<usize> {
+        let n = adj.len();
+        let mut ki = vec![FixedSum::default(); n];
+        let mut total = FixedSum::default();
+        for (degree, neighbors) in ki.iter_mut().zip(adj) {
+            for &(_, weight) in neighbors {
+                degree.0 += weight.0;
+            }
+            total.0 += degree.0;
+        }
+        let total_m2 = total.value();
+
+        let mut comm: Vec<usize> = (0..n).collect();
+        if total_m2 <= 1e-9 {
+            return comm;
+        }
+        let mut sigma_tot = ki.clone();
+        let mut neigh_weights = vec![0i128; n];
+        let mut seen_mark = vec![0u32; n];
+        let mut mark_epoch = 0u32;
+        let mut touched: Vec<usize> = Vec::with_capacity(64);
+
+        for _pass in 0..12 {
+            let mut moved = false;
+            for i in 0..n {
+                if adj[i].is_empty() {
+                    continue;
+                }
+                let c_old = comm[i];
+                sigma_tot[c_old].0 -= ki[i].0;
+
+                mark_epoch = mark_epoch.wrapping_add(1);
+                if mark_epoch == 0 {
+                    seen_mark.fill(0);
+                    mark_epoch = 1;
+                }
+                touched.clear();
+                for &(nbr, w) in &adj[i] {
+                    let c = comm[nbr];
+                    if seen_mark[c] != mark_epoch {
+                        seen_mark[c] = mark_epoch;
+                        neigh_weights[c] = w.0;
+                        touched.push(c);
+                    } else {
+                        neigh_weights[c] += w.0;
+                    }
+                }
+                touched.sort_unstable();
+
+                let ki_val = ki[i].value();
+                let mut best_c = c_old;
+                let mut best_gain = 0.0_f64;
+                for &c in &touched {
+                    let k_i_in = FixedSum(neigh_weights[c]);
+                    let gain = k_i_in.value() - (sigma_tot[c].value() * ki_val) / total_m2;
+                    if gain > best_gain + 1e-9 {
+                        best_gain = gain;
+                        best_c = c;
+                    }
+                }
+
+                comm[i] = best_c;
+                sigma_tot[best_c].0 += ki[i].0;
+                if best_c != c_old {
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        comm
+    }
+
+    /// Q2 + Q6: Deterministic dense Louvain community detection directly from `files`,
+    /// per-file `(symbol_count, exported_non_test_non_heading_qnames)`, and `file_edge_agg`.
+    pub(crate) fn detect_louvain_communities_from_agg(
+        files: &[FileRecord],
+        sym_info_by_file: &crate::model::FastMap<i64, (usize, Vec<String>)>,
+        agg: &[crate::store::readagg::FileAggEntry],
+        focus: Option<&str>,
+        precomputed_pr: Option<&HashMap<i64, f64>>,
+    ) -> (Vec<CommunityCluster>, Vec<((String, String), usize)>, Vec<GodNode>) {
+        let owned_pr;
+        let pr = if let Some(p) = precomputed_pr {
+            p
+        } else {
+            owned_pr = Self::compute_file_pagerank_agg(files, agg, 0.85, 20);
+            &owned_pr
+        };
+        let focus_l = focus
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut selected: Vec<&FileRecord> = files
+            .iter()
+            .filter(|f| {
+                if f.is_test {
+                    return false;
+                }
+                if let Some(ref fl) = focus_l {
+                    f.path.to_ascii_lowercase().contains(fl)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        selected.sort_by(|a, b| a.path.cmp(&b.path));
+        if selected.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let n = selected.len();
+        let fid_to_idx: crate::model::FastMap<i64, usize> =
+            selected.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+
+        // Collect undirected weighted pairs, then compact into dense sorted neighbor vectors.
+        let mut raw_adj: Vec<Vec<(usize, FixedSum)>> = vec![Vec::new(); n];
+        let mut in_deg = vec![0usize; n];
+        let mut out_deg = vec![0usize; n];
+        for e in agg {
+            if e.src_file_id == e.dst_file_id || e.count == 0 {
+                continue;
+            }
+            let (Some(&u), Some(&v)) = (
+                fid_to_idx.get(&e.src_file_id),
+                fid_to_idx.get(&e.dst_file_id),
+            ) else {
+                continue;
+            };
+            let ew = f64::from_bits(e.weight_bits);
+            let w = match e.kind {
+                EdgeKind::Calls => ew * 1.4,
+                EdgeKind::References => ew * 1.2,
+                EdgeKind::Imports => ew * 1.0,
+                EdgeKind::Inherits => ew * 1.3,
+                EdgeKind::RouteLink => ew * 1.0,
+                EdgeKind::CoChange => ew * 0.5,
+                EdgeKind::TestOf | EdgeKind::DocMentions => continue,
+            };
+            let mut fx = FixedSum::default();
+            if w.is_finite() {
+                fx.0 = (e.count as i128) * ((w * FixedSum::SCALE).round() as i128);
+            }
+            raw_adj[u].push((v, fx));
+            raw_adj[v].push((u, fx));
+            out_deg[u] += e.count as usize;
+            in_deg[v] += e.count as usize;
+        }
+        for nbrs in &mut raw_adj {
+            if nbrs.len() > 1 {
+                nbrs.sort_unstable_by_key(|&(v, _)| v);
+                let mut write = 0usize;
+                for read in 1..nbrs.len() {
+                    if nbrs[read].0 == nbrs[write].0 {
+                        nbrs[write].1.0 += nbrs[read].1.0;
+                    } else {
+                        write += 1;
+                        nbrs[write] = nbrs[read];
+                    }
+                }
+                nbrs.truncate(write + 1);
+            }
+        }
+
+        let comm = Self::run_louvain_dense_moves(&raw_adj);
+        drop(raw_adj);
+
+        let mut by_comm: crate::model::FastMap<usize, Vec<usize>> = crate::model::FastMap::default();
+        for (idx, &c) in comm.iter().enumerate() {
+            by_comm.entry(c).or_default().push(idx);
+        }
+        let mut raw_clusters: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut name_counts: crate::model::FastMap<String, usize> = crate::model::FastMap::default();
+        let mut ordered_comms: Vec<(usize, Vec<usize>)> = by_comm.into_iter().collect();
+        ordered_comms.sort_by_key(|(c, _)| *c);
+
+        for (_, idxs) in ordered_comms {
+            let mut dir_counts: crate::model::FastMap<&str, usize> = crate::model::FastMap::default();
+            for &idx in &idxs {
+                let path = &selected[idx].path;
+                let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("<root>");
+                *dir_counts.entry(dir).or_insert(0) += 1;
+            }
+            let top_dir = dir_counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_else(|| "cluster".to_string());
+            let top_file = idxs
+                .iter()
+                .max_by(|&&a, &&b| {
+                    pr.get(&selected[a].id)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .partial_cmp(&pr.get(&selected[b].id).copied().unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| selected[b].path.cmp(&selected[a].path))
+                })
+                .map(|&idx| {
+                    selected[idx]
+                        .path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let base_name = if idxs.len() == 1 && !top_file.is_empty() {
+                format!("{}/{}", top_dir, top_file)
+            } else if !top_file.is_empty() && top_dir != "<root>" {
+                format!("{} ({})", top_dir, top_file)
+            } else {
+                top_dir
+            };
+            let seq = name_counts.entry(base_name.clone()).or_insert(0);
+            *seq += 1;
+            let final_name = if *seq == 1 {
+                base_name
+            } else {
+                format!("{} #{}", base_name, seq)
+            };
+            raw_clusters.push((final_name, idxs));
+        }
+
+        let mut idx_to_cluster_name: Vec<String> = vec![String::new(); n];
+        let mut clusters: Vec<CommunityCluster> = Vec::with_capacity(raw_clusters.len());
+        for (cid, (name, idxs)) in raw_clusters.into_iter().enumerate() {
+            let mut file_paths = Vec::with_capacity(idxs.len());
+            let mut total_lines = 0usize;
+            let mut total_symbols = 0usize;
+            let mut pr_sum_fx = FixedSum::default();
+            let mut sym_cands: Vec<(f64, &str)> = Vec::new();
+            for &idx in &idxs {
+                idx_to_cluster_name[idx] = name.clone();
+                let f = selected[idx];
+                let fpr = pr.get(&f.id).copied().unwrap_or(0.0);
+                file_paths.push(f.path.clone());
+                total_lines += f.line_count;
+                pr_sum_fx.add(fpr);
+                if let Some((cnt, qnames)) = sym_info_by_file.get(&f.id) {
+                    total_symbols += *cnt;
+                    for qn in qnames {
+                        sym_cands.push((fpr, qn.as_str()));
+                    }
+                }
+            }
+            file_paths.sort();
+            sym_cands.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(b.1))
+            });
+            let mut top_symbols: Vec<String> = Vec::new();
+            for (_, sn) in sym_cands {
+                if top_symbols.len() >= 6 {
+                    break;
+                }
+                if !top_symbols.iter().any(|s| s == sn) {
+                    top_symbols.push(sn.to_string());
+                }
+            }
+            clusters.push(CommunityCluster {
+                id: cid,
+                name,
+                files: file_paths,
+                total_lines,
+                total_symbols,
+                pagerank_sum: (pr_sum_fx.value() * 100.0).round() / 100.0,
+                top_symbols,
+            });
+        }
+        clusters.sort_by(|a, b| {
+            b.pagerank_sum
+                .partial_cmp(&a.pagerank_sum)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.files.len().cmp(&a.files.len()))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.files.cmp(&b.files))
+        });
+
+        let mut cross_edges_map: crate::model::FastMap<(&str, &str), usize> =
+            crate::model::FastMap::default();
+        for e in agg {
+            if !matches!(
+                e.kind,
+                EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
+            ) || e.count == 0
+            {
+                continue;
+            }
+            let (Some(&u), Some(&v)) = (
+                fid_to_idx.get(&e.src_file_id),
+                fid_to_idx.get(&e.dst_file_id),
+            ) else {
+                continue;
+            };
+            let cu = idx_to_cluster_name[u].as_str();
+            let cv = idx_to_cluster_name[v].as_str();
+            if cu != cv {
+                *cross_edges_map.entry((cu, cv)).or_insert(0) += e.count as usize;
+            }
+        }
+        let mut cross_edges: Vec<((String, String), usize)> = cross_edges_map
+            .into_iter()
+            .map(|((a, b), c)| ((a.to_string(), b.to_string()), c))
+            .collect();
+        cross_edges.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut god_nodes: Vec<GodNode> = (0..n)
+            .map(|i| {
+                let f = selected[i];
+                GodNode {
+                    file_path: f.path.clone(),
+                    pagerank: (pr.get(&f.id).copied().unwrap_or(0.0) * 100.0).round() / 100.0,
+                    in_degree: in_deg[i],
+                    out_degree: out_deg[i],
+                    symbols: sym_info_by_file.get(&f.id).map(|(c, _)| *c).unwrap_or(0),
+                }
+            })
+            .collect();
+        let hub_score = |g: &GodNode| -> f64 { g.pagerank * ((g.in_degree as f64) + 1.0).ln() };
+        god_nodes.sort_by(|a, b| {
+            hub_score(b)
+                .partial_cmp(&hub_score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.in_degree.cmp(&a.in_degree))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+        });
+        god_nodes.truncate(12);
+
+        (clusters, cross_edges, god_nodes)
+    }
+
     /// Pure-Rust deterministic Louvain modularity community detection over structural file edges,
     /// returning `(clusters, cross_cluster_edges, top_god_nodes)`.
     pub fn detect_louvain_communities(
@@ -4050,8 +5137,8 @@ impl CodeGraph {
             fids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
         let n = fids.len();
 
-        // Build undirected weighted adjacency for Louvain modularity + directed degree counts for God Nodes
-        let mut adj: Vec<HashMap<usize, FixedSum>> = vec![HashMap::new(); n];
+        // Build dense sorted undirected adjacency for Louvain modularity + directed degree counts for God Nodes
+        let mut raw_adj: Vec<Vec<(usize, FixedSum)>> = vec![Vec::new(); n];
         let mut in_deg = vec![0usize; n];
         let mut out_deg = vec![0usize; n];
         for e in self.edges_ordered() {
@@ -4073,64 +5160,31 @@ impl CodeGraph {
                 EdgeKind::CoChange => e.weight * 0.5,
                 EdgeKind::TestOf | EdgeKind::DocMentions => continue,
             };
-            adj[u].entry(v).or_default().add(w);
-            adj[v].entry(u).or_default().add(w);
+            let mut fx = FixedSum::default();
+            fx.add(w);
+            raw_adj[u].push((v, fx));
+            raw_adj[v].push((u, fx));
             out_deg[u] += 1;
             in_deg[v] += 1;
         }
-
-        // Keep weights in the same fixed-point units through node moves. Only
-        // the modularity formula needs floating point.
-        let mut ki = vec![FixedSum::default(); n];
-        let mut total = FixedSum::default();
-        for (degree, neighbors) in ki.iter_mut().zip(&adj) {
-            for weight in neighbors.values() {
-                degree.0 += weight.0;
-            }
-            total.0 += degree.0;
-        }
-        let total_m2 = total.value();
-
-        let mut comm: Vec<usize> = (0..n).collect();
-        if total_m2 > 1e-9 {
-            let mut sigma_tot = ki.clone();
-            for _pass in 0..12 {
-                let mut moved = false;
-                for i in 0..n {
-                    if adj[i].is_empty() {
-                        continue;
-                    }
-                    let c_old = comm[i];
-                    sigma_tot[c_old].0 -= ki[i].0;
-
-                    let mut neigh_weights: HashMap<usize, FixedSum> = HashMap::new();
-                    for (&nbr, &w) in &adj[i] {
-                        neigh_weights.entry(comm[nbr]).or_default().0 += w.0;
-                    }
-
-                    let mut best_c = c_old;
-                    let mut best_gain = 0.0_f64;
-                    let mut cand_comms: Vec<(usize, FixedSum)> = neigh_weights.into_iter().collect();
-                    cand_comms.sort_by_key(|(c, _)| *c);
-                    for (c, k_i_in) in cand_comms {
-                        let gain = k_i_in.value() - (sigma_tot[c].value() * ki[i].value()) / total_m2;
-                        if gain > best_gain + 1e-9 {
-                            best_gain = gain;
-                            best_c = c;
-                        }
-                    }
-
-                    comm[i] = best_c;
-                    sigma_tot[best_c].0 += ki[i].0;
-                    if best_c != c_old {
-                        moved = true;
+        for nbrs in &mut raw_adj {
+            if nbrs.len() > 1 {
+                nbrs.sort_unstable_by_key(|&(v, _)| v);
+                let mut write = 0usize;
+                for read in 1..nbrs.len() {
+                    if nbrs[read].0 == nbrs[write].0 {
+                        nbrs[write].1.0 += nbrs[read].1.0;
+                    } else {
+                        write += 1;
+                        nbrs[write] = nbrs[read];
                     }
                 }
-                if !moved {
-                    break;
-                }
+                nbrs.truncate(write + 1);
             }
         }
+
+        let comm = Self::run_louvain_dense_moves(&raw_adj);
+        drop(raw_adj);
 
         // Group files by detected community (merge isolated singletons with same directory prefix)
         let mut by_comm: HashMap<usize, Vec<usize>> = HashMap::new();
