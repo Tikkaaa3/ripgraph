@@ -1,4 +1,10 @@
-use crate::model::{Language, ParsedCall, ParsedFile, ParsedImport, ParsedSymbol, SymbolKind};
+use crate::model::{
+    FastMap, FastSet, Language, ParsedCall, ParsedFile, ParsedImport, ParsedSymbol, SymbolKind,
+};
+use crate::parser_tables::{
+    LangTables, KF_CALL, KF_CONTEXT, KF_FIELD_TYPE, KF_IMPORT, KF_LANG_EXTRA, KF_LITERAL,
+    KF_LOCAL_BIND, KF_SYMBOL, KF_TS_IDENT, KF_TS_TYPE_IDENT, KF_TYPE_REF,
+};
 use anyhow::Result;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,7 +14,8 @@ use std::time::UNIX_EPOCH;
 use tree_sitter::{Node, Parser};
 
 thread_local! {
-    static TS_PARSER_POOL: RefCell<HashMap<Language, Parser>> = RefCell::new(HashMap::new());
+    static TS_PARSER_POOL: RefCell<HashMap<Language, (Parser, &'static LangTables)>> =
+        RefCell::new(HashMap::new());
 }
 
 pub fn detect_is_test(rel_path: &str) -> bool {
@@ -63,18 +70,46 @@ fn build_file_fts_text(source: &str, is_test: bool) -> String {
     let max_chars = if is_test { 4_096 } else { 64_000 };
     let mut out = String::with_capacity(source.len().min(max_chars));
     let mut prev_ws = true;
-    for ch in source.chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i < n && out.len() < max_chars {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() {
+                if !prev_ws {
+                    out.push(' ');
+                    prev_ws = true;
+                }
+                i += 1;
+            } else {
+                let start = i;
+                i += 1;
+                while i < n && bytes[i] < 0x80 && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let seg = &source[start..i];
+                let rem = max_chars - out.len();
+                if seg.len() <= rem {
+                    out.push_str(seg);
+                } else {
+                    out.push_str(&seg[..rem]);
+                    break;
+                }
+                prev_ws = false;
             }
         } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-        if out.len() >= max_chars {
-            break;
+            let ch = source[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                out.push(ch);
+                prev_ws = false;
+            }
         }
     }
     out
@@ -257,54 +292,58 @@ fn parse_file_from_bytes(
     let lines: Vec<&str> = source.lines().collect();
     let line_count = lines.len().max(1);
 
-    let tree_opt = TS_PARSER_POOL.with(|pool_cell| -> Result<Option<tree_sitter::Tree>> {
-        let mut pool = pool_cell.borrow_mut();
-        let parser = match pool.entry(language) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                let mut p = Parser::new();
-                let ts_lang = match language {
-                    Language::Rust => tree_sitter_rust::LANGUAGE.into(),
-                    Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                    Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-                    Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-                    Language::Python => tree_sitter_python::LANGUAGE.into(),
-                    Language::Go => tree_sitter_go::LANGUAGE.into(),
-                    Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
-                    Language::Java => tree_sitter_java::LANGUAGE.into(),
-                    Language::C => tree_sitter_c::LANGUAGE.into(),
-                    Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-                    Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
-                    Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
-                    Language::PowerShell
-                    | Language::Shell
-                    | Language::Sql
-                    | Language::Markdown
-                    | Language::Unknown => return Ok(None),
-                };
-                p.set_language(&ts_lang)?;
-                v.insert(p)
+    let tree_and_ids =
+        TS_PARSER_POOL.with(|pool_cell| -> Result<Option<(tree_sitter::Tree, &'static LangTables)>> {
+            let mut pool = pool_cell.borrow_mut();
+            let (parser, ids) = match pool.entry(language) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let mut p = Parser::new();
+                    let ts_lang: tree_sitter::Language = match language {
+                        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+                        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+                        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+                        Language::Python => tree_sitter_python::LANGUAGE.into(),
+                        Language::Go => tree_sitter_go::LANGUAGE.into(),
+                        Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+                        Language::Java => tree_sitter_java::LANGUAGE.into(),
+                        Language::C => tree_sitter_c::LANGUAGE.into(),
+                        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+                        Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+                        Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+                        Language::PowerShell
+                        | Language::Shell
+                        | Language::Sql
+                        | Language::Markdown
+                        | Language::Unknown => return Ok(None),
+                    };
+                    p.set_language(&ts_lang)?;
+                    let ids = LangTables::for_language(language, &ts_lang);
+                    v.insert((p, ids))
+                }
+            };
+            let timed = crate::timings_active();
+            let t_parse = if timed { Some(std::time::Instant::now()) } else { None };
+            let parsed = match language {
+                Language::TypeScript | Language::Tsx => {
+                    match ts_blank_typeof_import_type_args(&source) {
+                        Some(blanked) => parser.parse(&blanked, None),
+                        None => parser.parse(&source, None),
+                    }
+                }
+                _ => parser.parse(&source, None),
+            };
+            if let Some(tp) = t_parse {
+                crate::PARSE_CPU_NS.fetch_add(
+                    tp.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
-        };
-        let timed = crate::timings_active();
-        let t_parse = if timed { Some(std::time::Instant::now()) } else { None };
-        let parsed = match language {
-            Language::TypeScript | Language::Tsx => match ts_blank_typeof_import_type_args(&source) {
-                Some(blanked) => parser.parse(&blanked, None),
-                None => parser.parse(&source, None),
-            },
-            _ => parser.parse(&source, None),
-        };
-        if let Some(tp) = t_parse {
-            crate::PARSE_CPU_NS.fetch_add(
-                tp.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        Ok(parsed)
-    })?;
-    let tree = match tree_opt {
-        Some(t) => t,
+            Ok(parsed.map(|t| (t, *ids)))
+        })?;
+    let (tree, ids) = match tree_and_ids {
+        Some(pair) => pair,
         None => return Ok(None),
     };
 
@@ -312,6 +351,7 @@ fn parse_file_from_bytes(
         source: &source,
         lines,
         language,
+        ids,
         file_is_test: is_test,
         in_test_depth: 0,
         in_type_checking_depth: 0,
@@ -322,23 +362,31 @@ fn parse_file_from_bytes(
         imports: Vec::new(),
         calls: Vec::new(),
         local_bindings: Vec::new(),
-        local_binding_index: std::collections::HashMap::new(),
+        local_binding_index: FastMap::default(),
         field_types: Vec::new(),
         literals: Vec::new(),
         scope_stack: Vec::new(),
         active_fn_stack: Vec::new(),
         macro_depth: 0,
-        seen_type_refs: std::collections::HashSet::new(),
-        local_reexports: std::collections::HashSet::new(),
-        ts_value_idents: std::collections::HashSet::new(),
-        ts_decorated_param_types: std::collections::HashSet::new(),
-        seen_nested_qnames: std::collections::HashSet::new(),
+        seen_type_refs: FastSet::default(),
+        local_reexports: FastSet::default(),
+        ts_value_idents: FastSet::default(),
+        ts_decorated_param_types: FastSet::default(),
+        seen_nested_qnames: FastSet::default(),
         nested_spans: Vec::new(),
-        returned_idents: std::collections::HashSet::new(),
-        local_obj_return_idents: std::collections::HashMap::new(),
-        ts_method_last_idx: std::collections::HashMap::new(),
-        ts_class_body_methods: std::cell::RefCell::new(std::collections::HashMap::new()),
+        returned_idents: FastSet::default(),
+        local_obj_return_idents: FastMap::default(),
+        ts_method_last_idx: FastMap::default(),
+        ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),
         ancestors: Vec::with_capacity(64),
+        sibling_arena: Vec::with_capacity(if matches!(
+            language,
+            Language::Rust | Language::TypeScript | Language::Tsx
+        ) {
+            128
+        } else {
+            0
+        }),
     };
 
     let t_walk = if crate::timings_active() {
@@ -458,14 +506,14 @@ fn parse_file_from_bytes(
     // Apply bottom-of-file `export { Foo, Bar };` re-exports to top-level TS/JS symbols
     if !ctx.local_reexports.is_empty() {
         for s in &mut ctx.symbols {
-            if !s.qualified_name.contains("::") && ctx.local_reexports.contains(&s.name) {
+            if !s.qualified_name.contains("::") && ctx.local_reexports.contains(s.name.as_str()) {
                 s.exported = true;
             }
         }
         // `import X from './X'; export { X }` (or `import { X } ...; export { X }`): a barrel that
         // re-exports an imported binding. Record it like `export { default as X } from './X'` so
         // barrel resolution follows it to the declaration.
-        let top_names: std::collections::HashSet<&str> = ctx
+        let top_names: FastSet<&str> = ctx
             .symbols
             .iter()
             .filter(|s| !s.qualified_name.contains("::"))
@@ -1181,6 +1229,7 @@ struct ExtractCtx<'a, 't> {
     source: &'a str,
     lines: Vec<&'a str>,
     language: Language,
+    ids: &'static LangTables,
     file_is_test: bool,
     in_test_depth: usize,
     in_type_checking_depth: usize,
@@ -1191,23 +1240,26 @@ struct ExtractCtx<'a, 't> {
     imports: Vec<ParsedImport>,
     calls: Vec<ParsedCall>,
     local_bindings: Vec<(String, String, String)>,
-    local_binding_index: std::collections::HashMap<String, std::collections::HashMap<String, usize>>,
+    local_binding_index: FastMap<String, FastMap<String, usize>>,
     field_types: Vec<(String, String, String)>,
     literals: Vec<(String, usize)>,
     scope_stack: Vec<String>,
     active_fn_stack: Vec<String>,
     macro_depth: usize,
-    seen_type_refs: std::collections::HashSet<(String, String, usize)>,
-    local_reexports: std::collections::HashSet<String>,
-    ts_value_idents: std::collections::HashSet<String>,
-    ts_decorated_param_types: std::collections::HashSet<String>,
-    seen_nested_qnames: std::collections::HashSet<String>,
+    seen_type_refs: FastSet<(String, String, usize)>,
+    local_reexports: FastSet<&'a str>,
+    ts_value_idents: FastSet<&'a str>,
+    ts_decorated_param_types: FastSet<&'a str>,
+    seen_nested_qnames: FastSet<String>,
     nested_spans: Vec<NestedSpan>,
-    returned_idents: std::collections::HashSet<(String, String)>,
-    local_obj_return_idents: std::collections::HashMap<(String, String), Vec<String>>,
-    ts_method_last_idx: std::collections::HashMap<String, usize>,
-    ts_class_body_methods: std::cell::RefCell<std::collections::HashMap<usize, std::collections::HashSet<String>>>,
-    ancestors: Vec<(Node<'t>, usize)>,
+    returned_idents: FastSet<(String, String)>,
+    local_obj_return_idents: FastMap<(String, String), Vec<String>>,
+    ts_method_last_idx: FastMap<String, usize>,
+    ts_class_body_methods: std::cell::RefCell<FastMap<usize, FastSet<String>>>,
+    // `(node, sib_start, child_idx, sib_end)` where `sibling_arena[sib_start..sib_end]` holds
+    // the children of `node`'s parent, and `sib_end` tracks the arena watermark after `node`'s children.
+    ancestors: Vec<(Node<'t>, usize, usize, usize)>,
+    sibling_arena: Vec<Node<'t>>,
 }
 
 impl<'a, 't> ExtractCtx<'a, 't> {
@@ -1216,6 +1268,20 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         self.source
             .get(node.start_byte()..node.end_byte())
             .unwrap_or("")
+    }
+
+    #[inline]
+    fn field<'n>(&self, node: Node<'n>, id: u16) -> Option<Node<'n>> {
+        if id == 0 {
+            None
+        } else {
+            node.child_by_field_id(id)
+        }
+    }
+
+    #[inline]
+    fn kind_of<'n>(&self, node: impl std::borrow::Borrow<Node<'n>>) -> &'static str {
+        self.ids.kind_name(node.borrow().kind_id())
     }
 
     #[inline]
@@ -1233,45 +1299,42 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         n.parent()
     }
 
+    /// O(1) slice of all preceding siblings of `n` (in source order; iterate `.iter().rev()`).
+    /// Returns `Some(slice)` whenever `n` is on the active DFS stack and `sibling_arena` is active.
     #[inline]
-    fn prev_sibling_of(&self, n: Node<'t>) -> Option<Node<'t>> {
+    fn prev_siblings(&self, n: Node<'t>) -> Option<&[Node<'t>]> {
+        if self.sibling_arena.is_empty() {
+            return None;
+        }
         let target_id = n.id();
         for i in (0..self.ancestors.len()).rev() {
-            if self.ancestors[i].0.id() == target_id {
+            let (anc, sib_start, child_idx, _) = self.ancestors[i];
+            if anc.id() == target_id {
                 if i == 0 {
-                    return None;
+                    return Some(&[]);
                 }
-                let child_idx = self.ancestors[i].1;
-                return if child_idx > 0 {
-                    self.ancestors[i - 1].0.child(child_idx - 1)
-                } else {
-                    None
-                };
+                let end = sib_start + child_idx;
+                if end <= self.sibling_arena.len() {
+                    return Some(&self.sibling_arena[sib_start..end]);
+                }
+                return None;
             }
+        }
+        None
+    }
+
+    #[inline]
+    fn prev_sibling_of(&self, n: Node<'t>) -> Option<Node<'t>> {
+        if let Some(prevs) = self.prev_siblings(n) {
+            return prevs.last().copied();
         }
         n.prev_sibling()
     }
 
     #[inline]
     fn prev_named_sibling_of(&self, n: Node<'t>) -> Option<Node<'t>> {
-        let target_id = n.id();
-        for i in (0..self.ancestors.len()).rev() {
-            if self.ancestors[i].0.id() == target_id {
-                if i == 0 {
-                    return None;
-                }
-                let parent = self.ancestors[i - 1].0;
-                let mut idx = self.ancestors[i].1;
-                while idx > 0 {
-                    idx -= 1;
-                    if let Some(ch) = parent.child(idx) {
-                        if ch.is_named() {
-                            return Some(ch);
-                        }
-                    }
-                }
-                return None;
-            }
+        if let Some(prevs) = self.prev_siblings(n) {
+            return prevs.iter().rev().copied().find(|ch| ch.is_named());
         }
         n.prev_named_sibling()
     }
@@ -1343,7 +1406,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         if start_line <= 1 {
             return String::new();
         }
-        let mut docs = Vec::new();
+        let mut docs: [&str; 4] = [""; 4];
+        let mut n = 0usize;
         let mut idx = start_line - 2; // 0-based line above start_line
         for _ in 0..4 {
             let line = self.lines.get(idx).copied().unwrap_or("").trim();
@@ -1363,7 +1427,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                     .trim_start_matches('#')
                     .trim();
                 if !cleaned.is_empty() {
-                    docs.push(cleaned.to_string());
+                    docs[n] = cleaned;
+                    n += 1;
                 }
             } else {
                 break;
@@ -1373,46 +1438,46 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             }
             idx -= 1;
         }
-        docs.reverse();
-        truncate_str(&docs.join(" "), 220)
+        if n == 0 {
+            return String::new();
+        }
+        let mut joined = String::with_capacity(
+            docs[..n].iter().map(|s| s.len()).sum::<usize>() + n.saturating_sub(1),
+        );
+        for (i, part) in docs[..n].iter().rev().enumerate() {
+            if i > 0 {
+                joined.push(' ');
+            }
+            joined.push_str(part);
+        }
+        truncate_str(&joined, 220)
     }
 
     fn extract_signature(&self, node: Node) -> String {
         let raw = self.text(node);
-        // Take everything up to the first opening brace `{` or colon+newline (Python)
-        let mut sig = String::new();
-        for ch in raw.chars() {
-            if ch == '{' {
-                break;
-            }
-            sig.push(ch);
-            if sig.len() > 200 {
-                break;
-            }
-        }
         if self.language == Language::Python {
             // Capture the full Python header up to `body` (handles multi-line signatures like
             // `def _transport_for_url(\n    self, url: URL\n) -> BaseTransport:`)
-            if let Some(body) = node.child_by_field_name("body") {
+            let collapsed = if let Some(body) = self.field(node, self.ids.f_body) {
                 let hdr_len = body.start_byte().saturating_sub(node.start_byte());
                 let raw_hdr = &raw[..hdr_len.min(raw.len())];
-                let no_comments: String = raw_hdr
-                    .lines()
-                    .map(|l| l.split('#').next().unwrap_or(l))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                sig = no_comments.trim().trim_end_matches(':').trim().to_string();
+                let mut no_comments = String::with_capacity(raw_hdr.len());
+                for (i, l) in raw_hdr.lines().enumerate() {
+                    if i > 0 {
+                        no_comments.push(' ');
+                    }
+                    no_comments.push_str(l.split('#').next().unwrap_or(l));
+                }
+                let trimmed = no_comments.trim().trim_end_matches(':').trim();
+                collapse_whitespace(trimmed)
             } else if let Some(first_line) = raw.lines().next() {
-                sig = first_line.trim_end_matches(':').to_string();
-            }
-            let collapsed = sig.split_whitespace().collect::<Vec<_>>().join(" ");
+                collapse_whitespace(first_line.trim_end_matches(':'))
+            } else {
+                String::new()
+            };
             if collapsed.len() > 180 {
-                if let Some(rt) = node.child_by_field_name("return_type") {
-                    let ret_txt = self
-                        .text(rt)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                if let Some(rt) = self.field(node, self.ids.f_return_type) {
+                    let ret_txt = collapse_whitespace(self.text(rt));
                     if !ret_txt.is_empty() && ret_txt.len() <= 60 {
                         let suffix = format!(" -> {}", ret_txt);
                         let head_cap = 180usize.saturating_sub(suffix.len());
@@ -1422,13 +1487,23 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             }
             return truncate_str(&collapsed, 180);
         }
-        let collapsed: Vec<&str> = sig.split_whitespace().collect();
-        truncate_str(&collapsed.join(" "), 180)
+        // Take everything up to the first opening brace `{` (or 200+ bytes) without allocating.
+        let mut cut = 0usize;
+        for ch in raw.chars() {
+            if ch == '{' {
+                break;
+            }
+            cut += ch.len_utf8();
+            if cut > 200 {
+                break;
+            }
+        }
+        collapse_and_truncate(&raw[..cut], usize::MAX, 180)
     }
 }
 
 enum WalkEvent<'tree> {
-    Enter(Node<'tree>, usize, usize),
+    Enter(Node<'tree>, usize, usize, usize),
     Exit {
         pushed_fn: bool,
         pushed_scope: bool,
@@ -1441,13 +1516,54 @@ enum WalkEvent<'tree> {
     },
 }
 
+#[inline]
+fn push_children_cursor<'t>(
+    node: Node<'t>,
+    depth: usize,
+    record_siblings: bool,
+    cursor: &mut tree_sitter::TreeCursor<'t>,
+    stack: &mut Vec<WalkEvent<'t>>,
+    sibling_arena: &mut Vec<Node<'t>>,
+) -> usize {
+    if node.child_count() == 0 {
+        return sibling_arena.len();
+    }
+    cursor.reset(node);
+    if !cursor.goto_first_child() {
+        return sibling_arena.len();
+    }
+    let sib_start = sibling_arena.len();
+    let stack_base = stack.len();
+    let mut i = 0usize;
+    loop {
+        let ch = cursor.node();
+        if record_siblings {
+            sibling_arena.push(ch);
+        }
+        if ch.is_named() || ch.child_count() > 0 {
+            stack.push(WalkEvent::Enter(ch, depth + 1, sib_start, i));
+        }
+        i += 1;
+        if !cursor.goto_next_sibling() {
+            break;
+        }
+    }
+    stack[stack_base..].reverse();
+    sibling_arena.len()
+}
+
 fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let mut stack: Vec<WalkEvent<'t>> = Vec::with_capacity(64);
-    stack.push(WalkEvent::Enter(root, 0, 0));
+    let mut cursor = root.walk();
+    let record_siblings = matches!(
+        ctx.language,
+        Language::Rust | Language::TypeScript | Language::Tsx
+    );
+    stack.push(WalkEvent::Enter(root, 0, 0, 0));
 
     while let Some(ev) = stack.pop() {
-        let (node, depth, child_idx) = match ev {
-            WalkEvent::Enter(n, d, ci) => (n, d, ci),
+        let (node, depth, sib_start, child_idx) = match ev {
+            WalkEvent::Enter(n, d, ss, ci) => (n, d, ss, ci),
             WalkEvent::Exit {
                 pushed_fn,
                 pushed_scope,
@@ -1490,39 +1606,79 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             }
         };
         ctx.ancestors.truncate(depth);
-        ctx.ancestors.push((node, child_idx));
+        if record_siblings {
+            let parent_sib_end = if depth > 0 {
+                ctx.ancestors[depth - 1].3
+            } else {
+                0
+            };
+            ctx.sibling_arena.truncate(parent_sib_end);
+        }
+        let anc_idx = ctx.ancestors.len();
+        ctx.ancestors
+            .push((node, sib_start, child_idx, ctx.sibling_arena.len()));
 
         if !node.is_named() {
-            let cc = node.child_count();
-            for i in (0..cc).rev() {
-                if let Some(ch) = node.child(i) {
-                    if ch.is_named() || ch.child_count() > 0 {
-                        stack.push(WalkEvent::Enter(ch, depth + 1, i));
-                    }
+            let sib_end = push_children_cursor(
+                node,
+                depth,
+                record_siblings,
+                &mut cursor,
+                &mut stack,
+                &mut ctx.sibling_arena,
+            );
+            ctx.ancestors[anc_idx].3 = sib_end;
+            continue;
+        }
+
+        let kid = node.kind_id();
+        let kf = ctx.ids.kind_flags(kid);
+        if kf == 0 {
+            let sib_end = push_children_cursor(
+                node,
+                depth,
+                record_siblings,
+                &mut cursor,
+                &mut stack,
+                &mut ctx.sibling_arena,
+            );
+            ctx.ancestors[anc_idx].3 = sib_end;
+            continue;
+        }
+        if kf == KF_TS_IDENT {
+            if ctx.in_ts_type_depth == 0 {
+                let id_txt = ctx.text(node).trim();
+                if is_ident(id_txt) {
+                    ctx.ts_value_idents.insert(id_txt);
                 }
+            }
+            if node.child_count() > 0 {
+                let sib_end = push_children_cursor(
+                    node,
+                    depth,
+                    record_siblings,
+                    &mut cursor,
+                    &mut stack,
+                    &mut ctx.sibling_arena,
+                );
+                ctx.ancestors[anc_idx].3 = sib_end;
             }
             continue;
         }
 
-        let kind = node.kind();
+        let kind = ctx.ids.kind_name(kid);
 
     // 1. Capture route / event string literals (prod code only, never import/export specifiers)
-    if !ctx.file_is_test
-        && ctx.in_test_depth == 0
-        && matches!(
-            kind,
-            "string" | "string_literal" | "string_fragment" | "interpreted_string_literal"
-        )
-        && !is_inside_import_or_export(node, ctx)
-    {
+    if (kf & KF_LITERAL) != 0 && !ctx.file_is_test && ctx.in_test_depth == 0 {
         let raw = ctx.text(node).trim_matches(|c| c == '"' || c == '\'' || c == '`');
-        if is_interesting_literal(raw) {
+        if is_interesting_literal(raw) && !is_inside_import_or_export(node, ctx) {
             ctx.literals
                 .push((raw.to_string(), node.start_position().row + 1));
         }
     }
 
     // 2. Capture imports
+    if (kf & KF_IMPORT) != 0 {
     match (ctx.language, kind) {
         (Language::TypeScript | Language::Tsx | Language::JavaScript, "import_statement" | "export_statement") => {
             extract_js_import(node, ctx);
@@ -1540,8 +1696,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             // `mod foo;` / `pub mod foo;` declares an external module file (`foo.rs` or `foo/mod.rs`).
             // Tag with `__rust_mod__` so `resolver` emits `mod_decl:` Imports (kept for PageRank/UI,
             // excluded from `cycles` so `lib.rs` `mod` trees + `use crate::...` don't form fake SCCs).
-            if node.child_by_field_name("body").is_none() {
-                if let Some(name_node) = node.child_by_field_name("name") {
+            if node.child_by_field_id(ctx.ids.f_body).is_none() {
+                if let Some(name_node) = node.child_by_field_id(ctx.ids.f_name) {
                     let mod_name = ctx.text(name_node).trim().to_string();
                     if !mod_name.is_empty() {
                         ctx.imports.push(ParsedImport {
@@ -1593,7 +1749,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             }
         }
         (Language::C | Language::Cpp, "preproc_include") => {
-            if let Some(p) = node.child_by_field_name("path") {
+            if let Some(p) = node.child_by_field_id(ctx.ids.f_path) {
                 let raw = ctx
                     .text(p)
                     .trim()
@@ -1612,10 +1768,10 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             }
         }
         (Language::Ruby, "call") => {
-            if let Some(m) = node.child_by_field_name("method") {
+            if let Some(m) = node.child_by_field_id(ctx.ids.f_method) {
                 let mn = ctx.text(m).trim();
                 if mn == "require" || mn == "require_relative" {
-                    if let Some(args) = node.child_by_field_name("arguments") {
+                    if let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) {
                         let raw = ctx
                             .text(args)
                             .trim()
@@ -1666,17 +1822,27 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         }
         _ => {}
     }
+    }
 
     // 3. Capture local type / constructor bindings & struct/class field types
-    extract_local_binding(node, kind, ctx);
-    extract_field_type(node, kind, ctx);
+    if (kf & KF_LOCAL_BIND) != 0 {
+        extract_local_binding(node, kind, ctx);
+    }
+    if (kf & KF_FIELD_TYPE) != 0 {
+        extract_field_type(node, kind, ctx);
+    }
 
     // 4. Capture calls & cross-language type/struct/enum/component/action references
-    extract_call(node, kind, ctx);
+    if (kf & KF_CALL) != 0 {
+        extract_call(node, kind, ctx, &mut cursor);
+    }
+    if (kf & (KF_TYPE_REF | KF_LANG_EXTRA)) != 0 {
     match ctx.language {
         Language::Rust => {
-            extract_rust_type_ref(node, kind, ctx);
-            if kind == "macro_invocation" {
+            if (kf & KF_TYPE_REF) != 0 {
+                extract_rust_type_ref(node, kind, ctx);
+            }
+            if (kf & KF_LANG_EXTRA) != 0 && kind == "macro_invocation" {
                 // Capture GPUI-style `actions!(namespace, [OpenNote, CloseTab, ...])` macro definitions
                 if ctx.active_fn_stack.is_empty() && extract_rust_actions_macro(node, ctx) {
                     continue;
@@ -1694,7 +1860,10 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             }
         }
         Language::TypeScript | Language::Tsx | Language::JavaScript => {
-            extract_ts_type_ref(node, kind, ctx);
+            if (kf & KF_TYPE_REF) != 0 {
+                extract_ts_type_ref(node, kind, ctx);
+            }
+            if (kf & KF_LANG_EXTRA) != 0 {
             if matches!(kind, "jsx_opening_element" | "jsx_self_closing_element") {
                 extract_ts_jsx_call(node, ctx);
             }
@@ -1717,20 +1886,20 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     | "public_field_definition"
                     | "field_definition"
             ) {
-                extract_ts_value_ref(node, kind, ctx);
+                extract_ts_value_ref(node, kind, ctx, &mut cursor);
             }
             if !ctx.active_fn_stack.is_empty() && !ctx.file_is_test && ctx.in_test_depth == 0 {
                 if kind == "variable_declarator" {
                     if let (Some(name_node), Some(val_node)) = (
-                        node.child_by_field_name("name"),
-                        node.child_by_field_name("value"),
+                        ctx.field(node, ctx.ids.f_name),
+                        ctx.field(node, ctx.ids.f_value),
                     ) {
-                        if name_node.kind() == "identifier" {
+                        if name_node.kind_id() == ctx.ids.k_identifier {
                             let vn = ctx.text(name_node).trim();
                             let unwrapped = ts_unwrap_parens(val_node);
                             if is_ident(vn)
                                 && matches!(
-                                    unwrapped.kind(),
+                                    ctx.kind_of(unwrapped),
                                     "object" | "array" | "call_expression"
                                 )
                             {
@@ -1747,8 +1916,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 } else if kind == "return_statement" {
                     let owner = ctx.current_caller();
                     let mut idents = Vec::new();
-                    let mut rc = node.walk();
-                    for ch in node.named_children(&mut rc) {
+                    for ch in node.named_children(&mut cursor) {
                         collect_ts_returned_idents(ch, ctx, 0, &mut idents);
                     }
                     for id in idents {
@@ -1762,7 +1930,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                         ctx.returned_idents.insert((owner.clone(), id));
                     }
                 } else if kind == "call_expression" {
-                    if let Some(callee) = node.child_by_field_name("function") {
+                    if let Some(callee) = ctx.field(node, ctx.ids.f_function) {
                         let callee_txt = ctx.text(callee).trim();
                         let desc_idx = match callee_txt {
                             "Object.defineProperty" => Some(2usize),
@@ -1770,8 +1938,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                             _ => None,
                         };
                         if let Some(idx) = desc_idx {
-                            if let Some(desc) = node
-                                .child_by_field_name("arguments")
+                            if let Some(desc) = ctx
+                                .field(node, ctx.ids.f_arguments)
                                 .and_then(|a| a.named_child(idx))
                             {
                                 let mut idents = Vec::new();
@@ -1786,9 +1954,13 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     }
                 }
             }
+            }
         }
         Language::Python => {
-            extract_py_type_ref(node, kind, ctx);
+            if (kf & KF_TYPE_REF) != 0 {
+                extract_py_type_ref(node, kind, ctx);
+            }
+            if (kf & KF_LANG_EXTRA) != 0 {
             if kind == "attribute" {
                 extract_py_property_read(node, ctx);
             } else if kind == "decorator" {
@@ -1809,13 +1981,17 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                         | "comparison_operator"
                 )
             {
-                extract_py_value_ref(node, kind, ctx);
+                extract_py_value_ref(node, kind, ctx, &mut cursor);
+            }
             }
         }
         Language::Go => {
-            extract_go_type_ref(node, kind, ctx);
+            if (kf & KF_TYPE_REF) != 0 {
+                extract_go_type_ref(node, kind, ctx);
+            }
         }
         _ => {}
+    }
     }
 
     // 5. Track Rust inline `#[cfg(test)] mod tests { ... }` and `#[cfg(test)] impl ...` blocks,
@@ -1825,15 +2001,16 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let mut entered_ambient = false;
     let mut entered_ts_type = false;
     let mut entered_ts_decorated_class = false;
+    if (kf & (KF_CONTEXT | KF_TS_IDENT | KF_TS_TYPE_IDENT)) != 0 {
     if ctx.language == Language::Rust
-        && ((kind == "mod_item" && node.child_by_field_name("body").is_some())
+        && ((kind == "mod_item" && ctx.field(node, ctx.ids.f_body).is_some())
             || kind == "impl_item")
         && has_rust_cfg_test_attr(node, ctx)
     {
         ctx.in_test_depth += 1;
         entered_test_mod = true;
     } else if ctx.language == Language::Python && kind == "if_statement" {
-        if let Some(cond) = node.child_by_field_name("condition") {
+        if let Some(cond) = ctx.field(node, ctx.ids.f_condition) {
             let ct = ctx.text(cond).trim();
             if ct == "TYPE_CHECKING" || ct.ends_with(".TYPE_CHECKING") {
                 ctx.in_type_checking_depth += 1;
@@ -1850,50 +2027,50 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         }
         if matches!(ctx.language, Language::TypeScript | Language::Tsx) {
             // Record runtime value identifiers (outside imports, re-exports, and type-only AST subtrees)
-            if ctx.in_ts_type_depth == 0
-                && matches!(kind, "identifier" | "shorthand_property_identifier")
-            {
+            if (kf & KF_TS_IDENT) != 0 && ctx.in_ts_type_depth == 0 {
                 let id_txt = ctx.text(node).trim();
                 if is_ident(id_txt) {
-                    ctx.ts_value_idents.insert(id_txt.to_string());
+                    ctx.ts_value_idents.insert(id_txt);
                 }
             }
             // Under `emitDecoratorMetadata`, constructor/member parameter types on a decorated class
             // remain runtime imports; record `type_identifier`s inside decorated classes.
-            if ctx.ts_decorated_class_depth > 0 && kind == "type_identifier" {
+            if (kf & KF_TS_TYPE_IDENT) != 0 && ctx.ts_decorated_class_depth > 0 {
                 let id_txt = ctx.text(node).trim();
                 if is_ident(id_txt) {
-                    ctx.ts_decorated_param_types.insert(id_txt.to_string());
+                    ctx.ts_decorated_param_types.insert(id_txt);
                 }
             }
-            let is_type_only_subtree = matches!(
-                kind,
-                "import_statement"
-                    | "type_annotation"
-                    | "type_arguments"
-                    | "type_parameters"
-                    | "implements_clause"
-                    | "extends_type_clause"
-                    | "interface_declaration"
-                    | "type_alias_declaration"
-                    | "ambient_declaration"
-            ) || (kind == "export_statement"
-                && (node.child_by_field_name("source").is_some()
-                    || ctx.text(node).trim_start().starts_with("export type ")));
+            let is_type_only_subtree = (kf & KF_CONTEXT) != 0
+                && (matches!(
+                    kind,
+                    "import_statement"
+                        | "type_annotation"
+                        | "type_arguments"
+                        | "type_parameters"
+                        | "implements_clause"
+                        | "extends_type_clause"
+                        | "interface_declaration"
+                        | "type_alias_declaration"
+                        | "ambient_declaration"
+                ) || (kind == "export_statement"
+                    && (ctx.field(node, ctx.ids.f_source).is_some()
+                        || ctx.text(node).trim_start().starts_with("export type "))));
             if is_type_only_subtree {
                 ctx.in_ts_type_depth += 1;
                 entered_ts_type = true;
             }
             if matches!(kind, "class_declaration" | "abstract_class_declaration") {
+                let k_deco = ctx.ids.k_decorator;
                 let has_deco = |n: Node| {
                     let mut c = n.walk();
-                    let found = n.children(&mut c).any(|ch| ch.kind() == "decorator");
+                    let found = n.children(&mut c).any(|ch| ch.kind_id() == k_deco);
                     found
                 };
                 let class_has_deco = has_deco(node)
                     || ctx
                         .parent_of(node)
-                        .filter(|p| p.kind() == "export_statement")
+                        .filter(|p| p.kind_id() == ctx.ids.k_export_statement)
                         .map(has_deco)
                         .unwrap_or(false);
                 if class_has_deco {
@@ -1903,13 +2080,28 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             }
         }
     }
+    }
 
     // 6. Capture symbols and manage lexical scopes
     let mut pushed_scope = false;
     let mut pushed_fn = false;
     let mut nested_span_idx: Option<usize> = None;
 
-    if let Some((sym, enters_scope, is_callable)) = extract_symbol(node, kind, ctx) {
+    if (kf & KF_SYMBOL) != 0 {
+    let skip_extract_sym = (kind == "call_expression"
+        && matches!(
+            ctx.language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript
+        ))
+        || (kind == "impl_item" && ctx.language == Language::Rust)
+        || (kind == "assignment"
+            && ctx.language == Language::Python
+            && (!ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty()));
+    if let Some((sym, enters_scope, is_callable)) = if skip_extract_sym {
+        None
+    } else {
+        extract_symbol(node, kind, ctx)
+    } {
         let qname = sym.qualified_name.clone();
         let name = sym.name.clone();
         let is_nested_sym = sym.signature.starts_with("@nested ");
@@ -1963,7 +2155,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             }
         }
     } else if ctx.language == Language::Rust && kind == "impl_item" {
-        if let Some(ty) = node.child_by_field_name("type") {
+        if let Some(ty) = ctx.field(node, ctx.ids.f_type) {
             let ty_name = clean_type_name(ctx.text(ty));
             if !ty_name.is_empty() {
                 ctx.scope_stack.push(ty_name);
@@ -1981,12 +2173,16 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         // Push object-literal namespace (`const api = { ... }`, `versionConstraint = { storage() { ... } }`,
         // `nested: { ... }`) so methods inside object literals carry their full path instead of clashing
         // with owning class methods!
-        let name_field = if kind == "pair" { "key" } else { "name" };
+        let name_fid = if kind == "pair" {
+            ctx.ids.f_key
+        } else {
+            ctx.ids.f_name
+        };
         if let (Some(name_node), Some(val_node)) = (
-            node.child_by_field_name(name_field),
-            node.child_by_field_name("value"),
+            ctx.field(node, name_fid),
+            ctx.field(node, ctx.ids.f_value),
         ) {
-            if val_node.kind() == "object" {
+            if val_node.kind_id() == ctx.ids.k_object {
                 let obj_name = ctx.text(name_node).trim();
                 if is_ident(obj_name) {
                     ctx.scope_stack.push(obj_name.to_string());
@@ -2027,6 +2223,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             }
         }
     }
+    }
 
         if pushed_fn
             || pushed_scope
@@ -2049,14 +2246,15 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             });
         }
 
-        let child_count = node.child_count();
-        for i in (0..child_count).rev() {
-            if let Some(ch) = node.child(i) {
-                if ch.is_named() || ch.child_count() > 0 {
-                    stack.push(WalkEvent::Enter(ch, depth + 1, i));
-                }
-            }
-        }
+        let sib_end = push_children_cursor(
+            node,
+            depth,
+            record_siblings,
+            &mut cursor,
+            &mut stack,
+            &mut ctx.sibling_arena,
+        );
+        ctx.ancestors[anc_idx].3 = sib_end;
     }
 }
 
@@ -2085,7 +2283,7 @@ fn extract_symbol<'a, 't>(
             };
             match kind {
                 "function_item" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     let sym_kind = if ctx.scope_stack.is_empty() {
                         SymbolKind::Function
                     } else {
@@ -2098,7 +2296,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "struct_item" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     Some((
                         make_sym(name, SymbolKind::Struct, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         true,
@@ -2106,7 +2304,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "enum_item" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     Some((
                         make_sym(name, SymbolKind::Enum, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         true,
@@ -2114,7 +2312,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "trait_item" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     Some((
                         make_sym(name, SymbolKind::Trait, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         true,
@@ -2122,7 +2320,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "type_item" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     Some((
                         make_sym(name, SymbolKind::TypeAlias, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         false,
@@ -2133,7 +2331,7 @@ fn extract_symbol<'a, 't>(
                     if !ctx.active_fn_stack.is_empty() {
                         return None;
                     }
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     Some((
                         make_sym(name, SymbolKind::Constant, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         false,
@@ -2141,7 +2339,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "macro_definition" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     let macro_exported = has_rust_macro_export_attr(node, ctx);
                     Some((
                         make_sym(name, SymbolKind::Function, start_line, end_line, macro_exported, Vec::new(), node, ctx),
@@ -2156,11 +2354,11 @@ fn extract_symbol<'a, 't>(
             let check_parent_is_export = || {
                 ctx.parent_of(node)
                     .map(|p| {
-                        p.kind() == "export_statement"
-                            || (p.kind() == "ambient_declaration"
+                        ctx.kind_of(p) == "export_statement"
+                            || (ctx.kind_of(p) == "ambient_declaration"
                                 && ctx
                                     .parent_of(p)
-                                    .map(|gp| gp.kind() == "export_statement")
+                                    .map(|gp| ctx.kind_of(gp) == "export_statement")
                                     .unwrap_or(false))
                     })
                     .unwrap_or(false)
@@ -2169,7 +2367,7 @@ fn extract_symbol<'a, 't>(
                 let is_ambient = ctx.in_ambient_depth > 0
                     || ctx
                         .parent_of(node)
-                        .map(|p| p.kind() == "ambient_declaration")
+                        .map(|p| ctx.kind_of(p) == "ambient_declaration")
                         .unwrap_or(false);
                 if is_ambient && !sym.signature.starts_with("declare ") {
                     sym.signature = format!("declare {}", sym.signature);
@@ -2194,7 +2392,7 @@ fn extract_symbol<'a, 't>(
                         sym.signature = format!("@nested {}", sym.signature);
                         return Some((sym, false, true));
                     }
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     let parent_is_export = check_parent_is_export();
                     let anchor = if parent_is_export {
                         ctx.parent_of(node).unwrap_or(node)
@@ -2224,14 +2422,14 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "method_definition" => {
-                    let name_node = node.child_by_field_name("name")?;
+                    let name_node = node.child_by_field_id(ctx.ids.f_name)?;
                     let name = ctx.text(name_node).trim();
                     if name.is_empty() {
                         return None;
                     }
                     let parent_opt = ctx.parent_of(node);
                     let eff_start = if parent_opt
-                        .map(|p| p.kind() == "class_body")
+                        .map(|p| ctx.kind_of(p) == "class_body")
                         .unwrap_or(false)
                     {
                         ts_overload_group_start_line(
@@ -2258,7 +2456,7 @@ fn extract_symbol<'a, 't>(
                     // A shorthand method inside a nested object literal within a function/method body
                     // (e.g. `FastifyAdapter::versionConstraint::storage` returning `{ get() {} }`)
                     // must carry its enclosing callable/object path instead of clashing with `FastifyAdapter::get`!
-                    if parent_opt.map(|p| p.kind() == "object").unwrap_or(false)
+                    if parent_opt.map(|p| ctx.kind_of(p) == "object").unwrap_or(false)
                         && !ctx.active_fn_stack.is_empty()
                     {
                         let mut parts: Vec<String> = Vec::new();
@@ -2266,13 +2464,13 @@ fn extract_symbol<'a, 't>(
                             parts.push(enclosing_fn.clone());
                         }
                         if let Some(obj_parent) = parent_opt.and_then(|o| ctx.parent_of(o)) {
-                            let obj_label = match obj_parent.kind() {
+                            let obj_label = match ctx.kind_of(obj_parent) {
                                 "variable_declarator" | "public_field_definition"
                                 | "field_definition" => obj_parent
-                                    .child_by_field_name("name")
+                                    .child_by_field_id(ctx.ids.f_name)
                                     .map(|n| ctx.text(n).trim()),
                                 "pair" => obj_parent
-                                    .child_by_field_name("key")
+                                    .child_by_field_id(ctx.ids.f_key)
                                     .map(|n| ctx.text(n).trim()),
                                 _ => None,
                             };
@@ -2289,7 +2487,7 @@ fn extract_symbol<'a, 't>(
                     Some((finalize_ts(sym), false, true))
                 }
                 "abstract_method_signature" | "method_signature" => {
-                    let name_node = node.child_by_field_name("name")?;
+                    let name_node = node.child_by_field_id(ctx.ids.f_name)?;
                     let name = ctx.text(name_node).trim();
                     if name.is_empty() {
                         return None;
@@ -2301,20 +2499,19 @@ fn extract_symbol<'a, 't>(
                         if ctx.scope_stack.is_empty() {
                             return None;
                         }
-                        match parent.kind() {
+                        match ctx.kind_of(parent) {
                             "interface_body" => {}
                             "class_body" => {
                                 let has_impl_body = {
                                     let mut map = ctx.ts_class_body_methods.borrow_mut();
                                     let methods = map.entry(parent.id()).or_insert_with(|| {
-                                        let mut set = std::collections::HashSet::new();
-                                        let cc = parent.child_count();
-                                        for i in 0..cc {
-                                            if let Some(sib) = parent.child(i) {
-                                                if sib.kind() == "method_definition" {
-                                                    if let Some(n) = sib.child_by_field_name("name") {
-                                                        set.insert(ctx.text(n).trim().to_string());
-                                                    }
+                                        let mut set = FastSet::default();
+                                        let mut c = parent.walk();
+                                        let k_md = ctx.ids.k_method_definition;
+                                        for sib in parent.children(&mut c) {
+                                            if sib.kind_id() == k_md {
+                                                if let Some(n) = ctx.field(sib, ctx.ids.f_name) {
+                                                    set.insert(ctx.text(n).trim().to_string());
                                                 }
                                             }
                                         }
@@ -2347,11 +2544,11 @@ fn extract_symbol<'a, 't>(
                 }
                 "public_field_definition" | "field_definition" => {
                     // Index arrow/function class properties (`handle = (n) => ...`, `static buildHelpMessage = (...) => ...`)
-                    let val = node.child_by_field_name("value")?;
-                    if !matches!(val.kind(), "arrow_function" | "function_expression") {
+                    let val = node.child_by_field_id(ctx.ids.f_value)?;
+                    if !matches!(ctx.kind_of(val), "arrow_function" | "function_expression") {
                         return None;
                     }
-                    let name_node = node.child_by_field_name("name")?;
+                    let name_node = node.child_by_field_id(ctx.ids.f_name)?;
                     let name = ctx.text(name_node).trim();
                     if !is_ident(name.trim_start_matches('#')) {
                         return None;
@@ -2373,7 +2570,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "class_declaration" | "abstract_class_declaration" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     let supertypes = extract_js_supertypes(node, ctx);
                     Some((
                         finalize_ts(make_sym(
@@ -2391,7 +2588,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "interface_declaration" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     let supertypes = extract_js_supertypes(node, ctx);
                     Some((
                         finalize_ts(make_sym(
@@ -2409,7 +2606,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "type_alias_declaration" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     Some((
                         finalize_ts(make_sym(
                             name,
@@ -2426,7 +2623,7 @@ fn extract_symbol<'a, 't>(
                     ))
                 }
                 "enum_declaration" => {
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     Some((
                         finalize_ts(make_sym(
                             name,
@@ -2446,7 +2643,7 @@ fn extract_symbol<'a, 't>(
                     // Capture nested functions inside TS/TSX/JS functions/components (`@nested `)
                     if !ctx.active_fn_stack.is_empty() {
                         let (name, qname) = if ts_test_factory_local_fn(node, ctx) {
-                            let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                            let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                             (name, format!("{}::{}", ctx.active_fn_stack.last()?, name))
                         } else {
                             ts_nested_fn_info(node, ctx)?
@@ -2469,8 +2666,8 @@ fn extract_symbol<'a, 't>(
                     // Capture top-level arrow functions (`export const foo = (...) => ...`),
                     // `memo`/`forwardRef`/`observer`-wrapped components (R4b),
                     // and exported constants (`export const STATIC_CONTEXT = ...`)
-                    let val = node.child_by_field_name("value")?;
-                    let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                    let val = node.child_by_field_id(ctx.ids.f_value)?;
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                     if !is_ident(name) {
                         return None;
                     }
@@ -2478,15 +2675,15 @@ fn extract_symbol<'a, 't>(
                         .parent_of(node)
                         .and_then(|p| ctx.parent_of(p))
                         .map(|gp| {
-                            gp.kind() == "export_statement"
-                                || (gp.kind() == "ambient_declaration"
+                            ctx.kind_of(gp) == "export_statement"
+                                || (ctx.kind_of(gp) == "ambient_declaration"
                                     && ctx
                                         .parent_of(gp)
-                                        .map(|ggp| ggp.kind() == "export_statement")
+                                        .map(|ggp| ctx.kind_of(ggp) == "export_statement")
                                         .unwrap_or(false))
                         })
                         .unwrap_or(false);
-                    if matches!(val.kind(), "arrow_function" | "function_expression") {
+                    if matches!(ctx.kind_of(val), "arrow_function" | "function_expression") {
                         return Some((
                             finalize_ts(make_sym(
                                 name,
@@ -2519,7 +2716,7 @@ fn extract_symbol<'a, 't>(
                         ));
                     }
                     if exported {
-                        let enters_obj = val.kind() == "object";
+                        let enters_obj = ctx.kind_of(val) == "object";
                         return Some((
                             finalize_ts(make_sym(
                                 name,
@@ -2542,9 +2739,9 @@ fn extract_symbol<'a, 't>(
                     if ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty() {
                         return None;
                     }
-                    let val = node.child_by_field_name("value")?;
-                    if matches!(val.kind(), "arrow_function" | "function_expression") {
-                        let key = node.child_by_field_name("key").map(|n| ctx.text(n))?.trim();
+                    let val = node.child_by_field_id(ctx.ids.f_value)?;
+                    if matches!(ctx.kind_of(val), "arrow_function" | "function_expression") {
+                        let key = node.child_by_field_id(ctx.ids.f_key).map(|n| ctx.text(n))?.trim();
                         if is_ident(key) {
                             return Some((
                                 make_sym(
@@ -2570,15 +2767,15 @@ fn extract_symbol<'a, 't>(
                     if !ctx.active_fn_stack.is_empty() || !ctx.scope_stack.is_empty() {
                         return None;
                     }
-                    let left = node.child_by_field_name("left")?;
-                    let right = node.child_by_field_name("right")?;
-                    if left.kind() != "member_expression"
-                        || !matches!(right.kind(), "arrow_function" | "function_expression")
+                    let left = node.child_by_field_id(ctx.ids.f_left)?;
+                    let right = node.child_by_field_id(ctx.ids.f_right)?;
+                    if ctx.kind_of(left) != "member_expression"
+                        || !matches!(ctx.kind_of(right), "arrow_function" | "function_expression")
                     {
                         return None;
                     }
-                    let obj = left.child_by_field_name("object").map(|n| ctx.text(n).trim())?;
-                    let prop = left.child_by_field_name("property").map(|n| ctx.text(n).trim())?;
+                    let obj = left.child_by_field_id(ctx.ids.f_object).map(|n| ctx.text(n).trim())?;
+                    let prop = left.child_by_field_id(ctx.ids.f_property).map(|n| ctx.text(n).trim())?;
                     if !is_ident(obj) || !is_ident(prop) {
                         return None;
                     }
@@ -2601,14 +2798,14 @@ fn extract_symbol<'a, 't>(
         Language::Python => match kind {
             "function_definition" => {
                 let is_type_checking_stub = ctx.in_type_checking_depth > 0;
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 // Distinguish a true nested function inside another function/method
                 // (`class A: def m: def inner:`) from a method of a class nested inside a function
                 // (`def test_x(): class Model(BaseModel): def foo(self):`).
                 let mut enclosing_def_kind = "";
                 let mut cur_p = ctx.parent_of(node);
                 while let Some(p) = cur_p {
-                    let pk = p.kind();
+                    let pk = ctx.kind_of(p);
                     if pk == "class_definition" || pk == "function_definition" {
                         enclosing_def_kind = pk;
                         break;
@@ -2630,7 +2827,7 @@ fn extract_symbol<'a, 't>(
                 // (`client.is_closed`, `response.text`) resolve as property references!
                 let dec_parent = ctx
                     .parent_of(node)
-                    .filter(|p| p.kind() == "decorated_definition");
+                    .filter(|p| ctx.kind_of(p) == "decorated_definition");
                 // Skip `@overload` / `@typing.overload` type-stub declarations in `.py` files so
                 // they never duplicate the real implementation symbol and make calls ambiguous.
                 let is_py_overload = dec_parent
@@ -2791,9 +2988,9 @@ fn extract_symbol<'a, 't>(
                 Some((sym, false, true))
             }
             "class_definition" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let mut supertypes = Vec::new();
-                if let Some(sup) = node.child_by_field_name("superclasses") {
+                if let Some(sup) = node.child_by_field_id(ctx.ids.f_superclasses) {
                     for part in ctx.text(sup).trim_matches(|c| c == '(' || c == ')').split(',') {
                         let trimmed = part.split('=').next().unwrap_or("").trim();
                         if part.contains('=') {
@@ -2816,7 +3013,7 @@ fn extract_symbol<'a, 't>(
                 let is_nested_cls = !ctx.active_fn_stack.is_empty();
                 let eff_start = ctx
                     .parent_of(node)
-                    .filter(|p| p.kind() == "decorated_definition")
+                    .filter(|p| ctx.kind_of(p) == "decorated_definition")
                     .map(|p| p.start_position().row + 1)
                     .unwrap_or(start_line);
                 let mut sym = make_sym(
@@ -2842,8 +3039,8 @@ fn extract_symbol<'a, 't>(
                 if !ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty() {
                     return None;
                 }
-                let lhs = node.child_by_field_name("left")?;
-                if lhs.kind() != "identifier" {
+                let lhs = node.child_by_field_id(ctx.ids.f_left)?;
+                if ctx.kind_of(lhs) != "identifier" {
                     return None;
                 }
                 let name = ctx.text(lhs).trim();
@@ -2856,7 +3053,7 @@ fn extract_symbol<'a, 't>(
                         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
                     && name.chars().any(|c| c.is_ascii_uppercase());
                 let is_singleton_ctor = node
-                    .child_by_field_name("right")
+                    .child_by_field_id(ctx.ids.f_right)
                     .and_then(|rhs| extract_py_ctor_type(rhs, ctx))
                     .is_some();
                 if is_all_caps || is_singleton_ctor {
@@ -2881,7 +3078,7 @@ fn extract_symbol<'a, 't>(
         },
         Language::Go => match kind {
             "function_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
                 Some((
                     make_sym(name, SymbolKind::Function, start_line, end_line, exported, Vec::new(), node, ctx),
@@ -2890,7 +3087,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "method_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
                 let mut sym = make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx);
                 if let Some((_, recv_ty)) = extract_go_receiver(node, ctx) {
@@ -2899,18 +3096,18 @@ fn extract_symbol<'a, 't>(
                 Some((sym, false, true))
             }
             "type_spec" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
-                let ty_node = node.child_by_field_name("type");
+                let ty_node = node.child_by_field_id(ctx.ids.f_type);
                 let ty_kind = ty_node
-                    .map(|t| match t.kind() {
+                    .map(|t| match ctx.kind_of(t) {
                         "struct_type" => SymbolKind::Struct,
                         "interface_type" => SymbolKind::Interface,
                         _ => SymbolKind::TypeAlias,
                     })
                     .unwrap_or(SymbolKind::TypeAlias);
                 let supertypes = if let Some(tn) = ty_node {
-                    if tn.kind() == "struct_type" {
+                    if ctx.kind_of(tn) == "struct_type" {
                         extract_go_embedded_types(tn, ctx)
                     } else {
                         Vec::new()
@@ -2926,7 +3123,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "const_spec" | "var_spec" if ctx.active_fn_stack.is_empty() && ctx.scope_stack.is_empty() => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 if !is_ident(name) || name == "_" {
                     return None;
                 }
@@ -2941,7 +3138,7 @@ fn extract_symbol<'a, 't>(
         },
         Language::CSharp | Language::Java => match kind {
             "class_declaration" | "record_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = ctx.text(node).trim_start().contains("public");
                 Some((
                     make_sym(name, SymbolKind::Class, start_line, end_line, exported, Vec::new(), node, ctx),
@@ -2950,7 +3147,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "struct_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = ctx.text(node).trim_start().contains("public");
                 Some((
                     make_sym(name, SymbolKind::Struct, start_line, end_line, exported, Vec::new(), node, ctx),
@@ -2959,7 +3156,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "interface_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = ctx.text(node).trim_start().contains("public");
                 Some((
                     make_sym(name, SymbolKind::Interface, start_line, end_line, exported, Vec::new(), node, ctx),
@@ -2968,7 +3165,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "enum_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = ctx.text(node).trim_start().contains("public");
                 Some((
                     make_sym(name, SymbolKind::Enum, start_line, end_line, exported, Vec::new(), node, ctx),
@@ -2977,7 +3174,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "method_declaration" | "constructor_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n))?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = ctx.text(node).trim_start().contains("public");
                 Some((
                     make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
@@ -2989,7 +3186,7 @@ fn extract_symbol<'a, 't>(
         },
         Language::C | Language::Cpp => match kind {
             "function_definition" => {
-                let decl = node.child_by_field_name("declarator")?;
+                let decl = node.child_by_field_id(ctx.ids.f_declarator)?;
                 let raw_name = extract_c_declarator_name(decl, ctx)?;
                 let trimmed = ctx.text(node).trim_start();
                 let exported = !trimmed.starts_with("static ");
@@ -3020,8 +3217,8 @@ fn extract_symbol<'a, 't>(
             }
             "struct_specifier" | "class_specifier" => {
                 // Only emit definitions with a body (`field_declaration_list`), not forward decls or type refs
-                node.child_by_field_name("body")?;
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                node.child_by_field_id(ctx.ids.f_body)?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 if name.is_empty() {
                     return None;
                 }
@@ -3037,8 +3234,8 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "enum_specifier" => {
-                node.child_by_field_name("body")?;
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                node.child_by_field_id(ctx.ids.f_body)?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 if name.is_empty() {
                     return None;
                 }
@@ -3049,7 +3246,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "namespace_definition" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 if name.is_empty() {
                     return None;
                 }
@@ -3063,9 +3260,9 @@ fn extract_symbol<'a, 't>(
         },
         Language::Ruby => match kind {
             "class" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 let mut supers = Vec::new();
-                if let Some(sc) = node.child_by_field_name("superclass") {
+                if let Some(sc) = node.child_by_field_id(ctx.ids.f_superclass) {
                     let s = ctx.text(sc).trim().trim_start_matches('<').trim();
                     if !s.is_empty() {
                         supers.push(s.to_string());
@@ -3078,7 +3275,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "module" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 Some((
                     make_sym(name, SymbolKind::Module, start_line, end_line, true, Vec::new(), node, ctx),
                     true,
@@ -3086,7 +3283,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "method" | "singleton_method" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 let sym_kind = if ctx.scope_stack.is_empty() {
                     SymbolKind::Function
                 } else {
@@ -3102,7 +3299,7 @@ fn extract_symbol<'a, 't>(
         },
         Language::Php => match kind {
             "class_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 Some((
                     make_sym(name, SymbolKind::Class, start_line, end_line, true, Vec::new(), node, ctx),
                     true,
@@ -3110,7 +3307,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "interface_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 Some((
                     make_sym(name, SymbolKind::Interface, start_line, end_line, true, Vec::new(), node, ctx),
                     true,
@@ -3118,7 +3315,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "trait_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 Some((
                     make_sym(name, SymbolKind::Trait, start_line, end_line, true, Vec::new(), node, ctx),
                     true,
@@ -3126,7 +3323,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "enum_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 Some((
                     make_sym(name, SymbolKind::Enum, start_line, end_line, true, Vec::new(), node, ctx),
                     true,
@@ -3134,7 +3331,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "function_definition" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 Some((
                     make_sym(name, SymbolKind::Function, start_line, end_line, true, Vec::new(), node, ctx),
                     false,
@@ -3142,7 +3339,7 @@ fn extract_symbol<'a, 't>(
                 ))
             }
             "method_declaration" => {
-                let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
                 let txt = ctx.text(node).trim_start();
                 let exported = !txt.starts_with("private") && !txt.starts_with("protected");
                 Some((
@@ -3164,13 +3361,13 @@ fn extract_symbol<'a, 't>(
 /// Recursively unwrap C/C++ declarators (`pointer_declarator`, `reference_declarator`,
 /// `function_declarator`, `parenthesized_declarator`) to extract the function/method name.
 fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
-    match node.kind() {
+    match ctx.kind_of(node) {
         "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name" => {
             let s = ctx.text(node).trim().to_string();
             (!s.is_empty()).then_some(s)
         }
         _ => {
-            if let Some(inner) = node.child_by_field_name("declarator") {
+            if let Some(inner) = node.child_by_field_id(ctx.ids.f_declarator) {
                 if let Some(n) = extract_c_declarator_name(inner, ctx) {
                     return Some(n);
                 }
@@ -3178,7 +3375,7 @@ fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
             let mut cursor = node.walk();
             for ch in node.children(&mut cursor) {
                 if matches!(
-                    ch.kind(),
+                    ctx.kind_of(ch),
                     "identifier"
                         | "field_identifier"
                         | "qualified_identifier"
@@ -3196,19 +3393,66 @@ fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
     }
 }
 
+#[inline]
+fn attr_text_is_cfg_test(raw: &str) -> bool {
+    let check = |txt: &str| {
+        txt.contains("cfg(test)")
+            || (txt.contains("cfg(")
+                && (txt.contains("(test,") || txt.contains(",test)") || txt.contains(",test,")))
+    };
+    if raw.contains(' ') {
+        let compact = raw.replace(' ', "");
+        check(&compact)
+    } else {
+        check(raw)
+    }
+}
+
+#[inline]
+fn attr_text_is_test(raw: &str) -> bool {
+    let check = |txt: &str| {
+        txt == "#[test]"
+            || txt.contains("::test]")
+            || txt.contains("rstest")
+            || txt.contains("cfg(test)")
+            || (txt.contains("cfg(")
+                && (txt.contains("(test,") || txt.contains(",test)") || txt.contains(",test,")))
+    };
+    if raw.contains(' ') {
+        let compact = raw.replace(' ', "");
+        check(&compact)
+    } else {
+        check(raw)
+    }
+}
+
 fn has_rust_cfg_test_attr<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> bool {
+    let k_attr = ctx.ids.k_attribute_item;
+    let k_lc = ctx.ids.k_line_comment;
+    let k_bc = ctx.ids.k_block_comment;
+    if let Some(prevs) = ctx.prev_siblings(node) {
+        for &sib in prevs.iter().rev() {
+            let sk = sib.kind_id();
+            if sk == k_attr {
+                if attr_text_is_cfg_test(ctx.text(sib)) {
+                    return true;
+                }
+            } else if sk != k_lc && sk != k_bc {
+                break;
+            }
+        }
+        return false;
+    }
     let mut prev = ctx.prev_sibling_of(node);
     while let Some(sib) = prev {
-        if sib.kind() == "attribute_item" {
-            let txt = ctx.text(sib).replace(' ', "");
-            if txt.contains("cfg(test)")
-                || (txt.contains("cfg(") && (txt.contains("(test,") || txt.contains(",test)") || txt.contains(",test,")))
-            {
+        let sk = sib.kind_id();
+        if sk == k_attr {
+            if attr_text_is_cfg_test(ctx.text(sib)) {
                 return true;
             }
-            prev = ctx.prev_sibling_of(sib);
-        } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
-            prev = ctx.prev_sibling_of(sib);
+            prev = sib.prev_sibling();
+        } else if sk == k_lc || sk == k_bc {
+            prev = sib.prev_sibling();
         } else {
             break;
         }
@@ -3220,21 +3464,32 @@ fn has_rust_test_attr<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> bool 
     if ctx.language != Language::Rust {
         return false;
     }
+    let k_attr = ctx.ids.k_attribute_item;
+    let k_lc = ctx.ids.k_line_comment;
+    let k_bc = ctx.ids.k_block_comment;
+    if let Some(prevs) = ctx.prev_siblings(node) {
+        for &sib in prevs.iter().rev() {
+            let sk = sib.kind_id();
+            if sk == k_attr {
+                if attr_text_is_test(ctx.text(sib)) {
+                    return true;
+                }
+            } else if sk != k_lc && sk != k_bc {
+                break;
+            }
+        }
+        return false;
+    }
     let mut prev = ctx.prev_sibling_of(node);
     while let Some(sib) = prev {
-        if sib.kind() == "attribute_item" {
-            let txt = ctx.text(sib).replace(' ', "");
-            if txt == "#[test]"
-                || txt.contains("::test]")
-                || txt.contains("rstest")
-                || txt.contains("cfg(test)")
-                || (txt.contains("cfg(") && (txt.contains("(test,") || txt.contains(",test)") || txt.contains(",test,")))
-            {
+        let sk = sib.kind_id();
+        if sk == k_attr {
+            if attr_text_is_test(ctx.text(sib)) {
                 return true;
             }
-            prev = ctx.prev_sibling_of(sib);
-        } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
-            prev = ctx.prev_sibling_of(sib);
+            prev = sib.prev_sibling();
+        } else if sk == k_lc || sk == k_bc {
+            prev = sib.prev_sibling();
         } else {
             break;
         }
@@ -3267,12 +3522,7 @@ fn extract_body_snippet(
     } else {
         4500
     };
-    let collapsed: String = raw
-        .split_whitespace()
-        .take(900)
-        .collect::<Vec<_>>()
-        .join(" ");
-    truncate_str(&collapsed, max_chars)
+    collapse_and_truncate(raw, 900, max_chars)
 }
 
 fn make_sym<'a, 't>(
@@ -3336,40 +3586,59 @@ fn ts_overload_group_start_line<'a, 't>(
     ctx: &ExtractCtx<'a, 't>,
 ) -> usize {
     let mut start = impl_start_line;
-    let mut prev = ctx.prev_named_sibling_of(anchor);
-    while let Some(sib) = prev {
-        let sk = sib.kind();
-        if sk == "comment" {
-            prev = ctx.prev_named_sibling_of(sib);
-            continue;
+    let k_comment = ctx.ids.k_comment;
+    let k_export = ctx.ids.k_export_statement;
+    let k_fn_sig = ctx.ids.k_function_signature;
+    let check_sib = |sib: Node<'t>, start: &mut usize| -> bool {
+        if sib.kind_id() == k_comment {
+            return true;
         }
+        let sk = ctx.kind_of(sib);
         let sig_node = if sk == sig_kind {
             Some(sib)
-        } else if sk == "export_statement" && sig_kind == "function_signature" {
-            sib.child_by_field_name("declaration")
-                .filter(|d| d.kind() == "function_signature")
+        } else if sib.kind_id() == k_export && sig_kind == "function_signature" {
+            ctx.field(sib, ctx.ids.f_declaration)
+                .filter(|d| d.kind_id() == k_fn_sig)
                 .or_else(|| {
                     let mut c = sib.walk();
                     let found = sib
                         .named_children(&mut c)
-                        .find(|ch| ch.kind() == "function_signature");
+                        .find(|ch| ch.kind_id() == k_fn_sig);
                     found
                 })
         } else {
             None
         };
         if let Some(sn) = sig_node {
-            let sig_name = sn
-                .child_by_field_name("name")
+            let sig_name = ctx
+                .field(sn, ctx.ids.f_name)
                 .map(|n| ctx.text(n).trim())
                 .unwrap_or("");
             if sig_name == name {
-                start = start.min(sib.start_position().row + 1);
-                prev = ctx.prev_named_sibling_of(sib);
-                continue;
+                *start = (*start).min(sib.start_position().row + 1);
+                return true;
             }
         }
-        break;
+        false
+    };
+    if let Some(prevs) = ctx.prev_siblings(anchor) {
+        for &sib in prevs.iter().rev() {
+            if !sib.is_named() {
+                continue;
+            }
+            if !check_sib(sib, &mut start) {
+                break;
+            }
+        }
+        return start;
+    }
+    let mut prev = ctx.prev_named_sibling_of(anchor);
+    while let Some(sib) = prev {
+        if check_sib(sib, &mut start) {
+            prev = sib.prev_named_sibling();
+        } else {
+            break;
+        }
     }
     start
 }
@@ -3383,7 +3652,7 @@ fn collect_ts_returned_idents(
     if depth >= 6 {
         return;
     }
-    match node.kind() {
+    match ctx.kind_of(node) {
         "identifier" | "shorthand_property_identifier" => {
             let name = ctx.text(node).trim();
             if is_ident(name) {
@@ -3406,43 +3675,43 @@ fn collect_ts_returned_idents(
             }
         }
         "pair" => {
-            if let Some(val) = node.child_by_field_name("value") {
+            if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
                 collect_ts_returned_idents(val, ctx, depth + 1, out);
             }
         }
         "ternary_expression" => {
-            if let Some(cons) = node.child_by_field_name("consequence") {
+            if let Some(cons) = node.child_by_field_id(ctx.ids.f_consequence) {
                 collect_ts_returned_idents(cons, ctx, depth + 1, out);
             }
-            if let Some(alt) = node.child_by_field_name("alternative") {
+            if let Some(alt) = node.child_by_field_id(ctx.ids.f_alternative) {
                 collect_ts_returned_idents(alt, ctx, depth + 1, out);
             }
         }
         "binary_expression" => {
-            if let Some(l) = node.child_by_field_name("left") {
+            if let Some(l) = node.child_by_field_id(ctx.ids.f_left) {
                 collect_ts_returned_idents(l, ctx, depth + 1, out);
             }
-            if let Some(r) = node.child_by_field_name("right") {
+            if let Some(r) = node.child_by_field_id(ctx.ids.f_right) {
                 collect_ts_returned_idents(r, ctx, depth + 1, out);
             }
         }
         "call_expression" => {
-            let Some(callee) = node.child_by_field_name("function") else {
+            let Some(callee) = node.child_by_field_id(ctx.ids.f_function) else {
                 return;
             };
             let callee_txt = ctx.text(callee).trim();
-            let Some(args) = node.child_by_field_name("arguments") else {
+            let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) else {
                 return;
             };
             if matches!(callee_txt, "useMemo" | "React.useMemo") {
                 if let Some(first_arg) = args.named_child(0) {
                     let cb = ts_unwrap_parens(first_arg);
-                    if matches!(cb.kind(), "arrow_function" | "function_expression") {
-                        if let Some(body) = cb.child_by_field_name("body") {
-                            if body.kind() == "statement_block" {
+                    if matches!(ctx.kind_of(cb), "arrow_function" | "function_expression") {
+                        if let Some(body) = cb.child_by_field_id(ctx.ids.f_body) {
+                            if ctx.kind_of(body) == "statement_block" {
                                 let mut bc = body.walk();
                                 for stmt in body.named_children(&mut bc) {
-                                    if stmt.kind() == "return_statement" {
+                                    if ctx.kind_of(stmt) == "return_statement" {
                                         let mut rc = stmt.walk();
                                         for rch in stmt.named_children(&mut rc) {
                                             collect_ts_returned_idents(rch, ctx, depth + 1, out);
@@ -3490,49 +3759,49 @@ fn ts_test_factory_local_fn(node: Node, ctx: &ExtractCtx) -> bool {
     {
         return false;
     }
-    if !node.child_by_field_name("name").is_some_and(|n| n.kind() == "identifier") {
+    if !node.child_by_field_id(ctx.ids.f_name).is_some_and(|n| ctx.kind_of(n) == "identifier") {
         return false;
     }
     let is_fn_value = node
-        .child_by_field_name("value")
+        .child_by_field_id(ctx.ids.f_value)
         .is_some_and(|v| matches!(ts_unwrap_parens(v).kind(), "arrow_function" | "function_expression"));
     if !is_fn_value {
         return false;
     }
-    let Some(decl) = node.parent().filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration")) else {
+    let Some(decl) = node.parent().filter(|d| matches!(ctx.kind_of(d), "lexical_declaration" | "variable_declaration")) else {
         return false;
     };
-    let Some(block) = decl.parent().filter(|b| b.kind() == "statement_block") else {
+    let Some(block) = decl.parent().filter(|b| ctx.kind_of(b) == "statement_block") else {
         return false;
     };
     let Some(func) = block.parent() else {
         return false;
     };
-    let owner_stmt = match func.kind() {
+    let owner_stmt = match ctx.kind_of(func) {
         "function_declaration" => Some(func),
         "arrow_function" | "function_expression" => func
             .parent()
-            .filter(|d| d.kind() == "variable_declarator")
+            .filter(|d| ctx.kind_of(d) == "variable_declarator")
             .and_then(|d| d.parent())
-            .filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration")),
+            .filter(|d| matches!(ctx.kind_of(d), "lexical_declaration" | "variable_declaration")),
         _ => None,
     };
     let Some(owner_stmt) = owner_stmt else {
         return false;
     };
     let top = match owner_stmt.parent() {
-        Some(p) if p.kind() == "export_statement" => p.parent(),
+        Some(p) if ctx.kind_of(p) == "export_statement" => p.parent(),
         p => p,
     };
-    if !top.is_some_and(|t| t.kind() == "program") {
+    if !top.is_some_and(|t| ctx.kind_of(t) == "program") {
         return false;
     }
     // Only a local the factory returns (`return { Wrapper, queryClient }`) is reachable by callers.
-    let Some(name) = node.child_by_field_name("name").map(|n| ctx.text(n).trim()) else {
+    let Some(name) = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim()) else {
         return false;
     };
     let mut bc = block.walk();
-    let returned = block.named_children(&mut bc).filter(|st| st.kind() == "return_statement").any(|st| {
+    let returned = block.named_children(&mut bc).filter(|st| ctx.kind_of(st) == "return_statement").any(|st| {
         let mut idents = Vec::new();
         let mut rc = st.walk();
         for ch in st.named_children(&mut rc) {
@@ -3554,34 +3823,34 @@ fn ts_nested_fn_info<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option
         return None;
     }
     let owner = ctx.active_fn_stack.last()?;
-    match node.kind() {
+    match ctx.kind_of(node) {
         "function_declaration" | "generator_function_declaration" => {
-            let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim())?;
+            let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
             if !is_ident(name) {
                 return None;
             }
             Some((name, format!("{}::{}", owner, name)))
         }
         "variable_declarator" => {
-            let name_node = node.child_by_field_name("name")?;
-            if name_node.kind() != "identifier" {
+            let name_node = node.child_by_field_id(ctx.ids.f_name)?;
+            if ctx.kind_of(name_node) != "identifier" {
                 return None;
             }
             let name = ctx.text(name_node).trim();
             if !is_ident(name) {
                 return None;
             }
-            let val = ts_unwrap_parens(node.child_by_field_name("value")?);
-            let is_fn_val = match val.kind() {
+            let val = ts_unwrap_parens(node.child_by_field_id(ctx.ids.f_value)?);
+            let is_fn_val = match ctx.kind_of(val) {
                 "arrow_function" | "function_expression" | "generator_function" => true,
                 "call_expression" => {
-                    let callee = val.child_by_field_name("function")?;
-                    let hook_name = match callee.kind() {
+                    let callee = val.child_by_field_id(ctx.ids.f_function)?;
+                    let hook_name = match ctx.kind_of(callee) {
                         "identifier" => Some(ctx.text(callee).trim()),
                         "member_expression" => {
-                            let obj = callee.child_by_field_name("object").map(|n| ctx.text(n).trim())?;
+                            let obj = callee.child_by_field_id(ctx.ids.f_object).map(|n| ctx.text(n).trim())?;
                             let prop = callee
-                                .child_by_field_name("property")
+                                .child_by_field_id(ctx.ids.f_property)
                                 .map(|n| ctx.text(n).trim())?;
                             if obj == "React" {
                                 Some(prop)
@@ -3608,7 +3877,7 @@ fn ts_nested_fn_info<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option
                         .unwrap_or(false);
                     if !allowed {
                         false
-                    } else if let Some(args) = val.child_by_field_name("arguments") {
+                    } else if let Some(args) = val.child_by_field_id(ctx.ids.f_arguments) {
                         args.named_child(0)
                             .map(|a| {
                                 matches!(
@@ -3638,21 +3907,21 @@ fn ts_is_component_wrapper_call(val: Node, ctx: &ExtractCtx, depth: usize) -> bo
         return false;
     }
     let val = ts_unwrap_parens(val);
-    if val.kind() != "call_expression" {
+    if ctx.kind_of(val) != "call_expression" {
         return false;
     }
-    let Some(callee) = val.child_by_field_name("function") else {
+    let Some(callee) = val.child_by_field_id(ctx.ids.f_function) else {
         return false;
     };
-    let wrapper_name = match callee.kind() {
+    let wrapper_name = match ctx.kind_of(callee) {
         "identifier" => Some(ctx.text(callee).trim()),
         "member_expression" => {
             let obj = callee
-                .child_by_field_name("object")
+                .child_by_field_id(ctx.ids.f_object)
                 .map(|n| ctx.text(n).trim())
                 .unwrap_or("");
             let prop = callee
-                .child_by_field_name("property")
+                .child_by_field_id(ctx.ids.f_property)
                 .map(|n| ctx.text(n).trim())
                 .unwrap_or("");
             if is_ident(obj) {
@@ -3666,14 +3935,14 @@ fn ts_is_component_wrapper_call(val: Node, ctx: &ExtractCtx, depth: usize) -> bo
     if !matches!(wrapper_name, Some("memo" | "forwardRef" | "observer")) {
         return false;
     }
-    let Some(args) = val.child_by_field_name("arguments") else {
+    let Some(args) = val.child_by_field_id(ctx.ids.f_arguments) else {
         return false;
     };
     let Some(first_arg) = args.named_child(0) else {
         return false;
     };
     let arg = ts_unwrap_parens(first_arg);
-    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+    if matches!(ctx.kind_of(arg), "arrow_function" | "function_expression") {
         true
     } else {
         ts_is_component_wrapper_call(arg, ctx, depth + 1)
@@ -3686,7 +3955,7 @@ fn ts_member_is_private(node: Node, name: &str, ctx: &ExtractCtx) -> bool {
     }
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
-        if ch.kind() == "accessibility_modifier" && ctx.text(ch).trim() == "private" {
+        if ctx.kind_of(ch) == "accessibility_modifier" && ctx.text(ch).trim() == "private" {
             return true;
         }
         if ctx.text(ch).trim() == "private" {
@@ -3730,7 +3999,7 @@ fn extract_js_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
     let mut out = Vec::new();
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
-        if matches!(ch.kind(), "class_heritage" | "extends_type_clause") {
+        if matches!(ctx.kind_of(ch), "class_heritage" | "extends_type_clause") {
             let cleaned = strip_angle_generics(ctx.text(ch));
             for word in cleaned
                 .replace("extends", " ")
@@ -3749,12 +4018,12 @@ fn extract_js_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
     out
 }
 
-fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
+fn extract_js_import<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let line = node.start_position().row + 1;
-    let is_reexport = node.kind() == "export_statement";
+    let is_reexport = node.kind_id() == ctx.ids.k_export_statement;
     let txt = ctx.text(node);
 
-    let source_node = match node.child_by_field_name("source") {
+    let source_node = match ctx.field(node, ctx.ids.f_source) {
         Some(n) => n,
         None => {
             // Local re-export without `from`: `export { Foo, Bar as Baz };` and `export default Foo;`
@@ -3765,7 +4034,7 @@ fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
                             let p = part.trim().trim_start_matches("type ").trim();
                             if let Some(orig) = p.split_whitespace().next() {
                                 if is_ident(orig) {
-                                    ctx.local_reexports.insert(orig.to_string());
+                                    ctx.local_reexports.insert(orig);
                                 }
                             }
                         }
@@ -3777,22 +4046,25 @@ fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
                     .strip_prefix("export")
                     .is_some_and(|rest| rest.trim_start().starts_with('='))
                 {
-                    if let Some(val) = node.named_child(0).filter(|v| v.kind() == "identifier") {
+                    if let Some(val) = node
+                        .named_child(0)
+                        .filter(|v| v.kind_id() == ctx.ids.k_identifier)
+                    {
                         let ident = ctx.text(val).trim();
                         if is_ident(ident) {
-                            ctx.local_reexports.insert(ident.to_string());
+                            ctx.local_reexports.insert(ident);
                         }
                     }
                 }
                 if trimmed.starts_with("export default ") {
-                    if let Some(val) = node
-                        .child_by_field_name("value")
+                    if let Some(val) = ctx
+                        .field(node, ctx.ids.f_value)
                         .map(|v| unwrap_component_wrappers(v, ctx))
                     {
-                        if val.kind() == "identifier" {
+                        if val.kind_id() == ctx.ids.k_identifier {
                             let def_ident = ctx.text(val).trim();
                             if is_ident(def_ident) {
-                                ctx.local_reexports.insert(def_ident.to_string());
+                                ctx.local_reexports.insert(def_ident);
                                 ctx.local_bindings.push((
                                     "@default_export".to_string(),
                                     "default".to_string(),
@@ -3800,8 +4072,8 @@ fn extract_js_import(node: Node, ctx: &mut ExtractCtx) {
                                 ));
                             }
                         }
-                    } else if let Some(decl) = node.child_by_field_name("declaration") {
-                        if let Some(name_node) = decl.child_by_field_name("name") {
+                    } else if let Some(decl) = ctx.field(node, ctx.ids.f_declaration) {
+                        if let Some(name_node) = decl.child_by_field_id(ctx.ids.f_name) {
                             let def_ident = ctx.text(name_node).trim();
                             if is_ident(def_ident) {
                                 ctx.local_bindings.push((
@@ -3957,9 +4229,9 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
         ""
     };
 
-    match node.kind() {
+    match ctx.kind_of(node) {
         "import_from_statement" => {
-            let Some(mod_node) = node.child_by_field_name("module_name") else {
+            let Some(mod_node) = node.child_by_field_id(ctx.ids.f_module_name) else {
                 return;
             };
             let mod_clean: String = ctx
@@ -3977,7 +4249,7 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
                 if ch.id() == mod_node.id() {
                     continue;
                 }
-                match ch.kind() {
+                match ctx.kind_of(ch) {
                     "wildcard_import" => {
                         ctx.imports.push(ParsedImport {
                             raw_module: raw_module.clone(),
@@ -4004,11 +4276,11 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
                     }
                     "aliased_import" => {
                         let name = ch
-                            .child_by_field_name("name")
+                            .child_by_field_id(ctx.ids.f_name)
                             .map(|n| ctx.text(n).trim())
                             .unwrap_or("");
                         let alias = ch
-                            .child_by_field_name("alias")
+                            .child_by_field_id(ctx.ids.f_alias)
                             .map(|n| ctx.text(n).trim().to_string())
                             .filter(|s| !s.is_empty());
                         if !name.is_empty() {
@@ -4032,7 +4304,7 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
         "import_statement" => {
             let mut cursor = node.walk();
             for ch in node.named_children(&mut cursor) {
-                match ch.kind() {
+                match ctx.kind_of(ch) {
                     "dotted_name" | "identifier" => {
                         let module = ctx.text(ch).trim();
                         if !module.is_empty() {
@@ -4046,11 +4318,11 @@ fn extract_py_import(node: Node, ctx: &mut ExtractCtx) {
                     }
                     "aliased_import" => {
                         let module = ch
-                            .child_by_field_name("name")
+                            .child_by_field_id(ctx.ids.f_name)
                             .map(|n| ctx.text(n).trim())
                             .unwrap_or("");
                         let alias = ch
-                            .child_by_field_name("alias")
+                            .child_by_field_id(ctx.ids.f_alias)
                             .map(|n| ctx.text(n).trim().to_string())
                             .filter(|s| !s.is_empty());
                         if !module.is_empty() {
@@ -4240,13 +4512,13 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
 
 fn extract_go_import(node: Node, ctx: &mut ExtractCtx) {
     let line = node.start_position().row + 1;
-    let path_node = match node.child_by_field_name("path") {
+    let path_node = match node.child_by_field_id(ctx.ids.f_path) {
         Some(n) => n,
         None => return,
     };
     let raw_module = ctx.text(path_node).trim_matches('"').to_string();
     let alias = node
-        .child_by_field_name("name")
+        .child_by_field_id(ctx.ids.f_name)
         .map(|n| ctx.text(n).trim().to_string())
         .filter(|s| !s.is_empty() && s != "_");
     ctx.imports.push(ParsedImport {
@@ -4320,17 +4592,17 @@ fn clean_go_type_name(raw: &str) -> String {
 }
 
 fn extract_go_receiver(node: Node, ctx: &ExtractCtx) -> Option<(Option<String>, String)> {
-    let recv = node.child_by_field_name("receiver")?;
+    let recv = node.child_by_field_id(ctx.ids.f_receiver)?;
     let mut cursor = recv.walk();
     for ch in recv.named_children(&mut cursor) {
-        if ch.kind() == "parameter_declaration" {
-            let ty_node = ch.child_by_field_name("type")?;
+        if ctx.kind_of(ch) == "parameter_declaration" {
+            let ty_node = ch.child_by_field_id(ctx.ids.f_type)?;
             let ty = clean_go_type_name(ctx.text(ty_node));
             if ty.is_empty() {
                 return None;
             }
             let var = ch
-                .child_by_field_name("name")
+                .child_by_field_id(ctx.ids.f_name)
                 .map(|n| ctx.text(n).trim().to_string())
                 .filter(|v| is_ident(v) && v != "_");
             return Some((var, ty));
@@ -4343,11 +4615,11 @@ fn extract_go_embedded_types(struct_node: Node, ctx: &ExtractCtx) -> Vec<String>
     let mut out = Vec::new();
     let mut cursor = struct_node.walk();
     for ch in struct_node.named_children(&mut cursor) {
-        if ch.kind() == "field_declaration_list" {
+        if ctx.kind_of(ch) == "field_declaration_list" {
             let mut fc = ch.walk();
             for field in ch.named_children(&mut fc) {
-                if field.kind() == "field_declaration" && field.child_by_field_name("name").is_none() {
-                    if let Some(tn) = field.child_by_field_name("type") {
+                if ctx.kind_of(field) == "field_declaration" && field.child_by_field_id(ctx.ids.f_name).is_none() {
+                    if let Some(tn) = field.child_by_field_id(ctx.ids.f_type) {
                         let ty = clean_go_type_name(ctx.text(tn));
                         if !ty.is_empty() && !out.contains(&ty) {
                             out.push(ty);
@@ -4362,13 +4634,13 @@ fn extract_go_embedded_types(struct_node: Node, ctx: &ExtractCtx) -> Vec<String>
 
 fn extract_go_rhs_hint(val: Node, ctx: &ExtractCtx) -> Option<String> {
     let mut cur = val;
-    if cur.kind() == "unary_expression" {
-        if let Some(op) = cur.child_by_field_name("operand") {
+    if ctx.kind_of(cur) == "unary_expression" {
+        if let Some(op) = cur.child_by_field_id(ctx.ids.f_operand) {
             cur = op;
         }
     }
-    if cur.kind() == "composite_literal" {
-        if let Some(tn) = cur.child_by_field_name("type") {
+    if ctx.kind_of(cur) == "composite_literal" {
+        if let Some(tn) = cur.child_by_field_id(ctx.ids.f_type) {
             let ty = clean_go_type_name(ctx.text(tn));
             if !ty.is_empty() {
                 return Some(ty);
@@ -4417,8 +4689,8 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
         // Rust struct field: `pub payload: RecordPayload`
         (Language::Rust, "field_declaration") => {
             if let (Some(n), Some(t)) = (
-                node.child_by_field_name("name"),
-                node.child_by_field_name("type"),
+                node.child_by_field_id(ctx.ids.f_name),
+                node.child_by_field_id(ctx.ids.f_type),
             ) {
                 let fname = ctx.text(n).trim();
                 let fty = clean_type_name(ctx.text(t));
@@ -4429,14 +4701,16 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
         }
         // Go struct field: `store *Store` or `a, b *Handler`
         (Language::Go, "field_declaration") => {
-            if let Some(t) = node.child_by_field_name("type") {
+            if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
                 let fty = clean_go_type_name(ctx.text(t));
                 if !fty.is_empty() {
-                    let mut cursor = node.walk();
-                    for ch in node.children_by_field_name("name", &mut cursor) {
-                        let fname = ctx.text(ch).trim();
-                        if is_ident(fname) {
-                            ctx.field_types.push((owner.clone(), fname.to_string(), fty.clone()));
+                    if let Some(fid) = std::num::NonZeroU16::new(ctx.ids.f_name) {
+                        let mut cursor = node.walk();
+                        for ch in node.children_by_field_id(fid, &mut cursor) {
+                            let fname = ctx.text(ch).trim();
+                            if is_ident(fname) {
+                                ctx.field_types.push((owner.clone(), fname.to_string(), fty.clone()));
+                            }
                         }
                     }
                 }
@@ -4447,13 +4721,13 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             Language::TypeScript | Language::Tsx | Language::JavaScript,
             "public_field_definition" | "property_signature",
         ) => {
-            if let Some(n) = node.child_by_field_name("name") {
+            if let Some(n) = node.child_by_field_id(ctx.ids.f_name) {
                 let fname = ctx.text(n).trim();
                 if !is_ident(fname) {
                     return;
                 }
                 let fty = node
-                    .child_by_field_name("type")
+                    .child_by_field_id(ctx.ids.f_type)
                     .map(|t| clean_type_name(ctx.text(t).trim_start_matches(':')))
                     .filter(|s| !s.is_empty())
                     .map(|t| {
@@ -4462,7 +4736,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                             .unwrap_or(t)
                     })
                     .or_else(|| {
-                        node.child_by_field_name("value")
+                        node.child_by_field_id(ctx.ids.f_value)
                             .and_then(|v| extract_js_rhs_type(v, ctx))
                     });
                 if let Some(fty) = fty {
@@ -4476,10 +4750,10 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             "assignment_expression",
         ) => {
             if let (Some(lhs), Some(rhs)) = (
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
+                node.child_by_field_id(ctx.ids.f_left),
+                node.child_by_field_id(ctx.ids.f_right),
             ) {
-                if lhs.kind() == "member_expression" {
+                if ctx.kind_of(lhs) == "member_expression" {
                     let raw = ctx.text(lhs).trim();
                     if let Some(attr) = raw.strip_prefix("this.") {
                         if is_ident(attr) {
@@ -4519,14 +4793,14 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
         // Python class attribute types (`self.resolver: URLResolver = ...`, `self.router = ConnectionRouter()`,
         // `self.highlighter = highlighter or ReprHighlighter()`, or class-body typed fields `default_router: ConnectionRouter`)
         (Language::Python, "assignment") => {
-            let Some(lhs) = node.child_by_field_name("left") else {
+            let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) else {
                 return;
             };
             let ann_ty = node
-                .child_by_field_name("type")
+                .child_by_field_id(ctx.ids.f_type)
                 .map(|t| clean_type_name(ctx.text(t)))
                 .filter(|t| !t.is_empty());
-            let rhs_node = node.child_by_field_name("right");
+            let rhs_node = node.child_by_field_id(ctx.ids.f_right);
             let rhs_ctor = rhs_node.and_then(|rhs| extract_py_ctor_type(rhs, ctx));
             let is_alias_ann = |t: &str| {
                 matches!(t, "Callable" | "Any" | "object" | "Optional")
@@ -4539,17 +4813,17 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 (Some(a), _) => Some(a),
                 (None, Some(c)) => Some(c),
                 (None, None) => rhs_node.and_then(|rhs| {
-                    if rhs.kind() == "identifier" {
+                    if ctx.kind_of(rhs) == "identifier" {
                         ctx.lookup_local_type(ctx.text(rhs).trim())
                             .filter(|t| !t.starts_with('@'))
-                    } else if rhs.kind() == "boolean_operator" {
-                        rhs.child_by_field_name("left")
-                            .filter(|n| n.kind() == "identifier")
+                    } else if ctx.kind_of(rhs) == "boolean_operator" {
+                        rhs.child_by_field_id(ctx.ids.f_left)
+                            .filter(|n| ctx.kind_of(n) == "identifier")
                             .and_then(|n| ctx.lookup_local_type(ctx.text(n).trim()))
                             .filter(|t| !t.starts_with('@'))
                             .or_else(|| {
-                                rhs.child_by_field_name("right")
-                                    .filter(|n| n.kind() == "identifier")
+                                rhs.child_by_field_id(ctx.ids.f_right)
+                                    .filter(|n| ctx.kind_of(n) == "identifier")
                                     .and_then(|n| ctx.lookup_local_type(ctx.text(n).trim()))
                                     .filter(|t| !t.starts_with('@'))
                             })
@@ -4561,14 +4835,14 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             let Some(fty) = inferred_ty else {
                 return;
             };
-            if lhs.kind() == "attribute" {
+            if ctx.kind_of(lhs) == "attribute" {
                 let txt = ctx.text(lhs).trim();
                 if let Some(attr) = txt.strip_prefix("self.") {
                     if is_ident(attr) {
                         ctx.field_types.push((owner, attr.to_string(), fty));
                     }
                 }
-            } else if lhs.kind() == "identifier" && ctx.active_fn_stack.is_empty() {
+            } else if ctx.kind_of(lhs) == "identifier" && ctx.active_fn_stack.is_empty() {
                 let fname = ctx.text(lhs).trim();
                 if is_ident(fname) {
                     ctx.field_types.push((owner, fname.to_string(), fty));
@@ -4580,24 +4854,24 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
 }
 
 fn extract_js_rhs_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
-    if matches!(val.kind(), "as_expression" | "satisfies_expression") {
+    if matches!(ctx.kind_of(val), "as_expression" | "satisfies_expression") {
         // `const c = {} as ClientProxy` / `const svc = raw as MyService`
         let ty_node = val.named_child(1)?;
         let t = clean_type_name(ctx.text(ty_node));
         return if t.is_empty() { None } else { Some(t) };
     }
-    if val.kind() == "new_expression" {
-        let ctor = val.child_by_field_name("constructor")?;
+    if ctx.kind_of(val) == "new_expression" {
+        let ctor = val.child_by_field_id(ctx.ids.f_constructor)?;
         let t = clean_type_name(ctx.text(ctor));
         return if t.is_empty() { None } else { Some(t) };
     }
-    if val.kind() == "call_expression" {
+    if ctx.kind_of(val) == "call_expression" {
         // Static factory methods returning an instance of their owning class:
         // `ExternalContextCreator.fromContainer(container)` -> `ExternalContextCreator`
-        let func = val.child_by_field_name("function")?;
-        if func.kind() == "member_expression" {
-            let obj = func.child_by_field_name("object").map(|n| ctx.text(n).trim())?;
-            let prop = func.child_by_field_name("property").map(|n| ctx.text(n).trim())?;
+        let func = val.child_by_field_id(ctx.ids.f_function)?;
+        if ctx.kind_of(func) == "member_expression" {
+            let obj = func.child_by_field_id(ctx.ids.f_object).map(|n| ctx.text(n).trim())?;
+            let prop = func.child_by_field_id(ctx.ids.f_property).map(|n| ctx.text(n).trim())?;
             let is_pascal = obj.len() >= 2
                 && obj.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
                 && obj.chars().any(|c| c.is_ascii_lowercase());
@@ -4628,7 +4902,7 @@ fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
             && (s.len() == 1 || s.chars().any(|c| c.is_ascii_lowercase()) || s.len() <= 5)
     };
     let unwrap_py_subscript = |sub_node: Node| -> Option<String> {
-        let value = sub_node.child_by_field_name("value")?;
+        let value = sub_node.child_by_field_id(ctx.ids.f_value)?;
         let base_raw = strip_trailing_call_args(ctx.text(value).trim());
         let base_tail = base_raw.rsplit('.').next().unwrap_or(base_raw).trim();
         // Transparent typing wrappers: `Annotated[Model, Field(...)]`, `Optional[Model]`, etc. -> `Model`
@@ -4636,7 +4910,7 @@ fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
             base_tail,
             "Annotated" | "Optional" | "Final" | "ClassVar" | "Required" | "NotRequired" | "Type"
         ) {
-            if let Some(arg) = sub_node.child_by_field_name("subscript") {
+            if let Some(arg) = sub_node.child_by_field_id(ctx.ids.f_subscript) {
                 let first_arg = ctx.text(arg).split(',').next().unwrap_or("").trim();
                 let inner = clean_type_name(first_arg);
                 if is_pascal_type(&inner) {
@@ -4653,10 +4927,10 @@ fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
         }
     };
 
-    match val.kind() {
+    match ctx.kind_of(val) {
         "call" => {
-            let func = val.child_by_field_name("function")?;
-            if func.kind() == "subscript" {
+            let func = val.child_by_field_id(ctx.ids.f_function)?;
+            if ctx.kind_of(func) == "subscript" {
                 return unwrap_py_subscript(func);
             }
             let raw = strip_trailing_call_args(ctx.text(func).trim());
@@ -4664,16 +4938,16 @@ fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
             // Bounded `TypeVar('ErrorDataT', bound=ErrorDetails)` (including aliased
             // `TypingExtensionsTypeVar('ErrorDataT', bound=ErrorDetails)`) -> bind to `ErrorDetails`
             if tail == "TypeVar" || tail.ends_with("TypeVar") {
-                if let Some(args) = val.child_by_field_name("arguments") {
+                if let Some(args) = val.child_by_field_id(ctx.ids.f_arguments) {
                     let mut cursor = args.walk();
                     for ch in args.named_children(&mut cursor) {
-                        if ch.kind() == "keyword_argument" {
+                        if ctx.kind_of(ch) == "keyword_argument" {
                             let k = ch
-                                .child_by_field_name("name")
+                                .child_by_field_id(ctx.ids.f_name)
                                 .map(|n| ctx.text(n).trim())
                                 .unwrap_or("");
                             if k == "bound" {
-                                if let Some(bv) = ch.child_by_field_name("value") {
+                                if let Some(bv) = ch.child_by_field_id(ctx.ids.f_value) {
                                     let bty = clean_type_name(ctx.text(bv));
                                     if is_pascal_type(&bty) {
                                         return Some(bty);
@@ -4704,10 +4978,10 @@ fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
         }
         "boolean_operator" => {
             // `self.highlighter = highlighter or ReprHighlighter()`
-            val.child_by_field_name("left")
+            val.child_by_field_id(ctx.ids.f_left)
                 .and_then(|c| extract_py_ctor_type(c, ctx))
                 .or_else(|| {
-                    val.child_by_field_name("right")
+                    val.child_by_field_id(ctx.ids.f_right)
                         .and_then(|c| extract_py_ctor_type(c, ctx))
                 })
         }
@@ -4719,24 +4993,24 @@ fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
 }
 
 fn extract_py_rhs_binding(val: Node, ctx: &ExtractCtx) -> Option<String> {
-    let inner = match val.kind() {
+    let inner = match ctx.kind_of(val) {
         "await" | "parenthesized_expression" => val.named_child(0)?,
         _ => val,
     };
     if let Some(ctor) = extract_py_ctor_type(inner, ctx) {
         return Some(ctor);
     }
-    if inner.kind() == "boolean_operator" {
+    if ctx.kind_of(inner) == "boolean_operator" {
         return inner
-            .child_by_field_name("left")
+            .child_by_field_id(ctx.ids.f_left)
             .and_then(|c| extract_py_rhs_binding(c, ctx))
             .or_else(|| {
                 inner
-                    .child_by_field_name("right")
+                    .child_by_field_id(ctx.ids.f_right)
                     .and_then(|c| extract_py_rhs_binding(c, ctx))
             });
     }
-    if inner.kind() == "conditional_expression" {
+    if ctx.kind_of(inner) == "conditional_expression" {
         return inner
             .named_child(0)
             .and_then(|c| extract_py_rhs_binding(c, ctx))
@@ -4746,7 +5020,7 @@ fn extract_py_rhs_binding(val: Node, ctx: &ExtractCtx) -> Option<String> {
                     .and_then(|c| extract_py_rhs_binding(c, ctx))
             });
     }
-    if inner.kind() == "attribute" {
+    if ctx.kind_of(inner) == "attribute" {
         let raw = ctx.text(inner).trim();
         if let Some(attr) = raw.strip_prefix("self.") {
             if is_ident(attr) {
@@ -4754,7 +5028,7 @@ fn extract_py_rhs_binding(val: Node, ctx: &ExtractCtx) -> Option<String> {
             }
         }
     }
-    if inner.kind() == "identifier" {
+    if ctx.kind_of(inner) == "identifier" {
         let ident = ctx.text(inner).trim();
         if is_ident(ident) {
             if let Some(ty) = ctx.lookup_local_type(ident) {
@@ -4762,8 +5036,8 @@ fn extract_py_rhs_binding(val: Node, ctx: &ExtractCtx) -> Option<String> {
             }
         }
     }
-    if inner.kind() == "call" {
-        let func = inner.child_by_field_name("function")?;
+    if ctx.kind_of(inner) == "call" {
+        let func = inner.child_by_field_id(ctx.ids.f_function)?;
         let raw = ctx.text(func).trim();
         let tail = raw.rsplit('.').next().unwrap_or(raw).trim();
         if is_ident(tail)
@@ -4826,7 +5100,7 @@ fn has_ts_param_property_modifier(node: Node, ctx: &ExtractCtx) -> bool {
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
         if matches!(
-            ch.kind(),
+            ctx.kind_of(ch),
             "accessibility_modifier" | "readonly" | "override_modifier"
         ) {
             return true;
@@ -4842,8 +5116,8 @@ fn has_ts_param_property_modifier(node: Node, ctx: &ExtractCtx) -> bool {
 }
 
 fn extract_ts_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(String, String)> {
-    let pat = node.child_by_field_name("pattern")?;
-    let ty_node = node.child_by_field_name("type")?;
+    let pat = node.child_by_field_id(ctx.ids.f_pattern)?;
+    let ty_node = node.child_by_field_id(ctx.ids.f_type)?;
     let fname = ctx.text(pat).trim();
     if !is_ident(fname) {
         return None;
@@ -4872,14 +5146,14 @@ fn ts_file_is_es_module(root: Node, rel_path: &str, ctx: &ExtractCtx) -> bool {
     let mut has_esm = false;
     let mut c = root.walk();
     for ch in root.named_children(&mut c) {
-        match ch.kind() {
+        match ctx.kind_of(ch) {
             "import_statement" | "export_statement" => has_esm = true,
             "expression_statement" => {
                 let Some(e) = ch.named_child(0) else {
                     continue;
                 };
-                if e.kind() == "assignment_expression" {
-                    if let Some(lhs) = e.child_by_field_name("left") {
+                if ctx.kind_of(e) == "assignment_expression" {
+                    if let Some(lhs) = e.child_by_field_id(ctx.ids.f_left) {
                         let l = ctx.text(lhs).trim();
                         if l.starts_with("module.exports") || l.starts_with("exports.") {
                             return false;
@@ -4902,7 +5176,7 @@ const TS_COMPONENT_WRAPPERS: &[&str] = &["memo", "forwardRef", "observer"];
 fn unwrap_component_wrappers<'t>(val: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Node<'t> {
     let mut v = val;
     loop {
-        match v.kind() {
+        match ctx.kind_of(v) {
             "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
                 let Some(inner) = v.named_child(0) else {
                     return v;
@@ -4910,18 +5184,18 @@ fn unwrap_component_wrappers<'t>(val: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Nod
                 v = inner;
             }
             "call_expression" => {
-                let Some(f) = v.child_by_field_name("function") else {
+                let Some(f) = v.child_by_field_id(ctx.ids.f_function) else {
                     return v;
                 };
                 let callee = ctx.text(f).trim();
                 let last = callee.rsplit('.').next().unwrap_or(callee);
-                if !matches!(f.kind(), "identifier" | "member_expression")
+                if !matches!(ctx.kind_of(f), "identifier" | "member_expression")
                     || !TS_COMPONENT_WRAPPERS.contains(&last)
                 {
                     return v;
                 }
                 let Some(first) = v
-                    .child_by_field_name("arguments")
+                    .child_by_field_id(ctx.ids.f_arguments)
                     .and_then(|args| args.named_child(0))
                 else {
                     return v;
@@ -4948,15 +5222,15 @@ fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
     ];
     // tree-sitter-typescript reads `await vi.importActual<typeof import('x')>('x')` as the comparisons
     // `(await vi.importActual) < typeof import('x') > ('x')`: follow the leftmost operand.
-    if val.kind() == "binary_expression" {
+    if ctx.kind_of(val) == "binary_expression" {
         let mut l = val;
-        while l.kind() == "binary_expression" {
-            match l.child_by_field_name("left") {
+        while ctx.kind_of(l) == "binary_expression" {
+            match l.child_by_field_id(ctx.ids.f_left) {
                 Some(x) => l = x,
                 None => break,
             }
         }
-        while matches!(l.kind(), "await_expression" | "parenthesized_expression") {
+        while matches!(ctx.kind_of(l), "await_expression" | "parenthesized_expression") {
             match l.named_child(0) {
                 Some(x) => l = x,
                 None => break,
@@ -4967,32 +5241,32 @@ fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
     let mut v = val;
     let mut awaited = false;
     loop {
-        match v.kind() {
+        match ctx.kind_of(v) {
             "parenthesized_expression" | "await_expression" | "as_expression"
             | "non_null_expression" | "satisfies_expression" => {
-                awaited |= v.kind() == "await_expression";
+                awaited |= ctx.kind_of(v) == "await_expression";
                 let Some(inner) = v.named_child(0) else {
                     return false;
                 };
                 v = inner;
             }
             "member_expression" => {
-                let Some(obj) = v.child_by_field_name("object") else {
+                let Some(obj) = v.child_by_field_id(ctx.ids.f_object) else {
                     return false;
                 };
                 v = obj;
             }
             "call_expression" => {
-                let Some(mut f) = v.child_by_field_name("function") else {
+                let Some(mut f) = v.child_by_field_id(ctx.ids.f_function) else {
                     return false;
                 };
                 // `vi.importActual<typeof import('x')>('x')`: the callee is an instantiation expression.
-                if f.kind() == "instantiation_expression" {
+                if ctx.kind_of(f) == "instantiation_expression" {
                     if let Some(inner) = f.named_child(0) {
                         f = inner;
                     }
                 }
-                if f.kind() == "import" || ctx.text(f).trim() == "require" {
+                if ctx.kind_of(f) == "import" || ctx.text(f).trim() == "require" {
                     return true;
                 }
                 // Test-runner module loaders: `await vi.importActual<typeof import('x')>('x')`,
@@ -5003,7 +5277,7 @@ fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
                 // `await importFresh()` where this file declares `const importFresh = async () => {
                 // vi.resetModules(); return import('./x') }` (or a function declaration doing the same).
                 if awaited
-                    && f.kind() == "identifier"
+                    && ctx.kind_of(f) == "identifier"
                     && ts_helper_returns_module(ctx.text(f).trim(), v, ctx)
                 {
                     return true;
@@ -5011,9 +5285,9 @@ fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
                 // `await Promise.all([import('./a'), import('./b')])`: every element is a module load.
                 if matches!(ctx.text(f).trim(), "Promise.all" | "Promise.allSettled") {
                     let arr = v
-                        .child_by_field_name("arguments")
+                        .child_by_field_id(ctx.ids.f_arguments)
                         .and_then(|args| args.named_child(0))
-                        .filter(|a| a.kind() == "array");
+                        .filter(|a| ctx.kind_of(a) == "array");
                     if let Some(arr) = arr {
                         let mut cur = arr.walk();
                         let elems: Vec<Node> = arr.named_children(&mut cur).collect();
@@ -5024,13 +5298,13 @@ fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
                 // `await waitForAbort(import('./x'), signal)`: a helper that passes a module load
                 // through (its first argument) still yields that module.
                 return v
-                    .child_by_field_name("arguments")
+                    .child_by_field_id(ctx.ids.f_arguments)
                     .and_then(|args| args.named_child(0))
                     .is_some_and(|first| {
-                        first.kind() == "call_expression"
+                        ctx.kind_of(first) == "call_expression"
                             && first
-                                .child_by_field_name("function")
-                                .is_some_and(|f| f.kind() == "import" || ctx.text(f).trim() == "require")
+                                .child_by_field_id(ctx.ids.f_function)
+                                .is_some_and(|f| ctx.kind_of(f) == "import" || ctx.text(f).trim() == "require")
                     });
             }
             _ => return false,
@@ -5050,55 +5324,55 @@ fn ts_helper_returns_module(name: &str, at: Node, ctx: &ExtractCtx) -> bool {
     }
     let is_load = |n: Node| -> bool {
         let mut x = n;
-        while matches!(x.kind(), "await_expression" | "parenthesized_expression") {
+        while matches!(ctx.kind_of(x), "await_expression" | "parenthesized_expression") {
             match x.named_child(0) {
                 Some(i) => x = i,
                 None => return false,
             }
         }
-        x.kind() == "call_expression"
-            && x.child_by_field_name("function")
-                .is_some_and(|f| f.kind() == "import" || ctx.text(f).trim() == "require")
+        ctx.kind_of(x) == "call_expression"
+            && x.child_by_field_id(ctx.ids.f_function)
+                .is_some_and(|f| ctx.kind_of(f) == "import" || ctx.text(f).trim() == "require")
     };
     let body_returns_load = |body: Node| -> bool {
-        if body.kind() != "statement_block" {
+        if ctx.kind_of(body) != "statement_block" {
             return is_load(body);
         }
         let mut c = body.walk();
-        let last = body.named_children(&mut c).filter(|n| n.kind() != "comment").last();
+        let last = body.named_children(&mut c).filter(|n| ctx.kind_of(n) != "comment").last();
         last.is_some_and(|st| {
-            st.kind() == "return_statement" && st.named_child(0).is_some_and(is_load)
+            ctx.kind_of(st) == "return_statement" && st.named_child(0).is_some_and(is_load)
         })
     };
     let mut c = root.walk();
     for st in root.named_children(&mut c) {
-        let st = if st.kind() == "export_statement" {
-            match st.child_by_field_name("declaration") {
+        let st = if ctx.kind_of(st) == "export_statement" {
+            match st.child_by_field_id(ctx.ids.f_declaration) {
                 Some(d) => d,
                 None => continue,
             }
         } else {
             st
         };
-        match st.kind() {
+        match ctx.kind_of(st) {
             "function_declaration" => {
-                if st.child_by_field_name("name").is_some_and(|n| ctx.text(n).trim() == name) {
-                    return st.child_by_field_name("body").is_some_and(body_returns_load);
+                if st.child_by_field_id(ctx.ids.f_name).is_some_and(|n| ctx.text(n).trim() == name) {
+                    return st.child_by_field_id(ctx.ids.f_body).is_some_and(body_returns_load);
                 }
             }
             "lexical_declaration" | "variable_declaration" => {
                 let mut dc = st.walk();
                 for d in st.named_children(&mut dc) {
-                    if d.kind() != "variable_declarator"
-                        || !d.child_by_field_name("name").is_some_and(|n| ctx.text(n).trim() == name)
+                    if ctx.kind_of(d) != "variable_declarator"
+                        || !d.child_by_field_id(ctx.ids.f_name).is_some_and(|n| ctx.text(n).trim() == name)
                     {
                         continue;
                     }
-                    let Some(val) = d.child_by_field_name("value") else {
+                    let Some(val) = d.child_by_field_id(ctx.ids.f_value) else {
                         return false;
                     };
-                    return matches!(val.kind(), "arrow_function" | "function_expression" | "function")
-                        && val.child_by_field_name("body").is_some_and(body_returns_load);
+                    return matches!(ctx.kind_of(val), "arrow_function" | "function_expression" | "function")
+                        && val.child_by_field_id(ctx.ids.f_body).is_some_and(body_returns_load);
                 }
             }
             _ => {}
@@ -5109,8 +5383,8 @@ fn ts_helper_returns_module(name: &str, at: Node, ctx: &ExtractCtx) -> bool {
 
 /// Destructuring key of a TS/JS `pair_pattern` (`{ key: local }`), if it is a plain identifier name.
 fn ts_pattern_key<'a>(pair: Node, ctx: &ExtractCtx<'a, '_>) -> Option<&'a str> {
-    let key = pair.child_by_field_name("key")?;
-    let raw = match key.kind() {
+    let key = pair.child_by_field_id(ctx.ids.f_key)?;
+    let raw = match ctx.kind_of(key) {
         "property_identifier" => ctx.text(key).trim(),
         "string" => ctx.text(key).trim().trim_matches(|c| c == '\'' || c == '"'),
         _ => return None,
@@ -5154,15 +5428,15 @@ fn bind_ts_pattern<'a, 't>(pat: Node<'t>, src: TsPatternSource, ctx: &mut Extrac
 /// file defines it (`{ mutate } = useInstallOrUpdate()` never reaches `useReferenceSettings::mutate`).
 fn ts_destructure_source_fn<'t>(value: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<String> {
     let mut v = value;
-    while matches!(v.kind(), "await_expression" | "parenthesized_expression" | "non_null_expression") {
+    while matches!(ctx.kind_of(v), "await_expression" | "parenthesized_expression" | "non_null_expression") {
         v = v.named_child(0)?;
     }
-    if v.kind() != "call_expression" {
+    if ctx.kind_of(v) != "call_expression" {
         return None;
     }
-    let f = v.child_by_field_name("function")?;
+    let f = v.child_by_field_id(ctx.ids.f_function)?;
     let name = ctx.text(f).trim();
-    (f.kind() == "identifier" && is_ident(name)).then(|| name.to_string())
+    (ctx.kind_of(f) == "identifier" && is_ident(name)).then(|| name.to_string())
 }
 
 fn bind_ts_pattern_from<'a, 't>(
@@ -5194,7 +5468,7 @@ fn bind_ts_pattern_from<'a, 't>(
         };
         ctx.bind_local(var, tag);
     }
-    match pat.kind() {
+    match ctx.kind_of(pat) {
         // Array element: positional, so there is no key. A value-destructured element straight from a
         // plain call (`const [, startTransition] = useTransition()`) is tagged by its own name with the
         // array mark and its source function; any other element is `@local:pattern`.
@@ -5211,7 +5485,7 @@ fn bind_ts_pattern_from<'a, 't>(
             bind_keyed(pat, Some(name), src, hint, ctx);
         }
         "object_pattern" | "array_pattern" => {
-            let elem_src = if pat.kind() == "array_pattern" && src == TsPatternSource::Param {
+            let elem_src = if ctx.kind_of(pat) == "array_pattern" && src == TsPatternSource::Param {
                 TsPatternSource::Local
             } else {
                 src
@@ -5226,23 +5500,23 @@ fn bind_ts_pattern_from<'a, 't>(
         }
         "pair_pattern" => {
             let key = ts_pattern_key(pat, ctx);
-            let Some(mut val) = pat.child_by_field_name("value") else {
+            let Some(mut val) = pat.child_by_field_id(ctx.ids.f_value) else {
                 return;
             };
-            if val.kind() == "assignment_pattern" {
-                let Some(left) = val.child_by_field_name("left") else {
+            if ctx.kind_of(val) == "assignment_pattern" {
+                let Some(left) = val.child_by_field_id(ctx.ids.f_left) else {
                     return;
                 };
                 val = left;
             }
-            if val.kind() == "identifier" {
+            if ctx.kind_of(val) == "identifier" {
                 bind_keyed(val, key, src, hint, ctx);
             } else {
                 bind_ts_pattern_from(val, src, None, ctx);
             }
         }
         "object_assignment_pattern" | "assignment_pattern" => {
-            if let Some(left) = pat.child_by_field_name("left") {
+            if let Some(left) = pat.child_by_field_id(ctx.ids.f_left) {
                 bind_ts_pattern_from(left, src, hint, ctx);
             }
         }
@@ -5264,28 +5538,28 @@ fn ts_params_receive_module<'t>(params: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> b
     let Some(callable) = ctx.parent_of(params) else {
         return false;
     };
-    if !matches!(callable.kind(), "arrow_function" | "function_expression" | "function") {
+    if !matches!(ctx.kind_of(callable), "arrow_function" | "function_expression" | "function") {
         return false;
     }
-    let Some(args) = ctx.parent_of(callable).filter(|a| a.kind() == "arguments") else {
+    let Some(args) = ctx.parent_of(callable).filter(|a| ctx.kind_of(a) == "arguments") else {
         return false;
     };
-    let Some(call) = ctx.parent_of(args).filter(|c| c.kind() == "call_expression") else {
+    let Some(call) = ctx.parent_of(args).filter(|c| ctx.kind_of(c) == "call_expression") else {
         return false;
     };
     let Some(callee) = call
-        .child_by_field_name("function")
-        .filter(|f| f.kind() == "member_expression")
+        .child_by_field_id(ctx.ids.f_function)
+        .filter(|f| ctx.kind_of(f) == "member_expression")
     else {
         return false;
     };
     let is_then = callee
-        .child_by_field_name("property")
+        .child_by_field_id(ctx.ids.f_property)
         .map(|p| ctx.text(p).trim() == "then")
         .unwrap_or(false);
     is_then
         && callee
-            .child_by_field_name("object")
+            .child_by_field_id(ctx.ids.f_object)
             .map(|o| ts_is_module_load_value(o, ctx))
             .unwrap_or(false)
 }
@@ -5299,11 +5573,11 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
     match (ctx.language, kind) {
         // TS generic type parameter bounds: `<TInjector extends Injector = Injector>` -> bind `TInjector -> Injector`
         (Language::TypeScript | Language::Tsx, "type_parameter") => {
-            if let Some(name_node) = node.child_by_field_name("name") {
+            if let Some(name_node) = node.child_by_field_id(ctx.ids.f_name) {
                 let tp_name = ctx.text(name_node).trim();
                 let bound_node = node
-                    .child_by_field_name("constraint")
-                    .or_else(|| node.child_by_field_name("value"));
+                    .child_by_field_id(ctx.ids.f_constraint)
+                    .or_else(|| node.child_by_field_id(ctx.ids.f_value));
                 if is_ident(tp_name) {
                     if let Some(bn) = bound_node {
                         let raw = ctx.text(bn).trim();
@@ -5329,7 +5603,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 return;
             }
             if ts_test_factory_local_fn(node, ctx) {
-                if let (Some(n), Some(owner)) = (node.child_by_field_name("name"), ctx.active_fn_stack.last()) {
+                if let (Some(n), Some(owner)) = (node.child_by_field_id(ctx.ids.f_name), ctx.active_fn_stack.last()) {
                     let fn_name = ctx.text(n).trim();
                     let tag = format!("@fn:{}::{}", owner, fn_name);
                     ctx.bind_local(fn_name, tag);
@@ -5340,45 +5614,45 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             // in functions and at module level. Names loaded from `require(...)` / `await import(...)`
             // stay unbound so they keep resolving through the import / global tiers.
             if let Some(pat) = node
-                .child_by_field_name("name")
+                .child_by_field_id(ctx.ids.f_name)
                 .filter(|n| is_ts_destructuring_pattern(*n))
             {
                 let from_module_load = node
-                    .child_by_field_name("value")
+                    .child_by_field_id(ctx.ids.f_value)
                     .map(|v| ts_is_module_load_value(v, ctx))
                     .unwrap_or(false);
                 if !from_module_load {
                     let hint = node
-                        .child_by_field_name("value")
+                        .child_by_field_id(ctx.ids.f_value)
                         .and_then(|v| ts_destructure_source_fn(v, ctx));
                     bind_ts_pattern_from(pat, TsPatternSource::Value, hint.as_deref(), ctx);
                 }
                 return;
             }
-            let var_name = match node.child_by_field_name("name") {
-                Some(n) if n.kind() == "identifier" => ctx.text(n),
+            let var_name = match node.child_by_field_id(ctx.ids.f_name) {
+                Some(n) if ctx.kind_of(n) == "identifier" => ctx.text(n),
                 _ => return,
             };
-            let val_node = node.child_by_field_name("value");
+            let val_node = node.child_by_field_id(ctx.ids.f_value);
             if let Some(val) = val_node {
-                if ctx.active_fn_stack.is_empty() && val.kind() == "call_expression" {
+                if ctx.active_fn_stack.is_empty() && ctx.kind_of(val) == "call_expression" {
                     // Capture `const Menu = Object.assign(MenuBase, { Item: MenuItem, Trigger })`
-                    if let Some(fn_node) = val.child_by_field_name("function") {
+                    if let Some(fn_node) = val.child_by_field_id(ctx.ids.f_function) {
                         if ctx.text(fn_node).trim() == "Object.assign" {
-                            if let Some(args) = val.child_by_field_name("arguments") {
+                            if let Some(args) = val.child_by_field_id(ctx.ids.f_arguments) {
                                 let mut ac = args.walk();
                                 for arg in args.named_children(&mut ac) {
-                                    if arg.kind() == "object" {
+                                    if ctx.kind_of(arg) == "object" {
                                         let mut oc = arg.walk();
                                         for ch in arg.named_children(&mut oc) {
-                                            match ch.kind() {
+                                            match ctx.kind_of(ch) {
                                                 "pair" => {
                                                     if let (Some(k), Some(v)) = (
-                                                        ch.child_by_field_name("key"),
-                                                        ch.child_by_field_name("value"),
+                                                        ch.child_by_field_id(ctx.ids.f_key),
+                                                        ch.child_by_field_id(ctx.ids.f_value),
                                                     ) {
                                                         let kn = ctx.text(k).trim();
-                                                        if v.kind() == "identifier" && is_ident(kn) {
+                                                        if ctx.kind_of(v) == "identifier" && is_ident(kn) {
                                                             let vn = ctx.text(v).trim();
                                                             if is_ident(vn) {
                                                                 ctx.local_bindings.push((
@@ -5409,7 +5683,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         }
                     }
                 }
-                if val.kind() == "object" {
+                if ctx.kind_of(val) == "object" {
                     let obj_bind = if ctx.active_fn_stack.is_empty() {
                         format!("@obj:{}", ctx.qualify(var_name))
                     } else {
@@ -5419,7 +5693,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     return;
                 }
             }
-            if let Some(ty) = node.child_by_field_name("type") {
+            if let Some(ty) = node.child_by_field_id(ctx.ids.f_type) {
                 let mut t = clean_type_name(ctx.text(ty).trim_start_matches(':'));
                 if !t.is_empty() {
                     if let Some(bound) = ctx.lookup_local_type(&t).filter(|b| !b.starts_with('@')) {
@@ -5437,15 +5711,15 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 // `const env = server.environments.ssr` with `server: ViteDevServer`: a property value
                 // of a typed object, whose own type is unknown. Recorded so method calls on it never
                 // fall back to guessing a same-named method from the imported files.
-                if !ctx.active_fn_stack.is_empty() && val.kind() == "member_expression" {
+                if !ctx.active_fn_stack.is_empty() && ctx.kind_of(val) == "member_expression" {
                     let mut root = val;
-                    while root.kind() == "member_expression" {
-                        match root.child_by_field_name("object") {
+                    while ctx.kind_of(root) == "member_expression" {
+                        match root.child_by_field_id(ctx.ids.f_object) {
                             Some(o) => root = o,
                             None => break,
                         }
                     }
-                    if root.kind() == "identifier" {
+                    if ctx.kind_of(root) == "identifier" {
                         let rname = ctx.text(root).trim();
                         let root_ty = ctx
                             .lookup_local_type(rname)
@@ -5464,7 +5738,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
                 if !ctx.active_fn_stack.is_empty()
                     && matches!(
-                        val.kind(),
+                        ctx.kind_of(val),
                         "arrow_function"
                             | "function_expression"
                             | "number"
@@ -5493,21 +5767,21 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         // AND compound component property assignment (`Menu.Item = MenuItem;`)
         (Language::TypeScript | Language::Tsx | Language::JavaScript, "assignment_expression") => {
             if let (Some(lhs), Some(rhs)) = (
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
+                node.child_by_field_id(ctx.ids.f_left),
+                node.child_by_field_id(ctx.ids.f_right),
             ) {
-                if lhs.kind() == "identifier" && rhs.kind() == "object" {
+                if ctx.kind_of(lhs) == "identifier" && ctx.kind_of(rhs) == "object" {
                     let var_name = ctx.text(lhs).trim();
                     if is_ident(var_name) {
                         ctx.bind_local(var_name, "@obj".to_string());
                     }
                 } else if ctx.active_fn_stack.is_empty()
-                    && lhs.kind() == "member_expression"
-                    && rhs.kind() == "identifier"
+                    && ctx.kind_of(lhs) == "member_expression"
+                    && ctx.kind_of(rhs) == "identifier"
                 {
                     if let (Some(obj), Some(prop)) = (
-                        lhs.child_by_field_name("object"),
-                        lhs.child_by_field_name("property"),
+                        lhs.child_by_field_id(ctx.ids.f_object),
+                        lhs.child_by_field_id(ctx.ids.f_property),
                     ) {
                         let obj_name = ctx.text(obj).trim();
                         let prop_name = ctx.text(prop).trim();
@@ -5533,7 +5807,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 .and_then(|fp| ctx.parent_of(fp))
                 .map(|owner| {
                     matches!(
-                        owner.kind(),
+                        ctx.kind_of(owner),
                         "arrow_function"
                             | "function_expression"
                             | "function_declaration"
@@ -5550,8 +5824,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     ty = bound;
                 }
                 ctx.bind_local(&var, ty);
-            } else if let Some(pat) = node.child_by_field_name("pattern") {
-                if pat.kind() == "identifier" {
+            } else if let Some(pat) = node.child_by_field_id(ctx.ids.f_pattern) {
+                if ctx.kind_of(pat) == "identifier" {
                     let var = ctx.text(pat).trim();
                     if is_ident(var) {
                         ctx.bind_local(var, "@local".to_string());
@@ -5575,8 +5849,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             let mut c = node.walk();
             let params: Vec<Node<'t>> = node.named_children(&mut c).collect();
             for p in params {
-                let pat = match p.kind() {
-                    "assignment_pattern" => p.child_by_field_name("left"),
+                let pat = match ctx.kind_of(p) {
+                    "assignment_pattern" => p.child_by_field_id(ctx.ids.f_left),
                     "rest_pattern" => p.named_child(0),
                     _ => Some(p),
                 };
@@ -5591,7 +5865,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             if ctx.active_fn_stack.is_empty() {
                 return;
             }
-            if let Some(param) = node.child_by_field_name("parameter") {
+            if let Some(param) = node.child_by_field_id(ctx.ids.f_parameter) {
                 bind_ts_pattern(param, TsPatternSource::Local, ctx);
             }
         }
@@ -5608,7 +5882,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             if !is_for_of {
                 return;
             }
-            let Some(lhs) = node.child_by_field_name("left") else {
+            let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) else {
                 return;
             };
             // `for (const { itemValue } of items)` / `for (const [k, v] of entries)`: element locals
@@ -5619,14 +5893,14 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
                 return;
             }
-            let Some(rhs) = node.child_by_field_name("right") else {
+            let Some(rhs) = node.child_by_field_id(ctx.ids.f_right) else {
                 return;
             };
-            let var_name = if lhs.kind() == "identifier" {
+            let var_name = if ctx.kind_of(lhs) == "identifier" {
                 ctx.text(lhs).trim()
             } else {
                 lhs.named_child(0)
-                    .filter(|n| n.kind() == "identifier")
+                    .filter(|n| ctx.kind_of(n) == "identifier")
                     .map(|n| ctx.text(n).trim())
                     .unwrap_or("")
             };
@@ -5655,8 +5929,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // TS/JS single-identifier arrow parameter (`new Promise(resolve => resolve(1))`)
         (Language::TypeScript | Language::Tsx | Language::JavaScript, "arrow_function") => {
-            if let Some(param) = node.child_by_field_name("parameter") {
-                if param.kind() == "identifier" {
+            if let Some(param) = node.child_by_field_id(ctx.ids.f_parameter) {
+                if ctx.kind_of(param) == "identifier" {
                     let var = ctx.text(param).trim();
                     if is_ident(var) {
                         ctx.bind_local(var, "@local".to_string());
@@ -5670,8 +5944,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 return;
             }
             if let (Some(n), Some(v)) = (
-                node.child_by_field_name("name"),
-                node.child_by_field_name("value"),
+                node.child_by_field_id(ctx.ids.f_name),
+                node.child_by_field_id(ctx.ids.f_value),
             ) {
                 let var = ctx.text(n).trim();
                 if is_ident(var) {
@@ -5701,7 +5975,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         || ty.ends_with("Callable")
                         || ty.ends_with("Callback"))
                 {
-                    if let Some(val_node) = node.child_by_field_name("value") {
+                    if let Some(val_node) = node.child_by_field_id(ctx.ids.f_value) {
                         if let Some(ctor) = extract_py_ctor_type(val_node, ctx) {
                             ty = ctor;
                         }
@@ -5714,7 +5988,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // Python `with Client(...) as client:` / `async with httpx.AsyncClient(...) as client:`
         (Language::Python, "as_pattern") => {
-            if let Some(target) = node.child_by_field_name("alias") {
+            if let Some(target) = node.child_by_field_id(ctx.ids.f_alias) {
                 let var = ctx.text(target).trim();
                 if is_ident(var) {
                     if let Some(expr) = node.named_child(0) {
@@ -5729,10 +6003,10 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // Python typed assignments & constructor bindings (`apps = Apps(...)`, `x: Foo = ...`, `q = Query(...)`)
         (Language::Python, "assignment") => {
-            let Some(lhs) = node.child_by_field_name("left") else {
+            let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) else {
                 return;
             };
-            if lhs.kind() != "identifier" {
+            if ctx.kind_of(lhs) != "identifier" {
                 return;
             }
             let var = ctx.text(lhs).trim();
@@ -5740,11 +6014,11 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 return;
             }
             let ann_ty = node
-                .child_by_field_name("type")
+                .child_by_field_id(ctx.ids.f_type)
                 .map(|ty| clean_type_name(ctx.text(ty)))
                 .filter(|t| !t.is_empty());
             let rhs_ty = node
-                .child_by_field_name("right")
+                .child_by_field_id(ctx.ids.f_right)
                 .and_then(|rhs| extract_py_rhs_binding(rhs, ctx));
             let is_alias_ann = |t: &str| {
                 matches!(t, "Callable" | "Any" | "object" | "Optional")
@@ -5762,7 +6036,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         // Rust `let svc: AuthService = ...`, `let svc = crate::AuthService::new()`,
         // `let Ok(svc) = Arc::new(AuthService::open(&p))`, `let svc = AuthService { ... }`
         (Language::Rust, "let_declaration") => {
-            if let Some(pat) = node.child_by_field_name("pattern") {
+            if let Some(pat) = node.child_by_field_id(ctx.ids.f_pattern) {
                 let raw_pat = ctx.text(pat).trim();
                 let unwrapped_pat = raw_pat
                     .strip_prefix("Ok(")
@@ -5774,14 +6048,14 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 if !is_ident(var) {
                     return;
                 }
-                if let Some(ty) = node.child_by_field_name("type") {
+                if let Some(ty) = node.child_by_field_id(ctx.ids.f_type) {
                     let t = clean_type_name(ctx.text(ty));
                     if !t.is_empty() {
                         ctx.bind_local(var, t);
                         return;
                     }
                 }
-                if let Some(val) = node.child_by_field_name("value") {
+                if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
                     let vtxt = ctx.text(val).trim();
                     // Unwrap smart-pointer / wrapper constructors (`Arc::new(Writer::open(...))`, `Box::new(...)`)
                     let mut expr = vtxt;
@@ -5869,14 +6143,16 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             if ctx.active_fn_stack.is_empty() {
                 return;
             }
-            if let Some(t) = node.child_by_field_name("type") {
+            if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
                 let fty = clean_go_type_name(ctx.text(t));
                 if !fty.is_empty() {
-                    let mut cursor = node.walk();
-                    for ch in node.children_by_field_name("name", &mut cursor) {
-                        let var = ctx.text(ch).trim();
-                        if is_ident(var) {
-                            ctx.bind_local(var, fty.clone());
+                    if let Some(fid) = std::num::NonZeroU16::new(ctx.ids.f_name) {
+                        let mut cursor = node.walk();
+                        for ch in node.children_by_field_id(fid, &mut cursor) {
+                            let var = ctx.text(ch).trim();
+                            if is_ident(var) {
+                                ctx.bind_local(var, fty.clone());
+                            }
                         }
                     }
                 }
@@ -5884,19 +6160,19 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // Go `var srv *Server` or `var srv = NewServer()`
         (Language::Go, "var_spec") => {
-            if let Some(n) = node.child_by_field_name("name") {
+            if let Some(n) = node.child_by_field_id(ctx.ids.f_name) {
                 let var = ctx.text(n).trim();
                 if !is_ident(var) || var == "_" {
                     return;
                 }
-                if let Some(t) = node.child_by_field_name("type") {
+                if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
                     let fty = clean_go_type_name(ctx.text(t));
                     if !fty.is_empty() {
                         ctx.bind_local(var, fty);
                         return;
                     }
                 }
-                if let Some(val) = node.child_by_field_name("value") {
+                if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
                     if let Some(hint) = extract_go_rhs_hint(val, ctx) {
                         ctx.bind_local(var, hint);
                     }
@@ -5906,8 +6182,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         // Go short var declaration: `srv := NewServer()`, `cfg := &Config{}`, `db, err := Open()`
         (Language::Go, "short_var_declaration") => {
             if let (Some(lhs), Some(rhs)) = (
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
+                node.child_by_field_id(ctx.ids.f_left),
+                node.child_by_field_id(ctx.ids.f_right),
             ) {
                 let first_var = lhs
                     .named_child(0)
@@ -5971,7 +6247,12 @@ fn strip_rust_turbofish(raw: &str) -> &str {
     trimmed
 }
 
-fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
+fn extract_call<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    ctx: &mut ExtractCtx<'a, 't>,
+    cursor: &mut tree_sitter::TreeCursor<'t>,
+) {
     let line = node.start_position().row + 1;
 
     let fn_node = match (ctx.language, kind) {
@@ -5984,12 +6265,12 @@ fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>
             | Language::C
             | Language::Cpp,
             "call_expression",
-        ) => node.child_by_field_name("function"),
-        (Language::Python, "call") => node.child_by_field_name("function"),
+        ) => node.child_by_field_id(ctx.ids.f_function),
+        (Language::Python, "call") => node.child_by_field_id(ctx.ids.f_function),
         (Language::Ruby, "call") => {
-            let name = node.child_by_field_name("method").map(|n| ctx.text(n).trim());
+            let name = node.child_by_field_id(ctx.ids.f_method).map(|n| ctx.text(n).trim());
             let obj = node
-                .child_by_field_name("receiver")
+                .child_by_field_id(ctx.ids.f_receiver)
                 .map(|n| clean_receiver(ctx.text(n)));
             if let Some(callee) = name {
                 if !callee.is_empty()
@@ -6007,12 +6288,12 @@ fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>
             }
             return;
         }
-        (Language::Php, "function_call_expression") => node.child_by_field_name("function"),
+        (Language::Php, "function_call_expression") => node.child_by_field_id(ctx.ids.f_function),
         (Language::Php, "member_call_expression" | "scoped_call_expression") => {
-            let name = node.child_by_field_name("name").map(|n| ctx.text(n).trim());
+            let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim());
             let obj = node
-                .child_by_field_name("object")
-                .or_else(|| node.child_by_field_name("scope"))
+                .child_by_field_id(ctx.ids.f_object)
+                .or_else(|| node.child_by_field_id(ctx.ids.f_scope))
                 .map(|n| clean_receiver(ctx.text(n).trim_start_matches('$')));
             if let Some(callee) = name {
                 if !callee.is_empty() && !is_noise_call(ctx.language, callee) {
@@ -6026,10 +6307,10 @@ fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>
             }
             return;
         }
-        (Language::CSharp, "invocation_expression") => node.child_by_field_name("function"),
+        (Language::CSharp, "invocation_expression") => node.child_by_field_id(ctx.ids.f_function),
         (Language::Java, "method_invocation") => {
-            let name = node.child_by_field_name("name").map(|n| ctx.text(n));
-            let obj = node.child_by_field_name("object").map(|n| clean_receiver(ctx.text(n)));
+            let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n));
+            let obj = node.child_by_field_id(ctx.ids.f_object).map(|n| clean_receiver(ctx.text(n)));
             if let Some(callee) = name {
                 if !is_noise_call(ctx.language, callee) {
                     ctx.calls.push(ParsedCall {
@@ -6051,14 +6332,14 @@ fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>
     // `my_task.s(...)`, `my_task.si(...)`, `tasks.my_task.delay(...)`): emit a dedicated
     // `@py_task` / `@py_task:<mod>` call so the resolver links directly to the task function
     // without interfering with normal `.delay()` methods on classes.
-    if ctx.language == Language::Python && fn_node.kind() == "attribute" {
+    if ctx.language == Language::Python && ctx.kind_of(fn_node) == "attribute" {
         if let (Some(obj_node), Some(attr_node)) = (
-            fn_node.child_by_field_name("object"),
-            fn_node.child_by_field_name("attribute"),
+            fn_node.child_by_field_id(ctx.ids.f_object),
+            fn_node.child_by_field_id(ctx.ids.f_attribute),
         ) {
             let attr = ctx.text(attr_node).trim();
             if matches!(attr, "delay" | "apply_async" | "s" | "si" | "subtask" | "run") {
-                match obj_node.kind() {
+                match ctx.kind_of(obj_node) {
                     "identifier" => {
                         let task_name = ctx.text(obj_node).trim();
                         if task_name.len() >= 2
@@ -6075,8 +6356,8 @@ fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>
                     }
                     "attribute" => {
                         if let (Some(mod_obj), Some(task_attr)) = (
-                            obj_node.child_by_field_name("object"),
-                            obj_node.child_by_field_name("attribute"),
+                            obj_node.child_by_field_id(ctx.ids.f_object),
+                            obj_node.child_by_field_id(ctx.ids.f_attribute),
                         ) {
                             let task_name = ctx.text(task_attr).trim();
                             let recv_mod = clean_receiver(ctx.text(mod_obj).trim());
@@ -6104,10 +6385,9 @@ fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>
     // e.g. `opt.and_then(saved::from_json)`, `items.map(Tabs::from_json)`, `Some(mod::handler)`!
     // Must run BEFORE `is_noise_call(callee)` because `.map`/`.filter`/`Some` are filtered as noise.
     if ctx.language == Language::Rust {
-        if let Some(args) = node.child_by_field_name("arguments") {
-            let mut cursor = args.walk();
-            for child in args.named_children(&mut cursor) {
-                if matches!(child.kind(), "scoped_identifier" | "generic_function") {
+        if let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) {
+            for child in args.named_children(cursor) {
+                if matches!(ctx.kind_of(child), "scoped_identifier" | "generic_function") {
                     let arg_raw = ctx.text(child).trim();
                     let arg_no_turbo = strip_rust_turbofish(arg_raw);
                     if let Some((alhs, arhs)) = arg_no_turbo.rsplit_once("::") {
@@ -6222,10 +6502,9 @@ fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>
         Language::TypeScript | Language::Tsx | Language::JavaScript
     ) && callee == "invoke"
     {
-        if let Some(args) = node.child_by_field_name("arguments") {
-            let mut cursor = args.walk();
-            for child in args.children(&mut cursor) {
-                if matches!(child.kind(), "string" | "template_string") {
+        if let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) {
+            for child in args.children(cursor) {
+                if matches!(ctx.kind_of(child), "string" | "template_string") {
                     let cmd = ctx
                         .text(child)
                         .trim_matches(|c| c == '"' || c == '\'' || c == '`')
@@ -6257,7 +6536,7 @@ fn extract_call<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>
 fn extract_rust_macro_calls(macro_node: Node, ctx: &mut ExtractCtx) {
     let mut cursor = macro_node.walk();
     for child in macro_node.children(&mut cursor) {
-        if child.kind() == "token_tree" {
+        if ctx.kind_of(child) == "token_tree" {
             scan_rust_token_tree(child, ctx);
         }
     }
@@ -6273,17 +6552,17 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
     let mut i = 0;
     while i < children.len() {
         let ch = children[i];
-        if ch.kind() == "token_tree" {
+        if ctx.kind_of(ch) == "token_tree" {
             scan_rust_token_tree(ch, ctx);
             i += 1;
             continue;
         }
         // Check if `children[i]` is an identifier followed by a `token_tree` starting with `(`
         // OR turbofish `::<...>` followed by `(`
-        if ch.kind() == "identifier" {
+        if ctx.kind_of(ch) == "identifier" {
             let mut next_call_idx: Option<usize> = None;
             if let Some(ntt) = children.get(i + 1).copied() {
-                if ntt.kind() == "token_tree" && ctx.text(ntt).starts_with('(') {
+                if ctx.kind_of(ntt) == "token_tree" && ctx.text(ntt).starts_with('(') {
                     next_call_idx = Some(i + 1);
                 } else if ctx.text(ntt).trim() == "::" {
                     // Scan past `< ... >` turbofish type arguments to check for trailing `(...)`
@@ -6298,7 +6577,7 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
                                 depth -= 1;
                                 if depth == 0 {
                                     if let Some(after) = children.get(j + 1).copied() {
-                                        if after.kind() == "token_tree" && ctx.text(after).starts_with('(') {
+                                        if ctx.kind_of(after) == "token_tree" && ctx.text(after).starts_with('(') {
                                             next_call_idx = Some(j + 1);
                                         }
                                     }
@@ -6308,7 +6587,7 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
                                 depth -= 2;
                                 if depth <= 0 {
                                     if let Some(after) = children.get(j + 1).copied() {
-                                        if after.kind() == "token_tree" && ctx.text(after).starts_with('(') {
+                                        if ctx.kind_of(after) == "token_tree" && ctx.text(after).starts_with('(') {
                                             next_call_idx = Some(j + 1);
                                         }
                                     }
@@ -6328,7 +6607,7 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
                     let receiver = if i >= 2 {
                         let sep = ctx.text(children[i - 1]).trim();
                         let prev = children[i - 2];
-                        if (sep == "::" || sep == ".") && prev.kind() == "identifier" {
+                        if (sep == "::" || sep == ".") && ctx.kind_of(prev) == "identifier" {
                             let pt = ctx.text(prev).trim();
                             if sep == "::"
                                 && pt
@@ -6542,7 +6821,7 @@ fn extract_rust_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
     let line = node.start_position().row + 1;
     match kind {
         "struct_expression" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
+            if let Some(name_node) = node.child_by_field_id(ctx.ids.f_name) {
                 let raw = ctx.text(name_node).trim();
                 for seg in raw.split("::") {
                     emit_rust_type_ref(seg, line, ctx);
@@ -6550,7 +6829,7 @@ fn extract_rust_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             }
         }
         "tuple_struct_pattern" | "struct_pattern" => {
-            if let Some(ty_node) = node.child_by_field_name("type") {
+            if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
                 let raw = ctx.text(ty_node).trim();
                 for seg in raw.split("::") {
                     emit_rust_type_ref(seg, line, ctx);
@@ -6561,10 +6840,10 @@ fn extract_rust_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             // Skip `use ...;` declarations (handled by Layer 1 imports)
             let mut cur = ctx.parent_of(node);
             while let Some(p) = cur {
-                if p.kind() == "use_declaration" {
+                if ctx.kind_of(p) == "use_declaration" {
                     return;
                 }
-                if matches!(p.kind(), "function_item" | "block" | "impl_item" | "source_file") {
+                if matches!(ctx.kind_of(p), "function_item" | "block" | "impl_item" | "source_file") {
                     break;
                 }
                 cur = ctx.parent_of(p);
@@ -6579,24 +6858,24 @@ fn extract_rust_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             // and the `impl Foo` header target (methods inside `impl Foo` already link to `Foo`).
             if let Some(parent) = ctx.parent_of(node) {
                 if matches!(
-                    parent.kind(),
+                    ctx.kind_of(parent),
                     "struct_item" | "enum_item" | "trait_item" | "type_item"
                 ) && parent
-                    .child_by_field_name("name")
+                    .child_by_field_id(ctx.ids.f_name)
                     .map(|n| n.id() == node.id())
                     .unwrap_or(false)
                 {
                     return;
                 }
-                if parent.kind() == "impl_item"
+                if ctx.kind_of(parent) == "impl_item"
                     && parent
-                        .child_by_field_name("type")
+                        .child_by_field_id(ctx.ids.f_type)
                         .map(|n| n.id() == node.id())
                         .unwrap_or(false)
                 {
                     return;
                 }
-                if parent.kind() == "type_parameter" {
+                if ctx.kind_of(parent) == "type_parameter" {
                     return;
                 }
             }
@@ -6614,7 +6893,7 @@ fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
         "type_identifier" => {
             if let Some(parent) = ctx.parent_of(node) {
                 if matches!(
-                    parent.kind(),
+                    ctx.kind_of(parent),
                     "interface_declaration"
                         | "type_alias_declaration"
                         | "class_declaration"
@@ -6622,7 +6901,7 @@ fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
                         | "enum_declaration"
                         | "type_parameter"
                 ) && parent
-                    .child_by_field_name("name")
+                    .child_by_field_id(ctx.ids.f_name)
                     .map(|n| n.id() == node.id())
                     .unwrap_or(false)
                 {
@@ -6632,7 +6911,7 @@ fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
             emit_rust_type_ref(ctx.text(node).trim(), line, ctx);
         }
         "new_expression" => {
-            if let Some(ctor) = node.child_by_field_name("constructor") {
+            if let Some(ctor) = node.child_by_field_id(ctx.ids.f_constructor) {
                 let raw = ctx.text(ctor).trim();
                 let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
                 emit_rust_type_ref(leaf, line, ctx);
@@ -6647,7 +6926,7 @@ fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
 /// wrapped `memo`/`forwardRef` components, class components, and compound member components
 /// all link uniformly through the call resolver.
 fn extract_ts_jsx_call(node: Node, ctx: &mut ExtractCtx) {
-    let Some(name_node) = node.child_by_field_name("name") else {
+    let Some(name_node) = node.child_by_field_id(ctx.ids.f_name) else {
         return;
     };
     let raw = ctx.text(name_node).trim();
@@ -6694,11 +6973,11 @@ fn extract_ts_jsx_call(node: Node, ctx: &mut ExtractCtx) {
 fn extract_ts_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let mut is_lhs_write = false;
     if let Some(parent) = ctx.parent_of(node) {
-        let pk = parent.kind();
+        let pk = ctx.kind_of(parent);
         // Skip `obj.method(...)` — already captured by `extract_call`
         if pk == "call_expression"
             && parent
-                .child_by_field_name("function")
+                .child_by_field_id(ctx.ids.f_function)
                 .map(|n| n.id() == node.id())
                 .unwrap_or(false)
         {
@@ -6707,7 +6986,7 @@ fn extract_ts_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         // Skip `new ns.Cls()` — captured by `extract_ts_type_ref`
         if pk == "new_expression"
             && parent
-                .child_by_field_name("constructor")
+                .child_by_field_id(ctx.ids.f_constructor)
                 .map(|n| n.id() == node.id())
                 .unwrap_or(false)
         {
@@ -6715,7 +6994,7 @@ fn extract_ts_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         }
         if matches!(pk, "assignment_expression" | "augmented_assignment_expression")
             && parent
-                .child_by_field_name("left")
+                .child_by_field_id(ctx.ids.f_left)
                 .map(|n| n.id() == node.id())
                 .unwrap_or(false)
         {
@@ -6725,10 +7004,10 @@ fn extract_ts_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
             return;
         }
     }
-    let Some(obj_node) = node.child_by_field_name("object") else {
+    let Some(obj_node) = node.child_by_field_id(ctx.ids.f_object) else {
         return;
     };
-    let Some(prop_node) = node.child_by_field_name("property") else {
+    let Some(prop_node) = node.child_by_field_id(ctx.ids.f_property) else {
         return;
     };
     let attr = ctx.text(prop_node).trim();
@@ -6764,13 +7043,13 @@ fn extract_ts_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
 
 /// Capture destructured getter reads (`const { middlewares, injectables } = moduleRef`).
 fn extract_ts_destructured_property_reads(node: Node, ctx: &mut ExtractCtx) {
-    let Some(name_node) = node.child_by_field_name("name") else {
+    let Some(name_node) = node.child_by_field_id(ctx.ids.f_name) else {
         return;
     };
-    if name_node.kind() != "object_pattern" {
+    if ctx.kind_of(name_node) != "object_pattern" {
         return;
     }
-    let Some(val_node) = node.child_by_field_name("value") else {
+    let Some(val_node) = node.child_by_field_id(ctx.ids.f_value) else {
         return;
     };
     let obj_raw = ctx.text(val_node).trim();
@@ -6784,12 +7063,12 @@ fn extract_ts_destructured_property_reads(node: Node, ctx: &mut ExtractCtx) {
     }
     let mut cursor = name_node.walk();
     for ch in name_node.named_children(&mut cursor) {
-        let prop_name = match ch.kind() {
+        let prop_name = match ctx.kind_of(ch) {
             "shorthand_property_identifier_pattern" => Some(ctx.text(ch).trim()),
-            "pair_pattern" => ch.child_by_field_name("key").map(|k| ctx.text(k).trim()),
+            "pair_pattern" => ch.child_by_field_id(ctx.ids.f_key).map(|k| ctx.text(k).trim()),
             "object_assignment_pattern" => ch
-                .child_by_field_name("left")
-                .filter(|l| l.kind() == "shorthand_property_identifier_pattern")
+                .child_by_field_id(ctx.ids.f_left)
+                .filter(|l| ctx.kind_of(l) == "shorthand_property_identifier_pattern")
                 .map(|l| ctx.text(l).trim()),
             _ => None,
         };
@@ -6819,7 +7098,7 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
         return;
     }
     let line = expr.start_position().row + 1;
-    match expr.kind() {
+    match ctx.kind_of(expr) {
         "identifier" => {
             let name = ctx.text(expr).trim();
             if name.len() >= 2
@@ -6871,8 +7150,8 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
         }
         "member_expression" => {
             if let (Some(obj_node), Some(prop_node)) = (
-                expr.child_by_field_name("object"),
-                expr.child_by_field_name("property"),
+                expr.child_by_field_id(ctx.ids.f_object),
+                expr.child_by_field_id(ctx.ids.f_property),
             ) {
                 let prop = ctx.text(prop_node).trim();
                 let obj_raw = ctx.text(obj_node).trim();
@@ -6901,33 +7180,33 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
         }
         "binary_expression" => {
             let op = expr
-                .child_by_field_name("operator")
+                .child_by_field_id(ctx.ids.f_operator)
                 .map(|o| ctx.text(o).trim())
                 .unwrap_or("");
             if matches!(op, "||" | "??" | "&&") {
-                if let Some(l) = expr.child_by_field_name("left") {
+                if let Some(l) = expr.child_by_field_id(ctx.ids.f_left) {
                     emit_ts_value_expr(l, ctx, depth + 1);
                 }
-                if let Some(r) = expr.child_by_field_name("right") {
+                if let Some(r) = expr.child_by_field_id(ctx.ids.f_right) {
                     emit_ts_value_expr(r, ctx, depth + 1);
                 }
             }
         }
         "ternary_expression" => {
-            if let Some(c) = expr.child_by_field_name("consequence") {
+            if let Some(c) = expr.child_by_field_id(ctx.ids.f_consequence) {
                 emit_ts_value_expr(c, ctx, depth + 1);
             }
-            if let Some(a) = expr.child_by_field_name("alternative") {
+            if let Some(a) = expr.child_by_field_id(ctx.ids.f_alternative) {
                 emit_ts_value_expr(a, ctx, depth + 1);
             }
         }
         "call_expression" => {
             // Capture `this.onClick.bind(this)` / `handler.bind(null)` passed as a callback value
-            if let Some(func) = expr.child_by_field_name("function") {
-                if func.kind() == "member_expression" {
+            if let Some(func) = expr.child_by_field_id(ctx.ids.f_function) {
+                if ctx.kind_of(func) == "member_expression" {
                     if let (Some(obj), Some(prop)) = (
-                        func.child_by_field_name("object"),
-                        func.child_by_field_name("property"),
+                        func.child_by_field_id(ctx.ids.f_object),
+                        func.child_by_field_id(ctx.ids.f_property),
                     ) {
                         if ctx.text(prop).trim() == "bind" {
                             emit_ts_value_expr(obj, ctx, depth + 1);
@@ -6945,35 +7224,38 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
 /// (e.g. `setTimeout(useLater, 10)`, `onClick={handleSave}`, `onContextMenu={this.handleMenu}`,
 /// `const x = React.useSyncExternalStore || polyfill`, `{ value: drainBuffer }`, `@Sealed`)
 /// using strict `@val` / `@val:<recv>` tags resolved ONLY against lexical imports & same-file symbols.
-fn extract_ts_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
+fn extract_ts_value_ref<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    ctx: &mut ExtractCtx<'a, 't>,
+    cursor: &mut tree_sitter::TreeCursor<'t>,
+) {
     match kind {
         "call_expression" => {
-            if let Some(args) = node.child_by_field_name("arguments") {
-                let mut cursor = args.walk();
-                for ch in args.named_children(&mut cursor) {
+            if let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) {
+                for ch in args.named_children(cursor) {
                     emit_ts_value_expr(ch, ctx, 0);
                 }
             }
             // `(useExplicit ? createExplicitOptimizer : createOptimizer)(env)`: the chosen function is
             // called, so each branch is a reference.
-            if let Some(f) = node.child_by_field_name("function") {
-                if f.kind() == "parenthesized_expression"
+            if let Some(f) = node.child_by_field_id(ctx.ids.f_function) {
+                if ctx.kind_of(f) == "parenthesized_expression"
                     && f.named_child(0)
-                        .is_some_and(|i| matches!(i.kind(), "ternary_expression" | "binary_expression"))
+                        .is_some_and(|i| matches!(ctx.kind_of(i), "ternary_expression" | "binary_expression"))
                 {
                     emit_ts_value_expr(f, ctx, 0);
                 }
             }
         }
         "pair" => {
-            if let Some(val) = node.child_by_field_name("value") {
+            if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
                 emit_ts_value_expr(val, ctx, 0);
             }
         }
         "object" => {
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                if ch.kind() == "shorthand_property_identifier" {
+            for ch in node.named_children(cursor) {
+                if ctx.kind_of(ch) == "shorthand_property_identifier" {
                     let name = ctx.text(ch).trim();
                     if name.len() >= 2 && is_ident(name) {
                         ctx.calls.push(ParsedCall {
@@ -6987,8 +7269,7 @@ fn extract_ts_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx
             }
         }
         "array" => {
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
+            for ch in node.named_children(cursor) {
                 emit_ts_value_expr(ch, ctx, 0);
             }
         }
@@ -6996,7 +7277,7 @@ fn extract_ts_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx
             // Bare decorator without parens: `@Sealed class Foo {}` (parenthesized `@Injectable()`
             // is already captured by `extract_call` via its `call_expression` child).
             if let Some(expr) = node.named_child(0) {
-                if expr.kind() != "call_expression" {
+                if ctx.kind_of(expr) != "call_expression" {
                     emit_ts_value_expr(expr, ctx, 0);
                 }
             }
@@ -7004,9 +7285,8 @@ fn extract_ts_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx
         "jsx_attribute" => {
             // JSX prop expressions: `onClick={handleSave}`, `onPointerDown={this.onPointerDown}`,
             // `onContextMenu={this.handleCanvasContextMenu.bind(this)}`
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                if ch.kind() == "jsx_expression" {
+            for ch in node.named_children(cursor) {
+                if ctx.kind_of(ch) == "jsx_expression" {
                     if let Some(inner) = ch.named_child(0) {
                         emit_ts_value_expr(inner, ctx, 0);
                     }
@@ -7014,22 +7294,22 @@ fn extract_ts_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx
             }
         }
         "variable_declarator" | "public_field_definition" | "field_definition" => {
-            if let Some(val) = node.child_by_field_name("value") {
-                if !matches!(val.kind(), "arrow_function" | "function_expression") {
+            if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
+                if !matches!(ctx.kind_of(val), "arrow_function" | "function_expression") {
                     emit_ts_value_expr(val, ctx, 0);
                 }
             }
         }
         "assignment_expression" => {
-            if let Some(rhs) = node.child_by_field_name("right") {
-                if !matches!(rhs.kind(), "arrow_function" | "function_expression") {
+            if let Some(rhs) = node.child_by_field_id(ctx.ids.f_right) {
+                if !matches!(ctx.kind_of(rhs), "arrow_function" | "function_expression") {
                     emit_ts_value_expr(rhs, ctx, 0);
                 }
             }
         }
         "return_statement" => {
             if let Some(expr) = node.named_child(0) {
-                if !matches!(expr.kind(), "arrow_function" | "function_expression") {
+                if !matches!(ctx.kind_of(expr), "arrow_function" | "function_expression") {
                     emit_ts_value_expr(expr, ctx, 0);
                 }
             }
@@ -7045,7 +7325,7 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
         return;
     }
     let line = expr.start_position().row + 1;
-    match expr.kind() {
+    match ctx.kind_of(expr) {
         "identifier" => {
             let name = ctx.text(expr).trim();
             if name.len() >= 2
@@ -7112,8 +7392,8 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
         }
         "attribute" => {
             if let (Some(obj_node), Some(attr_node)) = (
-                expr.child_by_field_name("object"),
-                expr.child_by_field_name("attribute"),
+                expr.child_by_field_id(ctx.ids.f_object),
+                expr.child_by_field_id(ctx.ids.f_attribute),
             ) {
                 let attr = ctx.text(attr_node).trim();
                 let obj_raw = ctx.text(obj_node).trim();
@@ -7138,10 +7418,10 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
             }
         }
         "boolean_operator" => {
-            if let Some(l) = expr.child_by_field_name("left") {
+            if let Some(l) = expr.child_by_field_id(ctx.ids.f_left) {
                 emit_py_value_expr(l, ctx, depth + 1);
             }
-            if let Some(r) = expr.child_by_field_name("right") {
+            if let Some(r) = expr.child_by_field_id(ctx.ids.f_right) {
                 emit_py_value_expr(r, ctx, depth + 1);
             }
         }
@@ -7161,15 +7441,19 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
 /// returns, assignments, or collection entries (e.g. `asyncio.to_thread(generate_pdf_response, ...)`,
 /// `tasks.add_task(fn)`, `Depends(get_db)`, `HANDLERS = [fn]`, `return fn`) using strict `@val` /
 /// `@val:<recv>` tags resolved ONLY against lexical imports & same-file symbols.
-fn extract_py_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
+fn extract_py_value_ref<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    ctx: &mut ExtractCtx<'a, 't>,
+    cursor: &mut tree_sitter::TreeCursor<'t>,
+) {
     match kind {
         "call" => {
-            if let Some(args) = node.child_by_field_name("arguments") {
-                let mut cursor = args.walk();
-                for ch in args.named_children(&mut cursor) {
-                    match ch.kind() {
+            if let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) {
+                for ch in args.named_children(cursor) {
+                    match ctx.kind_of(ch) {
                         "keyword_argument" => {
-                            if let Some(val) = ch.child_by_field_name("value") {
+                            if let Some(val) = ch.child_by_field_id(ctx.ids.f_value) {
                                 emit_py_value_expr(val, ctx, 0);
                             }
                         }
@@ -7184,29 +7468,27 @@ fn extract_py_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx
             }
         }
         "return_statement" => {
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
+            for ch in node.named_children(cursor) {
                 emit_py_value_expr(ch, ctx, 0);
             }
         }
         "assignment" => {
-            if let Some(rhs) = node.child_by_field_name("right") {
+            if let Some(rhs) = node.child_by_field_id(ctx.ids.f_right) {
                 emit_py_value_expr(rhs, ctx, 0);
             }
         }
         "pair" => {
-            if let Some(val) = node.child_by_field_name("value") {
+            if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
                 emit_py_value_expr(val, ctx, 0);
             }
         }
         "list" | "tuple" | "set" => {
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
+            for ch in node.named_children(cursor) {
                 emit_py_value_expr(ch, ctx, 0);
             }
         }
         "default_parameter" | "typed_default_parameter" => {
-            if let Some(val) = node.child_by_field_name("value") {
+            if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
                 emit_py_value_expr(val, ctx, 0);
             }
         }
@@ -7214,8 +7496,7 @@ fn extract_py_value_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx
             // Capture identity/equality checks against function values (`assert svc._now is naive_utc_now`)
             let txt = ctx.text(node);
             if txt.contains(" is ") || txt.contains(" == ") || txt.contains(" != ") {
-                let mut cursor = node.walk();
-                for ch in node.named_children(&mut cursor) {
+                for ch in node.named_children(cursor) {
                     emit_py_value_expr(ch, ctx, 0);
                 }
             }
@@ -7268,13 +7549,13 @@ fn extract_py_dynamic_imports(node: Node, ctx: &mut ExtractCtx) {
     if !in_top_or_getattr {
         return;
     }
-    let Some(lhs) = node.child_by_field_name("left") else {
+    let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) else {
         return;
     };
-    let Some(rhs) = node.child_by_field_name("right") else {
+    let Some(rhs) = node.child_by_field_id(ctx.ids.f_right) else {
         return;
     };
-    if rhs.kind() != "dictionary" {
+    if ctx.kind_of(rhs) != "dictionary" {
         return;
     }
     let lhs_l = ctx.text(lhs).trim().to_ascii_lowercase();
@@ -7309,16 +7590,16 @@ fn extract_py_dynamic_imports(node: Node, ctx: &mut ExtractCtx) {
 
     let mut cursor = rhs.walk();
     for pair in rhs.named_children(&mut cursor) {
-        if pair.kind() != "pair" {
+        if ctx.kind_of(pair) != "pair" {
             continue;
         }
-        let Some(k_node) = pair.child_by_field_name("key") else {
+        let Some(k_node) = pair.child_by_field_id(ctx.ids.f_key) else {
             continue;
         };
-        let Some(v_node) = pair.child_by_field_name("value") else {
+        let Some(v_node) = pair.child_by_field_id(ctx.ids.f_value) else {
             continue;
         };
-        if k_node.kind() != "string" {
+        if ctx.kind_of(k_node) != "string" {
             continue;
         }
         let Some(sym_name) = unquote(ctx.text(k_node)) else {
@@ -7329,13 +7610,13 @@ fn extract_py_dynamic_imports(node: Node, ctx: &mut ExtractCtx) {
         }
         let line = pair.start_position().row + 1;
         let mut parsed: Option<(String, String)> = None;
-        if v_node.kind() == "string" {
+        if ctx.kind_of(v_node) == "string" {
             if let Some(m) = unquote(ctx.text(v_node)) {
                 if looks_like_mod(&m) {
                     parsed = Some((m, sym_name.clone()));
                 }
             }
-        } else if v_node.kind() == "tuple" {
+        } else if ctx.kind_of(v_node) == "tuple" {
             let mut tc = v_node.walk();
             let elems: Vec<Node> = v_node.named_children(&mut tc).collect();
             if elems.len() == 2 {
@@ -7410,7 +7691,7 @@ fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
                 | "total_ordering"
         )
     };
-    match expr.kind() {
+    match ctx.kind_of(expr) {
         "identifier" => {
             let name = ctx.text(expr).trim();
             if is_ident(name) && !is_builtin_decorator(name) {
@@ -7423,10 +7704,10 @@ fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
             }
         }
         "attribute" => {
-            let Some(obj_node) = expr.child_by_field_name("object") else {
+            let Some(obj_node) = expr.child_by_field_id(ctx.ids.f_object) else {
                 return;
             };
-            let Some(attr_node) = expr.child_by_field_name("attribute") else {
+            let Some(attr_node) = expr.child_by_field_id(ctx.ids.f_attribute) else {
                 return;
             };
             let attr = ctx.text(attr_node).trim();
@@ -7451,11 +7732,11 @@ fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
 fn extract_py_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let mut is_lhs_write = false;
     if let Some(parent) = ctx.parent_of(node) {
-        let pk = parent.kind();
+        let pk = ctx.kind_of(parent);
         // Skip `obj.method(...)` — already captured by `extract_call`
         if pk == "call"
             && parent
-                .child_by_field_name("function")
+                .child_by_field_id(ctx.ids.f_function)
                 .map(|n| n.id() == node.id())
                 .unwrap_or(false)
         {
@@ -7464,7 +7745,7 @@ fn extract_py_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         // Tag LHS attribute writes (`self._closed = True`, `self.base_url = url`) as `@prop_set:`
         if matches!(pk, "assignment" | "augmented_assignment")
             && parent
-                .child_by_field_name("left")
+                .child_by_field_id(ctx.ids.f_left)
                 .map(|n| n.id() == node.id())
                 .unwrap_or(false)
         {
@@ -7484,7 +7765,7 @@ fn extract_py_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         // Skip module-path prefixes before a class/type access (`urllib.request.Request`,
         // `http.cookiejar.Cookie`) and anything inside a `class Foo(urllib.request.Request):` base list.
         if pk == "attribute" {
-            if let Some(p_attr) = parent.child_by_field_name("attribute") {
+            if let Some(p_attr) = parent.child_by_field_id(ctx.ids.f_attribute) {
                 if ctx
                     .text(p_attr)
                     .trim()
@@ -7499,14 +7780,14 @@ fn extract_py_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         }
         let mut anc = Some(parent);
         while let Some(a) = anc {
-            if a.kind() == "attribute" {
+            if ctx.kind_of(a) == "attribute" {
                 anc = ctx.parent_of(a);
                 continue;
             }
-            if a.kind() == "argument_list"
+            if ctx.kind_of(a) == "argument_list"
                 && ctx
                     .parent_of(a)
-                    .map(|gp| gp.kind() == "class_definition")
+                    .map(|gp| ctx.kind_of(gp) == "class_definition")
                     .unwrap_or(false)
             {
                 return;
@@ -7514,10 +7795,10 @@ fn extract_py_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
             break;
         }
     }
-    let Some(obj_node) = node.child_by_field_name("object") else {
+    let Some(obj_node) = node.child_by_field_id(ctx.ids.f_object) else {
         return;
     };
-    let Some(attr_node) = node.child_by_field_name("attribute") else {
+    let Some(attr_node) = node.child_by_field_id(ctx.ids.f_attribute) else {
         return;
     };
     let attr = ctx.text(attr_node).trim();
@@ -7557,9 +7838,9 @@ fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
     match kind {
         "type_identifier" => {
             if let Some(parent) = ctx.parent_of(node) {
-                if parent.kind() == "type_spec"
+                if ctx.kind_of(parent) == "type_spec"
                     && parent
-                        .child_by_field_name("name")
+                        .child_by_field_id(ctx.ids.f_name)
                         .map(|n| n.id() == node.id())
                         .unwrap_or(false)
                 {
@@ -7569,7 +7850,7 @@ fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
             emit_rust_type_ref(ctx.text(node).trim(), line, ctx);
         }
         "composite_literal" => {
-            if let Some(ty) = node.child_by_field_name("type") {
+            if let Some(ty) = node.child_by_field_id(ctx.ids.f_type) {
                 let raw = ctx.text(ty).trim();
                 let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
                 emit_rust_type_ref(leaf, line, ctx);
@@ -7582,7 +7863,7 @@ fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
 /// Extract GPUI-style `actions!(namespace, [OpenNote, CloseTab, ...])` macro action definitions
 /// so `ripgraph impact OpenNote` and `ripgraph query OpenNote` find both definition and usages.
 fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
-    let Some(macro_node) = node.child_by_field_name("macro") else {
+    let Some(macro_node) = node.child_by_field_id(ctx.ids.f_macro) else {
         return false;
     };
     let raw_name = ctx.text(macro_node).trim();
@@ -7593,7 +7874,7 @@ fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
     let mut tt_node = None;
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
-        if ch.kind() == "token_tree" {
+        if ctx.kind_of(ch) == "token_tree" {
             tt_node = Some(ch);
             break;
         }
@@ -7606,7 +7887,7 @@ fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
     let mut list_tt = None;
     let mut tc = tt.walk();
     for ch in tt.children(&mut tc) {
-        if ch.kind() == "token_tree" && ctx.text(ch).starts_with('[') {
+        if ctx.kind_of(ch) == "token_tree" && ctx.text(ch).starts_with('[') {
             list_tt = Some(ch);
             break;
         }
@@ -7615,7 +7896,7 @@ fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
     let mut found = false;
     let mut lc = target_tt.walk();
     for ch in target_tt.children(&mut lc) {
-        if ch.kind() == "identifier" {
+        if ctx.kind_of(ch) == "identifier" {
             let ident = ctx.text(ch).trim();
             if ident.len() >= 2
                 && ident
@@ -7646,16 +7927,32 @@ fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
 }
 
 fn has_rust_macro_export_attr<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> bool {
+    let k_attr = ctx.ids.k_attribute_item;
+    let k_lc = ctx.ids.k_line_comment;
+    let k_bc = ctx.ids.k_block_comment;
+    if let Some(prevs) = ctx.prev_siblings(node) {
+        for &sib in prevs.iter().rev() {
+            let sk = sib.kind_id();
+            if sk == k_attr {
+                if ctx.text(sib).contains("macro_export") {
+                    return true;
+                }
+            } else if sk != k_lc && sk != k_bc {
+                break;
+            }
+        }
+        return false;
+    }
     let mut cur = ctx.prev_sibling_of(node);
     while let Some(sib) = cur {
-        if sib.kind() == "attribute_item" {
-            let txt = ctx.text(sib);
-            if txt.contains("macro_export") {
+        let sk = sib.kind_id();
+        if sk == k_attr {
+            if ctx.text(sib).contains("macro_export") {
                 return true;
             }
-            cur = ctx.prev_sibling_of(sib);
-        } else if sib.kind() == "line_comment" || sib.kind() == "block_comment" {
-            cur = ctx.prev_sibling_of(sib);
+            cur = sib.prev_sibling();
+        } else if sk == k_lc || sk == k_bc {
+            cur = sib.prev_sibling();
         } else {
             break;
         }
@@ -7667,7 +7964,7 @@ fn has_rust_macro_export_attr<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) 
 /// by padding newlines to the token tree's starting row so every extracted symbol, call, import,
 /// and binding preserves its exact 1-based line number in the original file.
 fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
-    let Some(macro_node) = node.child_by_field_name("macro") else {
+    let Some(macro_node) = ctx.field(node, ctx.ids.f_macro) else {
         return false;
     };
     let raw_name = ctx.text(macro_node).trim();
@@ -7680,8 +7977,9 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
 
     let mut tt_node = None;
     let mut cursor = node.walk();
+    let k_tt = ctx.ids.k_token_tree;
     for ch in node.children(&mut cursor) {
-        if ch.kind() == "token_tree" {
+        if ch.kind_id() == k_tt {
             tt_node = Some(ch);
             break;
         }
@@ -7721,14 +8019,23 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
     }
     padded.push_str(inner);
 
-    let mut parser = Parser::new();
-    if parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .is_err()
-    {
-        return false;
-    }
-    let Some(sub_tree) = parser.parse(&padded, None) else {
+    let sub_tree = TS_PARSER_POOL.with(|pool_cell| {
+        let mut pool = pool_cell.borrow_mut();
+        if let Some((parser, _)) = pool.get_mut(&Language::Rust) {
+            parser.parse(&padded, None)
+        } else {
+            let mut parser = Parser::new();
+            let ts_lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+            if parser.set_language(&ts_lang).is_err() {
+                return None;
+            }
+            let t = parser.parse(&padded, None);
+            let ids = LangTables::for_language(Language::Rust, &ts_lang);
+            pool.insert(Language::Rust, (parser, ids));
+            t
+        }
+    });
+    let Some(sub_tree) = sub_tree else {
         return false;
     };
 
@@ -7736,6 +8043,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         source: &padded,
         lines: padded.lines().collect(),
         language: Language::Rust,
+        ids: ctx.ids,
         file_is_test: ctx.file_is_test,
         in_test_depth: ctx.in_test_depth,
         in_type_checking_depth: 0,
@@ -7746,23 +8054,24 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         imports: Vec::new(),
         calls: Vec::new(),
         local_bindings: Vec::new(),
-        local_binding_index: std::collections::HashMap::new(),
+        local_binding_index: FastMap::default(),
         field_types: Vec::new(),
         literals: Vec::new(),
         scope_stack: ctx.scope_stack.clone(),
         active_fn_stack: Vec::new(),
         macro_depth: ctx.macro_depth + 1,
-        seen_type_refs: std::collections::HashSet::new(),
-        local_reexports: std::collections::HashSet::new(),
-        ts_value_idents: std::collections::HashSet::new(),
-        ts_decorated_param_types: std::collections::HashSet::new(),
-        seen_nested_qnames: std::collections::HashSet::new(),
+        seen_type_refs: FastSet::default(),
+        local_reexports: FastSet::default(),
+        ts_value_idents: FastSet::default(),
+        ts_decorated_param_types: FastSet::default(),
+        seen_nested_qnames: FastSet::default(),
         nested_spans: Vec::new(),
-        returned_idents: std::collections::HashSet::new(),
-        local_obj_return_idents: std::collections::HashMap::new(),
-        ts_method_last_idx: std::collections::HashMap::new(),
-        ts_class_body_methods: std::cell::RefCell::new(std::collections::HashMap::new()),
+        returned_idents: FastSet::default(),
+        local_obj_return_idents: FastMap::default(),
+        ts_method_last_idx: FastMap::default(),
+        ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),
         ancestors: Vec::with_capacity(64),
+        sibling_arena: Vec::with_capacity(64),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);
 
@@ -8039,7 +8348,7 @@ fn is_inside_import_or_export<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) 
             break;
         };
         if matches!(
-            p.kind(),
+            ctx.kind_of(p),
             "import_statement"
                 | "export_statement"
                 | "import_spec"
@@ -8059,7 +8368,7 @@ fn is_inside_import_or_export<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) 
 /// - `it('should work', ...)` / `test(...)` -> `(false, "it(\"should work\")", true)` (emits test symbol + fn scope)
 /// - `beforeEach(...)` / `afterEach(...)` / `beforeAll` / `afterAll` -> `(false, "beforeEach", false)` (fn scope only)
 fn extract_js_test_block(node: Node, ctx: &ExtractCtx) -> Option<(bool, String, bool)> {
-    let func_node = node.child_by_field_name("function")?;
+    let func_node = node.child_by_field_id(ctx.ids.f_function)?;
     let func_txt = ctx.text(func_node).trim();
     let head = func_txt.split('.').next().unwrap_or(func_txt).trim();
     let is_suite = matches!(head, "describe" | "context" | "suite");
@@ -8069,14 +8378,14 @@ fn extract_js_test_block(node: Node, ctx: &ExtractCtx) -> Option<(bool, String, 
         return None;
     }
 
-    let args = node.child_by_field_name("arguments")?;
+    let args = node.child_by_field_id(ctx.ids.f_arguments)?;
     // Confirm a callback function exists among arguments so we don't match plain helper calls
     let mut has_callback = false;
     let mut first_str: Option<String> = None;
     let mut cursor = args.walk();
     for ch in args.named_children(&mut cursor) {
         if first_str.is_none()
-            && matches!(ch.kind(), "string" | "template_string")
+            && matches!(ctx.kind_of(ch), "string" | "template_string")
         {
             let raw = ctx
                 .text(ch)
@@ -8088,7 +8397,7 @@ fn extract_js_test_block(node: Node, ctx: &ExtractCtx) -> Option<(bool, String, 
                 first_str = Some(truncate_str(&raw, 48));
             }
         }
-        if matches!(ch.kind(), "arrow_function" | "function_expression" | "function") {
+        if matches!(ctx.kind_of(ch), "arrow_function" | "function_expression" | "function") {
             has_callback = true;
         }
     }
@@ -8177,6 +8486,55 @@ fn is_interesting_literal(s: &str) -> bool {
             });
     }
     false
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (i, w) in raw.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+/// Single-pass equivalent of `truncate_str(&raw.split_whitespace().take(max_words).collect::<Vec<_>>().join(" "), max_chars)`.
+fn collapse_and_truncate(raw: &str, max_words: usize, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(2).min(4096)));
+    let mut chars = 0usize;
+    let mut last_char_byte = 0usize;
+    let mut truncated = false;
+    for (wi, word) in raw.split_whitespace().take(max_words).enumerate() {
+        if wi > 0 {
+            if chars == max_chars {
+                truncated = true;
+                break;
+            }
+            last_char_byte = out.len();
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars == max_chars {
+                truncated = true;
+                break;
+            }
+            last_char_byte = out.len();
+            out.push(ch);
+            chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        if max_chars > 0 {
+            out.truncate(last_char_byte);
+        }
+        out.push('…');
+    }
+    out
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

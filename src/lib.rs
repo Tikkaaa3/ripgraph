@@ -7,6 +7,7 @@ pub mod packer;
 #[cfg(windows)]
 mod loopback;
 pub mod parser;
+pub(crate) mod parser_tables;
 pub mod reranker;
 pub mod resolver;
 pub mod setup;
@@ -752,31 +753,40 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let skipped = std::sync::Mutex::new(Vec::new());
     store.set_meta("index_inputs", "")?;
 
-    let (repo_files, repo_configs, repo_dirs) = git::list_repo_files_configs_and_dirs(repo_root)?;
+    let (repo_files, repo_configs, repo_dirs) =
+        git::list_repo_files_with_stats_configs_and_dirs(repo_root)?;
     let cfg_scan = resolver::seed_config_scan(repo_root, repo_configs);
     let removed_paths: Vec<_> = if existing.is_empty() {
         Vec::new()
     } else {
-        let keep: HashSet<_> = repo_files.iter().map(|(_, rel)| rel.as_str()).collect();
+        let keep: HashSet<_> = repo_files.iter().map(|(_, rel, _, _)| rel.as_str()).collect();
         existing.keys().filter(|rel| !keep.contains(rel.as_str())).cloned().collect()
     };
 
     // Keep SQLite writes on the owning thread. Indexed parallel collection
     // preserves walk order even when file reads finish out of order.
-    let mut to_parse = Vec::new();
+    let mut to_parse: Vec<(PathBuf, String, i64, Option<(Vec<u8>, i64, i64)>)> = Vec::new();
     if force {
-        to_parse.extend(repo_files.iter().map(|(abs, rel)| (abs.clone(), rel.clone(), None)));
+        to_parse.extend(
+            repo_files
+                .iter()
+                .map(|(abs, rel, _, size)| (abs.clone(), rel.clone(), *size, None)),
+        );
     } else {
         enum Check {
             Clean,
             Refresh(i64, i64),
             Parse(Option<(Vec<u8>, i64, i64)>),
         }
-        let checks: Vec<_> = repo_files.par_iter().map(|(abs, rel)| {
+        let checks: Vec<_> = repo_files.par_iter().map(|(abs, rel, walk_ns, walk_size)| {
             let Some((hash, old_ns, old_size)) = existing.get(rel) else {
                 return Check::Parse(None);
             };
-            let (ns, size) = path_mtime_ns_and_size(abs).unwrap_or_default();
+            let (ns, size) = if *walk_ns > 0 {
+                (*walk_ns, *walk_size)
+            } else {
+                path_mtime_ns_and_size(abs).unwrap_or_default()
+            };
             if ns > 0 && ns == *old_ns && size == *old_size {
                 return Check::Clean;
             }
@@ -786,18 +796,18 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                 Err(_) => Check::Parse(None),
             }
         }).collect();
-        for ((abs, rel), check) in repo_files.iter().zip(checks) {
+        for ((abs, rel, _, size), check) in repo_files.iter().zip(checks) {
             match check {
                 Check::Clean => {}
                 Check::Refresh(ns, size) => store.refresh_unchanged_stat(rel, &existing[rel].0, ns, size)?,
-                Check::Parse(data) => to_parse.push((abs.clone(), rel.clone(), data)),
+                Check::Parse(data) => to_parse.push((abs.clone(), rel.clone(), *size, data)),
             }
         }
     }
     timer.mark("list_files", &[]);
 
     // Stream parsing + FTS tokenization across all CPU cores into ONE bulk SQLite transaction
-    // via a bounded `sync_channel(512)` so parsing and DB writes overlap continuously while
+    // via a bounded `sync_channel` so parsing and DB writes overlap continuously while
     // keeping peak RAM strictly bounded. On fresh/`--force` bulk builds, defer secondary indexes
     // and use `PRAGMA synchronous = OFF` until commit (restoring `NORMAL` immediately after).
     let is_bulk_empty = force || existing.is_empty();
@@ -810,7 +820,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let config_changed =
         store.get_meta("config_fingerprint")?.as_deref() != Some(&cfg_scan.fingerprint);
     let small = !is_bulk_empty && !config_changed && to_parse.len() + removed_paths.len() <= 100;
-    let parse = |(abs, rel, preloaded): (PathBuf, String, Option<(Vec<u8>, i64, i64)>)| {
+    let parse = |(abs, rel, _size, preloaded): (PathBuf, String, i64, Option<(Vec<u8>, i64, i64)>)| {
         let parsed = match preloaded {
             Some((bytes, mtime, mtime_ns)) => {
                 parser::parse_file_with_bytes(repo_root, &abs, &rel, bytes, mtime, mtime_ns)
@@ -844,17 +854,46 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         let files_removed = if removed_paths.is_empty() {
             0
         } else {
-            let keep = repo_files.iter().map(|(_, rel)| rel.clone()).collect();
+            let keep = repo_files.iter().map(|(_, rel, _, _)| rel.clone()).collect();
             store.remove_missing_files(&keep)?
         };
         let (files_parsed, precomputed_cochanges) = if !batch.is_empty() {
             (store.write_changes(&batch, &mut timer)?, None)
         } else if !to_parse.is_empty() {
-            let chan_cap = std::cmp::max(32, 2 * rayon::current_num_threads());
+            // E3: during bulk streaming with concurrent main + FTS5 SQLite writers, reserve 2
+            // logical threads on >=6-thread hosts when using the default global thread count.
+            // Scoping a dedicated parse pool also releases thread-local tree-sitter parsers as
+            // soon as `parse_write_stream` ends, lowering peak private memory.
+            let avail = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let use_scoped_pool = is_bulk_empty
+                && to_parse.len() >= 500
+                && avail >= 6
+                && rayon::current_num_threads() == avail;
+            let worker_threads = if use_scoped_pool {
+                avail - 2
+            } else {
+                rayon::current_num_threads()
+            };
+            let chan_cap = std::cmp::max(32, 2 * worker_threads);
             let (tx, rx) = std::sync::mpsc::sync_channel::<store::PreparedParsedFile>(chan_cap);
             std::thread::scope(|s| -> Result<(usize, Option<Vec<(String, String, f64)>>)> {
                 let cochange_handle = s.spawn(move || git::extract_git_cochanges(repo_root, max_commits));
                 s.spawn(move || {
+                    if use_scoped_pool {
+                        if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+                            .num_threads(worker_threads)
+                            .build()
+                        {
+                            pool.install(|| {
+                                to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
+                                    let _ = tx.send(prep);
+                                });
+                            });
+                            return;
+                        }
+                    }
                     to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
                         let _ = tx.send(prep);
                     });
