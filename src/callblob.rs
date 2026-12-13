@@ -254,6 +254,62 @@ pub fn decode_matching_callee(
     Ok(())
 }
 
+/// Q4: Decode only calls whose `callee_name` is in `wanted_callees`, parsing the string table
+/// and call records ONCE per file instead of once per `(callee_name, file_id)`.
+pub fn decode_matching_callees(
+    blob: &[u8],
+    file_id: i64,
+    wanted_callees: &crate::model::FastSet<&str>,
+    out: &mut Vec<(i64, String, Option<String>, String, usize)>,
+) -> Result<()> {
+    if blob.is_empty() || wanted_callees.is_empty() {
+        return Ok(());
+    }
+    let mut pos = 0usize;
+    let strings = parse_string_table(blob, &mut pos)?;
+    let mut wanted_sids = vec![false; strings.len()];
+    let mut any = false;
+    for (i, &s) in strings.iter().enumerate() {
+        if wanted_callees.contains(s) {
+            wanted_sids[i] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(());
+    }
+    let n_calls = read_varint(blob, &mut pos)?;
+    for _ in 0..n_calls {
+        let caller_sid = read_varint(blob, &mut pos)?;
+        let recv_plus1 = read_varint(blob, &mut pos)?;
+        let callee_sid = read_varint(blob, &mut pos)?;
+        let line = read_varint(blob, &mut pos)?;
+        if !wanted_sids.get(callee_sid).copied().unwrap_or(false) {
+            continue;
+        }
+        let caller = *strings
+            .get(caller_sid)
+            .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
+        let callee = strings[callee_sid];
+        let recv = if recv_plus1 == 0 {
+            None
+        } else {
+            let r = *strings.get(recv_plus1 - 1).ok_or_else(|| {
+                anyhow::anyhow!("invalid receiver_sid {} in call blob", recv_plus1 - 1)
+            })?;
+            Some(r.to_string())
+        };
+        out.push((
+            file_id,
+            caller.to_string(),
+            recv,
+            callee.to_string(),
+            line,
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

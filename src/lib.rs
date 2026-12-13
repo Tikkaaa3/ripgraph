@@ -1832,14 +1832,42 @@ pub fn run_query(
     let store = ensure_synced(repo_root, auto_sync)?;
     let q_tokens = graph::tokenize_query(task);
     let hyphen_phrases = extract_hyphenated_phrases(task);
-    let fts_hits = store.fts_search_symbols(&q_tokens, 200).unwrap_or_default();
-    let mut file_fts_hits = store.fts_search_files(&q_tokens, 60).unwrap_or_default();
+    // Q5: Run symbol FTS and file FTS (+ optional phrase FTS) concurrently.
+    let (fts_hits, mut file_fts_hits, phrase_hits) = std::thread::scope(|scope| {
+        let db_path = &store.db_path;
+        let q_toks = &q_tokens;
+        let h_phrases = &hyphen_phrases;
+        let file_handle = scope.spawn(move || {
+            let Ok(ro) = GraphStore::open_readonly_with_fts(db_path) else {
+                return None;
+            };
+            let fh = ro.fts_search_files(q_toks, 60).unwrap_or_default();
+            let ph = if !h_phrases.is_empty() {
+                ro.fts_search_file_phrases(h_phrases, 35).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Some((fh, ph))
+        });
+        let sh = store.fts_search_symbols(&q_tokens, 200).unwrap_or_default();
+        let (fh, ph) = match file_handle.join().ok().flatten() {
+            Some(pair) => pair,
+            None => (
+                store.fts_search_files(&q_tokens, 60).unwrap_or_default(),
+                if !hyphen_phrases.is_empty() {
+                    store
+                        .fts_search_file_phrases(&hyphen_phrases, 35)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
+            ),
+        };
+        (sh, fh, ph)
+    });
 
     // Fuse exact hyphenated phrase hits (`unused-import`, `ignore-paths`, `private-members`)
-    if !hyphen_phrases.is_empty() {
-        let phrase_hits = store
-            .fts_search_file_phrases(&hyphen_phrases, 35)
-            .unwrap_or_default();
+    if !phrase_hits.is_empty() {
         if !phrase_hits.is_empty() {
             let max_base = file_fts_hits
                 .iter()
@@ -2570,10 +2598,77 @@ pub fn run_slice(
         let symbols = store.symbols_for_file_ids(&fids)?;
         (store, files, symbols)
     } else {
+        // Q9: Resolve bare symbol specs via SQL `find_target_symbols_sql` instead of loading all
+        // files and all 190k symbols. Fall back to `all_files()` only when a spec misses so
+        // `suggest_similar_files` diagnostics stay identical.
         let store = ensure_synced(repo_root, auto_sync)?;
-        let files = store.all_files()?;
-        let symbols = store.all_symbols()?;
-        (store, files, symbols)
+        let mut matched_fids: Vec<i64> = Vec::new();
+        let mut matched_syms: Vec<model::Symbol> = Vec::new();
+        let mut seen_sym_ids: HashSet<i64> = HashSet::new();
+        let mut any_miss = false;
+        for raw_spec in specs {
+            let s = raw_spec.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if let Some((left, right)) = CodeGraph::split_path_and_sym(s) {
+                let fids = store.file_ids_matching_path_spec(left)?;
+                if fids.is_empty() {
+                    any_miss = true;
+                } else {
+                    matched_fids.extend(fids.iter().copied());
+                    let is_range = right
+                        .trim_start_matches(['L', 'l'])
+                        .split('-')
+                        .next()
+                        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+                    if is_range {
+                        for sym in store.symbols_for_file_ids(&fids)? {
+                            if seen_sym_ids.insert(sym.id) {
+                                matched_syms.push(sym);
+                            }
+                        }
+                    } else {
+                        let hits = store.find_target_symbols_sql(s, 1, false)?;
+                        if hits.is_empty() {
+                            any_miss = true;
+                        } else {
+                            for sym in hits {
+                                matched_fids.push(sym.file_id);
+                                if seen_sym_ids.insert(sym.id) {
+                                    matched_syms.push(sym);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let hits = store.find_target_symbols_sql(s, 1, false)?;
+                if !hits.is_empty() {
+                    for sym in hits {
+                        matched_fids.push(sym.file_id);
+                        if seen_sym_ids.insert(sym.id) {
+                            matched_syms.push(sym);
+                        }
+                    }
+                } else {
+                    let fids = store.file_ids_matching_path_spec(s)?;
+                    if fids.is_empty() {
+                        any_miss = true;
+                    } else {
+                        matched_fids.extend(fids);
+                    }
+                }
+            }
+        }
+        matched_fids.sort_unstable();
+        matched_fids.dedup();
+        let files = if any_miss {
+            store.all_files()?
+        } else {
+            store.files_by_ids(&matched_fids)?
+        };
+        (store, files, matched_syms)
     };
 
     let graph = CodeGraph::build(files, symbols, Vec::new());
@@ -2637,10 +2732,24 @@ pub fn run_map_with_options(
     classifier: ClassifierBackend,
 ) -> Result<String> {
     let mut store = ensure_synced(repo_root, auto_sync)?;
+    let cache_key = if !semantic {
+        Some(format!(
+            "map|repo={}|focus={}|budget={}|fmt={:?}",
+            repo_display_name(repo_root),
+            focus.unwrap_or(""),
+            budget_tokens,
+            format
+        ))
+    } else {
+        None
+    };
+    if let Some(ref key) = cache_key {
+        if let Ok(Some(cached)) = store.get_cmd_cache(key) {
+            return Ok(cached);
+        }
+    }
     let files = store.all_files()?;
-    let edges = store.all_edges_for_pagerank()?;
-    let pr = CodeGraph::compute_file_pagerank_slim(&files, &edges, 0.85, 20);
-    drop(edges);
+    let pr = CodeGraph::compute_file_pagerank_stream(&files, &store, 0.85, 20)?;
 
     // Rank filtered files first so we only load symbols for files that can possibly fit
     // inside `budget_tokens` (each file entry consumes >= 20 tokens; 10 tok/file is a safe
@@ -2711,7 +2820,7 @@ pub fn run_map_with_options(
             (None, None)
         };
 
-    Ok(packer::pack_repo_map(
+    let out = packer::pack_repo_map(
         &repo_display_name(repo_root),
         &files,
         &symbols,
@@ -2721,7 +2830,11 @@ pub fn run_map_with_options(
         format,
         file_roles.as_ref(),
         role_source.as_deref(),
-    ))
+    );
+    if let Some(ref key) = cache_key {
+        let _ = store.put_cmd_cache(key, &out);
+    }
+    Ok(out)
 }
 
 /// Lightweight foreground file watcher that incrementally syncs modified files on a polling interval.
@@ -2787,12 +2900,15 @@ pub fn run_path(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let files = store.all_files()?;
-    let symbols = store.all_symbols_lite(&files, true)?;
-    let edges = store.all_edges()?;
-    let graph = CodeGraph::build(files, symbols, edges);
-    let (from_sym, to_sym, paths) = graph.find_shortest_paths(from_query, to_query, max_hops)?;
-    release_graph(graph);
+    let cache_key = format!(
+        "path|from={}|to={}|hops={}|fmt={:?}",
+        from_query, to_query, max_hops, format
+    );
+    if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
+        return Ok(cached);
+    }
+    let (from_sym, to_sym, paths) =
+        store.find_shortest_paths_sql(from_query, to_query, max_hops)?;
 
     if format == OutputFormat::Json {
         let json_paths: Vec<Vec<serde_json::Value>> = paths
@@ -2810,13 +2926,15 @@ pub fn run_path(
                     .collect()
             })
             .collect();
-        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+        let out = serde_json::to_string_pretty(&serde_json::json!({
             "from": format!("{}:{}", from_sym.file_path, from_sym.qualified_name),
             "to": format!("{}:{}", to_sym.file_path, to_sym.qualified_name),
             "found": !paths.is_empty(),
             "hops": paths.first().map(|p| p.len().saturating_sub(1)),
             "paths": json_paths,
-        }))?);
+        }))?;
+        let _ = store.put_cmd_cache(&cache_key, &out);
+        return Ok(out);
     }
 
     let mut out = String::new();
@@ -2871,6 +2989,7 @@ pub fn run_path(
             }
         }
     }
+    let _ = store.put_cmd_cache(&cache_key, &out);
     Ok(out)
 }
 
@@ -2930,10 +3049,20 @@ pub fn run_diff_with_options(
     }
 
     let store = ensure_synced(repo_root, auto_sync)?;
-    let files = store.all_files()?;
-    let symbols = store.all_symbols_lite(&files, true)?;
-    let edges = store.all_edges()?;
-    let mut graph = CodeGraph::build(files, symbols, edges);
+
+    // Q9: Load symbols ONLY for changed files to map diff hunks -> changed symbols, then compute
+    // each changed symbol's blast radius with a lazy reverse impact subgraph (zero full-graph load).
+    let mut changed_fids: Vec<i64> = Vec::new();
+    for (rel, _) in &changed {
+        if let Some(fid) = store.file_id_by_path_ci(rel)? {
+            changed_fids.push(fid);
+        }
+    }
+    changed_fids.sort_unstable();
+    changed_fids.dedup();
+    let changed_files = store.files_by_ids(&changed_fids)?;
+    let changed_file_syms = store.symbols_for_file_ids(&changed_fids)?;
+    let changed_graph = CodeGraph::build(changed_files, changed_file_syms, Vec::new());
 
     let mut changed_syms: Vec<model::Symbol> = Vec::new();
     let mut seen_ids: HashSet<i64> = HashSet::new();
@@ -2947,62 +3076,65 @@ pub fn run_diff_with_options(
             impacted_test_files.push(rel.clone());
         }
         for &ln in lines {
-            if let Some(sym) = graph.enclosing_non_nested_symbol_at(rel, ln) {
+            if let Some(sym) = changed_graph.enclosing_non_nested_symbol_at(rel, ln) {
                 if seen_ids.insert(sym.id) {
                     changed_syms.push(sym);
                 }
             }
         }
     }
+    drop(changed_graph);
     changed_syms.truncate(if tests_only { 24 } else { 12 });
 
-    // Load only the raw calls for the changed symbol names (<= 24 names) instead of all 2.5M calls.
-    if !changed_syms.is_empty() {
-        let mut names: Vec<&str> = changed_syms.iter().map(|s| s.name.as_str()).collect();
-        names.sort_unstable();
-        names.dedup();
-        if let Ok(raw_calls) = store.raw_calls_for_callees(&names) {
-            graph.insert_raw_calls(raw_calls);
-        }
-    }
+    let file_cache: HashMap<i64, model::FileRecord> = if !changed_syms.is_empty() {
+        store
+            .all_files()?
+            .into_iter()
+            .map(|f| (f.id, f))
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     let mut entries = Vec::new();
     for sym in &changed_syms {
         let query = format!("{}:{}", sym.file_path, sym.qualified_name);
-        if let Ok(rep) = graph.compute_impact(&query, 3) {
-            let prod_files: Vec<String> = rep
-                .all_hop1_files
-                .iter()
-                .filter(|f| !f.is_test)
-                .map(|f| f.file_path.clone())
-                .collect();
-            let mut test_files: Vec<String> = rep
-                .all_hop1_files
-                .iter()
-                .filter(|f| f.is_test)
-                .map(|f| f.file_path.clone())
-                .collect();
-            for ts in &rep.tests {
-                if !test_files.contains(&ts.file_path) {
-                    test_files.push(ts.file_path.clone());
+        let sub_res = store.load_diff_impact_subgraph(&query, 3, Some(&file_cache));
+        if let Ok(sub) = sub_res {
+            if let Ok(rep) = sub.compute_impact(&query, 3) {
+                let prod_files: Vec<String> = rep
+                    .all_hop1_files
+                    .iter()
+                    .filter(|f| !f.is_test)
+                    .map(|f| f.file_path.clone())
+                    .collect();
+                let mut test_files: Vec<String> = rep
+                    .all_hop1_files
+                    .iter()
+                    .filter(|f| f.is_test)
+                    .map(|f| f.file_path.clone())
+                    .collect();
+                for ts in &rep.tests {
+                    if !test_files.contains(&ts.file_path) {
+                        test_files.push(ts.file_path.clone());
+                    }
+                    if seen_tfiles.insert(ts.file_path.clone()) {
+                        impacted_test_files.push(ts.file_path.clone());
+                    }
+                    let label = format!("{}:{}", ts.file_path, ts.qualified_name);
+                    if seen_tsyms.insert(label.clone()) {
+                        impacted_test_syms.push(label);
+                    }
                 }
-                if seen_tfiles.insert(ts.file_path.clone()) {
-                    impacted_test_files.push(ts.file_path.clone());
+                for tf in &test_files {
+                    if seen_tfiles.insert(tf.clone()) {
+                        impacted_test_files.push(tf.clone());
+                    }
                 }
-                let label = format!("{}:{}", ts.file_path, ts.qualified_name);
-                if seen_tsyms.insert(label.clone()) {
-                    impacted_test_syms.push(label);
-                }
+                entries.push((sym.clone(), rep.prod_hop1_count, prod_files, test_files, rep.coverage));
             }
-            for tf in &test_files {
-                if seen_tfiles.insert(tf.clone()) {
-                    impacted_test_files.push(tf.clone());
-                }
-            }
-            entries.push((sym.clone(), rep.prod_hop1_count, prod_files, test_files, rep.coverage));
         }
     }
-    release_graph(graph);
     impacted_test_files.sort();
     impacted_test_syms.sort();
 
@@ -3169,13 +3301,24 @@ pub fn run_arch_with_options(
 ) -> Result<String> {
     if clusters {
         let store = ensure_synced(repo_root, auto_sync)?;
+        let cache_key = format!(
+            "arch|repo={}|focus={}|budget={}|clusters=1|fmt={:?}",
+            repo_display_name(repo_root),
+            focus.unwrap_or(""),
+            budget_tokens,
+            format
+        );
+        if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
+            return Ok(cached);
+        }
         let files = store.all_files()?;
-        let symbols = store.all_symbols_lite(&files, false)?;
-        let edges = store.all_edges()?;
-        let graph = CodeGraph::build(files, symbols, edges);
-        let (mut comms, mut cross_edges, god_nodes) = graph.detect_louvain_communities(focus);
-        let cycles = graph.find_file_cycles();
-        release_graph(graph);
+        let sym_info = store.file_symbol_summary_for_arch(true, 0)?;
+        let agg = store.load_file_edge_agg()?;
+        let (mut comms, mut cross_edges, god_nodes) =
+            CodeGraph::detect_louvain_communities_from_agg(&files, &sym_info, &agg, focus, None);
+        let cycles = CodeGraph::find_cycles_from_agg(&files, &agg, false, false);
+        drop(agg);
+        drop(sym_info);
         let max_c = (budget_tokens / 100).clamp(6, 25);
         comms.truncate(max_c);
         cross_edges.truncate(24);
@@ -3185,14 +3328,16 @@ pub fn run_arch_with_options(
                 .iter()
                 .map(|((a, b), w)| serde_json::json!({"from": a, "to": b, "edges": w}))
                 .collect();
-            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            let out = serde_json::to_string_pretty(&serde_json::json!({
                 "repo": repo_display_name(repo_root),
                 "mode": "louvain_clusters",
                 "clusters": comms,
                 "dependencies": ce,
                 "god_nodes": god_nodes,
                 "cycles": cycles,
-            }))?);
+            }))?;
+            let _ = store.put_cmd_cache(&cache_key, &out);
+            return Ok(out);
         }
 
         let mut out = String::new();
@@ -3272,19 +3417,29 @@ pub fn run_arch_with_options(
                 }
             }
         }
+        let _ = store.put_cmd_cache(&cache_key, &out);
         return Ok(out);
     }
     let mut store = ensure_synced(repo_root, auto_sync)?;
-    let files = store.all_files()?;
-    let symbols = store.all_symbols_lite(&files, semantic)?;
-    let edges = store.all_edges()?;
-    let pr = CodeGraph::compute_file_pagerank(&files, &edges, None, 0.85, 20);
-
-    let file_by_id: HashMap<i64, &model::FileRecord> = files.iter().map(|f| (f.id, f)).collect();
-    let mut syms_by_file: HashMap<i64, Vec<&model::Symbol>> = HashMap::new();
-    for s in &symbols {
-        syms_by_file.entry(s.file_id).or_default().push(s);
+    let cache_key = if !semantic {
+        Some(format!(
+            "arch|repo={}|focus={}|budget={}|clusters=0|fmt={:?}",
+            repo_display_name(repo_root),
+            focus.unwrap_or(""),
+            budget_tokens,
+            format
+        ))
+    } else {
+        None
+    };
+    if let Some(ref key) = cache_key {
+        if let Ok(Some(cached)) = store.get_cmd_cache(key) {
+            return Ok(cached);
+        }
     }
+    let files = store.all_files()?;
+    let agg = store.load_file_edge_agg()?;
+    let pr = CodeGraph::compute_file_pagerank_agg(&files, &agg, 0.85, 20);
 
     let filtered_files: Vec<&model::FileRecord> = files
         .iter()
@@ -3302,13 +3457,19 @@ pub fn run_arch_with_options(
     // Optional cached/live Laya role labeling for top 12 files
     let mut file_roles: HashMap<String, String> = HashMap::new();
     let mut role_source: Option<String> = None;
-    if semantic {
+    let sym_summary = if semantic {
         let mut ranked: Vec<(&model::FileRecord, f64)> = filtered_files
             .iter()
             .map(|&f| (f, pr.get(&f.id).copied().unwrap_or(0.0)))
             .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.path.cmp(&b.0.path)));
         let top12: Vec<&model::FileRecord> = ranked.into_iter().take(12).map(|(f, _)| f).collect();
+        let top12_ids: Vec<i64> = top12.iter().map(|f| f.id).collect();
+        let top12_syms = store.symbols_for_file_ids(&top12_ids)?;
+        let mut syms_by_file: HashMap<i64, Vec<&model::Symbol>> = HashMap::new();
+        for s in &top12_syms {
+            syms_by_file.entry(s.file_id).or_default().push(s);
+        }
         let cached = store.get_file_roles().unwrap_or_default();
         let (clf, newly) =
             reranker::classify_file_roles(&top12, &syms_by_file, &cached, classifier, 12);
@@ -3332,9 +3493,12 @@ pub fn run_arch_with_options(
                 None
             }
         });
-    }
+        store.file_symbol_summary_for_arch(false, 4)?
+    } else {
+        store.file_symbol_summary_for_arch(false, 4)?
+    };
 
-    // Aggregate modules
+    // Aggregate modules and precompute module key once per file (Q7).
     #[derive(Default)]
     struct ModAgg {
         files: usize,
@@ -3346,8 +3510,11 @@ pub fn run_arch_with_options(
         top_syms: Vec<(f64, String)>,
     }
     let mut mods: HashMap<String, ModAgg> = HashMap::new();
+    let mut file_mod: crate::model::FastMap<i64, String> =
+        crate::model::FastMap::with_capacity_and_hasher(filtered_files.len(), Default::default());
     for f in &filtered_files {
         let mk = module_key_for_path(&f.path);
+        file_mod.insert(f.id, mk.clone());
         let entry = mods.entry(mk).or_default();
         entry.files += 1;
         entry.lines += f.line_count;
@@ -3357,30 +3524,32 @@ pub fn run_arch_with_options(
         if let Some(role) = file_roles.get(&f.path) {
             *entry.roles.entry(role.clone()).or_insert(0) += 1;
         }
-        if let Some(f_syms) = syms_by_file.get(&f.id) {
-            entry.symbols += f_syms.len();
-            for s in f_syms.iter().filter(|s| s.exported && !s.is_test).take(4) {
-                entry.top_syms.push((fpr, s.qualified_name.clone()));
+        if let Some((sym_cnt, exp_qnames)) = sym_summary.get(&f.id) {
+            entry.symbols += *sym_cnt;
+            for qn in exp_qnames {
+                entry.top_syms.push((fpr, qn.clone()));
             }
         }
     }
 
-    // Cross-module dependency edges
-    let mut mod_edges: HashMap<(String, String), usize> = HashMap::new();
-    for e in &edges {
+    // Cross-module dependency edges directly from Q2 file_edge_agg using precomputed module keys.
+    let mut mod_edges: crate::model::FastMap<(&str, &str), usize> = crate::model::FastMap::default();
+    for e in &agg {
         if !matches!(
             e.kind,
             EdgeKind::Calls | EdgeKind::References | EdgeKind::Imports | EdgeKind::Inherits
-        ) {
+        ) || e.count == 0
+        {
             continue;
         }
-        let (Some(sf), Some(df)) = (file_by_id.get(&e.src_file_id), file_by_id.get(&e.dst_file_id)) else {
+        let (Some(sm), Some(dm)) = (
+            file_mod.get(&e.src_file_id),
+            file_mod.get(&e.dst_file_id),
+        ) else {
             continue;
         };
-        let sm = module_key_for_path(&sf.path);
-        let dm = module_key_for_path(&df.path);
-        if sm != dm && mods.contains_key(&sm) && mods.contains_key(&dm) {
-            *mod_edges.entry((sm, dm)).or_insert(0) += 1;
+        if sm != dm {
+            *mod_edges.entry((sm.as_str(), dm.as_str())).or_insert(0) += e.count as usize;
         }
     }
 
@@ -3395,7 +3564,10 @@ pub fn run_arch_with_options(
     let max_mods = (budget_tokens / 90).clamp(8, 30);
     mod_list.truncate(max_mods);
 
-    let mut edge_list: Vec<((String, String), usize)> = mod_edges.into_iter().collect();
+    let mut edge_list: Vec<((String, String), usize)> = mod_edges
+        .into_iter()
+        .map(|((s, d), c)| ((s.to_string(), d.to_string()), c))
+        .collect();
     edge_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     edge_list.truncate(24);
 
@@ -3426,12 +3598,16 @@ pub fn run_arch_with_options(
             .iter()
             .map(|((s, d), c)| serde_json::json!({"from": s, "to": d, "edges": c}))
             .collect();
-        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+        let out = serde_json::to_string_pretty(&serde_json::json!({
             "repo": repo_display_name(repo_root),
             "semantic": role_source,
             "modules": modules_json,
             "dependencies": edges_json,
-        }))?);
+        }))?;
+        if let Some(ref key) = cache_key {
+            let _ = store.put_cmd_cache(key, &out);
+        }
+        return Ok(out);
     }
 
     let mut out = String::new();
@@ -3509,6 +3685,9 @@ pub fn run_arch_with_options(
                 out.push_str(&format!("- `{}` → `{}` ({} edges)\n", s, d, c));
             }
         }
+    }
+    if let Some(ref key) = cache_key {
+        let _ = store.put_cmd_cache(key, &out);
     }
     Ok(out)
 }
@@ -4216,129 +4395,328 @@ pub fn run_dead_with_limit(
         }
         false
     };
-    let mut verified_unused = Vec::with_capacity(rep.unused.len());
-    for entry in rep.unused.into_iter() {
-        let s = &entry.symbol;
-        if path_prefix.is_none() {
-            let is_gen = *generated_file_cache.entry(s.file_id).or_insert_with(|| {
-                let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                    std::fs::read_to_string(repo_root.join(&s.file_path))
-                        .map(|c| c.lines().map(|l| l.to_string()).collect())
-                        .unwrap_or_default()
-                });
-                is_generated_source(own_lines)
+    // Q4: Group own-file heuristic checks by `file_id` and run in parallel, reading each file ONCE
+    // and dropping its text immediately (eliminates the ~200 MB `file_text_cache` in RAM).
+    let check_unused_file = |entries: Vec<(usize, crate::graph::DeadSymbolEntry)>| -> Vec<(usize, crate::graph::DeadSymbolEntry)> {
+        let Some((_, first)) = entries.first() else {
+            return Vec::new();
+        };
+        let needs_read = path_prefix.is_none()
+            || entries.iter().any(|(_, e)| {
+                e.symbol.kind == crate::model::SymbolKind::Method
+                    && (e.symbol.file_path.ends_with(".rs")
+                        || e.symbol.file_path.ends_with(".py")
+                        || is_ts_js_path(&e.symbol.file_path))
             });
-            if is_gen {
-                continue;
-            }
+        if !needs_read {
+            return entries;
         }
-        if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_rust_trait_impl_method(own_lines, s.start_line) {
-                continue;
-            }
-        } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_python_external_base_method(own_lines, s.start_line, &s.name, false) {
-                continue;
-            }
-            let dyn_pats = py_getattr_cache
-                .entry(s.file_id)
-                .or_insert_with(|| extract_py_dynamic_getattr_patterns(own_lines));
-            if dyn_pats.iter().any(|(pref, suff)| {
-                (pref.is_empty() || s.name.starts_with(pref.as_str()))
-                    && (suff.is_empty() || s.name.ends_with(suff.as_str()))
-                    && s.name.len() > pref.len() + suff.len()
-            }) {
-                continue;
-            }
-        } else if s.kind == crate::model::SymbolKind::Method && is_ts_js_path(&s.file_path) {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_ts_external_base_method(own_lines, s.start_line, &s.name, false) {
-                continue;
-            }
-        }
-        let cand_fids = store
-            .fts_search_files_for_ident(&s.name, 48)
+        let own_lines: Vec<String> = std::fs::read_to_string(repo_root.join(&first.symbol.file_path))
+            .map(|c| c.lines().map(|l| l.to_string()).collect())
             .unwrap_or_default();
-        let mut used_in_prod = false;
-        let mut test_ref_files: Vec<String> = Vec::new();
-
-        // Always include s.file_id itself so same-file `.map(group_json)` or callback refs are checked too
-        let mut check_fids: Vec<i64> = vec![s.file_id];
-        for fid in cand_fids {
-            if fid != s.file_id {
-                check_fids.push(fid);
-            }
+        if path_prefix.is_none() && is_generated_source(&own_lines) {
+            return Vec::new();
         }
-
-        for fid in check_fids {
-            let Some(frec) = files_by_id.get(&fid) else {
-                continue;
-            };
-            if !frec.language.is_code() {
-                continue;
-            }
-            let lines = file_text_cache.entry(fid).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&frec.path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            let mut found_here = false;
-            for (idx0, line) in lines.iter().enumerate() {
-                let ln = idx0 + 1;
-                if fid == s.file_id && ln >= s.start_line && ln <= s.end_line {
+        let dyn_pats: Option<Vec<(String, String)>> = if first.symbol.file_path.ends_with(".py")
+            && entries
+                .iter()
+                .any(|(_, e)| e.symbol.kind == crate::model::SymbolKind::Method)
+        {
+            Some(extract_py_dynamic_getattr_patterns(&own_lines))
+        } else {
+            None
+        };
+        let mut kept = Vec::with_capacity(entries.len());
+        for (orig_idx, entry) in entries {
+            let s = &entry.symbol;
+            if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
+                if is_rust_trait_impl_method(&own_lines, s.start_line) {
                     continue;
                 }
-                if line_contains_whole_ident(line, &s.name) {
-                    found_here = true;
-                    break;
+            } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
+                if is_python_external_base_method(&own_lines, s.start_line, &s.name, false) {
+                    continue;
                 }
-            }
-            if found_here {
-                let pl = frec.path.to_ascii_lowercase();
-                let is_t = frec.is_test || pl.starts_with("testing/") || pl.contains("/testing/");
-                if is_t {
-                    if !test_ref_files.contains(&frec.path) {
-                        test_ref_files.push(frec.path.clone());
+                if let Some(ref pats) = dyn_pats {
+                    if pats.iter().any(|(pref, suff)| {
+                        (pref.is_empty() || s.name.starts_with(pref.as_str()))
+                            && (suff.is_empty() || s.name.ends_with(suff.as_str()))
+                            && s.name.len() > pref.len() + suff.len()
+                    }) {
+                        continue;
                     }
-                } else {
-                    used_in_prod = true;
-                    break;
+                }
+            } else if s.kind == crate::model::SymbolKind::Method && is_ts_js_path(&s.file_path) {
+                if is_ts_external_base_method(&own_lines, s.start_line, &s.name, false) {
+                    continue;
+                }
+            }
+            kept.push((orig_idx, entry));
+        }
+        kept
+    };
+
+    let mut unused_by_file: crate::model::FastMap<i64, Vec<(usize, crate::graph::DeadSymbolEntry)>> =
+        crate::model::FastMap::default();
+    for (idx, entry) in rep.unused.into_iter().enumerate() {
+        unused_by_file
+            .entry(entry.symbol.file_id)
+            .or_default()
+            .push((idx, entry));
+    }
+    let mut prefiltered_pairs: Vec<(usize, crate::graph::DeadSymbolEntry)> = unused_by_file
+        .into_values()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .flat_map(check_unused_file)
+        .collect();
+    prefiltered_pairs.sort_unstable_by_key(|(idx, _)| *idx);
+    let prefiltered_unused: Vec<crate::graph::DeadSymbolEntry> = prefiltered_pairs
+        .into_iter()
+        .map(|(_, e)| e)
+        .collect();
+
+    // Deduplicate unique candidate names and run cached FTS searches in parallel across read-only handles.
+    let mut unique_names: Vec<String> = prefiltered_unused
+        .iter()
+        .map(|e| e.symbol.name.clone())
+        .collect();
+    unique_names.sort();
+    unique_names.dedup();
+
+    let fts_by_name: crate::model::FastMap<String, Vec<i64>> = if unique_names.len() >= 16 {
+        let n_workers = 8usize.min(unique_names.len());
+        let chunk_sz = unique_names.len().div_ceil(n_workers);
+        let db_path = &store.db_path;
+        let parts: Vec<Vec<(String, Vec<i64>)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for chunk in unique_names.chunks(chunk_sz) {
+                handles.push(scope.spawn(move || {
+                    let ro = GraphStore::open_readonly_with_fts(db_path).ok();
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for name in chunk {
+                        let hits = ro
+                            .as_ref()
+                            .and_then(|r| r.fts_search_files_for_ident(name, 48).ok())
+                            .unwrap_or_default();
+                        local.push((name.clone(), hits));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        parts.into_iter().flatten().collect()
+    } else {
+        unique_names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    store.fts_search_files_for_ident(name, 48).unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+
+    // Build integer IDs for pure ASCII-identifier candidate names so each code file is read and
+    // scanned ONCE in parallel into a compact `ident_id -> sorted 1-based line numbers` index.
+    let mut wanted_ident_ids: crate::model::FastMap<String, usize> =
+        crate::model::FastMap::default();
+    let mut fallback_non_ident: crate::model::FastSet<String> = crate::model::FastSet::default();
+    for name in &unique_names {
+        let is_pure_ident = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if is_pure_ident {
+            let id = wanted_ident_ids.len();
+            wanted_ident_ids.insert(name.clone(), id);
+        } else {
+            fallback_non_ident.insert(name.clone());
+        }
+    }
+
+    // Collect every unique code file referenced by any candidate (own file or FTS candidate).
+    let mut code_fids: Vec<i64> = Vec::new();
+    {
+        let mut seen_fids: crate::model::FastSet<i64> = crate::model::FastSet::default();
+        for entry in &prefiltered_unused {
+            let s = &entry.symbol;
+            if files_by_id
+                .get(&s.file_id)
+                .is_some_and(|f| f.language.is_code())
+                && seen_fids.insert(s.file_id)
+            {
+                code_fids.push(s.file_id);
+            }
+            if let Some(cands) = fts_by_name.get(&s.name) {
+                for &fid in cands {
+                    if files_by_id.get(&fid).is_some_and(|f| f.language.is_code())
+                        && seen_fids.insert(fid)
+                    {
+                        code_fids.push(fid);
+                    }
                 }
             }
         }
+    }
 
-        if used_in_prod {
-            continue;
-        }
-        if !test_ref_files.is_empty() {
-            let nl = s.name.to_ascii_lowercase();
-            let is_test_helper = nl.starts_with("test_")
-                || nl.starts_with("mock_")
-                || nl.starts_with("stub_")
-                || nl.starts_with("fake_")
-                || nl.starts_with("fixture_");
-            if !is_test_helper {
-                rep.test_only.push(crate::graph::DeadSymbolEntry {
-                    symbol: entry.symbol,
-                    test_callers: test_ref_files,
-                });
+    let need_raw_lines_for_fallback = !fallback_non_ident.is_empty();
+    let per_file_index: crate::model::FastMap<
+        i64,
+        (crate::model::FastMap<usize, Vec<usize>>, Option<Vec<String>>),
+    > = code_fids
+        .par_iter()
+        .map(|&fid| {
+            let mut idx_map: crate::model::FastMap<usize, Vec<usize>> =
+                crate::model::FastMap::default();
+            let content_opt = files_by_id
+                .get(&fid)
+                .and_then(|frec| std::fs::read_to_string(repo_root.join(&frec.path)).ok());
+            let mut raw_lines: Option<Vec<String>> = None;
+            if let Some(content) = content_opt {
+                if !wanted_ident_ids.is_empty() {
+                    for (idx0, line) in content.lines().enumerate() {
+                        let code_part = line.split("//").next().unwrap_or(line);
+                        let bytes = code_part.as_bytes();
+                        let len = bytes.len();
+                        let mut i = 0usize;
+                        while i < len {
+                            if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                                let start = i;
+                                i += 1;
+                                while i < len
+                                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                                {
+                                    i += 1;
+                                }
+                                let tok = &code_part[start..i];
+                                if let Some(&ident_id) = wanted_ident_ids.get(tok) {
+                                    let ln = idx0 + 1;
+                                    let vec = idx_map.entry(ident_id).or_default();
+                                    if vec.last().copied() != Some(ln) {
+                                        vec.push(ln);
+                                    }
+                                }
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                if need_raw_lines_for_fallback {
+                    raw_lines = Some(content.lines().map(|l| l.to_string()).collect());
+                }
             }
-        } else {
-            verified_unused.push(entry);
+            (fid, (idx_map, raw_lines))
+        })
+        .collect();
+
+    // Verify all candidates in parallel, then merge in exact original `prefiltered_unused` order.
+    enum UnusedVerdict {
+        UsedInProd,
+        TestOnly(crate::graph::DeadSymbolEntry, Vec<String>),
+        Unused(crate::graph::DeadSymbolEntry),
+    }
+    let verdicts: Vec<UnusedVerdict> = prefiltered_unused
+        .into_par_iter()
+        .map(|entry| {
+            let s = &entry.symbol;
+            let ident_id_opt = wanted_ident_ids.get(&s.name).copied();
+            let cand_fids = fts_by_name
+                .get(&s.name)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let mut used_in_prod = false;
+            let mut test_ref_files: Vec<String> = Vec::new();
+
+            let mut check_fids: Vec<i64> = Vec::with_capacity(1 + cand_fids.len());
+            check_fids.push(s.file_id);
+            for &fid in cand_fids {
+                if fid != s.file_id {
+                    check_fids.push(fid);
+                }
+            }
+
+            for fid in check_fids {
+                let Some(frec) = files_by_id.get(&fid) else {
+                    continue;
+                };
+                if !frec.language.is_code() {
+                    continue;
+                }
+                let Some((idx_map, raw_lines)) = per_file_index.get(&fid) else {
+                    continue;
+                };
+                let found_here = if let Some(ident_id) = ident_id_opt {
+                    idx_map.get(&ident_id).is_some_and(|lines| {
+                        if fid != s.file_id {
+                            !lines.is_empty()
+                        } else {
+                            lines
+                                .iter()
+                                .any(|&ln| ln < s.start_line || ln > s.end_line)
+                        }
+                    })
+                } else if let Some(lines) = raw_lines.as_ref() {
+                    lines.iter().enumerate().any(|(idx0, line)| {
+                        let ln = idx0 + 1;
+                        !(fid == s.file_id && ln >= s.start_line && ln <= s.end_line)
+                            && line_contains_whole_ident(line, &s.name)
+                    })
+                } else {
+                    false
+                };
+                if found_here {
+                    let pl = frec.path.to_ascii_lowercase();
+                    let is_t =
+                        frec.is_test || pl.starts_with("testing/") || pl.contains("/testing/");
+                    if is_t {
+                        if !test_ref_files.contains(&frec.path) {
+                            test_ref_files.push(frec.path.clone());
+                        }
+                    } else {
+                        used_in_prod = true;
+                        break;
+                    }
+                }
+            }
+
+            if used_in_prod {
+                UnusedVerdict::UsedInProd
+            } else if !test_ref_files.is_empty() {
+                UnusedVerdict::TestOnly(entry, test_ref_files)
+            } else {
+                UnusedVerdict::Unused(entry)
+            }
+        })
+        .collect();
+
+    let mut verified_unused = Vec::with_capacity(verdicts.len());
+    for verdict in verdicts {
+        match verdict {
+            UnusedVerdict::UsedInProd => {}
+            UnusedVerdict::TestOnly(entry, test_ref_files) => {
+                let nl = entry.symbol.name.to_ascii_lowercase();
+                let is_test_helper = nl.starts_with("test_")
+                    || nl.starts_with("mock_")
+                    || nl.starts_with("stub_")
+                    || nl.starts_with("fake_")
+                    || nl.starts_with("fixture_");
+                if !is_test_helper {
+                    rep.test_only.push(crate::graph::DeadSymbolEntry {
+                        symbol: entry.symbol,
+                        test_callers: test_ref_files,
+                    });
+                }
+            }
+            UnusedVerdict::Unused(entry) => {
+                verified_unused.push(entry);
+            }
         }
     }
     rep.unused = verified_unused;
@@ -4586,13 +4964,9 @@ pub fn run_cycles_with_options(
     if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
         return Ok(cached);
     }
-    let graph = store.load_cycles_graph()?;
-    let cycles = if is_mod {
-        graph.find_module_cycles_with_options(include_type_only)
-    } else {
-        graph.find_file_cycles_with_options(include_type_only)
-    };
-    release_graph(graph);
+    let files = store.load_non_test_files_for_cycles()?;
+    let cycles = CodeGraph::find_cycles_stream(&files, &store, is_mod, include_type_only)?;
+    drop(files);
 
     if format == OutputFormat::Json {
         let out = serde_json::to_string_pretty(&serde_json::json!({
@@ -4648,43 +5022,33 @@ pub fn run_find(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
-    let has_selective_filter = filter
-        .name_contains
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-        || filter
-            .path_prefix
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-        || (filter.kind.is_some() && filter.exported_only);
-    let items = if has_selective_filter {
-        if let Some((graph, cand_ids)) = store.load_find_subgraph(filter, 20_000)? {
-            graph.find_symbols_filtered_in(filter, Some(&cand_ids))
-        } else {
-            let files = store.all_files()?;
-            let symbols = store.all_symbols_lite(&files, true)?;
-            let edges = store.all_edges()?;
-            let graph = CodeGraph::build(files, symbols, edges);
-            let items = graph.find_symbols_filtered(filter);
-            release_graph(graph);
-            items
-        }
-    } else {
-        let files = store.all_files()?;
-        let symbols = store.all_symbols_lite(&files, true)?;
-        let edges = store.all_edges()?;
-        let graph = CodeGraph::build(files, symbols, edges);
-        let items = graph.find_symbols_filtered(filter);
-        release_graph(graph);
-        items
-    };
+    let cache_key = format!(
+        "find|repo={}|k={}|in={}|n={}|min={:?}|max={:?}|exp={}|un={}|t={}|lim={}|fmt={:?}",
+        repo_display_name(repo_root),
+        filter.kind.map(|k| k.as_str()).unwrap_or(""),
+        filter.path_prefix.unwrap_or(""),
+        filter.name_contains.unwrap_or(""),
+        filter.min_callers,
+        filter.max_callers,
+        filter.exported_only,
+        filter.unused_only,
+        filter.include_tests,
+        filter.limit,
+        format
+    );
+    if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
+        return Ok(cached);
+    }
+    let items = store.find_symbols_with_caller_stats(filter)?;
 
     if format == OutputFormat::Json {
-        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+        let out = serde_json::to_string_pretty(&serde_json::json!({
             "repo": repo_display_name(repo_root),
             "count": items.len(),
             "items": items,
-        }))?);
+        }))?;
+        let _ = store.put_cmd_cache(&cache_key, &out);
+        return Ok(out);
     }
     let mut out = String::new();
     if format == OutputFormat::Xml {
@@ -4728,6 +5092,7 @@ pub fn run_find(
             ));
         }
     }
+    let _ = store.put_cmd_cache(&cache_key, &out);
     Ok(out)
 }
 
@@ -4738,14 +5103,30 @@ pub fn run_report(
     auto_sync: bool,
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
+    let roles_gen = store.file_roles_gen().unwrap_or(0);
+    let cache_key = format!(
+        "report|repo={}|roles_gen={}",
+        repo_display_name(repo_root),
+        roles_gen
+    );
+    if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
+        if let Some(p) = out_path {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(p, &cached)?;
+        }
+        return Ok(cached);
+    }
+
     let files = store.all_files()?;
-    let symbols = store.all_symbols_lite(&files, true)?;
-    let edges = store.all_edges()?;
+    let (_, symbols_len, edges_len) = store.counts()?;
+    let agg = store.load_file_edge_agg()?;
     let cached_roles = store.get_file_roles().unwrap_or_default();
 
     let files_len = files.len();
-    let symbols_len = symbols.len();
-    let edges_len = edges.len();
 
     let mut lang_counts: HashMap<&'static str, usize> = HashMap::new();
     for f in &files {
@@ -4754,38 +5135,16 @@ pub fn run_report(
     let mut lang_vec: Vec<(&str, usize)> = lang_counts.into_iter().collect();
     lang_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
-    let mut entrypoints: Vec<String> = symbols
-        .iter()
-        .filter(|s| !s.is_test && matches!(s.name.as_str(), "main" | "run" | "serve"))
-        .map(|s| format!("`{}:{}` (L{}-{})", s.file_path, s.qualified_name, s.start_line, s.end_line))
-        .collect();
-    entrypoints.sort();
-    entrypoints.dedup();
+    let entrypoints = store.entrypoints_for_report()?;
+    let sym_info = store.file_symbol_summary_for_arch(true, 0)?;
+    let (clusters, cross_edges, god_nodes) =
+        CodeGraph::detect_louvain_communities_from_agg(&files, &sym_info, &agg, None, None);
+    let file_cycles = CodeGraph::find_cycles_from_agg(&files, &agg, false, false);
+    drop(agg);
+    drop(sym_info);
+    drop(files);
 
-    let mut graph = CodeGraph::build(files, symbols, edges);
-    let (clusters, cross_edges, god_nodes) = graph.detect_louvain_communities(None);
-    let file_cycles = graph.find_file_cycles();
-
-    // Two-pass targeted raw_calls for dead-code check: pass 1 with empty raw_calls yields a strict
-    // superset of candidate names; load raw calls ONLY for those names instead of all 2.5M calls!
-    let dead_cand = graph.find_dead_symbols(None, false, None);
-    let mut cand_names: Vec<String> = dead_cand
-        .unused
-        .iter()
-        .chain(dead_cand.test_only.iter())
-        .map(|d| d.symbol.name.clone())
-        .collect();
-    cand_names.sort();
-    cand_names.dedup();
-    let dead = if !cand_names.is_empty() {
-        let name_refs: Vec<&str> = cand_names.iter().map(|s| s.as_str()).collect();
-        let raw_calls = store.raw_calls_for_callees(&name_refs)?;
-        graph.insert_raw_calls(raw_calls);
-        graph.find_dead_symbols(None, false, None)
-    } else {
-        dead_cand
-    };
-    release_graph(graph);
+    let dead = store.compute_dead_code_for_report()?;
 
     let mut md = String::new();
     md.push_str(&format!("# Repository Graph Report: `{}`\n\n", repo_display_name(repo_root)));
@@ -4891,6 +5250,7 @@ pub fn run_report(
         }
     }
 
+    let _ = store.put_cmd_cache(&cache_key, &md);
     if let Some(p) = out_path {
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {

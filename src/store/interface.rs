@@ -158,6 +158,7 @@ pub(super) fn remap(tx: &Connection, old: i64, new: i64) -> Result<()> {
     for sql in [
         "UPDATE edges SET src_symbol_id=?2 WHERE src_symbol_id=?1",
         "UPDATE edges SET dst_symbol_id=?2 WHERE dst_symbol_id=?1",
+        "UPDATE symbol_caller_stats SET symbol_id=?2 WHERE symbol_id=?1",
     ] {
         tx.prepare_cached(sql)?.execute([old, new])?;
     }
