@@ -76,7 +76,7 @@ pub(crate) struct LangTables {
 
     // Dense tables indexed by `node.kind_id() as usize`.
     kind_flags: Vec<u16>,
-    kind_names: Vec<&'static str>,
+    kind_names: Vec<String>,
 }
 
 impl LangTables {
@@ -89,10 +89,10 @@ impl LangTables {
     }
 
     #[inline]
-    pub(crate) fn kind_name(&self, kind_id: u16) -> &'static str {
+    pub(crate) fn kind_name(&'static self, kind_id: u16) -> &'static str {
         self.kind_names
             .get(kind_id as usize)
-            .copied()
+            .map(|s| s.as_str())
             .unwrap_or("")
     }
 
@@ -147,12 +147,12 @@ impl LangTables {
 
         let count = ts_lang.node_kind_count();
         let mut kind_flags = vec![0u16; count];
-        let mut kind_names = vec![""; count];
+        let mut kind_names = vec![String::new(); count];
         for id in 0..count {
             let Some(k) = ts_lang.node_kind_for_id(id as u16) else {
                 continue;
             };
-            kind_names[id] = k;
+            kind_names[id] = k.to_string();
             if !ts_lang.node_kind_is_named(id as u16) {
                 continue;
             }

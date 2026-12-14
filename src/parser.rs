@@ -68,7 +68,7 @@ pub fn grammar_statuses() -> Vec<GrammarStatus> {
         let Some(ts_lang) = ts_language(lang) else {
             continue;
         };
-        let abi = ts_lang.version();
+        let abi = ts_lang.abi_version();
         let mut p = Parser::new();
         match p.set_language(&ts_lang) {
             Ok(()) => out.push(GrammarStatus {
@@ -2411,7 +2411,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                         if let Some(idx) = desc_idx {
                             if let Some(desc) = ctx
                                 .field(node, ctx.ids.f_arguments)
-                                .and_then(|a| a.named_child(idx))
+                                .and_then(|a| a.named_child(idx as u32))
                             {
                                 let mut idents = Vec::new();
                                 collect_ts_returned_idents(desc, ctx, 0, &mut idents);

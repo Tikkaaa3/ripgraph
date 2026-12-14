@@ -294,3 +294,248 @@ fn skipped_files_doctor_stats_and_sync_resilience() {
     let graph = load_graph(&store);
     assert!(graph.symbols.values().any(|s| s.name == "beta"));
 }
+
+/// Q7.2: Node-kind and field contract test across every registered tree-sitter grammar.
+/// Catches silent grammar AST drift immediately when upgrading tree-sitter or grammar crates.
+#[test]
+fn grammar_node_kind_and_field_contracts() {
+    let contracts: &[(Language, &[&str], &[&str])] = &[
+        (
+            Language::Rust,
+            &[
+                "function_item",
+                "struct_item",
+                "enum_item",
+                "trait_item",
+                "type_item",
+                "const_item",
+                "static_item",
+                "macro_definition",
+                "impl_item",
+                "use_declaration",
+                "mod_item",
+                "call_expression",
+                "macro_invocation",
+                "field_declaration",
+                "let_declaration",
+            ],
+            &["name", "body", "function", "arguments", "type", "field", "path"],
+        ),
+        (
+            Language::TypeScript,
+            &[
+                "function_declaration",
+                "class_declaration",
+                "interface_declaration",
+                "type_alias_declaration",
+                "enum_declaration",
+                "method_definition",
+                "public_field_definition",
+                "import_statement",
+                "export_statement",
+                "call_expression",
+                "new_expression",
+                "variable_declarator",
+            ],
+            &["name", "body", "function", "arguments", "property", "object", "value", "constructor"],
+        ),
+        (
+            Language::JavaScript,
+            &[
+                "function_declaration",
+                "class_declaration",
+                "method_definition",
+                "field_definition",
+                "import_statement",
+                "export_statement",
+                "call_expression",
+                "new_expression",
+                "variable_declarator",
+                "assignment_expression",
+            ],
+            &["name", "body", "function", "arguments", "property", "object", "value", "left", "right"],
+        ),
+        (
+            Language::Python,
+            &[
+                "function_definition",
+                "class_definition",
+                "import_statement",
+                "import_from_statement",
+                "call",
+                "attribute",
+                "assignment",
+                "decorated_definition",
+            ],
+            &["name", "body", "function", "arguments", "object", "attribute", "superclasses"],
+        ),
+        (
+            Language::Go,
+            &[
+                "function_declaration",
+                "method_declaration",
+                "type_spec",
+                "const_spec",
+                "var_spec",
+                "import_spec",
+                "call_expression",
+                "selector_expression",
+                "field_declaration",
+            ],
+            &["name", "body", "function", "arguments", "operand", "field", "type", "path"],
+        ),
+        (
+            Language::Java,
+            &[
+                "class_declaration",
+                "record_declaration",
+                "interface_declaration",
+                "enum_declaration",
+                "annotation_type_declaration",
+                "method_declaration",
+                "constructor_declaration",
+                "field_declaration",
+                "enum_constant",
+                "import_declaration",
+                "method_invocation",
+                "object_creation_expression",
+                "explicit_constructor_invocation",
+                "method_reference",
+                "local_variable_declaration",
+                "formal_parameter",
+                "enhanced_for_statement",
+            ],
+            &["name", "body", "object", "arguments", "type", "declarator", "superclass", "interfaces", "parameters", "constructor"],
+        ),
+        (
+            Language::CSharp,
+            &[
+                "class_declaration",
+                "record_declaration",
+                "struct_declaration",
+                "interface_declaration",
+                "enum_declaration",
+                "method_declaration",
+                "constructor_declaration",
+                "field_declaration",
+                "property_declaration",
+                "event_declaration",
+                "delegate_declaration",
+                "enum_member_declaration",
+                "indexer_declaration",
+                "operator_declaration",
+                "using_directive",
+                "invocation_expression",
+                "member_access_expression",
+                "object_creation_expression",
+                "implicit_object_creation_expression",
+                "constructor_initializer",
+                "variable_declaration",
+                "parameter",
+                "foreach_statement",
+                "catch_declaration",
+                "base_list",
+            ],
+            &["name", "body", "function", "arguments", "expression", "type", "left", "operator"],
+        ),
+        (
+            Language::C,
+            &[
+                "function_definition",
+                "struct_specifier",
+                "enum_specifier",
+                "preproc_include",
+                "call_expression",
+                "field_expression",
+                "declaration",
+                "parameter_declaration",
+                "field_declaration",
+            ],
+            &["declarator", "body", "function", "arguments", "argument", "field", "type"],
+        ),
+        (
+            Language::Cpp,
+            &[
+                "function_definition",
+                "struct_specifier",
+                "class_specifier",
+                "enum_specifier",
+                "namespace_definition",
+                "preproc_include",
+                "call_expression",
+                "new_expression",
+                "field_expression",
+                "qualified_identifier",
+                "template_function",
+                "template_method",
+                "base_class_clause",
+            ],
+            &["declarator", "name", "body", "function", "arguments", "argument", "field", "scope", "type"],
+        ),
+        (
+            Language::Php,
+            &[
+                "class_declaration",
+                "interface_declaration",
+                "trait_declaration",
+                "enum_declaration",
+                "function_definition",
+                "method_declaration",
+                "property_declaration",
+                "property_element",
+                "property_promotion_parameter",
+                "const_declaration",
+                "enum_case",
+                "namespace_use_declaration",
+                "function_call_expression",
+                "member_call_expression",
+                "nullsafe_member_call_expression",
+                "scoped_call_expression",
+                "object_creation_expression",
+                "base_clause",
+                "class_interface_clause",
+                "use_declaration",
+            ],
+            &["name", "body", "function", "object", "scope", "arguments", "type"],
+        ),
+        (
+            Language::Ruby,
+            &[
+                "class",
+                "module",
+                "method",
+                "singleton_method",
+                "call",
+                "identifier",
+                "assignment",
+                "method_parameters",
+                "block_parameters",
+                "rescue",
+                "constant",
+            ],
+            &["name", "superclass", "method", "receiver", "arguments", "left", "right"],
+        ),
+    ];
+
+    for &(lang, kinds, fields) in contracts {
+        let ts_lang = ts_language(lang)
+            .unwrap_or_else(|| panic!("expected tree-sitter grammar for {:?}", lang));
+        for &kind in kinds {
+            assert_ne!(
+                ts_lang.id_for_node_kind(kind, true),
+                0,
+                "grammar {:?} missing expected named node kind {:?}",
+                lang,
+                kind
+            );
+        }
+        for &field in fields {
+            assert!(
+                ts_lang.field_id_for_name(field).is_some(),
+                "grammar {:?} missing expected field {:?}",
+                lang,
+                field
+            );
+        }
+    }
+}
