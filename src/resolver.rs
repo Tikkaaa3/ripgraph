@@ -2352,6 +2352,61 @@ fn resolve_module_to_file(
             }
             None
         }
+        Language::C | Language::Cpp => {
+            let inc = raw
+                .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'))
+                .replace('\\', "/");
+            let inc = inc.trim_start_matches("./");
+            if inc.is_empty() {
+                return None;
+            }
+            // 1. Relative to `src_dir` (normalizing `..` segments)
+            let rel_joined = if src_dir.is_empty() {
+                inc.to_string()
+            } else {
+                normalize_rel_path(&format!("{}/{}", src_dir, inc))
+            };
+            if let Some(&id) = path_to_id.get(rel_joined.as_str()) {
+                if id != src_file.id {
+                    return Some(id);
+                }
+            }
+            // 2. Exact repo-relative path
+            if let Some(&id) = path_to_id.get(inc) {
+                if id != src_file.id {
+                    return Some(id);
+                }
+            }
+            // 3. Path-suffix match across repo files (e.g. `#include "fmt/core.h"` -> `include/fmt/core.h`)
+            let fname = inc.rsplit('/').next().unwrap_or(inc);
+            let stem = fname.rsplit_once('.').map(|(s, _)| s).unwrap_or(fname);
+            let suffix = format!("/{}", inc);
+            if let Some(ids) = stem_to_ids.get(stem) {
+                let mut best: Option<(usize, usize, i64)> = None;
+                for &id in ids {
+                    if id == src_file.id {
+                        continue;
+                    }
+                    let Some(df) = file_by_id.get(&id) else {
+                        continue;
+                    };
+                    if !matches!(df.language, Language::C | Language::Cpp) {
+                        continue;
+                    }
+                    if df.path == inc || df.path.ends_with(&suffix) {
+                        let depth = crate::graph::shared_dir_prefix_depth(&src_file.path, &df.path);
+                        let key = (depth, usize::MAX - df.path.len(), id);
+                        if best.map_or(true, |b| key.0 > b.0 || (key.0 == b.0 && key.1 > b.1)) {
+                            best = Some(key);
+                        }
+                    }
+                }
+                if let Some((_, _, id)) = best {
+                    return Some(id);
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -4203,6 +4258,58 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             ts_external_bindings.insert(out.fid, out.ts_ext);
         }
     }
+    // Q2.5: Bounded transitive `#include` closure for C/C++ files (max depth 6, max 64 headers)
+    // so `#include "fmt/format.h"` transitively brings in `"fmt/core.h"` symbols into import scope.
+    {
+        let cpp_fids: Vec<i64> = files
+            .iter()
+            .filter(|f| matches!(f.language, Language::C | Language::Cpp))
+            .map(|f| f.id)
+            .collect();
+        if !cpp_fids.is_empty() {
+            let mut closures: Vec<(i64, Vec<i64>)> = Vec::new();
+            for &fid in &cpp_fids {
+                let Some(direct) = imported_files.get(&fid) else {
+                    continue;
+                };
+                if direct.is_empty() {
+                    continue;
+                }
+                let mut seen: HashSet<i64> = HashSet::new();
+                seen.insert(fid);
+                let mut queue: std::collections::VecDeque<(i64, usize)> =
+                    std::collections::VecDeque::new();
+                for &d in direct {
+                    if seen.insert(d) {
+                        queue.push_back((d, 1));
+                    }
+                }
+                let mut added: Vec<i64> = Vec::new();
+                while let Some((cur, depth)) = queue.pop_front() {
+                    if depth >= 6 || added.len() >= 64 {
+                        continue;
+                    }
+                    if let Some(nexts) = imported_files.get(&cur) {
+                        for &n in nexts {
+                            if seen.insert(n) {
+                                added.push(n);
+                                if added.len() >= 64 {
+                                    break;
+                                }
+                                queue.push_back((n, depth + 1));
+                            }
+                        }
+                    }
+                }
+                if !added.is_empty() {
+                    closures.push((fid, added));
+                }
+            }
+            for (fid, added) in closures {
+                imported_files.entry(fid).or_default().extend(added);
+            }
+        }
+    }
     // Free Layer 1 raw import buffers before Layer 2!
     drop(imports_work);
     drop(mod_resolve_cache);
@@ -4821,6 +4928,205 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     false
                 };
+
+        // Walk exact resolved base `sym_id`s (BFS up to depth 6, returning matches at first matching depth)
+        let resolve_method_in_base_ids = |start_cls_id: i64, meth_name: &str| -> Vec<&ResolverSymbol> {
+            let mut visited: HashSet<i64> = HashSet::new();
+            let mut queue: std::collections::VecDeque<(i64, usize)> =
+                std::collections::VecDeque::new();
+            visited.insert(start_cls_id);
+            queue.push_back((start_cls_id, 0));
+            let mut found: Vec<&ResolverSymbol> = Vec::new();
+            let mut found_depth: Option<usize> = None;
+            while let Some((cur_id, depth)) = queue.pop_front() {
+                if let Some(fd) = found_depth {
+                    if depth >= fd {
+                        break;
+                    }
+                }
+                if depth >= 6 {
+                    continue;
+                }
+                if let Some(bases) = resolved_bases_by_sym_id.get(&cur_id) {
+                    for &base_id in bases {
+                        if !visited.insert(base_id) {
+                            continue;
+                        }
+                        if let Some(mlist) =
+                            methods_by_class_id.get(&(base_id, meth_name))
+                        {
+                            for m in mlist {
+                                if !found.iter().any(|x| x.id == m.id) {
+                                    found.push(*m);
+                                    found_depth = Some(depth + 1);
+                                }
+                            }
+                        }
+                        if found_depth.is_none() {
+                            queue.push_back((base_id, depth + 1));
+                        }
+                    }
+                }
+            }
+            found
+        };
+
+        // Dedicated path for `@new` constructor calls (`new Type(...)`, C++/Java/C#/PHP/JS):
+        // resolve to constructor (`Type::Type` / `Type::__construct` / `Type::initialize` / `Type::constructor`)
+        // filtered by arity where available, AND link to the Class/Struct (or JS constructor Function).
+        if receiver.as_deref() == Some("@new") {
+            let is_ctor_target = |s: &&ResolverSymbol| {
+                matches!(s.kind, SymbolKind::Class | SymbolKind::Struct)
+                    || (matches!(
+                        src_file.language,
+                        Language::JavaScript | Language::TypeScript | Language::Tsx
+                    ) && s.kind == SymbolKind::Function)
+            };
+            let ctor_method_name: Option<&str> = match src_file.language {
+                Language::Php => Some("__construct"),
+                Language::Ruby => Some("initialize"),
+                Language::Cpp | Language::C | Language::Java | Language::CSharp => {
+                    Some(callee_name.as_str())
+                }
+                _ => None,
+            };
+            let mut class_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
+            let mut ctor_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
+
+            // 1. Same-file class/constructor
+            if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
+                for s in list {
+                    if is_ctor_target(s) {
+                        class_hits.push((*s, 0.94, "new_same_file"));
+                    }
+                }
+            }
+            // 2. Imported files (and Java same-package siblings)
+            if class_hits.is_empty() {
+                if let Some(imps) = file_imports {
+                    for dst_fid in imps {
+                        if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
+                        {
+                            for s in list {
+                                if is_ctor_target(s) {
+                                    class_hits.push((*s, 0.90, "new_imported"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if class_hits.is_empty() && src_file.language == Language::Java {
+                let sd = parent_dir(&src_file.path);
+                if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
+                    for s in all_hits {
+                        if is_ctor_target(s)
+                            && file_by_id.get(&s.file_id).is_some_and(|f| {
+                                f.language == Language::Java && parent_dir(&f.path) == sd
+                            })
+                        {
+                            class_hits.push((*s, 0.90, "new_same_package"));
+                        }
+                    }
+                }
+            }
+            // 3. Unique repo-wide compatible type
+            if class_hits.is_empty() {
+                if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
+                    let compat: Vec<&ResolverSymbol> = all_hits
+                        .iter()
+                        .copied()
+                        .filter(|s| {
+                            is_ctor_target(s)
+                                && !hidden_from_global(src_file, s)
+                                && file_by_id.get(&s.file_id).is_some_and(|df| {
+                                    languages_compatible(src_file.language, df.language)
+                                })
+                        })
+                        .collect();
+                    let prod: Vec<&ResolverSymbol> = compat
+                        .iter()
+                        .copied()
+                        .filter(|s| {
+                            !s.is_test
+                                && !file_by_id
+                                    .get(&s.file_id)
+                                    .map(|f| f.is_test)
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    let eff = if !prod.is_empty() { prod } else { compat };
+                    if eff.len() == 1 {
+                        class_hits.push((eff[0], 0.82, "new_global"));
+                    }
+                }
+            }
+
+            // Look up explicit constructor method on each resolved class (or up its superclass chain)
+            if let Some(cm) = ctor_method_name {
+                for &(cls, w, reason) in &class_hits {
+                    if !matches!(cls.kind, SymbolKind::Class | SymbolKind::Struct) {
+                        continue;
+                    }
+                    let mut found_for_cls = false;
+                    if let Some(list) = syms_by_file_name.get(&(cls.file_id, cm)) {
+                        for s in list {
+                            if s.kind == SymbolKind::Method
+                                && s.qualified_name
+                                    .rsplit_once("::")
+                                    .is_some_and(|(o, _)| {
+                                        o == cls.qualified_name
+                                            || o.rsplit("::").next() == Some(cls.name.as_str())
+                                    })
+                                && arg_count.map_or(true, |k| s.matches_arity(k))
+                            {
+                                ctor_hits.push((*s, w, reason));
+                                found_for_cls = true;
+                            }
+                        }
+                    }
+                    if !found_for_cls {
+                        for anc_ctor in resolve_method_in_base_ids(cls.id, cm) {
+                            if arg_count.map_or(true, |k| anc_ctor.matches_arity(k)) {
+                                ctor_hits.push((anc_ctor, w - 0.04, "new_inherited_ctor"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (dst, weight, reason) in ctor_hits {
+                if Some(dst.id) == src_sym_id {
+                    continue;
+                }
+                edges.push(ResolvedEdge {
+                    src_file_id: *file_id,
+                    dst_file_id: dst.file_id,
+                    src_symbol_id: src_sym_id,
+                    dst_symbol_id: Some(dst.id),
+                    kind: EdgeKind::Calls,
+                    weight,
+                    line: Some(*line),
+                    detail: Cow::Borrowed(reason),
+                });
+            }
+            for (dst, weight, reason) in class_hits {
+                if Some(dst.id) == src_sym_id {
+                    continue;
+                }
+                edges.push(ResolvedEdge {
+                    src_file_id: *file_id,
+                    dst_file_id: dst.file_id,
+                    src_symbol_id: src_sym_id,
+                    dst_symbol_id: Some(dst.id),
+                    kind: EdgeKind::Calls,
+                    weight,
+                    line: Some(*line),
+                    detail: Cow::Borrowed(reason),
+                });
+            }
+            continue;
+        }
 
         // Dedicated path for `@type` references (Rust struct literals, enum/variant patterns,
         // type annotations, GPUI action handlers) -> resolve ONLY against type/const definitions
@@ -5915,52 +6221,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let mut dispatch_type: Option<String> = None;
         let mut dispatch_class_id: Option<i64> = None;
 
-        // Walk exact resolved base `sym_id`s (BFS up to depth 6, returning matches at first matching depth)
-        let resolve_method_in_base_ids = |start_cls_id: i64, meth_name: &str| -> Vec<&ResolverSymbol> {
-            let mut visited: HashSet<i64> = HashSet::new();
-            let mut queue: std::collections::VecDeque<(i64, usize)> =
-                std::collections::VecDeque::new();
-            visited.insert(start_cls_id);
-            queue.push_back((start_cls_id, 0));
-            let mut found: Vec<&ResolverSymbol> = Vec::new();
-            let mut found_depth: Option<usize> = None;
-            while let Some((cur_id, depth)) = queue.pop_front() {
-                // Bases of a node at `depth` sit at `depth + 1`: once a match was found at
-                // `fd`, nodes at `fd` must not be expanded. (`depth > fd` let a sibling queued
-                // before the match add a deeper override, e.g. `Model::save` next to
-                // `AbstractBaseUser::save`, depending on the order bases were listed in.)
-                if let Some(fd) = found_depth {
-                    if depth >= fd {
-                        break;
-                    }
-                }
-                if depth >= 6 {
-                    continue;
-                }
-                if let Some(bases) = resolved_bases_by_sym_id.get(&cur_id) {
-                    for &base_id in bases {
-                        if !visited.insert(base_id) {
-                            continue;
-                        }
-                        if let Some(mlist) =
-                            methods_by_class_id.get(&(base_id, meth_name))
-                        {
-                            for m in mlist {
-                                if !found.iter().any(|x| x.id == m.id) {
-                                    found.push(*m);
-                                    found_depth = Some(depth + 1);
-                                }
-                            }
-                        }
-                        if found_depth.is_none() {
-                            queue.push_back((base_id, depth + 1));
-                        }
-                    }
-                }
-            }
-            found
-        };
-
         if let Some(recv_raw) = receiver {
             let recv = recv_raw
                 .trim()
@@ -6025,10 +6285,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     if resolved.is_empty() {
                         // Split-file `impl MyType` blocks ONLY in languages that support split impl/partial classes
-                        // (Rust, Go, C#); Python/TS/Java classes cannot split methods across unrelated files!
+                        // (Rust, Go, C#, C++); Python/TS/Java classes cannot split methods across unrelated files!
                         if matches!(
                             src_file.language,
-                            Language::Rust | Language::Go | Language::CSharp
+                            Language::Rust | Language::Go | Language::CSharp | Language::Cpp
                         ) {
                             if let Some(list) = syms_by_type_method
                                 .get(&(owner_short, callee_name.as_str()))
@@ -6763,6 +7023,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 .unwrap_or(false)
                             {
                                 Some(recv_tail.to_string())
+                            } else if src_file.language == Language::Cpp
+                                && (recv_raw.contains("::")
+                                    || syms_by_type_method
+                                        .contains_key(&(recv_tail, callee_name.as_str())))
+                            {
+                                Some(recv_tail.to_string())
                             } else {
                                 None
                             }
@@ -6880,12 +7146,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 resolved.push((*dst, 0.96, "typed_recv_scoped"));
                             }
                         }
-                        // Allow split-file `impl Type` / Go package methods when the class is defined
-                        // in Rust/Go/C# and its method lives in another file of the same crate/package.
+                        // Allow split-file `impl Type` / Go package / C++ header+source / C# partial methods
+                        // when the class is defined in another file of the same crate/package/repo.
                         if resolved.is_empty()
                             && matches!(
                                 src_file.language,
-                                Language::Rust | Language::Go | Language::CSharp
+                                Language::Rust | Language::Go | Language::CSharp | Language::Cpp
                             )
                         {
                             if let Some(list) =
@@ -6902,12 +7168,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                             .get(&s.file_id)
                                             .map(|f| f.path.as_str())
                                             .unwrap_or("");
-                                        s.file_id == cls.file_id
-                                            || (src_file.language == Language::Rust
-                                                && rust_ws.crate_prefix_of(sp)
-                                                    == rust_ws.crate_prefix_of(cls_path))
-                                            || (src_file.language == Language::Go
-                                                && parent_dir(sp) == parent_dir(cls_path))
+                                        arg_count.map_or(true, |k| s.matches_arity(k))
+                                            && (s.file_id == cls.file_id
+                                                || (src_file.language == Language::Rust
+                                                    && rust_ws.crate_prefix_of(sp)
+                                                        == rust_ws.crate_prefix_of(cls_path))
+                                                || (src_file.language == Language::Go
+                                                    && parent_dir(sp) == parent_dir(cls_path))
+                                                || (matches!(
+                                                    src_file.language,
+                                                    Language::Cpp | Language::CSharp
+                                                ) && file_by_id
+                                                    .get(&s.file_id)
+                                                    .is_some_and(|f| {
+                                                        languages_compatible(
+                                                            src_file.language,
+                                                            f.language,
+                                                        )
+                                                    })))
                                     })
                                     .collect();
                                 if !same_scope.is_empty() && same_scope.len() <= 3 {

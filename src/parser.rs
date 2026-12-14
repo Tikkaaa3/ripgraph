@@ -216,6 +216,15 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
 }
 
 pub fn parse_file_detailed(repo_root: &Path, abs_path: &Path, rel_path: &str) -> ParseOutcome {
+    parse_file_detailed_with_cpp(repo_root, abs_path, rel_path, None)
+}
+
+pub fn parse_file_detailed_with_cpp(
+    repo_root: &Path,
+    abs_path: &Path,
+    rel_path: &str,
+    cpp_ctx: Option<&crate::cpp_prepass::CppRepoContext>,
+) -> ParseOutcome {
     let ext = abs_path
         .extension()
         .and_then(|e| e.to_str())
@@ -272,7 +281,17 @@ pub fn parse_file_detailed(repo_root: &Path, abs_path: &Path, rel_path: &str) ->
             detail: Some(e.to_string()),
         };
     }
-    parse_file_from_bytes_detailed(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
+    parse_file_from_bytes_detailed(
+        repo_root,
+        language,
+        ext,
+        rel_path,
+        bytes,
+        mtime,
+        mtime_ns,
+        file_size,
+        cpp_ctx,
+    )
 }
 
 pub fn parse_file_with_bytes(
@@ -305,6 +324,18 @@ pub fn parse_file_with_bytes_detailed(
     mtime: i64,
     mtime_ns: i64,
 ) -> ParseOutcome {
+    parse_file_with_bytes_detailed_with_cpp(repo_root, abs_path, rel_path, bytes, mtime, mtime_ns, None)
+}
+
+pub fn parse_file_with_bytes_detailed_with_cpp(
+    repo_root: &Path,
+    abs_path: &Path,
+    rel_path: &str,
+    bytes: Vec<u8>,
+    mtime: i64,
+    mtime_ns: i64,
+    cpp_ctx: Option<&crate::cpp_prepass::CppRepoContext>,
+) -> ParseOutcome {
     let ext = abs_path
         .extension()
         .and_then(|e| e.to_str())
@@ -325,7 +356,17 @@ pub fn parse_file_with_bytes_detailed(
         };
     }
     let file_size = bytes.len() as i64;
-    parse_file_from_bytes_detailed(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
+    parse_file_from_bytes_detailed(
+        repo_root,
+        language,
+        ext,
+        rel_path,
+        bytes,
+        mtime,
+        mtime_ns,
+        file_size,
+        cpp_ctx,
+    )
 }
 
 /// tree-sitter-typescript cannot read `typeof import('x')` as a type argument: it parses
@@ -401,14 +442,17 @@ fn ts_blank_typeof_import_type_args(src: &str) -> Option<String> {
     out.map(|o| String::from_utf8(o).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_file_from_bytes_detailed(
     repo_root: &Path,
-    language: Language,
+    mut language: Language,
+    ext: &str,
     rel_path: &str,
     bytes: Vec<u8>,
     mtime: i64,
     mtime_ns: i64,
     file_size: i64,
+    cpp_ctx: Option<&crate::cpp_prepass::CppRepoContext>,
 ) -> ParseOutcome {
     if bytes.len() > 1_500_000 {
         return ParseOutcome::Skipped {
@@ -421,6 +465,10 @@ fn parse_file_from_bytes_detailed(
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     };
+    if ext.eq_ignore_ascii_case("h") {
+        let repo_prefers_cpp = cpp_ctx.map(|c| c.repo_prefers_cpp).unwrap_or(false);
+        language = crate::cpp_prepass::detect_header_language(&source, repo_prefers_cpp);
+    }
     let hash = blake3::hash(source.as_bytes()).to_hex().to_string();
     let is_test = detect_is_test(rel_path);
 
@@ -497,6 +545,12 @@ fn parse_file_from_bytes_detailed(
                     None => parser.parse(&source, None),
                 }
             }
+            Language::C | Language::Cpp => match cpp_ctx
+                .and_then(|c| crate::cpp_prepass::blank_noop_macros(&source, c))
+            {
+                Some(blanked) => parser.parse(&blanked, None),
+                None => parser.parse(&source, None),
+            },
             _ => parser.parse(&source, None),
         };
         if let Some(tp) = t_parse {
@@ -555,6 +609,7 @@ fn parse_file_from_bytes_detailed(
         field_types: Vec::new(),
         literals: Vec::new(),
         scope_stack: Vec::new(),
+        scope_is_namespace: Vec::new(),
         active_fn_stack: Vec::new(),
         macro_depth: 0,
         seen_type_refs: FastSet::default(),
@@ -1440,6 +1495,7 @@ struct ExtractCtx<'a, 't> {
     field_types: Vec<(String, String, String)>,
     literals: Vec<(String, usize)>,
     scope_stack: Vec<String>,
+    scope_is_namespace: Vec<bool>,
     active_fn_stack: Vec<String>,
     macro_depth: usize,
     seen_type_refs: FastSet<(String, String, usize)>,
@@ -1980,6 +2036,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
                 if pushed_scope {
                     ctx.scope_stack.pop();
+                    ctx.scope_is_namespace.pop();
                 }
                 if entered_test_mod {
                     ctx.in_test_depth = ctx.in_test_depth.saturating_sub(1);
@@ -2536,6 +2593,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         }
         if enters_scope {
             ctx.scope_stack.push(name);
+            ctx.scope_is_namespace.push(kind == "namespace_definition");
             pushed_scope = true;
         }
         if is_callable {
@@ -2553,6 +2611,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             let ty_name = clean_type_name(ctx.text(ty));
             if !ty_name.is_empty() {
                 ctx.scope_stack.push(ty_name);
+                ctx.scope_is_namespace.push(false);
                 pushed_scope = true;
             }
         }
@@ -2580,6 +2639,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 let obj_name = ctx.text(name_node).trim();
                 if is_ident(obj_name) {
                     ctx.scope_stack.push(obj_name.to_string());
+                    ctx.scope_is_namespace.push(false);
                     pushed_scope = true;
                 }
             }
@@ -2595,6 +2655,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         if let Some((is_suite, label, emit_sym)) = extract_js_test_block(node, ctx) {
             if is_suite {
                 ctx.scope_stack.push(label);
+                ctx.scope_is_namespace.push(false);
                 pushed_scope = true;
             } else {
                 let qname = ctx.qualify(&label);
@@ -3584,10 +3645,14 @@ fn extract_symbol<'a, 't>(
                 let raw_name = extract_c_declarator_name(decl, ctx)?;
                 let trimmed = ctx.text(node).trim_start();
                 let exported = !trimmed.starts_with("static ");
-                let (sym_kind, sym_name) = if let Some((owner, meth)) = raw_name.rsplit_once("::") {
-                    // C++ out-of-line method `ClassName::method(...)`
+                if let Some((owner_raw, meth_raw)) = raw_name.rsplit_once("::") {
+                    let owner_clean = strip_cpp_template_args(owner_raw.trim());
+                    let meth_clean = strip_cpp_template_args(meth_raw.trim());
+                    if meth_clean.is_empty() || is_cpp_keyword(&meth_clean) {
+                        return None;
+                    }
                     let mut sym = make_sym(
-                        meth.trim(),
+                        &meth_clean,
                         SymbolKind::Method,
                         start_line,
                         end_line,
@@ -3596,12 +3661,34 @@ fn extract_symbol<'a, 't>(
                         node,
                         ctx,
                     );
-                    sym.qualified_name = format!("{}::{}", owner.trim(), meth.trim());
+                    let ns_prefix: Vec<&str> = ctx
+                        .scope_stack
+                        .iter()
+                        .zip(ctx.scope_is_namespace.iter())
+                        .filter_map(|(s, &is_ns)| is_ns.then_some(s.as_str()))
+                        .collect();
+                    sym.qualified_name = if owner_clean.is_empty() {
+                        if ns_prefix.is_empty() {
+                            meth_clean
+                        } else {
+                            format!("{}::{}", ns_prefix.join("::"), meth_clean)
+                        }
+                    } else if ns_prefix.is_empty() {
+                        format!("{}::{}", owner_clean, meth_clean)
+                    } else {
+                        format!("{}::{}::{}", ns_prefix.join("::"), owner_clean, meth_clean)
+                    };
                     return Some((sym, false, true));
-                } else if ctx.scope_stack.is_empty() {
-                    (SymbolKind::Function, raw_name)
+                }
+                let sym_name = strip_cpp_template_args(raw_name.trim());
+                if sym_name.is_empty() || is_cpp_keyword(&sym_name) {
+                    return None;
+                }
+                let inside_type = ctx.scope_is_namespace.iter().any(|&is_ns| !is_ns);
+                let sym_kind = if inside_type {
+                    SymbolKind::Method
                 } else {
-                    (SymbolKind::Method, raw_name)
+                    SymbolKind::Function
                 };
                 Some((
                     make_sym(&sym_name, sym_kind, start_line, end_line, exported, Vec::new(), node, ctx),
@@ -3612,8 +3699,11 @@ fn extract_symbol<'a, 't>(
             "struct_specifier" | "class_specifier" => {
                 // Only emit definitions with a body (`field_declaration_list`), not forward decls or type refs
                 node.child_by_field_id(ctx.ids.f_body)?;
-                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
-                if name.is_empty() {
+                let raw_name = node
+                    .child_by_field_id(ctx.ids.f_name)
+                    .map(|n| ctx.text(n).trim())?;
+                let name = strip_cpp_template_args(raw_name);
+                if name.is_empty() || is_cpp_keyword(&name) {
                     return None;
                 }
                 let sym_kind = if kind == "class_specifier" {
@@ -3621,31 +3711,38 @@ fn extract_symbol<'a, 't>(
                 } else {
                     SymbolKind::Struct
                 };
+                let supers = extract_cpp_base_classes(node, ctx);
                 Some((
-                    make_sym(name, sym_kind, start_line, end_line, true, Vec::new(), node, ctx),
+                    make_sym(&name, sym_kind, start_line, end_line, true, supers, node, ctx),
                     true,
                     false,
                 ))
             }
             "enum_specifier" => {
                 node.child_by_field_id(ctx.ids.f_body)?;
-                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
-                if name.is_empty() {
+                let raw_name = node
+                    .child_by_field_id(ctx.ids.f_name)
+                    .map(|n| ctx.text(n).trim())?;
+                let name = strip_cpp_template_args(raw_name);
+                if name.is_empty() || is_cpp_keyword(&name) {
                     return None;
                 }
                 Some((
-                    make_sym(name, SymbolKind::Enum, start_line, end_line, true, Vec::new(), node, ctx),
+                    make_sym(&name, SymbolKind::Enum, start_line, end_line, true, Vec::new(), node, ctx),
                     true,
                     false,
                 ))
             }
             "namespace_definition" => {
-                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
-                if name.is_empty() {
+                let raw_name = node
+                    .child_by_field_id(ctx.ids.f_name)
+                    .map(|n| ctx.text(n).trim())?;
+                let name = strip_cpp_template_args(raw_name);
+                if name.is_empty() || is_cpp_keyword(&name) {
                     return None;
                 }
                 Some((
-                    make_sym(name, SymbolKind::Module, start_line, end_line, true, Vec::new(), node, ctx),
+                    make_sym(&name, SymbolKind::Module, start_line, end_line, true, Vec::new(), node, ctx),
                     true,
                     false,
                 ))
@@ -3752,14 +3849,240 @@ fn extract_symbol<'a, 't>(
     }
 }
 
+fn is_cpp_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "alignas"
+            | "alignof"
+            | "auto"
+            | "bool"
+            | "break"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "const"
+            | "consteval"
+            | "constexpr"
+            | "constinit"
+            | "continue"
+            | "decltype"
+            | "default"
+            | "delete"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "explicit"
+            | "export"
+            | "extern"
+            | "false"
+            | "final"
+            | "float"
+            | "for"
+            | "friend"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "mutable"
+            | "namespace"
+            | "new"
+            | "noexcept"
+            | "nullptr"
+            | "operator"
+            | "override"
+            | "private"
+            | "protected"
+            | "public"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "template"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typedef"
+            | "typename"
+            | "union"
+            | "unsigned"
+            | "using"
+            | "virtual"
+            | "void"
+            | "volatile"
+            | "while"
+    )
+}
+
+fn is_c_primitive_type(s: &str) -> bool {
+    matches!(
+        s,
+        "void"
+            | "bool"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+            | "auto"
+            | "size_t"
+            | "ptrdiff_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+    )
+}
+
+fn strip_cpp_template_args(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("operator") || !trimmed.contains('<') {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut depth = 0i32;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if depth == 0 && trimmed[i..].starts_with("operator") {
+            out.push_str(&trimmed[i..]);
+            break;
+        }
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' if depth > 0 => depth -= 1,
+            _ if depth == 0 => {
+                if let Some(ch) = trimmed[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+fn clean_cpp_type_name(raw: &str) -> String {
+    let stripped = strip_cpp_template_args(raw);
+    let mut s = stripped.trim();
+    loop {
+        let prev = s;
+        for kw in [
+            "const ",
+            "volatile ",
+            "mutable ",
+            "static ",
+            "extern ",
+            "typename ",
+            "struct ",
+            "class ",
+            "enum ",
+            "union ",
+        ] {
+            if let Some(r) = s.strip_prefix(kw) {
+                s = r.trim_start();
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    let trimmed = s
+        .trim_end_matches(|c: char| matches!(c, '*' | '&' | ' '))
+        .trim();
+    let tail = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
+    if tail.is_empty() || is_c_primitive_type(tail) || is_cpp_keyword(tail) {
+        String::new()
+    } else {
+        tail.to_string()
+    }
+}
+
+fn extract_cpp_base_classes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        if ctx.kind_of(ch) == "base_class_clause" {
+            let mut bcur = ch.walk();
+            for bch in ch.named_children(&mut bcur) {
+                let bk = ctx.kind_of(bch);
+                if matches!(
+                    bk,
+                    "type_identifier"
+                        | "qualified_identifier"
+                        | "template_type"
+                        | "dependent_type"
+                ) {
+                    let clean = strip_cpp_template_args(ctx.text(bch));
+                    let leaf = clean
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&clean)
+                        .trim()
+                        .to_string();
+                    if !leaf.is_empty() && !is_cpp_keyword(&leaf) && !out.contains(&leaf) {
+                        out.push(leaf);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Recursively unwrap C/C++ declarators (`pointer_declarator`, `reference_declarator`,
-/// `function_declarator`, `parenthesized_declarator`) to extract the function/method name.
+/// `function_declarator`, `parenthesized_declarator`) to extract the function/method name,
+/// including `operator_name`, `operator_cast`, and template-stripped `qualified_identifier`.
 fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
     match ctx.kind_of(node) {
-        "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name" => {
-            let s = ctx.text(node).trim().to_string();
+        "identifier" | "field_identifier" | "destructor_name" | "operator_name" | "operator_cast" => {
+            let s = collapse_whitespace(ctx.text(node).trim());
             (!s.is_empty()).then_some(s)
         }
+        "qualified_identifier" => {
+            let scope = node
+                .child_by_field_id(ctx.ids.f_scope)
+                .map(|n| strip_cpp_template_args(ctx.text(n)))
+                .unwrap_or_default();
+            let name = node
+                .child_by_field_id(ctx.ids.f_name)
+                .and_then(|n| extract_c_declarator_name(n, ctx))
+                .unwrap_or_else(|| strip_cpp_template_args(ctx.text(node)));
+            if scope.is_empty() {
+                (!name.is_empty()).then_some(name)
+            } else if name.is_empty() {
+                None
+            } else {
+                Some(format!("{}::{}", scope.trim_end_matches("::"), name))
+            }
+        }
+        "template_function" | "template_method" => node
+            .child_by_field_id(ctx.ids.f_name)
+            .and_then(|n| extract_c_declarator_name(n, ctx)),
         _ => {
             if let Some(inner) = node.child_by_field_id(ctx.ids.f_declarator) {
                 if let Some(n) = extract_c_declarator_name(inner, ctx) {
@@ -3773,6 +4096,11 @@ fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
                     "identifier"
                         | "field_identifier"
                         | "qualified_identifier"
+                        | "destructor_name"
+                        | "operator_name"
+                        | "operator_cast"
+                        | "template_function"
+                        | "template_method"
                         | "function_declarator"
                         | "pointer_declarator"
                         | "reference_declarator"
@@ -5061,7 +5389,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
     }
     let relevant = matches!(
         (ctx.language, kind),
-        (Language::Rust | Language::Go, "field_declaration")
+        (Language::Rust | Language::Go | Language::C | Language::Cpp, "field_declaration")
             | (
                 Language::TypeScript | Language::Tsx | Language::JavaScript,
                 "public_field_definition"
@@ -5240,6 +5568,24 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 let fname = ctx.text(lhs).trim();
                 if is_ident(fname) {
                     ctx.field_types.push((owner, fname.to_string(), fty));
+                }
+            }
+        }
+        // C / C++ struct/class member fields: `Type member_;` / `const Type* member;`
+        (Language::C | Language::Cpp, "field_declaration") => {
+            if !ctx.scope_is_namespace.last().copied().unwrap_or(false) {
+                if let (Some(ty_node), Some(decl_node)) = (
+                    node.child_by_field_id(ctx.ids.f_type),
+                    node.child_by_field_id(ctx.ids.f_declarator),
+                ) {
+                    let fty = clean_cpp_type_name(ctx.text(ty_node));
+                    if !fty.is_empty() {
+                        if let Some(fname) = extract_c_declarator_name(decl_node, ctx) {
+                            if is_ident(&fname) {
+                                ctx.field_types.push((owner, fname, fty));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6604,6 +6950,67 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
+        // C / C++ local variables & parameters: `Type v;`, `Type v(...)`, `auto v = Type(...)`,
+        // `auto v = new Type(...)`, `const Type& param`
+        (Language::C | Language::Cpp, "declaration" | "parameter_declaration") => {
+            let ty_node = node.child_by_field_id(ctx.ids.f_type);
+            let decl_node = node.child_by_field_id(ctx.ids.f_declarator);
+            let (Some(ty_node), Some(decl_node)) = (ty_node, decl_node) else {
+                return;
+            };
+            let raw_ty = ctx.text(ty_node).trim();
+            let mut ty = clean_cpp_type_name(raw_ty);
+            let (var_node, init_val) = if ctx.kind_of(decl_node) == "init_declarator" {
+                (
+                    decl_node.child_by_field_id(ctx.ids.f_declarator),
+                    decl_node.child_by_field_id(ctx.ids.f_value),
+                )
+            } else {
+                (Some(decl_node), None)
+            };
+            let Some(var_name) = var_node.and_then(|vn| extract_c_declarator_name(vn, ctx)) else {
+                return;
+            };
+            if !is_ident(&var_name) {
+                return;
+            }
+            if ty.is_empty() && raw_ty.contains("auto") {
+                if let Some(val) = init_val {
+                    let vk = ctx.kind_of(val);
+                    if vk == "new_expression" {
+                        if let Some(nt) = val.child_by_field_id(ctx.ids.f_type) {
+                            ty = clean_cpp_type_name(ctx.text(nt));
+                        }
+                    } else if vk == "call_expression" {
+                        if let Some(fn_n) = val.child_by_field_id(ctx.ids.f_function) {
+                            let ft = ctx.text(fn_n).trim();
+                            // `std::make_unique<Type>(...)` / `std::make_shared<Type>(...)`
+                            if (ft.contains("make_unique<") || ft.contains("make_shared<"))
+                                && ft.contains('>')
+                            {
+                                if let Some(s) = ft.find('<') {
+                                    let inner = ft[s + 1..].split(['>', ',']).next().unwrap_or("");
+                                    ty = clean_cpp_type_name(inner);
+                                }
+                            } else {
+                                let cand = clean_cpp_type_name(ft);
+                                if cand
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.is_ascii_uppercase())
+                                    .unwrap_or(false)
+                                {
+                                    ty = cand;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !ty.is_empty() {
+                ctx.bind_local(&var_name, ty);
+            }
+        }
         _ => {}
     }
 }
@@ -6650,7 +7057,8 @@ fn callee_name_row<'a, 't>(mut node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> usiz
             "member_access_expression"
             | "scoped_identifier"
             | "qualified_identifier"
-            | "template_function" => node.child_by_field_id(ctx.ids.f_name),
+            | "template_function"
+            | "template_method" => node.child_by_field_id(ctx.ids.f_name),
             "generic_function" => node.child_by_field_id(ctx.ids.f_function),
             "parenthesized_expression" => node.named_child(0),
             _ => None,
@@ -6684,6 +7092,82 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
     Some(n.min(254) as u8)
 }
 
+fn extract_cpp_call_target<'a, 't>(
+    fn_node: Node<'t>,
+    ctx: &ExtractCtx<'a, 't>,
+) -> Option<(Option<String>, String)> {
+    extract_cpp_call_target_inner(fn_node, ctx, 0)
+}
+
+fn extract_cpp_call_target_inner<'a, 't>(
+    fn_node: Node<'t>,
+    ctx: &ExtractCtx<'a, 't>,
+    depth: usize,
+) -> Option<(Option<String>, String)> {
+    if depth > 8 {
+        return None;
+    }
+    match ctx.kind_of(fn_node) {
+        "parenthesized_expression" => fn_node
+            .named_child(0)
+            .and_then(|inner| extract_cpp_call_target_inner(inner, ctx, depth + 1)),
+        "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
+        | "operator_name" | "operator_cast" => {
+            let name = collapse_whitespace(ctx.text(fn_node).trim());
+            if name.is_empty() {
+                None
+            } else {
+                Some((None, name))
+            }
+        }
+        "template_function" | "template_method" => fn_node
+            .child_by_field_id(ctx.ids.f_name)
+            .and_then(|n| extract_cpp_call_target_inner(n, ctx, depth + 1)),
+        "qualified_identifier" => {
+            let name_node = fn_node.child_by_field_id(ctx.ids.f_name)?;
+            let (sub_recv, callee) = extract_cpp_call_target_inner(name_node, ctx, depth + 1)?;
+            let scope = fn_node.child_by_field_id(ctx.ids.f_scope).and_then(|sn| {
+                let cleaned = strip_cpp_template_args(ctx.text(sn));
+                let trimmed = cleaned.trim().trim_matches(':').trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            });
+            let combined_recv = match (scope, sub_recv) {
+                (Some(s), Some(r)) => Some(format!("{}::{}", s, r)),
+                (Some(s), None) => Some(s),
+                (None, r) => r,
+            };
+            Some((combined_recv, callee))
+        }
+        "field_expression" => {
+            let field_node = fn_node.child_by_field_id(ctx.ids.f_field)?;
+            let (_, callee) = extract_cpp_call_target_inner(field_node, ctx, depth + 1)?;
+            let recv = fn_node.child_by_field_id(ctx.ids.f_argument).and_then(|arg| {
+                let raw = ctx.text(arg).trim();
+                let unparen = raw.trim_matches(|c| c == '(' || c == ')').trim();
+                if unparen == "this" || unparen == "*this" {
+                    return Some("this".to_string());
+                }
+                let stripped = raw
+                    .trim_start_matches("this->")
+                    .trim_start_matches("(*this).")
+                    .trim();
+                let cleaned = clean_receiver(stripped);
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            });
+            Some((recv, callee))
+        }
+        _ => None,
+    }
+}
+
 fn extract_call<'a, 't>(
     node: Node<'t>,
     kind: &str,
@@ -6694,14 +7178,48 @@ fn extract_call<'a, 't>(
     let arg_count = count_call_args(node, ctx);
 
     let fn_node = match (ctx.language, kind) {
+        (Language::Cpp, "new_expression") => {
+            if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
+                let ty = clean_cpp_type_name(ctx.text(ty_node));
+                if !ty.is_empty() {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@new".to_string()),
+                        callee_name: ty,
+                        line: ty_node.start_position().row + 1,
+                        arg_count,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::C | Language::Cpp, "call_expression") => {
+            if let Some(fn_node) = node.child_by_field_id(ctx.ids.f_function) {
+                let call_line = callee_name_row(fn_node, ctx);
+                if let Some((recv, callee)) = extract_cpp_call_target(fn_node, ctx) {
+                    if !callee.is_empty()
+                        && !is_cpp_keyword(&callee)
+                        && !is_noise_call_with_recv(ctx.language, &callee, recv.as_deref())
+                    {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: recv.filter(|s| !s.is_empty()),
+                            callee_name: callee,
+                            line: call_line,
+                            arg_count,
+                        });
+                    }
+                    return;
+                }
+            }
+            node.child_by_field_id(ctx.ids.f_function)
+        }
         (
             Language::Rust
             | Language::TypeScript
             | Language::Tsx
             | Language::JavaScript
-            | Language::Go
-            | Language::C
-            | Language::Cpp,
+            | Language::Go,
             "call_expression",
         ) => node.child_by_field_id(ctx.ids.f_function),
         (Language::Python, "call") => node.child_by_field_id(ctx.ids.f_function),
@@ -8549,6 +9067,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         field_types: Vec::new(),
         literals: Vec::new(),
         scope_stack: ctx.scope_stack.clone(),
+        scope_is_namespace: ctx.scope_is_namespace.clone(),
         active_fn_stack: Vec::new(),
         macro_depth: ctx.macro_depth + 1,
         seen_type_refs: FastSet::default(),
@@ -8789,7 +9308,12 @@ fn is_ident(s: &str) -> bool {
 fn is_noise_call_with_recv(lang: Language, name: &str, receiver: Option<&str>) -> bool {
     if matches!(
         lang,
-        Language::Php | Language::Ruby | Language::Java | Language::CSharp
+        Language::Php
+            | Language::Ruby
+            | Language::Java
+            | Language::CSharp
+            | Language::C
+            | Language::Cpp
     ) {
         return false;
     }
@@ -8815,7 +9339,12 @@ fn is_noise_call_with_recv(lang: Language, name: &str, receiver: Option<&str>) -
 fn is_noise_call(lang: Language, name: &str) -> bool {
     if matches!(
         lang,
-        Language::Php | Language::Ruby | Language::Java | Language::CSharp
+        Language::Php
+            | Language::Ruby
+            | Language::Java
+            | Language::CSharp
+            | Language::C
+            | Language::Cpp
     ) {
         return false;
     }

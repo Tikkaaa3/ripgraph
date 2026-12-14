@@ -22,6 +22,7 @@ pub(crate) struct LangTables {
     // All 35 field names used across `src/parser.rs` (`0` = absent in this grammar).
     pub(crate) f_alias: u16,
     pub(crate) f_alternative: u16,
+    pub(crate) f_argument: u16,
     pub(crate) f_arguments: u16,
     pub(crate) f_attribute: u16,
     pub(crate) f_body: u16,
@@ -158,6 +159,7 @@ impl LangTables {
         Self {
             f_alias: fid("alias"),
             f_alternative: fid("alternative"),
+            f_argument: fid("argument"),
             f_arguments: fid("arguments"),
             f_attribute: fid("attribute"),
             f_body: fid("body"),
@@ -289,6 +291,10 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::CSharp | Language::Java,
             "variable_declaration" | "local_variable_declaration",
         ) => true,
+        (
+            Language::C | Language::Cpp,
+            "declaration" | "parameter_declaration",
+        ) => true,
         _ => false,
     };
     if is_local_bind {
@@ -298,7 +304,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
     // 3b. Field types
     let is_field_type = matches!(
         (language, kind),
-        (Language::Rust | Language::Go, "field_declaration")
+        (Language::Rust | Language::Go | Language::C | Language::Cpp, "field_declaration")
             | (
                 Language::TypeScript | Language::Tsx | Language::JavaScript,
                 "public_field_definition"
@@ -325,7 +331,8 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 | Language::C
                 | Language::Cpp,
             "call_expression"
-        ) | (Language::Python | Language::Ruby, "call")
+        ) | (Language::Cpp, "new_expression")
+            | (Language::Python | Language::Ruby, "call")
             | (
                 Language::Php,
                 "function_call_expression" | "member_call_expression" | "scoped_call_expression"

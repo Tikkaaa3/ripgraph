@@ -1,4 +1,5 @@
 pub mod callblob;
+pub mod cpp_prepass;
 pub mod git;
 pub mod graph;
 pub mod laya;
@@ -822,6 +823,10 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let (repo_files, repo_configs, repo_dirs, (unsup_count, unsup_samples)) =
         git::list_repo_files_with_stats_configs_and_dirs(repo_root)?;
     let cfg_scan = resolver::seed_config_scan(repo_root, repo_configs);
+    let cpp_ctx = cpp_prepass::scan_cpp_repo_context(&repo_files);
+    let cpp_macro_changed = !force
+        && cpp_ctx.has_c_or_cpp
+        && store.get_meta("c_macro_fp")?.as_deref() != Some(cpp_ctx.fingerprint.as_str());
     let removed_paths: Vec<_> = if existing.is_empty() {
         Vec::new()
     } else {
@@ -845,6 +850,12 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             Parse(Option<(Vec<u8>, i64, i64)>),
         }
         let checks: Vec<_> = repo_files.par_iter().map(|(abs, rel, walk_ns, walk_size)| {
+            if cpp_macro_changed {
+                let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("");
+                if cpp_prepass::is_c_or_cpp_ext(ext) {
+                    return Check::Parse(None);
+                }
+            }
             let Some((hash, old_ns, old_size)) = existing.get(rel) else {
                 return Check::Parse(None);
             };
@@ -886,12 +897,19 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let config_changed =
         store.get_meta("config_fingerprint")?.as_deref() != Some(&cfg_scan.fingerprint);
     let small = !is_bulk_empty && !config_changed && to_parse.len() + removed_paths.len() <= 100;
+    let cpp_ctx_ref = cpp_ctx.has_c_or_cpp.then_some(&cpp_ctx);
     let parse = |(abs, rel, _size, preloaded): (PathBuf, String, i64, Option<(Vec<u8>, i64, i64)>)| {
         let outcome = match preloaded {
-            Some((bytes, mtime, mtime_ns)) => {
-                parser::parse_file_with_bytes_detailed(repo_root, &abs, &rel, bytes, mtime, mtime_ns)
-            }
-            None => parser::parse_file_detailed(repo_root, &abs, &rel),
+            Some((bytes, mtime, mtime_ns)) => parser::parse_file_with_bytes_detailed_with_cpp(
+                repo_root,
+                &abs,
+                &rel,
+                bytes,
+                mtime,
+                mtime_ns,
+                cpp_ctx_ref,
+            ),
+            None => parser::parse_file_detailed_with_cpp(repo_root, &abs, &rel, cpp_ctx_ref),
         };
         match outcome {
             parser::ParseOutcome::Parsed(pf) => Some(store::prepare_parsed_file(pf)),
@@ -1130,6 +1148,9 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             }
         } else {
             meta_owned.push(("last_index_skipped", String::new()));
+        }
+        if cpp_ctx.has_c_or_cpp {
+            meta_owned.push(("c_macro_fp", cpp_ctx.fingerprint.clone()));
         }
         let meta_refs: Vec<(&str, &str)> = meta_owned
             .iter()
@@ -1416,6 +1437,64 @@ fn sync_files_with_timer(
     // "exists" through the OS, so treat it as deleted and index the on-disk spelling instead.
     let (paths, case_stale_rels) = expand_case_only_renames(repo_root, paths);
 
+    let any_c_or_cpp = paths.iter().any(|p| {
+        let ext = Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("");
+        cpp_prepass::is_c_or_cpp_ext(ext)
+    });
+    let sync_cpp_ctx = if any_c_or_cpp {
+        let mut c_count = 0usize;
+        let mut cpp_count = 0usize;
+        let mut c_paths: Vec<PathBuf> = Vec::new();
+        if let Ok(existing_files) = store.all_files() {
+            for f in &existing_files {
+                let ext = Path::new(&f.path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if cpp_prepass::is_c_or_cpp_ext(&ext) {
+                    if ext == "c" {
+                        c_count += 1;
+                    } else if ext != "h" {
+                        cpp_count += 1;
+                    }
+                    let abs = repo_root.join(&f.path);
+                    if abs.is_file() {
+                        c_paths.push(abs);
+                    }
+                }
+            }
+        }
+        for raw in &paths {
+            let abs = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                repo_root.join(raw)
+            };
+            let ext = abs
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if cpp_prepass::is_c_or_cpp_ext(&ext) && abs.is_file() && !c_paths.contains(&abs) {
+                if ext == "c" {
+                    c_count += 1;
+                } else if ext != "h" {
+                    cpp_count += 1;
+                }
+                c_paths.push(abs);
+            }
+        }
+        let refs: Vec<&PathBuf> = c_paths.iter().collect();
+        if refs.is_empty() {
+            None
+        } else {
+            Some(cpp_prepass::scan_cpp_paths(&refs, cpp_count > c_count))
+        }
+    } else {
+        None
+    };
+
     let parse = |raw: &String| {
         let candidate = Path::new(raw);
         let abs = if candidate.is_absolute() {
@@ -1432,7 +1511,12 @@ fn sync_files_with_timer(
         let outcome = if missing {
             None
         } else {
-            Some(parser::parse_file_detailed(repo_root, &abs, &rel))
+            Some(parser::parse_file_detailed_with_cpp(
+                repo_root,
+                &abs,
+                &rel,
+                sync_cpp_ctx.as_ref(),
+            ))
         };
         (rel, missing, outcome)
     };
