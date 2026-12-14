@@ -29,12 +29,15 @@ pub(crate) struct LangTables {
     pub(crate) f_condition: u16,
     pub(crate) f_consequence: u16,
     pub(crate) f_constraint: u16,
+    pub(crate) f_constructed_type: u16,
     pub(crate) f_constructor: u16,
     pub(crate) f_declaration: u16,
+    pub(crate) f_declaration_kind: u16,
     pub(crate) f_declarator: u16,
     pub(crate) f_expression: u16,
     pub(crate) f_field: u16,
     pub(crate) f_function: u16,
+    pub(crate) f_inherits_from: u16,
     pub(crate) f_interfaces: u16,
     pub(crate) f_key: u16,
     pub(crate) f_left: u16,
@@ -56,8 +59,10 @@ pub(crate) struct LangTables {
     pub(crate) f_scope: u16,
     pub(crate) f_source: u16,
     pub(crate) f_subscript: u16,
+    pub(crate) f_suffix: u16,
     pub(crate) f_superclass: u16,
     pub(crate) f_superclasses: u16,
+    pub(crate) f_target: u16,
     pub(crate) f_type: u16,
     pub(crate) f_value: u16,
 
@@ -109,6 +114,8 @@ impl LangTables {
         static CPP: OnceLock<LangTables> = OnceLock::new();
         static RUBY: OnceLock<LangTables> = OnceLock::new();
         static PHP: OnceLock<LangTables> = OnceLock::new();
+        static KOTLIN: OnceLock<LangTables> = OnceLock::new();
+        static SWIFT: OnceLock<LangTables> = OnceLock::new();
         static OTHER: OnceLock<LangTables> = OnceLock::new();
 
         let slot = match language {
@@ -124,6 +131,8 @@ impl LangTables {
             Language::Cpp => &CPP,
             Language::Ruby => &RUBY,
             Language::Php => &PHP,
+            Language::Kotlin => &KOTLIN,
+            Language::Swift => &SWIFT,
             _ => &OTHER,
         };
         slot.get_or_init(|| Self::build(language, ts_lang))
@@ -169,12 +178,15 @@ impl LangTables {
             f_condition: fid("condition"),
             f_consequence: fid("consequence"),
             f_constraint: fid("constraint"),
+            f_constructed_type: fid("constructed_type"),
             f_constructor: fid("constructor"),
             f_declaration: fid("declaration"),
+            f_declaration_kind: fid("declaration_kind"),
             f_declarator: fid("declarator"),
             f_expression: fid("expression"),
             f_field: fid("field"),
             f_function: fid("function"),
+            f_inherits_from: fid("inherits_from"),
             f_interfaces: fid("interfaces"),
             f_key: fid("key"),
             f_left: fid("left"),
@@ -196,8 +208,10 @@ impl LangTables {
             f_scope: fid("scope"),
             f_source: fid("source"),
             f_subscript: fid("subscript"),
+            f_suffix: fid("suffix"),
             f_superclass: fid("superclass"),
             f_superclasses: fid("superclasses"),
+            f_target: fid("target"),
             f_type: fid("type"),
             f_value: fid("value"),
 
@@ -255,6 +269,8 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         (Language::C | Language::Cpp, "preproc_include") => true,
         (Language::Ruby, "call") => true,
         (Language::Php, "namespace_use_declaration") => true,
+        (Language::Kotlin, "package_header" | "import") => true,
+        (Language::Swift, "import_declaration") => true,
         _ => false,
     };
     if is_import {
@@ -328,6 +344,11 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::Ruby,
             "assignment" | "method_parameters" | "block_parameters" | "lambda_parameters" | "rescue",
         ) => true,
+        (
+            Language::Kotlin,
+            "property_declaration" | "parameter" | "class_parameter",
+        ) => true,
+        (Language::Swift, "property_declaration" | "parameter") => true,
         _ => false,
     };
     if is_local_bind {
@@ -361,6 +382,11 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 Language::Php,
                 "property_declaration" | "property_promotion_parameter"
             )
+            | (
+                Language::Kotlin,
+                "property_declaration" | "class_parameter"
+            )
+            | (Language::Swift, "property_declaration")
             | (Language::Python, "assignment")
     );
     if is_field_type {
@@ -403,6 +429,14 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                     | "object_creation_expression"
                     | "explicit_constructor_invocation"
                     | "method_reference"
+            )
+            | (
+                Language::Kotlin,
+                "call_expression" | "callable_reference" | "constructor_delegation_call"
+            )
+            | (
+                Language::Swift,
+                "call_expression" | "constructor_expression" | "attribute"
             )
     );
     if is_call {
@@ -610,6 +644,31 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "property_promotion_parameter"
             | "const_declaration"
             | "enum_case",
+        ) => true,
+        (
+            Language::Kotlin,
+            "class_declaration"
+            | "object_declaration"
+            | "function_declaration"
+            | "secondary_constructor"
+            | "property_declaration"
+            | "enum_entry"
+            | "type_alias",
+        ) => true,
+        (
+            Language::Swift,
+            "class_declaration"
+            | "protocol_declaration"
+            | "function_declaration"
+            | "protocol_function_declaration"
+            | "init_declaration"
+            | "deinit_declaration"
+            | "subscript_declaration"
+            | "property_declaration"
+            | "protocol_property_declaration"
+            | "enum_entry"
+            | "typealias_declaration"
+            | "associatedtype_declaration",
         ) => true,
         _ => false,
     };

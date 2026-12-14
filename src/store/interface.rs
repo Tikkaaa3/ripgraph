@@ -28,6 +28,12 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     if sig.starts_with("declare ") {
         flags |= SYM_FLAG_AMBIENT;
     }
+    if sig.starts_with("expect ") || sig.contains(" expect ") {
+        flags |= SYM_FLAG_KT_EXPECT;
+    }
+    if sig.starts_with("actual ") || sig.contains(" actual ") {
+        flags |= SYM_FLAG_KT_ACTUAL;
+    }
     if matches!(kind, SymbolKind::Function | SymbolKind::Method) {
         if crate::resolver::rust_sig_has_self_param(sig) {
             flags |= SYM_FLAG_RUST_SELF_PARAM;

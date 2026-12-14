@@ -75,6 +75,8 @@ pub enum Language {
     Cpp,
     Ruby,
     Php,
+    Kotlin,
+    Swift,
     PowerShell,
     Shell,
     Sql,
@@ -96,6 +98,8 @@ impl Language {
         Language::Cpp,
         Language::Ruby,
         Language::Php,
+        Language::Kotlin,
+        Language::Swift,
         Language::PowerShell,
         Language::Shell,
         Language::Sql,
@@ -116,6 +120,8 @@ impl Language {
             "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
             "rb" => Language::Ruby,
             "php" => Language::Php,
+            "kt" => Language::Kotlin,
+            "swift" => Language::Swift,
             "ps1" | "psm1" => Language::PowerShell,
             "sh" | "bash" | "zsh" => Language::Shell,
             "sql" => Language::Sql,
@@ -138,6 +144,8 @@ impl Language {
             Language::Cpp => "cpp",
             Language::Ruby => "ruby",
             Language::Php => "php",
+            Language::Kotlin => "kotlin",
+            Language::Swift => "swift",
             Language::PowerShell => "powershell",
             Language::Shell => "shell",
             Language::Sql => "sql",
@@ -160,6 +168,8 @@ impl Language {
             "cpp" => Language::Cpp,
             "ruby" => Language::Ruby,
             "php" => Language::Php,
+            "kotlin" => Language::Kotlin,
+            "swift" => Language::Swift,
             "powershell" => Language::PowerShell,
             "shell" => Language::Shell,
             "sql" => Language::Sql,
@@ -192,6 +202,8 @@ impl Language {
             Language::Sql => 14,
             Language::Markdown => 15,
             Language::Unknown => 16,
+            Language::Kotlin => 17,
+            Language::Swift => 18,
         }
     }
 
@@ -214,6 +226,8 @@ impl Language {
             13 => Language::Shell,
             14 => Language::Sql,
             15 => Language::Markdown,
+            17 => Language::Kotlin,
+            18 => Language::Swift,
             _ => Language::Unknown,
         }
     }

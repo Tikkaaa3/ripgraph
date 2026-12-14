@@ -252,6 +252,8 @@ pub const SYM_FLAG_ESCAPING: u16 = 1 << 7;
 pub const SYM_FLAG_AMBIENT: u16 = 1 << 8;
 pub const SYM_FLAG_TEST_NESTED: u16 = 1 << 9;
 pub const SYM_FLAG_HAS_ARITY: u16 = 1 << 10;
+pub const SYM_FLAG_KT_EXPECT: u16 = 1 << 11;
+pub const SYM_FLAG_KT_ACTUAL: u16 = 1 << 12;
 
 /// Lightweight symbol representation for `resolver.rs` (omits `doc`, duplicated `file_path`,
 /// and full `signature` strings — cuts resolver symbol memory by ~70%).
@@ -310,6 +312,14 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_test_nested(&self) -> bool {
         (self.flags & SYM_FLAG_TEST_NESTED) != 0
+    }
+    #[inline]
+    pub fn is_kt_expect(&self) -> bool {
+        (self.flags & SYM_FLAG_KT_EXPECT) != 0
+    }
+    #[inline]
+    pub fn is_kt_actual(&self) -> bool {
+        (self.flags & SYM_FLAG_KT_ACTUAL) != 0
     }
     #[inline]
     pub fn matches_arity(&self, argc: u8) -> bool {

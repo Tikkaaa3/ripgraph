@@ -44,6 +44,8 @@ pub fn ts_language(language: Language) -> Option<tree_sitter::Language> {
         Language::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
         Language::Ruby => Some(tree_sitter_ruby::LANGUAGE.into()),
         Language::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
+        Language::Kotlin => Some(tree_sitter_kotlin_ng::LANGUAGE.into()),
+        Language::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
         Language::PowerShell
         | Language::Shell
         | Language::Sql
@@ -130,6 +132,16 @@ pub fn detect_is_test(rel_path: &str) -> bool {
         || lower.contains("/fixtures/")
         || lower.contains("/__fixtures__/")
         || lower.contains("/benchmarks/")
+        || lower.contains("/commontest/")
+        || lower.contains("/jvmtest/")
+        || lower.contains("/androidtest/")
+        || lower.contains("/nativetest/")
+        || lower.contains("/jstest/")
+        || lower.contains("/iostest/")
+        || lower.contains("/appletest/")
+        || lower.contains("/linuxtest/")
+        || lower.contains("/macostest/")
+        || lower.contains("/mingwtest/")
         || lower.contains(".test.")
         || lower.contains(".tests.")
         || lower.contains(".spec.")
@@ -149,6 +161,10 @@ pub fn detect_is_test(rel_path: &str) -> bool {
         || file_name.starts_with("tests_")
         || file_name.ends_with("_test_helpers.rs")
         || file_name.ends_with("_test_utils.rs")
+        || file_name.ends_with("test.kt")
+        || file_name.ends_with("tests.kt")
+        || file_name.ends_with("test.swift")
+        || file_name.ends_with("tests.swift")
 }
 
 fn build_file_fts_text(source: &str, is_test: bool) -> String {
@@ -2291,6 +2307,81 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
             }
         }
+        (Language::Kotlin, "package_header") => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if matches!(ctx.kind_of(ch), "qualified_identifier" | "identifier") {
+                    let pkg = ctx.text(ch).trim();
+                    if !pkg.is_empty() {
+                        ctx.imports.push(ParsedImport {
+                            raw_module: format!("__kt_package__:{}", pkg),
+                            imported_name: None,
+                            alias: None,
+                            line: node.start_position().row + 1,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        (Language::Kotlin, "import") => {
+            let txt = ctx
+                .text(node)
+                .trim()
+                .trim_start_matches("import")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            if !txt.is_empty() {
+                let (path_part, alias) = if let Some((a, b)) = txt.split_once(" as ") {
+                    (a.trim(), Some(b.trim().to_string()))
+                } else {
+                    (txt, None)
+                };
+                if let Some(prefix) = path_part.strip_suffix(".*") {
+                    ctx.imports.push(ParsedImport {
+                        raw_module: prefix.trim().to_string(),
+                        imported_name: Some("*".to_string()),
+                        alias: None,
+                        line: node.start_position().row + 1,
+                    });
+                } else {
+                    let short = path_part.rsplit('.').next().map(|s| s.to_string());
+                    ctx.imports.push(ParsedImport {
+                        raw_module: path_part.to_string(),
+                        imported_name: short,
+                        alias,
+                        line: node.start_position().row + 1,
+                    });
+                }
+            }
+        }
+        (Language::Swift, "import_declaration") => {
+            let txt = ctx.text(node).trim();
+            if let Some(idx) = txt.find("import ") {
+                let rest = txt[idx + 7..].trim();
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                let mod_tok = if tokens.len() >= 2
+                    && matches!(
+                        tokens[0],
+                        "typealias" | "struct" | "class" | "enum" | "protocol" | "let" | "var" | "func"
+                    )
+                {
+                    tokens[1]
+                } else {
+                    tokens.first().copied().unwrap_or("")
+                };
+                let mod_root = mod_tok.split('.').next().unwrap_or("").trim();
+                if is_ident(mod_root) {
+                    ctx.imports.push(ParsedImport {
+                        raw_module: mod_root.to_string(),
+                        imported_name: None,
+                        alias: None,
+                        line: node.start_position().row + 1,
+                    });
+                }
+            }
+        }
         _ => {}
     }
     }
@@ -2672,6 +2763,22 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         || (ctx.language == Language::Ruby && matches!(kind, "call" | "assignment"))
     {
         emit_extra_php_ruby_symbols(node, kind, ctx);
+    } else if ctx.language == Language::Swift && kind == "class_declaration" {
+        // Swift `extension Foo: Protocol { ... }` pushes `Foo` onto scope_stack without emitting
+        // a duplicate class symbol!
+        if node
+            .child_by_field_id(ctx.ids.f_declaration_kind)
+            .is_some_and(|dk| ctx.text(dk).trim() == "extension")
+        {
+            if let Some(nn) = node.child_by_field_id(ctx.ids.f_name) {
+                let ext_name = clean_kotlin_swift_type_name(ctx.text(nn));
+                if !ext_name.is_empty() {
+                    ctx.scope_stack.push(ext_name);
+                    ctx.scope_is_namespace.push(false);
+                    pushed_scope = true;
+                }
+            }
+        }
     } else if ctx.language == Language::Rust && kind == "impl_item" {
         if let Some(ty) = ctx.field(node, ctx.ids.f_type) {
             let ty_name = clean_type_name(ctx.text(ty));
@@ -4100,12 +4207,806 @@ fn extract_symbol<'a, 't>(
             }
             _ => None,
         },
+        Language::Kotlin => extract_kotlin_symbol(node, kind, start_line, end_line, ctx),
+        Language::Swift => extract_swift_symbol(node, kind, start_line, end_line, ctx),
         Language::PowerShell
         | Language::Shell
         | Language::Sql
         | Language::Markdown
         | Language::Unknown => None,
     }
+}
+
+fn clean_kotlin_swift_type_name(raw: &str) -> String {
+    let stripped = strip_cpp_template_args(raw);
+    let head = stripped.split('(').next().unwrap_or(&stripped).trim();
+    let trimmed = head
+        .trim_start_matches("inout ")
+        .trim_start_matches("some ")
+        .trim_start_matches("any ")
+        .trim_start_matches("vararg ")
+        .trim_end_matches(|c: char| matches!(c, '?' | '!' | ' '))
+        .trim();
+    let leaf = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
+    if leaf.is_empty()
+        || !is_ident(leaf)
+        || matches!(
+            leaf,
+            "Unit"
+                | "Nothing"
+                | "Any"
+                | "Void"
+                | "Int"
+                | "Long"
+                | "Short"
+                | "Byte"
+                | "UInt"
+                | "ULong"
+                | "Float"
+                | "Double"
+                | "Boolean"
+                | "Bool"
+                | "Char"
+                | "Character"
+                | "String"
+                | "Self"
+        )
+    {
+        String::new()
+    } else {
+        leaf.to_string()
+    }
+}
+
+fn kotlin_is_exported(node: Node, ctx: &ExtractCtx) -> bool {
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        if ctx.kind_of(ch) == "modifiers" {
+            let txt = ctx.text(ch);
+            if txt.contains("private") {
+                return false;
+            }
+            return true;
+        }
+    }
+    true
+}
+
+fn extract_kotlin_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        if ctx.kind_of(ch) == "delegation_specifiers" {
+            let mut dcur = ch.walk();
+            for dch in ch.named_children(&mut dcur) {
+                if ctx.kind_of(dch) == "delegation_specifier" {
+                    let raw = ctx.text(dch).trim();
+                    let ty_part = raw.split(" by ").next().unwrap_or(raw).trim();
+                    let clean = clean_kotlin_swift_type_name(ty_part);
+                    if !clean.is_empty() && !out.contains(&clean) {
+                        out.push(clean);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_kotlin_symbol<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    start_line: usize,
+    end_line: usize,
+    ctx: &ExtractCtx<'a, 't>,
+) -> Option<(ParsedSymbol, bool, bool)> {
+    let exported = kotlin_is_exported(node, ctx);
+    match kind {
+        "class_declaration" => {
+            let name_node = node.child_by_field_id(ctx.ids.f_name)?;
+            let name = ctx.text(name_node).trim();
+            if !is_ident(name) {
+                return None;
+            }
+            let mut sym_kind = SymbolKind::Class;
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if ch.start_byte() >= name_node.start_byte() {
+                    break;
+                }
+                let t = ctx.text(ch).trim();
+                if t == "interface" {
+                    sym_kind = SymbolKind::Interface;
+                } else if t == "enum" || (ctx.kind_of(ch) == "modifiers" && t.contains("enum")) {
+                    sym_kind = SymbolKind::Enum;
+                }
+            }
+            let supers = extract_kotlin_supertypes(node, ctx);
+            Some((
+                make_sym(
+                    name, sym_kind, start_line, end_line, exported, supers, node, ctx,
+                ),
+                true,
+                false,
+            ))
+        }
+        "object_declaration" => {
+            let name = node
+                .child_by_field_id(ctx.ids.f_name)
+                .map(|n| ctx.text(n).trim())?;
+            if !is_ident(name) {
+                return None;
+            }
+            let supers = extract_kotlin_supertypes(node, ctx);
+            Some((
+                make_sym(
+                    name,
+                    SymbolKind::Class,
+                    start_line,
+                    end_line,
+                    exported,
+                    supers,
+                    node,
+                    ctx,
+                ),
+                true,
+                false,
+            ))
+        }
+        "function_declaration" => {
+            let name_node = node.child_by_field_id(ctx.ids.f_name)?;
+            let name = ctx.text(name_node).trim();
+            if !is_ident(name) {
+                return None;
+            }
+            // Check for Kotlin extension receiver (`fun Buffer.commonCopyTo(...)` -> `Buffer::commonCopyTo`)
+            let mut ext_recv: Option<String> = None;
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if ch.end_byte() > name_node.start_byte() {
+                    break;
+                }
+                if matches!(
+                    ctx.kind_of(ch),
+                    "user_type" | "nullable_type" | "parenthesized_type"
+                ) {
+                    let clean = clean_kotlin_swift_type_name(ctx.text(ch));
+                    if !clean.is_empty() {
+                        ext_recv = Some(clean);
+                    }
+                }
+            }
+            if let Some(recv_ty) = ext_recv {
+                let mut sym = make_sym(
+                    name,
+                    SymbolKind::Method,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                );
+                sym.qualified_name = format!("{}::{}", recv_ty, name);
+                return Some((sym, false, true));
+            }
+            let sym_kind = if ctx.scope_stack.is_empty() {
+                SymbolKind::Function
+            } else {
+                SymbolKind::Method
+            };
+            Some((
+                make_sym(
+                    name,
+                    sym_kind,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                true,
+            ))
+        }
+        "secondary_constructor" => {
+            let cls_name = ctx.scope_stack.last()?;
+            Some((
+                make_sym(
+                    cls_name,
+                    SymbolKind::Method,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                true,
+            ))
+        }
+        "property_declaration" => {
+            if !ctx.active_fn_stack.is_empty() {
+                return None;
+            }
+            let (pname, _) = extract_kotlin_prop_name_and_type(node, ctx)?;
+            let sym_kind = if ctx.scope_stack.is_empty() {
+                SymbolKind::Variable
+            } else {
+                SymbolKind::Property
+            };
+            Some((
+                make_sym(
+                    &pname,
+                    sym_kind,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                false,
+            ))
+        }
+        "enum_entry" => {
+            let mut cur = node.walk();
+            let name = node
+                .named_children(&mut cur)
+                .find(|ch| ctx.kind_of(*ch) == "identifier")
+                .map(|n| ctx.text(n).trim())?;
+            if !is_ident(name) {
+                return None;
+            }
+            Some((
+                make_sym(
+                    name,
+                    SymbolKind::Field,
+                    start_line,
+                    end_line,
+                    true,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                false,
+            ))
+        }
+        "type_alias" => {
+            let mut cur = node.walk();
+            let name = node
+                .named_children(&mut cur)
+                .find(|ch| ctx.kind_of(*ch) == "identifier")
+                .map(|n| ctx.text(n).trim())?;
+            if !is_ident(name) {
+                return None;
+            }
+            Some((
+                make_sym(
+                    name,
+                    SymbolKind::TypeAlias,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                false,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(String, String)> {
+    let mut name = String::new();
+    let mut ty = String::new();
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        let ck = ctx.kind_of(ch);
+        if ck == "variable_declaration" {
+            let mut vcur = ch.walk();
+            for vch in ch.named_children(&mut vcur) {
+                let vk = ctx.kind_of(vch);
+                if vk == "identifier" && name.is_empty() {
+                    name = ctx.text(vch).trim().to_string();
+                } else if matches!(vk, "user_type" | "nullable_type") && ty.is_empty() {
+                    ty = clean_kotlin_swift_type_name(ctx.text(vch));
+                }
+            }
+        } else if ck == "call_expression" && ty.is_empty() {
+            if let Some(first) = ch.named_child(0) {
+                let cand = clean_kotlin_swift_type_name(ctx.text(first));
+                if cand.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    ty = cand;
+                }
+            }
+        }
+    }
+    if is_ident(&name) {
+        Some((name, ty))
+    } else {
+        None
+    }
+}
+
+fn extract_kotlin_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(String, String)> {
+    let mut name = String::new();
+    let mut ty = String::new();
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        let ck = ctx.kind_of(ch);
+        if ck == "identifier" && name.is_empty() {
+            name = ctx.text(ch).trim().to_string();
+        } else if matches!(ck, "user_type" | "nullable_type") && ty.is_empty() {
+            ty = clean_kotlin_swift_type_name(ctx.text(ch));
+        }
+    }
+    if is_ident(&name) {
+        Some((name, ty))
+    } else {
+        None
+    }
+}
+
+fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut ExtractCtx<'a, 't>) {
+    let Some(first) = node.named_child(0) else {
+        return;
+    };
+    let fk = ctx.kind_of(first);
+    if fk == "navigation_expression" {
+        let mut cur = first.walk();
+        let parts: Vec<Node> = first.named_children(&mut cur).collect();
+        if parts.len() >= 2 {
+            let target_n = parts[0];
+            let suffix_n = parts[parts.len() - 1];
+            let callee = ctx
+                .text(suffix_n)
+                .trim()
+                .trim_start_matches('.')
+                .trim_start_matches("?.")
+                .trim();
+            let call_line = suffix_n.start_position().row + 1;
+            let recv_raw = ctx.text(target_n).trim();
+            let recv = if matches!(recv_raw, "this" | "super") {
+                recv_raw.to_string()
+            } else {
+                clean_java_csharp_receiver(recv_raw)
+            };
+            if is_ident(callee) {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: (!recv.is_empty()).then_some(recv),
+                    callee_name: callee.to_string(),
+                    line: call_line,
+                    arg_count: None,
+                });
+            }
+        }
+        return;
+    }
+    let callee = ctx.text(first).trim();
+    if is_ident(callee) {
+        let is_ctor = callee
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase());
+        ctx.calls.push(ParsedCall {
+            caller_qualified_name: ctx.current_caller(),
+            receiver: is_ctor.then(|| "@new".to_string()),
+            callee_name: callee.to_string(),
+            line: first.start_position().row + 1,
+            arg_count: None,
+        });
+    } else {
+        let _ = fallback_line;
+    }
+}
+
+fn swift_is_exported(node: Node, ctx: &ExtractCtx) -> bool {
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        if ctx.kind_of(ch) == "modifiers" {
+            let txt = ctx.text(ch);
+            if txt.contains("private") || txt.contains("fileprivate") {
+                return false;
+            }
+            return true;
+        }
+    }
+    true
+}
+
+fn extract_swift_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        if ctx.kind_of(ch) == "inheritance_specifier" {
+            let raw = ch
+                .child_by_field_id(ctx.ids.f_inherits_from)
+                .map(|n| ctx.text(n))
+                .unwrap_or_else(|| ctx.text(ch));
+            let clean = clean_kotlin_swift_type_name(raw);
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    out
+}
+
+fn extract_swift_symbol<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    start_line: usize,
+    end_line: usize,
+    ctx: &ExtractCtx<'a, 't>,
+) -> Option<(ParsedSymbol, bool, bool)> {
+    let exported = swift_is_exported(node, ctx);
+    match kind {
+        "class_declaration" => {
+            let dk = node
+                .child_by_field_id(ctx.ids.f_declaration_kind)
+                .map(|n| ctx.text(n).trim())
+                .unwrap_or("class");
+            // `extension Foo { ... }` is scope-only (handled in `walk_node`), never a duplicate symbol!
+            if dk == "extension" {
+                return None;
+            }
+            let name = node
+                .child_by_field_id(ctx.ids.f_name)
+                .map(|n| ctx.text(n).trim())?;
+            let clean_name = clean_kotlin_swift_type_name(name);
+            let sym_name = if clean_name.is_empty() {
+                name
+            } else {
+                clean_name.as_str()
+            };
+            if !is_ident(sym_name) {
+                return None;
+            }
+            let sym_kind = match dk {
+                "struct" => SymbolKind::Struct,
+                "enum" => SymbolKind::Enum,
+                _ => SymbolKind::Class,
+            };
+            let supers = extract_swift_supertypes(node, ctx);
+            Some((
+                make_sym(
+                    sym_name, sym_kind, start_line, end_line, exported, supers, node, ctx,
+                ),
+                true,
+                false,
+            ))
+        }
+        "protocol_declaration" => {
+            let name = node
+                .child_by_field_id(ctx.ids.f_name)
+                .map(|n| ctx.text(n).trim())?;
+            if !is_ident(name) {
+                return None;
+            }
+            let supers = extract_swift_supertypes(node, ctx);
+            Some((
+                make_sym(
+                    name,
+                    SymbolKind::Interface,
+                    start_line,
+                    end_line,
+                    exported,
+                    supers,
+                    node,
+                    ctx,
+                ),
+                true,
+                false,
+            ))
+        }
+        "function_declaration" | "protocol_function_declaration" => {
+            let name = node
+                .child_by_field_id(ctx.ids.f_name)
+                .map(|n| ctx.text(n).trim())?;
+            if name.is_empty() {
+                return None;
+            }
+            let sym_kind = if ctx.scope_stack.is_empty() {
+                SymbolKind::Function
+            } else {
+                SymbolKind::Method
+            };
+            let has_body = node.child_by_field_id(ctx.ids.f_body).is_some();
+            Some((
+                make_sym(
+                    name,
+                    sym_kind,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                has_body,
+            ))
+        }
+        "init_declaration" => {
+            let has_body = node.child_by_field_id(ctx.ids.f_body).is_some();
+            Some((
+                make_sym(
+                    "init",
+                    SymbolKind::Method,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                has_body,
+            ))
+        }
+        "deinit_declaration" => Some((
+            make_sym(
+                "deinit",
+                SymbolKind::Method,
+                start_line,
+                end_line,
+                false,
+                Vec::new(),
+                node,
+                ctx,
+            ),
+            false,
+            true,
+        )),
+        "subscript_declaration" => Some((
+            make_sym(
+                "subscript",
+                SymbolKind::Property,
+                start_line,
+                end_line,
+                exported,
+                Vec::new(),
+                node,
+                ctx,
+            ),
+            false,
+            false,
+        )),
+        "property_declaration" | "protocol_property_declaration" => {
+            if !ctx.active_fn_stack.is_empty() {
+                return None;
+            }
+            let (pname, _) = extract_swift_prop_name_and_type(node, ctx)?;
+            let sym_kind = if ctx.scope_stack.is_empty() {
+                SymbolKind::Variable
+            } else {
+                SymbolKind::Property
+            };
+            Some((
+                make_sym(
+                    &pname,
+                    sym_kind,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                false,
+            ))
+        }
+        "enum_entry" => {
+            let name = node
+                .child_by_field_id(ctx.ids.f_name)
+                .map(|n| ctx.text(n).trim())?;
+            if !is_ident(name) {
+                return None;
+            }
+            Some((
+                make_sym(
+                    name,
+                    SymbolKind::Field,
+                    start_line,
+                    end_line,
+                    true,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                false,
+            ))
+        }
+        "typealias_declaration" | "associatedtype_declaration" => {
+            let name = node
+                .child_by_field_id(ctx.ids.f_name)
+                .map(|n| ctx.text(n).trim())
+                .or_else(|| {
+                    let mut cur = node.walk();
+                    let found = node
+                        .named_children(&mut cur)
+                        .find(|ch| {
+                            matches!(ctx.kind_of(*ch), "type_identifier" | "simple_identifier")
+                        })
+                        .map(|n| ctx.text(n).trim());
+                    found
+                })?;
+            if !is_ident(name) {
+                return None;
+            }
+            Some((
+                make_sym(
+                    name,
+                    SymbolKind::TypeAlias,
+                    start_line,
+                    end_line,
+                    exported,
+                    Vec::new(),
+                    node,
+                    ctx,
+                ),
+                false,
+                false,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn extract_swift_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(String, String)> {
+    let name_node = node.child_by_field_id(ctx.ids.f_name)?;
+    let raw_name = ctx.text(name_node).trim();
+    // `pattern` can be `x` or `x: Type`
+    let pname = raw_name
+        .split(':')
+        .next()
+        .unwrap_or(raw_name)
+        .trim()
+        .trim_start_matches('`')
+        .trim_end_matches('`');
+    if !is_ident(pname) {
+        return None;
+    }
+    let mut ty = String::new();
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        if ctx.kind_of(ch) == "type_annotation" {
+            let raw_ty = ctx.text(ch).trim().trim_start_matches(':').trim();
+            ty = clean_kotlin_swift_type_name(raw_ty);
+            if !ty.is_empty() {
+                break;
+            }
+        }
+    }
+    if ty.is_empty() {
+        if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
+            if ctx.kind_of(val) == "call_expression" {
+                if let Some(first) = val.named_child(0) {
+                    let cand = clean_kotlin_swift_type_name(ctx.text(first));
+                    if cand.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        ty = cand;
+                    }
+                }
+            }
+        }
+    }
+    Some((pname.to_string(), ty))
+}
+
+fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut ExtractCtx<'a, 't>) {
+    let Some(first) = node.named_child(0) else {
+        return;
+    };
+    let fk = ctx.kind_of(first);
+    if fk == "navigation_expression" {
+        let target_n = first.child_by_field_id(ctx.ids.f_target);
+        let suffix_n = first.child_by_field_id(ctx.ids.f_suffix);
+        let callee_node = suffix_n
+            .and_then(|s| s.child_by_field_id(ctx.ids.f_suffix).or(Some(s)))
+            .unwrap_or(first);
+        let callee = ctx.text(callee_node).trim().trim_start_matches('.').trim();
+        let call_line = callee_node.start_position().row + 1;
+        let recv = target_n.and_then(|t| {
+            let raw = ctx.text(t).trim();
+            if matches!(raw, "self" | "Self" | "super") {
+                Some(raw.to_string())
+            } else {
+                let c = clean_java_csharp_receiver(raw);
+                (!c.is_empty()).then_some(c)
+            }
+        });
+        if is_ident(callee) {
+            ctx.calls.push(ParsedCall {
+                caller_qualified_name: ctx.current_caller(),
+                receiver: recv,
+                callee_name: callee.to_string(),
+                line: call_line,
+                arg_count: None,
+            });
+        }
+        return;
+    }
+    let callee = ctx.text(first).trim();
+    if is_ident(callee) {
+        let is_ctor = callee
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase());
+        ctx.calls.push(ParsedCall {
+            caller_qualified_name: ctx.current_caller(),
+            receiver: is_ctor.then(|| "@new".to_string()),
+            callee_name: callee.to_string(),
+            line: first.start_position().row + 1,
+            arg_count: None,
+        });
+    } else {
+        let _ = fallback_line;
+    }
+}
+
+fn extract_swift_attribute_call<'a, 't>(
+    node: Node<'t>,
+    fallback_line: usize,
+    ctx: &mut ExtractCtx<'a, 't>,
+) {
+    let raw = ctx.text(node).trim();
+    let after_at = raw.strip_prefix('@').unwrap_or(raw).trim();
+    let head = after_at
+        .split(['(', '<', ' ', '\n', '\r', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let leaf = head.rsplit('.').next().unwrap_or(head).trim();
+    if !is_ident(leaf) || !leaf.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        return;
+    }
+    // Skip Swift built-in compiler/concurrency/framework attributes so only repo property wrappers
+    // (like `@Option`, `@Argument`, `@Flag`) emit constructor/type edges.
+    if matches!(
+        leaf,
+        "MainActor"
+            | "Sendable"
+            | "GlobalActor"
+            | "NSApplicationMain"
+            | "UIApplicationMain"
+            | "NSManaged"
+            | "NSCopying"
+            | "IBOutlet"
+            | "IBAction"
+            | "IBDesignable"
+            | "IBInspectable"
+            | "GKInspectable"
+            | "ObjC"
+            | "Published"
+            | "ObservedObject"
+            | "StateObject"
+            | "EnvironmentObject"
+            | "State"
+            | "Binding"
+            | "Environment"
+            | "Observable"
+            | "Bindable"
+    ) {
+        return;
+    }
+    ctx.calls.push(ParsedCall {
+        caller_qualified_name: ctx.current_caller(),
+        receiver: Some("@new".to_string()),
+        callee_name: leaf.to_string(),
+        line: fallback_line,
+        arg_count: None,
+    });
 }
 
 fn extract_js_require_specifier(node: Node, ctx: &ExtractCtx) -> Option<String> {
@@ -6965,6 +7866,11 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 Language::Php,
                 "property_declaration" | "property_promotion_parameter"
             )
+            | (
+                Language::Kotlin,
+                "property_declaration" | "class_parameter"
+            )
+            | (Language::Swift, "property_declaration")
             | (Language::Python, "assignment")
     );
     if !relevant {
@@ -7329,6 +8235,35 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 let fname = ctx.text(nn).trim().trim_start_matches('$');
                 if !fty.is_empty() && is_ident(fname) {
                     ctx.field_types.push((owner, fname.to_string(), fty));
+                }
+            }
+        }
+        // Kotlin class properties & primary constructor `val`/`var` properties
+        (Language::Kotlin, "property_declaration") => {
+            if ctx.active_fn_stack.is_empty() {
+                if let Some((pname, pty)) = extract_kotlin_prop_name_and_type(node, ctx) {
+                    if !pty.is_empty() {
+                        ctx.field_types.push((owner, pname, pty));
+                    }
+                }
+            }
+        }
+        (Language::Kotlin, "class_parameter") => {
+            if ctx.active_fn_stack.is_empty() {
+                if let Some((pname, pty)) = extract_kotlin_param_name_and_type(node, ctx) {
+                    if !pty.is_empty() {
+                        ctx.field_types.push((owner, pname, pty));
+                    }
+                }
+            }
+        }
+        // Swift class/struct/enum/actor/extension stored & computed properties
+        (Language::Swift, "property_declaration") => {
+            if ctx.active_fn_stack.is_empty() {
+                if let Some((pname, pty)) = extract_swift_prop_name_and_type(node, ctx) {
+                    if !pty.is_empty() {
+                        ctx.field_types.push((owner, pname, pty));
+                    }
                 }
             }
         }
@@ -8927,6 +9862,33 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
+        // Kotlin local properties (`val x: Type`, `val x = Type(...)`) and class parameters
+        (Language::Kotlin, "property_declaration") => {
+            if !ctx.active_fn_stack.is_empty() {
+                if let Some((pname, pty)) = extract_kotlin_prop_name_and_type(node, ctx) {
+                    if !pty.is_empty() {
+                        ctx.bind_local(&pname, pty);
+                    }
+                }
+            }
+        }
+        (Language::Kotlin, "class_parameter") => {
+            if let Some((pname, pty)) = extract_kotlin_param_name_and_type(node, ctx) {
+                if !pty.is_empty() {
+                    ctx.bind_local(&pname, pty);
+                }
+            }
+        }
+        // Swift local variables (`let x: Type`, `let x = Type(...)`)
+        (Language::Swift, "property_declaration") => {
+            if !ctx.active_fn_stack.is_empty() {
+                if let Some((pname, pty)) = extract_swift_prop_name_and_type(node, ctx) {
+                    if !pty.is_empty() {
+                        ctx.bind_local(&pname, pty);
+                    }
+                }
+            }
+        }
         // C / C++ local variables & parameters: `Type v;`, `Type v(...)`, `auto v = Type(...)`,
         // `auto v = new Type(...)`, `const Type& param`
         (Language::C | Language::Cpp, "declaration" | "parameter_declaration") => {
@@ -9514,7 +10476,20 @@ fn extract_call<'a, 't>(
                 .unwrap_or(fallback_line);
             let obj = node
                 .child_by_field_id(ctx.ids.f_object)
-                .map(|n| clean_java_csharp_receiver(ctx.text(n)))
+                .map(|n| {
+                    // Preserve the receiver for immediate factory chains such as
+                    // ContiguousSet.create(range, domain).size().
+                    if ctx.kind_of(n) == "method_invocation"
+                        && n.child_by_field_id(ctx.ids.f_name).is_some_and(|name| {
+                            matches!(ctx.text(name), "create" | "of" | "valueOf")
+                        })
+                    {
+                        if let Some(ty) = infer_java_csharp_rhs_type(n, ctx) {
+                            return ty;
+                        }
+                    }
+                    clean_java_csharp_receiver(ctx.text(n))
+                })
                 .filter(|s| !s.is_empty());
             if let Some(callee) = name {
                 if !is_noise_call_with_recv(ctx.language, callee, obj.as_deref()) {
@@ -9567,6 +10542,73 @@ fn extract_call<'a, 't>(
                     }
                 }
             }
+            return;
+        }
+        (Language::Kotlin, "call_expression") => {
+            extract_kotlin_call(node, fallback_line, ctx);
+            return;
+        }
+        (Language::Kotlin, "callable_reference") => {
+            let raw = ctx.text(node).trim();
+            if let Some((lhs, rhs)) = raw.rsplit_once("::") {
+                let callee = rhs.trim();
+                let recv = clean_kotlin_swift_type_name(lhs);
+                if is_ident(callee) {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: (!recv.is_empty()).then_some(recv),
+                        callee_name: callee.to_string(),
+                        line: fallback_line,
+                        arg_count: None,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::Kotlin, "constructor_delegation_call") => {
+            let raw = ctx.text(node).trim();
+            if raw.starts_with("super") {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: Some("@super_ctor".to_string()),
+                    callee_name: "@ctor".to_string(),
+                    line: fallback_line,
+                    arg_count: None,
+                });
+            } else if raw.starts_with("this") {
+                if let Some(cls) = ctx.scope_stack.last() {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@new".to_string()),
+                        callee_name: cls.clone(),
+                        line: fallback_line,
+                        arg_count: None,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::Swift, "call_expression") => {
+            extract_swift_call(node, fallback_line, ctx);
+            return;
+        }
+        (Language::Swift, "constructor_expression") => {
+            if let Some(ct) = node.child_by_field_id(ctx.ids.f_constructed_type) {
+                let ty = clean_kotlin_swift_type_name(ctx.text(ct));
+                if !ty.is_empty() {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@new".to_string()),
+                        callee_name: ty,
+                        line: ct.start_position().row + 1,
+                        arg_count: None,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::Swift, "attribute") => {
+            extract_swift_attribute_call(node, fallback_line, ctx);
             return;
         }
         (Language::Java, "method_reference") => {
@@ -11627,6 +12669,8 @@ fn is_noise_call_with_recv(lang: Language, name: &str, receiver: Option<&str>) -
             | Language::CSharp
             | Language::C
             | Language::Cpp
+            | Language::Kotlin
+            | Language::Swift
     ) {
         return false;
     }
@@ -11658,6 +12702,8 @@ fn is_noise_call(lang: Language, name: &str) -> bool {
             | Language::CSharp
             | Language::C
             | Language::Cpp
+            | Language::Kotlin
+            | Language::Swift
     ) {
         return false;
     }

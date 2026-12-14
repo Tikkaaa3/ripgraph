@@ -294,7 +294,7 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 
 ## Supported Languages
 
-16 languages parsed natively (12 via Tree-sitter + 4 zero-dependency structural parsers; zero external LSP required):
+Ripgraph parses 18 languages natively with 14 Tree-sitter grammars and four built-in structural parsers. No external language server is required.
 
 | Language | Extensions | Highlights |
 | :--- | :--- | :--- |
@@ -305,8 +305,10 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 | **Go** | `.go` | Receiver methods, `go.mod` module prefixes, same-package sibling visibility, embedded struct fields, sentinels |
 | **C / C++** | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `#include`, pointer/reference declarators, namespaces, `Class::method`, `ptr->method()` calls |
 | **C# / Java** | `.cs`, `.java` | Classes, records, structs, interfaces, enums, `using`/`import`, method invocations |
-| **Ruby** | `.rb` | Classes with superclass inheritance, modules, `def`/`def self.*`, `require`/`require_relative` |
-| **PHP** | `.php` | Classes, interfaces, traits, enums, `use` namespace imports, `$obj->method()` / `Class::method()` |
+| **Ruby** | `.rb` | Classes with superclass inheritance & mixins, modules, bare/reopened/self calls, `attr_*`/delegators/`Struct`/`Data`, `require`/`require_relative` |
+| **PHP** | `.php` | Classes, interfaces, traits, enums, properties/promoted params/constants, `use` namespace imports, `parent::`/`static::`/`new`/`?->` calls |
+| **Kotlin** | `.kt` | Classes, interfaces, enums, objects, companions, extension functions, `expect`/`actual`, packages, Java/Kotlin interop |
+| **Swift** | `.swift` | Classes, structs, enums, actors, protocols, scope-only extensions, `init`/`deinit`/subscripts/properties, Swift 6 `throws(T)`, SPM targets, property wrappers |
 | **PowerShell / Shell** | `.ps1`, `.psm1`, `.sh`, `.bash`, `.zsh` | Function/filter outlines, body FTS5 search, and intra-script call edges |
 | **SQL** | `.sql` | `CREATE TABLE/VIEW/INDEX/TRIGGER/FUNCTION/PROCEDURE` and `ALTER TABLE` outlines & search |
 | **Markdown** | `.md`, `.mdx` | Heading structure and doc-to-code symbol references |

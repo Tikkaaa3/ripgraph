@@ -374,7 +374,8 @@ fn languages_compatible(a: Language, b: Language) -> bool {
     }
     let is_js = |l: Language| matches!(l, Language::TypeScript | Language::Tsx | Language::JavaScript);
     let is_c = |l: Language| matches!(l, Language::C | Language::Cpp);
-    (is_js(a) && is_js(b)) || (is_c(a) && is_c(b))
+    let is_jvm = |l: Language| matches!(l, Language::Java | Language::Kotlin);
+    (is_js(a) && is_js(b)) || (is_c(a) && is_c(b)) || (is_jvm(a) && is_jvm(b))
 }
 
 /// Extract the top-level crate root prefix (`crates/<name>/`) for a Rust file path when present.
@@ -1169,6 +1170,20 @@ fn normalize_rel_path(path: &str) -> String {
     parts.join("/")
 }
 
+// Keep the package root in the key because monorepos often repeat target names.
+fn swift_target(path: &str) -> (&str, bool, &str) {
+    for (dir, test) in [("Sources/", false), ("Tests/", true)] {
+        if let Some((root, rest)) = path.rsplit_once(dir) {
+            if root.is_empty() || root.ends_with('/') {
+                if let Some((target, _)) = rest.split_once('/') {
+                    return (root, test, target);
+                }
+            }
+        }
+    }
+    (parent_dir(path), false, "")
+}
+
 fn parent_dir(rel_path: &str) -> &str {
     match rel_path.rfind('/') {
         Some(idx) => &rel_path[..idx],
@@ -1221,6 +1236,8 @@ fn try_match_file(candidate_base: &str, path_to_id: &HashMap<&str, i64>) -> Opti
         ".go",
         ".cs",
         ".java",
+        ".kt",
+        ".swift",
     ];
     let mut buf = String::with_capacity(stripped.len() + 12);
     buf.push_str(stripped);
@@ -2300,7 +2317,10 @@ fn resolve_module_to_file(
             }
             None
         }
-        Language::Go | Language::Java | Language::CSharp => {
+        Language::Go | Language::Java | Language::CSharp | Language::Kotlin => {
+            if src_file.language == Language::Kotlin && raw.starts_with("__kt_package__:") {
+                return None;
+            }
             let as_path = raw.replace('.', "/");
             if let Some(id) = try_match_file(&as_path, path_to_id) {
                 return Some(id);
@@ -2311,7 +2331,12 @@ fn resolve_module_to_file(
                 if ids.len() == 1 && ids[0] != src_file.id {
                     return Some(ids[0]);
                 }
-                if ids.len() > 1 && matches!(src_file.language, Language::Java | Language::CSharp) {
+                if ids.len() > 1
+                    && matches!(
+                        src_file.language,
+                        Language::Java | Language::CSharp | Language::Kotlin
+                    )
+                {
                     let suffix = format!("/{as_path}");
                     let suffix_matches: Vec<(i64, &str)> = ids
                         .iter()
@@ -2922,7 +2947,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let decoded: Vec<crate::store::resblob::DecodedResolverFile> = chunk
                 .par_iter()
                 .map(|(f, first_sym_id, blob)| {
-                    let need_imps = !use_persisted_barrels
+                    let need_imps = f.language == Language::Kotlin
+                        || !use_persisted_barrels
                         || scoped_set.as_ref().map_or(true, |s| s.contains(&f.id));
                     crate::store::resblob::decode(f.id, *first_sym_id, blob, need_imps)
                 })
@@ -3020,7 +3046,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         let mut raw_imports = if use_persisted_barrels {
             if let Some(ref sset) = scoped_set {
-                reader.raw_imports_for_file_ids(&sset.iter().copied().collect::<Vec<_>>())?
+                let ids: Vec<_> = files
+                    .iter()
+                    .filter(|f| f.language == Language::Kotlin || sset.contains(&f.id))
+                    .map(|f| f.id)
+                    .collect();
+                reader.raw_imports_for_file_ids(&ids)?
             } else {
                 reader.raw_imports()?
             }
@@ -4395,6 +4426,75 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             ts_external_bindings.insert(out.fid, out.ts_ext);
         }
     }
+    // Package declarations are needed even for unchanged files during scoped resolution.
+    let mut package_ids = HashMap::new();
+    let mut kotlin_package = HashMap::new();
+    for (fid, module, _, _, _) in &raw_imports {
+        if let Some(pkg) = module.strip_prefix("__kt_package__:") {
+            if file_by_id
+                .get(fid)
+                .is_some_and(|f| f.language == Language::Kotlin)
+            {
+                let next = package_ids.len() + 1;
+                kotlin_package.insert(*fid, *package_ids.entry(pkg).or_insert(next));
+            }
+        }
+    }
+    let mut packages: HashMap<usize, Vec<i64>> = HashMap::new();
+    let mut swift_targets = HashMap::new();
+    let mut targets: HashMap<_, Vec<i64>> = HashMap::new();
+    for f in &files {
+        match f.language {
+            Language::Kotlin => {
+                let pkg = *kotlin_package.entry(f.id).or_insert(0);
+                packages.entry(pkg).or_default().push(f.id);
+            }
+            Language::Swift => {
+                let key = swift_target(&f.path);
+                swift_targets.insert(f.id, key);
+                targets.entry(key).or_default().push(f.id);
+            }
+            _ => {}
+        }
+    }
+    // Bound eager sibling expansion. Direct scope checks below also cover large targets.
+    for group in packages.values().chain(targets.values()) {
+        if (2..=256).contains(&group.len()) {
+            for &fid in group {
+                if scoped_set.as_ref().is_none_or(|set| set.contains(&fid)) {
+                    imported_files
+                        .entry(fid)
+                        .or_default()
+                        .extend(group.iter().copied().filter(|&id| id != fid));
+                }
+            }
+        }
+    }
+    if !targets.is_empty() {
+        let mut unique: HashMap<&str, Option<&Vec<i64>>> = HashMap::new();
+        for (&(_, test, name), ids) in &targets {
+            if !test {
+                unique
+                    .entry(name)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(ids));
+            }
+        }
+        for (fid, module, _, _, _) in &raw_imports {
+            let Some(&(root, _, _)) = swift_targets.get(fid) else {
+                continue;
+            };
+            let ids = targets
+                .get(&(root, false, module.as_str()))
+                .or_else(|| unique.get(module.as_str()).copied().flatten());
+            if let Some(ids) = ids {
+                imported_files
+                    .entry(*fid)
+                    .or_default()
+                    .extend(ids.iter().copied().filter(|id| id != fid));
+            }
+        }
+    }
     // Q2.5: Bounded transitive `#include` closure for C/C++ files (max depth 6, max 64 headers)
     // so `#include "fmt/format.h"` transitively brings in `"fmt/core.h"` symbols into import scope.
     {
@@ -4747,6 +4847,46 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
         }
+        // Q6.1: Kotlin `actual` -> `expect` `Inherits` edges (`detail: "kt_actual"`).
+        for s in &symbols {
+            if !s.is_kt_actual() || !kotlin_package.contains_key(&s.file_id) {
+                continue;
+            }
+            if let Some(ref sset) = scoped_set {
+                if !sset.contains(&s.file_id) {
+                    continue;
+                }
+            }
+            if let Some(cands) = syms_by_name.get(s.name.as_str()) {
+                for dst in cands {
+                    if dst.id != s.id
+                        && dst.is_kt_expect()
+                        && kotlin_package.get(&s.file_id) == kotlin_package.get(&dst.file_id)
+                        && dst.kind == s.kind
+                        && dst.qualified_name == s.qualified_name
+                    {
+                        let b_entry = resolved_bases_by_sym_id.entry(s.id).or_default();
+                        if !b_entry.contains(&dst.id) {
+                            b_entry.push(dst.id);
+                        }
+                        let s_entry = resolved_subs_by_sym_id.entry(dst.id).or_default();
+                        if !s_entry.contains(&s.id) {
+                            s_entry.push(s.id);
+                        }
+                        inh_edges.push(ResolvedEdge {
+                            src_file_id: s.file_id,
+                            dst_file_id: dst.file_id,
+                            src_symbol_id: Some(s.id),
+                            dst_symbol_id: Some(dst.id),
+                            kind: EdgeKind::Inherits,
+                            weight: 0.96,
+                            line: Some(s.start_line),
+                            detail: Cow::Borrowed("kt_actual"),
+                        });
+                    }
+                }
+            }
+        }
         if !inh_edges.is_empty() {
             writer.write_edges(&dedup_resolved_edges(inh_edges))?;
         }
@@ -4978,6 +5118,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let file_fn_scopes = (!decoded_fn_scopes.is_empty()).then_some(&decoded_fn_scopes);
             let mut edges: Vec<ResolvedEdge> = Vec::with_capacity(decoded_calls.len());
             let file_imports = imported_files.get(file_id);
+            let extension_visible = |id: i64| {
+                id == *file_id || file_imports.is_some_and(|set| set.contains(&id))
+                    || match src_file.language {
+                        Language::Swift => swift_targets.get(file_id) == swift_targets.get(&id),
+                        Language::Kotlin => kotlin_package.get(file_id) == kotlin_package.get(&id),
+                        _ => true,
+                    }
+            };
             let file_imp_binds = import_bindings.get(file_id);
             let mod_local_binds = module_bindings.get(file_id);
 
@@ -5142,15 +5290,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if receiver.as_deref() == Some("@new") {
             let is_ctor_target = |s: &&ResolverSymbol| {
                 matches!(s.kind, SymbolKind::Class | SymbolKind::Struct)
+                    || (src_file.language == Language::Swift && s.kind == SymbolKind::Enum)
                     || (matches!(
                         src_file.language,
-                        Language::JavaScript | Language::TypeScript | Language::Tsx
+                        Language::JavaScript
+                            | Language::TypeScript
+                            | Language::Tsx
+                            | Language::Kotlin
+                            | Language::Swift
                     ) && s.kind == SymbolKind::Function)
             };
             let ctor_method_name: Option<&str> = match src_file.language {
                 Language::Php => Some("__construct"),
                 Language::Ruby => Some("initialize"),
-                Language::Cpp | Language::C | Language::Java | Language::CSharp => {
+                Language::Swift => Some("init"),
+                Language::Cpp | Language::C | Language::Java | Language::CSharp | Language::Kotlin => {
                     Some(callee_name.as_str())
                 }
                 _ => None,
@@ -5261,6 +5415,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // Look up explicit constructor method on each resolved class (or up its superclass chain)
             if let Some(cm) = ctor_method_name {
                 for &(cls, w, reason) in &class_hits {
+                    if src_file.language == Language::Swift {
+                        // Argument labels are not tracked. Keep the type edge and only
+                        // choose an init when the type and its extensions agree on one.
+                        if let Some(inits) = syms_by_type_method.get(&(cls.name.as_str(), cm)) {
+                            let mut visible = inits.iter().copied().filter(|s| {
+                                s.kind == SymbolKind::Method
+                                    && swift_targets.contains_key(&s.file_id)
+                                    && (swift_targets.get(&s.file_id) == swift_targets.get(&cls.file_id)
+                                        || extension_visible(s.file_id))
+                                    && s.qualified_name.rsplit_once("::")
+                                        .is_some_and(|(owner, _)| owner == cls.qualified_name)
+                            });
+                            if let (Some(init), None) = (visible.next(), visible.next()) {
+                                ctor_hits.push((init, w, reason));
+                            }
+                        }
+                        continue;
+                    }
                     if !matches!(cls.kind, SymbolKind::Class | SymbolKind::Struct) {
                         continue;
                     }
@@ -6534,8 +6706,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                     }
                     if resolved.is_empty() {
-                        // Split-file `impl MyType` / reopened class blocks in languages that support them
-                        // (Rust, Go, C#, C++, Ruby); Python/TS/Java classes cannot split methods across unrelated files!
+                        // Split-file `impl MyType` / reopened class / extension blocks in languages that support them
                         if matches!(
                             src_file.language,
                             Language::Rust
@@ -6543,6 +6714,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 | Language::CSharp
                                 | Language::Cpp
                                 | Language::Ruby
+                                | Language::Kotlin
+                                | Language::Swift
                         ) {
                             if let Some(list) = syms_by_type_method
                                 .get(&(owner_short, callee_name.as_str()))
@@ -6551,7 +6724,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 let same_lang: Vec<&&ResolverSymbol> = list
                                     .iter()
                                     .filter(|s| {
-                                        Some(s.id) != src_sym_id
+                                        extension_visible(s.file_id)
+                                            && Some(s.id) != src_sym_id
                                             && file_by_id
                                                 .get(&s.file_id)
                                                 .map(|f| {
@@ -7265,7 +7439,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
 
                 let java_csharp_chain_type: Option<String> = if matches!(
                     src_file.language,
-                    Language::Java | Language::CSharp | Language::Php
+                    Language::Java
+                        | Language::CSharp
+                        | Language::Php
+                        | Language::Kotlin
+                        | Language::Swift
                 ) && recv_raw.contains('.')
                 {
                     let mut segs = recv_raw.split('.');
@@ -7492,7 +7670,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 }
                             }
                         }
-                        // Allow split-file `impl Type` / Go package / C++ header+source / C# partial / Ruby reopened methods
+                        // Allow split-file `impl Type` / Go package / C++ header+source / C# partial / Ruby / Kotlin / Swift extension methods
                         if resolved.is_empty()
                             && matches!(
                                 src_file.language,
@@ -7501,6 +7679,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     | Language::CSharp
                                     | Language::Cpp
                                     | Language::Ruby
+                                    | Language::Kotlin
+                                    | Language::Swift
                             )
                         {
                             if let Some(list) =
@@ -7517,7 +7697,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                             .get(&s.file_id)
                                             .map(|f| f.path.as_str())
                                             .unwrap_or("");
-                                        arg_count.map_or(true, |k| s.matches_arity(k))
+                                        extension_visible(s.file_id)
+                                            && arg_count.map_or(true, |k| s.matches_arity(k))
                                             && (s.file_id == cls.file_id
                                                 || (src_file.language == Language::Rust
                                                     && rust_ws.crate_prefix_of(sp)
@@ -7526,7 +7707,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                                     && parent_dir(sp) == parent_dir(cls_path))
                                                 || (matches!(
                                                     src_file.language,
-                                                    Language::Cpp | Language::CSharp | Language::Ruby
+                                                    Language::Cpp
+                                                        | Language::CSharp
+                                                        | Language::Ruby
+                                                        | Language::Kotlin
+                                                        | Language::Swift
                                                 ) && file_by_id
                                                     .get(&s.file_id)
                                                     .is_some_and(|f| {
@@ -8454,7 +8639,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 if resolved.is_empty()
                     && matches!(
                         src_file.language,
-                        Language::Java | Language::CSharp | Language::Cpp
+                        Language::Java
+                            | Language::CSharp
+                            | Language::Cpp
+                            | Language::Kotlin
+                            | Language::Swift
                     )
                 {
                     if let Some((owner, _)) = owner_caller
@@ -8465,6 +8654,28 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             for dst in resolve_method_in_base_ids(cls.id, callee_name) {
                                 if arg_count.map_or(true, |k| dst.matches_arity(k)) {
                                     resolved.push((dst, 0.93, "inherited_self_method"));
+                                }
+                            }
+                        } else if matches!(src_file.language, Language::Kotlin | Language::Swift) {
+                            let owner_short = owner.rsplit("::").next().unwrap_or(owner);
+                            if let Some(list) =
+                                syms_by_type_method.get(&(owner_short, callee_name.as_str()))
+                            {
+                                let ext_hits: Vec<&ResolverSymbol> = list
+                                    .iter()
+                                    .copied()
+                                    .filter(|s| {
+                                        extension_visible(s.file_id)
+                                            && Some(s.id) != src_sym_id
+                                            && file_by_id.get(&s.file_id).is_some_and(|f| {
+                                                languages_compatible(src_file.language, f.language)
+                                            })
+                                    })
+                                    .collect();
+                                if !ext_hits.is_empty() && ext_hits.len() <= 3 {
+                                    for dst in ext_hits {
+                                        resolved.push((dst, 0.94, "split_impl_self_method"));
+                                    }
                                 }
                             }
                         }

@@ -445,3 +445,64 @@ fn rerun3_java_overload_arity_untyped_size_and_import_references() {
         "Java import statement must not be credited as a T2 reference: {imp_enum}"
     );
 }
+
+#[test]
+fn guava_t0261_chained_size_uses_factory_receiver_and_callee_line() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "pkg/ContiguousSet.java",
+        r#"package pkg;
+public class ContiguousSet {
+    public static ContiguousSet create(Object range, Object domain) { return new ContiguousSet(); }
+    public int size() { return 1; }
+}
+"#,
+    );
+    write_file(
+        &tmp,
+        "pkg/Ints.java",
+        "package pkg; public class Ints { public int size() { return 2; } }\n",
+    );
+    write_file(
+        &tmp,
+        "pkg/ImmutableRangeSet.java",
+        r#"package pkg;
+import pkg.Ints;
+public class ImmutableRangeSet {
+    public int count(Object range, Object domain) {
+        return ContiguousSet.create(range, domain)
+            .size();
+    }
+}
+"#,
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let id = |name: &str| {
+        symbols
+            .iter()
+            .find(|s| s.qualified_name == name)
+            .unwrap()
+            .id
+    };
+    let calls: Vec<_> = store
+        .all_edges()
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind == EdgeKind::Calls && e.src_symbol_id == Some(id("ImmutableRangeSet::count"))
+        })
+        .map(|e| (e.dst_symbol_id, e.line))
+        .collect();
+    assert!(
+        calls.contains(&(Some(id("ContiguousSet::create")), Some(5))),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&(Some(id("ContiguousSet::size")), Some(6))),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|(dst, _)| *dst == Some(id("Ints::size"))));
+}

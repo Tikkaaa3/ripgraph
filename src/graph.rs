@@ -2428,6 +2428,8 @@ impl CodeGraph {
                             | crate::model::Language::Cpp
                             | crate::model::Language::Php
                             | crate::model::Language::Ruby
+                            | crate::model::Language::Kotlin
+                            | crate::model::Language::Swift
                     ) || !is_type_or_const
                         || direct_usage_fids.contains(&src_file.id))
                 {
@@ -2929,6 +2931,8 @@ impl CodeGraph {
                                 | crate::model::Language::Cpp
                                 | crate::model::Language::Ruby
                                 | crate::model::Language::Php
+                                | crate::model::Language::Kotlin
+                                | crate::model::Language::Swift
                         )
                     );
                     if recv.is_none() && target.kind == SymbolKind::Method && !bare_method_possible {
@@ -6537,9 +6541,16 @@ pub(crate) fn find_name_sort_key(s: &Symbol, name_l: &str, name_orig: &str) -> (
     };
     let kind_tier = u8::from(s.kind == SymbolKind::Heading);
     let fp_l = s.file_path.to_ascii_lowercase();
-    let dts_tier = u8::from(
-        fp_l.ends_with(".d.ts") || fp_l.ends_with(".d.mts") || fp_l.ends_with(".d.cts"),
-    );
+    let dts_tier =
+        if fp_l.ends_with(".d.ts") || fp_l.ends_with(".d.mts") || fp_l.ends_with(".d.cts") {
+            2
+        } else if fp_l.ends_with(".kt")
+            && (s.signature.starts_with("actual ") || s.signature.contains(" actual "))
+        {
+            1
+        } else {
+            0
+        };
     (match_tier, case_tier, kind_tier, dts_tier)
 }
 
