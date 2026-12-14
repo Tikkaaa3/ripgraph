@@ -32,8 +32,10 @@ pub(crate) struct LangTables {
     pub(crate) f_constructor: u16,
     pub(crate) f_declaration: u16,
     pub(crate) f_declarator: u16,
+    pub(crate) f_expression: u16,
     pub(crate) f_field: u16,
     pub(crate) f_function: u16,
+    pub(crate) f_interfaces: u16,
     pub(crate) f_key: u16,
     pub(crate) f_left: u16,
     pub(crate) f_macro: u16,
@@ -44,6 +46,7 @@ pub(crate) struct LangTables {
     pub(crate) f_operand: u16,
     pub(crate) f_operator: u16,
     pub(crate) f_parameter: u16,
+    pub(crate) f_parameters: u16,
     pub(crate) f_path: u16,
     pub(crate) f_pattern: u16,
     pub(crate) f_property: u16,
@@ -169,8 +172,10 @@ impl LangTables {
             f_constructor: fid("constructor"),
             f_declaration: fid("declaration"),
             f_declarator: fid("declarator"),
+            f_expression: fid("expression"),
             f_field: fid("field"),
             f_function: fid("function"),
+            f_interfaces: fid("interfaces"),
             f_key: fid("key"),
             f_left: fid("left"),
             f_macro: fid("macro"),
@@ -181,6 +186,7 @@ impl LangTables {
             f_operand: fid("operand"),
             f_operator: fid("operator"),
             f_parameter: fid("parameter"),
+            f_parameters: fid("parameters"),
             f_path: fid("path"),
             f_pattern: fid("pattern"),
             f_property: fid("property"),
@@ -288,8 +294,19 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             "parameter_declaration" | "var_spec" | "short_var_declaration",
         ) => true,
         (
-            Language::CSharp | Language::Java,
-            "variable_declaration" | "local_variable_declaration",
+            Language::Java,
+            "local_variable_declaration"
+                | "formal_parameter"
+                | "spread_parameter"
+                | "enhanced_for_statement"
+                | "catch_formal_parameter",
+        ) => true,
+        (
+            Language::CSharp,
+            "variable_declaration"
+                | "parameter"
+                | "foreach_statement"
+                | "catch_declaration",
         ) => true,
         (
             Language::C | Language::Cpp,
@@ -312,6 +329,17 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                     | "assignment_expression"
                     | "required_parameter"
                     | "optional_parameter"
+            )
+            | (
+                Language::Java,
+                "field_declaration" | "constant_declaration" | "enum_constant" | "record_declaration"
+            )
+            | (
+                Language::CSharp,
+                "field_declaration"
+                    | "property_declaration"
+                    | "record_declaration"
+                    | "method_declaration"
             )
             | (Language::Python, "assignment")
     );
@@ -337,8 +365,20 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 Language::Php,
                 "function_call_expression" | "member_call_expression" | "scoped_call_expression"
             )
-            | (Language::CSharp, "invocation_expression")
-            | (Language::Java, "method_invocation")
+            | (
+                Language::CSharp,
+                "invocation_expression"
+                    | "object_creation_expression"
+                    | "implicit_object_creation_expression"
+                    | "constructor_initializer"
+            )
+            | (
+                Language::Java,
+                "method_invocation"
+                    | "object_creation_expression"
+                    | "explicit_constructor_invocation"
+                    | "method_reference"
+            )
     );
     if is_call {
         f |= KF_CALL;
@@ -412,6 +452,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         (Language::Rust, "mod_item" | "impl_item") => true,
         (Language::Python, "if_statement") => true,
         (Language::JavaScript, "ambient_declaration") => true,
+        (Language::Java, "object_creation_expression" | "enum_constant") => true,
         (
             Language::TypeScript | Language::Tsx,
             "ambient_declaration"
@@ -487,14 +528,38 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "var_spec",
         ) => true,
         (
-            Language::CSharp | Language::Java,
+            Language::Java,
+            "class_declaration"
+            | "record_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "annotation_type_declaration"
+            | "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration"
+            | "field_declaration"
+            | "constant_declaration"
+            | "enum_constant"
+            | "annotation_type_element_declaration",
+        ) => true,
+        (
+            Language::CSharp,
             "class_declaration"
             | "record_declaration"
             | "struct_declaration"
             | "interface_declaration"
             | "enum_declaration"
             | "method_declaration"
-            | "constructor_declaration",
+            | "constructor_declaration"
+            | "field_declaration"
+            | "property_declaration"
+            | "event_declaration"
+            | "event_field_declaration"
+            | "delegate_declaration"
+            | "enum_member_declaration"
+            | "indexer_declaration"
+            | "operator_declaration"
+            | "conversion_operator_declaration",
         ) => true,
         (
             Language::C | Language::Cpp,

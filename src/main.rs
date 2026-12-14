@@ -906,6 +906,9 @@ fn parse_symbol_kind_flag(s: &str) -> ripgraph::model::SymbolKind {
         "const" | "constant" => ripgraph::model::SymbolKind::Constant,
         "mod" | "module" => ripgraph::model::SymbolKind::Module,
         "heading" => ripgraph::model::SymbolKind::Heading,
+        "field" => ripgraph::model::SymbolKind::Field,
+        "prop" | "property" => ripgraph::model::SymbolKind::Property,
+        "var" | "variable" => ripgraph::model::SymbolKind::Variable,
         other => ripgraph::model::SymbolKind::from_str(other),
     }
 }

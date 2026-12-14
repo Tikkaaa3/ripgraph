@@ -233,9 +233,20 @@ pub enum SymbolKind {
     Constant,
     Module,
     Heading,
+    Field,
+    Property,
+    Variable,
 }
 
 impl SymbolKind {
+    #[inline]
+    pub fn is_non_callable_member(&self) -> bool {
+        matches!(
+            self,
+            SymbolKind::Field | SymbolKind::Property | SymbolKind::Variable
+        )
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             SymbolKind::Function => "function",
@@ -249,6 +260,9 @@ impl SymbolKind {
             SymbolKind::Constant => "const",
             SymbolKind::Module => "module",
             SymbolKind::Heading => "heading",
+            SymbolKind::Field => "field",
+            SymbolKind::Property => "property",
+            SymbolKind::Variable => "var",
         }
     }
 
@@ -265,6 +279,9 @@ impl SymbolKind {
             "const" => SymbolKind::Constant,
             "module" => SymbolKind::Module,
             "heading" => SymbolKind::Heading,
+            "field" => SymbolKind::Field,
+            "property" => SymbolKind::Property,
+            "var" | "variable" => SymbolKind::Variable,
             _ => SymbolKind::Function,
         }
     }
@@ -283,6 +300,9 @@ impl SymbolKind {
             SymbolKind::Constant => 8,
             SymbolKind::Module => 9,
             SymbolKind::Heading => 10,
+            SymbolKind::Field => 11,
+            SymbolKind::Property => 12,
+            SymbolKind::Variable => 13,
         }
     }
 
@@ -300,6 +320,9 @@ impl SymbolKind {
             8 => SymbolKind::Constant,
             9 => SymbolKind::Module,
             10 => SymbolKind::Heading,
+            11 => SymbolKind::Field,
+            12 => SymbolKind::Property,
+            13 => SymbolKind::Variable,
             _ => SymbolKind::Function,
         }
     }

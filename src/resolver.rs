@@ -3110,6 +3110,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 | SymbolKind::Struct
                                 | SymbolKind::Interface
                                 | SymbolKind::Trait
+                                | SymbolKind::Enum
                         ) {
                             known_class_names.insert(s.name.as_str());
                         }
@@ -3150,7 +3151,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             let mut sym_by_file_qname: HashMap<(i64, &str), &ResolverSymbol> =
                                 HashMap::with_capacity(symbols.len());
                             for s in &symbols {
-                                if s.is_type_checking() {
+                                if s.is_type_checking() || s.kind.is_non_callable_member() {
                                     continue;
                                 }
                                 let qkey = (s.file_id, s.qualified_name.as_str());
@@ -3169,7 +3170,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             let mut syms_by_file_name: HashMap<(i64, &str), Vec<&ResolverSymbol>> =
                                 HashMap::with_capacity(symbols.len());
                             for s in &symbols {
-                                if s.is_type_checking() || s.is_nested_local() {
+                                if s.is_type_checking()
+                                    || s.is_nested_local()
+                                    || s.kind.is_non_callable_member()
+                                {
                                     continue;
                                 }
                                 syms_by_file_name
@@ -3187,7 +3191,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             let mut syms_by_name: HashMap<&str, Vec<&ResolverSymbol>> =
                                 HashMap::with_capacity(symbols.len() / 2);
                             for s in &symbols {
-                                if s.is_type_checking() || s.is_nested_local() {
+                                if s.is_type_checking()
+                                    || s.is_nested_local()
+                                    || s.kind.is_non_callable_member()
+                                {
                                     continue;
                                 }
                                 syms_by_name.entry(s.name.as_str()).or_default().push(s);
@@ -3198,7 +3205,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             let mut syms_by_type_method: HashMap<(&str, &str), Vec<&ResolverSymbol>> =
                                 HashMap::with_capacity(symbols.len() / 2);
                             for s in &symbols {
-                                if s.is_type_checking() || s.is_nested_local() {
+                                if s.is_type_checking()
+                                    || s.is_nested_local()
+                                    || s.kind.is_non_callable_member()
+                                {
                                     continue;
                                 }
                                 if let Some((owner, meth)) = s
@@ -3228,9 +3238,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     );
 
     // Index struct/class field types: `(owner_type, field_name) -> field_type` and `field_name -> Vec<(file_id, field_type)>`
+    // Also split out synthetic C# extension method entries `@ext:<TargetType>` -> `(method_name, defining_class)`.
     let mut field_type_by_owner: HashMap<(&str, &str), &str> = HashMap::new();
     let mut field_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
+    let mut csharp_ext_methods: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
     for (fid, owner, fname, fty) in &raw_field_types {
+        if let Some(target_ty) = owner.strip_prefix("@ext:") {
+            csharp_ext_methods
+                .entry((target_ty, fname.as_str()))
+                .or_default()
+                .push((*fid, fty.as_str()));
+            continue;
+        }
         let key = (owner.as_str(), fname.as_str());
         let should_insert = match field_type_by_owner.get(&key) {
             Some(prev) => {
@@ -4355,12 +4374,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let is_class_like = |s: &ResolverSymbol| -> bool {
         matches!(
             s.kind,
-            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface | SymbolKind::Trait
+            SymbolKind::Class
+                | SymbolKind::Struct
+                | SymbolKind::Interface
+                | SymbolKind::Trait
+                | SymbolKind::Enum
         )
     };
     let mut methods_by_class_id: HashMap<(i64, &str), Vec<&ResolverSymbol>> = HashMap::new();
     for s in &symbols {
-        if s.is_type_checking() || s.is_nested_local() {
+        if s.is_type_checking() || s.is_nested_local() || s.kind.is_non_callable_member() {
             continue;
         }
         if let Some((owner_qname, _)) = s
@@ -4842,7 +4865,28 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 let receiver = receiver_s.map(StrRef);
                 let callee_name = &StrRef(callee_name_s);
                 let line = &line_val;
-                let src_sym = sym_by_file_qname.get(&(*file_id, caller_qname.as_str())).copied();
+                let src_sym = {
+                    let direct = sym_by_file_qname.get(&(*file_id, caller_qname.as_str())).copied();
+                    match direct {
+                        Some(s) if s.start_line <= *line && *line <= s.end_line => Some(s),
+                        other => {
+                            let short = caller_qname
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or(caller_qname.as_str());
+                            syms_by_file_name
+                                .get(&(*file_id, short))
+                                .and_then(|list| {
+                                    list.iter().copied().find(|s| {
+                                        s.qualified_name == caller_qname.as_str()
+                                            && s.start_line <= *line
+                                            && *line <= s.end_line
+                                    })
+                                })
+                                .or(other)
+                        }
+                    }
+                };
                 let src_sym_id = src_sym.map(|s| s.id);
                 let src_is_test = src_file.is_test || src_sym.map(|s| s.is_test).unwrap_or(false);
                 // For `this`/`super`/class-owner inference, strip trailing `@nested` segments so
@@ -5124,6 +5168,46 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     line: Some(*line),
                     detail: Cow::Borrowed(reason),
                 });
+            }
+            continue;
+        }
+
+        // Dedicated path for `@super_ctor` (`super(...)` in Java / `: base(...)` in C#):
+        // resolve to base class constructor matching arity.
+        if receiver.as_deref() == Some("@super_ctor") {
+            if let Some((owner, _)) = owner_caller
+                .rsplit_once("::")
+                .or_else(|| owner_caller.rsplit_once('.'))
+            {
+                if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
+                    if let Some(bases) = resolved_bases_by_sym_id.get(&cls.id) {
+                        for &base_id in bases {
+                            let Some(base_cls) = sym_by_id.get(&base_id) else {
+                                continue;
+                            };
+                            if let Some(ctors) =
+                                methods_by_class_id.get(&(base_id, base_cls.name.as_str()))
+                            {
+                                for dst in ctors {
+                                    if arg_count.map_or(true, |k| dst.matches_arity(k))
+                                        && Some(dst.id) != src_sym_id
+                                    {
+                                        edges.push(ResolvedEdge {
+                                            src_file_id: *file_id,
+                                            dst_file_id: dst.file_id,
+                                            src_symbol_id: src_sym_id,
+                                            dst_symbol_id: Some(dst.id),
+                                            kind: EdgeKind::Calls,
+                                            weight: 0.94,
+                                            line: Some(*line),
+                                            detail: Cow::Borrowed("super_ctor"),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -6235,8 +6319,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .next()
                 .unwrap_or(recv);
 
-            // 2a: `self.method()`, `this.method()`, `cls.method()`, or `super().method()`
-            let is_super_recv = recv_raw == "super" || recv_raw.starts_with("super(");
+            // 2a: `self.method()`, `this.method()`, `cls.method()`, `super().method()`, or C# `base.method()`
+            let is_super_recv = recv_raw == "super"
+                || recv_raw.starts_with("super(")
+                || (src_file.language == Language::CSharp && recv_raw == "base");
             if recv_raw == "self" || recv_raw == "this" || recv_raw == "Self" || recv_raw == "cls" {
                 is_self_recv_call = true;
                 let enclosing_owner = owner_caller
@@ -7009,10 +7095,48 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     other => other.map(str::to_string),
                 };
 
+                let java_csharp_chain_type: Option<String> = if matches!(
+                    src_file.language,
+                    Language::Java | Language::CSharp
+                ) && recv_raw.contains('.')
+                {
+                    let mut segs = recv_raw.split('.');
+                    let first = segs.next().unwrap_or("");
+                    let mut cur_ty: Option<String> = lookup_recv_bind(first)
+                        .and_then(|b| {
+                            if b.starts_with('@') {
+                                None
+                            } else {
+                                Some(b.to_string())
+                            }
+                        })
+                        .or_else(|| resolve_field_ty(first))
+                        .or_else(|| {
+                            if known_class_names.contains(first) {
+                                Some(first.to_string())
+                            } else {
+                                None
+                            }
+                        });
+                    for seg in segs {
+                        let Some(ref ct) = cur_ty else {
+                            break;
+                        };
+                        let ct_short = ct.rsplit("::").next().unwrap_or(ct);
+                        cur_ty = field_type_by_owner
+                            .get(&(ct_short, seg))
+                            .map(|s| (*s).to_string());
+                    }
+                    cur_ty
+                } else {
+                    None
+                };
+
                 let inferred_type: Option<String> = if has_known_external_type || !resolved.is_empty() {
                     None
                 } else {
-                    resolved_local_bind
+                    java_csharp_chain_type
+                        .or(resolved_local_bind)
                         .or_else(|| resolve_field_ty(recv_tail))
                         .or_else(|| resolve_fn_ret(recv_tail))
                         .or_else(|| {
@@ -7022,7 +7146,20 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 .map(|c| c.is_ascii_uppercase())
                                 .unwrap_or(false)
                             {
-                                Some(recv_tail.to_string())
+                                // Q3.5: For Java/C#, only treat a capitalized receiver as a type name
+                                // if a matching type actually exists in the repo; otherwise don't guess
+                                // an unrelated class name from an untyped property/enum constant.
+                                if matches!(src_file.language, Language::Java | Language::CSharp) {
+                                    if known_class_names.contains(recv_tail)
+                                        || supertypes_by_class.contains_key(recv_tail)
+                                    {
+                                        Some(recv_tail.to_string())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    Some(recv_tail.to_string())
+                                }
                             } else if src_file.language == Language::Cpp
                                 && (recv_raw.contains("::")
                                     || syms_by_type_method
@@ -7137,13 +7274,54 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                     }
 
+                    if lex_cls.is_none() && src_file.language == Language::Java {
+                        let sd = parent_dir(&src_file.path);
+                        if let Some(all_hits) = syms_by_name.get(clean_type.as_str()) {
+                            let pkg_cls: Vec<&ResolverSymbol> = all_hits
+                                .iter()
+                                .copied()
+                                .filter(|s| {
+                                    is_class_like(s)
+                                        && file_by_id.get(&s.file_id).is_some_and(|f| {
+                                            f.language == Language::Java
+                                                && parent_dir(&f.path) == sd
+                                        })
+                                })
+                                .collect();
+                            if pkg_cls.len() == 1 {
+                                lex_cls = Some(pkg_cls[0]);
+                            }
+                        }
+                    }
+
                     if let Some(cls) = lex_cls {
                         dispatch_class_id = Some(cls.id);
                         if let Some(mlist) =
                             methods_by_class_id.get(&(cls.id, callee_name.as_str()))
                         {
-                            for dst in mlist {
-                                resolved.push((*dst, 0.96, "typed_recv_scoped"));
+                            let matched: Vec<&ResolverSymbol> = mlist
+                                .iter()
+                                .copied()
+                                .filter(|dst| {
+                                    if matches!(
+                                        src_file.language,
+                                        Language::Java | Language::CSharp | Language::Cpp
+                                    ) {
+                                        arg_count.map_or(true, |k| dst.matches_arity(k))
+                                    } else {
+                                        true
+                                    }
+                                })
+                                .collect();
+                            // For Java same-arity overloads (e.g. `IOUtils.copy(a, b)` with 4 overloads
+                            // of arity 2), never fan out across every overload when arity doesn't uniquely
+                            // disambiguate them.
+                            if src_file.language == Language::Java && matched.len() > 1 {
+                                has_known_external_type = true;
+                            } else {
+                                for dst in matched {
+                                    resolved.push((dst, 0.96, "typed_recv_scoped"));
+                                }
                             }
                         }
                         // Allow split-file `impl Type` / Go package / C++ header+source / C# partial methods
@@ -7365,6 +7543,79 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 &file_by_id,
                             ) {
                                 resolved.push((dst, 0.92, "typed_recv_inherited"));
+                            }
+                        }
+                    }
+                    // Q3.4: C# extension methods (`static R M(this TargetType x, ...)`) on `clean_type`
+                    // or any of its base classes / implemented interfaces.
+                    if resolved.is_empty()
+                        && src_file.language == Language::CSharp
+                        && !csharp_ext_methods.is_empty()
+                    {
+                        let mut ext_targets: Vec<&str> = vec![clean_type.as_str()];
+                        if let Some(cls) = lex_cls {
+                            let mut seen_ids: HashSet<i64> = HashSet::new();
+                            let mut q: std::collections::VecDeque<(i64, usize)> =
+                                std::collections::VecDeque::new();
+                            seen_ids.insert(cls.id);
+                            q.push_back((cls.id, 0));
+                            while let Some((cid, d)) = q.pop_front() {
+                                if d >= 4 {
+                                    continue;
+                                }
+                                if let Some(bases) = resolved_bases_by_sym_id.get(&cid) {
+                                    for &bid in bases {
+                                        if seen_ids.insert(bid) {
+                                            if let Some(bs) = sym_by_id.get(&bid) {
+                                                if !ext_targets.contains(&bs.name.as_str()) {
+                                                    ext_targets.push(bs.name.as_str());
+                                                }
+                                            }
+                                            q.push_back((bid, d + 1));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(sups) = supertypes_by_class.get(&clean_type) {
+                            for sup in sups {
+                                if !ext_targets.contains(&sup.as_str()) {
+                                    ext_targets.push(sup.as_str());
+                                }
+                            }
+                        }
+                        for target_ty in ext_targets {
+                            if let Some(hits) =
+                                csharp_ext_methods.get(&(target_ty, callee_name.as_str()))
+                            {
+                                for &(ext_fid, ext_owner) in hits {
+                                    if let Some(list) =
+                                        syms_by_file_name.get(&(ext_fid, callee_name.as_str()))
+                                    {
+                                        for dst in list {
+                                            let owner_ok = ext_owner.is_empty()
+                                                || dst.qualified_name.rsplit_once("::").is_some_and(
+                                                    |(o, _)| {
+                                                        o == ext_owner
+                                                            || o.rsplit("::").next()
+                                                                == Some(ext_owner)
+                                                    },
+                                                );
+                                            if owner_ok
+                                                && arg_count.map_or(true, |k| {
+                                                    dst.matches_arity(k.saturating_add(1))
+                                                })
+                                                && !resolved.iter().any(|(r, _, _)| r.id == dst.id)
+                                            {
+                                                resolved.push((*dst, 0.90, "csharp_ext_method"));
+                                                has_known_external_type = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !resolved.is_empty() {
+                                break;
                             }
                         }
                     }
@@ -7959,6 +8210,25 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     if let Some(sh) = self_hit {
                         if resolved.is_empty() {
                             resolved.push((sh, 0.95, "recursive"));
+                        }
+                    }
+                }
+                if resolved.is_empty()
+                    && matches!(
+                        src_file.language,
+                        Language::Java | Language::CSharp | Language::Cpp
+                    )
+                {
+                    if let Some((owner, _)) = owner_caller
+                        .rsplit_once("::")
+                        .or_else(|| owner_caller.rsplit_once('.'))
+                    {
+                        if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
+                            for dst in resolve_method_in_base_ids(cls.id, callee_name) {
+                                if arg_count.map_or(true, |k| dst.matches_arity(k)) {
+                                    resolved.push((dst, 0.93, "inherited_self_method"));
+                                }
+                            }
                         }
                     }
                 }
@@ -8673,7 +8943,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             Language::Java | Language::CSharp | Language::Cpp
         ) {
             if let Some(argc) = arg_count {
-                resolved.retain(|(dst, _, _)| dst.matches_arity(argc));
+                resolved.retain(|(dst, _, reason)| {
+                    if *reason == "csharp_ext_method" {
+                        dst.matches_arity(argc.saturating_add(1))
+                    } else {
+                        dst.matches_arity(argc)
+                    }
+                });
             }
         }
 

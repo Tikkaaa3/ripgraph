@@ -601,6 +601,8 @@ fn parse_file_from_bytes_detailed(
         in_ambient_depth: 0,
         in_ts_type_depth: 0,
         ts_decorated_class_depth: 0,
+        in_anon_class_depth: 0,
+        in_interface_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),
         calls: Vec::new(),
@@ -1487,6 +1489,8 @@ struct ExtractCtx<'a, 't> {
     in_ambient_depth: usize,
     in_ts_type_depth: usize,
     ts_decorated_class_depth: usize,
+    in_anon_class_depth: usize,
+    in_interface_depth: usize,
     symbols: Vec<ParsedSymbol>,
     imports: Vec<ParsedImport>,
     calls: Vec<ParsedCall>,
@@ -1962,6 +1966,8 @@ enum WalkEvent<'tree> {
         entered_ambient: bool,
         entered_ts_type: bool,
         entered_ts_decorated_class: bool,
+        entered_anon_class: bool,
+        entered_interface: bool,
         nested_span_idx: Option<usize>,
     },
 }
@@ -2022,6 +2028,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 entered_ambient,
                 entered_ts_type,
                 entered_ts_decorated_class,
+                entered_anon_class,
+                entered_interface,
                 nested_span_idx,
             } => {
                 if let Some(span_idx) = nested_span_idx {
@@ -2052,6 +2060,12 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
                 if entered_ts_decorated_class {
                     ctx.ts_decorated_class_depth = ctx.ts_decorated_class_depth.saturating_sub(1);
+                }
+                if entered_anon_class {
+                    ctx.in_anon_class_depth = ctx.in_anon_class_depth.saturating_sub(1);
+                }
+                if entered_interface {
+                    ctx.in_interface_depth = ctx.in_interface_depth.saturating_sub(1);
                 }
                 continue;
             }
@@ -2452,8 +2466,22 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let mut entered_ambient = false;
     let mut entered_ts_type = false;
     let mut entered_ts_decorated_class = false;
+    let mut entered_anon_class = false;
+    let mut entered_interface = false;
     if (kf & (KF_CONTEXT | KF_TS_IDENT | KF_TS_TYPE_IDENT)) != 0 {
-    if ctx.language == Language::Rust
+    if ctx.language == Language::Java && kind == "object_creation_expression" {
+        // Anonymous class body (`new Runnable() { public void run() {} }`):
+        // suppress inner symbol emission so methods don't leak as `Outer::run`, while
+        // still attributing calls inside the anonymous body to the enclosing method.
+        let mut cur = node.walk();
+        if node
+            .named_children(&mut cur)
+            .any(|ch| ctx.kind_of(ch) == "class_body")
+        {
+            ctx.in_anon_class_depth += 1;
+            entered_anon_class = true;
+        }
+    } else if ctx.language == Language::Rust
         && ((kind == "mod_item" && ctx.field(node, ctx.ids.f_body).is_some())
             || kind == "impl_item")
         && has_rust_cfg_test_attr(node, ctx)
@@ -2596,6 +2624,25 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             ctx.scope_is_namespace.push(kind == "namespace_definition");
             pushed_scope = true;
         }
+        if matches!(ctx.language, Language::Java | Language::CSharp)
+            && matches!(kind, "interface_declaration" | "annotation_type_declaration")
+        {
+            ctx.in_interface_depth += 1;
+            entered_interface = true;
+        }
+        if ctx.language == Language::Java
+            && kind == "enum_constant"
+            && node.child_by_field_id(ctx.ids.f_body).is_some()
+        {
+            ctx.in_anon_class_depth += 1;
+            entered_anon_class = true;
+        }
+        if matches!(ctx.language, Language::Java | Language::CSharp)
+            && ctx.in_anon_class_depth == 0
+            && kind == "record_declaration"
+        {
+            emit_extra_java_csharp_symbols(node, kind, ctx);
+        }
         if is_callable {
             ctx.active_fn_stack.push(qname);
             pushed_fn = true;
@@ -2606,6 +2653,14 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
             }
         }
+    } else if matches!(ctx.language, Language::Java | Language::CSharp)
+        && ctx.in_anon_class_depth == 0
+        && matches!(
+            kind,
+            "field_declaration" | "constant_declaration" | "event_field_declaration"
+        )
+    {
+        emit_extra_java_csharp_symbols(node, kind, ctx);
     } else if ctx.language == Language::Rust && kind == "impl_item" {
         if let Some(ty) = ctx.field(node, ctx.ids.f_type) {
             let ty_name = clean_type_name(ctx.text(ty));
@@ -2687,6 +2742,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             || entered_ambient
             || entered_ts_type
             || entered_ts_decorated_class
+            || entered_anon_class
+            || entered_interface
             || nested_span_idx.is_some()
         {
             stack.push(WalkEvent::Exit {
@@ -2697,6 +2754,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 entered_ambient,
                 entered_ts_type,
                 entered_ts_decorated_class,
+                entered_anon_class,
+                entered_interface,
                 nested_span_idx,
             });
         }
@@ -3591,54 +3650,133 @@ fn extract_symbol<'a, 't>(
             }
             _ => None,
         },
-        Language::CSharp | Language::Java => match kind {
-            "class_declaration" | "record_declaration" => {
-                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
-                let exported = ctx.text(node).trim_start().contains("public");
-                Some((
-                    make_sym(name, SymbolKind::Class, start_line, end_line, exported, Vec::new(), node, ctx),
-                    true,
-                    false,
-                ))
+        Language::CSharp | Language::Java => {
+            if ctx.in_anon_class_depth > 0 {
+                return None;
             }
-            "struct_declaration" => {
-                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
-                let exported = ctx.text(node).trim_start().contains("public");
-                Some((
-                    make_sym(name, SymbolKind::Struct, start_line, end_line, exported, Vec::new(), node, ctx),
-                    true,
+            let exported = extract_java_csharp_exported(node, ctx);
+            match kind {
+                "class_declaration" | "record_declaration" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    let supers = if ctx.language == Language::Java {
+                        extract_java_supertypes(node, ctx)
+                    } else {
+                        extract_csharp_supertypes(node, ctx)
+                    };
+                    Some((
+                        make_sym(name, SymbolKind::Class, start_line, end_line, exported, supers, node, ctx),
+                        true,
+                        false,
+                    ))
+                }
+                "struct_declaration" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    let supers = extract_csharp_supertypes(node, ctx);
+                    Some((
+                        make_sym(name, SymbolKind::Struct, start_line, end_line, exported, supers, node, ctx),
+                        true,
+                        false,
+                    ))
+                }
+                "interface_declaration" | "annotation_type_declaration" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    let supers = if ctx.language == Language::Java {
+                        extract_java_supertypes(node, ctx)
+                    } else {
+                        extract_csharp_supertypes(node, ctx)
+                    };
+                    Some((
+                        make_sym(name, SymbolKind::Interface, start_line, end_line, exported, supers, node, ctx),
+                        true,
+                        false,
+                    ))
+                }
+                "enum_declaration" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    let supers = if ctx.language == Language::Java {
+                        extract_java_supertypes(node, ctx)
+                    } else {
+                        Vec::new()
+                    };
+                    Some((
+                        make_sym(name, SymbolKind::Enum, start_line, end_line, exported, supers, node, ctx),
+                        true,
+                        false,
+                    ))
+                }
+                "method_declaration"
+                | "constructor_declaration"
+                | "compact_constructor_declaration"
+                | "annotation_type_element_declaration" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    Some((
+                        make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        true,
+                    ))
+                }
+                "property_declaration" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    Some((
+                        make_sym(name, SymbolKind::Property, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        false,
+                    ))
+                }
+                "event_declaration" | "enum_constant" | "enum_member_declaration" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    Some((
+                        make_sym(name, SymbolKind::Field, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        false,
+                    ))
+                }
+                "delegate_declaration" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    Some((
+                        make_sym(name, SymbolKind::TypeAlias, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        false,
+                    ))
+                }
+                "indexer_declaration" => Some((
+                    make_sym("this[]", SymbolKind::Property, start_line, end_line, exported, Vec::new(), node, ctx),
                     false,
-                ))
-            }
-            "interface_declaration" => {
-                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
-                let exported = ctx.text(node).trim_start().contains("public");
-                Some((
-                    make_sym(name, SymbolKind::Interface, start_line, end_line, exported, Vec::new(), node, ctx),
-                    true,
                     false,
-                ))
+                )),
+                "operator_declaration" => {
+                    let op = node
+                        .child_by_field_id(ctx.ids.f_operator)
+                        .map(|n| ctx.text(n).trim())
+                        .unwrap_or("");
+                    if op.is_empty() {
+                        return None;
+                    }
+                    let name = format!("operator{}", op);
+                    Some((
+                        make_sym(&name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        true,
+                    ))
+                }
+                "conversion_operator_declaration" => {
+                    let ty = node
+                        .child_by_field_id(ctx.ids.f_type)
+                        .map(|n| ctx.text(n).trim())
+                        .unwrap_or("");
+                    if ty.is_empty() {
+                        return None;
+                    }
+                    let name = format!("operator {}", ty);
+                    Some((
+                        make_sym(&name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
+                        false,
+                        true,
+                    ))
+                }
+                _ => None,
             }
-            "enum_declaration" => {
-                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
-                let exported = ctx.text(node).trim_start().contains("public");
-                Some((
-                    make_sym(name, SymbolKind::Enum, start_line, end_line, exported, Vec::new(), node, ctx),
-                    true,
-                    false,
-                ))
-            }
-            "method_declaration" | "constructor_declaration" => {
-                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
-                let exported = ctx.text(node).trim_start().contains("public");
-                Some((
-                    make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx),
-                    false,
-                    true,
-                ))
-            }
-            _ => None,
-        },
+        }
         Language::C | Language::Cpp => match kind {
             "function_definition" => {
                 let decl = node.child_by_field_id(ctx.ids.f_declarator)?;
@@ -3846,6 +3984,387 @@ fn extract_symbol<'a, 't>(
         | Language::Sql
         | Language::Markdown
         | Language::Unknown => None,
+    }
+}
+
+fn clean_java_csharp_type_name(raw: &str) -> String {
+    let stripped = strip_cpp_template_args(raw);
+    let mut s = stripped.trim();
+    // Skip leading Java annotations `@Nullable Foo`
+    while s.starts_with('@') {
+        if let Some(ws) = s.find(char::is_whitespace) {
+            s = s[ws..].trim_start();
+        } else {
+            return String::new();
+        }
+    }
+    loop {
+        let prev = s;
+        for kw in [
+            "final ",
+            "ref ",
+            "out ",
+            "in ",
+            "params ",
+            "readonly ",
+            "scoped ",
+            "volatile ",
+        ] {
+            if let Some(r) = s.strip_prefix(kw) {
+                s = r.trim_start();
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    let trimmed = s
+        .trim_end_matches(|c: char| matches!(c, '?' | '[' | ']' | '*' | ' ' | '.'))
+        .trim();
+    let tail = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
+    if tail.is_empty()
+        || !is_ident(tail)
+        || matches!(
+            tail,
+            "void"
+                | "var"
+                | "int"
+                | "long"
+                | "short"
+                | "byte"
+                | "sbyte"
+                | "char"
+                | "boolean"
+                | "bool"
+                | "float"
+                | "double"
+                | "decimal"
+                | "uint"
+                | "ulong"
+                | "ushort"
+                | "nint"
+                | "nuint"
+                | "string"
+                | "object"
+                | "dynamic"
+        )
+    {
+        String::new()
+    } else {
+        tail.to_string()
+    }
+}
+
+fn clean_java_csharp_receiver(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if matches!(trimmed, "this" | "super" | "base") {
+        return trimmed.to_string();
+    }
+    // Preserve clean dotted identifier chains (`IOCase.SYSTEM`, `order.Customer`, `this.a.b`)
+    // without shortening `IOCase.SYSTEM` to `SYSTEM`.
+    let no_this = trimmed.strip_prefix("this.").unwrap_or(trimmed);
+    if !no_this.is_empty()
+        && no_this.contains('.')
+        && !no_this.contains('(')
+        && !no_this.contains('[')
+        && !no_this.contains(' ')
+        && no_this.split('.').all(|seg| !seg.is_empty() && is_ident(seg))
+    {
+        return no_this.to_string();
+    }
+    clean_receiver(trimmed)
+}
+
+fn extract_java_csharp_exported(node: Node, ctx: &ExtractCtx) -> bool {
+    if ctx.language == Language::Java {
+        let mut cur = node.walk();
+        for ch in node.named_children(&mut cur) {
+            if ctx.kind_of(ch) == "modifiers" {
+                let mut mcur = ch.walk();
+                let mut saw_private = false;
+                let mut saw_pub = false;
+                for mch in ch.children(&mut mcur) {
+                    if !mch.is_named() {
+                        match ctx.text(mch).trim() {
+                            "public" | "protected" => saw_pub = true,
+                            "private" => saw_private = true,
+                            _ => {}
+                        }
+                    }
+                }
+                if saw_pub {
+                    return true;
+                }
+                if saw_private {
+                    return false;
+                }
+                break;
+            }
+        }
+        return ctx.in_interface_depth > 0;
+    }
+    // C#
+    let mut cur = node.walk();
+    let mut saw_private = false;
+    let mut saw_pub = false;
+    for ch in node.named_children(&mut cur) {
+        if ctx.kind_of(ch) == "modifier" {
+            match ctx.text(ch).trim() {
+                "public" | "internal" | "protected" => saw_pub = true,
+                "private" => saw_private = true,
+                _ => {}
+            }
+        }
+    }
+    if saw_pub {
+        true
+    } else if saw_private {
+        false
+    } else {
+        ctx.in_interface_depth > 0
+    }
+}
+
+fn extract_java_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_ty = |raw: &str| {
+        let clean = clean_java_csharp_type_name(raw);
+        if !clean.is_empty() && !out.contains(&clean) {
+            out.push(clean);
+        }
+    };
+    let mut collect_types_in = |container: Node| {
+        let mut cur = container.walk();
+        for ch in container.named_children(&mut cur) {
+            let ck = ctx.kind_of(ch);
+            if ck == "type_list" {
+                let mut tcur = ch.walk();
+                for tch in ch.named_children(&mut tcur) {
+                    push_ty(ctx.text(tch));
+                }
+            } else if matches!(
+                ck,
+                "type_identifier" | "generic_type" | "scoped_type_identifier"
+            ) {
+                push_ty(ctx.text(ch));
+            }
+        }
+    };
+    if let Some(sc) = node.child_by_field_id(ctx.ids.f_superclass) {
+        collect_types_in(sc);
+    }
+    if let Some(ifaces) = node.child_by_field_id(ctx.ids.f_interfaces) {
+        collect_types_in(ifaces);
+    }
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        if matches!(
+            ctx.kind_of(ch),
+            "superclass" | "super_interfaces" | "extends_interfaces"
+        ) {
+            collect_types_in(ch);
+        }
+    }
+    out
+}
+
+fn extract_csharp_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        if ctx.kind_of(ch) == "base_list" {
+            let mut bcur = ch.walk();
+            for bch in ch.named_children(&mut bcur) {
+                let raw = ctx.text(bch).trim();
+                // Strip record primary-ctor args `Base(x, y)` before cleaning type name
+                let head = raw.split('(').next().unwrap_or(raw).trim();
+                let clean = clean_java_csharp_type_name(head);
+                if !clean.is_empty() && !out.contains(&clean) {
+                    out.push(clean);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn infer_java_csharp_rhs_type(node: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut cur = node;
+    if ctx.kind_of(cur) == "equals_value_clause" {
+        cur = cur.named_child(0)?;
+    }
+    match ctx.kind_of(cur) {
+        "object_creation_expression" => cur
+            .child_by_field_id(ctx.ids.f_type)
+            .map(|tn| clean_java_csharp_type_name(ctx.text(tn)))
+            .filter(|s| !s.is_empty()),
+        "method_invocation" => {
+            let obj = cur.child_by_field_id(ctx.ids.f_object)?;
+            let mn = cur
+                .child_by_field_id(ctx.ids.f_name)
+                .map(|n| ctx.text(n).trim())
+                .unwrap_or("");
+            let ty = clean_java_csharp_type_name(ctx.text(obj));
+            let is_factory = matches!(
+                mn,
+                "of" | "create" | "newInstance" | "getInstance" | "builder" | "parse" | "from" | "valueOf" | "open"
+            );
+            if is_factory
+                && ty
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false)
+            {
+                Some(ty)
+            } else {
+                None
+            }
+        }
+        "invocation_expression" => {
+            let fn_n = cur.child_by_field_id(ctx.ids.f_function)?;
+            if ctx.kind_of(fn_n) == "member_access_expression" {
+                let obj = fn_n.child_by_field_id(ctx.ids.f_expression)?;
+                let mn = fn_n
+                    .child_by_field_id(ctx.ids.f_name)
+                    .map(|n| ctx.text(n).trim())
+                    .unwrap_or("");
+                let ty = clean_java_csharp_type_name(ctx.text(obj));
+                let is_factory = matches!(
+                    mn,
+                    "Create" | "From" | "Parse" | "Open" | "New" | "Default" | "GetInstance" | "Build"
+                );
+                if is_factory
+                    && ty
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_uppercase())
+                        .unwrap_or(false)
+                {
+                    return Some(ty);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn emit_extra_java_csharp_symbols<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    ctx: &mut ExtractCtx<'a, 't>,
+) {
+    let exported = extract_java_csharp_exported(node, ctx);
+    let start_line = node.start_position().row + 1;
+    let end_line = node.end_position().row + 1;
+    match (ctx.language, kind) {
+        (Language::Java, "field_declaration" | "constant_declaration") => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if ctx.kind_of(ch) == "variable_declarator" {
+                    if let Some(vn) = ch.child_by_field_id(ctx.ids.f_name) {
+                        let name = ctx.text(vn).trim();
+                        if is_ident(name) {
+                            ctx.symbols.push(make_sym(
+                                name,
+                                SymbolKind::Field,
+                                start_line,
+                                end_line,
+                                exported,
+                                Vec::new(),
+                                node,
+                                ctx,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        (Language::Java, "record_declaration") => {
+            if let Some(params) = node.child_by_field_id(ctx.ids.f_parameters) {
+                let mut cur = params.walk();
+                for ch in params.named_children(&mut cur) {
+                    if ctx.kind_of(ch) == "formal_parameter" {
+                        if let Some(nn) = ch.child_by_field_id(ctx.ids.f_name) {
+                            let name = ctx.text(nn).trim();
+                            if is_ident(name) {
+                                let sl = ch.start_position().row + 1;
+                                let el = ch.end_position().row + 1;
+                                ctx.symbols.push(make_sym(
+                                    name,
+                                    SymbolKind::Field,
+                                    sl,
+                                    el,
+                                    true,
+                                    Vec::new(),
+                                    ch,
+                                    ctx,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::CSharp, "field_declaration" | "event_field_declaration") => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if ctx.kind_of(ch) == "variable_declaration" {
+                    let mut vcur = ch.walk();
+                    for vch in ch.named_children(&mut vcur) {
+                        if ctx.kind_of(vch) == "variable_declarator" {
+                            if let Some(vn) = vch.child_by_field_id(ctx.ids.f_name) {
+                                let name = ctx.text(vn).trim();
+                                if is_ident(name) {
+                                    ctx.symbols.push(make_sym(
+                                        name,
+                                        SymbolKind::Field,
+                                        start_line,
+                                        end_line,
+                                        exported,
+                                        Vec::new(),
+                                        node,
+                                        ctx,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::CSharp, "record_declaration") => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if ctx.kind_of(ch) == "parameter_list" {
+                    let mut pcur = ch.walk();
+                    for pch in ch.named_children(&mut pcur) {
+                        if ctx.kind_of(pch) == "parameter" {
+                            if let Some(nn) = pch.child_by_field_id(ctx.ids.f_name) {
+                                let name = ctx.text(nn).trim();
+                                if is_ident(name) {
+                                    let sl = pch.start_position().row + 1;
+                                    let el = pch.end_position().row + 1;
+                                    ctx.symbols.push(make_sym(
+                                        name,
+                                        SymbolKind::Property,
+                                        sl,
+                                        el,
+                                        true,
+                                        Vec::new(),
+                                        pch,
+                                        ctx,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -5384,7 +5903,7 @@ fn extract_go_rhs_hint(val: Node, ctx: &ExtractCtx) -> Option<String> {
 }
 
 fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
-    if ctx.scope_stack.is_empty() {
+    if ctx.scope_stack.is_empty() && kind != "record_declaration" {
         return;
     }
     let relevant = matches!(
@@ -5398,13 +5917,24 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                     | "required_parameter"
                     | "optional_parameter"
             )
+            | (
+                Language::Java,
+                "field_declaration" | "constant_declaration" | "enum_constant" | "record_declaration"
+            )
+            | (
+                Language::CSharp,
+                "field_declaration"
+                    | "property_declaration"
+                    | "record_declaration"
+                    | "method_declaration"
+            )
             | (Language::Python, "assignment")
     );
     if !relevant {
         return;
     }
     let owner = ctx.scope_stack.last().cloned().unwrap_or_default();
-    if owner.is_empty() {
+    if owner.is_empty() && kind != "record_declaration" {
         return;
     }
     match (ctx.language, kind) {
@@ -5568,6 +6098,162 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 let fname = ctx.text(lhs).trim();
                 if is_ident(fname) {
                     ctx.field_types.push((owner, fname.to_string(), fty));
+                }
+            }
+        }
+        // Java fields, constants, enum constants, and record components
+        (Language::Java, "field_declaration" | "constant_declaration") => {
+            if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
+                let fty = clean_java_csharp_type_name(ctx.text(ty_node));
+                if !fty.is_empty() {
+                    let mut cur = node.walk();
+                    for ch in node.named_children(&mut cur) {
+                        if ctx.kind_of(ch) == "variable_declarator" {
+                            if let Some(vn) = ch.child_by_field_id(ctx.ids.f_name) {
+                                let fname = ctx.text(vn).trim();
+                                if is_ident(fname) {
+                                    ctx.field_types.push((owner.clone(), fname.to_string(), fty.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::Java, "enum_constant") => {
+            if let Some(vn) = node.child_by_field_id(ctx.ids.f_name) {
+                let cname = ctx.text(vn).trim();
+                if is_ident(cname) {
+                    ctx.field_types.push((owner.clone(), cname.to_string(), owner));
+                }
+            }
+        }
+        (Language::Java, "record_declaration") => {
+            if let (Some(rn), Some(params)) = (
+                node.child_by_field_id(ctx.ids.f_name),
+                node.child_by_field_id(ctx.ids.f_parameters),
+            ) {
+                let rname = ctx.text(rn).trim().to_string();
+                let mut cur = params.walk();
+                for ch in params.named_children(&mut cur) {
+                    if ctx.kind_of(ch) == "formal_parameter" {
+                        if let (Some(tn), Some(nn)) = (
+                            ch.child_by_field_id(ctx.ids.f_type),
+                            ch.child_by_field_id(ctx.ids.f_name),
+                        ) {
+                            let fty = clean_java_csharp_type_name(ctx.text(tn));
+                            let fname = ctx.text(nn).trim();
+                            if !fty.is_empty() && is_ident(fname) {
+                                ctx.field_types.push((rname.clone(), fname.to_string(), fty));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // C# fields, properties, positional record properties, and extension methods
+        (Language::CSharp, "field_declaration") => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if ctx.kind_of(ch) == "variable_declaration" {
+                    if let Some(ty_node) = ch.child_by_field_id(ctx.ids.f_type) {
+                        let fty = clean_java_csharp_type_name(ctx.text(ty_node));
+                        if !fty.is_empty() {
+                            let mut vcur = ch.walk();
+                            for vch in ch.named_children(&mut vcur) {
+                                if ctx.kind_of(vch) == "variable_declarator" {
+                                    if let Some(vn) = vch.child_by_field_id(ctx.ids.f_name) {
+                                        let fname = ctx.text(vn).trim();
+                                        if is_ident(fname) {
+                                            ctx.field_types.push((
+                                                owner.clone(),
+                                                fname.to_string(),
+                                                fty.clone(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::CSharp, "property_declaration") => {
+            if let (Some(ty_node), Some(nn)) = (
+                node.child_by_field_id(ctx.ids.f_type),
+                node.child_by_field_id(ctx.ids.f_name),
+            ) {
+                let fty = clean_java_csharp_type_name(ctx.text(ty_node));
+                let fname = ctx.text(nn).trim();
+                if !fty.is_empty() && is_ident(fname) {
+                    ctx.field_types.push((owner, fname.to_string(), fty));
+                }
+            }
+        }
+        (Language::CSharp, "record_declaration") => {
+            if let Some(rn) = node.child_by_field_id(ctx.ids.f_name) {
+                let rname = ctx.text(rn).trim().to_string();
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ctx.kind_of(ch) == "parameter_list" {
+                        let mut pcur = ch.walk();
+                        for pch in ch.named_children(&mut pcur) {
+                            if ctx.kind_of(pch) == "parameter" {
+                                if let (Some(tn), Some(nn)) = (
+                                    pch.child_by_field_id(ctx.ids.f_type),
+                                    pch.child_by_field_id(ctx.ids.f_name),
+                                ) {
+                                    let fty = clean_java_csharp_type_name(ctx.text(tn));
+                                    let fname = ctx.text(nn).trim();
+                                    if !fty.is_empty() && is_ident(fname) {
+                                        ctx.field_types.push((
+                                            rname.clone(),
+                                            fname.to_string(),
+                                            fty,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::CSharp, "method_declaration") => {
+            // Q3.4: Record C# extension methods `static R Method(this TargetType x, ...)`
+            // under synthetic owner `@ext:<TargetType>` -> `(method_name, defining_static_class)`.
+            if let Some(mn) = node.child_by_field_id(ctx.ids.f_name) {
+                let mname = ctx.text(mn).trim();
+                if is_ident(mname) {
+                    let mut cur = node.walk();
+                    for ch in node.named_children(&mut cur) {
+                        if ctx.kind_of(ch) == "parameter_list" {
+                            let mut pcur = ch.walk();
+                            if let Some(first_param) = ch
+                                .named_children(&mut pcur)
+                                .find(|p| ctx.kind_of(*p) == "parameter")
+                            {
+                                let mut mcur = first_param.walk();
+                                let has_this = first_param
+                                    .named_children(&mut mcur)
+                                    .any(|mc| ctx.kind_of(mc) == "modifier" && ctx.text(mc).trim() == "this");
+                                if has_this {
+                                    if let Some(tn) = first_param.child_by_field_id(ctx.ids.f_type) {
+                                        let target_ty = clean_java_csharp_type_name(ctx.text(tn));
+                                        if !target_ty.is_empty() {
+                                            ctx.field_types.push((
+                                                format!("@ext:{}", target_ty),
+                                                mname.to_string(),
+                                                owner.clone(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -6695,7 +7381,19 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
-        // Rust / Python / Go / Java / C# typed parameters (`svc: AuthService`, `req: HttpRequest = None`)
+        (Language::CSharp, "parameter" | "catch_declaration") => {
+            if let (Some(tn), Some(nn)) = (
+                node.child_by_field_id(ctx.ids.f_type),
+                node.child_by_field_id(ctx.ids.f_name),
+            ) {
+                let ty = clean_java_csharp_type_name(ctx.text(tn));
+                let var = ctx.text(nn).trim();
+                if !ty.is_empty() && is_ident(var) {
+                    ctx.bind_local(var, ty);
+                }
+            }
+        }
+        // Rust / Python / Go typed parameters (`svc: AuthService`, `req: HttpRequest = None`)
         (_, "parameter" | "typed_parameter" | "typed_default_parameter") => {
             if ctx.active_fn_stack.is_empty() {
                 return;
@@ -6938,14 +7636,129 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
-        // C# / Java `AuthService svc = new AuthService();`
-        (Language::CSharp | Language::Java, "variable_declaration" | "local_variable_declaration") => {
-            let txt = ctx.text(node).trim();
-            let parts: Vec<&str> = txt.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let ty = clean_type_name(parts[0]);
-                let var = parts[1].trim_end_matches(|c| c == ';' || c == '=');
-                if ty != "var" && !ty.is_empty() && is_ident(var) {
+        // Java local variables, parameters, enhanced-for, and catch bindings (AST-based)
+        (Language::Java, "local_variable_declaration") => {
+            if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
+                let raw_ty = ctx.text(ty_node).trim();
+                let explicit_ty = clean_java_csharp_type_name(raw_ty);
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ctx.kind_of(ch) == "variable_declarator" {
+                        if let Some(vn) = ch.child_by_field_id(ctx.ids.f_name) {
+                            let var = ctx.text(vn).trim();
+                            if is_ident(var) {
+                                let eff = if !explicit_ty.is_empty() {
+                                    explicit_ty.clone()
+                                } else if raw_ty == "var" {
+                                    ch.child_by_field_id(ctx.ids.f_value)
+                                        .and_then(|v| infer_java_csharp_rhs_type(v, ctx))
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                if !eff.is_empty() {
+                                    ctx.bind_local(var, eff);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::Java, "formal_parameter" | "enhanced_for_statement") => {
+            if let (Some(tn), Some(nn)) = (
+                node.child_by_field_id(ctx.ids.f_type),
+                node.child_by_field_id(ctx.ids.f_name),
+            ) {
+                let ty = clean_java_csharp_type_name(ctx.text(tn));
+                let var = ctx.text(nn).trim();
+                if !ty.is_empty() && is_ident(var) {
+                    ctx.bind_local(var, ty);
+                }
+            }
+        }
+        (Language::Java, "spread_parameter") => {
+            let mut ty = String::new();
+            let mut var = String::new();
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                let ck = ctx.kind_of(ch);
+                if ck == "variable_declarator" {
+                    if let Some(nn) = ch.child_by_field_id(ctx.ids.f_name) {
+                        var = ctx.text(nn).trim().to_string();
+                    }
+                } else if ty.is_empty() && ck != "modifiers" {
+                    ty = clean_java_csharp_type_name(ctx.text(ch));
+                }
+            }
+            if !ty.is_empty() && is_ident(&var) {
+                ctx.bind_local(&var, ty);
+            }
+        }
+        (Language::Java, "catch_formal_parameter") => {
+            if let Some(nn) = node.child_by_field_id(ctx.ids.f_name) {
+                let var = ctx.text(nn).trim();
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ctx.kind_of(ch) == "catch_type" {
+                        if let Some(first_ty) = ch.named_child(0) {
+                            let ty = clean_java_csharp_type_name(ctx.text(first_ty));
+                            if !ty.is_empty() && is_ident(var) {
+                                ctx.bind_local(var, ty);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // C# local variables (`var x = new T(...)`), parameters, foreach, and catch bindings
+        (Language::CSharp, "variable_declaration") => {
+            if ctx
+                .parent_of(node)
+                .is_some_and(|p| matches!(ctx.kind_of(p), "field_declaration" | "event_field_declaration"))
+            {
+                return;
+            }
+            if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
+                let raw_ty = ctx.text(ty_node).trim();
+                let explicit_ty = clean_java_csharp_type_name(raw_ty);
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ctx.kind_of(ch) == "variable_declarator" {
+                        if let Some(vn) = ch.child_by_field_id(ctx.ids.f_name) {
+                            let var = ctx.text(vn).trim();
+                            if is_ident(var) {
+                                let eff = if !explicit_ty.is_empty() {
+                                    explicit_ty.clone()
+                                } else if raw_ty == "var" {
+                                    let mut vcur = ch.walk();
+                                    let inferred = ch
+                                        .named_children(&mut vcur)
+                                        .find(|c| ctx.kind_of(*c) != "identifier")
+                                        .and_then(|rhs| infer_java_csharp_rhs_type(rhs, ctx))
+                                        .unwrap_or_default();
+                                    inferred
+                                } else {
+                                    String::new()
+                                };
+                                if !eff.is_empty() {
+                                    ctx.bind_local(var, eff);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::CSharp, "foreach_statement") => {
+            if let (Some(tn), Some(ln)) = (
+                node.child_by_field_id(ctx.ids.f_type),
+                node.child_by_field_id(ctx.ids.f_left),
+            ) {
+                let ty = clean_java_csharp_type_name(ctx.text(tn));
+                let var = ctx.text(ln).trim();
+                if !ty.is_empty() && is_ident(var) {
                     ctx.bind_local(var, ty);
                 }
             }
@@ -7079,7 +7892,13 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
     ) {
         return None;
     }
-    let args = call_node.child_by_field_id(ctx.ids.f_arguments)?;
+    let args = call_node.child_by_field_id(ctx.ids.f_arguments).or_else(|| {
+        let mut cur = call_node.walk();
+        let found = call_node
+            .named_children(&mut cur)
+            .find(|ch| matches!(ctx.kind_of(*ch), "argument_list" | "arguments"));
+        found
+    })?;
     let mut cur = args.walk();
     let mut n = 0usize;
     for ch in args.named_children(&mut cur) {
@@ -7277,7 +8096,112 @@ fn extract_call<'a, 't>(
             }
             return;
         }
-        (Language::CSharp, "invocation_expression") => node.child_by_field_id(ctx.ids.f_function),
+        (Language::CSharp, "invocation_expression") => {
+            if let Some(fn_n) = node.child_by_field_id(ctx.ids.f_function) {
+                let fk = ctx.kind_of(fn_n);
+                let (recv, callee, call_line) = if fk == "member_access_expression" {
+                    let expr_n = fn_n.child_by_field_id(ctx.ids.f_expression);
+                    let name_n = fn_n.child_by_field_id(ctx.ids.f_name);
+                    let r = expr_n
+                        .map(|n| clean_java_csharp_receiver(ctx.text(n)))
+                        .filter(|s| !s.is_empty());
+                    let raw_c = name_n.map(|n| ctx.text(n).trim()).unwrap_or("");
+                    let c = strip_cpp_template_args(raw_c);
+                    let cl = name_n
+                        .map(|n| n.start_position().row + 1)
+                        .unwrap_or(fallback_line);
+                    (r, c, cl)
+                } else {
+                    let raw_c = ctx.text(fn_n).trim();
+                    let c = strip_cpp_template_args(raw_c);
+                    (None, c, fn_n.start_position().row + 1)
+                };
+                if !callee.is_empty()
+                    && is_ident(&callee)
+                    && !is_noise_call_with_recv(ctx.language, &callee, recv.as_deref())
+                {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: recv,
+                        callee_name: callee,
+                        line: call_line,
+                        arg_count,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::CSharp, "object_creation_expression") => {
+            if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
+                let ty = clean_java_csharp_type_name(ctx.text(ty_node));
+                if !ty.is_empty() {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@new".to_string()),
+                        callee_name: ty,
+                        line: ty_node.start_position().row + 1,
+                        arg_count,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::CSharp, "implicit_object_creation_expression") => {
+            // Target-typed `T x = new(...);` -> recover target type from enclosing declaration/property
+            let mut target_ty = String::new();
+            let mut cur = ctx.parent_of(node);
+            for _ in 0..4 {
+                let Some(p) = cur else { break };
+                let pk = ctx.kind_of(p);
+                if matches!(pk, "variable_declaration" | "property_declaration") {
+                    if let Some(tn) = p.child_by_field_id(ctx.ids.f_type) {
+                        target_ty = clean_java_csharp_type_name(ctx.text(tn));
+                    }
+                    break;
+                }
+                cur = ctx.parent_of(p);
+            }
+            if !target_ty.is_empty() {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: Some("@new".to_string()),
+                    callee_name: target_ty,
+                    line: fallback_line,
+                    arg_count,
+                });
+            }
+            return;
+        }
+        (Language::CSharp, "constructor_initializer") => {
+            let txt = ctx.text(node).trim();
+            let head = txt
+                .trim_start_matches(':')
+                .trim()
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if head == "base" {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: Some("@super_ctor".to_string()),
+                    callee_name: "@ctor".to_string(),
+                    line: fallback_line,
+                    arg_count,
+                });
+            } else if head == "this" {
+                if let Some(cls_name) = ctx.scope_stack.last() {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@new".to_string()),
+                        callee_name: cls_name.clone(),
+                        line: fallback_line,
+                        arg_count,
+                    });
+                }
+            }
+            return;
+        }
         (Language::Java, "method_invocation") => {
             let name_node = node.child_by_field_id(ctx.ids.f_name);
             let name = name_node.map(|n| ctx.text(n));
@@ -7286,7 +8210,7 @@ fn extract_call<'a, 't>(
                 .unwrap_or(fallback_line);
             let obj = node
                 .child_by_field_id(ctx.ids.f_object)
-                .map(|n| clean_receiver(ctx.text(n)))
+                .map(|n| clean_java_csharp_receiver(ctx.text(n)))
                 .filter(|s| !s.is_empty());
             if let Some(callee) = name {
                 if !is_noise_call_with_recv(ctx.language, callee, obj.as_deref()) {
@@ -7296,6 +8220,75 @@ fn extract_call<'a, 't>(
                         callee_name: callee.to_string(),
                         line: call_line,
                         arg_count,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::Java, "object_creation_expression") => {
+            if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
+                let ty = clean_java_csharp_type_name(ctx.text(ty_node));
+                if !ty.is_empty() {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@new".to_string()),
+                        callee_name: ty,
+                        line: ty_node.start_position().row + 1,
+                        arg_count,
+                    });
+                }
+            }
+            return;
+        }
+        (Language::Java, "explicit_constructor_invocation") => {
+            if let Some(cn) = node.child_by_field_id(ctx.ids.f_constructor) {
+                let kw = ctx.text(cn).trim();
+                if kw == "super" {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@super_ctor".to_string()),
+                        callee_name: "@ctor".to_string(),
+                        line: cn.start_position().row + 1,
+                        arg_count,
+                    });
+                } else if kw == "this" {
+                    if let Some(cls_name) = ctx.scope_stack.last() {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: Some("@new".to_string()),
+                            callee_name: cls_name.clone(),
+                            line: cn.start_position().row + 1,
+                            arg_count,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        (Language::Java, "method_reference") => {
+            let raw = ctx.text(node).trim();
+            if let Some((lhs_raw, rhs_raw)) = raw.rsplit_once("::") {
+                let rhs = rhs_raw.trim();
+                let lhs = lhs_raw.trim();
+                if rhs == "new" {
+                    let ty = clean_java_csharp_type_name(lhs);
+                    if !ty.is_empty() {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: Some("@new".to_string()),
+                            callee_name: ty,
+                            line: fallback_line,
+                            arg_count: None,
+                        });
+                    }
+                } else if is_ident(rhs) {
+                    let recv = clean_java_csharp_receiver(lhs);
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: (!recv.is_empty()).then_some(recv),
+                        callee_name: rhs.to_string(),
+                        line: fallback_line,
+                        arg_count: None,
                     });
                 }
             }
@@ -9059,6 +10052,8 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         in_ambient_depth: 0,
         in_ts_type_depth: 0,
         ts_decorated_class_depth: 0,
+        in_anon_class_depth: 0,
+        in_interface_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),
         calls: Vec::new(),

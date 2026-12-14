@@ -1258,7 +1258,10 @@ impl CodeGraph {
                         score *= 0.42;
                     }
                 }
-                if matches!(s.kind, SymbolKind::Constant) && !asks_consts_or_errors && fts_val < 0.65 {
+                if (matches!(s.kind, SymbolKind::Constant) || s.kind.is_non_callable_member())
+                    && !asks_consts_or_errors
+                    && fts_val < 0.65
+                {
                     score *= 0.65;
                 }
                 // Dampen generic base error/exception classes and tiny generic utility helpers/constructors
@@ -6098,7 +6101,9 @@ impl CodeGraph {
             }
             // Skip constants by default unless `--kind const` is explicitly requested (constants
             // are read by value rather than invoked, avoiding ALL_CAPS constant noise).
-            if kind_filter.is_none() && s.kind == SymbolKind::Constant {
+            if kind_filter.is_none()
+                && (s.kind == SymbolKind::Constant || s.kind.is_non_callable_member())
+            {
                 continue;
             }
             if let Some(kf) = kind_filter {

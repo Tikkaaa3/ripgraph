@@ -489,6 +489,9 @@ pub fn rerank_query_candidates(
                     c.symbol.kind,
                     crate::model::SymbolKind::Constant
                         | crate::model::SymbolKind::Heading
+                        | crate::model::SymbolKind::Field
+                        | crate::model::SymbolKind::Property
+                        | crate::model::SymbolKind::Variable
                 )
         })
         .count();
@@ -505,6 +508,9 @@ pub fn rerank_query_candidates(
                 c.symbol.kind,
                 crate::model::SymbolKind::Constant
                     | crate::model::SymbolKind::Heading
+                    | crate::model::SymbolKind::Field
+                    | crate::model::SymbolKind::Property
+                    | crate::model::SymbolKind::Variable
             )
         {
             continue;
