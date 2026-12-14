@@ -312,6 +312,14 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::C | Language::Cpp,
             "declaration" | "parameter_declaration",
         ) => true,
+        (
+            Language::Php,
+            "simple_parameter" | "property_promotion_parameter" | "assignment_expression",
+        ) => true,
+        (
+            Language::Ruby,
+            "assignment" | "method_parameters" | "block_parameters" | "lambda_parameters" | "rescue",
+        ) => true,
         _ => false,
     };
     if is_local_bind {
@@ -341,6 +349,10 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                     | "record_declaration"
                     | "method_declaration"
             )
+            | (
+                Language::Php,
+                "property_declaration" | "property_promotion_parameter"
+            )
             | (Language::Python, "assignment")
     );
     if is_field_type {
@@ -360,10 +372,15 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 | Language::Cpp,
             "call_expression"
         ) | (Language::Cpp, "new_expression")
-            | (Language::Python | Language::Ruby, "call")
+            | (Language::Python, "call")
+            | (Language::Ruby, "call" | "identifier")
             | (
                 Language::Php,
-                "function_call_expression" | "member_call_expression" | "scoped_call_expression"
+                "function_call_expression"
+                    | "member_call_expression"
+                    | "nullsafe_member_call_expression"
+                    | "scoped_call_expression"
+                    | "object_creation_expression"
             )
             | (
                 Language::CSharp,
@@ -571,7 +588,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         ) => true,
         (
             Language::Ruby,
-            "class" | "module" | "method" | "singleton_method",
+            "class" | "module" | "method" | "singleton_method" | "call" | "assignment",
         ) => true,
         (
             Language::Php,
@@ -580,7 +597,11 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "trait_declaration"
             | "enum_declaration"
             | "function_definition"
-            | "method_declaration",
+            | "method_declaration"
+            | "property_declaration"
+            | "property_promotion_parameter"
+            | "const_declaration"
+            | "enum_case",
         ) => true,
         _ => false,
     };

@@ -2407,6 +2407,96 @@ fn resolve_module_to_file(
             }
             None
         }
+        Language::Php => {
+            let norm = raw.trim().trim_start_matches('\\').replace('\\', "/");
+            if norm.is_empty() {
+                return None;
+            }
+            if let Some(id) = try_match_file(&norm, path_to_id) {
+                return Some(id);
+            }
+            let tail = norm.rsplit('/').next().unwrap_or(&norm);
+            let suffix = format!("/{norm}");
+            if let Some(ids) = stem_to_ids.get(tail) {
+                let mut best: Option<(usize, usize, i64)> = None;
+                for &id in ids {
+                    if id == src_file.id {
+                        continue;
+                    }
+                    let Some(df) = file_by_id.get(&id) else {
+                        continue;
+                    };
+                    if df.language != Language::Php {
+                        continue;
+                    }
+                    let stem_path = df.path.rsplit_once('.').map(|(p, _)| p).unwrap_or(&df.path);
+                    let suffix_match = stem_path == norm || stem_path.ends_with(&suffix);
+                    if suffix_match || ids.len() == 1 {
+                        let depth = crate::graph::shared_dir_prefix_depth(&src_file.path, &df.path);
+                        let key = (usize::from(suffix_match), depth, id);
+                        if best.map_or(true, |b| key.0 > b.0 || (key.0 == b.0 && key.1 > b.1)) {
+                            best = Some(key);
+                        }
+                    }
+                }
+                if let Some((_, _, id)) = best {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        Language::Ruby => {
+            let norm = raw.trim().trim_start_matches("./").replace('\\', "/");
+            if norm.is_empty() {
+                return None;
+            }
+            let rel = if src_dir.is_empty() {
+                norm.clone()
+            } else {
+                normalize_rel_path(&format!("{}/{}", src_dir, norm))
+            };
+            if let Some(id) = try_match_file(&rel, path_to_id) {
+                return Some(id);
+            }
+            if let Some(id) = try_match_file(&norm, path_to_id) {
+                return Some(id);
+            }
+            let lib_path = format!("lib/{}", norm);
+            if let Some(id) = try_match_file(&lib_path, path_to_id) {
+                return Some(id);
+            }
+            let tail = norm.rsplit('/').next().unwrap_or(&norm);
+            let tail_stem = tail.strip_suffix(".rb").unwrap_or(tail);
+            let suffix = format!("/{}", norm.strip_suffix(".rb").unwrap_or(&norm));
+            if let Some(ids) = stem_to_ids.get(tail_stem) {
+                let mut best: Option<(usize, usize, i64)> = None;
+                for &id in ids {
+                    if id == src_file.id {
+                        continue;
+                    }
+                    let Some(df) = file_by_id.get(&id) else {
+                        continue;
+                    };
+                    if df.language != Language::Ruby {
+                        continue;
+                    }
+                    let stem_path = df.path.rsplit_once('.').map(|(p, _)| p).unwrap_or(&df.path);
+                    if stem_path == norm.strip_suffix(".rb").unwrap_or(&norm)
+                        || stem_path.ends_with(&suffix)
+                    {
+                        let depth = crate::graph::shared_dir_prefix_depth(&src_file.path, &df.path);
+                        let key = (depth, usize::MAX - df.path.len(), id);
+                        if best.map_or(true, |b| key.0 > b.0 || (key.0 == b.0 && key.1 > b.1)) {
+                            best = Some(key);
+                        }
+                    }
+                }
+                if let Some((_, _, id)) = best {
+                    return Some(id);
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -3111,7 +3201,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 | SymbolKind::Interface
                                 | SymbolKind::Trait
                                 | SymbolKind::Enum
-                        ) {
+                        ) || (s.kind == SymbolKind::Module
+                            && s.name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_uppercase()))
+                        {
                             known_class_names.insert(s.name.as_str());
                         }
                         if s.is_test_nested() {
@@ -4379,7 +4474,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 | SymbolKind::Interface
                 | SymbolKind::Trait
                 | SymbolKind::Enum
-        )
+        ) || (s.kind == SymbolKind::Module
+            && file_by_id
+                .get(&s.file_id)
+                .is_some_and(|f| f.language == Language::Ruby))
     };
     let mut methods_by_class_id: HashMap<(i64, &str), Vec<&ResolverSymbol>> = HashMap::new();
     for s in &symbols {
@@ -5185,8 +5283,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             let Some(base_cls) = sym_by_id.get(&base_id) else {
                                 continue;
                             };
+                            let ctor_key = if src_file.language == Language::Php {
+                                "__construct"
+                            } else {
+                                base_cls.name.as_str()
+                            };
                             if let Some(ctors) =
-                                methods_by_class_id.get(&(base_id, base_cls.name.as_str()))
+                                methods_by_class_id.get(&(base_id, ctor_key))
                             {
                                 for dst in ctors {
                                     if arg_count.map_or(true, |k| dst.matches_arity(k))
@@ -6319,11 +6422,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .next()
                 .unwrap_or(recv);
 
-            // 2a: `self.method()`, `this.method()`, `cls.method()`, `super().method()`, or C# `base.method()`
+            // 2a: `self.method()`, `this.method()`, `cls.method()`, `super().method()`, C# `base.method()`,
+            // PHP `parent::method()` / `static::method()`
             let is_super_recv = recv_raw == "super"
                 || recv_raw.starts_with("super(")
-                || (src_file.language == Language::CSharp && recv_raw == "base");
-            if recv_raw == "self" || recv_raw == "this" || recv_raw == "Self" || recv_raw == "cls" {
+                || (src_file.language == Language::CSharp && recv_raw == "base")
+                || (src_file.language == Language::Php && recv_raw == "parent");
+            if recv_raw == "self"
+                || recv_raw == "this"
+                || recv_raw == "Self"
+                || recv_raw == "cls"
+                || (src_file.language == Language::Php && recv_raw == "static")
+            {
                 is_self_recv_call = true;
                 let enclosing_owner = owner_caller
                     .rsplit_once("::")
@@ -6370,11 +6480,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                     }
                     if resolved.is_empty() {
-                        // Split-file `impl MyType` blocks ONLY in languages that support split impl/partial classes
-                        // (Rust, Go, C#, C++); Python/TS/Java classes cannot split methods across unrelated files!
+                        // Split-file `impl MyType` / reopened class blocks in languages that support them
+                        // (Rust, Go, C#, C++, Ruby); Python/TS/Java classes cannot split methods across unrelated files!
                         if matches!(
                             src_file.language,
-                            Language::Rust | Language::Go | Language::CSharp | Language::Cpp
+                            Language::Rust
+                                | Language::Go
+                                | Language::CSharp
+                                | Language::Cpp
+                                | Language::Ruby
                         ) {
                             if let Some(list) = syms_by_type_method
                                 .get(&(owner_short, callee_name.as_str()))
@@ -7097,7 +7211,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
 
                 let java_csharp_chain_type: Option<String> = if matches!(
                     src_file.language,
-                    Language::Java | Language::CSharp
+                    Language::Java | Language::CSharp | Language::Php
                 ) && recv_raw.contains('.')
                 {
                     let mut segs = recv_raw.split('.');
@@ -7324,12 +7438,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 }
                             }
                         }
-                        // Allow split-file `impl Type` / Go package / C++ header+source / C# partial methods
-                        // when the class is defined in another file of the same crate/package/repo.
+                        // Allow split-file `impl Type` / Go package / C++ header+source / C# partial / Ruby reopened methods
                         if resolved.is_empty()
                             && matches!(
                                 src_file.language,
-                                Language::Rust | Language::Go | Language::CSharp | Language::Cpp
+                                Language::Rust
+                                    | Language::Go
+                                    | Language::CSharp
+                                    | Language::Cpp
+                                    | Language::Ruby
                             )
                         {
                             if let Some(list) =
@@ -7355,7 +7472,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                                     && parent_dir(sp) == parent_dir(cls_path))
                                                 || (matches!(
                                                     src_file.language,
-                                                    Language::Cpp | Language::CSharp
+                                                    Language::Cpp | Language::CSharp | Language::Ruby
                                                 ) && file_by_id
                                                     .get(&s.file_id)
                                                     .is_some_and(|f| {
@@ -8157,6 +8274,73 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
                 if resolved.is_empty() {
                     continue;
+                }
+            }
+
+            // 1a-ruby: Ruby receiver-less calls inside a class/module method resolve on `self`
+            // in order: (1) own class's methods in same file, (2) reopened class across Ruby files,
+            // (3) superclass & include/extend/prepend mixins, (4) existing fallback.
+            if resolved.is_empty() && src_file.language == Language::Ruby {
+                if let Some((owner, _)) = owner_caller
+                    .rsplit_once("::")
+                    .or_else(|| owner_caller.rsplit_once('.'))
+                {
+                    let owner_short = owner
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(owner)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(owner);
+                    let candidate_qname = format!("{}::{}", owner, callee_name);
+                    if let Some(dst) = sym_by_file_qname.get(&(*file_id, candidate_qname.as_str())) {
+                        if Some(dst.id) == src_sym_id {
+                            resolved.push((*dst, 0.95, "recursive"));
+                        } else {
+                            resolved.push((*dst, 0.96, "self_method"));
+                        }
+                    }
+                    if resolved.is_empty() {
+                        if let Some(list) = syms_by_type_method
+                            .get(&(owner_short, callee_name.as_str()))
+                        {
+                            let reopened: Vec<&ResolverSymbol> = list
+                                .iter()
+                                .copied()
+                                .filter(|s| {
+                                    Some(s.id) != src_sym_id
+                                        && file_by_id
+                                            .get(&s.file_id)
+                                            .is_some_and(|f| f.language == Language::Ruby)
+                                })
+                                .collect();
+                            if !reopened.is_empty() && reopened.len() <= 3 {
+                                for dst in reopened {
+                                    resolved.push((dst, 0.95, "split_impl_self_method"));
+                                }
+                            }
+                        }
+                    }
+                    if resolved.is_empty() {
+                        if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
+                            for dst in resolve_method_in_base_ids(cls.id, callee_name) {
+                                resolved.push((dst, 0.94, "inherited_self_method"));
+                            }
+                        } else {
+                            for dst in resolve_in_ancestors(
+                                owner,
+                                callee_name,
+                                *file_id,
+                                file_imports,
+                                &supertypes_by_class,
+                                &class_bases,
+                                &syms_by_type_method,
+                                &file_by_id,
+                            ) {
+                                resolved.push((dst, 0.94, "inherited_self_method"));
+                            }
+                        }
+                    }
                 }
             }
 

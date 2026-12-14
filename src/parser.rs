@@ -2661,6 +2661,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         )
     {
         emit_extra_java_csharp_symbols(node, kind, ctx);
+    } else if (ctx.language == Language::Php
+        && matches!(kind, "property_declaration" | "const_declaration"))
+        || (ctx.language == Language::Ruby && matches!(kind, "call" | "assignment"))
+    {
+        emit_extra_php_ruby_symbols(node, kind, ctx);
     } else if ctx.language == Language::Rust && kind == "impl_item" {
         if let Some(ty) = ctx.field(node, ctx.ids.f_type) {
             let ty_name = clean_type_name(ctx.text(ty));
@@ -3890,13 +3895,7 @@ fn extract_symbol<'a, 't>(
         Language::Ruby => match kind {
             "class" => {
                 let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
-                let mut supers = Vec::new();
-                if let Some(sc) = node.child_by_field_id(ctx.ids.f_superclass) {
-                    let s = ctx.text(sc).trim().trim_start_matches('<').trim();
-                    if !s.is_empty() {
-                        supers.push(s.to_string());
-                    }
-                }
+                let supers = extract_ruby_supertypes(node, ctx);
                 Some((
                     make_sym(name, SymbolKind::Class, start_line, end_line, true, supers, node, ctx),
                     true,
@@ -3905,8 +3904,9 @@ fn extract_symbol<'a, 't>(
             }
             "module" => {
                 let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                let supers = extract_ruby_supertypes(node, ctx);
                 Some((
-                    make_sym(name, SymbolKind::Module, start_line, end_line, true, Vec::new(), node, ctx),
+                    make_sym(name, SymbolKind::Module, start_line, end_line, true, supers, node, ctx),
                     true,
                     false,
                 ))
@@ -3929,32 +3929,36 @@ fn extract_symbol<'a, 't>(
         Language::Php => match kind {
             "class_declaration" => {
                 let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                let supers = extract_php_supertypes(node, ctx);
                 Some((
-                    make_sym(name, SymbolKind::Class, start_line, end_line, true, Vec::new(), node, ctx),
+                    make_sym(name, SymbolKind::Class, start_line, end_line, true, supers, node, ctx),
                     true,
                     false,
                 ))
             }
             "interface_declaration" => {
                 let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                let supers = extract_php_supertypes(node, ctx);
                 Some((
-                    make_sym(name, SymbolKind::Interface, start_line, end_line, true, Vec::new(), node, ctx),
+                    make_sym(name, SymbolKind::Interface, start_line, end_line, true, supers, node, ctx),
                     true,
                     false,
                 ))
             }
             "trait_declaration" => {
                 let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                let supers = extract_php_supertypes(node, ctx);
                 Some((
-                    make_sym(name, SymbolKind::Trait, start_line, end_line, true, Vec::new(), node, ctx),
+                    make_sym(name, SymbolKind::Trait, start_line, end_line, true, supers, node, ctx),
                     true,
                     false,
                 ))
             }
             "enum_declaration" => {
                 let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                let supers = extract_php_supertypes(node, ctx);
                 Some((
-                    make_sym(name, SymbolKind::Enum, start_line, end_line, true, Vec::new(), node, ctx),
+                    make_sym(name, SymbolKind::Enum, start_line, end_line, true, supers, node, ctx),
                     true,
                     false,
                 ))
@@ -3977,6 +3981,28 @@ fn extract_symbol<'a, 't>(
                     true,
                 ))
             }
+            "property_promotion_parameter" => {
+                let raw = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                let name = raw.trim_start_matches('$');
+                if !is_ident(name) {
+                    return None;
+                }
+                let txt = ctx.text(node).trim_start();
+                let exported = !txt.starts_with("private") && !txt.starts_with("protected");
+                Some((
+                    make_sym(name, SymbolKind::Field, start_line, end_line, exported, Vec::new(), node, ctx),
+                    false,
+                    false,
+                ))
+            }
+            "enum_case" => {
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                Some((
+                    make_sym(name, SymbolKind::Field, start_line, end_line, true, Vec::new(), node, ctx),
+                    false,
+                    false,
+                ))
+            }
             _ => None,
         },
         Language::PowerShell
@@ -3984,6 +4010,618 @@ fn extract_symbol<'a, 't>(
         | Language::Sql
         | Language::Markdown
         | Language::Unknown => None,
+    }
+}
+
+fn clean_php_type_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('?').trim();
+    // Handle union/intersection types (`Logger|null`, `?Logger`, `A&B`): pick first non-primitive class type
+    for part in trimmed.split(['|', '&']) {
+        let p = part.trim().trim_start_matches('?').trim_start_matches('\\').trim();
+        let leaf = p.rsplit('\\').next().unwrap_or(p).trim();
+        if leaf.is_empty() || !is_ident(leaf) {
+            continue;
+        }
+        if matches!(
+            leaf.to_ascii_lowercase().as_str(),
+            "null"
+                | "void"
+                | "bool"
+                | "boolean"
+                | "int"
+                | "integer"
+                | "float"
+                | "double"
+                | "string"
+                | "array"
+                | "object"
+                | "mixed"
+                | "callable"
+                | "iterable"
+                | "never"
+                | "false"
+                | "true"
+                | "self"
+                | "static"
+                | "parent"
+        ) {
+            continue;
+        }
+        return leaf.to_string();
+    }
+    String::new()
+}
+
+fn extract_php_var_doc_type(doc: &str) -> Option<String> {
+    let idx = doc.find("@var")?;
+    let rest = doc[idx + 4..].trim_start();
+    let tok = rest.split_whitespace().next()?;
+    let clean = clean_php_type_name(tok.trim_end_matches("[]"));
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn clean_php_receiver(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if matches!(trimmed, "$this" | "this") {
+        return "this".to_string();
+    }
+    if matches!(trimmed, "parent" | "static" | "self") {
+        return trimmed.to_string();
+    }
+    // Preserve `$this->prop` -> `prop` and `$obj->prop` / `$this->a->b` -> `a.b`
+    let norm = trimmed.replace("?->", "->");
+    if !norm.contains('(') && !norm.contains('[') && !norm.contains(' ') {
+        if norm.contains("->") {
+            let parts: Vec<&str> = norm
+                .split("->")
+                .map(|p| p.trim().trim_start_matches('$'))
+                .filter(|p| !p.is_empty())
+                .collect();
+            let start = if parts.first() == Some(&"this") { 1 } else { 0 };
+            let tail = &parts[start..];
+            if !tail.is_empty() && tail.iter().all(|s| is_ident(s)) {
+                return tail.join(".");
+            }
+        }
+        let no_sigil = norm.trim_start_matches('$').trim_start_matches('\\');
+        let leaf = no_sigil.rsplit('\\').next().unwrap_or(no_sigil).trim();
+        if is_ident(leaf) {
+            return leaf.to_string();
+        }
+    }
+    clean_receiver(trimmed.trim_start_matches('$'))
+}
+
+fn extract_php_new_type(node: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        let ck = ctx.kind_of(ch);
+        if matches!(ck, "name" | "qualified_name" | "relative_name") {
+            let txt = ctx.text(ch).trim();
+            if matches!(txt, "self" | "static") {
+                return ctx.scope_stack.last().cloned();
+            }
+            if txt == "parent" {
+                return Some("@super_ctor".to_string());
+            }
+            let clean = clean_php_type_name(txt);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn extract_php_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_ty = |raw: &str| {
+        let clean = clean_php_type_name(raw);
+        if !clean.is_empty() && !out.contains(&clean) {
+            out.push(clean);
+        }
+    };
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        let ck = ctx.kind_of(ch);
+        if matches!(ck, "base_clause" | "class_interface_clause") {
+            let mut ccur = ch.walk();
+            for tch in ch.named_children(&mut ccur) {
+                push_ty(ctx.text(tch));
+            }
+        }
+    }
+    if let Some(body) = node.child_by_field_id(ctx.ids.f_body) {
+        let mut bcur = body.walk();
+        for bch in body.named_children(&mut bcur) {
+            if ctx.kind_of(bch) == "use_declaration" {
+                let mut ucur = bch.walk();
+                for uch in bch.named_children(&mut ucur) {
+                    if matches!(ctx.kind_of(uch), "name" | "qualified_name" | "relative_name") {
+                        push_ty(ctx.text(uch));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn clean_ruby_const_name(raw: &str) -> String {
+    let t = raw.trim().trim_start_matches("::").trim();
+    let leaf = t.rsplit("::").next().unwrap_or(t).trim();
+    if is_ident(leaf) {
+        leaf.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn clean_ruby_receiver(raw: &str) -> String {
+    let t = raw.trim();
+    if matches!(t, "self" | "super") {
+        return t.to_string();
+    }
+    if !t.contains('(') && !t.contains('[') && !t.contains(' ') && t.contains("::") {
+        let leaf = clean_ruby_const_name(t);
+        if !leaf.is_empty() {
+            return leaf;
+        }
+    }
+    clean_receiver(t)
+}
+
+fn extract_ruby_new_type(node: Node, ctx: &ExtractCtx) -> Option<String> {
+    if ctx.kind_of(node) != "call" {
+        return None;
+    }
+    let m = node.child_by_field_id(ctx.ids.f_method).map(|n| ctx.text(n).trim())?;
+    if m != "new" {
+        return None;
+    }
+    let recv = node.child_by_field_id(ctx.ids.f_receiver)?;
+    let ty = clean_ruby_const_name(ctx.text(recv));
+    if !ty.is_empty()
+        && ty
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_uppercase())
+            .unwrap_or(false)
+    {
+        Some(ty)
+    } else {
+        None
+    }
+}
+
+fn extract_ruby_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_ty = |raw: &str| {
+        let clean = clean_ruby_const_name(raw);
+        if !clean.is_empty() && !out.contains(&clean) {
+            out.push(clean);
+        }
+    };
+    if let Some(sc) = node.child_by_field_id(ctx.ids.f_superclass) {
+        let s = ctx.text(sc).trim().trim_start_matches('<').trim();
+        push_ty(s);
+    }
+    // Scan direct children of class/module body for `include M`, `extend M`, `prepend M`
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        let ck = ctx.kind_of(ch);
+        if ck == "body_statement" {
+            let mut bcur = ch.walk();
+            for bch in ch.named_children(&mut bcur) {
+                if ctx.kind_of(bch) == "call" && bch.child_by_field_id(ctx.ids.f_receiver).is_none()
+                {
+                    let mn = bch
+                        .child_by_field_id(ctx.ids.f_method)
+                        .map(|n| ctx.text(n).trim())
+                        .unwrap_or("");
+                    if matches!(mn, "include" | "extend" | "prepend") {
+                        if let Some(args) = bch.child_by_field_id(ctx.ids.f_arguments) {
+                            let mut acur = args.walk();
+                            for ach in args.named_children(&mut acur) {
+                                if matches!(ctx.kind_of(ach), "constant" | "scope_resolution") {
+                                    push_ty(ctx.text(ach));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn bind_ruby_params(node: Node, ctx: &mut ExtractCtx) {
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        match ctx.kind_of(ch) {
+            "identifier" => {
+                let v = ctx.text(ch).trim();
+                if is_ident(v) {
+                    ctx.bind_local(v, "@local".to_string());
+                }
+            }
+            "optional_parameter"
+            | "keyword_parameter"
+            | "splat_parameter"
+            | "hash_splat_parameter"
+            | "block_parameter" => {
+                if let Some(nn) = ch
+                    .child_by_field_id(ctx.ids.f_name)
+                    .or_else(|| ch.named_child(0))
+                {
+                    let v = ctx.text(nn).trim().trim_start_matches(['*', '&']);
+                    if is_ident(v) {
+                        ctx.bind_local(v, "@local".to_string());
+                    }
+                }
+            }
+            "destructured_parameter" => bind_ruby_params(ch, ctx),
+            _ => {}
+        }
+    }
+}
+
+fn is_ruby_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "self"
+            | "super"
+            | "nil"
+            | "true"
+            | "false"
+            | "return"
+            | "yield"
+            | "next"
+            | "break"
+            | "redo"
+            | "retry"
+            | "begin"
+            | "end"
+            | "if"
+            | "unless"
+            | "else"
+            | "elsif"
+            | "case"
+            | "when"
+            | "while"
+            | "until"
+            | "for"
+            | "in"
+            | "do"
+            | "then"
+            | "and"
+            | "or"
+            | "not"
+            | "def"
+            | "class"
+            | "module"
+            | "rescue"
+            | "ensure"
+            | "defined?"
+            | "raise"
+            | "fail"
+            | "puts"
+            | "print"
+            | "p"
+            | "pp"
+            | "warn"
+            | "require"
+            | "require_relative"
+            | "__FILE__"
+            | "__LINE__"
+            | "__dir__"
+            | "__method__"
+            | "__callee__"
+    )
+}
+
+fn is_rspec_dsl(s: &str) -> bool {
+    matches!(
+        s,
+        "describe"
+            | "RSpec"
+            | "context"
+            | "it"
+            | "specify"
+            | "example"
+            | "let"
+            | "let!"
+            | "subject"
+            | "subject!"
+            | "before"
+            | "after"
+            | "around"
+            | "shared_examples"
+            | "shared_examples_for"
+            | "shared_context"
+            | "it_behaves_like"
+            | "include_examples"
+            | "include_context"
+            | "expect"
+            | "allow"
+            | "double"
+            | "instance_double"
+            | "class_double"
+            | "object_double"
+            | "spy"
+            | "receive"
+            | "eq"
+            | "eql"
+            | "be"
+            | "be_truthy"
+            | "be_falsey"
+            | "be_nil"
+            | "be_a"
+            | "be_an"
+            | "be_empty"
+            | "be_present"
+            | "raise_error"
+            | "change"
+            | "match"
+            | "match_array"
+            | "contain_exactly"
+            | "have_received"
+            | "pending"
+            | "skip"
+            | "xit"
+            | "xcontext"
+            | "xdescribe"
+            | "fit"
+            | "fcontext"
+            | "fdescribe"
+            | "feature"
+            | "scenario"
+            | "given"
+            | "background"
+            | "assert"
+            | "assert_equal"
+            | "assert_nil"
+            | "assert_raises"
+            | "refute"
+    )
+}
+
+fn extract_ruby_symbol_arg_name(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let stripped = if let Some(s) = t.strip_prefix(':') {
+        s.trim_matches(|c| c == '"' || c == '\'')
+    } else if (t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')) {
+        &t[1..t.len().saturating_sub(1)]
+    } else {
+        return None;
+    };
+    let clean = stripped.trim();
+    if !clean.is_empty() && !clean.starts_with('@') {
+        Some(clean.to_string())
+    } else {
+        None
+    }
+}
+
+fn emit_extra_php_ruby_symbols<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    ctx: &mut ExtractCtx<'a, 't>,
+) {
+    let start_line = node.start_position().row + 1;
+    let end_line = node.end_position().row + 1;
+    match (ctx.language, kind) {
+        (Language::Php, "property_declaration") => {
+            let txt = ctx.text(node).trim_start();
+            let exported = !txt.starts_with("private") && !txt.starts_with("protected");
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if ctx.kind_of(ch) == "property_element" {
+                    if let Some(nn) = ch.child_by_field_id(ctx.ids.f_name) {
+                        let name = ctx.text(nn).trim().trim_start_matches('$');
+                        if is_ident(name) {
+                            ctx.symbols.push(make_sym(
+                                name,
+                                SymbolKind::Field,
+                                start_line,
+                                end_line,
+                                exported,
+                                Vec::new(),
+                                node,
+                                ctx,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        (Language::Php, "const_declaration") => {
+            let txt = ctx.text(node).trim_start();
+            let exported = !txt.starts_with("private") && !txt.starts_with("protected");
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                if ctx.kind_of(ch) == "const_element" {
+                    if let Some(nn) = ch.named_child(0) {
+                        let name = ctx.text(nn).trim();
+                        if is_ident(name) {
+                            ctx.symbols.push(make_sym(
+                                name,
+                                SymbolKind::Field,
+                                start_line,
+                                end_line,
+                                exported,
+                                Vec::new(),
+                                node,
+                                ctx,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        (Language::Ruby, "call") => {
+            if !ctx.active_fn_stack.is_empty() || ctx.scope_stack.is_empty() {
+                return;
+            }
+            if node.child_by_field_id(ctx.ids.f_receiver).is_some() {
+                return;
+            }
+            let mn = node
+                .child_by_field_id(ctx.ids.f_method)
+                .map(|n| ctx.text(n).trim())
+                .unwrap_or("");
+            let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) else {
+                return;
+            };
+            match mn {
+                "attr_reader" | "attr_writer" | "attr_accessor" => {
+                    let mut cur = args.walk();
+                    for ch in args.named_children(&mut cur) {
+                        if let Some(aname) = extract_ruby_symbol_arg_name(ctx.text(ch)) {
+                            if matches!(mn, "attr_reader" | "attr_accessor") {
+                                ctx.symbols.push(make_sym(
+                                    &aname,
+                                    SymbolKind::Property,
+                                    start_line,
+                                    end_line,
+                                    true,
+                                    Vec::new(),
+                                    node,
+                                    ctx,
+                                ));
+                            }
+                            if matches!(mn, "attr_writer" | "attr_accessor") {
+                                let wname = format!("{}=", aname);
+                                ctx.symbols.push(make_sym(
+                                    &wname,
+                                    SymbolKind::Property,
+                                    start_line,
+                                    end_line,
+                                    true,
+                                    Vec::new(),
+                                    node,
+                                    ctx,
+                                ));
+                            }
+                        }
+                    }
+                }
+                "def_delegator" => {
+                    // `def_delegator :@target, :orig_method, :alias_name`
+                    let mut cur = args.walk();
+                    let arg_nodes: Vec<Node> = args.named_children(&mut cur).collect();
+                    let target_node = arg_nodes.get(2).or_else(|| arg_nodes.get(1));
+                    if let Some(tn) = target_node {
+                        if let Some(dname) = extract_ruby_symbol_arg_name(ctx.text(*tn)) {
+                            ctx.symbols.push(make_sym(
+                                &dname,
+                                SymbolKind::Property,
+                                start_line,
+                                end_line,
+                                true,
+                                Vec::new(),
+                                node,
+                                ctx,
+                            ));
+                        }
+                    }
+                }
+                "def_delegators" => {
+                    // `def_delegators :@target, :m1, :m2`
+                    let mut cur = args.walk();
+                    for ch in args.named_children(&mut cur).skip(1) {
+                        if let Some(dname) = extract_ruby_symbol_arg_name(ctx.text(ch)) {
+                            ctx.symbols.push(make_sym(
+                                &dname,
+                                SymbolKind::Property,
+                                start_line,
+                                end_line,
+                                true,
+                                Vec::new(),
+                                node,
+                                ctx,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (Language::Ruby, "assignment") => {
+            if !ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) else {
+                return;
+            };
+            if ctx.kind_of(lhs) != "constant" {
+                return;
+            }
+            let cname = ctx.text(lhs).trim();
+            if !is_ident(cname) {
+                return;
+            }
+            let rhs = node.child_by_field_id(ctx.ids.f_right);
+            // `Point = Struct.new(:x, :y)` or `Point = Data.define(:x, :y)` -> Class + Property members
+            if let Some(r) = rhs {
+                if ctx.kind_of(r) == "call" {
+                    let rrecv = r
+                        .child_by_field_id(ctx.ids.f_receiver)
+                        .map(|n| ctx.text(n).trim())
+                        .unwrap_or("");
+                    let rmeth = r
+                        .child_by_field_id(ctx.ids.f_method)
+                        .map(|n| ctx.text(n).trim())
+                        .unwrap_or("");
+                    if (rrecv == "Struct" && rmeth == "new")
+                        || (rrecv == "Data" && rmeth == "define")
+                    {
+                        ctx.symbols.push(make_sym(
+                            cname,
+                            SymbolKind::Class,
+                            start_line,
+                            end_line,
+                            true,
+                            Vec::new(),
+                            node,
+                            ctx,
+                        ));
+                        if let Some(args) = r.child_by_field_id(ctx.ids.f_arguments) {
+                            ctx.scope_stack.push(cname.to_string());
+                            let mut cur = args.walk();
+                            for ch in args.named_children(&mut cur) {
+                                if let Some(fname) = extract_ruby_symbol_arg_name(ctx.text(ch)) {
+                                    ctx.symbols.push(make_sym(
+                                        &fname,
+                                        SymbolKind::Property,
+                                        start_line,
+                                        end_line,
+                                        true,
+                                        Vec::new(),
+                                        node,
+                                        ctx,
+                                    ));
+                                }
+                            }
+                            ctx.scope_stack.pop();
+                        }
+                        return;
+                    }
+                }
+            }
+            ctx.symbols.push(make_sym(
+                cname,
+                SymbolKind::Field,
+                start_line,
+                end_line,
+                true,
+                Vec::new(),
+                node,
+                ctx,
+            ));
+        }
+        _ => {}
     }
 }
 
@@ -5928,6 +6566,10 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                     | "record_declaration"
                     | "method_declaration"
             )
+            | (
+                Language::Php,
+                "property_declaration" | "property_promotion_parameter"
+            )
             | (Language::Python, "assignment")
     );
     if !relevant {
@@ -6254,6 +6896,44 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                             break;
                         }
                     }
+                }
+            }
+        }
+        // PHP typed / @var properties and constructor-promoted properties
+        (Language::Php, "property_declaration") => {
+            let mut fty = node
+                .child_by_field_id(ctx.ids.f_type)
+                .map(|tn| clean_php_type_name(ctx.text(tn)))
+                .unwrap_or_default();
+            if fty.is_empty() {
+                let doc = ctx.doc_above(node.start_position().row + 1);
+                if let Some(vt) = extract_php_var_doc_type(&doc) {
+                    fty = vt;
+                }
+            }
+            if !fty.is_empty() {
+                let mut cur = node.walk();
+                for ch in node.named_children(&mut cur) {
+                    if ctx.kind_of(ch) == "property_element" {
+                        if let Some(nn) = ch.child_by_field_id(ctx.ids.f_name) {
+                            let fname = ctx.text(nn).trim().trim_start_matches('$');
+                            if is_ident(fname) {
+                                ctx.field_types.push((owner.clone(), fname.to_string(), fty.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::Php, "property_promotion_parameter") => {
+            if let (Some(tn), Some(nn)) = (
+                node.child_by_field_id(ctx.ids.f_type),
+                node.child_by_field_id(ctx.ids.f_name),
+            ) {
+                let fty = clean_php_type_name(ctx.text(tn));
+                let fname = ctx.text(nn).trim().trim_start_matches('$');
+                if !fty.is_empty() && is_ident(fname) {
+                    ctx.field_types.push((owner, fname.to_string(), fty));
                 }
             }
         }
@@ -7763,6 +8443,95 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
+        // PHP typed parameters, promoted properties, and `$x = new Foo(...)` local assignments
+        (Language::Php, "simple_parameter" | "property_promotion_parameter") => {
+            if let (Some(tn), Some(nn)) = (
+                node.child_by_field_id(ctx.ids.f_type),
+                node.child_by_field_id(ctx.ids.f_name),
+            ) {
+                let ty = clean_php_type_name(ctx.text(tn));
+                let var = ctx.text(nn).trim().trim_start_matches('$');
+                if !ty.is_empty() && is_ident(var) {
+                    ctx.bind_local(var, ty);
+                }
+            }
+        }
+        (Language::Php, "assignment_expression") => {
+            if let (Some(lhs), Some(rhs)) = (
+                node.child_by_field_id(ctx.ids.f_left),
+                node.child_by_field_id(ctx.ids.f_right),
+            ) {
+                if ctx.kind_of(lhs) == "variable_name"
+                    && ctx.kind_of(rhs) == "object_creation_expression"
+                {
+                    let var = ctx.text(lhs).trim().trim_start_matches('$');
+                    if let Some(ty) = extract_php_new_type(rhs, ctx) {
+                        if is_ident(var) {
+                            ctx.bind_local(var, ty);
+                        }
+                    }
+                }
+            }
+        }
+        // Ruby local assignments, method/block/lambda parameters, and `rescue => e`
+        (Language::Ruby, "assignment") => {
+            if let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) {
+                let rhs = node.child_by_field_id(ctx.ids.f_right);
+                let rhs_ty = rhs.and_then(|r| extract_ruby_new_type(r, ctx));
+                let lk = ctx.kind_of(lhs);
+                if lk == "identifier" {
+                    let var = ctx.text(lhs).trim();
+                    if is_ident(var) {
+                        if let Some(ty) = rhs_ty {
+                            ctx.bind_local(var, ty);
+                        } else if !ctx.active_fn_stack.is_empty() {
+                            ctx.bind_local(var, "@local".to_string());
+                        }
+                    }
+                } else if lk == "left_assignment_list" && !ctx.active_fn_stack.is_empty() {
+                    let mut cur = lhs.walk();
+                    for ch in lhs.named_children(&mut cur) {
+                        if ctx.kind_of(ch) == "identifier" {
+                            let var = ctx.text(ch).trim();
+                            if is_ident(var) {
+                                ctx.bind_local(var, "@local".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Language::Ruby, "method_parameters" | "block_parameters" | "lambda_parameters") => {
+            if ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            bind_ruby_params(node, ctx);
+        }
+        (Language::Ruby, "rescue") => {
+            if ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            let mut exc_ty: Option<String> = None;
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                let ck = ctx.kind_of(ch);
+                if ck == "exceptions" {
+                    if let Some(first) = ch.named_child(0) {
+                        let t = clean_ruby_const_name(ctx.text(first));
+                        if !t.is_empty() {
+                            exc_ty = Some(t);
+                        }
+                    }
+                } else if ck == "exception_variable" {
+                    if let Some(id_n) = ch.named_child(0) {
+                        let var = ctx.text(id_n).trim();
+                        if is_ident(var) {
+                            ctx.bind_local(var, exc_ty.clone().unwrap_or_else(|| "@local".to_string()));
+                        }
+                    }
+                }
+            }
+        }
         // C / C++ local variables & parameters: `Type v;`, `Type v(...)`, `auto v = Type(...)`,
         // `auto v = new Type(...)`, `const Type& param`
         (Language::C | Language::Cpp, "declaration" | "parameter_declaration") => {
@@ -8050,27 +8819,167 @@ fn extract_call<'a, 't>(
                 .unwrap_or(fallback_line);
             let obj = node
                 .child_by_field_id(ctx.ids.f_receiver)
-                .map(|n| clean_receiver(ctx.text(n)))
+                .map(|n| clean_ruby_receiver(ctx.text(n)))
                 .filter(|s| !s.is_empty());
             if let Some(callee) = name {
                 if !callee.is_empty()
-                    && callee != "require"
-                    && callee != "require_relative"
-                    && !is_noise_call_with_recv(ctx.language, callee, obj.as_deref())
+                    && !matches!(
+                        callee,
+                        "require"
+                            | "require_relative"
+                            | "include"
+                            | "extend"
+                            | "prepend"
+                            | "attr_reader"
+                            | "attr_writer"
+                            | "attr_accessor"
+                            | "def_delegator"
+                            | "def_delegators"
+                            | "private"
+                            | "protected"
+                            | "public"
+                            | "module_function"
+                    )
                 {
+                    if ctx.file_is_test && obj.is_none() && is_rspec_dsl(callee) {
+                        return;
+                    }
+                    // Q4: `ClassName.new(...)` -> `@new` constructor call
+                    if callee == "new" {
+                        if let Some(ref recv) = obj {
+                            let cls_ty = clean_ruby_const_name(recv);
+                            if !cls_ty.is_empty()
+                                && cls_ty
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.is_ascii_uppercase())
+                                    .unwrap_or(false)
+                            {
+                                ctx.calls.push(ParsedCall {
+                                    caller_qualified_name: ctx.current_caller(),
+                                    receiver: Some("@new".to_string()),
+                                    callee_name: cls_ty,
+                                    line: call_line,
+                                    arg_count: None,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    if !is_noise_call_with_recv(ctx.language, callee, obj.as_deref()) {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: obj,
+                            callee_name: callee.to_string(),
+                            line: call_line,
+                            arg_count: None,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        (Language::Ruby, "identifier") => {
+            if ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            let ident = ctx.text(node).trim();
+            if ident.is_empty()
+                || is_ruby_keyword(ident)
+                || (ctx.file_is_test && is_rspec_dsl(ident))
+            {
+                return;
+            }
+            if let Some(parent) = ctx.parent_of(node) {
+                let pk = ctx.kind_of(parent);
+                if matches!(
+                    pk,
+                    "method"
+                        | "singleton_method"
+                        | "method_parameters"
+                        | "block_parameters"
+                        | "lambda_parameters"
+                        | "optional_parameter"
+                        | "keyword_parameter"
+                        | "splat_parameter"
+                        | "hash_splat_parameter"
+                        | "block_parameter"
+                        | "destructured_parameter"
+                        | "hash_key_symbol"
+                        | "simple_symbol"
+                        | "exception_variable"
+                        | "alias"
+                        | "undef"
+                        | "class"
+                        | "module"
+                        | "scope_resolution"
+                        | "left_assignment_list"
+                ) {
+                    return;
+                }
+                if pk == "call"
+                    && (parent
+                        .child_by_field_id(ctx.ids.f_method)
+                        .is_some_and(|m| m.id() == node.id())
+                        || parent
+                            .child_by_field_id(ctx.ids.f_receiver)
+                            .is_some_and(|r| r.id() == node.id()))
+                {
+                    return;
+                }
+                if matches!(pk, "assignment" | "operator_assignment")
+                    && parent
+                        .child_by_field_id(ctx.ids.f_left)
+                        .is_some_and(|l| l.id() == node.id())
+                {
+                    return;
+                }
+                if pk == "pair"
+                    && parent
+                        .child_by_field_id(ctx.ids.f_key)
+                        .is_some_and(|k| k.id() == node.id())
+                {
+                    return;
+                }
+            }
+            if ctx.lookup_local_type(ident).is_none() {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: None,
+                    callee_name: ident.to_string(),
+                    line: fallback_line,
+                    arg_count: None,
+                });
+            }
+            return;
+        }
+        (Language::Php, "function_call_expression") => node.child_by_field_id(ctx.ids.f_function),
+        (Language::Php, "object_creation_expression") => {
+            if let Some(ty) = extract_php_new_type(node, ctx) {
+                if ty == "@super_ctor" {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
-                        receiver: obj,
-                        callee_name: callee.to_string(),
-                        line: call_line,
+                        receiver: Some("@super_ctor".to_string()),
+                        callee_name: "__construct".to_string(),
+                        line: fallback_line,
+                        arg_count: None,
+                    });
+                } else {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@new".to_string()),
+                        callee_name: ty,
+                        line: fallback_line,
                         arg_count: None,
                     });
                 }
             }
             return;
         }
-        (Language::Php, "function_call_expression") => node.child_by_field_id(ctx.ids.f_function),
-        (Language::Php, "member_call_expression" | "scoped_call_expression") => {
+        (
+            Language::Php,
+            "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression",
+        ) => {
             let name_node = node.child_by_field_id(ctx.ids.f_name);
             let name = name_node.map(|n| ctx.text(n).trim());
             let call_line = name_node
@@ -8079,7 +8988,7 @@ fn extract_call<'a, 't>(
             let obj = node
                 .child_by_field_id(ctx.ids.f_object)
                 .or_else(|| node.child_by_field_id(ctx.ids.f_scope))
-                .map(|n| clean_receiver(ctx.text(n).trim_start_matches('$')))
+                .map(|n| clean_php_receiver(ctx.text(n)))
                 .filter(|s| !s.is_empty());
             if let Some(callee) = name {
                 if !callee.is_empty()
