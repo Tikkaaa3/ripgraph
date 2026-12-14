@@ -1906,42 +1906,6 @@ fn load_python_source_roots(repo_root: &Path, cfg_scan: &ConfigScan) -> Vec<Stri
     roots
 }
 
-/// Narrow an ambiguous same-name symbol candidate list to the definition(s) sharing the
-/// strictly longest leading directory prefix with `src_path` (when at least 1 directory
-/// segment matches). Resolves monorepo duplicates (e.g. `guava/...` vs `android/guava/...`,
-/// `packages/core/...` vs `packages/testing/...`) deterministically by locality instead of
-/// alphabetical path order.
-fn narrow_by_shared_dir_prefix<'a>(
-    src_path: &str,
-    cands: Vec<&'a ResolverSymbol>,
-    file_by_id: &HashMap<i64, &FileRecord>,
-) -> Vec<&'a ResolverSymbol> {
-    if cands.len() <= 1 {
-        return cands;
-    }
-    let mut max_d = 0usize;
-    for s in &cands {
-        if let Some(f) = file_by_id.get(&s.file_id) {
-            let d = crate::graph::shared_dir_prefix_depth(src_path, &f.path);
-            if d > max_d {
-                max_d = d;
-            }
-        }
-    }
-    if max_d == 0 {
-        return cands;
-    }
-    cands
-        .into_iter()
-        .filter(|s| {
-            file_by_id
-                .get(&s.file_id)
-                .map(|f| crate::graph::shared_dir_prefix_depth(src_path, &f.path) == max_d)
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
 fn resolve_module_to_file(
     src_file: &FileRecord,
     raw_module: &str,
@@ -4458,17 +4422,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .collect();
                 if !preferred.is_empty() {
                     (preferred, 0.90)
+                } else if compat_targets.len() <= 2 {
+                    (compat_targets, 0.72)
                 } else {
-                    let narrowed = if let Some(sf) = src_file_opt {
-                        narrow_by_shared_dir_prefix(&sf.path, compat_targets, &file_by_id)
-                    } else {
-                        compat_targets
-                    };
-                    if narrowed.len() <= 2 {
-                        (narrowed, 0.72)
-                    } else {
-                        (Vec::new(), 0.72)
-                    }
+                    (Vec::new(), 0.72)
                 }
             } else {
                 (Vec::new(), 0.72)
@@ -6989,7 +6946,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if let Some(list) =
                             syms_by_type_method.get(&(clean_type.as_str(), callee_name.as_str()))
                         {
-                            // Prefer methods in imported files or same file
+                            // Prefer methods in imported files, same file, or (for Java) same package dir
+                            let src_dir_java = (src_file.language == Language::Java)
+                                .then(|| parent_dir(&src_file.path));
                             let scoped: Vec<&&ResolverSymbol> = list
                                 .iter()
                                 .filter(|s| {
@@ -6997,6 +6956,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                         || file_imports
                                             .map(|imps| imps.contains(&s.file_id))
                                             .unwrap_or(false)
+                                        || src_dir_java.is_some_and(|sd| {
+                                            file_by_id
+                                                .get(&s.file_id)
+                                                .map(|f| {
+                                                    f.language == Language::Java
+                                                        && parent_dir(&f.path) == sd
+                                                })
+                                                .unwrap_or(false)
+                                        })
                                 })
                                 .collect();
                             if !scoped.is_empty() {
@@ -7034,34 +7002,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     .copied()
                                     .filter(|s| s.exported)
                                     .collect();
-                                let chosen_vec: Vec<&ResolverSymbol> =
+                                let chosen: &[&&ResolverSymbol] =
                                     if !exported_prod.is_empty() && exported_prod.len() <= 3 {
-                                        narrow_by_shared_dir_prefix(
-                                            &src_file.path,
-                                            exported_prod.iter().map(|s| **s).collect(),
-                                            &file_by_id,
-                                        )
+                                        &exported_prod
                                     } else if !prod_list.is_empty() {
-                                        narrow_by_shared_dir_prefix(
-                                            &src_file.path,
-                                            prod_list.iter().map(|s| **s).collect(),
-                                            &file_by_id,
-                                        )
+                                        &prod_list
                                     } else {
-                                        Vec::new()
+                                        &[]
                                     };
-                                if !chosen_vec.is_empty() && chosen_vec.len() <= 3 {
-                                    for dst in chosen_vec {
-                                        resolved.push((dst, 0.88, "typed_recv_global"));
+                                if !chosen.is_empty() && chosen.len() <= 3 {
+                                    for dst in chosen {
+                                        resolved.push((**dst, 0.88, "typed_recv_global"));
                                     }
                                 } else if list.len() <= 3 && src_file.language != Language::Rust {
-                                    let narrowed = narrow_by_shared_dir_prefix(
-                                        &src_file.path,
-                                        list.clone(),
-                                        &file_by_id,
-                                    );
-                                    for dst in narrowed {
-                                        resolved.push((dst, 0.88, "typed_recv_global"));
+                                    for dst in list {
+                                        resolved.push((*dst, 0.88, "typed_recv_global"));
                                     }
                                 }
                             }
@@ -8189,8 +8144,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 } else {
                     code_hits
                 };
-                let effective_hits =
-                    narrow_by_shared_dir_prefix(&src_file.path, effective_hits, &file_by_id);
                 let nested_comp = if receiver.is_none()
                     && matches!(
                         src_file.language,
@@ -9354,30 +9307,22 @@ fn resolve_in_ancestors<'a>(
             if !scoped.is_empty() {
                 return scoped;
             }
-            let src_path = file_by_id
-                .get(&src_file_id)
-                .map(|f| f.path.as_str())
-                .unwrap_or("");
-            let prod: Vec<&'a ResolverSymbol> = narrow_by_shared_dir_prefix(
-                src_path,
-                list.iter()
-                    .copied()
-                    .filter(|s| {
-                        !s.is_test
-                            && !file_by_id
-                                .get(&s.file_id)
-                                .map(|f| f.is_test)
-                                .unwrap_or(false)
-                    })
-                    .collect(),
-                file_by_id,
-            );
+            let prod: Vec<&'a ResolverSymbol> = list
+                .iter()
+                .copied()
+                .filter(|s| {
+                    !s.is_test
+                        && !file_by_id
+                            .get(&s.file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false)
+                })
+                .collect();
             if !prod.is_empty() && prod.len() <= 3 {
                 return prod;
             }
-            let narrowed_all = narrow_by_shared_dir_prefix(src_path, list.clone(), file_by_id);
-            if !narrowed_all.is_empty() && narrowed_all.len() <= 3 {
-                return narrowed_all;
+            if list.len() <= 3 {
+                return list.clone();
             }
         }
         if depth < 6 {

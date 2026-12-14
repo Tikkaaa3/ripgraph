@@ -4016,13 +4016,17 @@ impl CodeGraph {
         if from_cands.is_empty() {
             bail!("No source symbol matched '{}'", from_query);
         }
-        let to_cands: Vec<Symbol> = self
+        let mut to_cands: Vec<Symbol> = self
             .find_target_symbols(to_query)
             .into_iter()
             .take(32)
             .collect();
         if to_cands.is_empty() {
             bail!("No destination symbol matched '{}'", to_query);
+        }
+        if from_cands.len() == 1 && to_cands.len() > 1 {
+            let from_p = from_cands[0].file_path.clone();
+            to_cands.sort_by_key(|s| std::cmp::Reverse(shared_dir_prefix_depth(&s.file_path, &from_p)));
         }
 
         let limit = max_hops.clamp(1, 10);
