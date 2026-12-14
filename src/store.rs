@@ -1504,7 +1504,7 @@ impl GraphStore {
                 key TEXT PRIMARY KEY,
                 graph_gen INTEGER NOT NULL,
                 payload BLOB NOT NULL
-            ) WITHOUT ROWID;
+            );
 
             CREATE TABLE IF NOT EXISTS edge_kind_counts (
                 kind INTEGER PRIMARY KEY,
@@ -2985,16 +2985,25 @@ impl GraphStore {
         Ok((syms, headings, fn_returns))
     }
 
-    /// Load `doc` prose only for Markdown `heading` rows (typically tens of rows per repo) so
-    /// S2 `resolver_inputs` blobs do not duplicate raw Markdown text on disk.
-    pub(crate) fn load_heading_docs(&self) -> Result<crate::model::FastMap<i64, String>> {
+    /// Load `doc` prose only for Markdown `heading` rows in the given file IDs using
+    /// `idx_symbols_file` (typically tens of Markdown files per repo) so S2 `resolver_inputs`
+    /// blobs do not duplicate raw Markdown text on disk and `resolver_load` never full-scans `symbols`.
+    pub(crate) fn load_heading_docs_for_files(
+        &self,
+        fids: &[i64],
+    ) -> Result<crate::model::FastMap<i64, String>> {
+        let mut out = crate::model::FastMap::default();
+        if fids.is_empty() {
+            return Ok(out);
+        }
         let mut stmt = self
             .conn
-            .prepare("SELECT id, doc FROM symbols WHERE kind = 'heading' AND doc != ''")?;
-        let mut rows = stmt.query([])?;
-        let mut out = crate::model::FastMap::default();
-        while let Some(r) = rows.next()? {
-            out.insert(r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
+            .prepare("SELECT id, doc FROM symbols WHERE file_id = ?1 AND kind = 'heading' AND doc != ''")?;
+        for &fid in fids {
+            let mut rows = stmt.query(params![fid])?;
+            while let Some(r) = rows.next()? {
+                out.insert(r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
+            }
         }
         Ok(out)
     }
@@ -6562,7 +6571,7 @@ impl GraphStore {
                 _ => 3,
             }
         };
-        let mut hop1_ranked: Vec<(u8, i64, String, usize, i64)> = Vec::new();
+        let mut hop1_ranked: Vec<(u8, i64, String, usize, String, i64)> = Vec::new();
         let mut hop1_dedup: HashSet<(i64, i64, usize)> = HashSet::new();
         for e in &all_edges {
             if e.dst_symbol_id == Some(target.id)
@@ -6599,8 +6608,18 @@ impl GraphStore {
                         continue;
                     }
                     let fpath = src_file.map(|f| f.path.clone()).unwrap_or_default();
+                    let qname = src_sym
+                        .map(|s| s.qualified_name.clone())
+                        .unwrap_or_default();
                     let neg_w = -((e.weight * 1_000_000.0) as i64);
-                    hop1_ranked.push((edge_kind_priority(e.kind), neg_w, fpath, line, src_sid));
+                    hop1_ranked.push((
+                        edge_kind_priority(e.kind),
+                        neg_w,
+                        fpath,
+                        line,
+                        qname,
+                        src_sid,
+                    ));
                 }
             }
         }
@@ -6609,9 +6628,10 @@ impl GraphStore {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
         });
         let mut frontier: Vec<i64> = Vec::with_capacity(24);
-        for (_, _, _, _, src_sid) in hop1_ranked.into_iter().take(24) {
+        for (_, _, _, _, _, src_sid) in hop1_ranked.into_iter().take(24) {
             if visited_up.insert(src_sid) {
                 frontier.push(src_sid);
             }
@@ -6650,36 +6670,64 @@ impl GraphStore {
                     sym_map.insert(s.id, s);
                 }
             }
-            // Rank next-hop candidates by (-weight, file_path, line) and cap generously above
+            // Rank next-hop candidates by (-weight, file_path, line, qname) and cap generously above
             // `compute_impact`'s own limits (`take(16)` for Hop 3, `truncate(16)` for Deeper).
-            let mut next_ranked: Vec<(i64, String, usize, i64)> = Vec::new();
+            // Pick the best edge per `src_sid` independent of SQLite edge-id order.
+            let mut best_by_sid: crate::model::FastMap<i64, (i64, String, usize, String)> =
+                crate::model::FastMap::default();
             for e in &hop_edges {
                 if let Some(src_sid) = e.src_symbol_id {
-                    if visited_up.insert(src_sid) {
-                        let is_t = sym_map.get(&src_sid).map(|s| s.is_test).unwrap_or(false)
-                            || file_map.get(&e.src_file_id).map(|f| f.is_test).unwrap_or(false);
-                        if !is_t {
-                            let fpath = file_map
-                                .get(&e.src_file_id)
-                                .map(|f| f.path.clone())
-                                .unwrap_or_default();
-                            let line = e.line.unwrap_or(1);
-                            let neg_w = -((e.weight * 1_000_000.0) as i64);
-                            next_ranked.push((neg_w, fpath, line, src_sid));
+                    if visited_up.contains(&src_sid) {
+                        continue;
+                    }
+                    let src_sym = sym_map.get(&src_sid);
+                    let is_t = src_sym.map(|s| s.is_test).unwrap_or(false)
+                        || file_map.get(&e.src_file_id).map(|f| f.is_test).unwrap_or(false);
+                    if is_t {
+                        continue;
+                    }
+                    let fpath = file_map
+                        .get(&e.src_file_id)
+                        .map(|f| f.path.clone())
+                        .unwrap_or_default();
+                    let qname = src_sym
+                        .map(|s| s.qualified_name.clone())
+                        .unwrap_or_default();
+                    let line = e.line.unwrap_or(1);
+                    let neg_w = -((e.weight * 1_000_000.0) as i64);
+                    let key = (neg_w, fpath, line, qname);
+                    match best_by_sid.entry(src_sid) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(key);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            if key < *o.get() {
+                                o.insert(key);
+                            }
                         }
                     }
                 }
             }
+            let mut next_ranked: Vec<(i64, String, usize, String, i64)> = best_by_sid
+                .into_iter()
+                .map(|(sid, (neg_w, fpath, line, qname))| (neg_w, fpath, line, qname, sid))
+                .collect();
+            next_ranked.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
             let next_cap = if hop == eff_depth { 32 } else { 48 };
             if next_ranked.len() > next_cap {
-                next_ranked.sort_by(|a, b| {
-                    a.0.cmp(&b.0)
-                        .then_with(|| a.1.cmp(&b.1))
-                        .then_with(|| a.2.cmp(&b.2))
-                });
                 next_ranked.truncate(next_cap);
             }
-            let next_sids: Vec<i64> = next_ranked.into_iter().map(|(_, _, _, sid)| sid).collect();
+            let mut next_sids: Vec<i64> = Vec::with_capacity(next_ranked.len());
+            for (_, _, _, _, sid) in next_ranked {
+                if visited_up.insert(sid) {
+                    next_sids.push(sid);
+                }
+            }
             push_unique_edges(&mut all_edges, &mut seen_edges, hop_edges);
             frontier = next_sids;
         }

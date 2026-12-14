@@ -22,34 +22,44 @@ fn run_bin(root: &Path, args: &[&str]) -> String {
 }
 
 type DbSnapshot = (
-    Vec<(i64, String)>,
-    Vec<(i64, i64, String)>,
-    Vec<(i64, i64, i64, Option<i64>, Option<i64>, i64, Option<i64>)>,
+    Vec<String>,
+    Vec<(String, String, usize)>,
+    Vec<(String, String, Option<String>, Option<String>, i64, Option<i64>, String)>,
 );
 
-fn snapshot_ids(root: &Path) -> DbSnapshot {
+fn snapshot_graph(root: &Path) -> DbSnapshot {
     let conn = Connection::open(root.join(".ripgraph/index.db")).unwrap();
-    let files: Vec<(i64, String)> = {
-        let mut s = conn.prepare("SELECT id, path FROM files ORDER BY id").unwrap();
-        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    let files: Vec<String> = {
+        let mut s = conn.prepare("SELECT path FROM files ORDER BY path").unwrap();
+        s.query_map([], |r| r.get(0))
             .unwrap()
             .map(|r| r.unwrap())
             .collect()
     };
-    let symbols: Vec<(i64, i64, String)> = {
-        let mut s = conn
-            .prepare("SELECT id, file_id, qualified_name FROM symbols ORDER BY id")
-            .unwrap();
-        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect()
-    };
-    let edges: Vec<(i64, i64, i64, Option<i64>, Option<i64>, i64, Option<i64>)> = {
+    let symbols: Vec<(String, String, usize)> = {
         let mut s = conn
             .prepare(
-                "SELECT id, src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, line
-                 FROM edges ORDER BY id",
+                "SELECT f.path, s.qualified_name, s.start_line
+                 FROM symbols s JOIN files f ON f.id = s.file_id
+                 ORDER BY f.path, s.start_line, s.qualified_name",
+            )
+            .unwrap();
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as usize)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let edges: Vec<(String, String, Option<String>, Option<String>, i64, Option<i64>, String)> = {
+        let mut s = conn
+            .prepare(
+                "SELECT sf.path, df.path, ss.qualified_name, ds.qualified_name, e.kind, e.line, ed.text
+                 FROM edges e
+                 JOIN files sf ON sf.id = e.src_file_id
+                 JOIN files df ON df.id = e.dst_file_id
+                 LEFT JOIN symbols ss ON ss.id = e.src_symbol_id
+                 LEFT JOIN symbols ds ON ds.id = e.dst_symbol_id
+                 JOIN edge_details ed ON ed.id = e.detail_id
+                 ORDER BY sf.path, df.path, ss.qualified_name, ds.qualified_name, e.kind, e.line, ed.text",
             )
             .unwrap();
         s.query_map([], |r| {
@@ -113,8 +123,28 @@ fn build_deep_fanin_fixture(root: &Path) {
     }
 }
 
+fn strip_symbol_ids(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            if map.contains_key("qualified_name") && map.contains_key("file_path") {
+                map.remove("id");
+                map.remove("file_id");
+            }
+            for val in map.values_mut() {
+                strip_symbol_ids(val);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                strip_symbol_ids(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
-fn five_fresh_builds_produce_identical_ids_and_impact_json() {
+fn five_fresh_builds_produce_identical_graph_and_impact_json() {
     let d = tempdir().unwrap();
     let root = d.path();
     build_deep_fanin_fixture(root);
@@ -128,8 +158,8 @@ fn five_fresh_builds_produce_identical_ids_and_impact_json() {
             fs::remove_dir_all(&rg_dir).unwrap();
         }
         run_bin(root, &["index", "--force", "--commits", "0", "--json"]);
-        let snap = snapshot_ids(root);
-        let impact_json = run_bin(
+        let snap = snapshot_graph(root);
+        let raw_impact_json = run_bin(
             root,
             &[
                 "impact",
@@ -143,6 +173,9 @@ fn five_fresh_builds_produce_identical_ids_and_impact_json() {
                 "--no-sync",
             ],
         );
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw_impact_json).unwrap();
+        strip_symbol_ids(&mut parsed);
+        let impact_json = serde_json::to_string_pretty(&parsed).unwrap();
         assert!(
             impact_json.contains("mid_00") && impact_json.contains("outer_00"),
             "expected multi-hop impact output on build {build_idx}: {impact_json}"
@@ -150,15 +183,15 @@ fn five_fresh_builds_produce_identical_ids_and_impact_json() {
         if let Some(ref base_snap) = first_snap {
             assert_eq!(
                 &snap.0, &base_snap.0,
-                "files table IDs diverged on build {build_idx}"
+                "files table diverged on build {build_idx}"
             );
             assert_eq!(
                 &snap.1, &base_snap.1,
-                "symbols table IDs diverged on build {build_idx}"
+                "symbols table diverged on build {build_idx}"
             );
             assert_eq!(
                 &snap.2, &base_snap.2,
-                "edges table IDs diverged on build {build_idx}"
+                "edges table diverged on build {build_idx}"
             );
             assert_eq!(
                 &impact_json,

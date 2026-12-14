@@ -863,12 +863,10 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     }
     timer.mark("list_files", &[]);
 
-    to_parse.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     // Stream parsing + FTS tokenization across all CPU cores into ONE bulk SQLite transaction
-    // via a bounded sliding-window reorder channel so parsing and DB writes overlap continuously
-    // while preserving deterministic `rel_path` insertion order (`file_id`, `symbol_id`) and
-    // strictly bounding peak RAM. On fresh/`--force` bulk builds, defer secondary indexes and
-    // use `PRAGMA synchronous = OFF` until commit (restoring `NORMAL` immediately after).
+    // via a bounded `sync_channel` so parsing and DB writes overlap continuously while
+    // keeping peak RAM strictly bounded. On fresh/`--force` bulk builds, defer secondary indexes
+    // and use `PRAGMA synchronous = OFF` until commit (restoring `NORMAL` immediately after).
     let is_bulk_empty = force || existing.is_empty();
     let defer_indexes = is_bulk_empty && to_parse.len() >= 500;
     if defer_indexes {
@@ -933,117 +931,31 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             let worker_threads = if use_scoped_pool {
                 avail - 2
             } else {
-                rayon::current_num_threads().max(1)
+                rayon::current_num_threads()
             };
-            let max_window = std::cmp::max(32, 4 * worker_threads);
-            struct WindowState<I> {
-                next_claim: usize,
-                next_commit: usize,
-                cancelled: bool,
-                iter: I,
-            }
-            struct OrderedStream<'a, I> {
-                rx: std::sync::mpsc::Receiver<(usize, Option<store::PreparedParsedFile>)>,
-                pending: std::collections::BTreeMap<usize, Option<store::PreparedParsedFile>>,
-                expected: usize,
-                total: usize,
-                win: &'a (std::sync::Mutex<WindowState<I>>, std::sync::Condvar),
-            }
-            impl<'a, I> OrderedStream<'a, I> {
-                fn advance_commit(&self) {
-                    let (mu, cv) = self.win;
-                    let mut st = mu.lock().unwrap();
-                    st.next_commit = self.expected;
-                    cv.notify_all();
-                }
-            }
-            impl<'a, I> Drop for OrderedStream<'a, I> {
-                fn drop(&mut self) {
-                    let (mu, cv) = self.win;
-                    let mut st = mu.lock().unwrap();
-                    st.cancelled = true;
-                    cv.notify_all();
-                }
-            }
-            impl<'a, I> Iterator for OrderedStream<'a, I> {
-                type Item = store::PreparedParsedFile;
-                fn next(&mut self) -> Option<Self::Item> {
-                    loop {
-                        while let Some(opt) = self.pending.remove(&self.expected) {
-                            self.expected += 1;
-                            self.advance_commit();
-                            if let Some(prep) = opt {
-                                return Some(prep);
-                            }
-                        }
-                        if self.expected >= self.total {
-                            return None;
-                        }
-                        match self.rx.recv() {
-                            Ok((idx, opt)) => {
-                                self.pending.insert(idx, opt);
-                            }
-                            Err(_) => return None,
-                        }
-                    }
-                }
-            }
-
-            let total_to_parse = to_parse.len();
-            let win = (
-                std::sync::Mutex::new(WindowState {
-                    next_claim: 0,
-                    next_commit: 0,
-                    cancelled: false,
-                    iter: to_parse.into_iter(),
-                }),
-                std::sync::Condvar::new(),
-            );
-            let (tx, rx) =
-                std::sync::mpsc::channel::<(usize, Option<store::PreparedParsedFile>)>();
-            let parse_ref = &parse;
+            let chan_cap = std::cmp::max(32, 2 * worker_threads);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<store::PreparedParsedFile>(chan_cap);
             std::thread::scope(|s| -> Result<(usize, Option<Vec<(String, String, f64)>>)> {
                 let cochange_handle = s.spawn(move || git::extract_git_cochanges(repo_root, max_commits));
-                let n_workers = worker_threads.min(total_to_parse).max(1);
-                for _ in 0..n_workers {
-                    let tx_w = tx.clone();
-                    let win_ref = &win;
-                    s.spawn(move || {
-                        let (mu, cv) = win_ref;
-                        loop {
-                            let (idx, item) = {
-                                let mut st = mu.lock().unwrap();
-                                while !st.cancelled
-                                    && st.next_claim - st.next_commit >= max_window
-                                {
-                                    st = cv.wait(st).unwrap();
-                                }
-                                if st.cancelled {
-                                    break;
-                                }
-                                let Some(item) = st.iter.next() else {
-                                    break;
-                                };
-                                let idx = st.next_claim;
-                                st.next_claim += 1;
-                                (idx, item)
-                            };
-                            let res = parse_ref(item);
-                            if tx_w.send((idx, res)).is_err() {
-                                break;
-                            }
+                s.spawn(move || {
+                    if use_scoped_pool {
+                        if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+                            .num_threads(worker_threads)
+                            .build()
+                        {
+                            pool.install(|| {
+                                to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
+                                    let _ = tx.send(prep);
+                                });
+                            });
+                            return;
                         }
+                    }
+                    to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
+                        let _ = tx.send(prep);
                     });
-                }
-                drop(tx);
-                let ordered = OrderedStream {
-                    rx,
-                    pending: std::collections::BTreeMap::new(),
-                    expected: 0,
-                    total: total_to_parse,
-                    win: &win,
-                };
-                let parsed_n = store.upsert_prepared_stream(is_bulk_empty, ordered, &mut timer)?;
+                });
+                let parsed_n = store.upsert_prepared_stream(is_bulk_empty, rx.iter(), &mut timer)?;
                 let cochanges = cochange_handle.join().ok();
                 Ok((parsed_n, cochanges))
             })?
