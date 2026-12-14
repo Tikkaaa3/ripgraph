@@ -3727,6 +3727,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .entry("default".to_string())
             .or_insert((fid, def_name.clone()));
     }
+    // Q5.1: CommonJS renamed exports (`exports.foo = bar`, `module.exports = { foo: bar }`)
+    for (&fid, members) in &member_bindings {
+        if let Some(cjs_map) = members.get("@cjs_exports") {
+            let entry = barrel_named.entry(fid).or_default();
+            for (exp_name, local_name) in cjs_map {
+                entry
+                    .entry(exp_name.clone())
+                    .or_insert((fid, local_name.clone()));
+            }
+        }
+    }
     for s in &symbols {
         if s.is_export_default() {
             barrel_named
@@ -4289,7 +4300,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     let bound_orig_name = dst_sym_id
                         .and_then(|sid| sym_by_id.get(&sid))
                         .map(|s| s.name.clone())
-                        .or_else(|| effective_imported.map(|s| s.to_string()));
+                        .or_else(|| {
+                            // Q5.1: In JS, `const mod = require('./m')` where `./m` exports an object
+                            // of named exports (no single `@default_export`) binds `mod` as a module
+                            // namespace (`None`), so `mod.foo()` resolves to `./m`'s `foo`!
+                            if src_file.language == Language::JavaScript
+                                && effective_imported == Some("default")
+                                && dst_sym_id.is_none()
+                            {
+                                None
+                            } else {
+                                effective_imported.map(|s| s.to_string())
+                            }
+                        });
                     f_imp_binds.insert(k, (resolved_dst_fid, bound_orig_name));
                 }
             }
@@ -5140,6 +5163,37 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 for s in list {
                     if is_ctor_target(s) {
                         class_hits.push((*s, 0.94, "new_same_file"));
+                    }
+                }
+            }
+            // 1b. Explicit imported binding (`const Em = require('./emitter'); new Em()` or aliased import)
+            if class_hits.is_empty() {
+                if let Some((dst_fid, orig_opt)) =
+                    file_imp_binds.and_then(|m| m.get(callee_name.as_str()))
+                {
+                    let lookup = orig_opt.as_deref().unwrap_or(callee_name.as_str());
+                    if let Some((_rfid, rsid)) = resolve_through_barrels(
+                        *dst_fid,
+                        lookup,
+                        &syms_by_file_name,
+                        &barrel_star,
+                        &barrel_named,
+                        barrel_cache,
+                    ) {
+                        if let Some(s) = sym_by_id.get(&rsid) {
+                            if is_ctor_target(s) {
+                                class_hits.push((*s, 0.92, "new_imported"));
+                            }
+                        }
+                    }
+                    if class_hits.is_empty() {
+                        if let Some(list) = syms_by_file_name.get(&(*dst_fid, lookup)) {
+                            for s in list {
+                                if is_ctor_target(s) {
+                                    class_hits.push((*s, 0.92, "new_imported"));
+                                }
+                            }
+                        }
                     }
                 }
             }

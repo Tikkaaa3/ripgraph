@@ -2148,6 +2148,12 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         (Language::TypeScript | Language::Tsx | Language::JavaScript, "import_statement" | "export_statement") => {
             extract_js_import(node, ctx);
         }
+        (
+            Language::JavaScript,
+            "variable_declarator" | "assignment_expression" | "call_expression",
+        ) => {
+            extract_js_cjs_import_export(node, kind, ctx);
+        }
         (Language::Python, "import_statement" | "import_from_statement") => {
             extract_py_import(node, ctx);
         }
@@ -3062,31 +3068,51 @@ fn extract_symbol<'a, 't>(
                     Some((finalize_ts(sym), false, false))
                 }
                 "public_field_definition" | "field_definition" => {
-                    // Index arrow/function class properties (`handle = (n) => ...`, `static buildHelpMessage = (...) => ...`)
-                    let val = node.child_by_field_id(ctx.ids.f_value)?;
-                    if !matches!(ctx.kind_of(val), "arrow_function" | "function_expression") {
-                        return None;
-                    }
-                    let name_node = node.child_by_field_id(ctx.ids.f_name)?;
+                    let name_node = node
+                        .child_by_field_id(ctx.ids.f_name)
+                        .or_else(|| node.child_by_field_id(ctx.ids.f_property))?;
                     let name = ctx.text(name_node).trim();
                     if !is_ident(name.trim_start_matches('#')) {
                         return None;
                     }
                     let exported = !ts_member_is_private(node, name, ctx);
-                    Some((
-                        finalize_ts(make_sym(
-                            name,
-                            SymbolKind::Method,
-                            start_line,
-                            end_line,
-                            exported,
-                            Vec::new(),
-                            node,
-                            ctx,
-                        )),
-                        false,
-                        true,
-                    ))
+                    // Index arrow/function class properties (`handle = (n) => ...`, `static buildHelpMessage = (...) => ...`)
+                    if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
+                        if matches!(ctx.kind_of(val), "arrow_function" | "function_expression") {
+                            return Some((
+                                finalize_ts(make_sym(
+                                    name,
+                                    SymbolKind::Method,
+                                    start_line,
+                                    end_line,
+                                    exported,
+                                    Vec::new(),
+                                    node,
+                                    ctx,
+                                )),
+                                false,
+                                true,
+                            ));
+                        }
+                    }
+                    // Q5.3 (JS only): emit non-callable class fields as `SymbolKind::Field` for outline.
+                    if ctx.language == Language::JavaScript {
+                        return Some((
+                            make_sym(
+                                name,
+                                SymbolKind::Field,
+                                start_line,
+                                end_line,
+                                exported,
+                                Vec::new(),
+                                node,
+                                ctx,
+                            ),
+                            false,
+                            false,
+                        ));
+                    }
+                    None
                 }
                 "class_declaration" | "abstract_class_declaration" => {
                     let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
@@ -3251,6 +3277,27 @@ fn extract_symbol<'a, 't>(
                             false,
                         ));
                     }
+                    // Q5.3 (JS only): emit top-level non-require variables as non-callable `SymbolKind::Variable`
+                    // so JS outline includes top-level `const`/`let`/`var` without polluting call/type/barrel resolution.
+                    if ctx.language == Language::JavaScript
+                        && ctx.scope_stack.is_empty()
+                        && !is_js_require_expr(val, ctx)
+                    {
+                        return Some((
+                            make_sym(
+                                name,
+                                SymbolKind::Variable,
+                                start_line,
+                                end_line,
+                                false,
+                                Vec::new(),
+                                node,
+                                ctx,
+                            ),
+                            false,
+                            false,
+                        ));
+                    }
                     None
                 }
                 "pair" => {
@@ -3282,7 +3329,8 @@ fn extract_symbol<'a, 't>(
                 }
                 "assignment_expression" => {
                     // Capture module-level inline compound-component / static member assignments
-                    // (`Menu.Item = ({ text }) => <li>{text}</li>;`)
+                    // (`Menu.Item = ({ text }) => <li>{text}</li>;`) AND JS CommonJS exports
+                    // (`module.exports = function noopSet() {}`, `exports.foo = () => {}`, `module.exports.foo = ...`).
                     if !ctx.active_fn_stack.is_empty() || !ctx.scope_stack.is_empty() {
                         return None;
                     }
@@ -3292,6 +3340,53 @@ fn extract_symbol<'a, 't>(
                         || !matches!(ctx.kind_of(right), "arrow_function" | "function_expression")
                     {
                         return None;
+                    }
+                    let lhs_txt = ctx.text(left).trim();
+                    if ctx.language == Language::JavaScript {
+                        // Q5.4: `module.exports = function noopSet() {}` -> keep `noopSet` (never `module::exports`!)
+                        if lhs_txt == "module.exports" {
+                            let fn_name = right
+                                .child_by_field_id(ctx.ids.f_name)
+                                .map(|n| ctx.text(n).trim())
+                                .filter(|s| is_ident(s))?;
+                            return Some((
+                                make_sym(
+                                    fn_name,
+                                    SymbolKind::Function,
+                                    start_line,
+                                    end_line,
+                                    true,
+                                    Vec::new(),
+                                    node,
+                                    ctx,
+                                ),
+                                false,
+                                true,
+                            ));
+                        }
+                        // `exports.foo = ...` or `module.exports.foo = ...` -> exported top-level Function `foo`
+                        if let Some(exp_prop) = lhs_txt
+                            .strip_prefix("module.exports.")
+                            .or_else(|| lhs_txt.strip_prefix("exports."))
+                        {
+                            if is_ident(exp_prop) {
+                                return Some((
+                                    make_sym(
+                                        exp_prop,
+                                        SymbolKind::Function,
+                                        start_line,
+                                        end_line,
+                                        true,
+                                        Vec::new(),
+                                        node,
+                                        ctx,
+                                    ),
+                                    false,
+                                    true,
+                                ));
+                            }
+                            return None;
+                        }
                     }
                     let obj = left.child_by_field_id(ctx.ids.f_object).map(|n| ctx.text(n).trim())?;
                     let prop = left.child_by_field_id(ctx.ids.f_property).map(|n| ctx.text(n).trim())?;
@@ -4010,6 +4105,306 @@ fn extract_symbol<'a, 't>(
         | Language::Sql
         | Language::Markdown
         | Language::Unknown => None,
+    }
+}
+
+fn extract_js_require_specifier(node: Node, ctx: &ExtractCtx) -> Option<String> {
+    if ctx.kind_of(node) != "call_expression" {
+        return None;
+    }
+    let func = node.child_by_field_id(ctx.ids.f_function)?;
+    if ctx.text(func).trim() != "require" {
+        return None;
+    }
+    let args = node.child_by_field_id(ctx.ids.f_arguments)?;
+    let arg = args.named_child(0)?;
+    if !matches!(ctx.kind_of(arg), "string" | "template_string") {
+        return None;
+    }
+    let raw = ctx
+        .text(arg)
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+        .trim();
+    (!raw.is_empty()).then(|| raw.to_string())
+}
+
+fn is_js_require_expr(node: Node, ctx: &ExtractCtx) -> bool {
+    let n = ts_unwrap_parens(node);
+    if extract_js_require_specifier(n, ctx).is_some() {
+        return true;
+    }
+    if ctx.kind_of(n) == "member_expression" {
+        if let Some(obj) = n.child_by_field_id(ctx.ids.f_object) {
+            return extract_js_require_specifier(ts_unwrap_parens(obj), ctx).is_some();
+        }
+    }
+    false
+}
+
+/// Q5.1 (JS only): Model CommonJS `require('./m')` imports and `module.exports` / `exports.x` exports.
+fn extract_js_cjs_import_export<'a, 't>(
+    node: Node<'t>,
+    kind: &str,
+    ctx: &mut ExtractCtx<'a, 't>,
+) {
+    let line = node.start_position().row + 1;
+    match kind {
+        "variable_declarator" => {
+            let Some(name_node) = node.child_by_field_id(ctx.ids.f_name) else {
+                return;
+            };
+            let Some(val_node) = node.child_by_field_id(ctx.ids.f_value) else {
+                return;
+            };
+            let val = ts_unwrap_parens(val_node);
+            // Case A: `const X = require('./m')` or `const { a, b: c } = require('./m')`
+            if let Some(spec) = extract_js_require_specifier(val, ctx) {
+                match ctx.kind_of(name_node) {
+                    "identifier" => {
+                        let alias = ctx.text(name_node).trim();
+                        if is_ident(alias) {
+                            ctx.imports.push(ParsedImport {
+                                raw_module: spec,
+                                imported_name: Some("default".to_string()),
+                                alias: Some(alias.to_string()),
+                                line,
+                            });
+                        }
+                    }
+                    "object_pattern" => {
+                        let mut cur = name_node.walk();
+                        let mut pushed = false;
+                        for ch in name_node.named_children(&mut cur) {
+                            match ctx.kind_of(ch) {
+                                "shorthand_property_identifier_pattern" => {
+                                    let k = ctx.text(ch).trim();
+                                    if is_ident(k) {
+                                        ctx.imports.push(ParsedImport {
+                                            raw_module: spec.clone(),
+                                            imported_name: Some(k.to_string()),
+                                            alias: None,
+                                            line,
+                                        });
+                                        pushed = true;
+                                    }
+                                }
+                                "pair_pattern" => {
+                                    let key = ch
+                                        .child_by_field_id(ctx.ids.f_key)
+                                        .map(|n| ctx.text(n).trim())
+                                        .unwrap_or("");
+                                    let val_n = ch.child_by_field_id(ctx.ids.f_value);
+                                    let alias = val_n
+                                        .and_then(|vn| {
+                                            if ctx.kind_of(vn) == "assignment_pattern" {
+                                                vn.child_by_field_id(ctx.ids.f_left)
+                                            } else {
+                                                Some(vn)
+                                            }
+                                        })
+                                        .map(|n| ctx.text(n).trim())
+                                        .unwrap_or("");
+                                    if is_ident(key) && is_ident(alias) {
+                                        ctx.imports.push(ParsedImport {
+                                            raw_module: spec.clone(),
+                                            imported_name: Some(key.to_string()),
+                                            alias: Some(alias.to_string()),
+                                            line,
+                                        });
+                                        pushed = true;
+                                    }
+                                }
+                                "object_assignment_pattern" => {
+                                    if let Some(left) = ch.child_by_field_id(ctx.ids.f_left) {
+                                        let k = ctx.text(left).trim();
+                                        if is_ident(k) {
+                                            ctx.imports.push(ParsedImport {
+                                                raw_module: spec.clone(),
+                                                imported_name: Some(k.to_string()),
+                                                alias: None,
+                                                line,
+                                            });
+                                            pushed = true;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !pushed {
+                            ctx.imports.push(ParsedImport {
+                                raw_module: spec,
+                                imported_name: None,
+                                alias: None,
+                                line,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            // Case B: `const foo = require('./m').bar`
+            if ctx.kind_of(val) == "member_expression" {
+                if let (Some(obj), Some(prop)) = (
+                    val.child_by_field_id(ctx.ids.f_object),
+                    val.child_by_field_id(ctx.ids.f_property),
+                ) {
+                    if let Some(spec) = extract_js_require_specifier(ts_unwrap_parens(obj), ctx) {
+                        let prop_name = ctx.text(prop).trim();
+                        if is_ident(prop_name) && ctx.kind_of(name_node) == "identifier" {
+                            let alias = ctx.text(name_node).trim();
+                            if is_ident(alias) {
+                                ctx.imports.push(ParsedImport {
+                                    raw_module: spec,
+                                    imported_name: Some(prop_name.to_string()),
+                                    alias: Some(alias.to_string()),
+                                    line,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "call_expression" => {
+            let Some(spec) = extract_js_require_specifier(node, ctx) else {
+                return;
+            };
+            // Skip if already handled by enclosing `variable_declarator`
+            if let Some(p) = ctx.parent_of(node) {
+                let pk = ctx.kind_of(p);
+                if pk == "variable_declarator" {
+                    return;
+                }
+                if pk == "member_expression" {
+                    if ctx
+                        .parent_of(p)
+                        .is_some_and(|gp| ctx.kind_of(gp) == "variable_declarator")
+                    {
+                        return;
+                    }
+                    if let Some(prop) = p.child_by_field_id(ctx.ids.f_property) {
+                        let pname = ctx.text(prop).trim();
+                        if is_ident(pname) {
+                            ctx.imports.push(ParsedImport {
+                                raw_module: spec,
+                                imported_name: Some(pname.to_string()),
+                                alias: None,
+                                line,
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+            ctx.imports.push(ParsedImport {
+                raw_module: spec,
+                imported_name: None,
+                alias: None,
+                line,
+            });
+        }
+        "assignment_expression" => {
+            if !ctx.active_fn_stack.is_empty() || !ctx.scope_stack.is_empty() {
+                return;
+            }
+            let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) else {
+                return;
+            };
+            let Some(rhs) = node.child_by_field_id(ctx.ids.f_right) else {
+                return;
+            };
+            let lhs_txt = ctx.text(lhs).trim();
+            if lhs_txt == "module.exports" {
+                let r = ts_unwrap_parens(rhs);
+                match ctx.kind_of(r) {
+                    "identifier" => {
+                        let target = ctx.text(r).trim();
+                        if is_ident(target) {
+                            ctx.local_reexports.insert(target);
+                            ctx.local_bindings.push((
+                                "@default_export".to_string(),
+                                "default".to_string(),
+                                target.to_string(),
+                            ));
+                        }
+                    }
+                    "function_expression" => {
+                        if let Some(fn_name) = r
+                            .child_by_field_id(ctx.ids.f_name)
+                            .map(|n| ctx.text(n).trim())
+                            .filter(|s| is_ident(s))
+                        {
+                            ctx.local_bindings.push((
+                                "@default_export".to_string(),
+                                "default".to_string(),
+                                fn_name.to_string(),
+                            ));
+                        }
+                    }
+                    "object" => {
+                        let mut cur = r.walk();
+                        for ch in r.named_children(&mut cur) {
+                            match ctx.kind_of(ch) {
+                                "shorthand_property_identifier" => {
+                                    let k = ctx.text(ch).trim();
+                                    if is_ident(k) {
+                                        ctx.local_reexports.insert(k);
+                                    }
+                                }
+                                "pair" => {
+                                    let key = ch
+                                        .child_by_field_id(ctx.ids.f_key)
+                                        .map(|n| ctx.text(n).trim())
+                                        .unwrap_or("");
+                                    let val_n = ch.child_by_field_id(ctx.ids.f_value);
+                                    if let Some(vn) = val_n {
+                                        if ctx.kind_of(vn) == "identifier" {
+                                            let target = ctx.text(vn).trim();
+                                            if is_ident(key) && is_ident(target) {
+                                                ctx.local_reexports.insert(target);
+                                                if key != target {
+                                                    ctx.local_bindings.push((
+                                                        "@member:@cjs_exports".to_string(),
+                                                        key.to_string(),
+                                                        target.to_string(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(exp_prop) = lhs_txt
+                .strip_prefix("module.exports.")
+                .or_else(|| lhs_txt.strip_prefix("exports."))
+            {
+                if is_ident(exp_prop) {
+                    let r = ts_unwrap_parens(rhs);
+                    if ctx.kind_of(r) == "identifier" {
+                        let target = ctx.text(r).trim();
+                        if is_ident(target) {
+                            ctx.local_reexports.insert(target);
+                            if exp_prop != target {
+                                ctx.local_bindings.push((
+                                    "@member:@cjs_exports".to_string(),
+                                    exp_prop.to_string(),
+                                    target.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -9806,7 +10201,21 @@ fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
             if let Some(ctor) = node.child_by_field_id(ctx.ids.f_constructor) {
                 let raw = ctx.text(ctor).trim();
                 let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
-                emit_rust_type_ref(leaf, line, ctx);
+                if ctx.language == Language::JavaScript {
+                    // Q5.2 (JS only): `new Foo()` resolves to ES5 constructor functions AND ES6 classes
+                    // via `@new` without affecting TS/TSX `@type` output.
+                    if is_ident(leaf) {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: Some("@new".to_string()),
+                            callee_name: leaf.to_string(),
+                            line,
+                            arg_count: None,
+                        });
+                    }
+                } else {
+                    emit_rust_type_ref(leaf, line, ctx);
+                }
             }
         }
         _ => {}
