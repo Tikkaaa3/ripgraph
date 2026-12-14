@@ -735,10 +735,16 @@ fn store_cochanges(store: &mut GraphStore, pairs: &[(String, String, f64)]) -> R
 
 // A directory name hash alone cannot detect an edited ignore rule or a
 // previously skipped (e.g. oversized) source becoming indexable.
+// Cap the stored skipped list so repos with hundreds/thousands of unparsed files
+// (e.g. broken or unsupported grammars) never bloat `meta.index_inputs`.
+const MAX_STORED_SKIPPED_INPUTS: usize = 32;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct IndexInputs {
     skipped: Vec<(String, i64, i64)>,
     exclude: Option<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skipped_overflow: bool,
 }
 
 fn exclude_stat(root: &Path) -> Option<(i64, i64)> {
@@ -747,9 +753,12 @@ fn exclude_stat(root: &Path) -> Option<(i64, i64)> {
 
 fn index_inputs(store: &GraphStore, root: &Path) -> Option<IndexInputs> {
     let inputs: IndexInputs = serde_json::from_str(&store.get_meta("index_inputs").ok()??).ok()?;
-    if inputs.exclude != exclude_stat(root) || inputs.skipped.iter().any(|(rel, m, size)| {
-        *m <= 0 || path_mtime_ns_and_size(&root.join(rel)) != Some((*m, *size))
-    }) {
+    if inputs.skipped_overflow
+        || inputs.exclude != exclude_stat(root)
+        || inputs.skipped.iter().any(|(rel, m, size)| {
+            *m <= 0 || path_mtime_ns_and_size(&root.join(rel)) != Some((*m, *size))
+        })
+    {
         return None;
     }
     Some(inputs)
@@ -1060,9 +1069,17 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             meta_owned.push(("config_file_stats", json));
         }
         if dir_hashes.len() == repo_dirs.len() {
+            let mut skipped_vec = skipped.into_inner().unwrap();
+            let skipped_overflow = skipped_vec.len() > MAX_STORED_SKIPPED_INPUTS;
+            if skipped_overflow {
+                skipped_vec.clear();
+            } else {
+                skipped_vec.sort_unstable();
+            }
             let inputs = IndexInputs {
-                skipped: skipped.into_inner().unwrap(),
+                skipped: skipped_vec,
                 exclude: exclude_stat(repo_root),
+                skipped_overflow,
             };
             meta_owned.push(("index_inputs", serde_json::to_string(&inputs)?));
         }
@@ -2206,7 +2223,14 @@ pub fn run_multi_impact_with_options(
     let t_total = Instant::now();
     let t_sync = Instant::now();
     let store = if symbol_queries.len() == 1 {
-        ensure_synced_with(repo_root, auto_sync, GraphStore::open_for_lookup)?
+        if !auto_sync {
+            match GraphStore::try_open_readonly_for_lookup(repo_root)? {
+                Some(s) => s,
+                None => ensure_synced_with(repo_root, false, GraphStore::open_for_lookup)?,
+            }
+        } else {
+            ensure_synced_with(repo_root, true, GraphStore::open_for_lookup)?
+        }
     } else {
         ensure_synced(repo_root, auto_sync)?
     };
@@ -2370,7 +2394,14 @@ pub fn run_impact_stream<W: std::io::Write>(
     let t_total = Instant::now();
     let t_sync = Instant::now();
     let store = if symbol_queries.len() == 1 {
-        ensure_synced_with(repo_root, auto_sync, GraphStore::open_for_lookup)?
+        if !auto_sync {
+            match GraphStore::try_open_readonly_for_lookup(repo_root)? {
+                Some(s) => s,
+                None => ensure_synced_with(repo_root, false, GraphStore::open_for_lookup)?,
+            }
+        } else {
+            ensure_synced_with(repo_root, true, GraphStore::open_for_lookup)?
+        }
     } else {
         ensure_synced(repo_root, auto_sync)?
     };

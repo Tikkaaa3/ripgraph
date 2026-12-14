@@ -13,7 +13,7 @@ use super::*;
 use crate::model::{FastMap, SymbolKind};
 use anyhow::{bail, Result};
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
@@ -273,22 +273,20 @@ pub(crate) fn encode_with_fingerprints(
         write_varint(a_p1, &mut iface);
     }
 
-    // Serialize local section (positions + heading docs + import lines).
+    // Serialize local section (positions + import lines). Markdown heading `doc` prose stays
+    // in `symbols.doc` instead of being duplicated in `resolver_inputs`, and is hashed into
+    // `local_h` below so S0 local-change fingerprinting detects doc edits identically.
     let mut local = Vec::with_capacity(pf.symbols.len() * 4 + pf.imports.len() * 2 + 16);
     for s in &pf.symbols {
         write_varint(s.start_line, &mut local);
         write_varint(s.end_line, &mut local);
-        if s.kind == SymbolKind::Heading {
-            write_varint(s.doc.len(), &mut local);
-            local.extend_from_slice(s.doc.as_bytes());
-        }
     }
     for imp in &pf.imports {
         write_varint(imp.line, &mut local);
     }
 
     // Derive S0 Fingerprints directly from `iface` (plus literal values) and `local`
-    // (plus function-scoped bindings, literal lines, and calls).
+    // (plus heading doc prose, function-scoped bindings, literal lines, and calls).
     let mut public_h = blake3::Hasher::new();
     public_h.update(b"s2v1");
     public_h.update(&(iface.len() as u64).to_le_bytes());
@@ -300,9 +298,15 @@ pub(crate) fn encode_with_fingerprints(
     }
 
     let mut local_h = blake3::Hasher::new();
-    local_h.update(b"s2l1");
+    local_h.update(b"s2l2");
     local_h.update(&(local.len() as u64).to_le_bytes());
     local_h.update(&local);
+    for s in &pf.symbols {
+        if s.kind == SymbolKind::Heading {
+            local_h.update(&(s.doc.len() as u64).to_le_bytes());
+            local_h.update(s.doc.as_bytes());
+        }
+    }
     local_h.update(&(binding_blob.len() as u64).to_le_bytes());
     local_h.update(binding_blob);
     local_h.update(&(pf.literals.len() as u64).to_le_bytes());
@@ -380,8 +384,7 @@ pub(crate) fn decode(
         let sym_id = first_sym_id + idx as i64;
 
         if kind == SymbolKind::Heading {
-            let doc = read_str(local, &mut lpos)?;
-            headings.push((file_id, sym_id, start_line, name.to_string(), doc.to_string()));
+            headings.push((file_id, sym_id, start_line, name.to_string(), String::new()));
         }
         if ret_plus1 != 0 {
             let rty = str_at(&strings, ret_plus1 - 1)?;

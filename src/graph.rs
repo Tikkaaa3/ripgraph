@@ -2151,6 +2151,8 @@ impl CodeGraph {
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
                 .then_with(|| a.4.file_path.cmp(&b.4.file_path))
                 .then_with(|| a.4.start_line.cmp(&b.4.start_line))
+                .then_with(|| a.4.qualified_name.cmp(&b.4.qualified_name))
+                .then_with(|| a.4.signature.cmp(&b.4.signature))
                 .then_with(|| a.4.id.cmp(&b.4.id))
         });
 
@@ -2583,7 +2585,15 @@ impl CodeGraph {
                         }
                     })
                     .collect();
-                groups.sort_by_key(|g| g.call_lines.first().copied().unwrap_or(usize::MAX));
+                groups.sort_by(|a, b| {
+                    a.call_lines
+                        .first()
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&b.call_lines.first().copied().unwrap_or(usize::MAX))
+                        .then_with(|| a.caller_qname.cmp(&b.caller_qname))
+                        .then_with(|| a.def_lines.cmp(&b.def_lines))
+                });
                 CallerFileSummary {
                     file_path,
                     is_test,
@@ -3080,7 +3090,7 @@ impl CodeGraph {
                 };
                 // Filter to ONLY production Calls/Inherits edges before applying hub threshold,
                 // so heavy test_of / imports edges never cause real prod Hop-2 chains to be dropped!
-                let prod_in_edges: Vec<usize> = in_edges
+                let mut prod_in_edges: Vec<usize> = in_edges
                     .iter()
                     .copied()
                     .filter(|&eidx| {
@@ -3115,6 +3125,30 @@ impl CodeGraph {
                         true
                     })
                     .collect();
+                // Sort by content key before applying `edge_cap` so the kept Hop-2 callers never
+                // depend on edge-id order across fresh or incrementally synced indexes.
+                prod_in_edges.sort_by(|&a_idx, &b_idx| {
+                    let ea = &self.edges[a_idx];
+                    let eb = &self.edges[b_idx];
+                    let sa = ea.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                    let sb = eb.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                    eb.weight
+                        .partial_cmp(&ea.weight)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            sa.map(|s| s.file_path.as_str())
+                                .cmp(&sb.map(|s| s.file_path.as_str()))
+                        })
+                        .then_with(|| {
+                            ea.line
+                                .or_else(|| sa.map(|s| s.start_line))
+                                .cmp(&eb.line.or_else(|| sb.map(|s| s.start_line)))
+                        })
+                        .then_with(|| {
+                            sa.map(|s| s.qualified_name.as_str())
+                                .cmp(&sb.map(|s| s.qualified_name.as_str()))
+                        })
+                });
 
                 // Diversify Hop-2 across Hop-1 symbols: when a target has multiple distinct Hop-1
                 // prod callers, cap each Hop-1 symbol to at most 4 Hop-2 callers (or 3 for >20 fan-in)
@@ -3183,7 +3217,7 @@ impl CodeGraph {
                 let Some(in_edges) = self.sym_in.get(&h2_sym.id) else {
                     continue;
                 };
-                let prod_in_edges: Vec<usize> = in_edges
+                let mut prod_in_edges: Vec<usize> = in_edges
                     .iter()
                     .copied()
                     .filter(|&eidx| {
@@ -3212,6 +3246,30 @@ impl CodeGraph {
                                 .unwrap_or(false))
                     })
                     .collect();
+                // Sort by content key before applying `per_h2_cap` so the kept Hop-3 callers never
+                // depend on edge-id order across fresh or incrementally synced indexes.
+                prod_in_edges.sort_by(|&a_idx, &b_idx| {
+                    let ea = &self.edges[a_idx];
+                    let eb = &self.edges[b_idx];
+                    let sa = ea.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                    let sb = eb.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                    eb.weight
+                        .partial_cmp(&ea.weight)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            sa.map(|s| s.file_path.as_str())
+                                .cmp(&sb.map(|s| s.file_path.as_str()))
+                        })
+                        .then_with(|| {
+                            ea.line
+                                .or_else(|| sa.map(|s| s.start_line))
+                                .cmp(&eb.line.or_else(|| sb.map(|s| s.start_line)))
+                        })
+                        .then_with(|| {
+                            sa.map(|s| s.qualified_name.as_str())
+                                .cmp(&sb.map(|s| s.qualified_name.as_str()))
+                        })
+                });
 
                 // Diversify Hop-3 across Hop-2 callers (at most 3 distinct Hop-3 callers per Hop-2
                 // symbol when multiple Hop-2 chains exist) so one popular helper never hogs all slots.
@@ -3345,6 +3403,7 @@ impl CodeGraph {
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.1.cmp(&b.1))
                     .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
             });
             deeper_candidates
                 .into_iter()

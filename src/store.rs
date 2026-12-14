@@ -14,7 +14,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "47";
+const SCHEMA_VERSION: &str = "48";
 const BULK_BATCH_ROWS: usize = 64;
 
 fn multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
@@ -658,6 +658,7 @@ pub struct GraphStore {
     pub fts_db_path: PathBuf,
     last_bulk_symbols: usize,
     last_bulk_resolver_blobs: Vec<(FileRecord, i64, Vec<u8>)>,
+    last_bulk_heading_docs: crate::model::FastMap<i64, String>,
     bulk_ingest_indexes_deferred: bool,
     pending_ingest_indexes: Option<std::thread::JoinHandle<Result<()>>>,
     pending_fts_gen: Option<String>,
@@ -713,34 +714,16 @@ fn new_fts_generation() -> String {
     h.finalize().to_hex().to_string()
 }
 
-// Keep WAL sidecars across short-lived CLI connections. A VFS without
-// this optional control retains SQLite's normal close behavior.
+// Allow WAL space reuse up to 256 MiB between transactions within a live process while
+// letting SQLite remove `-wal` and `-shm` sidecars on last connection close (avoiding
+// 64 KB of lingering `-shm` files on tiny/unparsed repos and up to 256 MiB of idle WALs).
 fn persist_wal(conn: &Connection, schema: &std::ffi::CStr) -> Result<()> {
-    use rusqlite::ffi;
-    let mut enabled = 1_i32;
-    // SAFETY: the live connection owns the file and SQLite only borrows
-    // the schema name and integer for this synchronous call.
-    let rc = unsafe {
-        ffi::sqlite3_file_control(
-            conn.handle(), schema.as_ptr(), ffi::SQLITE_FCNTL_PERSIST_WAL,
-            std::ptr::addr_of_mut!(enabled).cast(),
-        )
+    let pragma = if schema == c"main" {
+        "PRAGMA main.journal_size_limit = 268435456"
+    } else {
+        "PRAGMA fts.journal_size_limit = 268435456"
     };
-    if rc == ffi::SQLITE_OK {
-        // Allow reuse of up to 256 MiB between transactions. A zero limit
-        // truncates on WAL restart and makes the next bulk write regrow it.
-        // With a nonnegative limit SQLite truncates a persistent WAL after
-        // the last connection checkpoints it. Otherwise every new process
-        // can end up scanning hundreds of MB of already-committed frames.
-        let pragma = if schema == c"main" {
-            "PRAGMA main.journal_size_limit = 268435456"
-        } else {
-            "PRAGMA fts.journal_size_limit = 268435456"
-        };
-        conn.query_row(pragma, [], |_| Ok(()))?;
-    } else if rc != ffi::SQLITE_NOTFOUND {
-        return Err(ffi::Error::new(rc).into());
-    }
+    conn.query_row(pragma, [], |_| Ok(()))?;
     Ok(())
 }
 
@@ -751,7 +734,7 @@ fn create_fts_schema_standalone(fts_path: &Path) -> Result<()> {
         "
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
-        CREATE TABLE IF NOT EXISTS fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
         CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
             name_text,
             path_text,
@@ -777,7 +760,7 @@ fn create_fts_schema_standalone(fts_path: &Path) -> Result<()> {
 fn create_fts_schema_attached(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS fts.fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS fts.fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
         CREATE VIRTUAL TABLE IF NOT EXISTS fts.symbols_fts USING fts5(
             name_text,
             path_text,
@@ -938,6 +921,7 @@ impl GraphStore {
             fts_db_path,
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -956,6 +940,53 @@ impl GraphStore {
         // A single indexed lookup touches few pages. On Windows even an
         // untouched mapping consumes private commit for its page tables.
         Self::open_with_mapping(repo_root, false)
+    }
+
+    /// Lightweight read-only open for single-target `--no-sync` lookups (e.g. `impact`) that do
+    /// not touch FTS or write to SQLite: avoids `ATTACH fts`, `PRAGMA journal_mode = WAL`, and
+    /// creating/unlinking WAL/SHM sidecars on close. Returns `Ok(None)` if the DB is absent,
+    /// outdated, or empty so the caller falls back to `ensure_synced_with`.
+    pub(crate) fn try_open_readonly_for_lookup(repo_root: &Path) -> Result<Option<Self>> {
+        let db_path = resolve_db_path(repo_root);
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let Ok(conn) = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return Ok(None);
+        };
+        let _ = conn.execute_batch(
+            "
+            PRAGMA query_only = ON;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16384;
+            PRAGMA mmap_size = 0;
+            ",
+        );
+        let store = Self {
+            conn,
+            fts_db_path: fts_db_path_for(&db_path),
+            db_path,
+            last_bulk_symbols: 0,
+            last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
+            bulk_ingest_indexes_deferred: false,
+            pending_ingest_indexes: None,
+            pending_fts_gen: None,
+        };
+        if !store.schema_is_current() {
+            return Ok(None);
+        }
+        let has_files: bool = store
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))
+            .unwrap_or(false);
+        if !has_files {
+            return Ok(None);
+        }
+        Ok(Some(store))
     }
 
     /// W9: bulk fresh/forced index opens with mmap_size = 0 so Windows does not
@@ -1005,6 +1036,7 @@ impl GraphStore {
             fts_db_path,
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -1085,6 +1117,7 @@ impl GraphStore {
             fts_db_path: self.fts_db_path.clone(),
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -1111,6 +1144,7 @@ impl GraphStore {
             fts_db_path: fts_db_path_for(db_path),
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -1143,6 +1177,7 @@ impl GraphStore {
             fts_db_path,
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -1356,7 +1391,7 @@ impl GraphStore {
             }
         }
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
         )?;
 
         let cur_ver = self.get_meta("schema_version")?;
@@ -1511,12 +1546,12 @@ impl GraphStore {
                 file_hash TEXT NOT NULL,
                 role TEXT NOT NULL,
                 confidence REAL NOT NULL
-            );
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS dir_stats (
                 dir_rel TEXT PRIMARY KEY,
                 mtime_ns INTEGER NOT NULL
-            );
+            ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS cmd_cache (
                 key TEXT PRIMARY KEY,
@@ -2165,9 +2200,12 @@ impl GraphStore {
         });
 
         self.last_bulk_resolver_blobs.clear();
+        self.last_bulk_heading_docs.clear();
         let mut count = 0usize;
         let mut sym_count = 0usize;
         let mut bulk_blobs: Vec<(FileRecord, i64, Vec<u8>)> = Vec::new();
+        let mut bulk_heading_docs: crate::model::FastMap<i64, String> =
+            crate::model::FastMap::default();
         let main_res: Result<()> = (|| {
             let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
             let tx = fk_guard.conn.transaction()?;
@@ -2342,6 +2380,9 @@ impl GraphStore {
                                 first_sym_id + sym_idx as i64,
                                 pf.rel_path
                             );
+                        }
+                        if s.kind == SymbolKind::Heading && !s.doc.is_empty() {
+                            bulk_heading_docs.insert(sym_id, s.doc.clone());
                         }
                         if !crate::model::is_nested_sig(&s.signature) {
                             fts_syms.push((
@@ -2563,6 +2604,7 @@ impl GraphStore {
         attach_res?;
         self.last_bulk_symbols = sym_count;
         self.last_bulk_resolver_blobs = bulk_blobs;
+        self.last_bulk_heading_docs = bulk_heading_docs;
         if self.pending_ingest_indexes.is_some() {
             // Defer stamping `fts_generation` until after `pending_ingest_indexes` releases the
             // write lock on `index.db` (stamped inside `begin_bulk_edge_tx` or `create_ingest_indexes`).
@@ -2581,6 +2623,12 @@ impl GraphStore {
     /// R-d: take the compact per-file S2 blobs captured during bulk ingest (emptying the cache).
     pub(crate) fn take_bulk_resolver_blobs(&mut self) -> Vec<(FileRecord, i64, Vec<u8>)> {
         std::mem::take(&mut self.last_bulk_resolver_blobs)
+    }
+
+    /// Take Markdown heading `doc` strings captured during bulk ingest so `resolver_load`
+    /// avoids SQLite queries on fresh/forced bulk indexing.
+    pub(crate) fn take_bulk_heading_docs(&mut self) -> crate::model::FastMap<i64, String> {
+        std::mem::take(&mut self.last_bulk_heading_docs)
     }
 
     pub fn replace_edges(&mut self, edges: &[GraphEdge]) -> Result<()> {
@@ -3001,6 +3049,31 @@ impl GraphStore {
             });
         }
         Ok((syms, headings, fn_returns))
+    }
+
+    /// Load `doc` prose only for Markdown `heading` symbol IDs using batched primary-key
+    /// `IN (...)` queries (500 IDs per round-trip) so S2 `resolver_inputs` blobs never
+    /// duplicate raw Markdown text on disk and incremental hydration stays sub-millisecond.
+    pub(crate) fn load_heading_docs_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> Result<crate::model::FastMap<i64, String>> {
+        let mut out = crate::model::FastMap::with_capacity_and_hasher(ids.len(), Default::default());
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT id, doc FROM symbols WHERE id IN ({placeholders}) AND doc != ''");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                out.insert(r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Load ONLY `@default_export`, `@member:*`, and `<module>` bindings across the repo
@@ -5319,6 +5392,8 @@ impl GraphStore {
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
                 .then_with(|| a.4.file_path.cmp(&b.4.file_path))
                 .then_with(|| a.4.start_line.cmp(&b.4.start_line))
+                .then_with(|| a.4.qualified_name.cmp(&b.4.qualified_name))
+                .then_with(|| a.4.signature.cmp(&b.4.signature))
                 .then_with(|| a.4.id.cmp(&b.4.id))
         });
         if limit > 0 {
@@ -6564,7 +6639,7 @@ impl GraphStore {
                 _ => 3,
             }
         };
-        let mut hop1_ranked: Vec<(u8, i64, String, usize, i64)> = Vec::new();
+        let mut hop1_ranked: Vec<(u8, i64, String, usize, String, i64)> = Vec::new();
         let mut hop1_dedup: HashSet<(i64, i64, usize)> = HashSet::new();
         for e in &all_edges {
             if e.dst_symbol_id == Some(target.id)
@@ -6601,8 +6676,18 @@ impl GraphStore {
                         continue;
                     }
                     let fpath = src_file.map(|f| f.path.clone()).unwrap_or_default();
+                    let qname = src_sym
+                        .map(|s| s.qualified_name.clone())
+                        .unwrap_or_default();
                     let neg_w = -((e.weight * 1_000_000.0) as i64);
-                    hop1_ranked.push((edge_kind_priority(e.kind), neg_w, fpath, line, src_sid));
+                    hop1_ranked.push((
+                        edge_kind_priority(e.kind),
+                        neg_w,
+                        fpath,
+                        line,
+                        qname,
+                        src_sid,
+                    ));
                 }
             }
         }
@@ -6611,9 +6696,10 @@ impl GraphStore {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
         });
         let mut frontier: Vec<i64> = Vec::with_capacity(24);
-        for (_, _, _, _, src_sid) in hop1_ranked.into_iter().take(24) {
+        for (_, _, _, _, _, src_sid) in hop1_ranked.into_iter().take(24) {
             if visited_up.insert(src_sid) {
                 frontier.push(src_sid);
             }
@@ -6652,36 +6738,64 @@ impl GraphStore {
                     sym_map.insert(s.id, s);
                 }
             }
-            // Rank next-hop candidates by (-weight, file_path, line) and cap generously above
+            // Rank next-hop candidates by (-weight, file_path, line, qname) and cap generously above
             // `compute_impact`'s own limits (`take(16)` for Hop 3, `truncate(16)` for Deeper).
-            let mut next_ranked: Vec<(i64, String, usize, i64)> = Vec::new();
+            // Pick the best edge per `src_sid` independent of SQLite edge-id order.
+            let mut best_by_sid: crate::model::FastMap<i64, (i64, String, usize, String)> =
+                crate::model::FastMap::default();
             for e in &hop_edges {
                 if let Some(src_sid) = e.src_symbol_id {
-                    if visited_up.insert(src_sid) {
-                        let is_t = sym_map.get(&src_sid).map(|s| s.is_test).unwrap_or(false)
-                            || file_map.get(&e.src_file_id).map(|f| f.is_test).unwrap_or(false);
-                        if !is_t {
-                            let fpath = file_map
-                                .get(&e.src_file_id)
-                                .map(|f| f.path.clone())
-                                .unwrap_or_default();
-                            let line = e.line.unwrap_or(1);
-                            let neg_w = -((e.weight * 1_000_000.0) as i64);
-                            next_ranked.push((neg_w, fpath, line, src_sid));
+                    if visited_up.contains(&src_sid) {
+                        continue;
+                    }
+                    let src_sym = sym_map.get(&src_sid);
+                    let is_t = src_sym.map(|s| s.is_test).unwrap_or(false)
+                        || file_map.get(&e.src_file_id).map(|f| f.is_test).unwrap_or(false);
+                    if is_t {
+                        continue;
+                    }
+                    let fpath = file_map
+                        .get(&e.src_file_id)
+                        .map(|f| f.path.clone())
+                        .unwrap_or_default();
+                    let qname = src_sym
+                        .map(|s| s.qualified_name.clone())
+                        .unwrap_or_default();
+                    let line = e.line.unwrap_or(1);
+                    let neg_w = -((e.weight * 1_000_000.0) as i64);
+                    let key = (neg_w, fpath, line, qname);
+                    match best_by_sid.entry(src_sid) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(key);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            if key < *o.get() {
+                                o.insert(key);
+                            }
                         }
                     }
                 }
             }
+            let mut next_ranked: Vec<(i64, String, usize, String, i64)> = best_by_sid
+                .into_iter()
+                .map(|(sid, (neg_w, fpath, line, qname))| (neg_w, fpath, line, qname, sid))
+                .collect();
+            next_ranked.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
             let next_cap = if hop == eff_depth { 32 } else { 48 };
             if next_ranked.len() > next_cap {
-                next_ranked.sort_by(|a, b| {
-                    a.0.cmp(&b.0)
-                        .then_with(|| a.1.cmp(&b.1))
-                        .then_with(|| a.2.cmp(&b.2))
-                });
                 next_ranked.truncate(next_cap);
             }
-            let next_sids: Vec<i64> = next_ranked.into_iter().map(|(_, _, _, sid)| sid).collect();
+            let mut next_sids: Vec<i64> = Vec::with_capacity(next_ranked.len());
+            for (_, _, _, _, sid) in next_ranked {
+                if visited_up.insert(sid) {
+                    next_sids.push(sid);
+                }
+            }
             push_unique_edges(&mut all_edges, &mut seen_edges, hop_edges);
             frontier = next_sids;
         }

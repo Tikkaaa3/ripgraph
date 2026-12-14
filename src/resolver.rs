@@ -2331,10 +2331,10 @@ fn dedup_resolved_edges(edges: Vec<ResolvedEdge>) -> Vec<ResolvedEdge> {
             2
         }
     };
-    let mut best: HashMap<
+    let mut best: crate::model::FastMap<
         (i64, i64, Option<i64>, Option<i64>, EdgeKind, Option<usize>),
         ResolvedEdge,
-    > = HashMap::with_capacity(edges.len());
+    > = crate::model::FastMap::with_capacity_and_hasher(edges.len(), Default::default());
     for e in edges {
         let key = (
             e.src_file_id,
@@ -2352,9 +2352,13 @@ fn dedup_resolved_edges(edges: Vec<ResolvedEdge>) -> Vec<ResolvedEdge> {
                 } else if e.weight < prev.weight {
                     false
                 } else if e.kind == EdgeKind::Imports {
-                    import_detail_prio(&e.detail) > import_detail_prio(&prev.detail)
+                    let np = import_detail_prio(&e.detail);
+                    let pp = import_detail_prio(&prev.detail);
+                    np > pp || (np == pp && e.detail.as_ref() < prev.detail.as_ref())
                 } else {
-                    !prev.detail.starts_with("reexport:") && e.detail.starts_with("reexport:")
+                    let nr = e.detail.starts_with("reexport:");
+                    let pr = prev.detail.starts_with("reexport:");
+                    (nr && !pr) || (nr == pr && e.detail.as_ref() < prev.detail.as_ref())
                 }
             }
         };
@@ -2362,7 +2366,18 @@ fn dedup_resolved_edges(edges: Vec<ResolvedEdge>) -> Vec<ResolvedEdge> {
             best.insert(key, e);
         }
     }
-    best.into_values().collect()
+    let mut out: Vec<ResolvedEdge> = best.into_values().collect();
+    out.sort_unstable_by(|a, b| {
+        a.src_file_id
+            .cmp(&b.src_file_id)
+            .then_with(|| a.dst_file_id.cmp(&b.dst_file_id))
+            .then_with(|| a.src_symbol_id.cmp(&b.src_symbol_id))
+            .then_with(|| a.dst_symbol_id.cmp(&b.dst_symbol_id))
+            .then_with(|| a.kind.as_code().cmp(&b.kind.as_code()))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.detail.as_ref().cmp(b.detail.as_ref()))
+    });
+    out
 }
 
 pub fn build_cochange_edges(
@@ -2467,9 +2482,11 @@ fn resolve_with_history_opts(
         store.open_readonly()?
     };
     let cfg_scan = cfg.unwrap_or_else(|| config_scan(repo_root));
-    // Take R-d bulk S2 blobs before opening the inner resolution frame.
+    // Take R-d bulk S2 blobs and heading docs before opening the inner resolution frame.
     let handed_blobs = store.take_bulk_resolver_blobs();
+    let handed_heading_docs = store.take_bulk_heading_docs();
     let handed_blobs = (!handed_blobs.is_empty()).then_some(handed_blobs);
+    let handed_heading_docs = handed_blobs.is_some().then_some(handed_heading_docs);
     // Run resolution in an inner call that returns the open bulk EdgeBatchWriter so ALL
     // resolver maps, symbol vectors, and import tables are dropped BEFORE `edge_indexes`
     // and `edge_commit` (avoiding heap free() spilling into `meta` and reducing peak RAM).
@@ -2481,6 +2498,7 @@ fn resolve_with_history_opts(
             drop_indexes,
             build_ingest_indexes,
             handed_blobs,
+            handed_heading_docs,
             history,
             &cfg_scan,
             timer,
@@ -2534,6 +2552,7 @@ pub fn resolve_and_store_scoped_edges(
                 files_added_or_deleted,
             },
             None,
+            None,
             &cfg_scan,
             None,
             None,
@@ -2557,6 +2576,7 @@ fn resolve_and_store_edges_bulk_inner<'s>(
     drop_indexes: bool,
     build_ingest_indexes: bool,
     handed_blobs: Option<Vec<(FileRecord, i64, Vec<u8>)>>,
+    handed_heading_docs: Option<crate::model::FastMap<i64, String>>,
     history: History<'_>,
     cfg_scan: &ConfigScan,
     timer: &mut crate::StageTimer,
@@ -2587,6 +2607,7 @@ fn resolve_and_store_edges_bulk_inner<'s>(
         },
         ResolveScope::Full { history },
         handed_blobs,
+        handed_heading_docs,
         cfg_scan,
         idx_handle,
         ckpt_db_path,
@@ -2630,6 +2651,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     writer_src: WriterSource<'s, 'w>,
     scope: ResolveScope<'_>,
     handed_blobs: Option<Vec<(FileRecord, i64, Vec<u8>)>>,
+    handed_heading_docs: Option<crate::model::FastMap<i64, String>>,
     cfg_scan: &ConfigScan,
     idx_handle: Option<std::thread::JoinHandle<Result<()>>>,
     ckpt_db_path: Option<PathBuf>,
@@ -2742,6 +2764,20 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
         drop(blobs);
+        if !headings.is_empty() {
+            let mut h_docs = match handed_heading_docs {
+                Some(map) => map,
+                None => {
+                    let heading_ids: Vec<i64> = headings.iter().map(|h| h.1).collect();
+                    reader.load_heading_docs_by_ids(&heading_ids)?
+                }
+            };
+            for h in &mut headings {
+                if let Some(doc) = h_docs.remove(&h.1) {
+                    h.4 = doc;
+                }
+            }
+        }
         timer.mark("resolver_load", &[]);
         timer.mark("resolver_order", &[]);
         (
@@ -3531,7 +3567,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             imports_by_file.entry(*fid).or_default().push(idx);
         }
     }
-    let imports_work: Vec<(i64, Vec<usize>)> = imports_by_file.into_iter().collect();
+    let mut imports_work: Vec<(i64, Vec<usize>)> = imports_by_file.into_iter().collect();
+    imports_work.sort_unstable_by_key(|(fid, _)| *fid);
     let imports_work_len = imports_work.len() as u128;
 
     struct FileLayer1Out {
@@ -4511,6 +4548,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 entry.push(child.clone());
             }
         }
+    }
+    for subs in subclasses_by_base.values_mut() {
+        subs.sort_unstable();
     }
 
     let mut py_property_ids: HashSet<i64> = HashSet::new();
