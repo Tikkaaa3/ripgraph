@@ -138,3 +138,38 @@ class Pool {
         "const hashFn = require('./hash').computeHash; hashFn() must resolve to computeHash"
     );
 }
+
+#[test]
+fn bundled_constructors_do_not_link_to_unrelated_closures() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "bundle.js",
+        r#"(function () {
+    class n {}
+    function buildOne() { return new n(); }
+})();
+(function () {
+    class n {}
+    function buildTwo() { return new n(); }
+})();
+class Unique {}
+function buildUnique() { return new Unique(); }
+"#,
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let calls: Vec<_> = store.all_edges().unwrap().into_iter()
+        .filter(|e| e.kind == EdgeKind::Calls)
+        .collect();
+    assert_eq!(symbols.iter().filter(|s| s.name == "n").count(), 2);
+    let unique = symbols.iter().find(|s| s.name == "Unique").unwrap();
+    assert!(calls.iter().any(|e| e.dst_symbol_id == Some(unique.id)));
+    for edge in calls {
+        let target = symbols.iter().find(|s| Some(s.id) == edge.dst_symbol_id).unwrap();
+        if target.name == "n" {
+            assert_eq!(Some(target.start_line + 1), edge.line);
+        }
+    }
+}

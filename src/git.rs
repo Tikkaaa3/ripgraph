@@ -1,4 +1,4 @@
-use crate::model::Language;
+use crate::model::{Language, SkippedSummary};
 use anyhow::Result;
 use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +36,29 @@ pub(crate) fn is_resolver_config_filename(fname: &str) -> bool {
             | "Cargo.toml"
             | "go.mod"
     ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
+}
+
+// Each worker must retain its smallest paths, regardless of parallel traversal order.
+// The global smallest paths are then guaranteed to be in the merged sample.
+fn sample_unsupported(paths: &mut Vec<String>, path: String) {
+    if path.is_empty() {
+        return;
+    }
+    if let Err(pos) = paths.binary_search(&path) {
+        if pos < SkippedSummary::MAX_SAMPLE_PATHS {
+            paths.insert(pos, path);
+            paths.truncate(SkippedSummary::MAX_SAMPLE_PATHS);
+        }
+    }
+}
+
+#[test]
+fn unsupported_samples_keep_smallest_paths_even_when_seen_last() {
+    let mut paths = Vec::new();
+    for path in ["z", "y", "x", "w", "v", "a", "a", "u", ""] {
+        sample_unsupported(&mut paths, path.to_owned());
+    }
+    assert_eq!(paths, ["a", "u", "v", "w", "x"]);
 }
 
 /// Walk the repository in parallel, returning `(source_files_with_stats, config_files, dir_stats)` in one pass.
@@ -189,13 +212,9 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
                             }
                         } else {
                             buf.unsup_count += 1;
-                            if buf.unsup_samples.len() < 5 {
-                                if let Ok(rel) = abs.strip_prefix(repo_root) {
-                                    let rel_norm = rel.to_string_lossy().replace('\\', "/");
-                                    if !rel_norm.is_empty() {
-                                        buf.unsup_samples.push(rel_norm);
-                                    }
-                                }
+                            if let Ok(rel) = abs.strip_prefix(repo_root) {
+                                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                                sample_unsupported(&mut buf.unsup_samples, rel_norm);
                             }
                         }
                     }
@@ -215,7 +234,7 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
     dirs.dedup_by(|a, b| a.0 == b.0);
     unsup_samples.sort();
     unsup_samples.dedup();
-    unsup_samples.truncate(5);
+    unsup_samples.truncate(SkippedSummary::MAX_SAMPLE_PATHS);
     Ok((files, configs, dirs, (unsup_count, unsup_samples)))
 }
 

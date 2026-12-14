@@ -5320,6 +5320,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            // Bundlers reuse short constructor names in independent closures. A file
+            // match alone cannot distinguish them. Prefer an explicit local binding.
+            if src_file.language == Language::JavaScript && class_hits.len() > 1 {
+                if let Some(target) = lookup_local_bind(callee_name)
+                    .and_then(|binding| binding.strip_prefix("@fn:"))
+                {
+                    class_hits.retain(|(s, _, _)| s.qualified_name == target);
+                }
+                if class_hits.len() != 1 {
+                    continue;
+                }
+            }
             // 1b. Explicit imported binding (`const Em = require('./emitter'); new Em()` or aliased import)
             if class_hits.is_empty() {
                 if let Some((dst_fid, orig_opt)) =
