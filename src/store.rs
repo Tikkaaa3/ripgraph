@@ -2985,24 +2985,26 @@ impl GraphStore {
         Ok((syms, headings, fn_returns))
     }
 
-    /// Load `doc` prose only for Markdown `heading` rows in the given file IDs using
-    /// `idx_symbols_file` (typically tens of Markdown files per repo) so S2 `resolver_inputs`
-    /// blobs do not duplicate raw Markdown text on disk and `resolver_load` never full-scans `symbols`.
-    pub(crate) fn load_heading_docs_for_files(
+    /// Load `doc` prose only for Markdown `heading` symbol IDs using `symbols`'s
+    /// `INTEGER PRIMARY KEY` (which always exists even while secondary ingest indexes
+    /// are deferred during bulk indexing) so S2 `resolver_inputs` blobs do not duplicate
+    /// raw Markdown text on disk and `resolver_load` stays sub-millisecond.
+    pub(crate) fn load_heading_docs_by_ids(
         &self,
-        fids: &[i64],
+        ids: &[i64],
     ) -> Result<crate::model::FastMap<i64, String>> {
-        let mut out = crate::model::FastMap::default();
-        if fids.is_empty() {
+        let mut out = crate::model::FastMap::with_capacity_and_hasher(ids.len(), Default::default());
+        if ids.is_empty() {
             return Ok(out);
         }
         let mut stmt = self
             .conn
-            .prepare("SELECT id, doc FROM symbols WHERE file_id = ?1 AND kind = 'heading' AND doc != ''")?;
-        for &fid in fids {
-            let mut rows = stmt.query(params![fid])?;
-            while let Some(r) = rows.next()? {
-                out.insert(r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
+            .prepare("SELECT doc FROM symbols WHERE id = ?1")?;
+        for &id in ids {
+            if let Some(doc) = stmt.query_row(params![id], |r| r.get::<_, String>(0)).optional()? {
+                if !doc.is_empty() {
+                    out.insert(id, doc);
+                }
             }
         }
         Ok(out)

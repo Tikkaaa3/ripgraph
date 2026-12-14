@@ -2758,10 +2758,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         drop(blobs);
         if !headings.is_empty() {
-            let mut heading_fids: Vec<i64> = headings.iter().map(|h| h.0).collect();
-            heading_fids.sort_unstable();
-            heading_fids.dedup();
-            let h_docs = reader.load_heading_docs_for_files(&heading_fids)?;
+            let heading_ids: Vec<i64> = headings.iter().map(|h| h.1).collect();
+            let h_docs = reader.load_heading_docs_by_ids(&heading_ids)?;
             for h in &mut headings {
                 if let Some(doc) = h_docs.get(&h.1) {
                     h.4 = doc.clone();
