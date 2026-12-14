@@ -14,6 +14,22 @@ pub fn is_name_only_detail(detail: &str) -> bool {
     )
 }
 
+/// Count matching leading directory segments between two repo-relative file paths
+/// (ignoring the filenames). Used to prefer same-package / closer definitions and callers
+/// over alphabetically earlier paths in monorepos (e.g. `guava/...` vs `android/guava/...`).
+pub(crate) fn shared_dir_prefix_depth(a: &str, b: &str) -> usize {
+    let dir_a = a.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let dir_b = b.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if dir_a.is_empty() || dir_b.is_empty() {
+        return 0;
+    }
+    dir_a
+        .split('/')
+        .zip(dir_b.split('/'))
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
 fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
     src.file_id == ancestor.file_id
         && crate::model::is_nested_sig(&src.signature)
@@ -3076,6 +3092,99 @@ impl CodeGraph {
         let mut hop2_callers: Vec<ImpactCaller> = Vec::new();
         let mut hop2_sym_ids: HashSet<i64> = HashSet::new();
         let mut hop2_seen: HashSet<(Option<i64>, i64, usize)> = HashSet::new();
+        // Track files already represented in the impact answer (target + Hop-1 + selected Hop-2/3)
+        // so capped fan-in selections prefer callers from new files and paths close to the target
+        // rather than crowding all slots with alphabetically-early duplicates.
+        let mut answer_file_ids: HashSet<i64> = HashSet::new();
+        answer_file_ids.insert(target.file_id);
+        for h1 in &hop1_callers {
+            if let Some(ref s) = h1.symbol {
+                answer_file_ids.insert(s.file_id);
+            }
+        }
+
+        let select_capped_edges = |prod_in_edges: &mut Vec<usize>,
+                                   cap: usize,
+                                   parent_path: &str,
+                                   seen_files: &mut HashSet<i64>|
+         -> Vec<usize> {
+            prod_in_edges.sort_by(|&a_idx, &b_idx| {
+                let ea = &self.edges[a_idx];
+                let eb = &self.edges[b_idx];
+                let sa = ea.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                let sb = eb.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                let fa_seen = sa
+                    .map(|s| seen_files.contains(&s.file_id))
+                    .unwrap_or(true);
+                let fb_seen = sb
+                    .map(|s| seen_files.contains(&s.file_id))
+                    .unwrap_or(true);
+                let pa = sa.map(|s| s.file_path.as_str()).unwrap_or("");
+                let pb = sb.map(|s| s.file_path.as_str()).unwrap_or("");
+                let ta = shared_dir_prefix_depth(pa, &target.file_path);
+                let tb = shared_dir_prefix_depth(pb, &target.file_path);
+                let pra = shared_dir_prefix_depth(pa, parent_path);
+                let prb = shared_dir_prefix_depth(pb, parent_path);
+                fa_seen
+                    .cmp(&fb_seen)
+                    .then_with(|| {
+                        eb.weight
+                            .partial_cmp(&ea.weight)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| tb.cmp(&ta))
+                    .then_with(|| prb.cmp(&pra))
+                    .then_with(|| pa.cmp(pb))
+                    .then_with(|| {
+                        ea.line
+                            .or_else(|| sa.map(|s| s.start_line))
+                            .cmp(&eb.line.or_else(|| sb.map(|s| s.start_line)))
+                    })
+                    .then_with(|| {
+                        sa.map(|s| s.qualified_name.as_str())
+                            .cmp(&sb.map(|s| s.qualified_name.as_str()))
+                    })
+            });
+
+            if prod_in_edges.len() <= cap {
+                for &eidx in prod_in_edges.iter() {
+                    if let Some(sid) = self.edges[eidx].src_symbol_id {
+                        if let Some(s) = self.symbols.get(&sid) {
+                            seen_files.insert(s.file_id);
+                        }
+                    }
+                }
+                return prod_in_edges.clone();
+            }
+
+            let mut selected: Vec<usize> = Vec::with_capacity(cap);
+            let mut deferred: Vec<usize> = Vec::new();
+            let mut picked_files_here: HashSet<i64> = HashSet::new();
+            for &eidx in prod_in_edges.iter() {
+                if selected.len() >= cap {
+                    break;
+                }
+                let fid = self.edges[eidx]
+                    .src_symbol_id
+                    .and_then(|id| self.symbols.get(&id))
+                    .map(|s| s.file_id);
+                if let Some(f) = fid {
+                    if picked_files_here.insert(f) {
+                        seen_files.insert(f);
+                        selected.push(eidx);
+                        continue;
+                    }
+                }
+                deferred.push(eidx);
+            }
+            for eidx in deferred {
+                if selected.len() >= cap {
+                    break;
+                }
+                selected.push(eidx);
+            }
+            selected
+        };
 
         if max_depth >= 2 {
             for h1 in hop1_callers.iter().take(24) {
@@ -3125,30 +3234,6 @@ impl CodeGraph {
                         true
                     })
                     .collect();
-                // Sort by content key before applying `edge_cap` so the kept Hop-2 callers never
-                // depend on edge-id order across fresh or incrementally synced indexes.
-                prod_in_edges.sort_by(|&a_idx, &b_idx| {
-                    let ea = &self.edges[a_idx];
-                    let eb = &self.edges[b_idx];
-                    let sa = ea.src_symbol_id.and_then(|id| self.symbols.get(&id));
-                    let sb = eb.src_symbol_id.and_then(|id| self.symbols.get(&id));
-                    eb.weight
-                        .partial_cmp(&ea.weight)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| {
-                            sa.map(|s| s.file_path.as_str())
-                                .cmp(&sb.map(|s| s.file_path.as_str()))
-                        })
-                        .then_with(|| {
-                            ea.line
-                                .or_else(|| sa.map(|s| s.start_line))
-                                .cmp(&eb.line.or_else(|| sb.map(|s| s.start_line)))
-                        })
-                        .then_with(|| {
-                            sa.map(|s| s.qualified_name.as_str())
-                                .cmp(&sb.map(|s| s.qualified_name.as_str()))
-                        })
-                });
 
                 // Diversify Hop-2 across Hop-1 symbols: when a target has multiple distinct Hop-1
                 // prod callers, cap each Hop-1 symbol to at most 4 Hop-2 callers (or 3 for >20 fan-in)
@@ -3161,7 +3246,13 @@ impl CodeGraph {
                 } else {
                     prod_in_edges.len()
                 };
-                for &eidx in prod_in_edges.iter().take(edge_cap) {
+                let kept_edges = select_capped_edges(
+                    &mut prod_in_edges,
+                    edge_cap,
+                    &h1_sym.file_path,
+                    &mut answer_file_ids,
+                );
+                for eidx in kept_edges {
                     let e = &self.edges[eidx];
                     let Some(h2_sid) = e.src_symbol_id else {
                         continue;
@@ -3207,6 +3298,7 @@ impl CodeGraph {
         let mut hop3_callers: Vec<ImpactCaller> = Vec::new();
         let mut hop3_sym_ids: HashSet<i64> = HashSet::new();
         let mut hop3_seen_pair: HashSet<(i64, i64)> = HashSet::new();
+        let pre_hop3_files = answer_file_ids.clone();
 
         if max_depth >= 3 {
             let multi_h2 = hop2_callers.len() >= 3;
@@ -3246,30 +3338,6 @@ impl CodeGraph {
                                 .unwrap_or(false))
                     })
                     .collect();
-                // Sort by content key before applying `per_h2_cap` so the kept Hop-3 callers never
-                // depend on edge-id order across fresh or incrementally synced indexes.
-                prod_in_edges.sort_by(|&a_idx, &b_idx| {
-                    let ea = &self.edges[a_idx];
-                    let eb = &self.edges[b_idx];
-                    let sa = ea.src_symbol_id.and_then(|id| self.symbols.get(&id));
-                    let sb = eb.src_symbol_id.and_then(|id| self.symbols.get(&id));
-                    eb.weight
-                        .partial_cmp(&ea.weight)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| {
-                            sa.map(|s| s.file_path.as_str())
-                                .cmp(&sb.map(|s| s.file_path.as_str()))
-                        })
-                        .then_with(|| {
-                            ea.line
-                                .or_else(|| sa.map(|s| s.start_line))
-                                .cmp(&eb.line.or_else(|| sb.map(|s| s.start_line)))
-                        })
-                        .then_with(|| {
-                            sa.map(|s| s.qualified_name.as_str())
-                                .cmp(&sb.map(|s| s.qualified_name.as_str()))
-                        })
-                });
 
                 // Diversify Hop-3 across Hop-2 callers (at most 3 distinct Hop-3 callers per Hop-2
                 // symbol when multiple Hop-2 chains exist) so one popular helper never hogs all slots.
@@ -3278,8 +3346,14 @@ impl CodeGraph {
                 } else {
                     prod_in_edges.len()
                 };
+                let kept_edges = select_capped_edges(
+                    &mut prod_in_edges,
+                    per_h2_cap,
+                    &h2_sym.file_path,
+                    &mut answer_file_ids,
+                );
                 let mut added_for_h2 = 0usize;
-                for &eidx in &prod_in_edges {
+                for eidx in kept_edges {
                     if added_for_h2 >= per_h2_cap {
                         break;
                     }
@@ -3321,6 +3395,50 @@ impl CodeGraph {
                 }
             }
         }
+        if hop3_callers.len() > 16 {
+            hop3_callers.sort_by(|a, b| {
+                let fa_seen = a
+                    .symbol
+                    .as_ref()
+                    .map(|s| pre_hop3_files.contains(&s.file_id))
+                    .unwrap_or(true);
+                let fb_seen = b
+                    .symbol
+                    .as_ref()
+                    .map(|s| pre_hop3_files.contains(&s.file_id))
+                    .unwrap_or(true);
+                let ta = shared_dir_prefix_depth(&a.file_path, &target.file_path);
+                let tb = shared_dir_prefix_depth(&b.file_path, &target.file_path);
+                fa_seen
+                    .cmp(&fb_seen)
+                    .then_with(|| {
+                        b.edge_weight
+                            .partial_cmp(&a.edge_weight)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| tb.cmp(&ta))
+                    .then_with(|| a.file_path.cmp(&b.file_path))
+                    .then_with(|| a.line.cmp(&b.line))
+                    .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
+            });
+            let mut kept: Vec<ImpactCaller> = Vec::with_capacity(16);
+            let mut deferred: Vec<ImpactCaller> = Vec::new();
+            let mut picked_h3_files: HashSet<String> = HashSet::new();
+            for item in hop3_callers {
+                if kept.len() < 16 && picked_h3_files.insert(item.file_path.clone()) {
+                    kept.push(item);
+                } else {
+                    deferred.push(item);
+                }
+            }
+            for item in deferred {
+                if kept.len() >= 16 {
+                    break;
+                }
+                kept.push(item);
+            }
+            hop3_callers = kept;
+        }
         hop3_callers.sort_by(|a, b| {
             b.edge_weight
                 .partial_cmp(&a.edge_weight)
@@ -3329,7 +3447,6 @@ impl CodeGraph {
                 .then_with(|| a.line.cmp(&b.line))
                 .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
         });
-        hop3_callers.truncate(16);
 
         // 4. Deeper production frontier (Hop 4+ when max_depth>=3, or Hop 3+ when max_depth==2).
         // When max_depth >= 3 and the production Hop-4 frontier is compact (1..=10), preserve
@@ -3951,9 +4068,31 @@ impl CodeGraph {
                         nexts.push((dst, e.line));
                     }
                     // Keep the earliest call site per destination before the three-path cap.
+                    // Prefer neighbors sharing a longer directory prefix with the current node and
+                    // destination so monorepos (e.g. `guava/` vs `android/guava/`) stay in-tree
+                    // instead of drifting toward alphabetically earlier paths.
+                    let cur_path = self
+                        .symbols
+                        .get(&cur_id)
+                        .map(|s| s.file_path.as_str())
+                        .unwrap_or("");
+                    let dst_goal_path = self
+                        .symbols
+                        .get(&dst_id)
+                        .map(|s| s.file_path.as_str())
+                        .unwrap_or("");
                     nexts.sort_by_key(|(id, ln)| (*id, *ln));
                     nexts.dedup_by_key(|(id, _)| *id);
-                    nexts.sort_by_key(|(id, ln)| (self.symbols.get(id).map(Symbol::content_key), *ln));
+                    nexts.sort_by_key(|(id, ln)| {
+                        let s = self.symbols.get(id);
+                        let p = s.map(|sym| sym.file_path.as_str()).unwrap_or("");
+                        (
+                            std::cmp::Reverse(shared_dir_prefix_depth(p, cur_path)),
+                            std::cmp::Reverse(shared_dir_prefix_depth(p, dst_goal_path)),
+                            s.map(Symbol::content_key),
+                            *ln,
+                        )
+                    });
 
                     for (dst, line) in nexts {
                         let next_hops = cur_hops + 1;
