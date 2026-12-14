@@ -14,8 +14,42 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "50";
+const SCHEMA_VERSION: &str = "51";
 const BULK_BATCH_ROWS: usize = 64;
+
+// The high byte is reserved for compressed per-file records. Fingerprints are
+// computed over the logical bytes before compression, so sync sees the same inputs.
+const PACKED_BLOB: u8 = 0xff;
+const MAX_PACKED_INPUT: usize = 64 * 1024 * 1024;
+
+fn pack_blob(bytes: Vec<u8>) -> Vec<u8> {
+    if !(512..=MAX_PACKED_INPUT).contains(&bytes.len()) {
+        return bytes;
+    }
+    let mut packed = Vec::with_capacity(bytes.len());
+    packed.push(PACKED_BLOB);
+    packed.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    packed.resize(5 + lz4_flex::block::get_maximum_output_size(bytes.len()), 0);
+    match lz4_flex::block::compress_into(&bytes, &mut packed[5..]) {
+        Ok(n) if n + 5 < bytes.len() => {
+            packed.truncate(n + 5);
+            packed
+        }
+        _ => bytes,
+    }
+}
+
+fn unpack_blob(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+    if bytes.first() != Some(&PACKED_BLOB) {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let size = u32::from_le_bytes(bytes.get(1..5).context("truncated blob")?.try_into()?) as usize;
+    anyhow::ensure!((512..=MAX_PACKED_INPUT).contains(&size), "invalid blob length");
+    let mut raw = vec![0; size];
+    let n = lz4_flex::block::decompress_into(&bytes[5..], &mut raw)?;
+    anyhow::ensure!(n == size, "truncated compressed blob");
+    Ok(Cow::Owned(raw))
+}
 
 fn multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
     let mut sql = String::with_capacity(prefix.len() + rows * (cols * 2 + 3));
@@ -342,10 +376,21 @@ pub struct ResolvedEdge {
     pub detail: Cow<'static, str>,
 }
 
+// SQLite integers store common hundredths in one byte. Keep arbitrary weights
+// as REAL whenever conversion would change even one bit.
+fn stored_weight(w: f64) -> rusqlite::types::Value {
+    let code = (w * 100.0).round() as i64;
+    if (code as f64 / 100.0).to_bits() == w.to_bits() {
+        rusqlite::types::Value::Integer(code)
+    } else {
+        rusqlite::types::Value::Real(w)
+    }
+}
+
 type EncodedEdgeRow = (i64, i64, Option<i64>, Option<i64>, i64, f64, Option<i64>, i64);
 
 const EDGE_INSERT_PREFIX: &str =
-    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)";
+    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id)";
 
 pub struct EdgeBatchWriter<'conn> {
     tx: rusqlite::Transaction<'conn>,
@@ -402,7 +447,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
             stmt.raw_bind_parameter(base + 3, r.2)?;
             stmt.raw_bind_parameter(base + 4, r.3)?;
             stmt.raw_bind_parameter(base + 5, r.4)?;
-            stmt.raw_bind_parameter(base + 6, r.5)?;
+            stmt.raw_bind_parameter(base + 6, stored_weight(r.5))?;
             stmt.raw_bind_parameter(base + 7, r.6)?;
             stmt.raw_bind_parameter(base + 8, r.7)?;
         }
@@ -416,11 +461,11 @@ impl<'conn> EdgeBatchWriter<'conn> {
             return Ok(());
         }
         let mut stmt = self.tx.prepare_cached(
-            "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)
+            "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for r in self.buf.drain(..) {
-            stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7])?;
+            stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7])?;
         }
         Ok(())
     }
@@ -449,11 +494,11 @@ impl<'conn> EdgeBatchWriter<'conn> {
             }
             if !pending.is_empty() {
                 let mut stmt = self.tx.prepare_cached(
-                    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)
+                    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?;
                 for r in pending {
-                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7])?;
+                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7])?;
                     if let Some(dst_sid) = r.3 {
                         self.dirty_syms.insert(dst_sid);
                     }
@@ -652,12 +697,12 @@ pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
         path_tokens,
         file_content_tokens,
         sym_tokens,
-        call_blob,
+        call_blob: pack_blob(call_blob),
         n_calls,
         call_names,
         py_prop_sets,
-        binding_blob,
-        resolver_blob,
+        binding_blob: pack_blob(binding_blob),
+        resolver_blob: pack_blob(resolver_blob),
     }
 }
 
@@ -898,7 +943,6 @@ impl Drop for FkOffGuard<'_> {
 const INGEST_INDEXES_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_call_names_name ON call_names(callee_name);
     CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
-    CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
     CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
@@ -1529,13 +1573,16 @@ impl GraphStore {
                 src_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
                 dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
                 kind INTEGER NOT NULL,
-                weight REAL NOT NULL,
+                weight_code NOT NULL,
+                weight REAL GENERATED ALWAYS AS (
+                    CASE WHEN typeof(weight_code) = 'integer'
+                         THEN weight_code / 100.0 ELSE weight_code END
+                ) VIRTUAL,
                 line INTEGER,
                 detail_id INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
-            CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
             CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
@@ -2959,7 +3006,7 @@ impl GraphStore {
             let mut rows = call_stmt.query(params![min_fid, max_fid])?;
             while let Some(r) = rows.next()? {
                 let fid: i64 = r.get(0)?;
-                let blob = r.get_ref(1)?.as_blob()?.to_vec();
+                let blob = unpack_blob(r.get_ref(1)?.as_blob()?)?.into_owned();
                 calls.push((fid, blob));
             }
         }
@@ -2968,7 +3015,7 @@ impl GraphStore {
             let mut rows = bind_stmt.query(params![min_fid, max_fid])?;
             while let Some(r) = rows.next()? {
                 let fid: i64 = r.get(0)?;
-                let blob = r.get_ref(1)?.as_blob()?.to_vec();
+                let blob = unpack_blob(r.get_ref(1)?.as_blob()?)?.into_owned();
                 binds.push((fid, blob));
             }
         }
@@ -3014,7 +3061,10 @@ impl GraphStore {
                 .query_row(params![fid], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
                 .optional()?
                 .unwrap_or_default();
-            out.push((fid, cblob, bblob));
+            let unpack = |v: Vec<u8>| -> Result<Vec<u8>> {
+                if v.first() == Some(&PACKED_BLOB) { Ok(unpack_blob(&v)?.into_owned()) } else { Ok(v) }
+            };
+            out.push((fid, unpack(cblob)?, unpack(bblob)?));
         }
         Ok(out)
     }
@@ -3058,6 +3108,9 @@ impl GraphStore {
             }
 
             let (mut flags, return_type) = interface::signature_inputs(kind, &sig);
+        let return_type = if return_type.is_none() && lang == Language::Php && matches!(kind, SymbolKind::Function | SymbolKind::Method) {
+            interface::php_return_type(&sig, r.get_ref(8)?.as_str()?)
+        } else { return_type };
             let (arity_min, arity_max) = if matches!(
                 lang,
                 Language::Java | Language::CSharp | Language::Cpp | Language::C
@@ -3225,7 +3278,7 @@ impl GraphStore {
         while let Some(r) = rows.next()? {
             let fid: i64 = r.get(0)?;
             let blob = r.get_ref(1)?.as_blob()?;
-            crate::callblob::decode(blob, fid, &mut out)?;
+            crate::callblob::decode(&unpack_blob(blob)?, fid, &mut out)?;
         }
         Ok(out)
     }
@@ -3245,7 +3298,7 @@ impl GraphStore {
         while let Some(r) = rows.next()? {
             let fid: i64 = r.get(0)?;
             let blob = r.get_ref(1)?.as_blob()?;
-            bindblob::decode_into(blob, map.entry(fid).or_default())?;
+            bindblob::decode_into(&unpack_blob(blob)?, map.entry(fid).or_default())?;
         }
         Ok(map)
     }
@@ -3263,7 +3316,7 @@ impl GraphStore {
             let mut rows = stmt.query(params![fid])?;
             while let Some(r) = rows.next()? {
                 let blob = r.get_ref(0)?.as_blob()?;
-                bindblob::decode_into(blob, map.entry(fid).or_default())?;
+                bindblob::decode_into(&unpack_blob(blob)?, map.entry(fid).or_default())?;
             }
         }
         Ok(map)
@@ -4347,7 +4400,7 @@ impl GraphStore {
         while let Some(r) = rows.next()? {
             let fid: i64 = r.get(0)?;
             let blob = r.get_ref(1)?.as_blob()?;
-            crate::callblob::decode(blob, fid, &mut out)?;
+            crate::callblob::decode(&unpack_blob(blob)?, fid, &mut out)?;
         }
         Ok(out)
     }
@@ -4397,7 +4450,7 @@ impl GraphStore {
             if let Some(r) = rows.next()? {
                 let blob = r.get_ref(0)?.as_blob()?;
                 if !blob.is_empty() {
-                    crate::callblob::decode_matching_callees(blob, fid, &wanted, &mut out)?;
+                    crate::callblob::decode_matching_callees(&unpack_blob(blob)?, fid, &wanted, &mut out)?;
                 }
             }
         }
@@ -4417,7 +4470,7 @@ impl GraphStore {
             let mut rows = stmt.query(params![fid])?;
             if let Some(r) = rows.next()? {
                 let blob = r.get_ref(0)?.as_blob()?;
-                crate::callblob::decode(blob, fid, &mut out)?;
+                crate::callblob::decode(&unpack_blob(blob)?, fid, &mut out)?;
             }
         }
         Ok(out)
@@ -4450,7 +4503,7 @@ impl GraphStore {
             while let Some(r) = rows.next()? {
                 let fid: i64 = r.get(0)?;
                 triples.clear();
-                bindblob::decode_triples(r.get_ref(1)?.as_blob()?, &mut triples)?;
+                bindblob::decode_triples(&unpack_blob(r.get_ref(1)?.as_blob()?)?, &mut triples)?;
                 for (scope, k, v) in triples.drain(..) {
                     map.entry((fid, scope)).or_default().insert(k, v);
                 }
@@ -5357,6 +5410,10 @@ impl GraphStore {
                     rank += 15;
                 }
             }
+            // Bare lookups should not let an outline-only binding mask a callable.
+            if path_filter.is_none() && s.kind.is_non_callable_member() && !sym_query_norm.contains('.') {
+                rank -= 12;
+            }
             if s.exported {
                 rank += 5;
             }
@@ -6104,11 +6161,11 @@ impl GraphStore {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = vec!["?"; chunk.len()].join(",");
+            let placeholders = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
                  FROM symbols s JOIN files f ON f.id = s.file_id
-                 WHERE s.name IN ({})
+                 WHERE s.name COLLATE NOCASE IN ({0}) AND s.name IN ({0})
                    AND s.kind IN ('enum', 'struct', 'trait', 'interface', 'type_alias', 'class')",
                 placeholders
             );
@@ -6167,14 +6224,14 @@ impl GraphStore {
             return Ok(out);
         }
 
-        // Fast path: look up all `dst_symbol_id`s matching `callee_names` via `idx_symbols_name`
+        // Fast path: look up all `dst_symbol_id`s matching `callee_names` via `idx_symbols_name_nocase`
         // and skip any whose incoming edges were already loaded in Step A (e.g. `target.id` itself!).
         // On high-fanin hubs like `Button` (1,477 caller files) or `naive_utc_now` (821 caller files),
         // driving from `dst_symbol_id` avoids scanning 250k+ unrelated outgoing edges!
         let mut dst_sids: Vec<i64> = Vec::new();
         for chunk in callee_names.chunks(300) {
-            let ph = vec!["?"; chunk.len()].join(",");
-            let sql = format!("SELECT id FROM symbols WHERE name IN ({})", ph);
+            let ph = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id FROM symbols WHERE name COLLATE NOCASE IN ({ph}) AND name IN ({ph})");
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 r.get::<_, i64>(0)
@@ -7453,7 +7510,7 @@ impl GraphStore {
             "SELECT f.path, s.qualified_name, s.start_line, s.end_line
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE s.is_test = 0 AND s.name IN ('main', 'run', 'serve')",
+             WHERE s.is_test = 0 AND s.name COLLATE NOCASE IN ('main', 'run', 'serve') AND s.name IN ('main', 'run', 'serve')",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -7736,7 +7793,8 @@ impl GraphStore {
             if let Some(kf) = kind_filter {
                 sql.push_str(&format!(" AND s.kind = '{}'", kf.as_str()));
             } else {
-                sql.push_str(" AND s.kind != 'const'");
+                // Match `CodeGraph::find_dead_symbols`: outline-only members are read, not invoked.
+                sql.push_str(" AND s.kind NOT IN ('const', 'field', 'property', 'var')");
             }
             if !report_mode {
                 sql.push_str(" ORDER BY f.path, s.start_line");

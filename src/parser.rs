@@ -2568,8 +2568,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     if (kf & (KF_CONTEXT | KF_TS_IDENT | KF_TS_TYPE_IDENT)) != 0 {
     if ctx.language == Language::Java && kind == "object_creation_expression" {
         // Anonymous class body (`new Runnable() { public void run() {} }`):
-        // suppress inner symbol emission so methods don't leak as `Outer::run`, while
-        // still attributing calls inside the anonymous body to the enclosing method.
+        // Keep a distinct outline owner without stealing calls from the enclosing method.
         let mut cur = node.walk();
         if node
             .named_children(&mut cur)
@@ -2680,6 +2679,14 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     } {
         let qname = sym.qualified_name.clone();
         let name = sym.name.clone();
+        // A C header may provide an extern prototype and an inline body in
+        // alternative preprocessor branches. Keep both linkage possibilities.
+        if ctx.language == Language::C && kind == "function_definition"
+            && !sym.exported && sym.signature.split_whitespace().any(|w| w == "inline")
+            && has_alternate_prototype(node, &name, ctx)
+        {
+            ctx.push_local_binding("<module>".into(), name.clone(), "@conditional_extern".into());
+        }
         let is_nested_sym = sym.signature.starts_with("@nested ");
         if is_nested_sym {
             ctx.seen_nested_qnames.insert(qname.clone());
@@ -2888,6 +2895,25 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         );
         ctx.ancestors[anc_idx].3 = sib_end;
     }
+}
+
+fn has_alternate_prototype(node: Node, name: &str, ctx: &ExtractCtx) -> bool {
+    let Some(branch) = node.parent() else { return false };
+    let other = match ctx.kind_of(branch) {
+        "preproc_else" | "preproc_elif" => branch.parent(),
+        "preproc_if" | "preproc_ifdef" => branch.child_by_field_name("alternative"),
+        _ => None,
+    };
+    let Some(other) = other else { return false };
+    let mut cursor = other.walk();
+    let found = other.named_children(&mut cursor).any(|decl| {
+        ctx.kind_of(decl) == "declaration"
+            && !ctx.text(decl).trim_start().starts_with("static ")
+            && decl.child_by_field_id(ctx.ids.f_declarator)
+                .and_then(|d| extract_c_declarator_name(d, ctx))
+                .is_some_and(|n| n == name)
+    });
+    found
 }
 
 fn extract_symbol<'a, 't>(
@@ -3401,7 +3427,7 @@ fn extract_symbol<'a, 't>(
                                 node,
                                 ctx,
                             ),
-                            false,
+                            ctx.kind_of(val) == "object",
                             false,
                         ));
                     }
@@ -3859,6 +3885,17 @@ fn extract_symbol<'a, 't>(
         },
         Language::CSharp | Language::Java => {
             if ctx.in_anon_class_depth > 0 {
+                if ctx.language == Language::Java && kind == "method_declaration" {
+                    let name = ctx.text(node.child_by_field_id(ctx.ids.f_name)?).trim();
+                    let mut sym = make_sym(name, SymbolKind::Method, start_line, end_line,
+                        false, Vec::new(), node, ctx);
+                    let owner = ctx.active_fn_stack.last().or_else(|| ctx.scope_stack.last())?;
+                    let body = node.parent()?.start_position();
+                    sym.qualified_name = format!("{owner}::<anonymous@{},{}>::{name}",
+                        body.row + 1, body.column + 1);
+                    sym.signature.insert_str(0, "@nested ");
+                    return Some((sym, false, false));
+                }
                 return None;
             }
             let exported = extract_java_csharp_exported(node, ctx);
@@ -10223,6 +10260,20 @@ fn extract_call<'a, 't>(
                             }
                         }
                     }
+                    // Ruby parses the LHS of obj.value = rhs as a call to value.
+                    if obj.is_some() && node.parent().is_some_and(|parent| {
+                        ctx.kind_of(parent) == "assignment"
+                            && parent.child_by_field_id(ctx.ids.f_left) == Some(node)
+                    }) {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: obj,
+                            callee_name: format!("{callee}="),
+                            line: call_line,
+                            arg_count: Some(1),
+                        });
+                        return;
+                    }
                     if !is_noise_call_with_recv(ctx.language, callee, obj.as_deref()) {
                         ctx.calls.push(ParsedCall {
                             caller_qualified_name: ctx.current_caller(),
@@ -10345,7 +10396,16 @@ fn extract_call<'a, 't>(
             let obj = node
                 .child_by_field_id(ctx.ids.f_object)
                 .or_else(|| node.child_by_field_id(ctx.ids.f_scope))
-                .map(|n| clean_php_receiver(ctx.text(n)))
+                .map(|n| {
+                    if matches!(ctx.kind_of(n), "member_call_expression" | "nullsafe_member_call_expression")
+                        && n.child_by_field_id(ctx.ids.f_object).is_some_and(|o| ctx.text(o) == "$this")
+                    {
+                        if let Some(method) = n.child_by_field_id(ctx.ids.f_name) {
+                            return ctx.text(method).to_string();
+                        }
+                    }
+                    clean_php_receiver(ctx.text(n))
+                })
                 .filter(|s| !s.is_empty());
             if let Some(callee) = name {
                 if !callee.is_empty()
@@ -12705,6 +12765,9 @@ fn is_noise_call(lang: Language, name: &str) -> bool {
             | Language::Kotlin
             | Language::Swift
     ) {
+        return false;
+    }
+    if lang == Language::JavaScript && name == "clone" {
         return false;
     }
     if name == "to_string" {

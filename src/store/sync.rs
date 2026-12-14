@@ -169,7 +169,7 @@ impl GraphStore {
             while let Some(row) = rows.next()? {
                 let fid = row.get(0)?;
                 if !affected.contains(&fid)
-                    && crate::callblob::uses_receiver(row.get_ref(1)?.as_blob()?, &types)?
+                    && crate::callblob::uses_receiver(&super::unpack_blob(row.get_ref(1)?.as_blob()?)?, &types)?
                 {
                     affected.insert(fid);
                 }
@@ -196,7 +196,7 @@ impl GraphStore {
                 let fid = row.get(0)?;
                 if !affected.contains(&fid)
                     && super::bindblob::uses_ret_or_field_hint(
-                        row.get_ref(1)?.as_blob()?,
+                        &super::unpack_blob(row.get_ref(1)?.as_blob()?)?,
                         &types,
                     )?
                 {

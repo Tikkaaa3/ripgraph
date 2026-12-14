@@ -75,6 +75,30 @@ impl<'a> PartialEq<String> for StrRef<'a> {
     }
 }
 
+const JAVA_FALLBACK_CALLS: &[&str] = &[
+    "size",
+    "length",
+    "isEmpty",
+    "hashCode",
+    "equals",
+    "toString",
+    "getClass",
+    "notify",
+    "notifyAll",
+    "wait",
+    "compareTo",
+    "clear",
+    "iterator",
+    "containsKey",
+    "containsValue",
+    "keySet",
+    "entrySet",
+    "charAt",
+    "substring",
+    "indexOf",
+    "lastIndexOf",
+];
+
 const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "new",
     "default",
@@ -185,28 +209,7 @@ const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "writeFileSync",
     "statSync",
     "len",
-    "size",
-    "length",
     "is_empty",
-    "isEmpty",
-    "hashCode",
-    "equals",
-    "toString",
-    "getClass",
-    "notify",
-    "notifyAll",
-    "wait",
-    "compareTo",
-    "clear",
-    "iterator",
-    "containsKey",
-    "containsValue",
-    "keySet",
-    "entrySet",
-    "charAt",
-    "substring",
-    "indexOf",
-    "lastIndexOf",
     "push",
     "pop",
     "get",
@@ -2947,7 +2950,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let decoded: Vec<crate::store::resblob::DecodedResolverFile> = chunk
                 .par_iter()
                 .map(|(f, first_sym_id, blob)| {
-                    let need_imps = f.language == Language::Kotlin
+                    let need_imps = matches!(f.language, Language::Kotlin | Language::C | Language::Cpp)
                         || !use_persisted_barrels
                         || scoped_set.as_ref().map_or(true, |s| s.contains(&f.id));
                     crate::store::resblob::decode(f.id, *first_sym_id, blob, need_imps)
@@ -3048,7 +3051,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if let Some(ref sset) = scoped_set {
                 let ids: Vec<_> = files
                     .iter()
-                    .filter(|f| f.language == Language::Kotlin || sset.contains(&f.id))
+                    .filter(|f| matches!(f.language, Language::Kotlin | Language::C | Language::Cpp) || sset.contains(&f.id))
                     .map(|f| f.id)
                     .collect();
                 reader.raw_imports_for_file_ids(&ids)?
@@ -3148,7 +3151,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
     }
     py_roots.sort_by(|a, b| b.len().cmp(&a.len()));
-    let ignored_calls: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
+    let common_ignored: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
+    let mut java_ignored = common_ignored.clone();
+    java_ignored.extend(JAVA_FALLBACK_CALLS.iter().copied());
     timer.mark("resolver_configs", &[]);
 
     // R-c: build file maps and heavy symbol maps in parallel (one sequential pass per map
@@ -3333,7 +3338,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             for s in &symbols {
                                 if s.is_type_checking()
                                     || s.is_nested_local()
-                                    || s.kind.is_non_callable_member()
+                                    || (s.kind.is_non_callable_member()
+                                        && !(s.kind == SymbolKind::Property && s.name.ends_with('=')))
                                 {
                                     continue;
                                 }
@@ -3834,7 +3840,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     for (idx, (fid, _, _, _, _)) in raw_imports.iter().enumerate() {
         let needed = match &scoped_set {
             None => true,
-            Some(set) => set.contains(fid),
+            // Even unchanged headers contribute to a scoped caller's include chain.
+            Some(set) => set.contains(fid) || file_by_id.get(fid)
+                .is_some_and(|f| matches!(f.language, Language::C | Language::Cpp)),
         };
         if needed {
             imports_by_file.entry(*fid).or_default().push(idx);
@@ -5128,6 +5136,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             };
             let file_imp_binds = import_bindings.get(file_id);
             let mod_local_binds = module_bindings.get(file_id);
+            let ignored_calls = if src_file.language == Language::Java {
+                &java_ignored
+            } else {
+                &common_ignored
+            };
 
             for &(caller_qname_s, receiver_s, callee_name_s, line_val, arg_count) in &decoded_calls {
                 let caller_qname = &StrRef(caller_qname_s);
@@ -6660,6 +6673,23 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .next()
                 .unwrap_or(recv);
 
+            // Attribute writers are declarations in the outline, but callable on assignment.
+            if src_file.language == Language::Ruby && callee_name.ends_with('=') {
+                let owner = if recv_tail == "self" {
+                    owner_caller.rsplit("::").nth(1).unwrap_or("")
+                } else {
+                    recv_tail
+                };
+                if let Some(methods) = syms_by_type_method.get(&(owner, callee_name.as_str())) {
+                    let mut writers = methods.iter().copied().filter(|s| {
+                        file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Ruby)
+                    });
+                    if let (Some(writer), None) = (writers.next(), writers.next()) {
+                        resolved.push((writer, 0.94, "ruby_writer"));
+                    }
+                }
+            }
+
             // 2a: `self.method()`, `this.method()`, `cls.method()`, `super().method()`, C# `base.method()`,
             // PHP `parent::method()` / `static::method()`
             let is_super_recv = recv_raw == "super"
@@ -7531,7 +7561,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 };
 
                 if let Some(type_name) = inferred_type {
-                    let mut clean_type = type_name
+                    let php_qualified = src_file.language == Language::Php && type_name.contains('\\');
+                    let ty = if php_qualified {
+                        type_name.rsplit('\\').next().unwrap_or(&type_name)
+                    } else {
+                        &type_name
+                    };
+                    let mut clean_type = ty
                         .split('<')
                         .next()
                         .unwrap_or(&type_name)
@@ -7562,7 +7598,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     // Prevents `class Model(Base)` in `use_lazy.py` from colliding with `tc/base.py:Model`
                     // or `tests/test_aliases.py:test_x::Model(BaseModel)` from colliding with `Model(RootModel)`!
                     let mut lex_cls: Option<&ResolverSymbol> = None;
-                    if caller_qname != "<module>" {
+                    if php_qualified {
+                        let suffix = format!("{}.php", type_name.replace('\\', "/"));
+                        let mut classes = syms_by_name.get(clean_type.as_str()).into_iter()
+                            .flatten().copied().filter(|c| {
+                                is_class_like(c) && file_by_id.get(&c.file_id).is_some_and(|f| {
+                                    f.path.strip_suffix(&suffix).is_some_and(|p| p.is_empty() || p.ends_with('/'))
+                                })
+                            });
+                        if let (Some(class), None) = (classes.next(), classes.next()) {
+                            lex_cls = Some(class);
+                        }
+                    }
+                    if lex_cls.is_none() && caller_qname != "<module>" {
                         let fn_cls_qname = format!("{}::{}", caller_qname, clean_type);
                         if let Some(c) = sym_by_file_qname.get(&(*file_id, fn_cls_qname.as_str())) {
                             if is_class_like(c) {
@@ -8066,7 +8114,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 && !is_self_recv_call
                 && !recv_tail_is_type
                 && !has_known_external_type
-                && !is_generic_ctor_or_stdlib
+                && (!is_generic_ctor_or_stdlib
+                    || (src_file.language == Language::JavaScript && callee_name.as_str() == "clone"))
             {
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
                     let same_file_methods: Vec<&ResolverSymbol> = list
@@ -9411,6 +9460,26 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         dst.matches_arity(argc)
                     }
                 });
+            }
+        }
+
+        if src_file.language == Language::C && resolved.len() == 1 {
+            let header = resolved[0].0;
+            if module_bindings.get(&header.file_id)
+                .and_then(|b| b.get(header.name.as_str()))
+                .is_some_and(|v| v == "@conditional_extern")
+            {
+                if let Some(defs) = syms_by_name.get(header.name.as_str()) {
+                    let mut external = defs.iter().copied().filter(|s| {
+                        s.kind == SymbolKind::Function && s.exported
+                            && file_by_id.get(&s.file_id).is_some_and(|f| f.path.ends_with(".c"))
+                            && imported_files.get(&s.file_id).is_some_and(|ids| ids.contains(&header.file_id))
+                            && arg_count.is_none_or(|k| s.matches_arity(k))
+                    });
+                    if let (Some(def), None) = (external.next(), external.next()) {
+                        resolved[0] = (def, 0.94, "conditional_extern");
+                    }
+                }
             }
         }
 

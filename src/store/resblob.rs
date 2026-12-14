@@ -128,6 +128,9 @@ pub(crate) fn encode_with_fingerprints(
     let mut sym_precomp: Vec<(u16, Option<String>)> = Vec::with_capacity(pf.symbols.len());
     for (i, s) in pf.symbols.iter().enumerate() {
         let (mut flags, rty) = interface::signature_inputs(s.kind, &s.signature);
+        let rty = if rty.is_none() && pf.language == Language::Php && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+            interface::php_return_type(&s.signature, &s.doc)
+        } else { rty };
         if nested.contains(&(i as i64)) {
             flags |= SYM_FLAG_TEST_NESTED;
         }
@@ -358,6 +361,8 @@ pub(crate) fn decode(
     blob: &[u8],
     decode_imports: bool,
 ) -> Result<DecodedResolverFile> {
+    let unpacked = super::unpack_blob(blob)?;
+    let blob = unpacked.as_ref();
     if blob.is_empty() {
         bail!("empty resolver blob for file_id {}", file_id);
     }

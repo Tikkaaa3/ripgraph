@@ -2086,6 +2086,10 @@ impl CodeGraph {
                 }
             }
 
+            // Bare lookups should not let an outline-only binding mask a callable.
+            if path_filter.is_none() && s.kind.is_non_callable_member() && !sym_query_norm.contains('.') {
+                rank -= 12;
+            }
             if s.exported {
                 rank += 5;
             }
@@ -3633,20 +3637,22 @@ impl CodeGraph {
             Vec::new()
         };
 
-        // 5. Forward dependencies (direct Calls / Inherits from target)
+        // 5. Callees only. Preserve inheritance and references for reverse impact.
         let mut forward_deps: Vec<Symbol> = Vec::new();
-        let mut fwd_seen: HashSet<i64> = HashSet::new();
+        let mut fwd_seen = HashSet::new();
         if let Some(out_edges) = self.sym_out.get(&target.id) {
             let mut scored_fwd: Vec<(f64, &Symbol)> = Vec::new();
             for &eidx in out_edges {
                 let e = &self.edges[eidx];
-                if !matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
+                if e.kind != EdgeKind::Calls {
                     continue;
                 }
                 if let Some(dst_sid) = e.dst_symbol_id {
-                    if dst_sid != target.id && fwd_seen.insert(dst_sid) {
+                    if dst_sid != target.id {
                         if let Some(s) = self.symbols.get(&dst_sid) {
-                            scored_fwd.push((e.weight, s));
+                            if fwd_seen.insert((s.file_id, s.qualified_name.as_str(), e.line)) {
+                                scored_fwd.push((e.weight, s));
+                            }
                         }
                     }
                 }
@@ -3658,8 +3664,10 @@ impl CodeGraph {
                     .then_with(|| a.1.start_line.cmp(&b.1.start_line))
                     .then_with(|| a.1.qualified_name.cmp(&b.1.qualified_name))
             });
+            let mut unique = HashSet::new();
             forward_deps = scored_fwd
                 .into_iter()
+                .filter(|(_, dst)| unique.insert(dst.id))
                 .take(10)
                 .map(|(_, s)| s.clone())
                 .collect();
@@ -3683,7 +3691,7 @@ impl CodeGraph {
                     let mut cands: Vec<(f64, usize, &Symbol)> = Vec::new();
                     for &eidx in out_edges {
                         let e = &self.edges[eidx];
-                        if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
+                        if e.kind != EdgeKind::Calls {
                             continue;
                         }
                         let Some(dst_sid) = e.dst_symbol_id else {
@@ -3713,7 +3721,11 @@ impl CodeGraph {
                             .then_with(|| a.2.file_path.cmp(&b.2.file_path))
                             .then_with(|| a.2.qualified_name.cmp(&b.2.qualified_name))
                     });
-                    for (_, call_line, dst_sym) in cands.into_iter().take(6) {
+                    let mut sites = HashSet::new();
+                    for (_, call_line, dst_sym) in cands.into_iter()
+                        .filter(|(_, line, dst)| sites.insert((*line, dst.file_id, dst.qualified_name.as_str())))
+                        .take(6)
+                    {
                         if !visited_fwd.insert(dst_sym.id) {
                             continue;
                         }
@@ -6539,7 +6551,11 @@ pub(crate) fn find_name_sort_key(s: &Symbol, name_l: &str, name_orig: &str) -> (
     } else {
         1
     };
-    let kind_tier = u8::from(s.kind == SymbolKind::Heading);
+    let kind_tier = if s.kind == SymbolKind::Heading {
+        2
+    } else {
+        u8::from(s.kind.is_non_callable_member())
+    };
     let fp_l = s.file_path.to_ascii_lowercase();
     let dts_tier =
         if fp_l.ends_with(".d.ts") || fp_l.ends_with(".d.mts") || fp_l.ends_with(".d.cts") {

@@ -3,6 +3,16 @@
 use super::*;
 use std::collections::HashSet;
 
+pub(super) fn php_return_type(sig: &str, doc: &str) -> Option<String> {
+    let explicit = sig.rsplit_once(')').and_then(|(_, tail)| tail.trim().strip_prefix(':'));
+    let raw = explicit.or_else(|| doc.split_once("@return").map(|(_, tail)| tail))?;
+    let ty = raw.split_whitespace().next()?.trim_start_matches('?')
+        .split('|').next()?.trim_start_matches('\\');
+    (ty.rsplit('\\').next()?.starts_with(char::is_uppercase)
+        && ty.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '\\')))
+        .then(|| ty.to_owned())
+}
+
 pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<String>) {
     let mut flags = 0u16;
     if sig.starts_with("@type_checking ") {
