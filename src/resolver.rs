@@ -2482,9 +2482,11 @@ fn resolve_with_history_opts(
         store.open_readonly()?
     };
     let cfg_scan = cfg.unwrap_or_else(|| config_scan(repo_root));
-    // Take R-d bulk S2 blobs before opening the inner resolution frame.
+    // Take R-d bulk S2 blobs and heading docs before opening the inner resolution frame.
     let handed_blobs = store.take_bulk_resolver_blobs();
+    let handed_heading_docs = store.take_bulk_heading_docs();
     let handed_blobs = (!handed_blobs.is_empty()).then_some(handed_blobs);
+    let handed_heading_docs = handed_blobs.is_some().then_some(handed_heading_docs);
     // Run resolution in an inner call that returns the open bulk EdgeBatchWriter so ALL
     // resolver maps, symbol vectors, and import tables are dropped BEFORE `edge_indexes`
     // and `edge_commit` (avoiding heap free() spilling into `meta` and reducing peak RAM).
@@ -2496,6 +2498,7 @@ fn resolve_with_history_opts(
             drop_indexes,
             build_ingest_indexes,
             handed_blobs,
+            handed_heading_docs,
             history,
             &cfg_scan,
             timer,
@@ -2549,6 +2552,7 @@ pub fn resolve_and_store_scoped_edges(
                 files_added_or_deleted,
             },
             None,
+            None,
             &cfg_scan,
             None,
             None,
@@ -2572,6 +2576,7 @@ fn resolve_and_store_edges_bulk_inner<'s>(
     drop_indexes: bool,
     build_ingest_indexes: bool,
     handed_blobs: Option<Vec<(FileRecord, i64, Vec<u8>)>>,
+    handed_heading_docs: Option<crate::model::FastMap<i64, String>>,
     history: History<'_>,
     cfg_scan: &ConfigScan,
     timer: &mut crate::StageTimer,
@@ -2602,6 +2607,7 @@ fn resolve_and_store_edges_bulk_inner<'s>(
         },
         ResolveScope::Full { history },
         handed_blobs,
+        handed_heading_docs,
         cfg_scan,
         idx_handle,
         ckpt_db_path,
@@ -2645,6 +2651,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     writer_src: WriterSource<'s, 'w>,
     scope: ResolveScope<'_>,
     handed_blobs: Option<Vec<(FileRecord, i64, Vec<u8>)>>,
+    handed_heading_docs: Option<crate::model::FastMap<i64, String>>,
     cfg_scan: &ConfigScan,
     idx_handle: Option<std::thread::JoinHandle<Result<()>>>,
     ckpt_db_path: Option<PathBuf>,
@@ -2758,11 +2765,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         drop(blobs);
         if !headings.is_empty() {
-            let heading_ids: Vec<i64> = headings.iter().map(|h| h.1).collect();
-            let h_docs = reader.load_heading_docs_by_ids(&heading_ids)?;
+            let mut h_docs = match handed_heading_docs {
+                Some(map) => map,
+                None => {
+                    let heading_ids: Vec<i64> = headings.iter().map(|h| h.1).collect();
+                    reader.load_heading_docs_by_ids(&heading_ids)?
+                }
+            };
             for h in &mut headings {
-                if let Some(doc) = h_docs.get(&h.1) {
-                    h.4 = doc.clone();
+                if let Some(doc) = h_docs.remove(&h.1) {
+                    h.4 = doc;
                 }
             }
         }

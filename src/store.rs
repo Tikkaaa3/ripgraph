@@ -658,6 +658,7 @@ pub struct GraphStore {
     pub fts_db_path: PathBuf,
     last_bulk_symbols: usize,
     last_bulk_resolver_blobs: Vec<(FileRecord, i64, Vec<u8>)>,
+    last_bulk_heading_docs: crate::model::FastMap<i64, String>,
     bulk_ingest_indexes_deferred: bool,
     pending_ingest_indexes: Option<std::thread::JoinHandle<Result<()>>>,
     pending_fts_gen: Option<String>,
@@ -920,6 +921,7 @@ impl GraphStore {
             fts_db_path,
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -938,6 +940,53 @@ impl GraphStore {
         // A single indexed lookup touches few pages. On Windows even an
         // untouched mapping consumes private commit for its page tables.
         Self::open_with_mapping(repo_root, false)
+    }
+
+    /// Lightweight read-only open for single-target `--no-sync` lookups (e.g. `impact`) that do
+    /// not touch FTS or write to SQLite: avoids `ATTACH fts`, `PRAGMA journal_mode = WAL`, and
+    /// creating/unlinking WAL/SHM sidecars on close. Returns `Ok(None)` if the DB is absent,
+    /// outdated, or empty so the caller falls back to `ensure_synced_with`.
+    pub(crate) fn try_open_readonly_for_lookup(repo_root: &Path) -> Result<Option<Self>> {
+        let db_path = resolve_db_path(repo_root);
+        if !db_path.exists() {
+            return Ok(None);
+        }
+        let Ok(conn) = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return Ok(None);
+        };
+        let _ = conn.execute_batch(
+            "
+            PRAGMA query_only = ON;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16384;
+            PRAGMA mmap_size = 0;
+            ",
+        );
+        let store = Self {
+            conn,
+            fts_db_path: fts_db_path_for(&db_path),
+            db_path,
+            last_bulk_symbols: 0,
+            last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
+            bulk_ingest_indexes_deferred: false,
+            pending_ingest_indexes: None,
+            pending_fts_gen: None,
+        };
+        if !store.schema_is_current() {
+            return Ok(None);
+        }
+        let has_files: bool = store
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))
+            .unwrap_or(false);
+        if !has_files {
+            return Ok(None);
+        }
+        Ok(Some(store))
     }
 
     /// W9: bulk fresh/forced index opens with mmap_size = 0 so Windows does not
@@ -987,6 +1036,7 @@ impl GraphStore {
             fts_db_path,
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -1067,6 +1117,7 @@ impl GraphStore {
             fts_db_path: self.fts_db_path.clone(),
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -1093,6 +1144,7 @@ impl GraphStore {
             fts_db_path: fts_db_path_for(db_path),
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -1125,6 +1177,7 @@ impl GraphStore {
             fts_db_path,
             last_bulk_symbols: 0,
             last_bulk_resolver_blobs: Vec::new(),
+            last_bulk_heading_docs: crate::model::FastMap::default(),
             bulk_ingest_indexes_deferred: false,
             pending_ingest_indexes: None,
             pending_fts_gen: None,
@@ -2147,9 +2200,12 @@ impl GraphStore {
         });
 
         self.last_bulk_resolver_blobs.clear();
+        self.last_bulk_heading_docs.clear();
         let mut count = 0usize;
         let mut sym_count = 0usize;
         let mut bulk_blobs: Vec<(FileRecord, i64, Vec<u8>)> = Vec::new();
+        let mut bulk_heading_docs: crate::model::FastMap<i64, String> =
+            crate::model::FastMap::default();
         let main_res: Result<()> = (|| {
             let fk_guard = FkOffGuard::new(&mut self.conn, true)?;
             let tx = fk_guard.conn.transaction()?;
@@ -2324,6 +2380,9 @@ impl GraphStore {
                                 first_sym_id + sym_idx as i64,
                                 pf.rel_path
                             );
+                        }
+                        if s.kind == SymbolKind::Heading && !s.doc.is_empty() {
+                            bulk_heading_docs.insert(sym_id, s.doc.clone());
                         }
                         if !crate::model::is_nested_sig(&s.signature) {
                             fts_syms.push((
@@ -2545,6 +2604,7 @@ impl GraphStore {
         attach_res?;
         self.last_bulk_symbols = sym_count;
         self.last_bulk_resolver_blobs = bulk_blobs;
+        self.last_bulk_heading_docs = bulk_heading_docs;
         if self.pending_ingest_indexes.is_some() {
             // Defer stamping `fts_generation` until after `pending_ingest_indexes` releases the
             // write lock on `index.db` (stamped inside `begin_bulk_edge_tx` or `create_ingest_indexes`).
@@ -2563,6 +2623,12 @@ impl GraphStore {
     /// R-d: take the compact per-file S2 blobs captured during bulk ingest (emptying the cache).
     pub(crate) fn take_bulk_resolver_blobs(&mut self) -> Vec<(FileRecord, i64, Vec<u8>)> {
         std::mem::take(&mut self.last_bulk_resolver_blobs)
+    }
+
+    /// Take Markdown heading `doc` strings captured during bulk ingest so `resolver_load`
+    /// avoids SQLite queries on fresh/forced bulk indexing.
+    pub(crate) fn take_bulk_heading_docs(&mut self) -> crate::model::FastMap<i64, String> {
+        std::mem::take(&mut self.last_bulk_heading_docs)
     }
 
     pub fn replace_edges(&mut self, edges: &[GraphEdge]) -> Result<()> {
@@ -2985,10 +3051,9 @@ impl GraphStore {
         Ok((syms, headings, fn_returns))
     }
 
-    /// Load `doc` prose only for Markdown `heading` symbol IDs using `symbols`'s
-    /// `INTEGER PRIMARY KEY` (which always exists even while secondary ingest indexes
-    /// are deferred during bulk indexing) so S2 `resolver_inputs` blobs do not duplicate
-    /// raw Markdown text on disk and `resolver_load` stays sub-millisecond.
+    /// Load `doc` prose only for Markdown `heading` symbol IDs using batched primary-key
+    /// `IN (...)` queries (500 IDs per round-trip) so S2 `resolver_inputs` blobs never
+    /// duplicate raw Markdown text on disk and incremental hydration stays sub-millisecond.
     pub(crate) fn load_heading_docs_by_ids(
         &self,
         ids: &[i64],
@@ -2997,14 +3062,15 @@ impl GraphStore {
         if ids.is_empty() {
             return Ok(out);
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT doc FROM symbols WHERE id = ?1")?;
-        for &id in ids {
-            if let Some(doc) = stmt.query_row(params![id], |r| r.get::<_, String>(0)).optional()? {
-                if !doc.is_empty() {
-                    out.insert(id, doc);
-                }
+        for chunk in ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT id, doc FROM symbols WHERE id IN ({placeholders}) AND doc != ''");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                out.insert(r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
             }
         }
         Ok(out)

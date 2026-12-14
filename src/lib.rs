@@ -2223,7 +2223,14 @@ pub fn run_multi_impact_with_options(
     let t_total = Instant::now();
     let t_sync = Instant::now();
     let store = if symbol_queries.len() == 1 {
-        ensure_synced_with(repo_root, auto_sync, GraphStore::open_for_lookup)?
+        if !auto_sync {
+            match GraphStore::try_open_readonly_for_lookup(repo_root)? {
+                Some(s) => s,
+                None => ensure_synced_with(repo_root, false, GraphStore::open_for_lookup)?,
+            }
+        } else {
+            ensure_synced_with(repo_root, true, GraphStore::open_for_lookup)?
+        }
     } else {
         ensure_synced(repo_root, auto_sync)?
     };
@@ -2387,7 +2394,14 @@ pub fn run_impact_stream<W: std::io::Write>(
     let t_total = Instant::now();
     let t_sync = Instant::now();
     let store = if symbol_queries.len() == 1 {
-        ensure_synced_with(repo_root, auto_sync, GraphStore::open_for_lookup)?
+        if !auto_sync {
+            match GraphStore::try_open_readonly_for_lookup(repo_root)? {
+                Some(s) => s,
+                None => ensure_synced_with(repo_root, false, GraphStore::open_for_lookup)?,
+            }
+        } else {
+            ensure_synced_with(repo_root, true, GraphStore::open_for_lookup)?
+        }
     } else {
         ensure_synced(repo_root, auto_sync)?
     };
