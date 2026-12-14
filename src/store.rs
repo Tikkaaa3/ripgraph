@@ -14,7 +14,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "49";
+const SCHEMA_VERSION: &str = "50";
 const BULK_BATCH_ROWS: usize = 64;
 
 fn multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
@@ -251,6 +251,7 @@ pub const SYM_FLAG_ESCAPING: u16 = 1 << 7;
 /// TS ambient declaration (`declare ...`, incl. members of `declare global {}` / `declare module`).
 pub const SYM_FLAG_AMBIENT: u16 = 1 << 8;
 pub const SYM_FLAG_TEST_NESTED: u16 = 1 << 9;
+pub const SYM_FLAG_HAS_ARITY: u16 = 1 << 10;
 
 /// Lightweight symbol representation for `resolver.rs` (omits `doc`, duplicated `file_path`,
 /// and full `signature` strings — cuts resolver symbol memory by ~70%).
@@ -265,6 +266,8 @@ pub struct ResolverSymbol {
     pub exported: bool,
     pub is_test: bool,
     pub flags: u16,
+    pub arity_min: u8,
+    pub arity_max: u8,
 }
 
 impl ResolverSymbol {
@@ -307,6 +310,13 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_test_nested(&self) -> bool {
         (self.flags & SYM_FLAG_TEST_NESTED) != 0
+    }
+    #[inline]
+    pub fn matches_arity(&self, argc: u8) -> bool {
+        if (self.flags & SYM_FLAG_HAS_ARITY) == 0 {
+            return true;
+        }
+        argc >= self.arity_min && argc <= self.arity_max
     }
 }
 
@@ -3010,8 +3020,10 @@ impl GraphStore {
         Vec<(i64, String, String, String)>,
     )> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test
-             FROM symbols",
+            "SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.start_line, s.end_line,
+                    s.signature, s.doc, s.exported, s.is_test, f.language
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id",
         )?;
         let mut syms = Vec::new();
         let mut headings = Vec::new();
@@ -3028,13 +3040,27 @@ impl GraphStore {
             let sig: String = r.get(7)?;
             let exported = r.get::<_, i64>(9)? != 0;
             let is_test = r.get::<_, i64>(10)? != 0;
+            let lang = Language::from_str(&r.get::<_, String>(11)?);
 
             if kind == SymbolKind::Heading {
                 let doc: String = r.get(8)?;
                 headings.push((file_id, id, start_line, name.clone(), doc));
             }
 
-            let (flags, return_type) = interface::signature_inputs(kind, &sig);
+            let (mut flags, return_type) = interface::signature_inputs(kind, &sig);
+            let (arity_min, arity_max) = if matches!(
+                lang,
+                Language::Java | Language::CSharp | Language::Cpp | Language::C
+            ) {
+                if let Some((amin, amax)) = interface::parse_param_arity(kind, &sig) {
+                    flags |= SYM_FLAG_HAS_ARITY;
+                    (amin, amax)
+                } else {
+                    (0, u8::MAX)
+                }
+            } else {
+                (0, u8::MAX)
+            };
             if let Some(rty) = return_type {
                 fn_returns.push((file_id, name.clone(), qualified_name.clone(), rty));
             }
@@ -3050,6 +3076,8 @@ impl GraphStore {
                 exported,
                 is_test,
                 flags,
+                arity_min,
+                arity_max,
             });
         }
         Ok((syms, headings, fn_returns))
@@ -5348,6 +5376,12 @@ impl GraphStore {
             {
                 rank -= 22;
             }
+            if fp_lower_pre.ends_with(".d.ts")
+                || fp_lower_pre.ends_with(".d.mts")
+                || fp_lower_pre.ends_with(".d.cts")
+            {
+                rank -= 18;
+            }
             pre_scored.push((rank, prod_in_deg, total_in_deg, s));
         }
 
@@ -5432,14 +5466,29 @@ impl GraphStore {
         to_query: &str,
         max_hops: usize,
     ) -> Result<(Symbol, Symbol, Vec<Vec<(Symbol, Option<usize>)>>)> {
-        let from_cands = self.find_target_symbols_sql(from_query, 32, true)?;
+        let from_cands = crate::graph::narrow_path_candidates(
+            self.find_target_symbols_sql(from_query, 32, true)?,
+            from_query,
+        );
         if from_cands.is_empty() {
             anyhow::bail!("No source symbol matched '{}'", from_query);
         }
-        let to_cands = self.find_target_symbols_sql(to_query, 32, true)?;
+        let to_cands = crate::graph::narrow_path_candidates(
+            self.find_target_symbols_sql(to_query, 32, true)?,
+            to_query,
+        );
         if to_cands.is_empty() {
             anyhow::bail!("No destination symbol matched '{}'", to_query);
         }
+        let allow_self_path = from_query.trim().eq_ignore_ascii_case(to_query.trim());
+        let nested_def_detail_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM edge_details WHERE text = 'nested_def'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
 
         let limit = max_hops.clamp(1, 10);
         let mut out_cache: crate::model::FastMap<i64, Vec<(i64, Option<usize>)>> =
@@ -5447,7 +5496,8 @@ impl GraphStore {
         let mut in_cache: crate::model::FastMap<i64, Vec<i64>> =
             crate::model::FastMap::default();
 
-        // Batch-fetch outgoing (Calls|References|Inherits) symbol neighbors, deduped to earliest line.
+        // Batch-fetch outgoing (Calls|References|Inherits) symbol neighbors, deduped to earliest line,
+        // skipping `nested_def` lexical nesting edges.
         let load_out_batch = |nodes: &[i64],
                               cache: &mut crate::model::FastMap<i64, Vec<(i64, Option<usize>)>>|
          -> Result<()> {
@@ -5464,13 +5514,17 @@ impl GraphStore {
             }
             for chunk in missing.chunks(400) {
                 let ph = vec!["?"; chunk.len()].join(",");
+                let nested_clause = match nested_def_detail_id {
+                    Some(nid) => format!(" AND detail_id != {}", nid),
+                    None => String::new(),
+                };
                 let sql = format!(
                     "SELECT src_symbol_id, dst_symbol_id, line
                      FROM edges
                      WHERE src_symbol_id IN ({})
                        AND kind IN (0, 4, 5)
-                       AND dst_symbol_id IS NOT NULL",
-                    ph
+                       AND dst_symbol_id IS NOT NULL{}",
+                    ph, nested_clause
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -5490,7 +5544,7 @@ impl GraphStore {
             Ok(())
         };
 
-        // Batch-fetch incoming (Calls|References|Inherits) symbol neighbors.
+        // Batch-fetch incoming (Calls|References|Inherits) symbol neighbors, skipping `nested_def`.
         let load_in_batch =
             |nodes: &[i64], cache: &mut crate::model::FastMap<i64, Vec<i64>>| -> Result<()> {
                 let missing: Vec<i64> = nodes
@@ -5506,13 +5560,17 @@ impl GraphStore {
                 }
                 for chunk in missing.chunks(400) {
                     let ph = vec!["?"; chunk.len()].join(",");
+                    let nested_clause = match nested_def_detail_id {
+                        Some(nid) => format!(" AND detail_id != {}", nid),
+                        None => String::new(),
+                    };
                     let sql = format!(
                         "SELECT dst_symbol_id, src_symbol_id
                          FROM edges
                          WHERE dst_symbol_id IN ({})
                            AND kind IN (0, 4, 5)
-                           AND src_symbol_id IS NOT NULL",
-                        ph
+                           AND src_symbol_id IS NOT NULL{}",
+                        ph, nested_clause
                     );
                     let mut stmt = self.conn.prepare(&sql)?;
                     let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -5546,7 +5604,11 @@ impl GraphStore {
                           sym_cache: &mut crate::model::FastMap<i64, Symbol>|
          -> Result<Vec<Vec<(i64, Option<usize>)>>> {
             if src_id == dst_id {
-                return Ok(vec![vec![(src_id, None)]]);
+                return Ok(if allow_self_path {
+                    vec![vec![(src_id, None)]]
+                } else {
+                    Vec::new()
+                });
             }
             if max_d == 0 {
                 return Ok(Vec::new());
@@ -5770,7 +5832,7 @@ impl GraphStore {
                     continue;
                 }
                 for t in &to_cands {
-                    if f.id == chosen_from.id && t.id == chosen_to.id {
+                    if (f.id == chosen_from.id && t.id == chosen_to.id) || f.id == t.id {
                         continue;
                     }
                     let search_cap = if best_hops == usize::MAX {
@@ -7274,7 +7336,7 @@ impl GraphStore {
         sql.push_str(
             " ORDER BY prod_callers DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC",
         );
-        if filter.limit > 0 {
+        if filter.limit > 0 && name_l.is_none() {
             sql.push_str(" LIMIT ?");
             bind_vals.push(rusqlite::types::Value::Integer(filter.limit as i64));
         }
@@ -7302,6 +7364,21 @@ impl GraphStore {
                 prod_callers: r.get::<_, i64>(11)? as usize,
                 test_callers: r.get::<_, i64>(12)? as usize,
             });
+        }
+        if let Some(ref nl) = name_l {
+            let name_orig = filter.name_contains.map(|s| s.trim()).unwrap_or(nl.as_str());
+            items.sort_by(|a, b| {
+                crate::graph::find_name_sort_key(&a.symbol, nl, name_orig)
+                    .cmp(&crate::graph::find_name_sort_key(&b.symbol, nl, name_orig))
+                    .then_with(|| b.prod_callers.cmp(&a.prod_callers))
+                    .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
+                    .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
+                    .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
+                    .then_with(|| a.symbol.id.cmp(&b.symbol.id))
+            });
+            if filter.limit > 0 {
+                items.truncate(filter.limit);
+            }
         }
         Ok(items)
     }

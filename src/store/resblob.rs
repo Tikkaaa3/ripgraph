@@ -13,7 +13,7 @@ use super::*;
 use crate::model::{FastMap, SymbolKind};
 use anyhow::{bail, Result};
 
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
 
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
@@ -154,7 +154,12 @@ pub(crate) fn encode_with_fingerprints(
     }
 
     // Pass 1: intern every string and collect compact integer tuples.
-    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize)> = Vec::with_capacity(pf.symbols.len());
+    let track_arity = matches!(
+        pf.language,
+        Language::Java | Language::CSharp | Language::Cpp | Language::C
+    );
+    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>)> =
+        Vec::with_capacity(pf.symbols.len());
     let mut enc_sups: Vec<(usize, usize)> = Vec::new();
     for (s, (flags, rty)) in pf.symbols.iter().zip(sym_precomp.iter()) {
         let name_sid = intern_str(s.name.as_str(), &mut strings, &mut str_idx);
@@ -163,14 +168,25 @@ pub(crate) fn encode_with_fingerprints(
             Some(r) => intern_str(r, &mut strings, &mut str_idx) + 1,
             None => 0,
         };
+        let arity = if track_arity {
+            super::interface::parse_param_arity(s.kind, &s.signature)
+        } else {
+            None
+        };
+        let eff_flags = if arity.is_some() {
+            *flags | super::SYM_FLAG_HAS_ARITY
+        } else {
+            *flags
+        };
         let bools = (s.exported as u8) | ((s.is_test as u8) << 1);
         enc_syms.push((
             name_sid,
             qname_sid,
             s.kind.as_code(),
             bools,
-            *flags,
+            eff_flags,
             ret_plus1,
+            arity,
         ));
         for sup in &s.supertypes {
             let sup_sid = intern_str(sup.as_str(), &mut strings, &mut str_idx);
@@ -236,13 +252,17 @@ pub(crate) fn encode_with_fingerprints(
         iface.extend_from_slice(s.as_bytes());
     }
     write_varint(enc_syms.len(), &mut iface);
-    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1) in enc_syms {
+    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1, arity) in enc_syms {
         write_varint(name_sid, &mut iface);
         write_varint(qname_sid, &mut iface);
         iface.push(kind_code);
         iface.push(bools);
         write_varint(flags as usize, &mut iface);
         write_varint(ret_plus1, &mut iface);
+        if let Some((amin, amax)) = arity {
+            iface.push(amin);
+            iface.push(amax);
+        }
     }
     write_varint(enc_binds.len(), &mut iface);
     for (s_id, v_id, h_id) in enc_binds {
@@ -378,6 +398,11 @@ pub(crate) fn decode(
         let is_test = (bools & 2) != 0;
         let flags = read_varint(iface, &mut ipos)? as u16;
         let ret_plus1 = read_varint(iface, &mut ipos)?;
+        let (arity_min, arity_max) = if (flags & super::SYM_FLAG_HAS_ARITY) != 0 {
+            (read_u8(iface, &mut ipos)?, read_u8(iface, &mut ipos)?)
+        } else {
+            (0, u8::MAX)
+        };
 
         let start_line = read_varint(local, &mut lpos)?;
         let end_line = read_varint(local, &mut lpos)?;
@@ -401,6 +426,8 @@ pub(crate) fn decode(
             exported,
             is_test,
             flags,
+            arity_min,
+            arity_max,
         });
     }
 

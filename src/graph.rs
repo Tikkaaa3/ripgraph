@@ -2121,6 +2121,12 @@ impl CodeGraph {
             {
                 rank -= 22;
             }
+            if fp_lower.ends_with(".d.ts")
+                || fp_lower.ends_with(".d.mts")
+                || fp_lower.ends_with(".d.cts")
+            {
+                rank -= 18;
+            }
             let mut prod_in_deg = 0usize;
             let mut total_in_deg = 0usize;
             if let Some(in_edges) = self.sym_in.get(&s.id) {
@@ -2407,9 +2413,20 @@ impl CodeGraph {
                     continue;
                 }
                 // Never list import/re-export lines as callers of a function or method,
-                // and for types/consts skip redundant import lines in files that already have direct usages.
+                // never list Java/C#/C/C++/PHP/Ruby import statements as T2 references,
+                // and for TS/JS/Python/Rust/Go types/consts skip redundant import lines when
+                // the file already has direct usages.
                 if e.kind == EdgeKind::Imports
-                    && (!is_type_or_const || direct_usage_fids.contains(&src_file.id))
+                    && (matches!(
+                        src_file.language,
+                        crate::model::Language::Java
+                            | crate::model::Language::CSharp
+                            | crate::model::Language::C
+                            | crate::model::Language::Cpp
+                            | crate::model::Language::Php
+                            | crate::model::Language::Ruby
+                    ) || !is_type_or_const
+                        || direct_usage_fids.contains(&src_file.id))
                 {
                     continue;
                 }
@@ -2898,21 +2915,32 @@ impl CodeGraph {
                 }
                 if let Some(ref owner_l) = owner_type_lower {
                     // A bare call (`print("hi")`, `format(...)`) with NO receiver cannot invoke
-                    // a class/struct method (`Console::print`) unless it is inside the same class
-                    // or imported as a bound method.
-                    if recv.is_none() && target.kind == SymbolKind::Method {
+                    // a class/struct method (`Console::print`) in Python/Rust/TS/JS/Go, where
+                    // `self.`/`this.` is mandatory; in Java/C#/C++/Ruby/PHP, bare calls inside the
+                    // same class or subclass CAN invoke a method, so keep them when in-scope.
+                    let bare_method_possible = matches!(
+                        src_lang,
+                        Some(
+                            crate::model::Language::Java
+                                | crate::model::Language::CSharp
+                                | crate::model::Language::Cpp
+                                | crate::model::Language::Ruby
+                                | crate::model::Language::Php
+                        )
+                    );
+                    if recv.is_none() && target.kind == SymbolKind::Method && !bare_method_possible {
                         continue;
                     }
                     // When target is a scoped `Type::method` (e.g. `SearcherBuilder::new`, `Store::clean_unused_images`),
-                    // skip `self.`/`this.` calls from a DIFFERENT enclosing `impl OtherType` AND skip calls
-                    // with an explicit DIFFERENT UpperCamelCase type receiver (`LineBufferBuilder::new`).
+                    // skip `self.`/`this.` calls from a DIFFERENT unrelated enclosing `impl OtherType`
+                    // (keep `super`/`parent` and calls from classes that inherit from `owner_l`).
                     if let Some(r) = recv.as_deref() {
                         let rt = r
                             .strip_prefix("@prop:")
                             .or_else(|| r.strip_prefix("@prop_set:"))
                             .unwrap_or(r)
                             .trim();
-                        if matches!(rt, "self" | "this" | "Self" | "cls") {
+                        if matches!(rt, "self" | "this" | "$this" | "Self" | "cls") {
                             if let Some((caller_owner, _)) = caller_qname
                                 .rsplit_once("::")
                                 .or_else(|| caller_qname.rsplit_once('.'))
@@ -2925,7 +2953,20 @@ impl CodeGraph {
                                     .next()
                                     .unwrap_or(caller_owner)
                                     .to_ascii_lowercase();
-                                if !co_short.is_empty() && co_short != *owner_l {
+                                let is_related_owner = co_short.is_empty()
+                                    || co_short == *owner_l
+                                    || self.sym_in.get(&target.id).is_some_and(|ins| {
+                                        ins.iter().any(|&ei| {
+                                            let e = &self.edges[ei];
+                                            e.kind == EdgeKind::Inherits
+                                                && e.src_symbol_id
+                                                    .and_then(|sid| self.symbols.get(&sid))
+                                                    .is_some_and(|s| {
+                                                        s.name.eq_ignore_ascii_case(&co_short)
+                                                    })
+                                        })
+                                    });
+                                if !is_related_owner {
                                     continue;
                                 }
                             }
@@ -3081,6 +3122,49 @@ impl CodeGraph {
                                 if f.language == crate::model::Language::Python {
                                     unres_by_file.entry(f.path.clone()).or_default().push(*line);
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // For constructor targets (`Class::Class`, `Class::__construct`, `Class::initialize`,
+        // `Class::__init__`), also surface unresolved `new Class(...)` (`@new` / `@type`) sites
+        // in files that import or share the target's language so coverage stays honest.
+        if let Some(ref owner_l) = owner_type_lower {
+            let is_ctor_target = target.name.eq_ignore_ascii_case(owner_l)
+                || matches!(
+                    target.name.as_str(),
+                    "__construct" | "initialize" | "__init__" | "constructor"
+                );
+            if is_ctor_target {
+                let owner_exact = target
+                    .qualified_name
+                    .rsplit_once("::")
+                    .map(|(o, _)| o.rsplit("::").next().unwrap_or(o))
+                    .unwrap_or("");
+                if !owner_exact.is_empty() {
+                    if let Some(raw_list) = self.raw_calls_by_callee.get(owner_exact) {
+                        for (fid, _caller_qname, recv, line) in raw_list {
+                            if !matches!(recv.as_deref(), Some("@new") | Some("@type")) {
+                                continue;
+                            }
+                            if resolved_call_names_at_line.contains(&(*fid, *line, target.name.as_str()))
+                                || resolved_call_names_at_line.contains(&(*fid, *line, owner_exact))
+                            {
+                                continue;
+                            }
+                            if *fid == target.file_id
+                                && *line >= target.start_line
+                                && *line <= target.end_line
+                            {
+                                continue;
+                            }
+                            if !importing_files.contains(fid) {
+                                continue;
+                            }
+                            if let Some(f) = self.files.get(fid) {
+                                unres_by_file.entry(f.path.clone()).or_default().push(*line);
                             }
                         }
                     }
@@ -4019,22 +4103,27 @@ impl CodeGraph {
         to_query: &str,
         max_hops: usize,
     ) -> anyhow::Result<(Symbol, Symbol, Vec<Vec<(Symbol, Option<usize>)>>)> {
-        let from_cands: Vec<Symbol> = self
-            .find_target_symbols(from_query)
-            .into_iter()
-            .take(32)
-            .collect();
+        let from_cands: Vec<Symbol> = narrow_path_candidates(
+            self.find_target_symbols(from_query)
+                .into_iter()
+                .take(32)
+                .collect(),
+            from_query,
+        );
         if from_cands.is_empty() {
             bail!("No source symbol matched '{}'", from_query);
         }
-        let mut to_cands: Vec<Symbol> = self
-            .find_target_symbols(to_query)
-            .into_iter()
-            .take(32)
-            .collect();
+        let mut to_cands: Vec<Symbol> = narrow_path_candidates(
+            self.find_target_symbols(to_query)
+                .into_iter()
+                .take(32)
+                .collect(),
+            to_query,
+        );
         if to_cands.is_empty() {
             bail!("No destination symbol matched '{}'", to_query);
         }
+        let allow_self_path = from_query.trim().eq_ignore_ascii_case(to_query.trim());
         if from_cands.len() == 1 && to_cands.len() > 1 {
             let from_p = from_cands[0].file_path.clone();
             to_cands.sort_by_key(|s| std::cmp::Reverse(shared_dir_prefix_depth(&s.file_path, &from_p)));
@@ -4043,7 +4132,11 @@ impl CodeGraph {
         let limit = max_hops.clamp(1, 10);
         let bfs_pair = |src_id: i64, dst_id: i64| -> Vec<Vec<(i64, Option<usize>)>> {
             if src_id == dst_id {
-                return vec![vec![(src_id, None)]];
+                return if allow_self_path {
+                    vec![vec![(src_id, None)]]
+                } else {
+                    Vec::new()
+                };
             }
             let mut queue: std::collections::VecDeque<Vec<(i64, Option<usize>)>> =
                 std::collections::VecDeque::new();
@@ -4071,7 +4164,8 @@ impl CodeGraph {
                         if !matches!(
                             e.kind,
                             EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                        ) {
+                        ) || e.detail.as_ref() == "nested_def"
+                        {
                             continue;
                         }
                         let Some(dst) = e.dst_symbol_id else {
@@ -4147,7 +4241,7 @@ impl CodeGraph {
             let mut best_hops = usize::MAX;
             for f in &from_cands {
                 for t in &to_cands {
-                    if f.id == chosen_from.id && t.id == chosen_to.id {
+                    if (f.id == chosen_from.id && t.id == chosen_to.id) || f.id == t.id {
                         continue;
                     }
                     let paths = bfs_pair(f.id, t.id);
@@ -6208,9 +6302,19 @@ impl CodeGraph {
             });
         }
 
+        let name_orig = filter
+            .name_contains
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
         items.sort_by(|a, b| {
-            b.prod_callers
-                .cmp(&a.prod_callers)
+            let name_ord = match (name_l.as_deref(), name_orig) {
+                (Some(nl), Some(no)) => {
+                    find_name_sort_key(&a.symbol, nl, no).cmp(&find_name_sort_key(&b.symbol, nl, no))
+                }
+                _ => std::cmp::Ordering::Equal,
+            };
+            name_ord
+                .then_with(|| b.prod_callers.cmp(&a.prod_callers))
                 .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
                 .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
                 .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
@@ -6338,27 +6442,100 @@ pub fn apply_impact_caps(report: &mut ImpactReport, hop1_cap: usize, hop2_cap: u
     }
     report.hop1_callers = ordered;
 
-    if report.prod_hop1_count > 0 {
-        let kept_prod = report
-            .hop1_callers
-            .iter()
-            .filter(|c| {
-                !is_test_caller(c)
-                    && matches!(
-                        c.edge_kind,
-                        EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                    )
-            })
-            .count();
-        report.hop1_truncated = report.prod_hop1_count.saturating_sub(kept_prod);
-    } else {
-        report.hop1_truncated = total_before.saturating_sub(report.hop1_callers.len());
-    }
+    let kept_prod = report
+        .hop1_callers
+        .iter()
+        .filter(|c| {
+            !is_test_caller(c)
+                && matches!(
+                    c.edge_kind,
+                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
+                )
+        })
+        .count();
+    let prod_trunc = report.prod_hop1_count.saturating_sub(kept_prod);
+    let cap_trunc = total_before.saturating_sub(report.hop1_callers.len());
+    report.hop1_truncated = cap_trunc.max(prod_trunc);
 
     if report.hop2_callers.len() > hop2_cap {
         report.hop2_truncated = report.hop2_callers.len() - hop2_cap;
         report.hop2_callers.truncate(hop2_cap);
     }
+}
+
+/// Restrict `path` fallback candidates to the best-ranked match tier so exact name matches
+/// (e.g. `buildHooks`, `copy`) never fall back to substring matches (`Hooks`, `copyLarge`).
+pub(crate) fn narrow_path_candidates(cands: Vec<Symbol>, query: &str) -> Vec<Symbol> {
+    if cands.len() <= 1 {
+        return cands;
+    }
+    let q = query.trim();
+    let (_, sym_part) = CodeGraph::split_path_and_sym(q)
+        .map(|(p, s)| (Some(p), s))
+        .unwrap_or((None, q));
+    let sym_l = sym_part.to_ascii_lowercase().replace("::", ".");
+    let line_str = sym_part
+        .trim()
+        .trim_start_matches(['L', 'l'])
+        .split('-')
+        .next()
+        .unwrap_or("");
+    if !line_str.is_empty() && line_str.chars().all(|c| c.is_ascii_digit()) {
+        // `path:line` query: keep only symbols matching the top candidate's file.
+        let top_fp = cands[0].file_path.clone();
+        return cands.into_iter().filter(|s| s.file_path == top_fp).collect();
+    }
+    let sym_canon = canonical_ident(&sym_l);
+    let tier_of = |s: &Symbol| -> u8 {
+        let nl = s.name.to_ascii_lowercase();
+        let ql = s.qualified_name.to_ascii_lowercase().replace("::", ".");
+        if ql == sym_l || nl == sym_l {
+            0
+        } else if ql.ends_with(&format!(".{}", sym_l)) {
+            1
+        } else if sym_canon.len() >= 4 && canonical_ident(&s.name) == sym_canon {
+            2
+        } else {
+            3
+        }
+    };
+    let best_tier = cands.iter().map(tier_of).min().unwrap_or(3);
+    cands.into_iter().filter(|s| tier_of(s) == best_tier).collect()
+}
+
+/// Exact-first sort key for `find --name`:
+/// 0. Name match tier: exact name/qname (0) < qualified tail `::name` (1) < name prefix (2) < substring (3)
+/// 1. Exact case match (0) < case-folded match (1)
+/// 2. Code symbol (0) < Markdown heading (1)
+/// 3. Implementation file (0) < `.d.ts`/`.d.mts`/`.d.cts` declaration file (1)
+pub(crate) fn find_name_sort_key(s: &Symbol, name_l: &str, name_orig: &str) -> (u8, u8, u8, u8) {
+    let s_name_l = s.name.to_ascii_lowercase();
+    let s_qname_l = s.qualified_name.to_ascii_lowercase();
+    let name_norm = name_l.replace("::", ".");
+    let qname_norm = s_qname_l.replace("::", ".");
+    let match_tier = if s_name_l == name_l || s_qname_l == name_l || qname_norm == name_norm {
+        0
+    } else if qname_norm.ends_with(&format!(".{}", name_norm)) {
+        1
+    } else if s_name_l.starts_with(name_l) {
+        2
+    } else {
+        3
+    };
+    let case_tier = if s.name == name_orig
+        || s.qualified_name == name_orig
+        || s.qualified_name.replace("::", ".") == name_orig.replace("::", ".")
+    {
+        0
+    } else {
+        1
+    };
+    let kind_tier = u8::from(s.kind == SymbolKind::Heading);
+    let fp_l = s.file_path.to_ascii_lowercase();
+    let dts_tier = u8::from(
+        fp_l.ends_with(".d.ts") || fp_l.ends_with(".d.mts") || fp_l.ends_with(".d.cts"),
+    );
+    (match_tier, case_tier, kind_tier, dts_tier)
 }
 
 /// Split identifier/path strings across camelCase, PascalCase, snake_case, and path delimiters.

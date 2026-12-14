@@ -1017,6 +1017,7 @@ fn parse_powershell(
                             receiver: None,
                             callee_name: tok.to_string(),
                             line: ln,
+                            arg_count: None,
                         });
                     }
                 }
@@ -1157,6 +1158,7 @@ fn parse_shell(
                             receiver: None,
                             callee_name: tok.to_string(),
                             line: ln,
+                            arg_count: None,
                         });
                     }
                 }
@@ -1681,19 +1683,217 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             }
             return truncate_str(&collapsed, 180);
         }
-        // Take everything up to the first opening brace `{` (or 200+ bytes) without allocating.
+        // Cut at the AST `body` node when present rather than the first `{` (which can sit inside
+        // Java/C# annotation arguments like `@SuppressWarnings({"unchecked"})`), then strip leading
+        // annotations/attributes and comments so the signature always starts with the declaration.
+        let hdr_raw = if let Some(body) = self.field(node, self.ids.f_body) {
+            if body.start_byte() > node.start_byte() {
+                let len = (body.start_byte() - node.start_byte()).min(raw.len());
+                &raw[..len]
+            } else {
+                raw
+            }
+        } else {
+            let mut cut = 0usize;
+            for ch in raw.chars() {
+                if ch == '{' {
+                    break;
+                }
+                cut += ch.len_utf8();
+                if cut > 600 {
+                    break;
+                }
+            }
+            &raw[..cut]
+        };
+        let cleaned = strip_leading_annotations_and_comments(hdr_raw);
         let mut cut = 0usize;
-        for ch in raw.chars() {
+        for ch in cleaned.chars() {
             if ch == '{' {
                 break;
             }
             cut += ch.len_utf8();
-            if cut > 200 {
+            if cut > 260 {
                 break;
             }
         }
-        collapse_and_truncate(&raw[..cut], usize::MAX, 180)
+        collapse_and_truncate(&cleaned[..cut], usize::MAX, 180)
     }
+}
+
+/// Strip leading comments (`//...`, `/*...*/`) and leading Java/TS/C#/Rust annotations/attributes
+/// (`@Override`, `@SuppressWarnings({"unchecked"})`, `#[...]`, `[Attr(...)]`) plus inline `//`
+/// comments from a declaration header slice.
+fn strip_leading_annotations_and_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    loop {
+        while i < n && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        // Java / TS / Kotlin / Swift annotation: `@Name` or `@Name(...)`
+        if i < n && b[i] == b'@' {
+            let start = i;
+            i += 1;
+            while i < n
+                && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$' | b'.' | b':'))
+            {
+                i += 1;
+            }
+            // Don't strip internal ripgraph marker prefixes if ever passed in
+            if i == start + 1 {
+                i = start;
+                break;
+            }
+            let ws = i;
+            while i < n && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < n && b[i] == b'(' {
+                let mut depth = 0i32;
+                let mut quote: Option<u8> = None;
+                while i < n {
+                    let c = b[i];
+                    if let Some(q) = quote {
+                        if c == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if c == q {
+                            quote = None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    match c {
+                        b'"' | b'\'' => quote = Some(c),
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            i += 1;
+                            if depth <= 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            } else {
+                i = ws;
+            }
+            continue;
+        }
+        // Rust `#[...]` or C#/PHP `[...]` attribute blocks
+        if (i + 1 < n && b[i] == b'#' && b[i + 1] == b'[') || (i < n && b[i] == b'[') {
+            if b[i] == b'#' {
+                i += 1;
+            }
+            let mut depth = 0i32;
+            let mut quote: Option<u8> = None;
+            while i < n {
+                let c = b[i];
+                if let Some(q) = quote {
+                    if c == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if c == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match c {
+                    b'"' | b'\'' => quote = Some(c),
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth <= 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    let rest = &src[i..];
+    if !rest.contains("//") && !rest.contains("/*") {
+        return rest.to_string();
+    }
+    let mut out = String::with_capacity(rest.len());
+    let rb = rest.as_bytes();
+    let rn = rb.len();
+    let mut j = 0usize;
+    let mut quote: Option<u8> = None;
+    while j < rn {
+        let c = rb[j];
+        if let Some(q) = quote {
+            out.push(c as char);
+            if c == b'\\' && j + 1 < rn {
+                out.push(rb[j + 1] as char);
+                j += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            j += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+            out.push(c as char);
+            j += 1;
+            continue;
+        }
+        if j + 1 < rn && c == b'/' && rb[j + 1] == b'/' {
+            while j < rn && rb[j] != b'\n' {
+                j += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if j + 1 < rn && c == b'/' && rb[j + 1] == b'*' {
+            j += 2;
+            while j + 1 < rn && !(rb[j] == b'*' && rb[j + 1] == b'/') {
+                j += 1;
+            }
+            j = (j + 2).min(rn);
+            out.push(' ');
+            continue;
+        }
+        if let Some(ch) = rest[j..].chars().next() {
+            out.push(ch);
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 enum WalkEvent<'tree> {
@@ -6441,13 +6641,57 @@ fn strip_rust_turbofish(raw: &str) -> &str {
     trimmed
 }
 
+fn callee_name_row<'a, 't>(mut node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> usize {
+    for _ in 0..8 {
+        let next = match ctx.kind_of(node) {
+            "field_expression" | "selector_expression" => node.child_by_field_id(ctx.ids.f_field),
+            "member_expression" => node.child_by_field_id(ctx.ids.f_property),
+            "attribute" => node.child_by_field_id(ctx.ids.f_attribute),
+            "member_access_expression"
+            | "scoped_identifier"
+            | "qualified_identifier"
+            | "template_function" => node.child_by_field_id(ctx.ids.f_name),
+            "generic_function" => node.child_by_field_id(ctx.ids.f_function),
+            "parenthesized_expression" => node.named_child(0),
+            _ => None,
+        };
+        if let Some(child) = next {
+            node = child;
+        } else {
+            break;
+        }
+    }
+    node.start_position().row + 1
+}
+
+fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<u8> {
+    if !matches!(
+        ctx.language,
+        Language::Java | Language::CSharp | Language::Cpp | Language::C
+    ) {
+        return None;
+    }
+    let args = call_node.child_by_field_id(ctx.ids.f_arguments)?;
+    let mut cur = args.walk();
+    let mut n = 0usize;
+    for ch in args.named_children(&mut cur) {
+        let ck = ctx.kind_of(ch);
+        if matches!(ck, "comment" | "line_comment" | "block_comment") {
+            continue;
+        }
+        n += 1;
+    }
+    Some(n.min(254) as u8)
+}
+
 fn extract_call<'a, 't>(
     node: Node<'t>,
     kind: &str,
     ctx: &mut ExtractCtx<'a, 't>,
     cursor: &mut tree_sitter::TreeCursor<'t>,
 ) {
-    let line = node.start_position().row + 1;
+    let fallback_line = node.start_position().row + 1;
+    let arg_count = count_call_args(node, ctx);
 
     let fn_node = match (ctx.language, kind) {
         (
@@ -6462,21 +6706,27 @@ fn extract_call<'a, 't>(
         ) => node.child_by_field_id(ctx.ids.f_function),
         (Language::Python, "call") => node.child_by_field_id(ctx.ids.f_function),
         (Language::Ruby, "call") => {
-            let name = node.child_by_field_id(ctx.ids.f_method).map(|n| ctx.text(n).trim());
+            let name_node = node.child_by_field_id(ctx.ids.f_method);
+            let name = name_node.map(|n| ctx.text(n).trim());
+            let call_line = name_node
+                .map(|n| n.start_position().row + 1)
+                .unwrap_or(fallback_line);
             let obj = node
                 .child_by_field_id(ctx.ids.f_receiver)
-                .map(|n| clean_receiver(ctx.text(n)));
+                .map(|n| clean_receiver(ctx.text(n)))
+                .filter(|s| !s.is_empty());
             if let Some(callee) = name {
                 if !callee.is_empty()
                     && callee != "require"
                     && callee != "require_relative"
-                    && !is_noise_call(ctx.language, callee)
+                    && !is_noise_call_with_recv(ctx.language, callee, obj.as_deref())
                 {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
-                        receiver: obj.filter(|s| !s.is_empty()),
+                        receiver: obj,
                         callee_name: callee.to_string(),
-                        line,
+                        line: call_line,
+                        arg_count: None,
                     });
                 }
             }
@@ -6484,18 +6734,26 @@ fn extract_call<'a, 't>(
         }
         (Language::Php, "function_call_expression") => node.child_by_field_id(ctx.ids.f_function),
         (Language::Php, "member_call_expression" | "scoped_call_expression") => {
-            let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim());
+            let name_node = node.child_by_field_id(ctx.ids.f_name);
+            let name = name_node.map(|n| ctx.text(n).trim());
+            let call_line = name_node
+                .map(|n| n.start_position().row + 1)
+                .unwrap_or(fallback_line);
             let obj = node
                 .child_by_field_id(ctx.ids.f_object)
                 .or_else(|| node.child_by_field_id(ctx.ids.f_scope))
-                .map(|n| clean_receiver(ctx.text(n).trim_start_matches('$')));
+                .map(|n| clean_receiver(ctx.text(n).trim_start_matches('$')))
+                .filter(|s| !s.is_empty());
             if let Some(callee) = name {
-                if !callee.is_empty() && !is_noise_call(ctx.language, callee) {
+                if !callee.is_empty()
+                    && !is_noise_call_with_recv(ctx.language, callee, obj.as_deref())
+                {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
-                        receiver: obj.filter(|s| !s.is_empty()),
+                        receiver: obj,
                         callee_name: callee.to_string(),
-                        line,
+                        line: call_line,
+                        arg_count: None,
                     });
                 }
             }
@@ -6503,15 +6761,23 @@ fn extract_call<'a, 't>(
         }
         (Language::CSharp, "invocation_expression") => node.child_by_field_id(ctx.ids.f_function),
         (Language::Java, "method_invocation") => {
-            let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n));
-            let obj = node.child_by_field_id(ctx.ids.f_object).map(|n| clean_receiver(ctx.text(n)));
+            let name_node = node.child_by_field_id(ctx.ids.f_name);
+            let name = name_node.map(|n| ctx.text(n));
+            let call_line = name_node
+                .map(|n| n.start_position().row + 1)
+                .unwrap_or(fallback_line);
+            let obj = node
+                .child_by_field_id(ctx.ids.f_object)
+                .map(|n| clean_receiver(ctx.text(n)))
+                .filter(|s| !s.is_empty());
             if let Some(callee) = name {
-                if !is_noise_call(ctx.language, callee) {
+                if !is_noise_call_with_recv(ctx.language, callee, obj.as_deref()) {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
-                        receiver: obj.filter(|s| !s.is_empty()),
+                        receiver: obj,
                         callee_name: callee.to_string(),
-                        line,
+                        line: call_line,
+                        arg_count,
                     });
                 }
             }
@@ -6521,6 +6787,7 @@ fn extract_call<'a, 't>(
     };
 
     let Some(fn_node) = fn_node else { return };
+    let line = callee_name_row(fn_node, ctx);
 
     // Python Celery task invocations (`my_task.delay(...)`, `my_task.apply_async(...)`,
     // `my_task.s(...)`, `my_task.si(...)`, `tasks.my_task.delay(...)`): emit a dedicated
@@ -6544,7 +6811,8 @@ fn extract_call<'a, 't>(
                                 caller_qualified_name: ctx.current_caller(),
                                 receiver: Some("@py_task".to_string()),
                                 callee_name: task_name.to_string(),
-                                line,
+                                line: fallback_line,
+                                arg_count: None,
                             });
                         }
                     }
@@ -6564,7 +6832,8 @@ fn extract_call<'a, 't>(
                                     caller_qualified_name: ctx.current_caller(),
                                     receiver: Some(format!("@py_task:{}", recv_mod)),
                                     callee_name: task_name.to_string(),
-                                    line,
+                                    line: fallback_line,
+                                    arg_count: None,
                                 });
                             }
                         }
@@ -6621,6 +6890,7 @@ fn extract_call<'a, 't>(
                                     receiver: Some(a_recv),
                                     callee_name: a_callee.to_string(),
                                     line: child.start_position().row + 1,
+                                    arg_count: None,
                                 });
                             }
                         }
@@ -6678,13 +6948,17 @@ fn extract_call<'a, 't>(
 
     // Strip generic turbofish or type args from callee (`foo::<T>` / Go `foo[T]` -> `foo`)
     let callee = callee.split(['<', '[']).next().unwrap_or(callee).trim();
-    if callee.is_empty() || !is_ident(callee) || is_noise_call(ctx.language, callee) {
+    let recv_clean = receiver.filter(|s| !s.is_empty());
+    if callee.is_empty()
+        || !is_ident(callee)
+        || is_noise_call_with_recv(ctx.language, callee, recv_clean.as_deref())
+    {
         return;
     }
     if matches!(
         ctx.language,
         Language::TypeScript | Language::Tsx | Language::JavaScript
-    ) && receiver.is_none()
+    ) && recv_clean.is_none()
         && matches!(callee, "import" | "super" | "require")
     {
         return;
@@ -6709,6 +6983,7 @@ fn extract_call<'a, 't>(
                             receiver: None,
                             callee_name: cmd.to_string(),
                             line,
+                            arg_count: None,
                         });
                     }
                     break;
@@ -6719,9 +6994,10 @@ fn extract_call<'a, 't>(
 
     ctx.calls.push(ParsedCall {
         caller_qualified_name: ctx.current_caller(),
-        receiver: receiver.filter(|s| !s.is_empty()),
+        receiver: recv_clean,
         callee_name: callee.to_string(),
         line,
+        arg_count,
     });
 }
 
@@ -6825,6 +7101,7 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
                         receiver,
                         callee_name: callee.to_string(),
                         line: ch.start_position().row + 1,
+                        arg_count: None,
                     });
                 }
                 // Also recurse into the argument list `(...)` for nested calls!
@@ -7004,6 +7281,7 @@ fn emit_rust_type_ref(name: &str, line: usize, ctx: &mut ExtractCtx) {
             receiver: Some("@type".to_string()),
             callee_name: clean.to_string(),
             line,
+            arg_count: None,
         });
     }
 }
@@ -7141,6 +7419,7 @@ fn extract_ts_jsx_call(node: Node, ctx: &mut ExtractCtx) {
                 receiver: Some(recv),
                 callee_name: prop.to_string(),
                 line,
+                arg_count: None,
             });
         }
     } else {
@@ -7157,6 +7436,7 @@ fn extract_ts_jsx_call(node: Node, ctx: &mut ExtractCtx) {
                 receiver: None,
                 callee_name: raw.to_string(),
                 line,
+                arg_count: None,
             });
         }
     }
@@ -7232,6 +7512,7 @@ fn extract_ts_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         receiver: Some(format!("{}{}", prefix, obj)),
         callee_name: attr.to_string(),
         line: node.start_position().row + 1,
+        arg_count: None,
     });
 }
 
@@ -7281,6 +7562,7 @@ fn extract_ts_destructured_property_reads(node: Node, ctx: &mut ExtractCtx) {
                     receiver: Some(format!("@prop:{}", obj)),
                     callee_name: attr.to_string(),
                     line: ch.start_position().row + 1,
+                    arg_count: None,
                 });
             }
         }
@@ -7339,6 +7621,7 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                     receiver: Some("@val".to_string()),
                     callee_name: name.to_string(),
                     line,
+                    arg_count: None,
                 });
             }
         }
@@ -7360,6 +7643,7 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                         receiver: Some(format!("@val:{}", obj)),
                         callee_name: prop.to_string(),
                         line,
+                        arg_count: None,
                     });
                 }
             }
@@ -7457,6 +7741,7 @@ fn extract_ts_value_ref<'a, 't>(
                             receiver: Some("@val".to_string()),
                             callee_name: name.to_string(),
                             line: ch.start_position().row + 1,
+                            arg_count: None,
                         });
                     }
                 }
@@ -7581,6 +7866,7 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                     receiver: Some("@val".to_string()),
                     callee_name: name.to_string(),
                     line,
+                    arg_count: None,
                 });
             }
         }
@@ -7602,6 +7888,7 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                         receiver: Some(format!("@val:{}", obj)),
                         callee_name: attr.to_string(),
                         line,
+                        arg_count: None,
                     });
                 }
             }
@@ -7894,6 +8181,7 @@ fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
                     receiver: None,
                     callee_name: name.to_string(),
                     line,
+                    arg_count: None,
                 });
             }
         }
@@ -7912,6 +8200,7 @@ fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
                     receiver: Some(obj),
                     callee_name: attr.to_string(),
                     line,
+                    arg_count: None,
                 });
             }
         }
@@ -8023,6 +8312,7 @@ fn extract_py_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         receiver: Some(format!("{}{}", prefix, obj)),
         callee_name: attr.to_string(),
         line: node.start_position().row + 1,
+        arg_count: None,
     });
 }
 
@@ -8496,7 +8786,39 @@ fn is_ident(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
+fn is_noise_call_with_recv(lang: Language, name: &str, receiver: Option<&str>) -> bool {
+    if matches!(
+        lang,
+        Language::Php | Language::Ruby | Language::Java | Language::CSharp
+    ) {
+        return false;
+    }
+    if let Some(r) = receiver {
+        let rt = r.trim();
+        let tail = rt.rsplit(['.', ':']).next().unwrap_or(rt).trim();
+        let is_explicit_self_or_type = matches!(
+            rt,
+            "this" | "self" | "$this" | "super" | "Self" | "cls" | "parent" | "static"
+        ) || matches!(tail, "this" | "self" | "Self" | "super")
+            || tail
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false);
+        if is_explicit_self_or_type {
+            return false;
+        }
+    }
+    is_noise_call(lang, name)
+}
+
 fn is_noise_call(lang: Language, name: &str) -> bool {
+    if matches!(
+        lang,
+        Language::Php | Language::Ruby | Language::Java | Language::CSharp
+    ) {
+        return false;
+    }
     if name == "to_string" {
         return lang == Language::Rust;
     }
@@ -8555,6 +8877,7 @@ fn is_inside_import_or_export<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) 
                 | "import_spec"
                 | "import_declaration"
                 | "use_declaration"
+                | "preproc_include"
         ) {
             return true;
         }

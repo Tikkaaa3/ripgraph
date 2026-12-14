@@ -185,7 +185,28 @@ const IGNORED_FALLBACK_CALLS: &[&str] = &[
     "writeFileSync",
     "statSync",
     "len",
+    "size",
+    "length",
     "is_empty",
+    "isEmpty",
+    "hashCode",
+    "equals",
+    "toString",
+    "getClass",
+    "notify",
+    "notifyAll",
+    "wait",
+    "compareTo",
+    "clear",
+    "iterator",
+    "containsKey",
+    "containsValue",
+    "keySet",
+    "entrySet",
+    "charAt",
+    "substring",
+    "indexOf",
+    "lastIndexOf",
     "push",
     "pop",
     "get",
@@ -4690,7 +4711,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         |file_id: &i64, call_blob: &[u8], bind_blob: &[u8], barrel_cache: &mut BarrelCache|
          -> Option<Vec<ResolvedEdge>> {
             let src_file = *file_by_id.get(file_id)?;
-            let mut decoded_calls: Vec<(&str, Option<&str>, &str, usize)> = Vec::new();
+            let mut decoded_calls: Vec<(&str, Option<&str>, &str, usize, Option<u8>)> = Vec::new();
             if !call_blob.is_empty()
                 && crate::callblob::decode_borrowed(call_blob, &mut decoded_calls).is_err()
             {
@@ -4709,7 +4730,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let file_imp_binds = import_bindings.get(file_id);
             let mod_local_binds = module_bindings.get(file_id);
 
-            for &(caller_qname_s, receiver_s, callee_name_s, line_val) in &decoded_calls {
+            for &(caller_qname_s, receiver_s, callee_name_s, line_val, arg_count) in &decoded_calls {
                 let caller_qname = &StrRef(caller_qname_s);
                 let receiver = receiver_s.map(StrRef);
                 let callee_name = &StrRef(callee_name_s);
@@ -5980,11 +6001,29 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     let candidate_qname_colon = format!("{}::{}", owner, callee_name);
                     let candidate_qname_dot = format!("{}.{}", owner, callee_name);
-                    if let Some(dst) = sym_by_file_qname.get(&(*file_id, candidate_qname_colon.as_str()))
-                        .or_else(|| sym_by_file_qname.get(&(*file_id, candidate_qname_dot.as_str())))
-                    {
-                        resolved.push((*dst, 0.96, "self_method"));
-                    } else {
+                    if matches!(
+                        src_file.language,
+                        Language::Java | Language::CSharp | Language::Cpp
+                    ) {
+                        if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
+                            for dst in list {
+                                if (dst.qualified_name == candidate_qname_colon
+                                    || dst.qualified_name == candidate_qname_dot)
+                                    && arg_count.map_or(true, |k| dst.matches_arity(k))
+                                {
+                                    resolved.push((*dst, 0.96, "self_method"));
+                                }
+                            }
+                        }
+                    }
+                    if resolved.is_empty() {
+                        if let Some(dst) = sym_by_file_qname.get(&(*file_id, candidate_qname_colon.as_str()))
+                            .or_else(|| sym_by_file_qname.get(&(*file_id, candidate_qname_dot.as_str())))
+                        {
+                            resolved.push((*dst, 0.96, "self_method"));
+                        }
+                    }
+                    if resolved.is_empty() {
                         // Split-file `impl MyType` blocks ONLY in languages that support split impl/partial classes
                         // (Rust, Go, C#); Python/TS/Java classes cannot split methods across unrelated files!
                         if matches!(
@@ -6963,13 +7002,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 if scoped.is_empty() && src_file.language == Language::Java {
                                     let sd = parent_dir(&src_file.path);
                                     let mut sibs = list.iter().copied().filter(|s| {
-                                        file_by_id
-                                            .get(&s.file_id)
-                                            .map(|f| {
-                                                f.language == Language::Java
-                                                    && parent_dir(&f.path) == sd
-                                            })
-                                            .unwrap_or(false)
+                                        arg_count.map_or(true, |k| s.matches_arity(k))
+                                            && file_by_id
+                                                .get(&s.file_id)
+                                                .map(|f| {
+                                                    f.language == Language::Java
+                                                        && parent_dir(&f.path) == sd
+                                                })
+                                                .unwrap_or(false)
                                     });
                                     match (sibs.next(), sibs.next()) {
                                         (Some(only), None) => Some(only),
@@ -7594,37 +7634,54 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // 1b: Same-file symbol (plus Go same-package sibling `.go` files in the same directory)
             if resolved.is_empty() {
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
-                    // Recursion: a non-method calling its own name with no receiver. When no OTHER
-                    // same-file symbol of that name matches, stop here (no self-edge, and never fall
-                    // through to a same-named symbol in another file). Methods are excluded: a bare
-                    // `save()` inside method `save` calls a module-level `save`.
-                    let self_listed = src_sym.is_some_and(|s| s.kind != SymbolKind::Method)
-                        && list.iter().any(|dst| Some(dst.id) == src_sym_id);
+                    // Recursion: a callable calling its own name with no receiver (or matching
+                    // overload arity in Java/C#/C++). Keep the recursive edge with detail
+                    // `"recursive"` (excluded from dead-code and cycles) and never fall through
+                    // to a same-named symbol in another file.
+                    let mut self_hit: Option<&ResolverSymbol> = None;
                     for dst in list {
-                        if Some(dst.id) != src_sym_id {
-                            if matches!(
-                                src_file.language,
-                                Language::Rust
-                                    | Language::Python
-                                    | Language::TypeScript
-                                    | Language::Tsx
-                                    | Language::JavaScript
-                            ) && dst.kind == SymbolKind::Method
-                            {
-                                continue;
-                            }
-                            if matches!(
-                                src_file.language,
-                                Language::TypeScript | Language::Tsx | Language::JavaScript
-                            ) && matches!(dst.kind, SymbolKind::Interface | SymbolKind::TypeAlias)
-                            {
-                                continue;
-                            }
-                            resolved.push((*dst, 0.92, "same_file"));
+                        if matches!(
+                            src_file.language,
+                            Language::Java | Language::CSharp | Language::Cpp
+                        ) && !arg_count.map_or(true, |k| dst.matches_arity(k))
+                        {
+                            continue;
                         }
+                        if Some(dst.id) == src_sym_id {
+                            if src_sym.is_some_and(|s| s.kind != SymbolKind::Method)
+                                || matches!(
+                                    src_file.language,
+                                    Language::Java | Language::CSharp | Language::Cpp
+                                )
+                            {
+                                self_hit = Some(*dst);
+                            }
+                            continue;
+                        }
+                        if matches!(
+                            src_file.language,
+                            Language::Rust
+                                | Language::Python
+                                | Language::TypeScript
+                                | Language::Tsx
+                                | Language::JavaScript
+                        ) && dst.kind == SymbolKind::Method
+                        {
+                            continue;
+                        }
+                        if matches!(
+                            src_file.language,
+                            Language::TypeScript | Language::Tsx | Language::JavaScript
+                        ) && matches!(dst.kind, SymbolKind::Interface | SymbolKind::TypeAlias)
+                        {
+                            continue;
+                        }
+                        resolved.push((*dst, 0.92, "same_file"));
                     }
-                    if self_listed && resolved.is_empty() {
-                        continue;
+                    if let Some(sh) = self_hit {
+                        if resolved.is_empty() {
+                            resolved.push((sh, 0.95, "recursive"));
+                        }
                     }
                 }
                 if resolved.is_empty() {
@@ -8333,11 +8390,22 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
 
+        if matches!(
+            src_file.language,
+            Language::Java | Language::CSharp | Language::Cpp
+        ) {
+            if let Some(argc) = arg_count {
+                resolved.retain(|(dst, _, _)| dst.matches_arity(argc));
+            }
+        }
+
         let mut emitted_static_class_refs: HashSet<i64> = HashSet::new();
         for (dst, weight, reason) in resolved {
-            if Some(dst.id) == src_sym_id {
-                continue;
-            }
+            let eff_reason = if Some(dst.id) == src_sym_id {
+                "recursive"
+            } else {
+                reason
+            };
             edges.push(ResolvedEdge {
                 src_file_id: *file_id,
                 dst_file_id: dst.file_id,
@@ -8346,7 +8414,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 kind: EdgeKind::Calls,
                 weight,
                 line: Some(*line),
-                detail: Cow::Borrowed(reason),
+                detail: Cow::Borrowed(eff_reason),
             });
 
             // When a call explicitly names a class/struct (`TidbService.method(...)`, `MyType::new(...)`),

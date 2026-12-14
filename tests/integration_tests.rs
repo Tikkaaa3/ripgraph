@@ -12823,8 +12823,9 @@ fn prec_recursion_never_links_identical_functions_across_files() {
     prec_assert_absent(&e, "f/data-access.ts", "*", "e/data-access.ts", "*");
     prec_assert_absent(&e, "p1/rec.py", "*", "p2/rec.py", "*");
     prec_assert_absent(&e, "p2/rec.py", "*", "p1/rec.py", "*");
-    // a single recursive function still has no self-edge
-    prec_assert_absent(&e, "s/single.ts", "onlyRec", "s/single.ts", "onlyRec");
+    // Q1.7: recursive calls are kept as `"recursive"` self-edges (excluded from dead/cycles),
+    // and never link to same-named functions in other files.
+    prec_assert_present(&e, "s/single.ts", "onlyRec", "s/single.ts", "onlyRec", Some("recursive"));
     // a method calling a same-named module function is NOT recursion
     prec_assert_present(&e, "k/m.ts", "Repo::persist", "k/m.ts", "persist", Some("same_file"));
     prec_assert_present(&e, "k/m.py", "Repo::persist", "k/m.py", "persist", Some("same_file"));

@@ -430,6 +430,8 @@ pub struct ParsedCall {
     pub receiver: Option<String>,
     pub callee_name: String,
     pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arg_count: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

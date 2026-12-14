@@ -1,7 +1,7 @@
 use crate::model::{FastMap, ParsedCall};
 use anyhow::{bail, Result};
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
@@ -57,7 +57,8 @@ pub fn encode<'a>(calls: &'a [ParsedCall]) -> Vec<u8> {
         }
     };
 
-    let mut encoded_calls: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(calls.len());
+    let mut encoded_calls: Vec<(usize, usize, usize, usize, Option<u8>)> =
+        Vec::with_capacity(calls.len());
     for c in calls {
         let caller_sid = intern(&c.caller_qualified_name);
         let recv_sid_plus1 = match c.receiver.as_deref() {
@@ -65,7 +66,7 @@ pub fn encode<'a>(calls: &'a [ParsedCall]) -> Vec<u8> {
             Some(r) => intern(r) + 1,
         };
         let callee_sid = intern(&c.callee_name);
-        encoded_calls.push((caller_sid, recv_sid_plus1, callee_sid, c.line));
+        encoded_calls.push((caller_sid, recv_sid_plus1, callee_sid, c.line, c.arg_count));
     }
 
     let str_bytes: usize = strings.iter().map(|s| s.len() + 2).sum();
@@ -77,22 +78,51 @@ pub fn encode<'a>(calls: &'a [ParsedCall]) -> Vec<u8> {
         out.extend_from_slice(s.as_bytes());
     }
     write_varint(encoded_calls.len(), &mut out);
-    for (caller_sid, recv_plus1, callee_sid, line) in encoded_calls {
+    for (caller_sid, recv_plus1, callee_sid, line, arg_count) in encoded_calls {
         write_varint(caller_sid, &mut out);
         write_varint(recv_plus1, &mut out);
         write_varint(callee_sid, &mut out);
-        write_varint(line, &mut out);
+        match arg_count {
+            Some(argc) => {
+                write_varint((line << 1) | 1, &mut out);
+                out.push(argc);
+            }
+            None => {
+                write_varint(line << 1, &mut out);
+            }
+        }
     }
     out
 }
 
-fn parse_string_table<'a>(blob: &'a [u8], pos: &mut usize) -> Result<Vec<&'a str>> {
+#[inline]
+fn read_line_and_arity(blob: &[u8], pos: &mut usize, ver: u8) -> Result<(usize, Option<u8>)> {
+    let raw = read_varint(blob, pos)?;
+    if ver == 1 {
+        return Ok((raw, None));
+    }
+    let has_arg = (raw & 1) != 0;
+    let line = raw >> 1;
+    let arg_count = if has_arg {
+        if *pos >= blob.len() {
+            bail!("truncated arg_count in call blob");
+        }
+        let b = blob[*pos];
+        *pos += 1;
+        Some(b)
+    } else {
+        None
+    };
+    Ok((line, arg_count))
+}
+
+fn parse_string_table<'a>(blob: &'a [u8], pos: &mut usize) -> Result<(u8, Vec<&'a str>)> {
     if blob.is_empty() {
-        return Ok(Vec::new());
+        return Ok((FORMAT_VERSION, Vec::new()));
     }
     let ver = blob[0];
     *pos = 1;
-    if ver != FORMAT_VERSION {
+    if ver != 1 && ver != FORMAT_VERSION {
         bail!("unsupported call blob version {}", ver);
     }
     let n_strings = read_varint(blob, pos)?;
@@ -106,7 +136,7 @@ fn parse_string_table<'a>(blob: &'a [u8], pos: &mut usize) -> Result<Vec<&'a str
         *pos += len;
         strings.push(s);
     }
-    Ok(strings)
+    Ok((ver, strings))
 }
 
 /// Inspect receiver references without allocating per-call strings.
@@ -115,13 +145,13 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
         return Ok(false);
     }
     let mut pos = 0;
-    let strings = parse_string_table(blob, &mut pos)?;
+    let (ver, strings) = parse_string_table(blob, &mut pos)?;
     let n = read_varint(blob, &mut pos)?;
     for _ in 0..n {
         read_varint(blob, &mut pos)?;
         let recv = read_varint(blob, &mut pos)?;
         read_varint(blob, &mut pos)?;
-        read_varint(blob, &mut pos)?;
+        let _ = read_line_and_arity(blob, &mut pos, ver)?;
         if recv != 0 {
             let value = strings.get(recv - 1).ok_or_else(|| anyhow::anyhow!("invalid receiver id"))?;
             let tail = value.trim().trim_end_matches("::").rsplit(['.', ':']).next().unwrap_or("");
@@ -133,25 +163,26 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
     Ok(false)
 }
 
-/// Decode all calls from a format-v1 blob into borrowed `&str` tuples (zero String allocations),
+/// Decode all calls from a call blob into borrowed `&str` tuples (zero String allocations),
 /// preserving exact call order. Used by Layer 2 workers (R-a).
+#[allow(clippy::type_complexity)]
 pub fn decode_borrowed<'a>(
     blob: &'a [u8],
-    out: &mut Vec<(&'a str, Option<&'a str>, &'a str, usize)>,
+    out: &mut Vec<(&'a str, Option<&'a str>, &'a str, usize, Option<u8>)>,
 ) -> Result<()> {
     out.clear();
     if blob.is_empty() {
         return Ok(());
     }
     let mut pos = 0usize;
-    let strings = parse_string_table(blob, &mut pos)?;
+    let (ver, strings) = parse_string_table(blob, &mut pos)?;
     let n_calls = read_varint(blob, &mut pos)?;
     out.reserve(n_calls);
     for _ in 0..n_calls {
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let line = read_varint(blob, &mut pos)?;
+        let (line, arg_count) = read_line_and_arity(blob, &mut pos, ver)?;
         let caller = *strings
             .get(caller_sid)
             .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
@@ -166,12 +197,12 @@ pub fn decode_borrowed<'a>(
         let callee = *strings
             .get(callee_sid)
             .ok_or_else(|| anyhow::anyhow!("invalid callee_sid {} in call blob", callee_sid))?;
-        out.push((caller, recv, callee, line));
+        out.push((caller, recv, callee, line, arg_count));
     }
     Ok(())
 }
 
-/// Decode all calls from a format-v1 blob into `out`, preserving exact call order.
+/// Decode all calls from a call blob into `out`, preserving exact call order.
 pub fn decode(
     blob: &[u8],
     file_id: i64,
@@ -181,14 +212,14 @@ pub fn decode(
         return Ok(());
     }
     let mut pos = 0usize;
-    let strings = parse_string_table(blob, &mut pos)?;
+    let (ver, strings) = parse_string_table(blob, &mut pos)?;
     let n_calls = read_varint(blob, &mut pos)?;
     out.reserve(n_calls);
     for _ in 0..n_calls {
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let line = read_varint(blob, &mut pos)?;
+        let (line, _) = read_line_and_arity(blob, &mut pos, ver)?;
         let caller = *strings
             .get(caller_sid)
             .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
@@ -219,7 +250,7 @@ pub fn decode_matching_callee(
         return Ok(());
     }
     let mut pos = 0usize;
-    let strings = parse_string_table(blob, &mut pos)?;
+    let (ver, strings) = parse_string_table(blob, &mut pos)?;
     let Some(target_sid) = strings.iter().position(|&s| s == target_callee) else {
         return Ok(());
     };
@@ -228,7 +259,7 @@ pub fn decode_matching_callee(
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let line = read_varint(blob, &mut pos)?;
+        let (line, _) = read_line_and_arity(blob, &mut pos, ver)?;
         if callee_sid != target_sid {
             continue;
         }
@@ -266,7 +297,7 @@ pub fn decode_matching_callees(
         return Ok(());
     }
     let mut pos = 0usize;
-    let strings = parse_string_table(blob, &mut pos)?;
+    let (ver, strings) = parse_string_table(blob, &mut pos)?;
     let mut wanted_sids = vec![false; strings.len()];
     let mut any = false;
     for (i, &s) in strings.iter().enumerate() {
@@ -283,7 +314,7 @@ pub fn decode_matching_callees(
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let line = read_varint(blob, &mut pos)?;
+        let (line, _) = read_line_and_arity(blob, &mut pos, ver)?;
         if !wanted_sids.get(callee_sid).copied().unwrap_or(false) {
             continue;
         }
@@ -331,21 +362,30 @@ mod tests {
                 receiver: None,
                 callee_name: "init_αβγ".to_string(),
                 line: 1,
+                arg_count: None,
             },
             ParsedCall {
                 caller_qualified_name: "Service::処理".to_string(),
                 receiver: Some("this.client".to_string()),
                 callee_name: "send".to_string(),
                 line: 42,
+                arg_count: Some(2),
             },
             ParsedCall {
                 caller_qualified_name: "Service::処理".to_string(),
                 receiver: None,
                 callee_name: "send".to_string(),
                 line: 99,
+                arg_count: Some(0),
             },
         ];
         let blob = encode(&calls);
+        let mut borrowed = Vec::new();
+        decode_borrowed(&blob, &mut borrowed).unwrap();
+        assert_eq!(borrowed.len(), 3);
+        assert_eq!(borrowed[0].4, None);
+        assert_eq!(borrowed[1].4, Some(2));
+        assert_eq!(borrowed[2].4, Some(0));
         let mut out = Vec::new();
         decode(&blob, 11, &mut out).unwrap();
         assert_eq!(out.len(), 3);
@@ -382,6 +422,7 @@ mod tests {
                 },
                 callee_name: format!("callee_{}", i % 100),
                 line: i + 1,
+                arg_count: None,
             });
         }
         let blob = encode(&calls);

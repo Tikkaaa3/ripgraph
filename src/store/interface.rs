@@ -42,6 +42,106 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     (flags, None)
 }
 
+/// Extract `(min_params, max_params)` from a Java/C#/C/C++ callable signature when the parameter
+/// list `(...)` is complete (not truncated). Varargs (`...`, `params `) yield `max = u8::MAX`.
+pub(crate) fn parse_param_arity(kind: SymbolKind, sig: &str) -> Option<(u8, u8)> {
+    if !matches!(kind, SymbolKind::Function | SymbolKind::Method) {
+        return None;
+    }
+    let bytes = sig.as_bytes();
+    let mut angle = 0i32;
+    let mut open = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => angle += 1,
+            b'>' if angle > 0 => angle -= 1,
+            b'(' if angle == 0 => {
+                open = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let open = open?;
+    let mut depth = 0i32;
+    let mut close = None;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inner = sig[open + 1..close].trim();
+    if inner.is_empty() || inner == "void" {
+        return Some((0, 0));
+    }
+
+    let mut min_p = 0u8;
+    let mut max_p = 0u8;
+    let mut has_varargs = false;
+    let mut start = 0usize;
+    let ib = inner.as_bytes();
+    let mut p_depth = 0i32;
+    let mut a_depth = 0i32;
+    let mut b_depth = 0i32;
+    let mut process_param = |raw_p: &str| {
+        let p = raw_p.trim();
+        if p.is_empty() {
+            return;
+        }
+        if p == "..." || p.contains("...") || p.starts_with("params ") || p.contains(" params ") {
+            has_varargs = true;
+            return;
+        }
+        // Top-level `=` indicates a default argument (C#/C++)
+        let mut has_default = false;
+        let mut d = 0i32;
+        for ch in p.chars() {
+            match ch {
+                '(' | '[' | '<' | '{' => d += 1,
+                ')' | ']' | '>' | '}' => d -= 1,
+                '=' if d == 0 => {
+                    has_default = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        max_p = max_p.saturating_add(1).min(254);
+        if !has_default {
+            min_p = min_p.saturating_add(1).min(254);
+        }
+    };
+    for (i, &c) in ib.iter().enumerate() {
+        match c {
+            b'(' => p_depth += 1,
+            b')' => p_depth -= 1,
+            b'<' => a_depth += 1,
+            b'>' if a_depth > 0 => a_depth -= 1,
+            b'[' | b'{' => b_depth += 1,
+            b']' | b'}' => b_depth -= 1,
+            b',' if p_depth == 0 && a_depth == 0 && b_depth == 0 => {
+                process_param(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    process_param(&inner[start..]);
+    if has_varargs {
+        max_p = u8::MAX;
+    }
+    Some((min_p, max_p))
+}
+
 // Shared by the parser-side digest and the resolver. Moving a function into
 // a test helper changes visibility even if its qualified name stays the same.
 pub(crate) fn nested_test_functions<'a>(

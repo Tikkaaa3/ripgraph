@@ -1772,6 +1772,19 @@ fn build_compact_outline(
     out
 }
 
+/// Returns true for synthetic JS/TS/Ruby test runner blocks (`it("...")`, `test("...")`,
+/// `describe:...::test(...)`) so `slice --outline` keeps real declarations clean.
+#[inline]
+fn is_synthetic_test_block(s: &Symbol) -> bool {
+    let n = s.name.as_str();
+    n.starts_with("it(\"")
+        || n.starts_with("test(\"")
+        || n.starts_with("describe(\"")
+        || n.starts_with("context(\"")
+        || n.starts_with("it('")
+        || n.starts_with("test('")
+}
+
 /// Pack compact AST outlines (`Lstart-Lend: signature`) for multiple files (`ripgraph slice --outline`).
 pub fn pack_file_outlines(
     outlines: &[(&FileRecord, Vec<&Symbol>)],
@@ -1784,17 +1797,32 @@ pub fn pack_file_outlines(
             .iter()
             .map(|(f, syms)| {
                 let nested_by_owner = group_nested_locals_by_owner(syms);
-                let sym_rows: Vec<_> = syms
+                let visible_syms: Vec<&Symbol> = syms
                     .iter()
-                    .filter(|s| !crate::model::is_nested_sig(&s.signature))
+                    .copied()
+                    .filter(|s| !is_synthetic_test_block(s))
+                    .collect();
+                let sym_rows: Vec<_> = visible_syms
+                    .iter()
                     .map(|s| {
+                        let is_nested = crate::model::is_nested_sig(&s.signature)
+                            || (s.kind == SymbolKind::Function
+                                && visible_syms.iter().any(|p| {
+                                    p.id != s.id
+                                        && matches!(p.kind, SymbolKind::Function | SymbolKind::Method)
+                                        && p.start_line < s.start_line
+                                        && s.end_line <= p.end_line
+                                }));
                         let mut obj = json!({
-                            "name": s.qualified_name,
+                            "name": s.name,
+                            "qualified_name": s.qualified_name,
                             "kind": s.kind.as_str(),
                             "lines": format!("{}-{}", s.start_line, s.end_line),
                             "signature": display_signature(&s.signature),
                         });
-                        if let Some(locals) = nested_by_owner.get(&s.id) {
+                        if is_nested {
+                            obj["nested"] = json!(true);
+                        } else if let Some(locals) = nested_by_owner.get(&s.id) {
                             obj["local_functions"] = json!(locals);
                         }
                         obj
@@ -1821,7 +1849,7 @@ pub fn pack_file_outlines(
         let non_nested: Vec<&'a Symbol> = syms
             .iter()
             .copied()
-            .filter(|s| !crate::model::is_nested_sig(&s.signature))
+            .filter(|s| !crate::model::is_nested_sig(&s.signature) && !is_synthetic_test_block(s))
             .collect();
         if !public_only {
             return non_nested;
