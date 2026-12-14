@@ -6699,8 +6699,13 @@ impl GraphStore {
                 .then_with(|| a.4.cmp(&b.4))
         });
         let mut frontier: Vec<i64> = Vec::with_capacity(24);
+        let mut seen_file_ids: HashSet<i64> = HashSet::new();
+        seen_file_ids.insert(target.file_id);
         for (_, _, _, _, _, src_sid) in hop1_ranked.into_iter().take(24) {
             if visited_up.insert(src_sid) {
+                if let Some(s) = sym_map.get(&src_sid) {
+                    seen_file_ids.insert(s.file_id);
+                }
                 frontier.push(src_sid);
             }
         }
@@ -6738,11 +6743,12 @@ impl GraphStore {
                     sym_map.insert(s.id, s);
                 }
             }
-            // Rank next-hop candidates by (-weight, file_path, line, qname) and cap generously above
-            // `compute_impact`'s own limits (`take(16)` for Hop 3, `truncate(16)` for Deeper).
-            // Pick the best edge per `src_sid` independent of SQLite edge-id order.
-            let mut best_by_sid: crate::model::FastMap<i64, (i64, String, usize, String)> =
-                crate::model::FastMap::default();
+            // Rank next-hop candidates preferring new files, higher weight, and closer directory
+            // prefix to `target` before alphabetical path, matching `compute_impact` diversification.
+            let mut best_by_sid: crate::model::FastMap<
+                i64,
+                (bool, i64, std::cmp::Reverse<usize>, String, usize, String, i64),
+            > = crate::model::FastMap::default();
             for e in &hop_edges {
                 if let Some(src_sid) = e.src_symbol_id {
                     if visited_up.contains(&src_sid) {
@@ -6763,36 +6769,71 @@ impl GraphStore {
                         .unwrap_or_default();
                     let line = e.line.unwrap_or(1);
                     let neg_w = -((e.weight * 1_000_000.0) as i64);
-                    let key = (neg_w, fpath, line, qname);
+                    let seen_f = seen_file_ids.contains(&e.src_file_id);
+                    let prox = std::cmp::Reverse(crate::graph::shared_dir_prefix_depth(
+                        &fpath,
+                        &target.file_path,
+                    ));
+                    let key = (seen_f, neg_w, prox, fpath, line, qname, e.src_file_id);
                     match best_by_sid.entry(src_sid) {
                         std::collections::hash_map::Entry::Vacant(v) => {
                             v.insert(key);
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            if key < *o.get() {
+                            if key.0 < o.get().0
+                                || (key.0 == o.get().0
+                                    && (&key.1, &key.2, &key.3, &key.4, &key.5)
+                                        < (&o.get().1, &o.get().2, &o.get().3, &o.get().4, &o.get().5))
+                            {
                                 o.insert(key);
                             }
                         }
                     }
                 }
             }
-            let mut next_ranked: Vec<(i64, String, usize, String, i64)> = best_by_sid
+            let mut next_ranked: Vec<(
+                bool,
+                i64,
+                std::cmp::Reverse<usize>,
+                String,
+                usize,
+                String,
+                i64,
+                i64,
+            )> = best_by_sid
                 .into_iter()
-                .map(|(sid, (neg_w, fpath, line, qname))| (neg_w, fpath, line, qname, sid))
+                .map(|(sid, (seen_f, neg_w, prox, fpath, line, qname, fid))| {
+                    (seen_f, neg_w, prox, fpath, line, qname, fid, sid)
+                })
                 .collect();
             next_ranked.sort_by(|a, b| {
                 a.0.cmp(&b.0)
                     .then_with(|| a.1.cmp(&b.1))
                     .then_with(|| a.2.cmp(&b.2))
                     .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.4.cmp(&b.4))
+                    .then_with(|| a.5.cmp(&b.5))
             });
             let next_cap = if hop == eff_depth { 32 } else { 48 };
-            if next_ranked.len() > next_cap {
-                next_ranked.truncate(next_cap);
+            let mut next_sids: Vec<i64> = Vec::with_capacity(next_ranked.len().min(next_cap));
+            let mut deferred_sids: Vec<(i64, i64)> = Vec::new();
+            let mut picked_files_here: HashSet<i64> = HashSet::new();
+            for (_, _, _, _, _, _, fid, sid) in next_ranked {
+                if next_sids.len() < next_cap && picked_files_here.insert(fid) {
+                    if visited_up.insert(sid) {
+                        seen_file_ids.insert(fid);
+                        next_sids.push(sid);
+                    }
+                } else {
+                    deferred_sids.push((fid, sid));
+                }
             }
-            let mut next_sids: Vec<i64> = Vec::with_capacity(next_ranked.len());
-            for (_, _, _, _, sid) in next_ranked {
+            for (fid, sid) in deferred_sids {
+                if next_sids.len() >= next_cap {
+                    break;
+                }
                 if visited_up.insert(sid) {
+                    seen_file_ids.insert(fid);
                     next_sids.push(sid);
                 }
             }

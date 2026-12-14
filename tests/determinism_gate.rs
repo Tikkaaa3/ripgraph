@@ -357,3 +357,159 @@ fn unparsed_repo_removes_wal_sidecars_compacts_skipped_inputs_and_omits_heading_
         "all 10 markdown headings must still produce DocMentions edges via hydrated symbols.doc"
     );
 }
+
+#[test]
+fn hop2_and_hop3_caps_prefer_new_files_and_target_proximity() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+    fs::create_dir_all(root.join("pkg/file")).unwrap();
+    fs::create_dir_all(root.join("pkg/aaa_early")).unwrap();
+    fs::create_dir_all(root.join("pkg/filefilter")).unwrap();
+    fs::create_dir_all(root.join("pkg/zzz_new")).unwrap();
+
+    fs::write(
+        root.join("pkg/file/target.ts"),
+        "export function PathHelper(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+    // 3 Hop-1 callers so multi_h1 = true and edge_cap = 4.
+    fs::write(
+        root.join("pkg/file/hop1.ts"),
+        "import { PathHelper } from './target';\nexport function midMain(v: number): number { return PathHelper(v); }\nexport function sameFileCaller(v: number): number { return midMain(v); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/file/hop1_b.ts"),
+        "import { PathHelper } from './target';\nexport function midB(v: number): number { return PathHelper(v); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/file/hop1_c.ts"),
+        "import { PathHelper } from './target';\nexport function midC(v: number): number { return PathHelper(v); }\n",
+    )
+    .unwrap();
+
+    // 5 callers inside one alphabetically early file `pkg/aaa_early/dup.ts` — must NOT fill all 4 slots.
+    fs::write(
+        root.join("pkg/aaa_early/dup.ts"),
+        "import { midMain } from '../file/hop1';\n\
+         export function d1() { return midMain(1); }\n\
+         export function d2() { return midMain(2); }\n\
+         export function d3() { return midMain(3); }\n\
+         export function d4() { return midMain(4); }\n\
+         export function d5() { return midMain(5); }\n",
+    )
+    .unwrap();
+    // Close sibling in `pkg/file/` (shared prefix depth 2 vs target `pkg/file/target.ts`).
+    fs::write(
+        root.join("pkg/file/visitor.ts"),
+        "import { midMain } from './hop1';\nexport function closeVisitor() { return midMain(10); }\n",
+    )
+    .unwrap();
+    // Distinct files in `pkg/filefilter/` and `pkg/zzz_new/` (shared prefix depth 1).
+    fs::write(
+        root.join("pkg/filefilter/filter.ts"),
+        "import { midMain } from '../file/hop1';\nexport function pathFilter() { return midMain(20); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/zzz_new/entry.ts"),
+        "import { midMain } from '../file/hop1';\nexport function zzzEntry() { return midMain(30); }\n",
+    )
+    .unwrap();
+
+    run_bin(root, &["index", "--force", "--commits", "0", "--json"]);
+    let out = run_bin(
+        root,
+        &[
+            "impact",
+            "PathHelper",
+            "--depth",
+            "2",
+            "--classifier",
+            "none",
+            "--format",
+            "json",
+            "--no-sync",
+        ],
+    );
+    let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let hop2 = val["report"]["hop2_callers"].as_array().unwrap();
+    let hop2_files: Vec<&str> = hop2
+        .iter()
+        .filter_map(|c| c["file_path"].as_str())
+        .collect();
+    assert!(
+        hop2_files.contains(&"pkg/file/visitor.ts"),
+        "expected close sibling pkg/file/visitor.ts in hop2_callers, got {hop2_files:?}"
+    );
+    assert!(
+        hop2_files.contains(&"pkg/filefilter/filter.ts")
+            && hop2_files.contains(&"pkg/zzz_new/entry.ts"),
+        "expected distinct new files in hop2_callers instead of alphabetically early duplicates, got {hop2_files:?}"
+    );
+    assert_eq!(
+        hop2_files.iter().filter(|&&f| f == "pkg/aaa_early/dup.ts").count(),
+        1,
+        "dup.ts should take at most 1 slot when 4 distinct new files exist, got {hop2_files:?}"
+    );
+}
+
+#[test]
+fn guava_style_duplicate_tree_resolves_same_tree_definition_and_path() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+
+    for tree in ["android/guava", "guava"] {
+        let base = root.join(format!("{tree}/src/com/google/common/base"));
+        let net = root.join(format!("{tree}/src/com/google/common/net"));
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&net).unwrap();
+        fs::write(
+            base.join("Absent.java"),
+            "package com.google.common.base;\n\
+             public final class Absent {\n\
+               public static Object withType() { return null; }\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("Optional.java"),
+            "package com.google.common.base;\n\
+             public class Optional {\n\
+               public static Object absent() { return Absent.withType(); }\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            net.join("MediaType.java"),
+            "package com.google.common.net;\n\
+             import com.google.common.base.Optional;\n\
+             public final class MediaType {\n\
+               public static Object createConstant() { return Optional.absent(); }\n\
+             }\n",
+        )
+        .unwrap();
+    }
+
+    run_bin(root, &["index", "--force", "--commits", "0", "--json"]);
+    let out = run_bin(
+        root,
+        &[
+            "path",
+            "guava/src/com/google/common/net/MediaType.java:createConstant",
+            "guava/src/com/google/common/base/Absent.java:withType",
+            "--format",
+            "json",
+            "--no-sync",
+        ],
+    );
+    assert!(
+        out.contains("guava/src/com/google/common/base/Optional.java"),
+        "expected guava/ Optional.java on shortest path:\n{out}"
+    );
+    assert!(
+        !out.contains("android/guava/src/com/google/common/base/Optional.java"),
+        "path must NOT cross into android/guava/ Optional.java:\n{out}"
+    );
+}

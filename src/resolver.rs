@@ -1911,6 +1911,7 @@ fn resolve_module_to_file(
     raw_module: &str,
     path_to_id: &HashMap<&str, i64>,
     stem_to_ids: &HashMap<&str, Vec<i64>>,
+    file_by_id: &HashMap<i64, &FileRecord>,
     tsconfig: &TsConfigPaths,
     rust_crates: &HashMap<String, String>,
     py_roots: &[String],
@@ -2288,6 +2289,44 @@ fn resolve_module_to_file(
             if let Some(ids) = stem_to_ids.get(tail) {
                 if ids.len() == 1 && ids[0] != src_file.id {
                     return Some(ids[0]);
+                }
+                if ids.len() > 1 && matches!(src_file.language, Language::Java | Language::CSharp) {
+                    let suffix = format!("/{as_path}");
+                    let suffix_matches: Vec<(i64, &str)> = ids
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != src_file.id)
+                        .filter_map(|id| {
+                            let f = file_by_id.get(&id)?;
+                            let stem_path = f.path.rsplit_once('.').map(|(p, _)| p).unwrap_or(&f.path);
+                            if stem_path == as_path || stem_path.ends_with(&suffix) {
+                                Some((id, f.path.as_str()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if suffix_matches.len() == 1 {
+                        return Some(suffix_matches[0].0);
+                    }
+                    if suffix_matches.len() > 1 {
+                        let mut best_d = 0usize;
+                        let mut best_id: Option<i64> = None;
+                        let mut tied = false;
+                        for (id, p) in &suffix_matches {
+                            let d = crate::graph::shared_dir_prefix_depth(&src_file.path, p);
+                            if d > best_d {
+                                best_d = d;
+                                best_id = Some(*id);
+                                tied = false;
+                            } else if d == best_d && d > 0 {
+                                tied = true;
+                            }
+                        }
+                        if best_d >= 1 && !tied {
+                            return best_id;
+                        }
+                    }
                 }
             }
             None
@@ -3218,8 +3257,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             Language::Python => (1, parent_dir(&src_file.path)),
             Language::Rust => (2, src_file.path.as_str()),
             Language::Go => (3, ""),
-            Language::Java => (4, ""),
-            Language::CSharp => (5, ""),
+            Language::Java => (4, parent_dir(&src_file.path)),
+            Language::CSharp => (5, parent_dir(&src_file.path)),
             _ => (6, parent_dir(&src_file.path)),
         }
     }
@@ -3269,6 +3308,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     k.2,
                     &path_to_id,
                     &stem_to_ids,
+                    &file_by_id,
                     &tsconfig,
                     rust_crates,
                     &py_roots,
@@ -3308,6 +3348,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             raw_module,
             &path_to_id,
             &stem_to_ids,
+            &file_by_id,
             &tsconfig,
             rust_crates,
             &py_roots,
@@ -6207,6 +6248,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             clean_mod_recv,
                             &path_to_id,
                             &stem_to_ids,
+                            &file_by_id,
                             &tsconfig,
                             &rust_crates,
                             &py_roots,
@@ -6904,7 +6946,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if let Some(list) =
                             syms_by_type_method.get(&(clean_type.as_str(), callee_name.as_str()))
                         {
-                            // Prefer methods in imported files or same file
+                            // Prefer methods in imported files, same file, or (for Java) same package dir
+                            let src_dir_java = (src_file.language == Language::Java)
+                                .then(|| parent_dir(&src_file.path));
                             let scoped: Vec<&&ResolverSymbol> = list
                                 .iter()
                                 .filter(|s| {
@@ -6912,6 +6956,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                         || file_imports
                                             .map(|imps| imps.contains(&s.file_id))
                                             .unwrap_or(false)
+                                        || src_dir_java.is_some_and(|sd| {
+                                            file_by_id
+                                                .get(&s.file_id)
+                                                .map(|f| {
+                                                    f.language == Language::Java
+                                                        && parent_dir(&f.path) == sd
+                                                })
+                                                .unwrap_or(false)
+                                        })
                                 })
                                 .collect();
                             if !scoped.is_empty() {
