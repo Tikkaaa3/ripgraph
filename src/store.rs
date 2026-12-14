@@ -5110,7 +5110,7 @@ impl GraphStore {
                            AND s.start_line <= ?2 AND s.end_line >= ?2",
                     )?;
                     let mut rows = stmt.query(params![pat, target_line as i64])?;
-                    let mut line_hits: Vec<(bool, usize, usize, Symbol)> = Vec::new();
+                    let mut line_hits: Vec<(u8, usize, usize, usize, Symbol)> = Vec::new();
                     while let Some(r) = rows.next()? {
                         let sym = Symbol {
                             id: r.get(0)?,
@@ -5127,26 +5127,35 @@ impl GraphStore {
                             is_test: r.get::<_, i64>(11)? != 0,
                         };
                         let fp_l = sym.file_path.to_ascii_lowercase();
-                        let exact_path = fp_l == *pf || fp_l.ends_with(&format!("/{}", pf));
-                        if !exact_path && !fp_l.contains(pf) {
+                        let path_tier: u8 = if fp_l == *pf {
+                            0
+                        } else if fp_l.ends_with(&format!("/{}", pf)) {
+                            1
+                        } else if fp_l.contains(pf) {
+                            2
+                        } else {
                             continue;
-                        }
+                        };
                         let span = sym.end_line.saturating_sub(sym.start_line);
                         let dist = target_line.saturating_sub(sym.start_line);
-                        line_hits.push((!exact_path, span, dist, sym));
+                        let path_len = sym.file_path.len();
+                        line_hits.push((path_tier, path_len, span, dist, sym));
                     }
                     if !line_hits.is_empty() {
                         line_hits.sort_by(|a, b| {
                             a.0.cmp(&b.0)
                                 .then_with(|| a.1.cmp(&b.1))
                                 .then_with(|| a.2.cmp(&b.2))
-                                .then_with(|| a.3.file_path.cmp(&b.3.file_path))
-                                .then_with(|| a.3.id.cmp(&b.3.id))
+                                .then_with(|| a.3.cmp(&b.3))
+                                .then_with(|| a.4.file_path.cmp(&b.4.file_path))
+                                .then_with(|| a.4.qualified_name.cmp(&b.4.qualified_name))
+                                .then_with(|| a.4.signature.cmp(&b.4.signature))
+                                .then_with(|| a.4.id.cmp(&b.4.id))
                         });
                         if limit > 0 {
                             line_hits.truncate(limit);
                         }
-                        return Ok(line_hits.into_iter().map(|(_, _, _, s)| s).collect());
+                        return Ok(line_hits.into_iter().map(|(_, _, _, _, s)| s).collect());
                     }
                 }
             }
@@ -5384,12 +5393,20 @@ impl GraphStore {
                 (rank, prod_in, pfi, total_in, s)
             })
             .collect();
+        let has_path_filter = path_filter.is_some();
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
+                .then_with(|| {
+                    if has_path_filter {
+                        a.4.file_path.len().cmp(&b.4.file_path.len())
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| a.4.file_path.cmp(&b.4.file_path))
                 .then_with(|| a.4.start_line.cmp(&b.4.start_line))
                 .then_with(|| a.4.qualified_name.cmp(&b.4.qualified_name))
@@ -6743,11 +6760,11 @@ impl GraphStore {
                     sym_map.insert(s.id, s);
                 }
             }
-            // Rank next-hop candidates preferring new files, higher weight, and closer directory
+            // Rank next-hop candidates preferring higher weight, then new files and closer directory
             // prefix to `target` before alphabetical path, matching `compute_impact` diversification.
             let mut best_by_sid: crate::model::FastMap<
                 i64,
-                (bool, i64, std::cmp::Reverse<usize>, String, usize, String, i64),
+                (i64, bool, std::cmp::Reverse<usize>, String, usize, String, i64),
             > = crate::model::FastMap::default();
             for e in &hop_edges {
                 if let Some(src_sid) = e.src_symbol_id {
@@ -6774,16 +6791,14 @@ impl GraphStore {
                         &fpath,
                         &target.file_path,
                     ));
-                    let key = (seen_f, neg_w, prox, fpath, line, qname, e.src_file_id);
+                    let key = (neg_w, seen_f, prox, fpath, line, qname, e.src_file_id);
                     match best_by_sid.entry(src_sid) {
                         std::collections::hash_map::Entry::Vacant(v) => {
                             v.insert(key);
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            if key.0 < o.get().0
-                                || (key.0 == o.get().0
-                                    && (&key.1, &key.2, &key.3, &key.4, &key.5)
-                                        < (&o.get().1, &o.get().2, &o.get().3, &o.get().4, &o.get().5))
+                            if (key.0, key.1, key.2, &key.3, key.4, &key.5)
+                                < (o.get().0, o.get().1, o.get().2, &o.get().3, o.get().4, &o.get().5)
                             {
                                 o.insert(key);
                             }
@@ -6792,8 +6807,8 @@ impl GraphStore {
                 }
             }
             let mut next_ranked: Vec<(
-                bool,
                 i64,
+                bool,
                 std::cmp::Reverse<usize>,
                 String,
                 usize,
@@ -6802,8 +6817,8 @@ impl GraphStore {
                 i64,
             )> = best_by_sid
                 .into_iter()
-                .map(|(sid, (seen_f, neg_w, prox, fpath, line, qname, fid))| {
-                    (seen_f, neg_w, prox, fpath, line, qname, fid, sid)
+                .map(|(sid, (neg_w, seen_f, prox, fpath, line, qname, fid))| {
+                    (neg_w, seen_f, prox, fpath, line, qname, fid, sid)
                 })
                 .collect();
             next_ranked.sort_by(|a, b| {

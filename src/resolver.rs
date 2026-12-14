@@ -6946,9 +6946,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if let Some(list) =
                             syms_by_type_method.get(&(clean_type.as_str(), callee_name.as_str()))
                         {
-                            // Prefer methods in imported files, same file, or (for Java) same package dir
-                            let src_dir_java = (src_file.language == Language::Java)
-                                .then(|| parent_dir(&src_file.path));
+                            // Prefer methods in imported files or same file; for Java same-package
+                            // siblings (no explicit import), link only when the method name is
+                            // unambiguous (not overloaded) so calls like `IOUtils.copy(...)` are
+                            // never fanned out across every overload.
                             let scoped: Vec<&&ResolverSymbol> = list
                                 .iter()
                                 .filter(|s| {
@@ -6956,21 +6957,33 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                         || file_imports
                                             .map(|imps| imps.contains(&s.file_id))
                                             .unwrap_or(false)
-                                        || src_dir_java.is_some_and(|sd| {
-                                            file_by_id
-                                                .get(&s.file_id)
-                                                .map(|f| {
-                                                    f.language == Language::Java
-                                                        && parent_dir(&f.path) == sd
-                                                })
-                                                .unwrap_or(false)
-                                        })
                                 })
                                 .collect();
+                            let java_same_pkg_unique: Option<&ResolverSymbol> =
+                                if scoped.is_empty() && src_file.language == Language::Java {
+                                    let sd = parent_dir(&src_file.path);
+                                    let mut sibs = list.iter().copied().filter(|s| {
+                                        file_by_id
+                                            .get(&s.file_id)
+                                            .map(|f| {
+                                                f.language == Language::Java
+                                                    && parent_dir(&f.path) == sd
+                                            })
+                                            .unwrap_or(false)
+                                    });
+                                    match (sibs.next(), sibs.next()) {
+                                        (Some(only), None) => Some(only),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
                             if !scoped.is_empty() {
                                 for dst in scoped {
                                     resolved.push((*dst, 0.96, "typed_recv_scoped"));
                                 }
+                            } else if let Some(dst) = java_same_pkg_unique {
+                                resolved.push((dst, 0.96, "typed_recv_scoped"));
                             } else {
                                 // Prefer exported (`pub`) production definitions over crate-internal helpers
                                 // when multiple same-name types exist across modules (e.g. `runtime::Handle::current`

@@ -513,3 +513,152 @@ fn guava_style_duplicate_tree_resolves_same_tree_definition_and_path() {
         "path must NOT cross into android/guava/ Optional.java:\n{out}"
     );
 }
+
+#[test]
+fn path_line_prefers_full_path_over_suffix_and_shortest_suffix() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+
+    // Case 1: full path `x/F.java` vs alphabetically earlier suffix `a/x/F.java`.
+    fs::create_dir_all(root.join("x")).unwrap();
+    fs::create_dir_all(root.join("a/x")).unwrap();
+    let java_cls = "package demo;\n\
+                    public class F {\n\
+                      public static int calc(int v) {\n\
+                        return v + 1;\n\
+                      }\n\
+                    }\n";
+    fs::write(root.join("x/F.java"), java_cls).unwrap();
+    fs::write(root.join("a/x/F.java"), java_cls).unwrap();
+    for i in 0..3 {
+        fs::write(
+            root.join(format!("x/Use{i}.java")),
+            format!(
+                "package demo;\npublic class Use{i} {{ public int go() {{ return F.calc({i}); }} }}\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("a/x/AndroidUse.java"),
+        "package demo;\npublic class AndroidUse { public int go() { return F.calc(9); } }\n",
+    )
+    .unwrap();
+
+    // Case 2: suffix-only query `m/G.java:3` with shorter `b/m/G.java` vs alphabetically earlier `a/deep/m/G.java`.
+    fs::create_dir_all(root.join("b/m")).unwrap();
+    fs::create_dir_all(root.join("a/deep/m")).unwrap();
+    let java_g = "package g;\n\
+                  public class G {\n\
+                    public static int run() { return 7; }\n\
+                  }\n";
+    fs::write(root.join("b/m/G.java"), java_g).unwrap();
+    fs::write(root.join("a/deep/m/G.java"), java_g).unwrap();
+
+    run_bin(root, &["index", "--force", "--commits", "0", "--json"]);
+
+    let out_full = run_bin(
+        root,
+        &[
+            "impact",
+            "x/F.java:4",
+            "--depth",
+            "1",
+            "--classifier",
+            "none",
+            "--format",
+            "json",
+            "--no-sync",
+        ],
+    );
+    let v_full: serde_json::Value = serde_json::from_str(&out_full).unwrap();
+    assert_eq!(
+        v_full["report"]["target"]["file_path"].as_str(),
+        Some("x/F.java"),
+        "full-path query x/F.java:4 must beat suffix a/x/F.java: {out_full}"
+    );
+    assert_eq!(
+        v_full["report"]["prod_hop1_count"].as_u64(),
+        Some(3),
+        "expected all 3 callers of x/F.java, got {out_full}"
+    );
+
+    let out_suf = run_bin(
+        root,
+        &[
+            "impact",
+            "m/G.java:3",
+            "--depth",
+            "1",
+            "--classifier",
+            "none",
+            "--format",
+            "json",
+            "--no-sync",
+        ],
+    );
+    let v_suf: serde_json::Value = serde_json::from_str(&out_suf).unwrap();
+    assert_eq!(
+        v_suf["report"]["target"]["file_path"].as_str(),
+        Some("b/m/G.java"),
+        "suffix-only query m/G.java:3 must prefer shortest path b/m/G.java over a/deep/m/G.java: {out_suf}"
+    );
+}
+
+#[test]
+fn java_same_package_overloads_do_not_fan_out_while_unique_method_resolves() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+    fs::create_dir_all(root.join("pkg")).unwrap();
+
+    fs::write(
+        root.join("pkg/IOUtils.java"),
+        "package pkg;\n\
+         public class IOUtils {\n\
+           public static int copy(byte[] a, byte[] b) { return 1; }\n\
+           public static int copy(String a, String b) { return 2; }\n\
+           public static int copy(int a, int b) { return 3; }\n\
+           public static int copy(long a, long b) { return 4; }\n\
+           public static void closeQuietly() {}\n\
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/Caller.java"),
+        "package pkg;\n\
+         public class Caller {\n\
+           public void work() {\n\
+             IOUtils.copy(1, 2);\n\
+             IOUtils.closeQuietly();\n\
+           }\n\
+         }\n",
+    )
+    .unwrap();
+
+    run_bin(root, &["index", "--force", "--commits", "0", "--json"]);
+    let conn = Connection::open(root.join(".ripgraph/index.db")).unwrap();
+    let close_edges: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM edges e JOIN symbols ds ON ds.id = e.dst_symbol_id
+             WHERE e.kind = 0 AND ds.name = 'closeQuietly'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        close_edges, 1,
+        "unique same-package Java method closeQuietly must still resolve"
+    );
+    let copy_edges: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM edges e JOIN symbols ds ON ds.id = e.dst_symbol_id
+             WHERE e.kind = 0 AND ds.name = 'copy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        copy_edges, 0,
+        "overloaded same-package Java method copy must not fan out to all 4 overloads"
+    );
+}

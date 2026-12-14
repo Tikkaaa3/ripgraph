@@ -1974,29 +1974,38 @@ impl CodeGraph {
                 .unwrap_or("");
             if !line_str.is_empty() && line_str.chars().all(|c| c.is_ascii_digit()) {
                 if let Ok(target_line) = line_str.parse::<usize>() {
-                    let mut line_hits: Vec<(bool, usize, usize, &Symbol)> = Vec::new();
+                    let mut line_hits: Vec<(u8, usize, usize, usize, &Symbol)> = Vec::new();
                     for s in self.symbols.values() {
                         let fp_l = s.file_path.to_ascii_lowercase();
-                        let exact_path = fp_l == *pf || fp_l.ends_with(&format!("/{}", pf));
-                        if !exact_path && !fp_l.contains(pf) {
+                        let path_tier: u8 = if fp_l == *pf {
+                            0
+                        } else if fp_l.ends_with(&format!("/{}", pf)) {
+                            1
+                        } else if fp_l.contains(pf) {
+                            2
+                        } else {
                             continue;
-                        }
+                        };
                         if s.start_line <= target_line && target_line <= s.end_line {
                             let span = s.end_line.saturating_sub(s.start_line);
                             let dist = target_line.saturating_sub(s.start_line);
-                            line_hits.push((!exact_path, span, dist, s));
+                            line_hits.push((path_tier, s.file_path.len(), span, dist, s));
                         }
                     }
                     if !line_hits.is_empty() {
-                        // Prefer exact file path match, then narrowest enclosing symbol (method/setter over class)
+                        // Prefer full path match over suffix match over substring match, then
+                        // shortest matching path, then narrowest enclosing symbol (method over class).
                         line_hits.sort_by(|a, b| {
                             a.0.cmp(&b.0)
                                 .then_with(|| a.1.cmp(&b.1))
                                 .then_with(|| a.2.cmp(&b.2))
-                                .then_with(|| a.3.file_path.cmp(&b.3.file_path))
-                                .then_with(|| a.3.id.cmp(&b.3.id))
+                                .then_with(|| a.3.cmp(&b.3))
+                                .then_with(|| a.4.file_path.cmp(&b.4.file_path))
+                                .then_with(|| a.4.qualified_name.cmp(&b.4.qualified_name))
+                                .then_with(|| a.4.signature.cmp(&b.4.signature))
+                                .then_with(|| a.4.id.cmp(&b.4.id))
                         });
-                        return line_hits.into_iter().map(|(_, _, _, s)| s.clone()).collect();
+                        return line_hits.into_iter().map(|(_, _, _, _, s)| s.clone()).collect();
                     }
                 }
             }
@@ -2159,12 +2168,20 @@ impl CodeGraph {
             scored.push((rank, prod_in_deg, prod_file_in, total_in_deg, s));
         }
 
+        let has_path_filter = path_filter.is_some();
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
+                .then_with(|| {
+                    if has_path_filter {
+                        a.4.file_path.len().cmp(&b.4.file_path.len())
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| a.4.file_path.cmp(&b.4.file_path))
                 .then_with(|| a.4.start_line.cmp(&b.4.start_line))
                 .then_with(|| a.4.qualified_name.cmp(&b.4.qualified_name))
@@ -3125,13 +3142,10 @@ impl CodeGraph {
                 let tb = shared_dir_prefix_depth(pb, &target.file_path);
                 let pra = shared_dir_prefix_depth(pa, parent_path);
                 let prb = shared_dir_prefix_depth(pb, parent_path);
-                fa_seen
-                    .cmp(&fb_seen)
-                    .then_with(|| {
-                        eb.weight
-                            .partial_cmp(&ea.weight)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
+                eb.weight
+                    .partial_cmp(&ea.weight)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| fa_seen.cmp(&fb_seen))
                     .then_with(|| tb.cmp(&ta))
                     .then_with(|| prb.cmp(&pra))
                     .then_with(|| pa.cmp(pb))
@@ -3409,13 +3423,10 @@ impl CodeGraph {
                     .unwrap_or(true);
                 let ta = shared_dir_prefix_depth(&a.file_path, &target.file_path);
                 let tb = shared_dir_prefix_depth(&b.file_path, &target.file_path);
-                fa_seen
-                    .cmp(&fb_seen)
-                    .then_with(|| {
-                        b.edge_weight
-                            .partial_cmp(&a.edge_weight)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
+                b.edge_weight
+                    .partial_cmp(&a.edge_weight)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| fa_seen.cmp(&fb_seen))
                     .then_with(|| tb.cmp(&ta))
                     .then_with(|| a.file_path.cmp(&b.file_path))
                     .then_with(|| a.line.cmp(&b.line))
