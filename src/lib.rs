@@ -53,6 +53,7 @@ pub struct IndexStats {
     pub edges_total: usize,
     pub cochange_pairs: usize,
     pub elapsed_ms: u128,
+    pub skipped: crate::model::SkippedSummary,
 }
 
 pub fn timings_enabled() -> bool {
@@ -798,19 +799,27 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                 let (files_total, symbols_total, edges_total) = store.counts()?;
                 let cochange_pairs = store.get_meta("cochange_pairs")?
                     .and_then(|v| v.parse().ok()).unwrap_or(0);
+                let prev_skipped = store
+                    .get_meta("last_index_skipped")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<crate::model::SkippedSummary>(&s).ok())
+                    .unwrap_or_default();
                 timer.mark("meta", &[]);
                 return Ok(IndexStats {
                     files_total, files_parsed: 0, files_removed: 0, symbols_total, edges_total,
                     cochange_pairs, elapsed_ms: t0.elapsed().as_millis(),
+                    skipped: prev_skipped,
                 });
             }
         }
     }
     let existing = if force { HashMap::new() } else { store.index_file_stats()? };
     let skipped = std::sync::Mutex::new(Vec::new());
+    let skipped_summary_acc = std::sync::Mutex::new(crate::model::SkippedSummary::default());
     store.set_meta("index_inputs", "")?;
 
-    let (repo_files, repo_configs, repo_dirs) =
+    let (repo_files, repo_configs, repo_dirs, (unsup_count, unsup_samples)) =
         git::list_repo_files_with_stats_configs_and_dirs(repo_root)?;
     let cfg_scan = resolver::seed_config_scan(repo_root, repo_configs);
     let removed_paths: Vec<_> = if existing.is_empty() {
@@ -878,22 +887,31 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         store.get_meta("config_fingerprint")?.as_deref() != Some(&cfg_scan.fingerprint);
     let small = !is_bulk_empty && !config_changed && to_parse.len() + removed_paths.len() <= 100;
     let parse = |(abs, rel, _size, preloaded): (PathBuf, String, i64, Option<(Vec<u8>, i64, i64)>)| {
-        let parsed = match preloaded {
+        let outcome = match preloaded {
             Some((bytes, mtime, mtime_ns)) => {
-                parser::parse_file_with_bytes(repo_root, &abs, &rel, bytes, mtime, mtime_ns)
+                parser::parse_file_with_bytes_detailed(repo_root, &abs, &rel, bytes, mtime, mtime_ns)
             }
-            None => parser::parse_file(repo_root, &abs, &rel),
+            None => parser::parse_file_detailed(repo_root, &abs, &rel),
         };
-        if let Ok(Some(pf)) = parsed {
-            Some(store::prepare_parsed_file(pf))
-        } else {
-            let (m, size) = if parsed.is_ok() {
-                path_mtime_ns_and_size(&abs).unwrap_or_default()
-            } else {
-                (0, 0) // Retry transient read errors on the next walk.
-            };
-            skipped.lock().unwrap().push((rel, m, size));
-            None
+        match outcome {
+            parser::ParseOutcome::Parsed(pf) => Some(store::prepare_parsed_file(pf)),
+            parser::ParseOutcome::Skipped {
+                reason,
+                language,
+                detail: _,
+            } => {
+                let (m, size) = if reason == crate::model::SkipReason::ReadError {
+                    (0, 0) // Retry transient read errors on the next walk.
+                } else {
+                    path_mtime_ns_and_size(&abs).unwrap_or_default()
+                };
+                skipped_summary_acc
+                    .lock()
+                    .unwrap()
+                    .record(reason, language, Some(&rel));
+                skipped.lock().unwrap().push((rel, m, size));
+                None
+            }
         }
     };
     let bulk_res: Result<(usize, usize, usize)> = (|| {
@@ -1027,6 +1045,29 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         }
     };
 
+    let mut final_skipped = skipped_summary_acc.into_inner().unwrap();
+    final_skipped.add_unsupported(unsup_count, &unsup_samples);
+    final_skipped.finalize();
+    if final_skipped.unexpected_total() > 0 {
+        let reasons: Vec<String> = final_skipped
+            .by_reason
+            .iter()
+            .filter(|(k, _)| k.as_str() != crate::model::SkipReason::UnsupportedExtension.as_str())
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect();
+        let sample_note = if final_skipped.sample_paths.is_empty() {
+            String::new()
+        } else {
+            format!(" (e.g. {})", final_skipped.sample_paths.join(", "))
+        };
+        eprintln!(
+            "[ripgraph] warning: skipped {} file(s) during index ({}){}",
+            final_skipped.unexpected_total(),
+            reasons.join(", "),
+            sample_note
+        );
+    }
+
     let post_res: Result<(usize, usize, usize)> = (|| {
         let head = git::git_head(repo_root);
         let (dirty_res, dir_hashes): (Option<(Vec<String>, bool)>, Vec<(String, i64)>) =
@@ -1083,6 +1124,13 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             };
             meta_owned.push(("index_inputs", serde_json::to_string(&inputs)?));
         }
+        if final_skipped.total > 0 {
+            if let Ok(json) = serde_json::to_string(&final_skipped) {
+                meta_owned.push(("last_index_skipped", json));
+            }
+        } else {
+            meta_owned.push(("last_index_skipped", String::new()));
+        }
         let meta_refs: Vec<(&str, &str)> = meta_owned
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
@@ -1110,6 +1158,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         edges_total,
         cochange_pairs: cochange_count,
         elapsed_ms: t0.elapsed().as_millis(),
+        skipped: final_skipped,
     })
 }
 
@@ -1220,6 +1269,7 @@ fn sync_files_with_timer(
                                         edges_total,
                                         cochange_pairs,
                                         elapsed_ms: t0.elapsed().as_millis(),
+                                        skipped: Default::default(),
                                     });
                                 }
                                 StatCacheCheck::CleanAfterDirRefresh(dirs) => {
@@ -1239,6 +1289,7 @@ fn sync_files_with_timer(
                                         edges_total,
                                         cochange_pairs,
                                         elapsed_ms: t0.elapsed().as_millis(),
+                                        skipped: Default::default(),
                                     });
                                 }
                                 StatCacheCheck::DirtyTargets {
@@ -1288,6 +1339,7 @@ fn sync_files_with_timer(
                                             edges_total,
                                             cochange_pairs,
                                             elapsed_ms: t0.elapsed().as_millis(),
+                                            skipped: Default::default(),
                                         });
                                     }
                                     let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
@@ -1330,6 +1382,7 @@ fn sync_files_with_timer(
                                         edges_total,
                                         cochange_pairs,
                                         elapsed_ms: t0.elapsed().as_millis(),
+                                        skipped: Default::default(),
                                     });
                                 }
                                 if sync_targets.len() <= 100 {
@@ -1363,7 +1416,7 @@ fn sync_files_with_timer(
     // "exists" through the OS, so treat it as deleted and index the on-disk spelling instead.
     let (paths, case_stale_rels) = expand_case_only_renames(repo_root, paths);
 
-    let parse = |raw: &String| -> Result<_> {
+    let parse = |raw: &String| {
         let candidate = Path::new(raw);
         let abs = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -1376,19 +1429,24 @@ fn sync_files_with_timer(
             .unwrap_or_else(|_| raw.replace('\\', "/"));
 
         let missing = case_stale_rels.contains(&rel) || !abs.exists();
-        let parsed = if missing { None } else { parser::parse_file(repo_root, &abs, &rel)? };
-        Ok((rel, missing, parsed))
+        let outcome = if missing {
+            None
+        } else {
+            Some(parser::parse_file_detailed(repo_root, &abs, &rel))
+        };
+        (rel, missing, outcome)
     };
-    let results: Vec<_> = if paths.len() > 1 {
+    let parsed_items: Vec<_> = if paths.len() > 1 {
         paths.par_iter().map(parse).collect()
     } else {
         paths.iter().map(parse).collect()
     };
-    let parsed_items: Vec<_> = results.into_iter().collect::<Result<_>>()?;
     let existing = store.existing_file_hashes_for_paths(
         parsed_items.iter().map(|(rel, _, _)| rel.as_str()),
     )?;
-    for (rel, missing, parsed) in parsed_items {
+    let mut sync_skipped = crate::model::SkippedSummary::default();
+    let mut had_transient_skip = false;
+    for (rel, missing, outcome) in parsed_items {
         if git::is_config_file_path(&rel) {
             any_path_is_cfg = true;
         }
@@ -1396,16 +1454,43 @@ fn sync_files_with_timer(
             if existing.contains_key(&rel) {
                 deleted_rels.push(rel);
             }
-        } else if let Some(pf) = parsed {
-            if let Some((_, hash, _)) = existing.get(&rel) {
-                if hash == &pf.hash {
-                    store.refresh_unchanged_stat(&rel, hash, pf.mtime_ns, pf.file_size)?;
-                    continue;
+        } else if let Some(out) = outcome {
+            match out {
+                parser::ParseOutcome::Parsed(pf) => {
+                    if let Some((_, hash, _)) = existing.get(&rel) {
+                        if hash == &pf.hash {
+                            store.refresh_unchanged_stat(&rel, hash, pf.mtime_ns, pf.file_size)?;
+                            continue;
+                        }
+                    }
+                    parsed_vec.push(pf);
+                }
+                parser::ParseOutcome::Skipped {
+                    reason,
+                    language,
+                    detail,
+                } => {
+                    sync_skipped.record(reason, language, Some(&rel));
+                    if reason == crate::model::SkipReason::ReadError {
+                        had_transient_skip = true;
+                    }
+                    if reason != crate::model::SkipReason::UnsupportedExtension {
+                        let extra = detail
+                            .as_deref()
+                            .map(|d| format!(": {}", d))
+                            .unwrap_or_default();
+                        eprintln!(
+                            "[ripgraph] warning: skipping {} during sync ({}{})",
+                            rel,
+                            reason.as_str(),
+                            extra
+                        );
+                    }
                 }
             }
-            parsed_vec.push(pf);
         }
     }
+    sync_skipped.finalize();
 
     let files_parsed = parsed_vec.len();
     let prepared: Vec<_> = parsed_vec.into_iter().map(store::prepare_parsed_file).collect();
@@ -1536,13 +1621,15 @@ fn sync_files_with_timer(
         }
     }
 
-    if let Some((dirty, _)) = dirty_status {
-        save_dirty_tree_state(&store, repo_root, &dirty);
-    } else if stat_cache_verified {
-        let mut touched_rels: Vec<String> = prepared.iter().map(|p| p.parsed.rel_path.clone()).collect();
-        touched_rels.extend(deleted_rels.iter().cloned());
-        if !touched_rels.is_empty() {
-            append_prev_dirty_files(&store, &touched_rels);
+    if !had_transient_skip {
+        if let Some((dirty, _)) = dirty_status {
+            save_dirty_tree_state(&store, repo_root, &dirty);
+        } else if stat_cache_verified {
+            let mut touched_rels: Vec<String> = prepared.iter().map(|p| p.parsed.rel_path.clone()).collect();
+            touched_rels.extend(deleted_rels.iter().cloned());
+            if !touched_rels.is_empty() {
+                append_prev_dirty_files(&store, &touched_rels);
+            }
         }
     }
     let mut dir_refresh_rels: Vec<String> = prepared.iter().map(|p| p.parsed.rel_path.clone()).collect();
@@ -1567,6 +1654,7 @@ fn sync_files_with_timer(
         edges_total,
         cochange_pairs: cochange_count,
         elapsed_ms: t0.elapsed().as_millis(),
+        skipped: sync_skipped,
     })
 }
 
@@ -5406,7 +5494,7 @@ pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
     } else {
         None
     };
-    let (db_path, (files_count, symbols_count, edges_count, langs, edge_kinds)) =
+    let (db_path, (files_count, symbols_count, edges_count, langs, edge_kinds, parse_errors)) =
         if let Some(res) = ro_result {
             res
         } else {
@@ -5428,6 +5516,7 @@ pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
         "symbols": symbols_count,
         "edges": edges_count,
         "languages": langs,
+        "parse_errors_by_language": parse_errors,
         "edge_kinds": edge_kinds,
         "classifiers": {
             "laya_url": laya::effective_laya_url(),

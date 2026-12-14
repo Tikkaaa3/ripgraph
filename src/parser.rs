@@ -1,20 +1,105 @@
 use crate::model::{
-    FastMap, FastSet, Language, ParsedCall, ParsedFile, ParsedImport, ParsedSymbol, SymbolKind,
+    FastMap, FastSet, Language, ParsedCall, ParsedFile, ParsedImport, ParsedSymbol, SkipReason,
+    SymbolKind,
 };
 use crate::parser_tables::{
     LangTables, KF_CALL, KF_CONTEXT, KF_FIELD_TYPE, KF_IMPORT, KF_LANG_EXTRA, KF_LITERAL,
     KF_LOCAL_BIND, KF_SYMBOL, KF_TS_IDENT, KF_TS_TYPE_IDENT, KF_TYPE_REF,
 };
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::UNIX_EPOCH;
 use tree_sitter::{Node, Parser};
 
+static WARNED_GRAMMAR_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+fn warn_grammar_failure_once(language: Language, err: &str) {
+    let bit = 1u32.checked_shl(language.as_code() as u32).unwrap_or(0);
+    if bit == 0 || (WARNED_GRAMMAR_FAILURES.fetch_or(bit, Ordering::Relaxed) & bit) == 0 {
+        eprintln!(
+            "[ripgraph] warning: failed to load {} tree-sitter grammar: {}",
+            language.as_str(),
+            err
+        );
+    }
+}
+
+/// Single unified grammar table shared by the parser pool, `doctor`, and smoke tests.
+pub fn ts_language(language: Language) -> Option<tree_sitter::Language> {
+    match language {
+        Language::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+        Language::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        Language::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        Language::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
+        Language::Python => Some(tree_sitter_python::LANGUAGE.into()),
+        Language::Go => Some(tree_sitter_go::LANGUAGE.into()),
+        Language::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
+        Language::Java => Some(tree_sitter_java::LANGUAGE.into()),
+        Language::C => Some(tree_sitter_c::LANGUAGE.into()),
+        Language::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+        Language::Ruby => Some(tree_sitter_ruby::LANGUAGE.into()),
+        Language::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
+        Language::PowerShell
+        | Language::Shell
+        | Language::Sql
+        | Language::Markdown
+        | Language::Unknown => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrammarStatus {
+    pub language: String,
+    pub abi_version: Option<usize>,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Probe every tree-sitter grammar in `Language::ALL` using the unified `ts_language()` table.
+pub fn grammar_statuses() -> Vec<GrammarStatus> {
+    let mut out = Vec::new();
+    for &lang in Language::ALL {
+        let Some(ts_lang) = ts_language(lang) else {
+            continue;
+        };
+        let abi = ts_lang.version();
+        let mut p = Parser::new();
+        match p.set_language(&ts_lang) {
+            Ok(()) => out.push(GrammarStatus {
+                language: lang.as_str().to_string(),
+                abi_version: Some(abi),
+                ok: true,
+                error: None,
+            }),
+            Err(e) => out.push(GrammarStatus {
+                language: lang.as_str().to_string(),
+                abi_version: Some(abi),
+                ok: false,
+                error: Some(e.to_string()),
+            }),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub enum ParseOutcome {
+    Parsed(ParsedFile),
+    Skipped {
+        reason: SkipReason,
+        language: Language,
+        detail: Option<String>,
+    },
+}
+
 thread_local! {
-    static TS_PARSER_POOL: RefCell<HashMap<Language, (Parser, &'static LangTables)>> =
+    static TS_PARSER_POOL: RefCell<HashMap<Language, std::result::Result<(Parser, &'static LangTables), String>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -116,20 +201,61 @@ fn build_file_fts_text(source: &str, is_test: bool) -> String {
 }
 
 pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<Option<ParsedFile>> {
+    match parse_file_detailed(repo_root, abs_path, rel_path) {
+        ParseOutcome::Parsed(pf) => Ok(Some(pf)),
+        ParseOutcome::Skipped {
+            reason: SkipReason::ReadError | SkipReason::GrammarLoad,
+            detail,
+            ..
+        } => Err(anyhow::anyhow!(
+            "{}",
+            detail.unwrap_or_else(|| "parse failed".to_string())
+        )),
+        ParseOutcome::Skipped { .. } => Ok(None),
+    }
+}
+
+pub fn parse_file_detailed(repo_root: &Path, abs_path: &Path, rel_path: &str) -> ParseOutcome {
     let ext = abs_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
     let language = Language::from_extension(ext);
     if language == Language::Unknown {
-        return Ok(None);
+        return ParseOutcome::Skipped {
+            reason: SkipReason::UnsupportedExtension,
+            language,
+            detail: None,
+        };
     }
 
-    let mut file = fs::File::open(abs_path)?;
-    let meta = file.metadata()?;
+    let mut file = match fs::File::open(abs_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return ParseOutcome::Skipped {
+                reason: SkipReason::ReadError,
+                language,
+                detail: Some(e.to_string()),
+            };
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            return ParseOutcome::Skipped {
+                reason: SkipReason::ReadError,
+                language,
+                detail: Some(e.to_string()),
+            };
+        }
+    };
     // Skip very large generated/minified files (>1.5 MB) before reading
     if meta.len() > 1_500_000 {
-        return Ok(None);
+        return ParseOutcome::Skipped {
+            reason: SkipReason::TooLarge,
+            language,
+            detail: Some(format!("{} bytes > 1500000", meta.len())),
+        };
     }
     let file_size = meta.len() as i64;
     let (mtime, mtime_ns) = meta
@@ -139,8 +265,14 @@ pub fn parse_file(repo_root: &Path, abs_path: &Path, rel_path: &str) -> Result<O
         .map(|d| (d.as_secs() as i64, d.as_nanos() as i64))
         .unwrap_or((0, 0));
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
+    if let Err(e) = std::io::Read::read_to_end(&mut file, &mut bytes) {
+        return ParseOutcome::Skipped {
+            reason: SkipReason::ReadError,
+            language,
+            detail: Some(e.to_string()),
+        };
+    }
+    parse_file_from_bytes_detailed(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
 }
 
 pub fn parse_file_with_bytes(
@@ -151,16 +283,49 @@ pub fn parse_file_with_bytes(
     mtime: i64,
     mtime_ns: i64,
 ) -> Result<Option<ParsedFile>> {
+    match parse_file_with_bytes_detailed(repo_root, abs_path, rel_path, bytes, mtime, mtime_ns) {
+        ParseOutcome::Parsed(pf) => Ok(Some(pf)),
+        ParseOutcome::Skipped {
+            reason: SkipReason::ReadError | SkipReason::GrammarLoad,
+            detail,
+            ..
+        } => Err(anyhow::anyhow!(
+            "{}",
+            detail.unwrap_or_else(|| "parse failed".to_string())
+        )),
+        ParseOutcome::Skipped { .. } => Ok(None),
+    }
+}
+
+pub fn parse_file_with_bytes_detailed(
+    repo_root: &Path,
+    abs_path: &Path,
+    rel_path: &str,
+    bytes: Vec<u8>,
+    mtime: i64,
+    mtime_ns: i64,
+) -> ParseOutcome {
     let ext = abs_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
     let language = Language::from_extension(ext);
-    if language == Language::Unknown || bytes.len() > 1_500_000 {
-        return Ok(None);
+    if language == Language::Unknown {
+        return ParseOutcome::Skipped {
+            reason: SkipReason::UnsupportedExtension,
+            language,
+            detail: None,
+        };
+    }
+    if bytes.len() > 1_500_000 {
+        return ParseOutcome::Skipped {
+            reason: SkipReason::TooLarge,
+            language,
+            detail: Some(format!("{} bytes > 1500000", bytes.len())),
+        };
     }
     let file_size = bytes.len() as i64;
-    parse_file_from_bytes(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
+    parse_file_from_bytes_detailed(repo_root, language, rel_path, bytes, mtime, mtime_ns, file_size)
 }
 
 /// tree-sitter-typescript cannot read `typeof import('x')` as a type argument: it parses
@@ -236,7 +401,7 @@ fn ts_blank_typeof_import_type_args(src: &str) -> Option<String> {
     out.map(|o| String::from_utf8(o).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-fn parse_file_from_bytes(
+fn parse_file_from_bytes_detailed(
     repo_root: &Path,
     language: Language,
     rel_path: &str,
@@ -244,9 +409,13 @@ fn parse_file_from_bytes(
     mtime: i64,
     mtime_ns: i64,
     file_size: i64,
-) -> Result<Option<ParsedFile>> {
+) -> ParseOutcome {
     if bytes.len() > 1_500_000 {
-        return Ok(None);
+        return ParseOutcome::Skipped {
+            reason: SkipReason::TooLarge,
+            language,
+            detail: Some(format!("{} bytes > 1500000", bytes.len())),
+        };
     }
     let source = match String::from_utf8(bytes) {
         Ok(s) => s,
@@ -263,28 +432,28 @@ fn parse_file_from_bytes(
             let mut pf = parse_markdown(rel_path, &source, hash, mtime, line_count, is_test);
             pf.mtime_ns = mtime_ns;
             pf.file_size = file_size;
-            return Ok(Some(pf));
+            return ParseOutcome::Parsed(pf);
         }
         Language::PowerShell => {
             let line_count = source.lines().count().max(1);
             let mut pf = parse_powershell(rel_path, &source, hash, mtime, line_count, is_test);
             pf.mtime_ns = mtime_ns;
             pf.file_size = file_size;
-            return Ok(Some(pf));
+            return ParseOutcome::Parsed(pf);
         }
         Language::Shell => {
             let line_count = source.lines().count().max(1);
             let mut pf = parse_shell(rel_path, &source, hash, mtime, line_count, is_test);
             pf.mtime_ns = mtime_ns;
             pf.file_size = file_size;
-            return Ok(Some(pf));
+            return ParseOutcome::Parsed(pf);
         }
         Language::Sql => {
             let line_count = source.lines().count().max(1);
             let mut pf = parse_sql(rel_path, &source, hash, mtime, line_count, is_test);
             pf.mtime_ns = mtime_ns;
             pf.file_size = file_size;
-            return Ok(Some(pf));
+            return ParseOutcome::Parsed(pf);
         }
         _ => {}
     }
@@ -292,60 +461,80 @@ fn parse_file_from_bytes(
     let lines: Vec<&str> = source.lines().collect();
     let line_count = lines.len().max(1);
 
-    let tree_and_ids =
-        TS_PARSER_POOL.with(|pool_cell| -> Result<Option<(tree_sitter::Tree, &'static LangTables)>> {
-            let mut pool = pool_cell.borrow_mut();
-            let (parser, ids) = match pool.entry(language) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let mut p = Parser::new();
-                    let ts_lang: tree_sitter::Language = match language {
-                        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
-                        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-                        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-                        Language::Python => tree_sitter_python::LANGUAGE.into(),
-                        Language::Go => tree_sitter_go::LANGUAGE.into(),
-                        Language::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
-                        Language::Java => tree_sitter_java::LANGUAGE.into(),
-                        Language::C => tree_sitter_c::LANGUAGE.into(),
-                        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-                        Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
-                        Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
-                        Language::PowerShell
-                        | Language::Shell
-                        | Language::Sql
-                        | Language::Markdown
-                        | Language::Unknown => return Ok(None),
-                    };
-                    p.set_language(&ts_lang)?;
-                    let ids = LangTables::for_language(language, &ts_lang);
-                    v.insert((p, ids))
-                }
+    enum PoolParse {
+        Tree(tree_sitter::Tree, &'static LangTables),
+        Unsupported,
+        GrammarError(String),
+        ParseNone,
+    }
+
+    let pool_res = TS_PARSER_POOL.with(|pool_cell| -> PoolParse {
+        let mut pool = pool_cell.borrow_mut();
+        let entry = pool.entry(language).or_insert_with(|| {
+            let Some(ts_lang) = ts_language(language) else {
+                return Err(String::new());
             };
-            let timed = crate::timings_active();
-            let t_parse = if timed { Some(std::time::Instant::now()) } else { None };
-            let parsed = match language {
-                Language::TypeScript | Language::Tsx => {
-                    match ts_blank_typeof_import_type_args(&source) {
-                        Some(blanked) => parser.parse(&blanked, None),
-                        None => parser.parse(&source, None),
-                    }
-                }
-                _ => parser.parse(&source, None),
-            };
-            if let Some(tp) = t_parse {
-                crate::PARSE_CPU_NS.fetch_add(
-                    tp.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            let mut p = Parser::new();
+            if let Err(e) = p.set_language(&ts_lang) {
+                let msg = e.to_string();
+                warn_grammar_failure_once(language, &msg);
+                return Err(msg);
             }
-            Ok(parsed.map(|t| (t, *ids)))
-        })?;
-    let (tree, ids) = match tree_and_ids {
-        Some(pair) => pair,
-        None => return Ok(None),
+            let ids = LangTables::for_language(language, &ts_lang);
+            Ok((p, ids))
+        });
+        let (parser, ids) = match entry {
+            Ok(pair) => pair,
+            Err(msg) if msg.is_empty() => return PoolParse::Unsupported,
+            Err(msg) => return PoolParse::GrammarError(msg.clone()),
+        };
+        let timed = crate::timings_active();
+        let t_parse = if timed { Some(std::time::Instant::now()) } else { None };
+        let parsed = match language {
+            Language::TypeScript | Language::Tsx => {
+                match ts_blank_typeof_import_type_args(&source) {
+                    Some(blanked) => parser.parse(&blanked, None),
+                    None => parser.parse(&source, None),
+                }
+            }
+            _ => parser.parse(&source, None),
+        };
+        if let Some(tp) = t_parse {
+            crate::PARSE_CPU_NS.fetch_add(
+                tp.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        match parsed {
+            Some(t) => PoolParse::Tree(t, *ids),
+            None => PoolParse::ParseNone,
+        }
+    });
+    let (tree, ids) = match pool_res {
+        PoolParse::Tree(t, ids) => (t, ids),
+        PoolParse::Unsupported => {
+            return ParseOutcome::Skipped {
+                reason: SkipReason::UnsupportedExtension,
+                language,
+                detail: None,
+            };
+        }
+        PoolParse::GrammarError(msg) => {
+            return ParseOutcome::Skipped {
+                reason: SkipReason::GrammarLoad,
+                language,
+                detail: Some(msg),
+            };
+        }
+        PoolParse::ParseNone => {
+            return ParseOutcome::Skipped {
+                reason: SkipReason::ParseFailed,
+                language,
+                detail: Some("tree-sitter returned None".to_string()),
+            };
+        }
     };
+    let has_parse_error = tree.root_node().has_error();
 
     let mut ctx = ExtractCtx {
         source: &source,
@@ -567,7 +756,7 @@ fn parse_file_from_bytes(
         }
     }
 
-    Ok(Some(ParsedFile {
+    ParseOutcome::Parsed(ParsedFile {
         rel_path: rel_path.to_string(),
         language,
         hash,
@@ -584,7 +773,8 @@ fn parse_file_from_bytes(
         field_types: ctx.field_types,
         literals: ctx.literals,
         file_fts_text: build_file_fts_text(&source, is_test),
-    }))
+        has_parse_error,
+    })
 }
 
 fn parse_markdown(
@@ -674,6 +864,7 @@ fn parse_markdown(
         field_types: Vec::new(),
         literals: Vec::new(),
         file_fts_text: build_file_fts_text(source, is_test),
+        has_parse_error: false,
     }
 }
 
@@ -890,6 +1081,7 @@ fn parse_powershell(
         field_types: Vec::new(),
         literals: Vec::new(),
         file_fts_text: build_file_fts_text(source, is_test),
+        has_parse_error: false,
     }
 }
 
@@ -1033,6 +1225,7 @@ fn parse_shell(
         field_types: Vec::new(),
         literals: Vec::new(),
         file_fts_text: build_file_fts_text(source, is_test),
+        has_parse_error: false,
     }
 }
 
@@ -1213,6 +1406,7 @@ fn parse_sql(
         field_types: Vec::new(),
         literals: Vec::new(),
         file_fts_text: build_file_fts_text(source, is_test),
+        has_parse_error: false,
     }
 }
 
@@ -8021,18 +8215,25 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
 
     let sub_tree = TS_PARSER_POOL.with(|pool_cell| {
         let mut pool = pool_cell.borrow_mut();
-        if let Some((parser, _)) = pool.get_mut(&Language::Rust) {
-            parser.parse(&padded, None)
-        } else {
-            let mut parser = Parser::new();
-            let ts_lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-            if parser.set_language(&ts_lang).is_err() {
-                return None;
+        match pool.get_mut(&Language::Rust) {
+            Some(Ok((parser, _))) => parser.parse(&padded, None),
+            Some(Err(_)) => None,
+            None => {
+                let Some(ts_lang) = ts_language(Language::Rust) else {
+                    return None;
+                };
+                let mut parser = Parser::new();
+                if let Err(e) = parser.set_language(&ts_lang) {
+                    let msg = e.to_string();
+                    warn_grammar_failure_once(Language::Rust, &msg);
+                    pool.insert(Language::Rust, Err(msg));
+                    return None;
+                }
+                let t = parser.parse(&padded, None);
+                let ids = LangTables::for_language(Language::Rust, &ts_lang);
+                pool.insert(Language::Rust, Ok((parser, ids)));
+                t
             }
-            let t = parser.parse(&padded, None);
-            let ids = LangTables::for_language(Language::Rust, &ts_lang);
-            pool.insert(Language::Rust, (parser, ids));
-            t
         }
     });
     let Some(sub_tree) = sub_tree else {

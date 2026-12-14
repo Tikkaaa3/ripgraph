@@ -73,7 +73,7 @@ if curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"; then
   echo "[ripgraph] Installed to ${INSTALL_DIR}/ripgraph"
 elif command -v cargo >/dev/null 2>&1; then
   echo "[ripgraph] Prebuilt release not available yet; falling back to cargo install ..."
-  cargo install ripgraph --force
+  cargo install --locked ripgraph --force
 else
   echo "[ripgraph] Failed to download ${URL} and cargo is not installed." >&2
   exit 1

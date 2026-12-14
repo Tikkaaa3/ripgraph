@@ -53,7 +53,7 @@ try {
         }
         if (Get-Command cargo -ErrorAction SilentlyContinue) {
             Write-Host "[ripgraph] Prebuilt release unavailable; falling back to cargo install..."
-            cargo install ripgraph --force
+            cargo install --locked ripgraph --force
             $BinPath = "ripgraph"
         } else {
             throw "Failed to download $Url and cargo is not installed."

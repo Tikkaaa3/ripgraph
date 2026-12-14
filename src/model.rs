@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 
 /// Deterministic fast hasher backed by `foldhash::fast::FixedState`.
@@ -83,6 +83,25 @@ pub enum Language {
 }
 
 impl Language {
+    pub const ALL: &'static [Language] = &[
+        Language::Rust,
+        Language::TypeScript,
+        Language::Tsx,
+        Language::JavaScript,
+        Language::Python,
+        Language::Go,
+        Language::CSharp,
+        Language::Java,
+        Language::C,
+        Language::Cpp,
+        Language::Ruby,
+        Language::Php,
+        Language::PowerShell,
+        Language::Shell,
+        Language::Sql,
+        Language::Markdown,
+    ];
+
     pub fn from_extension(ext: &str) -> Self {
         match ext.to_ascii_lowercase().as_str() {
             "rs" => Language::Rust,
@@ -451,6 +470,96 @@ pub struct ParsedFile {
     pub literals: Vec<(String, usize)>,
     /// Bounded full-file text indexed into `files_fts` for whole-file Okapi BM25 retrieval
     pub file_fts_text: String,
+    /// True when the tree-sitter parse tree contained one or more ERROR / MISSING nodes.
+    pub has_parse_error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    GrammarLoad,
+    ParseFailed,
+    TooLarge,
+    UnsupportedExtension,
+    ReadError,
+}
+
+impl SkipReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SkipReason::GrammarLoad => "grammar_load",
+            SkipReason::ParseFailed => "parse_failed",
+            SkipReason::TooLarge => "too_large",
+            SkipReason::UnsupportedExtension => "unsupported_extension",
+            SkipReason::ReadError => "read_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkippedSummary {
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_reason: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_language: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_paths: Vec<String>,
+}
+
+impl SkippedSummary {
+    pub const MAX_SAMPLE_PATHS: usize = 5;
+
+    pub fn record(&mut self, reason: SkipReason, language: Language, rel_path: Option<&str>) {
+        self.total += 1;
+        *self
+            .by_reason
+            .entry(reason.as_str().to_string())
+            .or_insert(0) += 1;
+        if language != Language::Unknown {
+            *self
+                .by_language
+                .entry(language.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+        if let Some(p) = rel_path {
+            if !p.is_empty() && reason != SkipReason::UnsupportedExtension {
+                self.sample_paths.push(p.to_string());
+            }
+        }
+    }
+
+    pub fn add_unsupported(&mut self, count: usize, sample_paths: &[String]) {
+        if count == 0 {
+            return;
+        }
+        self.total += count;
+        *self
+            .by_reason
+            .entry(SkipReason::UnsupportedExtension.as_str().to_string())
+            .or_insert(0) += count;
+        if self.sample_paths.is_empty() {
+            for p in sample_paths.iter().take(Self::MAX_SAMPLE_PATHS) {
+                self.sample_paths.push(p.clone());
+            }
+        }
+    }
+
+    pub fn finalize(&mut self) {
+        self.sample_paths.sort();
+        self.sample_paths.dedup();
+        self.sample_paths.truncate(Self::MAX_SAMPLE_PATHS);
+    }
+
+    /// Count of skips excluding routine `unsupported_extension` files.
+    pub fn unexpected_total(&self) -> usize {
+        let unsupported = self
+            .by_reason
+            .get(SkipReason::UnsupportedExtension.as_str())
+            .copied()
+            .unwrap_or(0);
+        self.total.saturating_sub(unsupported)
+    }
 }
 
 /// Intern common static edge detail strings into `Cow::Borrowed` to eliminate hundreds of

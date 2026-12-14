@@ -99,7 +99,7 @@ fn scoped_diff_preserves_duplicates_counts_and_rollback() {
     assert!(after.contains(&initial[2]) && after.contains(&initial[3]));
     assert!(!after.contains(&initial[4]));
     assert!(after.contains(&initial[0]) || after.contains(&initial[1]));
-    let (_, _, total, _, counts) = store.stats_summary().unwrap();
+    let (_, _, total, _, counts, _) = store.stats_summary().unwrap();
     assert_eq!(total, 4);
     assert_eq!(
         (

@@ -14,7 +14,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "48";
+const SCHEMA_VERSION: &str = "49";
 const BULK_BATCH_ROWS: usize = 64;
 
 fn multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
@@ -1416,7 +1416,8 @@ impl GraphStore {
                 size INTEGER NOT NULL DEFAULT 0,
                 line_count INTEGER NOT NULL,
                 is_test INTEGER NOT NULL DEFAULT 0,
-                is_module INTEGER NOT NULL DEFAULT 0
+                is_module INTEGER NOT NULL DEFAULT 0,
+                has_parse_error INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS symbols (
@@ -1831,10 +1832,10 @@ impl GraphStore {
             let mut del_lit_stmt = tx.prepare("DELETE FROM literals WHERE file_id = ?1")?;
             let mut del_sup_stmt = tx.prepare("DELETE FROM supertypes WHERE file_id = ?1")?;
             let mut upd_file_stmt = tx.prepare(
-                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, mtime_ns = ?5, size = ?6, line_count = ?7, is_test = ?8, is_module = ?9 WHERE id = ?1",
+                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, mtime_ns = ?5, size = ?6, line_count = ?7, is_test = ?8, is_module = ?9, has_parse_error = ?10 WHERE id = ?1",
             )?;
             let mut ins_file_stmt = tx.prepare(
-                "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module, has_parse_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             let mut file_fts_stmt = tx.prepare(
                 "INSERT INTO fts.files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
@@ -1957,7 +1958,8 @@ impl GraphStore {
                         pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 },
-                        if pf.is_es_module { 1 } else { 0 }
+                        if pf.is_es_module { 1 } else { 0 },
+                        if pf.has_parse_error { 1 } else { 0 }
                     ])?;
                     id
                 } else {
@@ -1970,7 +1972,8 @@ impl GraphStore {
                         pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 },
-                        if pf.is_es_module { 1 } else { 0 }
+                        if pf.is_es_module { 1 } else { 0 },
+                        if pf.has_parse_error { 1 } else { 0 }
                     ])?;
                     tx.last_insert_rowid()
                 };
@@ -2212,7 +2215,7 @@ impl GraphStore {
             {
                 let mut save_inputs = interface::writer(&tx)?;
                 let mut ins_file_stmt = tx.prepare(
-                    "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module, has_parse_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
                 let mut sym_stmt = tx.prepare(
                     "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
@@ -2346,7 +2349,8 @@ impl GraphStore {
                         pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 },
-                        if pf.is_es_module { 1 } else { 0 }
+                        if pf.is_es_module { 1 } else { 0 },
+                        if pf.has_parse_error { 1 } else { 0 }
                     ])?;
                     let file_id = tx.last_insert_rowid();
 
@@ -8131,18 +8135,36 @@ impl GraphStore {
     }
 
     /// Fast SQLite `GROUP BY` summary for `ripgraph stats` (avoids loading all files/symbols/edges).
+    #[allow(clippy::type_complexity)]
     pub fn stats_summary(
         &self,
-    ) -> Result<(usize, usize, usize, HashMap<String, usize>, HashMap<String, usize>)> {
+    ) -> Result<(
+        usize,
+        usize,
+        usize,
+        HashMap<String, usize>,
+        HashMap<String, usize>,
+        std::collections::BTreeMap<String, usize>,
+    )> {
         let (files_total, symbols_total, _) = self.counts()?;
         let mut langs = HashMap::new();
+        let mut parse_errors = std::collections::BTreeMap::new();
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT language, COUNT(*) FROM files GROUP BY language")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?;
+            let mut stmt = self.conn.prepare(
+                "SELECT language, COUNT(*), COALESCE(SUM(has_parse_error), 0) FROM files GROUP BY language",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, i64>(2)? as usize,
+                ))
+            })?;
             for r in rows {
-                let (k, v) = r?;
+                let (k, v, errs) = r?;
+                if errs > 0 {
+                    parse_errors.insert(k.clone(), errs);
+                }
                 langs.insert(k, v);
             }
         }
@@ -8161,7 +8183,14 @@ impl GraphStore {
             // Counts table missing rows (e.g. a write path that bypassed the triggers): repair it.
             edge_kinds = self.compute_and_cache_edge_kind_counts()?;
         }
-        Ok((files_total, symbols_total, edge_kinds.values().sum(), langs, edge_kinds))
+        Ok((
+            files_total,
+            symbols_total,
+            edge_kinds.values().sum(),
+            langs,
+            edge_kinds,
+            parse_errors,
+        ))
     }
 
     fn compute_and_cache_edge_kind_counts(&self) -> Result<HashMap<String, usize>> {

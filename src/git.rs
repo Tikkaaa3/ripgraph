@@ -48,20 +48,25 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
     Vec<(PathBuf, String, i64, i64)>,
     Vec<(PathBuf, String)>,
     Vec<(String, i64)>,
+    (usize, Vec<String>),
 )> {
     use ignore::WalkState;
     use std::sync::Mutex;
     let files_acc: Mutex<Vec<(PathBuf, String, i64, i64)>> = Mutex::new(Vec::new());
     let configs_acc: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
     let dirs_acc: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
+    let unsup_acc: Mutex<(usize, Vec<String>)> = Mutex::new((0, Vec::new()));
 
     struct ThreadBuf<'a> {
         files: Vec<(PathBuf, String, i64, i64)>,
         configs: Vec<(PathBuf, String)>,
         dirs: Vec<(String, i64)>,
+        unsup_count: usize,
+        unsup_samples: Vec<String>,
         files_acc: &'a Mutex<Vec<(PathBuf, String, i64, i64)>>,
         configs_acc: &'a Mutex<Vec<(PathBuf, String)>>,
         dirs_acc: &'a Mutex<Vec<(String, i64)>>,
+        unsup_acc: &'a Mutex<(usize, Vec<String>)>,
     }
     impl Drop for ThreadBuf<'_> {
         fn drop(&mut self) {
@@ -78,6 +83,12 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
             if !self.dirs.is_empty() {
                 if let Ok(mut g) = self.dirs_acc.lock() {
                     g.append(&mut self.dirs);
+                }
+            }
+            if self.unsup_count > 0 {
+                if let Ok(mut g) = self.unsup_acc.lock() {
+                    g.0 += self.unsup_count;
+                    g.1.append(&mut self.unsup_samples);
                 }
             }
         }
@@ -104,9 +115,12 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
             files: Vec::with_capacity(256),
             configs: Vec::with_capacity(16),
             dirs: Vec::with_capacity(64),
+            unsup_count: 0,
+            unsup_samples: Vec::new(),
             files_acc: &files_acc,
             configs_acc: &configs_acc,
             dirs_acc: &dirs_acc,
+            unsup_acc: &unsup_acc,
         };
         Box::new(move |entry_res| {
             if let Ok(entry) = entry_res {
@@ -173,6 +187,16 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
                                     }
                                 }
                             }
+                        } else {
+                            buf.unsup_count += 1;
+                            if buf.unsup_samples.len() < 5 {
+                                if let Ok(rel) = abs.strip_prefix(repo_root) {
+                                    let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                                    if !rel_norm.is_empty() {
+                                        buf.unsup_samples.push(rel_norm);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -184,11 +208,15 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
     let mut files = files_acc.into_inner().unwrap_or_default();
     let mut configs = configs_acc.into_inner().unwrap_or_default();
     let mut dirs = dirs_acc.into_inner().unwrap_or_default();
+    let (unsup_count, mut unsup_samples) = unsup_acc.into_inner().unwrap_or_default();
     files.sort_by(|a, b| a.1.cmp(&b.1));
     configs.sort_by(|a, b| a.1.cmp(&b.1));
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
     dirs.dedup_by(|a, b| a.0 == b.0);
-    Ok((files, configs, dirs))
+    unsup_samples.sort();
+    unsup_samples.dedup();
+    unsup_samples.truncate(5);
+    Ok((files, configs, dirs, (unsup_count, unsup_samples)))
 }
 
 #[allow(clippy::type_complexity)]
@@ -199,7 +227,7 @@ pub fn list_repo_files_configs_and_dirs(
     Vec<(PathBuf, String)>,
     Vec<(String, i64)>,
 )> {
-    let (files, configs, dirs) = list_repo_files_with_stats_configs_and_dirs(repo_root)?;
+    let (files, configs, dirs, _) = list_repo_files_with_stats_configs_and_dirs(repo_root)?;
     let files = files.into_iter().map(|(abs, rel, _, _)| (abs, rel)).collect();
     Ok((files, configs, dirs))
 }

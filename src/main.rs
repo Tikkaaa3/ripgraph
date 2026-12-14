@@ -642,6 +642,41 @@ fn handle_doctor(repo: Option<PathBuf>, json: bool) -> Result<()> {
             "  Storage mode : {}",
             report["storage_mode"].as_str().unwrap_or("local")
         );
+        if let Some(gs) = report["grammars"]["languages"].as_array() {
+            let ok_n = gs.iter().filter(|g| g["ok"].as_bool().unwrap_or(false)).count();
+            let bad: Vec<String> = gs
+                .iter()
+                .filter(|g| !g["ok"].as_bool().unwrap_or(false))
+                .map(|g| {
+                    format!(
+                        "{} (ABI {:?}: {})",
+                        g["language"].as_str().unwrap_or("?"),
+                        g["abi_version"].as_u64().unwrap_or(0),
+                        g["error"].as_str().unwrap_or("error")
+                    )
+                })
+                .collect();
+            if bad.is_empty() {
+                println!("  Grammars     : {}/{} ok", ok_n, gs.len());
+            } else {
+                println!(
+                    "  Grammars     : {}/{} ok — FAILED: {}",
+                    ok_n,
+                    gs.len(),
+                    bad.join(", ")
+                );
+            }
+        }
+        if let Some(sk) = idx["last_skipped"].as_object() {
+            let total = sk.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            if total > 0 {
+                println!(
+                    "  Last skipped : {} file(s) ({})",
+                    total,
+                    sk.get("by_reason").unwrap_or(&serde_json::Value::Null)
+                );
+            }
+        }
         let git = &report["git"];
         println!(
             "  Git hygiene  : repo={}, .git/info/exclude={}, hooks={}/3",
@@ -829,6 +864,11 @@ fn handle_stats(repo: Option<PathBuf>, json: bool) -> Result<()> {
             val["files"], val["symbols"], val["edges"]
         );
         println!("  Languages: {}", val["languages"]);
+        if let Some(errs) = val["parse_errors_by_language"].as_object() {
+            if !errs.is_empty() {
+                println!("  Parse errors : {}", val["parse_errors_by_language"]);
+            }
+        }
         println!("  Edges: {}", val["edge_kinds"]);
         println!(
             "  Classifiers: Laya ({}) = {}, Clef-Flash (:8082) = {}",
@@ -965,6 +1005,7 @@ fn run_cli() -> Result<()> {
                         "edges_total": stats.edges_total,
                         "cochange_pairs": stats.cochange_pairs,
                         "elapsed_ms": stats.elapsed_ms,
+                        "skipped": stats.skipped,
                     }))?
                 );
             } else {

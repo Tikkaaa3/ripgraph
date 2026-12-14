@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/Tikkaaa3/ripgraph/main/install.ps1 | iex
 
 **Cargo (crates.io):**
 ```bash
-cargo install ripgraph
+cargo install --locked ripgraph
 ```
 
 ### 2. Wire up your repo & AI coding agents in one command

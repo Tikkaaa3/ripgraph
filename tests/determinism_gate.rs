@@ -261,13 +261,10 @@ fn unparsed_repo_removes_wal_sidecars_compacts_skipped_inputs_and_omits_heading_
         "export function RetryPolicyEngine() { return true; }\n",
     )
     .unwrap();
-    // 60 unparsed .cs files (> MAX_STORED_SKIPPED_INPUTS = 32).
-    for i in 0..60 {
-        fs::write(
-            root.join(format!("src/Service{i:02}.cs")),
-            format!("namespace Demo {{ public class Service{i:02} {{}} }}\n"),
-        )
-        .unwrap();
+    // 40 oversized .js files (> 1.5 MB, > MAX_STORED_SKIPPED_INPUTS = 32) skipped before read.
+    for i in 0..40 {
+        let f = fs::File::create(root.join(format!("src/gen_{i:02}.js"))).unwrap();
+        f.set_len(1_500_001).unwrap();
     }
     // 10 Markdown files with large heading prose mentioning RetryPolicyEngine.
     let sentinel = "UNIQUE_HEADING_PROSE_SENTINEL_DO_NOT_DUPLICATE_IN_RESBLOB";
@@ -661,4 +658,100 @@ fn java_same_package_overloads_do_not_fan_out_while_unique_method_resolves() {
         copy_edges, 0,
         "overloaded same-package Java method copy must not fan out to all 4 overloads"
     );
+}
+
+fn strip_unstable_ids(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            map.remove("id");
+            map.remove("file_id");
+            map.remove("symbol_id");
+            map.remove("elapsed_ms");
+            map.remove("repo");
+            map.remove("db_path");
+            for val in map.values_mut() {
+                strip_unstable_ids(val);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_unstable_ids(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn shuffled_insertion_order_end_to_end_query_determinism() {
+    let files: Vec<(&str, &str)> = vec![
+        (
+            "src/core.rs",
+            "pub fn leaf(x: i32) -> i32 { x + 1 }\npub fn mid(x: i32) -> i32 { leaf(x) }\n",
+        ),
+        (
+            "src/entry.rs",
+            "use crate::core::mid;\npub fn top(x: i32) -> i32 { mid(x) }\n",
+        ),
+        (
+            "src/cycle_a.rs",
+            "use crate::cycle_b::cyc_b;\npub fn cyc_a(n: i32) -> i32 { if n > 0 { cyc_b(n - 1) } else { 0 } }\n",
+        ),
+        (
+            "src/cycle_b.rs",
+            "use crate::cycle_a::cyc_a;\npub fn cyc_b(n: i32) -> i32 { if n > 0 { cyc_a(n - 1) } else { 0 } }\n",
+        ),
+        (
+            "src/unused.rs",
+            "fn private_dead() -> i32 { 42 }\n",
+        ),
+        (
+            "src/service.cs",
+            "namespace App { public class Service { public int Run() { return Helper(); } public int Helper() { return 1; } } }\n",
+        ),
+    ];
+
+    let d1 = tempdir().unwrap();
+    let d2 = tempdir().unwrap();
+    fs::create_dir_all(d1.path().join("src")).unwrap();
+    fs::create_dir_all(d2.path().join("src")).unwrap();
+
+    // Repo 1: write all files and bulk-index once.
+    for (rel, body) in &files {
+        fs::write(d1.path().join(rel), body).unwrap();
+    }
+    run_bin(d1.path(), &["index", "--force", "--commits", "0", "--json"]);
+
+    // Repo 2: insert files in reversed order across multiple sync batches to scramble SQLite rowids.
+    let mut rev = files.clone();
+    rev.reverse();
+    fs::write(d2.path().join(rev[0].0), rev[0].1).unwrap();
+    run_bin(d2.path(), &["index", "--force", "--commits", "0", "--json"]);
+    for (rel, body) in &rev[1..] {
+        fs::write(d2.path().join(rel), body).unwrap();
+        run_bin(d2.path(), &["sync", rel, "--json"]);
+    }
+
+    let queries: &[&[&str]] = &[
+        &["find", "--format", "json", "--no-sync"],
+        &["impact", "src/core.rs:leaf", "--classifier", "none", "--format", "json", "--no-sync"],
+        &["slice", "src/core.rs", "--outline", "--format", "json", "--no-sync"],
+        &["map", "--format", "json", "--no-sync"],
+        &["cycles", "--format", "json", "--no-sync"],
+        &["dead", "--format", "json", "--no-sync"],
+        &["path", "src/entry.rs:top", "src/core.rs:leaf", "--format", "json", "--no-sync"],
+        &["query", "leaf", "--classifier", "none", "--format", "json", "--no-sync"],
+    ];
+
+    for args in queries {
+        let mut a: serde_json::Value = serde_json::from_str(&run_bin(d1.path(), args)).unwrap();
+        let mut b: serde_json::Value = serde_json::from_str(&run_bin(d2.path(), args)).unwrap();
+        strip_unstable_ids(&mut a);
+        strip_unstable_ids(&mut b);
+        assert_eq!(
+            a, b,
+            "query {:?} differed between bulk-ordered DB and reverse-synced DB",
+            args
+        );
+    }
 }

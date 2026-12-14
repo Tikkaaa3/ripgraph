@@ -493,6 +493,7 @@ mod tests {
             is_test: false,
             is_es_module: true,
             file_fts_text: String::new(),
+            has_parse_error: false,
             symbols: vec![
                 ParsedSymbol {
                     name: "Foo".into(),

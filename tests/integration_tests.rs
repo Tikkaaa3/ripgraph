@@ -12002,7 +12002,7 @@ fn perf_p1_5_partial_edge_kind_index_and_cached_stats() {
     // Trigger-maintained `edge_kind_counts` must match live `all_edges()` counts after a full
     // index, after an incremental sync (edges replaced + FK cascades), and after a file deletion.
     let check = |store: &ripgraph::store::GraphStore, label: &str| {
-        let (_, _, edges_total, _, cached_kinds) = store.stats_summary().unwrap();
+        let (_, _, edges_total, _, cached_kinds, _) = store.stats_summary().unwrap();
         let all = store.all_edges().unwrap();
         let mut expected: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
