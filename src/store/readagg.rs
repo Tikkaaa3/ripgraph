@@ -168,6 +168,15 @@ pub(crate) fn encode_file_agg(entries: &mut [(i64, u8, u8, u64, u32)], out: &mut
     }
 }
 
+/// Entry count from the start of a `file_edge_agg` blob (`None` if it is not a current blob).
+pub(crate) fn agg_blob_len(prefix: &[u8]) -> Option<usize> {
+    if prefix.first() != Some(&AGG_BLOB_VERSION) {
+        return None;
+    }
+    let mut pos = 1usize;
+    get_uvarint(prefix, &mut pos).map(|n| n as usize)
+}
+
 /// Decode a `file_edge_agg` blob for `src_file_id` into `out` (zero heap allocations per entry).
 pub(crate) fn decode_file_agg_into(
     src_file_id: i64,
@@ -270,14 +279,14 @@ impl BulkAggAccumulator {
             for s in symbols {
                 if nested_files.contains(&s.file_id) {
                     qname_to_ids
-                        .entry((s.file_id, s.qualified_name.as_str()))
+                        .entry((s.file_id, s.qualified_name()))
                         .or_default()
                         .push(s.id);
                 }
             }
             for i in nested_idx {
                 let s = &symbols[i];
-                let mut cur = s.qualified_name.as_str();
+                let mut cur = s.qualified_name();
                 while let Some((prefix, _)) = cur.rsplit_once("::") {
                     if let Some(aids) = qname_to_ids.get(&(s.file_id, prefix)) {
                         nested_ancestors

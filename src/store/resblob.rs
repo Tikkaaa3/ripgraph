@@ -81,11 +81,11 @@ fn str_at<'a>(strings: &[&'a str], id: usize) -> Result<&'a str> {
 }
 
 #[inline]
-fn opt_str_at<'a>(strings: &[&'a str], id_plus1: usize) -> Result<Option<String>> {
+fn opt_str_ref<'a>(strings: &[&'a str], id_plus1: usize) -> Result<Option<&'a str>> {
     if id_plus1 == 0 {
         Ok(None)
     } else {
-        Ok(Some(str_at(strings, id_plus1 - 1)?.to_string()))
+        Ok(Some(str_at(strings, id_plus1 - 1)?))
     }
 }
 
@@ -96,7 +96,7 @@ pub(crate) struct DecodedResolverFile {
     pub default_export: Option<String>,
     pub module_bindings: Vec<(String, String)>,
     pub member_bindings: Vec<(String, String, String)>,
-    pub imports: Vec<(i64, String, Option<String>, Option<String>, usize)>,
+    pub imports: crate::symindex::RawImports,
     pub field_types: Vec<(i64, String, String, String)>,
     pub supertypes: Vec<(i64, String, String)>,
     pub py_prop_sets: Vec<(String, String)>,
@@ -423,8 +423,7 @@ pub(crate) fn decode(
         symbols.push(ResolverSymbol {
             id: sym_id,
             file_id,
-            name: name.to_string(),
-            qualified_name: qname.to_string(),
+            names: super::SymNames::new(name, qname),
             kind,
             start_line,
             end_line,
@@ -480,16 +479,15 @@ pub(crate) fn decode(
         py_prop_sets.push((caller.to_string(), callee.to_string()));
     }
 
-    let mut imports = Vec::new();
+    let mut imports = crate::symindex::RawImports::default();
     if decode_imports {
         let n_imps = read_varint(iface, &mut ipos)?;
-        imports.reserve(n_imps);
         for _ in 0..n_imps {
             let raw_mod = str_at(&strings, read_varint(iface, &mut ipos)?)?;
-            let imp_name = opt_str_at(&strings, read_varint(iface, &mut ipos)?)?;
-            let alias = opt_str_at(&strings, read_varint(iface, &mut ipos)?)?;
+            let imp_name = opt_str_ref(&strings, read_varint(iface, &mut ipos)?)?;
+            let alias = opt_str_ref(&strings, read_varint(iface, &mut ipos)?)?;
             let line = read_varint(local, &mut lpos)?;
-            imports.push((file_id, raw_mod.to_string(), imp_name, alias, line));
+            imports.push(file_id, raw_mod, imp_name, alias, line);
         }
     }
 
@@ -601,10 +599,10 @@ mod tests {
         assert_eq!(dec.supertypes, vec![(7, "Foo".into(), "Base".into())]);
         assert_eq!(dec.py_prop_sets, vec![("Foo::make".into(), "bar".into())]);
         assert_eq!(dec.imports.len(), 1);
-        assert_eq!(dec.imports[0].4, 1);
+        assert_eq!(dec.imports.get(0).4, 1);
 
         let dec_no_imp = decode(7, 100, &blob1, false).unwrap();
-        assert!(dec_no_imp.imports.is_empty());
+        assert_eq!(dec_no_imp.imports.len(), 0);
         assert_eq!(dec_no_imp.symbols.len(), 2);
     }
 }

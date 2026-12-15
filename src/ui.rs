@@ -14,6 +14,147 @@ use std::process::Command;
 
 const UI_HTML_TEMPLATE: &str = include_str!("../ui/index.html");
 
+/// Exported names a module lists as `key_symbols`.
+const MODULE_KEY_SYMBOLS: usize = 8;
+/// Symbols shown per ranked file node.
+const NODE_SYMBOLS: usize = 20;
+/// Symbols in the client-side Cmd+K index.
+const TOP_SYMBOLS: usize = 400;
+
+struct UiSym {
+    qualified_name: String,
+    kind: crate::model::SymbolKind,
+    start_line: usize,
+    end_line: usize,
+    signature: String,
+    exported: bool,
+}
+
+impl UiSym {
+    fn from_row(r: &crate::store::SymbolLiteRow<'_>) -> Self {
+        Self {
+            qualified_name: r.qualified_name.to_string(),
+            kind: r.kind,
+            start_line: r.start_line,
+            end_line: r.end_line,
+            signature: r.signature.to_string(),
+            exported: r.exported,
+        }
+    }
+}
+
+struct UiTopSym<'f> {
+    score: f64,
+    file_path: &'f str,
+    seq: usize,
+    sym: UiSym,
+}
+
+/// Cmd+K order: score, then path, line and name; `seq` (stream position) keeps the old
+/// stable-sort order for full ties, so bounded selection equals sort-then-truncate.
+fn top_order(
+    a: (f64, &str, usize, &str, usize),
+    b: (f64, &str, usize, &str, usize),
+) -> std::cmp::Ordering {
+    b.0.partial_cmp(&a.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.1.cmp(b.1))
+        .then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.3.cmp(b.3))
+        .then_with(|| a.4.cmp(&b.4))
+}
+
+impl UiTopSym<'_> {
+    fn key(&self) -> (f64, &str, usize, &str, usize) {
+        (self.score, self.file_path, self.sym.start_line, &self.sym.qualified_name, self.seq)
+    }
+}
+
+/// What the overview needs from symbols, gathered in one streamed pass instead of holding
+/// every symbol: per-file counts and bounded name lists, ranked files' first symbols and the
+/// Cmd+K top list. Each bound keeps exactly the entries the consumers can ever select.
+struct UiSymbols<'f> {
+    total: usize,
+    /// Per file: symbol count and its `CLUSTER_TOP_SYMBOLS` smallest distinct exported,
+    /// non-test, non-heading names. Clusters rank names by (file PageRank, name), so a
+    /// larger name of a file always has that many distinct names of the same file before it.
+    info: crate::model::FastMap<i64, (usize, Vec<String>)>,
+    /// Per file: first `MODULE_KEY_SYMBOLS` distinct exported non-test names in line order.
+    key_names: crate::model::FastMap<i64, Vec<String>>,
+    /// Ranked files only: first `NODE_SYMBOLS` symbols in line order.
+    first_by_file: crate::model::FastMap<i64, Vec<UiSym>>,
+    /// Best `TOP_SYMBOLS` non-test symbols, sorted.
+    top: Vec<UiTopSym<'f>>,
+}
+
+impl<'f> UiSymbols<'f> {
+    fn collect(
+        store: &GraphStore,
+        files: &'f [crate::model::FileRecord],
+        pr: &HashMap<i64, f64>,
+        included: &crate::model::FastSet<i64>,
+    ) -> Result<Self> {
+        let path_of: crate::model::FastMap<i64, &'f str> =
+            files.iter().map(|f| (f.id, f.path.as_str())).collect();
+        let mut out = UiSymbols {
+            total: 0,
+            info: Default::default(),
+            key_names: Default::default(),
+            first_by_file: Default::default(),
+            top: Vec::new(),
+        };
+        let cluster_names = crate::graph::CLUSTER_TOP_SYMBOLS;
+        let mut seq = 0usize;
+        let mut pruned = false;
+        store.for_each_symbol_lite(files, |r| {
+            out.total += 1;
+            let entry = out.info.entry(r.file_id).or_default();
+            entry.0 += 1;
+            if r.exported && !r.is_test && r.kind != crate::model::SymbolKind::Heading {
+                let names = &mut entry.1;
+                if let Err(i) = names.binary_search_by(|x| x.as_str().cmp(r.qualified_name)) {
+                    if i < cluster_names {
+                        names.insert(i, r.qualified_name.to_string());
+                        names.truncate(cluster_names);
+                    }
+                }
+            }
+            if r.exported && !r.is_test {
+                let names = out.key_names.entry(r.file_id).or_default();
+                if names.len() < MODULE_KEY_SYMBOLS && !names.iter().any(|x| x == r.qualified_name) {
+                    names.push(r.qualified_name.to_string());
+                }
+            }
+            if included.contains(&r.file_id) {
+                let first = out.first_by_file.entry(r.file_id).or_default();
+                if first.len() < NODE_SYMBOLS {
+                    first.push(UiSym::from_row(&r));
+                }
+            }
+            if !r.is_test {
+                seq += 1;
+                let score =
+                    pr.get(&r.file_id).copied().unwrap_or(0.0) + if r.exported { 0.2 } else { 0.0 };
+                let file_path = path_of[&r.file_id];
+                let key = (score, file_path, r.start_line, r.qualified_name, seq);
+                // After a prune, top[..TOP_SYMBOLS] is sorted and its last entry already has
+                // TOP_SYMBOLS better ones, so anything ordered after it can never be selected.
+                if !(pruned && top_order(key, out.top[TOP_SYMBOLS - 1].key()).is_gt()) {
+                    out.top.push(UiTopSym { score, file_path, seq, sym: UiSym::from_row(&r) });
+                    if out.top.len() >= 4 * TOP_SYMBOLS {
+                        out.top.sort_by(|a, b| top_order(a.key(), b.key()));
+                        out.top.truncate(TOP_SYMBOLS);
+                        pruned = true;
+                    }
+                }
+            }
+        })?;
+        out.top.sort_by(|a, b| top_order(a.key(), b.key()));
+        out.top.truncate(TOP_SYMBOLS);
+        Ok(out)
+    }
+}
+
 /// Build a rich, compact JSON graph snapshot for the interactive 4-view UI
 /// (both live server and static `--export`). Pass `include_abs_root = false`
 /// for static exports so local machine paths never leak into shared HTML files.
@@ -25,26 +166,34 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
     let store = GraphStore::open(repo_root)?;
     let files = store.all_files()?;
     let (_, _, edges_len) = store.counts()?;
-    let symbols = store.all_symbols_lite(&files, true)?;
     let agg = store.load_file_edge_agg()?;
     let cached_roles = store.get_file_roles().unwrap_or_default();
 
     let pr = CodeGraph::compute_file_pagerank_agg(&files, &agg, 0.85, 20);
-    let mut sym_info: crate::model::FastMap<i64, (usize, Vec<String>)> =
-        crate::model::FastMap::default();
-    let mut syms_by_file: crate::model::FastMap<i64, Vec<&crate::model::Symbol>> =
-        crate::model::FastMap::default();
-    for s in &symbols {
-        syms_by_file.entry(s.file_id).or_default().push(s);
-        let entry = sym_info.entry(s.file_id).or_default();
-        entry.0 += 1;
-        if s.exported && !s.is_test && s.kind != crate::model::SymbolKind::Heading {
-            entry.1.push(s.qualified_name.clone());
-        }
-    }
+
+    // Up to 400 ranked files (focus-mode canvas handles 400+ cleanly at 60 FPS)
+    let mut ranked_files: Vec<(&crate::model::FileRecord, f64)> = files
+        .iter()
+        .map(|f| {
+            let mut r = pr.get(&f.id).copied().unwrap_or(0.0);
+            if f.is_test {
+                r *= 0.3;
+            }
+            (f, r)
+        })
+        .collect();
+    ranked_files.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.path.cmp(&b.0.path))
+    });
+    ranked_files.truncate(400);
+    let included_fids: crate::model::FastSet<i64> =
+        ranked_files.iter().map(|(f, _)| f.id).collect();
+
+    let syms = UiSymbols::collect(&store, &files, &pr, &included_fids)?;
     let (clusters, cluster_edges, god_nodes) =
-        CodeGraph::detect_louvain_communities_from_agg(&files, &sym_info, &agg, None, Some(&pr));
-    drop(sym_info);
+        CodeGraph::detect_louvain_communities_from_agg(&files, &syms.info, &agg, None, Some(&pr));
     let file_cycles = CodeGraph::find_cycles_from_agg(&files, &agg, false, false);
     let module_cycles = CodeGraph::find_cycles_from_agg(&files, &agg, true, false);
 
@@ -97,12 +246,12 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
                     .or_insert(0) += 1;
             }
         }
-        if let Some(fsyms) = syms_by_file.get(&f.id) {
-            *mod_syms.entry(mk.clone()).or_insert(0) += fsyms.len();
+        if let Some((count, _)) = syms.info.get(&f.id) {
+            *mod_syms.entry(mk.clone()).or_insert(0) += count;
             let ks = mod_key_syms.entry(mk).or_default();
-            for s in fsyms.iter().filter(|s| s.exported && !s.is_test) {
-                if ks.len() < 8 && !ks.contains(&s.qualified_name) {
-                    ks.push(s.qualified_name.clone());
+            for q in syms.key_names.get(&f.id).into_iter().flatten() {
+                if ks.len() < MODULE_KEY_SYMBOLS && !ks.contains(q) {
+                    ks.push(q.clone());
                 }
             }
         }
@@ -218,27 +367,6 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         .flat_map(|c| c.iter().map(|s| s.as_str()))
         .collect();
 
-    // Up to 400 ranked files (focus-mode canvas handles 400+ cleanly at 60 FPS)
-    let mut ranked_files: Vec<(&crate::model::FileRecord, f64)> = files
-        .iter()
-        .map(|f| {
-            let mut r = pr.get(&f.id).copied().unwrap_or(0.0);
-            if f.is_test {
-                r *= 0.3;
-            }
-            (f, r)
-        })
-        .collect();
-    ranked_files.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.path.cmp(&b.0.path))
-    });
-    ranked_files.truncate(400);
-
-    let included_fids: crate::model::FastSet<i64> =
-        ranked_files.iter().map(|(f, _)| f.id).collect();
-
     let nodes: Vec<Value> = ranked_files
         .iter()
         .map(|(f, r)| {
@@ -251,11 +379,11 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
                 .get(f.path.as_str())
                 .copied()
                 .unwrap_or((0, mk));
-            let top_syms: Vec<Value> = syms_by_file
+            let top_syms: Vec<Value> = syms
+                .first_by_file
                 .get(&f.id)
                 .map(|v| {
                     v.iter()
-                        .take(20)
                         .map(|s| {
                             json!({
                                 "name": s.qualified_name,
@@ -314,29 +442,14 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         .collect();
 
     // Top 400 production symbols for instant client-side Cmd+K fuzzy search
-    let mut top_symbols: Vec<(f64, &crate::model::Symbol)> = symbols
+    let sym_index: Vec<Value> = syms
+        .top
         .iter()
-        .filter(|s| !s.is_test)
-        .map(|s| {
-            let r = pr.get(&s.file_id).copied().unwrap_or(0.0)
-                + if s.exported { 0.2 } else { 0.0 };
-            (r, s)
-        })
-        .collect();
-    top_symbols.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.file_path.cmp(&b.1.file_path))
-            .then_with(|| a.1.start_line.cmp(&b.1.start_line))
-            .then_with(|| a.1.qualified_name.cmp(&b.1.qualified_name))
-    });
-    top_symbols.truncate(400);
-    let sym_index: Vec<Value> = top_symbols
-        .into_iter()
-        .map(|(_, s)| {
+        .map(|t| {
+            let s = &t.sym;
             json!({
                 "name": s.qualified_name,
-                "file": s.file_path,
+                "file": t.file_path,
                 "kind": s.kind.as_str(),
                 "lines": format!("{}-{}", s.start_line, s.end_line),
                 "sig": s.signature,
@@ -362,7 +475,7 @@ pub fn build_ui_overview_with_options(repo_root: &Path, include_abs_root: bool) 
         "laya_online": laya_on,
         "counts": {
             "files": files.len(),
-            "symbols": symbols.len(),
+            "symbols": syms.total,
             "edges": edges_len,
             "clusters": clusters.len(),
             "file_cycles": file_cycles.len(),

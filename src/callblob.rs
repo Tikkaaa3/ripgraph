@@ -163,13 +163,39 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
     Ok(false)
 }
 
-/// Decode all calls from a call blob into borrowed `&str` tuples (zero String allocations),
-/// preserving exact call order. Used by Layer 2 workers (R-a).
-#[allow(clippy::type_complexity)]
-pub fn decode_borrowed<'a>(
+/// One decoded call: (caller qname, receiver, callee name, line, argument count).
+pub type BorrowedCall<'a> = (&'a str, Option<&'a str>, &'a str, usize, Option<u8>);
+
+fn next_borrowed<'a>(
     blob: &'a [u8],
-    out: &mut Vec<(&'a str, Option<&'a str>, &'a str, usize, Option<u8>)>,
-) -> Result<()> {
+    pos: &mut usize,
+    ver: u8,
+    strings: &[&'a str],
+) -> Result<BorrowedCall<'a>> {
+    let caller_sid = read_varint(blob, pos)?;
+    let recv_plus1 = read_varint(blob, pos)?;
+    let callee_sid = read_varint(blob, pos)?;
+    let (line, arg_count) = read_line_and_arity(blob, pos, ver)?;
+    let caller = *strings
+        .get(caller_sid)
+        .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
+    let recv = if recv_plus1 == 0 {
+        None
+    } else {
+        let r = *strings.get(recv_plus1 - 1).ok_or_else(|| {
+            anyhow::anyhow!("invalid receiver_sid {} in call blob", recv_plus1 - 1)
+        })?;
+        Some(r)
+    };
+    let callee = *strings
+        .get(callee_sid)
+        .ok_or_else(|| anyhow::anyhow!("invalid callee_sid {} in call blob", callee_sid))?;
+    Ok((caller, recv, callee, line, arg_count))
+}
+
+/// Decode all calls from a call blob into borrowed `&str` tuples (zero String allocations),
+/// preserving exact call order.
+pub fn decode_borrowed<'a>(blob: &'a [u8], out: &mut Vec<BorrowedCall<'a>>) -> Result<()> {
     out.clear();
     if blob.is_empty() {
         return Ok(());
@@ -179,29 +205,51 @@ pub fn decode_borrowed<'a>(
     let n_calls = read_varint(blob, &mut pos)?;
     out.reserve(n_calls);
     for _ in 0..n_calls {
-        let caller_sid = read_varint(blob, &mut pos)?;
-        let recv_plus1 = read_varint(blob, &mut pos)?;
-        let callee_sid = read_varint(blob, &mut pos)?;
-        let (line, arg_count) = read_line_and_arity(blob, &mut pos, ver)?;
-        let caller = *strings
-            .get(caller_sid)
-            .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
-        let recv = if recv_plus1 == 0 {
-            None
-        } else {
-            let r = *strings.get(recv_plus1 - 1).ok_or_else(|| {
-                anyhow::anyhow!("invalid receiver_sid {} in call blob", recv_plus1 - 1)
-            })?;
-            Some(r)
-        };
-        let callee = *strings
-            .get(callee_sid)
-            .ok_or_else(|| anyhow::anyhow!("invalid callee_sid {} in call blob", callee_sid))?;
-        out.push((caller, recv, callee, line, arg_count));
+        out.push(next_borrowed(blob, &mut pos, ver, &strings)?);
     }
     Ok(())
 }
 
+/// The calls of a call blob in exact order, decoded as they are read, so Layer 2 workers (R-a)
+/// hold no per-call buffer. The whole blob is checked here first: a corrupt blob fails this
+/// call instead of yielding a partial call list.
+pub fn calls_borrowed(blob: &[u8]) -> Result<BorrowedCalls<'_>> {
+    let mut calls = BorrowedCalls { blob, pos: 0, ver: FORMAT_VERSION, strings: Vec::new(), left: 0 };
+    if blob.is_empty() {
+        return Ok(calls);
+    }
+    let (ver, strings) = parse_string_table(blob, &mut calls.pos)?;
+    let n_calls = read_varint(blob, &mut calls.pos)?;
+    let mut pos = calls.pos;
+    for _ in 0..n_calls {
+        next_borrowed(blob, &mut pos, ver, &strings)?;
+    }
+    calls.ver = ver;
+    calls.strings = strings;
+    calls.left = n_calls;
+    Ok(calls)
+}
+
+pub struct BorrowedCalls<'a> {
+    blob: &'a [u8],
+    pos: usize,
+    ver: u8,
+    strings: Vec<&'a str>,
+    left: usize,
+}
+
+impl<'a> Iterator for BorrowedCalls<'a> {
+    type Item = BorrowedCall<'a>;
+
+    fn next(&mut self) -> Option<BorrowedCall<'a>> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        // `calls_borrowed` already decoded every call without error.
+        next_borrowed(self.blob, &mut self.pos, self.ver, &self.strings).ok()
+    }
+}
 /// Decode all calls from a call blob into `out`, preserving exact call order.
 pub fn decode(
     blob: &[u8],
@@ -285,13 +333,13 @@ pub fn decode_matching_callee(
     Ok(())
 }
 
-/// Q4: Decode only calls whose `callee_name` is in `wanted_callees`, parsing the string table
-/// and call records ONCE per file instead of once per `(callee_name, file_id)`.
-pub fn decode_matching_callees(
+/// Q4: Lend only calls whose `callee_name` is in `wanted_callees` as `(caller, receiver,
+/// callee, line)` borrowed from the blob, parsing the string table and call records ONCE per
+/// file instead of once per `(callee_name, file_id)`.
+pub fn visit_matching_callees(
     blob: &[u8],
-    file_id: i64,
     wanted_callees: &crate::model::FastSet<&str>,
-    out: &mut Vec<(i64, String, Option<String>, String, usize)>,
+    mut visit: impl FnMut(&str, Option<&str>, &str, usize),
 ) -> Result<()> {
     if blob.is_empty() || wanted_callees.is_empty() {
         return Ok(());
@@ -328,15 +376,9 @@ pub fn decode_matching_callees(
             let r = *strings.get(recv_plus1 - 1).ok_or_else(|| {
                 anyhow::anyhow!("invalid receiver_sid {} in call blob", recv_plus1 - 1)
             })?;
-            Some(r.to_string())
+            Some(r)
         };
-        out.push((
-            file_id,
-            caller.to_string(),
-            recv,
-            callee.to_string(),
-            line,
-        ));
+        visit(caller, recv, callee, line);
     }
     Ok(())
 }

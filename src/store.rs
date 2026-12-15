@@ -26,17 +26,34 @@ fn pack_blob(bytes: Vec<u8>) -> Vec<u8> {
     if !(512..=MAX_PACKED_INPUT).contains(&bytes.len()) {
         return bytes;
     }
-    let mut packed = Vec::with_capacity(bytes.len());
-    packed.push(PACKED_BLOB);
-    packed.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    packed.resize(5 + lz4_flex::block::get_maximum_output_size(bytes.len()), 0);
-    match lz4_flex::block::compress_into(&bytes, &mut packed[5..]) {
-        Ok(n) if n + 5 < bytes.len() => {
-            packed.truncate(n + 5);
-            packed
-        }
-        _ => bytes,
+    // Compress into a reused per-thread buffer and copy the result into an exact-size
+    // allocation: bulk ingest keeps every resolver blob alive until resolution, so
+    // the worst-case LZ4 bound must never become the retained capacity.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let max = lz4_flex::block::get_maximum_output_size(bytes.len());
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        if scratch.len() < max {
+            scratch.resize(max, 0);
+        }
+        let packed = match lz4_flex::block::compress_into(&bytes, &mut scratch[..max]) {
+            Ok(n) if n + 5 < bytes.len() => {
+                let mut packed = Vec::with_capacity(n + 5);
+                packed.push(PACKED_BLOB);
+                packed.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                packed.extend_from_slice(&scratch[..n]);
+                packed
+            }
+            _ => bytes,
+        };
+        // Do not let one huge file pin a large buffer on every worker thread.
+        if scratch.len() > 1 << 20 {
+            *scratch = Vec::new();
+        }
+        packed
+    })
 }
 
 fn unpack_blob(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
@@ -294,8 +311,7 @@ pub const SYM_FLAG_KT_ACTUAL: u16 = 1 << 12;
 pub struct ResolverSymbol {
     pub id: i64,
     pub file_id: i64,
-    pub name: String,
-    pub qualified_name: String,
+    pub names: SymNames,
     pub kind: SymbolKind,
     pub start_line: usize,
     pub end_line: usize,
@@ -306,7 +322,58 @@ pub struct ResolverSymbol {
     pub arity_max: u8,
 }
 
+/// A symbol's qualified name and short name in one allocation. The short name is a suffix of the
+/// qualified name for nearly every symbol (Dify: all but one of 192k), so it is kept as an offset
+/// into it; otherwise it follows the qualified name in the same buffer. The resolver holds every
+/// symbol for the whole run, so one block instead of two per symbol is a large share of its heap.
+pub struct SymNames {
+    buf: Box<str>,
+    qn_len: u32,
+    /// Start of the short name. Equal to `qn_len` when the name is stored after the qualified name
+    /// (or is empty), then it runs to the end of `buf`.
+    name_off: u32,
+}
+
+impl SymNames {
+    pub fn new(name: &str, qualified_name: &str) -> Self {
+        let qn_len = u32::try_from(qualified_name.len()).expect("qualified name over 4 GiB");
+        if qualified_name.ends_with(name) {
+            // A valid UTF-8 suffix starts on a char boundary.
+            return SymNames {
+                buf: qualified_name.into(),
+                qn_len,
+                name_off: qn_len - name.len() as u32,
+            };
+        }
+        let mut buf = String::with_capacity(qualified_name.len() + name.len());
+        buf.push_str(qualified_name);
+        buf.push_str(name);
+        SymNames { buf: buf.into_boxed_str(), qn_len, name_off: qn_len }
+    }
+
+    #[inline]
+    pub fn qualified_name(&self) -> &str {
+        // SAFETY: `new` puts a whole string at `..qn_len`, so it ends on a char boundary.
+        unsafe { self.buf.get_unchecked(..self.qn_len as usize) }
+    }
+
+    #[inline]
+    pub fn name(&self) -> &str {
+        let end = if self.name_off == self.qn_len { self.buf.len() } else { self.qn_len as usize };
+        // SAFETY: `new` makes `name_off..end` a suffix of the qualified name or the appended name.
+        unsafe { self.buf.get_unchecked(self.name_off as usize..end) }
+    }
+}
+
 impl ResolverSymbol {
+    #[inline]
+    pub fn name(&self) -> &str {
+        self.names.name()
+    }
+    #[inline]
+    pub fn qualified_name(&self) -> &str {
+        self.names.qualified_name()
+    }
     #[inline]
     pub fn is_type_checking(&self) -> bool {
         (self.flags & SYM_FLAG_TYPE_CHECKING) != 0
@@ -716,6 +783,32 @@ struct FtsFileBatch {
 // Rebuilds can move the edges table beyond 256 MiB. Let broad scans
 // read up to 1 GiB directly from the file without private page copies.
 const SCAN_MAPPING: &str = "PRAGMA mmap_size = 1073741824;";
+
+/// Which exported, non-test names `file_symbol_summary_for_arch` keeps per file.
+#[derive(Clone, Copy)]
+pub(crate) enum ExportedNames {
+    /// The first `n` in symbol id order.
+    FirstN(usize),
+    /// The `n` lexicographically smallest distinct names, kept sorted. Louvain cluster labels
+    /// rank names by (file PageRank, name) and take `CLUSTER_TOP_SYMBOLS` distinct ones, so a
+    /// file can never contribute a name beyond its own smallest `CLUSTER_TOP_SYMBOLS`.
+    SmallestDistinct(usize),
+}
+
+/// One `symbols` row borrowed from SQLite (see `GraphStore::for_each_symbol_lite`).
+pub struct SymbolLiteRow<'a> {
+    pub id: i64,
+    pub file_id: i64,
+    pub file_path: &'a str,
+    pub name: &'a str,
+    pub qualified_name: &'a str,
+    pub kind: SymbolKind,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: &'a str,
+    pub exported: bool,
+    pub is_test: bool,
+}
 
 pub struct GraphStore {
     conn: Connection,
@@ -1268,16 +1361,19 @@ impl GraphStore {
     }
 
     /// W6 + W9: configure bulk mode (`synchronous=OFF`, `wal_autocheckpoint=0`,
-    /// `mmap_size=0`, 16 MiB page cache) during fresh/forced bulk indexing, restoring
+    /// `mmap_size=0`, 4 MiB page cache) during fresh/forced bulk indexing, restoring
     /// normal durability and autocheckpoint afterward.
     pub fn set_bulk_mode(&mut self, enabled: bool) -> Result<()> {
         if enabled {
+            // Bulk inserts append to rowid tables (secondary indexes are deferred), so a small
+            // cache writes as fast as a large one; 4 MiB instead of 16 MiB measured the same
+            // ingest time and a lower parse-phase peak.
             self.conn.execute_batch(
                 "
                 PRAGMA synchronous = OFF;
                 PRAGMA wal_autocheckpoint = 0;
                 PRAGMA mmap_size = 0;
-                PRAGMA cache_size = -16384;
+                PRAGMA cache_size = -4096;
                 ",
             )?;
         } else {
@@ -1424,12 +1520,15 @@ impl GraphStore {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("opening index builder connection {}", db_path.display()))?;
+        // 16 MiB also bounds each index sorter's in-memory run (it spills to temp files beyond
+        // that). The build overlaps resolver loading, whose peak a 64 MiB cache raised by ~48 MB
+        // on Dify without making the build finish sooner.
         conn.execute_batch(
             "
             PRAGMA synchronous = OFF;
             PRAGMA wal_autocheckpoint = 0;
             PRAGMA mmap_size = 0;
-            PRAGMA cache_size = -65536;
+            PRAGMA cache_size = -16384;
             PRAGMA busy_timeout = 5000;
             ",
         )?;
@@ -2191,7 +2290,8 @@ impl GraphStore {
         let fts_handle = std::thread::spawn(move || -> Result<()> {
             let mut fconn = Connection::open(&fts_path)
                 .with_context(|| format!("opening FTS writer db {}", fts_path.display()))?;
-            // W2 + W9: always-fresh FTS file uses MEMORY journal, mmap_size=0, 16 MiB cache during bulk.
+            // W2 + W9: always-fresh FTS file uses MEMORY journal, mmap_size=0, 4 MiB cache during bulk
+            // (FTS5 appends whole segments; a 16 MiB cache measured no faster).
             // If another handle keeps `index-fts.db` open in WAL mode (e.g. concurrent reader on Windows),
             // switching out of WAL returns SQLITE_BUSY; fall back cleanly to WAL mode in that case.
             let switched_to_memory = fconn
@@ -2202,7 +2302,7 @@ impl GraphStore {
                 "
                 PRAGMA synchronous = OFF;
                 PRAGMA temp_store = MEMORY;
-                PRAGMA cache_size = -16384;
+                PRAGMA cache_size = -4096;
                 PRAGMA mmap_size = 0;
                 ",
             )?;
@@ -2693,6 +2793,17 @@ impl GraphStore {
 
     /// R-d: take the compact per-file S2 blobs captured during bulk ingest (emptying the cache).
     pub(crate) fn take_bulk_resolver_blobs(&mut self) -> Vec<(FileRecord, i64, Vec<u8>)> {
+        #[cfg(feature = "memprof")]
+        {
+            let b = &self.last_bulk_resolver_blobs;
+            let len: usize = b.iter().map(|x| x.2.len()).sum();
+            let cap: usize = b.iter().map(|x| x.2.capacity()).sum();
+            let paths: usize = b.iter().map(|x| x.0.path.capacity()).sum();
+            eprintln!(
+                "[memprof] bulk_blobs n={} vec_cap={} blob_len={} blob_cap={} path_cap={}",
+                b.len(), b.capacity(), len, cap, paths
+            );
+        }
         std::mem::take(&mut self.last_bulk_resolver_blobs)
     }
 
@@ -3131,8 +3242,7 @@ impl GraphStore {
             syms.push(ResolverSymbol {
                 id,
                 file_id,
-                name,
-                qualified_name,
+                names: SymNames::new(&name, &qualified_name),
                 kind,
                 start_line,
                 end_line,
@@ -3597,6 +3707,28 @@ impl GraphStore {
     }
 
     pub fn counts(&self) -> Result<(usize, usize, usize)> {
+        // COUNT(*) walks the smallest covering index of files and symbols. On an unmapped
+        // connection every page it reads stays in the page cache (3.3 MB for 15k files and
+        // 190k symbols), the largest single cost of a one-file sync. Each page is read once,
+        // so a small cache does the same I/O. Never shrink inside a write transaction:
+        // dirty pages would spill.
+        let shrink = self.conn.is_autocommit();
+        let prev: i64 = if shrink {
+            self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?
+        } else {
+            0
+        };
+        if shrink {
+            self.conn.execute_batch("PRAGMA cache_size = -256")?;
+        }
+        let row = self.counts_query();
+        if shrink {
+            self.conn.execute_batch(&format!("PRAGMA cache_size = {prev}"))?;
+        }
+        row
+    }
+
+    fn counts_query(&self) -> Result<(usize, usize, usize)> {
         let row = self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM files), (SELECT COUNT(*) FROM symbols), (SELECT COALESCE(SUM(n), 0) FROM edge_kind_counts)",
             [],
@@ -3677,75 +3809,44 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Leaner symbol loader (Phase 5.2): avoids SQL `JOIN files` and skips `doc` (and optionally
-    /// `signature`), filling `file_path` from the already-loaded `files` slice. Preserves
-    /// per-file `start_line` ordering.
-    pub fn all_symbols_lite(
+    /// Streams every symbol of a file in `files` without materializing it (doc skipped),
+    /// borrowing text from the SQLite row, in per-file `start_line` order. `ui` keeps only
+    /// counts and bounded selections, so holding 190k owned `Symbol`s (~77 MB) is not needed.
+    pub fn for_each_symbol_lite(
         &self,
         files: &[FileRecord],
-        include_signature: bool,
-    ) -> Result<Vec<Symbol>> {
+        mut visit: impl FnMut(SymbolLiteRow<'_>),
+    ) -> Result<()> {
         let mut path_by_fid: HashMap<i64, &str> = HashMap::with_capacity(files.len());
         for f in files {
             path_by_fid.insert(f.id, f.path.as_str());
         }
-        let mut out = Vec::new();
-        if include_signature {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, signature, exported, is_test
-                 FROM symbols
-                 ORDER BY file_id, start_line",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let file_id: i64 = r.get(1)?;
-                let Some(&fp) = path_by_fid.get(&file_id) else {
-                    continue;
-                };
-                out.push(Symbol {
-                    id: r.get(0)?,
-                    file_id,
-                    file_path: fp.to_string(),
-                    name: r.get(2)?,
-                    qualified_name: r.get(3)?,
-                    kind: SymbolKind::from_str(r.get_ref(4)?.as_str()?),
-                    start_line: r.get::<_, i64>(5)? as usize,
-                    end_line: r.get::<_, i64>(6)? as usize,
-                    signature: r.get(7)?,
-                    doc: String::new(),
-                    exported: r.get::<_, i64>(8)? != 0,
-                    is_test: r.get::<_, i64>(9)? != 0,
-                });
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, exported, is_test
-                 FROM symbols
-                 ORDER BY file_id, start_line",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let file_id: i64 = r.get(1)?;
-                let Some(&fp) = path_by_fid.get(&file_id) else {
-                    continue;
-                };
-                out.push(Symbol {
-                    id: r.get(0)?,
-                    file_id,
-                    file_path: fp.to_string(),
-                    name: r.get(2)?,
-                    qualified_name: r.get(3)?,
-                    kind: SymbolKind::from_str(r.get_ref(4)?.as_str()?),
-                    start_line: r.get::<_, i64>(5)? as usize,
-                    end_line: r.get::<_, i64>(6)? as usize,
-                    signature: String::new(),
-                    doc: String::new(),
-                    exported: r.get::<_, i64>(7)? != 0,
-                    is_test: r.get::<_, i64>(8)? != 0,
-                });
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, signature, exported, is_test
+             FROM symbols
+             ORDER BY file_id, start_line",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let file_id: i64 = r.get(1)?;
+            let Some(&file_path) = path_by_fid.get(&file_id) else {
+                continue;
+            };
+            visit(SymbolLiteRow {
+                id: r.get(0)?,
+                file_id,
+                file_path,
+                name: r.get_ref(2)?.as_str()?,
+                qualified_name: r.get_ref(3)?.as_str()?,
+                kind: SymbolKind::from_str(r.get_ref(4)?.as_str()?),
+                start_line: r.get::<_, i64>(5)? as usize,
+                end_line: r.get::<_, i64>(6)? as usize,
+                signature: r.get_ref(7)?.as_str()?,
+                exported: r.get::<_, i64>(8)? != 0,
+                is_test: r.get::<_, i64>(9)? != 0,
+            });
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn file_count(&self) -> Result<usize> {
@@ -3904,6 +4005,44 @@ impl GraphStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_edge)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Streams the rows of `symbols_for_file_ids` (same query, so each file's rows come in the
+    /// same order) without materializing them; `doc` is not read.
+    pub fn for_each_symbol_for_file_ids(
+        &self,
+        file_ids: &[i64],
+        mut visit: impl FnMut(SymbolLiteRow<'_>),
+    ) -> Result<()> {
+        for chunk in file_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.file_id IN ({})
+                 ORDER BY f.path, s.start_line",
+                placeholders
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                visit(SymbolLiteRow {
+                    id: r.get(0)?,
+                    file_id: r.get(1)?,
+                    file_path: r.get_ref(2)?.as_str()?,
+                    name: r.get_ref(3)?.as_str()?,
+                    qualified_name: r.get_ref(4)?.as_str()?,
+                    kind: SymbolKind::from_str(r.get_ref(5)?.as_str()?),
+                    start_line: r.get::<_, i64>(6)? as usize,
+                    end_line: r.get::<_, i64>(7)? as usize,
+                    signature: r.get_ref(8)?.as_str()?,
+                    exported: r.get::<_, i64>(10)? != 0,
+                    is_test: r.get::<_, i64>(11)? != 0,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Fast file-scoped symbol loader for `slice`, `slice --outline`, and `map` (avoids loading all 46K+ symbols!).
@@ -4411,8 +4550,22 @@ impl GraphStore {
         &self,
         callee_names: &[&str],
     ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
+        let mut out = Vec::new();
+        self.visit_raw_calls_for_callees(callee_names, |fid, caller, recv, callee, line| {
+            out.push((fid, caller.to_string(), recv.map(str::to_string), callee.to_string(), line));
+        })?;
+        Ok(out)
+    }
+
+    /// `raw_calls_for_callees` without materializing: lends each `(file_id, caller, receiver,
+    /// callee, line)` borrowed from the decoded blob, in ascending `file_id` order.
+    pub fn visit_raw_calls_for_callees(
+        &self,
+        callee_names: &[&str],
+        mut visit: impl FnMut(i64, &str, Option<&str>, &str, usize),
+    ) -> Result<()> {
         if callee_names.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let mut by_file: crate::model::FastMap<i64, Vec<&str>> = crate::model::FastMap::default();
         for chunk in callee_names.chunks(400) {
@@ -4435,7 +4588,6 @@ impl GraphStore {
         let mut fids: Vec<i64> = by_file.keys().copied().collect();
         fids.sort_unstable();
 
-        let mut out = Vec::new();
         let mut blob_stmt = self
             .conn
             .prepare_cached("SELECT blob FROM file_calls WHERE file_id = ?1")?;
@@ -4450,11 +4602,13 @@ impl GraphStore {
             if let Some(r) = rows.next()? {
                 let blob = r.get_ref(0)?.as_blob()?;
                 if !blob.is_empty() {
-                    crate::callblob::decode_matching_callees(&unpack_blob(blob)?, fid, &wanted, &mut out)?;
+                    crate::callblob::visit_matching_callees(&unpack_blob(blob)?, &wanted, |c, r, n, l| {
+                        visit(fid, c, r, n, l)
+                    })?;
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Indexed `file_calls` lookup by `file_id` (PRIMARY KEY) in input order.
@@ -4723,11 +4877,21 @@ impl GraphStore {
 
     /// Load all precomputed per-source-file cross-file edge aggregates (Q2).
     pub(crate) fn load_file_edge_agg(&self) -> Result<Vec<readagg::FileAggEntry>> {
+        // Size the result exactly from each blob's entry count (a varint after the version
+        // byte): growing by doubling peaks near 2x the 32-byte entries plus a realloc copy.
+        let mut total = 0usize;
+        {
+            let mut stmt = self.conn.prepare("SELECT substr(blob, 1, 11) FROM file_edge_agg")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                total += readagg::agg_blob_len(r.get_ref(0)?.as_blob()?).unwrap_or(0);
+            }
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT src_file_id, blob FROM file_edge_agg ORDER BY src_file_id")?;
         let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(total);
         while let Some(r) = rows.next()? {
             let src_fid: i64 = r.get(0)?;
             let blob = r.get_ref(1)?.as_blob()?;
@@ -7455,7 +7619,7 @@ impl GraphStore {
     pub(crate) fn file_symbol_summary_for_arch(
         &self,
         skip_headings: bool,
-        max_exported_per_file: usize,
+        names: ExportedNames,
     ) -> Result<crate::model::FastMap<i64, (usize, Vec<String>)>> {
         let mut stmt = self
             .conn
@@ -7473,8 +7637,21 @@ impl GraphStore {
                 if skip_headings && r.get_ref(2)?.as_str()? == "heading" {
                     continue;
                 }
-                if max_exported_per_file == 0 || entry.1.len() < max_exported_per_file {
-                    entry.1.push(r.get(1)?);
+                match names {
+                    ExportedNames::FirstN(n) => {
+                        if entry.1.len() < n {
+                            entry.1.push(r.get(1)?);
+                        }
+                    }
+                    ExportedNames::SmallestDistinct(n) => {
+                        let q = r.get_ref(1)?.as_str()?;
+                        if let Err(i) = entry.1.binary_search_by(|x| x.as_str().cmp(q)) {
+                            if i < n {
+                                entry.1.insert(i, q.to_string());
+                                entry.1.truncate(n);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7899,40 +8076,62 @@ impl GraphStore {
             test_only_cands.sort_by(|a, b| a.content_key().cmp(&b.content_key()));
         }
 
-        // Load `calls_raw` ONLY for candidate names (indexed via `idx_calls_callee`)
-        let mut all_cand_names: Vec<String> = unused_cands
+        // Decode `calls_raw` ONLY for candidate names that consult it (indexed via
+        // `idx_call_names_name`). The unused check needs just where a name's countable calls
+        // lie; only test-only functions and methods need each call's caller and receiver.
+        let unused_names: crate::model::FastSet<&str> =
+            unused_cands.iter().map(|s| s.name.as_str()).collect();
+        let to_fn_names: crate::model::FastSet<&str> = test_only_cands
             .iter()
-            .chain(test_only_cands.iter())
-            .map(|s| s.name.clone())
+            .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+            .map(|s| s.name.as_str())
             .collect();
-        all_cand_names.sort();
+        let mut all_cand_names: Vec<&str> = unused_names.iter().chain(to_fn_names.iter()).copied().collect();
+        all_cand_names.sort_unstable();
         all_cand_names.dedup();
-        let name_refs: Vec<&str> = all_cand_names.iter().map(|s| s.as_str()).collect();
-        let cand_raw_calls = self.raw_calls_for_callees(&name_refs)?;
+        // Per name over calls with a countable receiver: (first file, calls in several files,
+        // min line, max line). A symbol has an outside call iff one is in another file or
+        // outside its own line span, which these four values decide exactly.
+        let mut raw_span: HashMap<String, (i64, bool, usize, usize)> = HashMap::new();
         let mut raw_by_callee: HashMap<String, Vec<(i64, String, Option<String>, usize)>> =
             HashMap::new();
-        for (fid, cq, recv, cn, ln) in cand_raw_calls {
-            raw_by_callee
-                .entry(cn)
-                .or_default()
-                .push((fid, cq, recv, ln));
-        }
+        self.visit_raw_calls_for_callees(&all_cand_names, |fid, cq, recv, cn, ln| {
+            if unused_names.contains(cn)
+                && recv != Some("@type")
+                && recv != Some("@val")
+                && !recv.is_some_and(|r| r.starts_with("@val:"))
+            {
+                match raw_span.get_mut(cn) {
+                    Some(sp) => {
+                        sp.1 |= sp.0 != fid;
+                        sp.2 = sp.2.min(ln);
+                        sp.3 = sp.3.max(ln);
+                    }
+                    None => {
+                        raw_span.insert(cn.to_string(), (fid, false, ln, ln));
+                    }
+                }
+            }
+            if to_fn_names.contains(cn) {
+                let rec = (fid, cq.to_string(), recv.map(str::to_string), ln);
+                match raw_by_callee.get_mut(cn) {
+                    Some(list) => list.push(rec),
+                    None => {
+                        raw_by_callee.insert(cn.to_string(), vec![rec]);
+                    }
+                }
+            }
+        })?;
+        drop(unused_names);
+        drop(to_fn_names);
 
         // Filter `unused_cands` against raw calls
         let mut unused: Vec<crate::graph::DeadSymbolEntry> = Vec::new();
         for s in unused_cands {
-            let has_raw = raw_by_callee
+            let has_raw = raw_span
                 .get(&s.name)
-                .map(|list| {
-                    list.iter().any(|(fid, _, recv, ln)| {
-                        recv.as_deref() != Some("@type")
-                            && recv.as_deref() != Some("@val")
-                            && !recv
-                                .as_deref()
-                                .map(|r| r.starts_with("@val:"))
-                                .unwrap_or(false)
-                            && !(*fid == s.file_id && *ln >= s.start_line && *ln <= s.end_line)
-                    })
+                .map(|&(fid, multi_file, min_ln, max_ln)| {
+                    multi_file || fid != s.file_id || min_ln < s.start_line || max_ln > s.end_line
                 })
                 .unwrap_or(false);
             if !has_raw {
@@ -8295,23 +8494,32 @@ impl GraphStore {
         let mut langs = HashMap::new();
         let mut parse_errors = std::collections::BTreeMap::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT language, COUNT(*), COALESCE(SUM(has_parse_error), 0) FROM files GROUP BY language",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? as usize,
-                    r.get::<_, i64>(2)? as usize,
-                ))
-            })?;
-            for r in rows {
-                let (k, v, errs) = r?;
-                if errs > 0 {
-                    parse_errors.insert(k.clone(), errs);
+            // Stream and fold here: `GROUP BY language` has no index, so SQLite would buffer
+            // every files row in a temp-B-tree sorter (~0.4 MB on 15k files) for ~10 groups.
+            let mut stmt = self
+                .conn
+                .prepare("SELECT language, has_parse_error FROM files")?;
+            let mut rows = stmt.query([])?;
+            let mut errs_by_lang: HashMap<String, usize> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let lang = r.get_ref(0)?.as_str()?;
+                let err = r.get::<_, Option<i64>>(1)?.unwrap_or(0) as usize;
+                match langs.get_mut(lang) {
+                    Some(n) => *n += 1,
+                    None => {
+                        langs.insert(lang.to_string(), 1);
+                    }
                 }
-                langs.insert(k, v);
+                if err > 0 {
+                    match errs_by_lang.get_mut(lang) {
+                        Some(n) => *n += err,
+                        None => {
+                            errs_by_lang.insert(lang.to_string(), err);
+                        }
+                    }
+                }
             }
+            parse_errors.extend(errs_by_lang);
         }
         let mut edge_kinds: HashMap<String, usize> = HashMap::new();
         {

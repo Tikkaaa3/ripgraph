@@ -244,36 +244,47 @@ pub(crate) fn display_signature(sig: &str) -> &str {
         .unwrap_or(sig)
 }
 
-/// Build an AST-only skeleton (signatures + line numbers, zero implementation bodies) for `ripgraph map`.
-pub fn build_file_skeleton(symbols: &[&Symbol], max_symbols: usize) -> String {
-    let mut sorted: Vec<&Symbol> = symbols
-        .iter()
-        .copied()
-        .filter(|s| !crate::model::is_nested_sig(&s.signature))
-        .collect();
-    sorted.sort_by_key(|s| s.start_line);
-    let mut out = String::new();
-    for s in sorted.iter().take(max_symbols) {
-        let exp = if s.exported { "" } else { "[internal] " };
-        let clean_sig = display_signature(&s.signature);
+/// Symbols listed per file in a `ripgraph map` skeleton.
+pub const MAP_SKELETON_SYMBOLS: usize = 16;
+
+/// AST-only skeleton (signatures + line numbers, zero implementation bodies) of one file for
+/// `ripgraph map`, built from that file's symbols fed in ascending `start_line` order: the first
+/// `MAP_SKELETON_SYMBOLS` top-level ones are rendered, the rest only counted.
+#[derive(Default)]
+pub struct FileSkeleton {
+    out: String,
+    top_level: usize,
+}
+
+impl FileSkeleton {
+    pub fn push(&mut self, start_line: usize, end_line: usize, exported: bool, signature: &str) {
+        if crate::model::is_nested_sig(signature) {
+            return;
+        }
+        self.top_level += 1;
+        if self.top_level > MAP_SKELETON_SYMBOLS {
+            return;
+        }
+        let exp = if exported { "" } else { "[internal] " };
+        let clean_sig = display_signature(signature);
         let sig = if clean_sig.chars().count() > 95 {
             let cut: String = clean_sig.chars().take(92).collect();
             format!("{}...", cut)
         } else {
             clean_sig.to_string()
         };
-        out.push_str(&format!(
-            "L{}-{}: {}{}\n",
-            s.start_line, s.end_line, exp, sig
-        ));
+        self.out.push_str(&format!("L{}-{}: {}{}\n", start_line, end_line, exp, sig));
     }
-    if sorted.len() > max_symbols {
-        out.push_str(&format!(
-            "// ... (+{} more symbols)\n",
-            sorted.len() - max_symbols
-        ));
+
+    pub fn finish(mut self) -> String {
+        if self.top_level > MAP_SKELETON_SYMBOLS {
+            self.out.push_str(&format!(
+                "// ... (+{} more symbols)\n",
+                self.top_level - MAP_SKELETON_SYMBOLS
+            ));
+        }
+        self.out
     }
-    out
 }
 
 pub fn pack_query_result(
@@ -2030,7 +2041,7 @@ pub fn pack_file_outlines(
 pub fn pack_repo_map(
     repo_name: &str,
     files: &[FileRecord],
-    symbols: &[Symbol],
+    skeletons: &HashMap<i64, String>,
     file_pagerank: &HashMap<i64, f64>,
     focus_prefix: Option<&str>,
     budget_tokens: usize,
@@ -2039,11 +2050,6 @@ pub fn pack_repo_map(
     role_source: Option<&str>,
 ) -> String {
     let budget = budget_tokens.max(300);
-
-    let mut syms_by_file: HashMap<i64, Vec<&Symbol>> = HashMap::new();
-    for s in symbols {
-        syms_by_file.entry(s.file_id).or_default().push(s);
-    }
 
     let mut ranked_files: Vec<(&FileRecord, f64)> = files
         .iter()
@@ -2075,10 +2081,7 @@ pub fn pack_repo_map(
         let mut entries = Vec::new();
         let mut used = 60usize;
         for (f, pr) in &ranked_files {
-            let skel = syms_by_file
-                .get(&f.id)
-                .map(|v| build_file_skeleton(v, 16))
-                .unwrap_or_default();
+            let skel = skeletons.get(&f.id).cloned().unwrap_or_default();
             let t = estimate_tokens(&skel) + 25;
             if used + t > budget && !entries.is_empty() {
                 break;
@@ -2116,9 +2119,9 @@ pub fn pack_repo_map(
     let mut shown = 0usize;
 
     for (f, pr) in &ranked_files {
-        let skel = syms_by_file
+        let skel = skeletons
             .get(&f.id)
-            .map(|v| build_file_skeleton(v, 16))
+            .cloned()
             .unwrap_or_else(|| format!("// {} lines (no top-level symbols)\n", f.line_count));
         let role_info = file_roles.and_then(|m| m.get(&f.path));
         let block = if format == OutputFormat::Xml {

@@ -1,0 +1,8 @@
+# The pinned C, C++, Go, Java, Python, JavaScript and Kotlin grammars generate their
+# character-set tables as `static TSCharacterRange name[]` without `const`, so ~66 KB lands in
+# writable .data, which Windows charges to every ripgraph process as private commit. A const
+# typedef moves those tables to shared read-only pages without changing any grammar or parse.
+# An explicitly set CFLAGS wins over this, so add the same define to it when setting one.
+[env]
+CC_SHELL_ESCAPED_FLAGS = "1"
+CFLAGS = "\"-DTSCharacterRange=const TSCharacterRange\""

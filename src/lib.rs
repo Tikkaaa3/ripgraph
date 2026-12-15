@@ -3,6 +3,11 @@ pub mod cpp_prepass;
 pub mod git;
 pub mod graph;
 pub mod laya;
+#[cfg(feature = "memprof")]
+pub mod memprof;
+#[cfg(feature = "memprof")]
+#[global_allocator]
+static MEMPROF: memprof::Counting = memprof::Counting;
 pub mod model;
 pub mod packer;
 #[cfg(windows)]
@@ -13,6 +18,7 @@ pub mod reranker;
 pub mod resolver;
 pub mod setup;
 pub mod store;
+pub(crate) mod symindex;
 pub mod ui;
 
 use crate::graph::{apply_impact_caps, CodeGraph};
@@ -131,6 +137,12 @@ impl StageTimer {
     }
 
     pub fn mark(&mut self, name: &str, extra: &[(&str, u128)]) {
+        #[cfg(feature = "dhat-heap")]
+        if std::env::var("RG_DHAT_STOP").ok().as_deref() == Some(name) {
+            // Diagnostic: write the live heap at this stage (dhat "t-end") and stop.
+            drop(DHAT_PROFILER.lock().unwrap().take());
+            std::process::exit(0);
+        }
         if !self.enabled {
             return;
         }
@@ -138,10 +150,14 @@ impl StageTimer {
         let ms = now.duration_since(self.last).as_millis();
         let total_ms = now.duration_since(self.t0).as_millis();
         self.last = now;
+        #[cfg(feature = "memprof")]
+        let mem = memprof::stage_fields();
+        #[cfg(not(feature = "memprof"))]
+        let mem = "";
         if extra.is_empty() {
             eprintln!(
-                "[ripgraph timings] stage={} ms={} total_ms={}",
-                name, ms, total_ms
+                "[ripgraph timings] stage={} ms={} total_ms={}{}",
+                name, ms, total_ms, mem
             );
         } else {
             let mut out = format!(
@@ -152,8 +168,128 @@ impl StageTimer {
                 use std::fmt::Write;
                 let _ = write!(&mut out, " {}={}", k, v);
             }
+            out.push_str(&mem);
             eprintln!("{}", out);
         }
+    }
+}
+
+/// Diagnostic heap profiler (`--features dhat-heap`), dropped early by `RG_DHAT_STOP=<stage>`.
+#[cfg(feature = "dhat-heap")]
+pub static DHAT_PROFILER: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);
+
+/// Files at least this large count against [`LARGE_PARSE_BUDGET`].
+const LARGE_PARSE_MIN: i64 = 64 * 1024;
+/// Source bytes of large files parsed at the same time. A tree-sitter tree costs about 50 bytes
+/// per source byte (a 480 KB PHP file builds a 25 MB tree), so large files that happen to be
+/// parsed together set the parse-phase peak, and more parse threads make that likelier. 1 MiB
+/// caps it; smaller budgets serialized enough large files to slow Prometheus and Laravel by half
+/// or more.
+const LARGE_PARSE_BUDGET: i64 = 1024 * 1024;
+
+/// Parse `items` on the current Rayon pool and send each result to `tx`.
+///
+/// Large files (at least [`LARGE_PARSE_MIN`]) wait in one queue, largest first, and are parsed
+/// whenever the large files in flight leave room under [`LARGE_PARSE_BUDGET`] (one large file
+/// always fits). Workers take them before each small file, so the large files run from the start
+/// alongside the small ones and the largest parse trees never pile up. Queued only once they
+/// collided, as before, a file far over the budget reached late in path order held back every
+/// other large file into a tail where a few budget-bound parses ran with most threads idle and
+/// the writer starved (Dify: 4.7 s parse instead of 3.9 s). Any large files still queued when the
+/// small files are done are parsed last under the same budget.
+fn parse_bounded<I: Send, T: Send>(
+    items: Vec<I>,
+    size_of: impl Fn(&I) -> i64 + Sync,
+    parse: &(impl Fn(I) -> Option<T> + Sync),
+    tx: std::sync::mpsc::SyncSender<T>,
+) {
+    let budget = LARGE_PARSE_BUDGET;
+    struct Budget<I> {
+        large_bytes: i64,
+        set_aside: std::collections::VecDeque<(i64, I)>,
+    }
+    impl<I> Budget<I> {
+        fn fits(&self, size: i64, budget: i64) -> bool {
+            self.large_bytes == 0 || self.large_bytes + size <= budget
+        }
+        /// The next queued large file (the largest still waiting), if it fits now.
+        fn take_set_aside(&mut self, budget: i64) -> Option<(i64, I)> {
+            let &(size, _) = self.set_aside.front()?;
+            if !self.fits(size, budget) {
+                return None;
+            }
+            self.large_bytes += size;
+            self.set_aside.pop_front()
+        }
+    }
+    let (mut large, small): (Vec<(i64, I)>, Vec<(i64, I)>) = items
+        .into_iter()
+        .map(|item| (size_of(&item), item))
+        .partition(|&(size, _)| size >= LARGE_PARSE_MIN);
+    // Largest first: the longest parses start earliest and the shortest fill in at the end.
+    large.sort_by(|a, b| b.0.cmp(&a.0));
+    let state = std::sync::Mutex::new(Budget { large_bytes: 0, set_aside: large.into() });
+    let freed = std::sync::Condvar::new();
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+    /// Returns a large file's bytes to the budget when its parse ends, also by panic, so
+    /// waiting workers never wait for a parse that is gone.
+    struct Release<'q, I> {
+        state: &'q std::sync::Mutex<Budget<I>>,
+        freed: &'q std::sync::Condvar,
+        size: i64,
+    }
+    impl<I> Drop for Release<'_, I> {
+        fn drop(&mut self) {
+            if self.size > 0 {
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).large_bytes -= self.size;
+                self.freed.notify_all();
+            }
+        }
+    }
+    let run = |tx: &std::sync::mpsc::SyncSender<T>, size: i64, item: I| {
+        let release = Release { state: &state, freed: &freed, size };
+        let out = parse(item);
+        drop(release);
+        if let Some(out) = out {
+            let _ = tx.send(out);
+        }
+    };
+    small.into_par_iter().for_each_with(tx.clone(), |tx, (_, item)| {
+        loop {
+            // Bind first: the guard must be released before `run` returns budget.
+            let next = lock().take_set_aside(budget);
+            let Some((size, item)) = next else { break };
+            run(tx, size, item);
+        }
+        run(tx, 0, item);
+    });
+    // Large files still waiting: parse them under the same budget.
+    let tail = !lock().set_aside.is_empty();
+    if tail {
+        rayon::scope(|s| {
+            for _ in 0..rayon::current_num_threads() {
+                let tx = tx.clone();
+                let (run, lock, freed) = (&run, &lock, &freed);
+                s.spawn(move |_| loop {
+                    let next = {
+                        let mut b = lock();
+                        loop {
+                            if b.set_aside.is_empty() {
+                                break None;
+                            }
+                            if let Some(next) = b.take_set_aside(budget) {
+                                break Some(next);
+                            }
+                            b = freed.wait(b).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    match next {
+                        Some((size, item)) => run(&tx, size, item),
+                        None => return,
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -833,6 +969,11 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         let keep: HashSet<_> = repo_files.iter().map(|(_, rel, _, _)| rel.as_str()).collect();
         existing.keys().filter(|rel| !keep.contains(rel.as_str())).cloned().collect()
     };
+    // Removal needs only the walked relative paths. Everything else moves out of `repo_files`
+    // below, so the walked list is not held (and its paths not duplicated) through the parse
+    // and resolve stages.
+    let keep_paths: Option<HashSet<String>> = (!removed_paths.is_empty())
+        .then(|| repo_files.iter().map(|(_, rel, _, _)| rel.clone()).collect());
 
     // Keep SQLite writes on the owning thread. Indexed parallel collection
     // preserves walk order even when file reads finish out of order.
@@ -840,8 +981,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     if force {
         to_parse.extend(
             repo_files
-                .iter()
-                .map(|(abs, rel, _, size)| (abs.clone(), rel.clone(), *size, None)),
+                .into_iter()
+                .map(|(abs, rel, _, size)| (abs, rel, size, None)),
         );
     } else {
         enum Check {
@@ -873,11 +1014,11 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                 Err(_) => Check::Parse(None),
             }
         }).collect();
-        for ((abs, rel, _, size), check) in repo_files.iter().zip(checks) {
+        for ((abs, rel, _, size), check) in repo_files.into_iter().zip(checks) {
             match check {
                 Check::Clean => {}
-                Check::Refresh(ns, size) => store.refresh_unchanged_stat(rel, &existing[rel].0, ns, size)?,
-                Check::Parse(data) => to_parse.push((abs.clone(), rel.clone(), *size, data)),
+                Check::Refresh(ns, size) => store.refresh_unchanged_stat(&rel, &existing[&rel].0, ns, size)?,
+                Check::Parse(data) => to_parse.push((abs, rel, size, data)),
             }
         }
     }
@@ -944,11 +1085,9 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         } else {
             None
         };
-        let files_removed = if removed_paths.is_empty() {
-            0
-        } else {
-            let keep = repo_files.iter().map(|(_, rel, _, _)| rel.clone()).collect();
-            store.remove_missing_files(&keep)?
+        let files_removed = match &keep_paths {
+            Some(keep) => store.remove_missing_files(keep)?,
+            None => 0,
         };
         let (files_parsed, precomputed_cochanges) = if !batch.is_empty() {
             (store.write_changes(&batch, &mut timer)?, None)
@@ -979,17 +1118,11 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                             .num_threads(worker_threads)
                             .build()
                         {
-                            pool.install(|| {
-                                to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
-                                    let _ = tx.send(prep);
-                                });
-                            });
+                            pool.install(|| parse_bounded(to_parse, |x| x.2, &parse, tx));
                             return;
                         }
                     }
-                    to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
-                        let _ = tx.send(prep);
-                    });
+                    parse_bounded(to_parse, |x| x.2, &parse, tx);
                 });
                 let parsed_n = store.upsert_prepared_stream(is_bulk_empty, rx.iter(), &mut timer)?;
                 let cochanges = cochange_handle.join().ok();
@@ -3083,16 +3216,30 @@ pub fn run_map_with_options(
     });
     let max_needed = ((budget_tokens.max(300) / 10).max(120)).min(ranked.len());
     let top_fids: Vec<i64> = ranked.iter().take(max_needed).map(|(f, _)| f.id).collect();
-    let symbols = store.symbols_for_file_ids(&top_fids)?;
+    // Skeletons only need each file's first top-level symbols and a count, so stream them
+    // instead of loading every symbol (with docs) of every candidate file.
+    let mut skeleton_parts: HashMap<i64, packer::FileSkeleton> = HashMap::new();
+    store.for_each_symbol_for_file_ids(&top_fids, |s| {
+        skeleton_parts
+            .entry(s.file_id)
+            .or_default()
+            .push(s.start_line, s.end_line, s.exported, s.signature);
+    })?;
+    let skeletons: HashMap<i64, String> = skeleton_parts
+        .into_iter()
+        .map(|(fid, sk)| (fid, sk.finish()))
+        .collect();
 
     let (file_roles, role_source): (Option<HashMap<String, (String, f64)>>, Option<String>) =
         if semantic {
+            let top_files: Vec<&model::FileRecord> =
+                ranked.iter().take(12).map(|(f, _)| *f).collect();
+            let top_ids: Vec<i64> = top_files.iter().map(|f| f.id).collect();
+            let symbols = store.symbols_for_file_ids(&top_ids)?;
             let mut syms_by_file: HashMap<i64, Vec<&model::Symbol>> = HashMap::new();
             for s in &symbols {
                 syms_by_file.entry(s.file_id).or_default().push(s);
             }
-            let top_files: Vec<&model::FileRecord> =
-                ranked.iter().take(12).map(|(f, _)| *f).collect();
 
             let cached = store.get_file_roles().unwrap_or_default();
             let (clf_name, newly) =
@@ -3126,7 +3273,7 @@ pub fn run_map_with_options(
     let out = packer::pack_repo_map(
         &repo_display_name(repo_root),
         &files,
-        &symbols,
+        &skeletons,
         &pr,
         focus,
         budget_tokens,
@@ -3615,7 +3762,10 @@ pub fn run_arch_with_options(
             return Ok(cached);
         }
         let files = store.all_files()?;
-        let sym_info = store.file_symbol_summary_for_arch(true, 0)?;
+        let sym_info = store.file_symbol_summary_for_arch(
+            true,
+            store::ExportedNames::SmallestDistinct(graph::CLUSTER_TOP_SYMBOLS),
+        )?;
         let agg = store.load_file_edge_agg()?;
         let (mut comms, mut cross_edges, god_nodes) =
             CodeGraph::detect_louvain_communities_from_agg(&files, &sym_info, &agg, focus, None);
@@ -3796,9 +3946,9 @@ pub fn run_arch_with_options(
                 None
             }
         });
-        store.file_symbol_summary_for_arch(false, 4)?
+        store.file_symbol_summary_for_arch(false, store::ExportedNames::FirstN(4))?
     } else {
-        store.file_symbol_summary_for_arch(false, 4)?
+        store.file_symbol_summary_for_arch(false, store::ExportedNames::FirstN(4))?
     };
 
     // Aggregate modules and precompute module key once per file (Q7).
@@ -4073,7 +4223,7 @@ pub fn run_dead_with_limit(
     //  2) referenced by value (e.g. `.map(group_json)`, window procedure `Some(close_requests)`,
     //     `pub use foo::canvas_file_name`, or `#[serde(default = "...")]`)
     // checked via `files_fts` + exact whole-word non-comment occurrences outside the symbol's own lines!
-    let is_rust_trait_impl_method = |lines: &[String], start_line: usize| -> bool {
+    let is_rust_trait_impl_method = |lines: &[&str], start_line: usize| -> bool {
         if start_line <= 1 || lines.is_empty() {
             return false;
         }
@@ -4081,7 +4231,7 @@ pub fn run_dead_with_limit(
         let mut idx = (start_line - 1).min(lines.len());
         while idx > 0 {
             idx -= 1;
-            let raw = lines[idx].as_str();
+            let raw = lines[idx];
             let code = raw.split("//").next().unwrap_or(raw);
             for ch in code.chars().rev() {
                 if ch == '}' {
@@ -4276,7 +4426,7 @@ pub fn run_dead_with_limit(
     };
 
     let is_ts_external_base_method =
-        |lines: &[String], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
+        |lines: &[&str], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
             if start_line_1 == 0 || lines.is_empty() {
                 return false;
             }
@@ -4531,7 +4681,7 @@ pub fn run_dead_with_limit(
     };
 
     let is_python_external_base_method =
-        |lines: &[String], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
+        |lines: &[&str], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
             if start_line_1 == 0 || lines.is_empty() {
                 return false;
             }
@@ -4594,7 +4744,7 @@ pub fn run_dead_with_limit(
     // (handles multi-line `getattr(\n self,\n f'{schema["type"]}_schema')` and indirect
     // `name = f'{key}_schema'; getattr(self, name)`).
     let extract_py_dynamic_getattr_patterns =
-        |lines: &[String]| -> Vec<(String, String)> {
+        |lines: &[&str]| -> Vec<(String, String)> {
             let content = lines.join("\n");
             if !content.contains("getattr(") || !content.contains("self") {
                 return Vec::new();
@@ -4663,13 +4813,7 @@ pub fn run_dead_with_limit(
             pats
         };
 
-    let mut file_text_cache: std::collections::HashMap<i64, Vec<String>> =
-        std::collections::HashMap::new();
-    let mut py_getattr_cache: std::collections::HashMap<i64, Vec<(String, String)>> =
-        std::collections::HashMap::new();
-    let mut generated_file_cache: std::collections::HashMap<i64, bool> =
-        std::collections::HashMap::new();
-    let is_generated_source = |lines: &[String]| -> bool {
+    let is_generated_source = |lines: &[&str]| -> bool {
         let mut has_heap_u8 = false;
         let mut has_heap_32 = false;
         for line in lines.iter().take(80) {
@@ -4714,9 +4858,8 @@ pub fn run_dead_with_limit(
         if !needs_read {
             return entries;
         }
-        let own_lines: Vec<String> = std::fs::read_to_string(repo_root.join(&first.symbol.file_path))
-            .map(|c| c.lines().map(|l| l.to_string()).collect())
-            .unwrap_or_default();
+        let own_text = std::fs::read_to_string(repo_root.join(&first.symbol.file_path)).unwrap_or_default();
+        let own_lines: Vec<&str> = own_text.lines().collect();
         if path_prefix.is_none() && is_generated_source(&own_lines) {
             return Vec::new();
         }
@@ -4868,11 +5011,33 @@ pub fn run_dead_with_limit(
         }
     }
 
-    let need_raw_lines_for_fallback = !fallback_non_ident.is_empty();
-    let per_file_index: crate::model::FastMap<
-        i64,
-        (crate::model::FastMap<usize, Vec<usize>>, Option<Vec<String>>),
-    > = code_fids
+    // Non-identifier names cannot use the token scan, so match them with
+    // `line_contains_whole_ident` during the same single read, only in the files their
+    // candidates check, keeping line numbers instead of every file's lines.
+    let fallback_ids: crate::model::FastMap<&str, usize> = fallback_non_ident
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), wanted_ident_ids.len() + i))
+        .collect();
+    let mut fallback_needs: crate::model::FastMap<i64, Vec<(usize, &str)>> =
+        crate::model::FastMap::default();
+    if !fallback_ids.is_empty() {
+        for entry in &prefiltered_unused {
+            let s = &entry.symbol;
+            let Some((&name, &id)) = fallback_ids.get_key_value(s.name.as_str()) else {
+                continue;
+            };
+            let cands = fts_by_name.get(&s.name).map(|v| v.as_slice()).unwrap_or(&[]);
+            for &fid in std::iter::once(&s.file_id).chain(cands) {
+                fallback_needs.entry(fid).or_default().push((id, name));
+            }
+        }
+        for needs in fallback_needs.values_mut() {
+            needs.sort_unstable();
+            needs.dedup();
+        }
+    }
+    let per_file_index: crate::model::FastMap<i64, crate::model::FastMap<usize, Vec<usize>>> = code_fids
         .par_iter()
         .map(|&fid| {
             let mut idx_map: crate::model::FastMap<usize, Vec<usize>> =
@@ -4880,7 +5045,6 @@ pub fn run_dead_with_limit(
             let content_opt = files_by_id
                 .get(&fid)
                 .and_then(|frec| std::fs::read_to_string(repo_root.join(&frec.path)).ok());
-            let mut raw_lines: Option<Vec<String>> = None;
             if let Some(content) = content_opt {
                 if !wanted_ident_ids.is_empty() {
                     for (idx0, line) in content.lines().enumerate() {
@@ -4911,11 +5075,17 @@ pub fn run_dead_with_limit(
                         }
                     }
                 }
-                if need_raw_lines_for_fallback {
-                    raw_lines = Some(content.lines().map(|l| l.to_string()).collect());
+                if let Some(needs) = fallback_needs.get(&fid) {
+                    for (idx0, line) in content.lines().enumerate() {
+                        for &(id, name) in needs {
+                            if line_contains_whole_ident(line, name) {
+                                idx_map.entry(id).or_default().push(idx0 + 1);
+                            }
+                        }
+                    }
                 }
             }
-            (fid, (idx_map, raw_lines))
+            (fid, idx_map)
         })
         .collect();
 
@@ -4929,7 +5099,10 @@ pub fn run_dead_with_limit(
         .into_par_iter()
         .map(|entry| {
             let s = &entry.symbol;
-            let ident_id_opt = wanted_ident_ids.get(&s.name).copied();
+            let ident_id_opt = wanted_ident_ids
+                .get(&s.name)
+                .or_else(|| fallback_ids.get(s.name.as_str()))
+                .copied();
             let cand_fids = fts_by_name
                 .get(&s.name)
                 .map(|v| v.as_slice())
@@ -4952,7 +5125,7 @@ pub fn run_dead_with_limit(
                 if !frec.language.is_code() {
                     continue;
                 }
-                let Some((idx_map, raw_lines)) = per_file_index.get(&fid) else {
+                let Some(idx_map) = per_file_index.get(&fid) else {
                     continue;
                 };
                 let found_here = if let Some(ident_id) = ident_id_opt {
@@ -4964,12 +5137,6 @@ pub fn run_dead_with_limit(
                                 .iter()
                                 .any(|&ln| ln < s.start_line || ln > s.end_line)
                         }
-                    })
-                } else if let Some(lines) = raw_lines.as_ref() {
-                    lines.iter().enumerate().any(|(idx0, line)| {
-                        let ln = idx0 + 1;
-                        !(fid == s.file_id && ln >= s.start_line && ln <= s.end_line)
-                            && line_contains_whole_ident(line, &s.name)
                     })
                 } else {
                     false
@@ -5025,62 +5192,72 @@ pub fn run_dead_with_limit(
     rep.unused = verified_unused;
     // Also filter Rust trait impl methods and Python external-base interface overrides
     // (e.g. `NullFile(IO[str])`, `FileProxy(io.TextIOBase)`, `WindowsCoordinates(ctypes.Structure)`)
-    // out of `test_only`, matching `unused`!
-    rep.test_only.retain(|entry| {
-        let s = &entry.symbol;
-        if path_prefix.is_none() {
-            let is_gen = *generated_file_cache.entry(s.file_id).or_insert_with(|| {
-                let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                    std::fs::read_to_string(repo_root.join(&s.file_path))
-                        .map(|c| c.lines().map(|l| l.to_string()).collect())
-                        .unwrap_or_default()
-                });
-                is_generated_source(own_lines)
+    // out of `test_only`, matching `unused`! Like `check_unused_file`, read each file ONCE and
+    // drop its text, instead of caching every file's lines for the rest of the command.
+    let check_test_only_file = |entries: Vec<(usize, crate::graph::DeadSymbolEntry)>| -> Vec<(usize, crate::graph::DeadSymbolEntry)> {
+        let Some((_, first)) = entries.first() else {
+            return Vec::new();
+        };
+        let needs_read = path_prefix.is_none()
+            || entries.iter().any(|(_, e)| {
+                e.symbol.kind == crate::model::SymbolKind::Method
+                    && (e.symbol.file_path.ends_with(".rs")
+                        || e.symbol.file_path.ends_with(".py")
+                        || is_ts_js_path(&e.symbol.file_path))
             });
-            if is_gen {
-                return false;
-            }
+        if !needs_read {
+            return entries;
         }
-        if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_rust_trait_impl_method(own_lines, s.start_line) {
-                return false;
-            }
-        } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_python_external_base_method(own_lines, s.start_line, &s.name, true) {
-                return false;
-            }
-            let dyn_pats = py_getattr_cache
-                .entry(s.file_id)
-                .or_insert_with(|| extract_py_dynamic_getattr_patterns(own_lines));
-            if dyn_pats.iter().any(|(pref, suff)| {
-                (pref.is_empty() || s.name.starts_with(pref.as_str()))
-                    && (suff.is_empty() || s.name.ends_with(suff.as_str()))
-                    && s.name.len() > pref.len() + suff.len()
-            }) {
-                return false;
-            }
-        } else if s.kind == crate::model::SymbolKind::Method && is_ts_js_path(&s.file_path) {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_ts_external_base_method(own_lines, s.start_line, &s.name, true) {
-                return false;
-            }
+        let own_text = std::fs::read_to_string(repo_root.join(&first.symbol.file_path)).unwrap_or_default();
+        let own_lines: Vec<&str> = own_text.lines().collect();
+        if path_prefix.is_none() && is_generated_source(&own_lines) {
+            return Vec::new();
         }
-        true
-    });
+        let mut dyn_pats: Option<Vec<(String, String)>> = None;
+        let mut kept = Vec::with_capacity(entries.len());
+        for (orig_idx, entry) in entries {
+            let s = &entry.symbol;
+            if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
+                if is_rust_trait_impl_method(&own_lines, s.start_line) {
+                    continue;
+                }
+            } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
+                if is_python_external_base_method(&own_lines, s.start_line, &s.name, true) {
+                    continue;
+                }
+                let pats = dyn_pats.get_or_insert_with(|| extract_py_dynamic_getattr_patterns(&own_lines));
+                if pats.iter().any(|(pref, suff)| {
+                    (pref.is_empty() || s.name.starts_with(pref.as_str()))
+                        && (suff.is_empty() || s.name.ends_with(suff.as_str()))
+                        && s.name.len() > pref.len() + suff.len()
+                }) {
+                    continue;
+                }
+            } else if s.kind == crate::model::SymbolKind::Method && is_ts_js_path(&s.file_path) {
+                if is_ts_external_base_method(&own_lines, s.start_line, &s.name, true) {
+                    continue;
+                }
+            }
+            kept.push((orig_idx, entry));
+        }
+        kept
+    };
+    let mut test_only_by_file: crate::model::FastMap<i64, Vec<(usize, crate::graph::DeadSymbolEntry)>> =
+        crate::model::FastMap::default();
+    for (idx, entry) in std::mem::take(&mut rep.test_only).into_iter().enumerate() {
+        test_only_by_file
+            .entry(entry.symbol.file_id)
+            .or_default()
+            .push((idx, entry));
+    }
+    let mut kept_test_only: Vec<(usize, crate::graph::DeadSymbolEntry)> = test_only_by_file
+        .into_values()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .flat_map(check_test_only_file)
+        .collect();
+    kept_test_only.sort_unstable_by_key(|(idx, _)| *idx);
+    rep.test_only = kept_test_only.into_iter().map(|(_, e)| e).collect();
 
     if format == OutputFormat::Json {
         let out = serde_json::to_string_pretty(&rep)?;
@@ -5439,7 +5616,10 @@ pub fn run_report(
     lang_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
     let entrypoints = store.entrypoints_for_report()?;
-    let sym_info = store.file_symbol_summary_for_arch(true, 0)?;
+    let sym_info = store.file_symbol_summary_for_arch(
+        true,
+        store::ExportedNames::SmallestDistinct(graph::CLUSTER_TOP_SYMBOLS),
+    )?;
     let (clusters, cross_edges, god_nodes) =
         CodeGraph::detect_louvain_communities_from_agg(&files, &sym_info, &agg, None, None);
     let file_cycles = CodeGraph::find_cycles_from_agg(&files, &agg, false, false);

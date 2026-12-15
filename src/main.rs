@@ -944,8 +944,26 @@ fn is_broken_pipe_err(err: &anyhow::Error) -> bool {
 
 mod runtime;
 
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static DHAT: dhat::Alloc = dhat::Alloc;
+
 fn main() -> Result<()> {
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ckpt("main_entry");
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::install_ts_allocator();
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::start_sampler();
+    #[cfg(feature = "dhat-heap")]
+    { *ripgraph::DHAT_PROFILER.lock().unwrap() = Some(dhat::Profiler::builder().trim_backtraces(Some(18)).build()); }
     runtime::init();
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ckpt("after_runtime_init");
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::TRACE_ON.store(std::env::var_os("RG_PTRACE").is_some(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ALL_OPS.store(std::env::var_os("RG_ALLOPS").is_some(), std::sync::atomic::Ordering::Relaxed);
     // A closed downstream pipe is a normal way for a CLI's output to end: exit 0 silently
     // instead of printing a panic backtrace with status 101.
     let default_hook = std::panic::take_hook();
@@ -960,8 +978,33 @@ fn main() -> Result<()> {
     let handle = std::thread::Builder::new()
         .name("ripgraph-main".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(run_cli)?;
-    match handle.join() {
+        .spawn(|| {
+            #[cfg(feature = "memprof")]
+            ripgraph::memprof::ckpt("thread_start");
+            let r = run_cli();
+            #[cfg(feature = "memprof")]
+            ripgraph::memprof::ckpt("run_cli_end");
+            #[cfg(feature = "memprof")]
+            eprintln!("[memprof] stack_committed_kb={}", ripgraph::memprof::stack_committed() / 1024);
+            r
+        })?;
+    let joined = handle.join();
+    #[cfg(feature = "dhat-heap")]
+    drop(ripgraph::DHAT_PROFILER.lock().unwrap().take());
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ckpt("after_join");
+    #[cfg(feature = "memprof")]
+    eprintln!("[memprof] exit{}", ripgraph::memprof::stage_fields());
+    #[cfg(feature = "memprof")]
+    {
+        ripgraph::memprof::TRACE_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        ripgraph::memprof::dump_trace();
+    }
+    #[cfg(feature = "memprof")]
+    if std::env::var_os("RG_PAUSE_EXIT").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(6));
+    }
+    match joined {
         Ok(Err(e)) if is_broken_pipe_err(&e) => std::process::exit(0),
         Ok(res) => res,
         Err(payload) => {
@@ -975,6 +1018,8 @@ fn main() -> Result<()> {
 
 fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ckpt("after_parse");
     if cli.global {
         std::env::set_var("RIPGRAPH_STORAGE", "global");
     }

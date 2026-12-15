@@ -134,6 +134,9 @@ pub struct FindResultItem {
     pub test_callers: usize,
 }
 
+/// Names a Louvain cluster lists as `top_symbols`.
+pub(crate) const CLUSTER_TOP_SYMBOLS: usize = 6;
+
 pub struct CodeGraph {
     pub files: IdMap<FileRecord>,
     pub symbols: IdMap<Symbol>,
@@ -5209,17 +5212,31 @@ impl CodeGraph {
             selected.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
 
         // Collect undirected weighted pairs, then compact into dense sorted neighbor vectors.
-        let mut raw_adj: Vec<Vec<(usize, FixedSum)>> = vec![Vec::new(); n];
+        // Count each node's pushes first so every list is allocated once at its exact size
+        // (32-byte entries; doubling would leave up to half of them unused).
+        let louvain_pair = |e: &crate::store::readagg::FileAggEntry| -> Option<(usize, usize)> {
+            if e.src_file_id == e.dst_file_id
+                || e.count == 0
+                || matches!(e.kind, EdgeKind::TestOf | EdgeKind::DocMentions)
+            {
+                return None;
+            }
+            Some((*fid_to_idx.get(&e.src_file_id)?, *fid_to_idx.get(&e.dst_file_id)?))
+        };
+        let mut push_counts = vec![0usize; n];
+        for e in agg {
+            if let Some((u, v)) = louvain_pair(e) {
+                push_counts[u] += 1;
+                push_counts[v] += 1;
+            }
+        }
+        let mut raw_adj: Vec<Vec<(usize, FixedSum)>> =
+            push_counts.iter().map(|&c| Vec::with_capacity(c)).collect();
+        drop(push_counts);
         let mut in_deg = vec![0usize; n];
         let mut out_deg = vec![0usize; n];
         for e in agg {
-            if e.src_file_id == e.dst_file_id || e.count == 0 {
-                continue;
-            }
-            let (Some(&u), Some(&v)) = (
-                fid_to_idx.get(&e.src_file_id),
-                fid_to_idx.get(&e.dst_file_id),
-            ) else {
+            let Some((u, v)) = louvain_pair(e) else {
                 continue;
             };
             let ew = f64::from_bits(e.weight_bits);
@@ -5254,6 +5271,7 @@ impl CodeGraph {
                     }
                 }
                 nbrs.truncate(write + 1);
+                nbrs.shrink_to_fit();
             }
         }
 
@@ -5350,7 +5368,7 @@ impl CodeGraph {
             });
             let mut top_symbols: Vec<String> = Vec::new();
             for (_, sn) in sym_cands {
-                if top_symbols.len() >= 6 {
+                if top_symbols.len() >= CLUSTER_TOP_SYMBOLS {
                     break;
                 }
                 if !top_symbols.iter().any(|s| s == sn) {
@@ -5506,6 +5524,7 @@ impl CodeGraph {
                     }
                 }
                 nbrs.truncate(write + 1);
+                nbrs.shrink_to_fit();
             }
         }
 
@@ -5614,7 +5633,7 @@ impl CodeGraph {
             });
             let mut top_symbols = Vec::new();
             for (_, sn) in sym_cands {
-                if top_symbols.len() >= 6 {
+                if top_symbols.len() >= CLUSTER_TOP_SYMBOLS {
                     break;
                 }
                 if !top_symbols.contains(&sn) {
