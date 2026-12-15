@@ -261,6 +261,21 @@ impl SymbolKind {
         )
     }
 
+    #[inline]
+    pub fn is_callable_or_type(&self) -> bool {
+        matches!(
+            self,
+            SymbolKind::Function
+                | SymbolKind::Method
+                | SymbolKind::Class
+                | SymbolKind::Struct
+                | SymbolKind::Interface
+                | SymbolKind::Trait
+                | SymbolKind::Enum
+                | SymbolKind::TypeAlias
+        )
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             SymbolKind::Function => "function",
@@ -708,6 +723,10 @@ pub struct CallerFunctionGroup {
     /// At least one of these call sites links to the target by name only (see `ImpactCaller::name_only`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_only: bool,
+    /// Lines where this caller (a class) extends or implements the target: a subclass, not a
+    /// call site, so it is listed apart from `call_lines`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherit_lines: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

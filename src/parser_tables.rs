@@ -268,7 +268,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         (Language::Java, "import_declaration") => true,
         (Language::C | Language::Cpp, "preproc_include") => true,
         (Language::Ruby, "call") => true,
-        (Language::Php, "namespace_use_declaration") => true,
+        (Language::Php, "namespace_use_declaration" | "namespace_definition") => true,
         (Language::Kotlin, "package_header" | "import") => true,
         (Language::Swift, "import_declaration") => true,
         _ => false,

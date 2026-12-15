@@ -770,22 +770,40 @@ pub fn pack_impact_result(
     //     Always list ALL production files first; on large hubs (>6 test files), compact `[test]`
     //     files into 1-line summaries (capped at 8 files unless `include_tests` is true) and cap
     //     section budget so `<hop1_callers>` production snippets always fit on Turn 1!
-    if show_callers && !report.all_hop1_files.is_empty() {
-        let total_sites: usize = report
-            .all_hop1_files
+    // Call sites and subclasses answer different questions, so a class that only extends or
+    // implements the target is listed once, compactly, in `<subclasses>` (1c-sub), not here.
+    let call_files: Vec<crate::model::CallerFileSummary> = report
+        .all_hop1_files
+        .iter()
+        .filter_map(|f| {
+            let groups: Vec<crate::model::CallerFunctionGroup> = f
+                .groups
+                .iter()
+                .filter(|g| !g.call_lines.is_empty())
+                .cloned()
+                .collect();
+            (!groups.is_empty()).then(|| crate::model::CallerFileSummary {
+                file_path: f.file_path.clone(),
+                is_test: f.is_test,
+                groups,
+            })
+        })
+        .collect();
+    if show_callers && !call_files.is_empty() {
+        let total_sites: usize = call_files
             .iter()
             .flat_map(|f| f.groups.iter())
             .map(|g| g.call_lines.len())
             .sum();
-        let prod_file_count = report.all_hop1_files.iter().filter(|f| !f.is_test).count();
-        let test_file_count = report.all_hop1_files.len().saturating_sub(prod_file_count);
+        let prod_file_count = call_files.iter().filter(|f| !f.is_test).count();
+        let test_file_count = call_files.len().saturating_sub(prod_file_count);
         let compact_tests = !include_tests && prod_file_count > 0 && test_file_count > 6;
         let max_compact_test_files = 8usize;
 
         let mut sec = if format == OutputFormat::Xml {
             format!(
                 "<all_caller_files total_files=\"{}\" prod_files=\"{}\" test_files=\"{}\" total_sites=\"{}\" coverage=\"{}\">\n",
-                report.all_hop1_files.len(),
+                call_files.len(),
                 prod_file_count,
                 test_file_count,
                 total_sites,
@@ -794,7 +812,7 @@ pub fn pack_impact_result(
         } else {
             format!(
                 "### All Resolved Direct Caller Files ({} files: {} prod, {} test, {} call sites · coverage: {})\n",
-                report.all_hop1_files.len(),
+                call_files.len(),
                 prod_file_count,
                 test_file_count,
                 total_sites,
@@ -815,7 +833,7 @@ pub fn pack_impact_result(
         let max_import_only_files = 28usize;
         let mut import_only_shown = 0usize;
 
-        for f in &report.all_hop1_files {
+        for f in &call_files {
             let tag = if f.is_test { " [test]" } else { "" };
             let is_import_only = f.groups.len() == 1 && f.groups[0].caller_qname == "<import>";
             let sec_cap = if !f.is_test { prod_sec_cap } else { total_sec_cap };
@@ -944,6 +962,87 @@ pub fn pack_impact_result(
             body.push_str(&sec);
         }
     }
+
+    // 1c-sub. `<subclasses>`: every class that extends or implements the target, one line each
+    //         (production first). Capped so the call-site snippets below still fit.
+    let subclasses: Vec<(&str, bool, &crate::model::CallerFunctionGroup)> = report
+        .all_hop1_files
+        .iter()
+        .flat_map(|f| {
+            f.groups
+                .iter()
+                .filter(|g| !g.inherit_lines.is_empty())
+                .map(move |g| (f.file_path.as_str(), f.is_test, g))
+        })
+        .collect();
+    if show_callers && !subclasses.is_empty() {
+        let prod_count = subclasses.iter().filter(|s| !s.1).count();
+        let test_count = subclasses.len() - prod_count;
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<subclasses total=\"{}\" prod=\"{}\" test=\"{}\">\n",
+                subclasses.len(),
+                prod_count,
+                test_count
+            )
+        } else {
+            format!(
+                "### Subclasses ({}: {} prod, {} test)\n",
+                subclasses.len(),
+                prod_count,
+                test_count
+            )
+        };
+        let sec_cap = (hard_limit.saturating_sub(used)) * 30 / 100;
+        let mut listed = 0usize;
+        // `all_hop1_files` lists production files first.
+        for (path, is_test, g) in &subclasses {
+            let line = g.inherit_lines[0];
+            let row = if format == OutputFormat::Xml {
+                format!(
+                    "  {}:L{} {}{}\n",
+                    path,
+                    line,
+                    g.caller_qname,
+                    if *is_test { " [test]" } else { "" }
+                )
+            } else {
+                format!(
+                    "- `{}:L{}` {}{}\n",
+                    path,
+                    line,
+                    g.caller_qname,
+                    if *is_test { " [test]" } else { "" }
+                )
+            };
+            if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > sec_cap
+                || used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit
+            {
+                break;
+            }
+            sec.push_str(&row);
+            listed += 1;
+        }
+        if listed < subclasses.len() {
+            sec.push_str(&format!("  ... (+{} more subclasses)\n", subclasses.len() - listed));
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</subclasses>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+    // Production subclasses counted in `prod_hop1_count`; the call-site snippets exclude them.
+    let prod_subclass_sites: usize = subclasses
+        .iter()
+        .filter(|s| !s.1)
+        .map(|s| s.2.inherit_lines.len())
+        .sum();
 
     // 1c-bis. Laya Semantic Risk Triage (`--task` + Laya online): concise [HIGH]/[MEDIUM]/[SAFE]
     //         breakdown of Hop-1 production callers right after <all_caller_files>.
@@ -1105,6 +1204,10 @@ pub fn pack_impact_result(
         let mut snippets_per_file: HashMap<&str, Vec<usize>> = HashMap::new();
 
         for c in &report.hop1_callers {
+            if c.edge_kind == EdgeKind::Inherits {
+                // Listed in `<subclasses>`.
+                continue;
+            }
             let is_test = c.symbol.as_ref().map(|s| s.is_test).unwrap_or(false)
                 || test_paths.contains(c.file_path.as_str());
             if has_prod && is_test && test_snippets_shown >= 2 {
@@ -1177,18 +1280,19 @@ pub fn pack_impact_result(
             }
         }
         if emitted_total > 0 {
-            let omitted_prod = report.prod_hop1_count.saturating_sub(emitted_prod);
+            let prod_call_sites = report.prod_hop1_count.saturating_sub(prod_subclass_sites);
+            let omitted_prod = prod_call_sites.saturating_sub(emitted_prod);
             let mut sec = if format == OutputFormat::Xml {
                 format!(
                     "<hop1_callers prod_total=\"{}\" snippets_shown=\"{}\" omitted_prod_snippets=\"{}\" note=\"all call sites already listed in all_caller_files\">\n",
-                    report.prod_hop1_count,
+                    prod_call_sites,
                     emitted_total,
                     omitted_prod
                 )
             } else {
                 format!(
                     "### Hop 1 Call-Site Snippets (prod: {}, shown: {}, omitted: {} — all sites listed above)\n",
-                    report.prod_hop1_count,
+                    prod_call_sites,
                     emitted_total,
                     omitted_prod
                 )

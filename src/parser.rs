@@ -2277,6 +2277,22 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
             }
         }
+        // The file's namespace, as a pseudo-import the resolver reads to find the file a
+        // `use A\B\C` names, wherever its folder is (`Illuminate\Support\Collection` lives in
+        // `Collections/`). Never resolved as an import, so it adds no edge.
+        (Language::Php, "namespace_definition") => {
+            if let Some(n) = node.child_by_field_id(ctx.ids.f_name) {
+                let ns = ctx.text(n).trim().trim_start_matches('\\').replace('\\', "/");
+                if !ns.is_empty() {
+                    ctx.imports.push(ParsedImport {
+                        raw_module: format!("__php_ns__:{}", ns),
+                        imported_name: None,
+                        alias: None,
+                        line: node.start_position().row + 1,
+                    });
+                }
+            }
+        }
         (Language::Php, "namespace_use_declaration") => {
             let txt = ctx
                 .text(node)
@@ -3412,8 +3428,16 @@ fn extract_symbol<'a, 't>(
                     }
                     // Q5.3 (JS only): emit top-level non-require variables as non-callable `SymbolKind::Variable`
                     // so JS outline includes top-level `const`/`let`/`var` without polluting call/type/barrel resolution.
+                    // Top level means the declaration sits in the program itself (or an `export`):
+                    // an empty scope stack also holds inside anonymous callbacks
+                    // (`x.forEach(function () { var byte = 0; })`), whose locals are not module members.
+                    let at_program_level = node
+                        .parent()
+                        .and_then(|decl| decl.parent())
+                        .is_some_and(|p| matches!(ctx.kind_of(p), "program" | "export_statement"));
                     if ctx.language == Language::JavaScript
                         && ctx.scope_stack.is_empty()
+                        && at_program_level
                         && !is_js_require_expr(val, ctx)
                     {
                         return Some((
@@ -10400,11 +10424,28 @@ fn extract_call<'a, 't>(
                     if matches!(ctx.kind_of(n), "member_call_expression" | "nullsafe_member_call_expression")
                         && n.child_by_field_id(ctx.ids.f_object).is_some_and(|o| ctx.text(o) == "$this")
                     {
+                        // `$this->compiler()->m()`: mark the receiver as a call result (`compiler()`)
+                        // so the resolver types it from the method's return type, never from a
+                        // same-named property. The resolver strips the marker before anything else.
                         if let Some(method) = n.child_by_field_id(ctx.ids.f_name) {
-                            return ctx.text(method).to_string();
+                            return format!("{}()", ctx.text(method).trim());
                         }
                     }
-                    clean_php_receiver(ctx.text(n))
+                    // `(new Route(...))->bind()`: an instance call on a new object, marked
+                    // `new Route` so it is not taken for a static `Route::bind()`.
+                    let inner = if ctx.kind_of(n) == "parenthesized_expression" {
+                        n.named_child(0).unwrap_or(n)
+                    } else {
+                        n
+                    };
+                    let clean = clean_php_receiver(ctx.text(n));
+                    if ctx.kind_of(inner) == "object_creation_expression"
+                        && kind != "scoped_call_expression"
+                        && is_ident(&clean)
+                    {
+                        return format!("new {clean}");
+                    }
+                    clean
                 })
                 .filter(|s| !s.is_empty());
             if let Some(callee) = name {
@@ -11303,19 +11344,21 @@ fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
             if let Some(ctor) = node.child_by_field_id(ctx.ids.f_constructor) {
                 let raw = ctx.text(ctor).trim();
                 let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
-                if ctx.language == Language::JavaScript {
-                    // Q5.2 (JS only): `new Foo()` resolves to ES5 constructor functions AND ES6 classes
-                    // via `@new` without affecting TS/TSX `@type` output.
-                    if is_ident(leaf) {
-                        ctx.calls.push(ParsedCall {
-                            caller_qualified_name: ctx.current_caller(),
-                            receiver: Some("@new".to_string()),
-                            callee_name: leaf.to_string(),
-                            line,
-                            arg_count: None,
-                        });
-                    }
-                } else {
+                if matches!(
+                    ctx.language,
+                    Language::JavaScript | Language::TypeScript | Language::Tsx
+                ) && is_ident(leaf)
+                {
+                    // `new Foo()` is a constructor call (a `calls` edge to the class, or to an ES5
+                    // constructor function in JS), the same in JS, TS and TSX.
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@new".to_string()),
+                        callee_name: leaf.to_string(),
+                        line,
+                        arg_count: None,
+                    });
+                } else if ctx.language != Language::JavaScript {
                     emit_rust_type_ref(leaf, line, ctx);
                 }
             }

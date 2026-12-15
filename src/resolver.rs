@@ -1961,6 +1961,7 @@ fn resolve_module_to_file(
     rust_crates: &HashMap<String, String>,
     py_roots: &[String],
     all_path_segments: &HashSet<&str>,
+    php_classes: &HashMap<String, Option<i64>>,
 ) -> Option<i64> {
     let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
     if raw.is_empty() {
@@ -2440,11 +2441,26 @@ fn resolve_module_to_file(
             None
         }
         Language::Php => {
+            if raw.starts_with("__php_ns__:") {
+                return None;
+            }
             let norm = raw.trim().trim_start_matches('\\').replace('\\', "/");
             if norm.is_empty() {
                 return None;
             }
-            if let Some(id) = try_match_file(&norm, path_to_id) {
+            // `use A\B\C`: the file `C.php` that declares `namespace A\B`, if exactly one does.
+            if let Some(Some(id)) = php_classes.get(norm.as_str()) {
+                if *id != src_file.id {
+                    return Some(*id);
+                }
+            }
+            // An include path (`require 'lib/x.php'`) or a file laid out like its namespace.
+            // Only PHP paths: the other languages' extensions never name a PHP file.
+            let exact = normalize_rel_path(&norm);
+            if let Some(&id) = path_to_id.get(exact.as_str()) {
+                return Some(id);
+            }
+            if let Some(&id) = path_to_id.get(format!("{exact}.php").as_str()) {
                 return Some(id);
             }
             let tail = norm.rsplit('/').next().unwrap_or(&norm);
@@ -3351,6 +3367,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Index struct/class field types: `(owner_type, field_name) -> field_type` and `field_name -> Vec<(file_id, field_type)>`
     // Also split out synthetic C# extension method entries `@ext:<TargetType>` -> `(method_name, defining_class)`.
     let mut field_type_by_owner: HashMap<(&str, &str), &str> = HashMap::new();
+    // Owner keys are short class names: nested classes in different files can share one key.
+    let mut field_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
     let mut field_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     let mut csharp_ext_methods: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
     for (fid, owner, fname, fty) in &raw_field_types {
@@ -3364,6 +3382,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let key = (owner.as_str(), fname.as_str());
         let should_insert = match field_type_by_owner.get(&key) {
             Some(prev) => {
+                if *prev != fty.as_str() {
+                    field_owner_conflicts.insert(key);
+                }
                 let prev_is_cls = known_class_names.contains(*prev);
                 let new_is_cls = known_class_names.contains(fty.as_str());
                 !prev_is_cls || new_is_cls
@@ -3453,6 +3474,34 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // =========================================================================
     // LAYER 1: Parallel Imports & Transitive Barrel Re-Exports
     // =========================================================================
+    // PHP class name -> file: `Illuminate/Support/Collection` -> the `Collection.php` declaring
+    // `namespace Illuminate\Support` (in `Collections/`, so its path does not say so). `None`
+    // when two files claim the same name.
+    let mut php_classes: HashMap<String, Option<i64>> = HashMap::new();
+    // Owned: the import rows are freed before the call pass reads this.
+    let mut php_ns_by_file: HashMap<i64, Box<str>> = HashMap::new();
+    for (fid, module, _, _, _) in raw_imports.iter() {
+        let Some(ns) = module.strip_prefix("__php_ns__:") else {
+            continue;
+        };
+        let Some(f) = file_by_id.get(&fid).filter(|f| f.language == Language::Php) else {
+            continue;
+        };
+        php_ns_by_file.entry(fid).or_insert_with(|| ns.into());
+        let stem = Path::new(&f.path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem.is_empty() {
+            continue;
+        }
+        php_classes
+            .entry(format!("{ns}/{stem}"))
+            .and_modify(|v| {
+                if *v != Some(fid) {
+                    *v = None;
+                }
+            })
+            .or_insert(Some(fid));
+    }
+
     // Pre-pass: memoize unique `(lang_bucket, scope_key, raw_module)` and Python submodule keys in
     // parallel so Pass 1a and Layer 1 main share O(1) lookups instead of re-resolving identical imports.
     fn lang_bucket_and_scope(src_file: &FileRecord) -> (u8, &str) {
@@ -3519,6 +3568,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     rust_crates,
                     &py_roots,
                     &all_path_segments,
+                    &php_classes,
                 );
                 (k, res)
             })
@@ -3559,6 +3609,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             rust_crates,
             &py_roots,
             &all_path_segments,
+            &php_classes,
         )
     };
     let resolve_py_sub_cached =
@@ -4937,6 +4988,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Build function/method return-type lookup from pre-extracted `fn_returns`
     let mut fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     let mut fn_return_type_by_owner: HashMap<(&str, &str), &str> = HashMap::new();
+    let mut fn_return_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
     for (file_id, name, qname, rty) in &fn_returns {
         let mut rty = rty.as_str();
         if rty == "Self" {
@@ -4965,9 +5017,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         {
             let owner_short = owner.rsplit("::").next().unwrap_or(owner);
             if !owner_short.is_empty() {
-                fn_return_type_by_owner
-                    .entry((owner_short, name.as_str()))
-                    .or_insert(rty);
+                let key = (owner_short, name.as_str());
+                match fn_return_type_by_owner.get(&key) {
+                    Some(prev) if *prev != rty => {
+                        fn_return_owner_conflicts.insert(key);
+                    }
+                    Some(_) => {}
+                    None => {
+                        fn_return_type_by_owner.insert(key, rty);
+                    }
+                }
             }
         }
         let entry = fn_return_types_by_name.entry(name.as_str()).or_default();
@@ -5100,6 +5159,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // hold ~100 bytes per call for every file in flight.
             let mut edges: Vec<ResolvedEdge> = Vec::new();
             let file_imports = imported_files.get(file_id);
+            let recv_types = RecvTypes {
+                field_type_by_owner: &field_type_by_owner,
+                field_owner_conflicts: &field_owner_conflicts,
+                field_types_by_name: &field_types_by_name,
+                fn_return_type_by_owner: &fn_return_type_by_owner,
+                fn_return_owner_conflicts: &fn_return_owner_conflicts,
+                fn_return_types_by_name: &fn_return_types_by_name,
+                class_bases: &class_bases,
+                file_id: *file_id,
+                file_imports,
+                names_are_guesses: src_file.language == Language::Php,
+            };
             let extension_visible = |id: i64| {
                 id == *file_id || file_imports.is_some_and(|set| set.contains(&id))
                     || match src_file.language {
@@ -5110,6 +5181,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             };
             let file_imp_binds = import_bindings.get(file_id);
             let mod_local_binds = module_bindings.get(file_id);
+            // PHP: the file declaring class `name` in this file's namespace, unless a `use`
+            // brings in a different class under that name.
+            let php_same_namespace_file = |name: &str| -> Option<i64> {
+                if file_imp_binds.is_some_and(|b| b.contains_key(name)) {
+                    return None;
+                }
+                let ns = php_ns_by_file.get(file_id)?;
+                php_classes
+                    .get(format!("{ns}/{name}").as_str())
+                    .copied()
+                    .flatten()
+                    .filter(|fid| fid != file_id)
+            };
             let ignored_calls = if src_file.language == Language::Java {
                 &java_ignored
             } else {
@@ -5118,7 +5202,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
 
             for (caller_qname_s, receiver_s, callee_name_s, line_val, arg_count) in calls {
                 let caller_qname = &StrRef(caller_qname_s);
-                let receiver = receiver_s.map(StrRef);
+                // PHP marks `$this->x()` receivers as `x()`: a call result, typed only by `x`'s
+                // return type. Strip the marker so every other rule sees the plain name.
+                // Other languages keep their receivers as parsed (`base()` in Rust).
+                let is_php = src_file.language == Language::Php;
+                let recv_is_call =
+                    is_php && receiver_s.is_some_and(|r| r.len() > 2 && r.ends_with("()"));
+                // PHP marks `(new X(...))->m()` receivers as `new X`: an instance of `X`, not `X::m()`.
+                let recv_new_obj = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("new "));
+                let receiver = receiver_s
+                    .map(|r| match recv_new_obj {
+                        Some(ty) => ty,
+                        None if recv_is_call => &r[..r.len() - 2],
+                        None => r,
+                    })
+                    .map(StrRef);
                 let callee_name = &StrRef(callee_name_s);
                 let line = &line_val;
                 let src_sym = {
@@ -5349,8 +5447,22 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
-            // 2. Imported files (and Java same-package siblings)
-            if class_hits.is_empty() {
+            // 1c. PHP: a class of the file's own namespace needs no `use`.
+            if class_hits.is_empty() && src_file.language == Language::Php {
+                if let Some(fid) = php_same_namespace_file(callee_name.as_str()) {
+                    if let Some(list) = syms_by_file_name.get(&(fid, callee_name.as_str())) {
+                        for s in list {
+                            if is_ctor_target(s) {
+                                class_hits.push((*s, 0.92, "new_imported"));
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Imported files (and Java same-package siblings). Not PHP: a `use` names one
+            // class (bound in 1b), and another imported file's same-named class is either
+            // imported under an alias or not imported at all.
+            if class_hits.is_empty() && src_file.language != Language::Php {
                 if let Some(imps) = file_imports {
                     for dst_fid in imps {
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
@@ -5579,8 +5691,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
-            // 3. Imported file type definition (handles `use crate::foo::*;`)
-            if type_hits.is_empty() {
+            // 2b. PHP: a type of the file's own namespace needs no `use`.
+            if type_hits.is_empty() && src_file.language == Language::Php {
+                if let Some(fid) = php_same_namespace_file(callee_name.as_str()) {
+                    if let Some(list) = syms_by_file_name.get(&(fid, callee_name.as_str())) {
+                        for dst in list.iter().filter(|s| is_type_sym(s)) {
+                            type_hits.push((*dst, 0.92, "imported_type_ref"));
+                        }
+                    }
+                }
+            }
+            // 3. Imported file type definition (handles `use crate::foo::*;`). Not PHP, whose
+            // `use` names one type (bound in 1); see the `@new` rule.
+            if type_hits.is_empty() && src_file.language != Language::Php {
                 if let Some(imps) = file_imports {
                     let mut hits: Vec<&ResolverSymbol> = Vec::new();
                     for dst_fid in imps {
@@ -5733,56 +5856,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             } else {
                 let resolve_fn_ret = |fname: &str| -> Option<String> {
-                    if let Some(o) = caller_owner.as_ref() {
-                        if let Some(t) =
-                            fn_return_type_by_owner.get(&(o.as_str(), fname))
-                        {
-                            return Some(t.to_string());
-                        }
-                    }
-                    let cands = fn_return_types_by_name.get(fname)?;
-                    let mut uniq_types: HashSet<&str> = HashSet::new();
-                    let mut scoped_types: HashSet<&str> = HashSet::new();
-                    for (fid, rty) in cands {
-                        uniq_types.insert(*rty);
-                        if *fid == *file_id
-                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                        {
-                            scoped_types.insert(*rty);
-                        }
-                    }
-                    if scoped_types.len() == 1 {
-                        return scoped_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    if uniq_types.len() == 1 {
-                        return uniq_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    None
+                    recv_types.ret(caller_owner.as_deref(), fname).map(|(t, _)| t.to_string())
                 };
                 let resolve_field_ty = |fname: &str| -> Option<String> {
-                    if let Some(o) = caller_owner.as_ref() {
-                        if let Some(t) = field_type_by_owner.get(&(o.as_str(), fname)) {
-                            return Some((*t).to_string());
-                        }
-                    }
-                    let cands = field_types_by_name.get(fname)?;
-                    let mut uniq_types: HashSet<&str> = HashSet::new();
-                    let mut scoped_types: HashSet<&str> = HashSet::new();
-                    for (fid, fty) in cands {
-                        uniq_types.insert(*fty);
-                        if *fid == *file_id
-                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                        {
-                            scoped_types.insert(*fty);
-                        }
-                    }
-                    if scoped_types.len() == 1 {
-                        return scoped_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    if uniq_types.len() == 1 {
-                        return uniq_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    None
+                    recv_types.field(caller_owner.as_deref(), fname).map(|(t, _)| t.to_string())
                 };
                 let raw_local_bind = lookup_recv_bind(prop_tail);
                 if raw_local_bind
@@ -6011,56 +6088,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             } else {
                 let resolve_fn_ret = |fname: &str| -> Option<String> {
-                    if let Some(o) = caller_owner.as_ref() {
-                        if let Some(t) =
-                            fn_return_type_by_owner.get(&(o.as_str(), fname))
-                        {
-                            return Some(t.to_string());
-                        }
-                    }
-                    let cands = fn_return_types_by_name.get(fname)?;
-                    let mut uniq_types: HashSet<&str> = HashSet::new();
-                    let mut scoped_types: HashSet<&str> = HashSet::new();
-                    for (fid, rty) in cands {
-                        uniq_types.insert(*rty);
-                        if *fid == *file_id
-                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                        {
-                            scoped_types.insert(*rty);
-                        }
-                    }
-                    if scoped_types.len() == 1 {
-                        return scoped_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    if uniq_types.len() == 1 {
-                        return uniq_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    None
+                    recv_types.ret(caller_owner.as_deref(), fname).map(|(t, _)| t.to_string())
                 };
                 let resolve_field_ty = |fname: &str| -> Option<String> {
-                    if let Some(o) = caller_owner.as_ref() {
-                        if let Some(t) = field_type_by_owner.get(&(o.as_str(), fname)) {
-                            return Some((*t).to_string());
-                        }
-                    }
-                    let cands = field_types_by_name.get(fname)?;
-                    let mut uniq_types: HashSet<&str> = HashSet::new();
-                    let mut scoped_types: HashSet<&str> = HashSet::new();
-                    for (fid, fty) in cands {
-                        uniq_types.insert(*fty);
-                        if *fid == *file_id
-                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                        {
-                            scoped_types.insert(*fty);
-                        }
-                    }
-                    if scoped_types.len() == 1 {
-                        return scoped_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    if uniq_types.len() == 1 {
-                        return uniq_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    None
+                    recv_types.field(caller_owner.as_deref(), fname).map(|(t, _)| t.to_string())
                 };
                 let raw_local_bind = lookup_local_bind(set_tail);
                 let resolved_local_bind = match raw_local_bind {
@@ -6995,6 +7026,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             &rust_crates,
                             &py_roots,
                             &all_path_segments,
+                            &php_classes,
                         )
                     };
                     if let Some(dst_fid) = inline_dst_fid {
@@ -7359,60 +7391,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .or_else(|| owner_caller.rsplit_once('.'))
                     .map(|(o, _)| o.to_string());
 
-                let resolve_fn_ret = |fname: &str| -> Option<String> {
-                    if let Some(o) = caller_owner.as_ref() {
-                        if let Some(t) =
-                            fn_return_type_by_owner.get(&(o.as_str(), fname))
-                        {
-                            return Some(t.to_string());
-                        }
-                    }
-                    let cands = fn_return_types_by_name.get(fname)?;
-                    let mut uniq_types: HashSet<&str> = HashSet::new();
-                    let mut scoped_types: HashSet<&str> = HashSet::new();
-                    for (fid, rty) in cands {
-                        uniq_types.insert(*rty);
-                        if *fid == *file_id
-                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                        {
-                            scoped_types.insert(*rty);
-                        }
-                    }
-                    if scoped_types.len() == 1 {
-                        return scoped_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    if uniq_types.len() == 1 {
-                        return uniq_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    None
+                let caller_owner_ref = caller_owner.as_deref();
+                let resolve_fn_ret = |fname: &str| -> Option<(String, TySource)> {
+                    recv_types.ret(caller_owner_ref, fname).map(|(t, s)| (t.to_string(), s))
                 };
-                let resolve_field_ty = |fname: &str| -> Option<String> {
-                    if let Some(o) = caller_owner.as_ref() {
-                        if let Some(t) = field_type_by_owner.get(&(o.as_str(), fname)) {
-                            return Some((*t).to_string());
-                        }
-                    }
-                    let cands = field_types_by_name.get(fname)?;
-                    let mut uniq_types: HashSet<&str> = HashSet::new();
-                    let mut scoped_types: HashSet<&str> = HashSet::new();
-                    for (fid, fty) in cands {
-                        uniq_types.insert(*fty);
-                        if *fid == *file_id
-                            || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                        {
-                            scoped_types.insert(*fty);
-                        }
-                    }
-                    if scoped_types.len() == 1 {
-                        return scoped_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    if uniq_types.len() == 1 {
-                        return uniq_types.into_iter().next().map(|s| s.to_string());
-                    }
-                    None
+                let resolve_field_ty = |fname: &str| -> Option<(String, TySource)> {
+                    recv_types.field(caller_owner_ref, fname).map(|(t, s)| (t.to_string(), s))
                 };
 
-                let raw_local_bind = lookup_recv_bind(recv_tail);
+                // A call result (`$this->compiler()`) is never a local variable.
+                let raw_local_bind = if recv_is_call { None } else { lookup_recv_bind(recv_tail) };
                 recv_member_root = raw_local_bind
                     .as_deref()
                     .and_then(|s| s.strip_prefix("@member:"))
@@ -7438,7 +7426,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
 
-                let resolved_local_bind: Option<String> = match raw_local_bind {
+                let resolved_local_bind: Option<(String, TySource)> = match raw_local_bind {
                     Some(s)
                         if s.starts_with("@obj")
                             || s == "@local"
@@ -7449,10 +7437,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
                     Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
-                    other => other.map(str::to_string),
+                    other => other.map(|s| (s.to_string(), TySource::Hierarchy)),
                 };
 
-                let java_csharp_chain_type: Option<String> = if matches!(
+                let java_csharp_chain_type: Option<(String, TySource)> = if matches!(
                     src_file.language,
                     Language::Java
                         | Language::CSharp
@@ -7463,45 +7451,59 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 {
                     let mut segs = recv_raw.split('.');
                     let first = segs.next().unwrap_or("");
-                    let mut cur_ty: Option<String> = lookup_recv_bind(first)
+                    let mut cur_ty: Option<(String, TySource)> = lookup_recv_bind(first)
                         .and_then(|b| {
                             if b.starts_with('@') {
                                 None
                             } else {
-                                Some(b.to_string())
+                                Some((b.to_string(), TySource::Hierarchy))
                             }
                         })
                         .or_else(|| resolve_field_ty(first))
                         .or_else(|| {
                             if known_class_names.contains(first) {
-                                Some(first.to_string())
+                                Some((first.to_string(), TySource::Hierarchy))
                             } else {
                                 None
                             }
                         });
                     for seg in segs {
-                        let Some(ref ct) = cur_ty else {
+                        let Some((ref ct, src)) = cur_ty else {
                             break;
                         };
                         let ct_short = ct.rsplit("::").next().unwrap_or(ct);
                         cur_ty = field_type_by_owner
                             .get(&(ct_short, seg))
-                            .map(|s| (*s).to_string());
+                            .map(|s| ((*s).to_string(), src));
                     }
                     cur_ty
                 } else {
                     None
                 };
 
-                let inferred_type: Option<String> = if has_known_external_type || !resolved.is_empty() {
+                let inferred_type: Option<(String, TySource)> = if has_known_external_type || !resolved.is_empty() {
                     None
                 } else {
                     java_csharp_chain_type
                         .or(resolved_local_bind)
-                        .or_else(|| resolve_field_ty(recv_tail))
-                        .or_else(|| resolve_fn_ret(recv_tail))
                         .or_else(|| {
-                            if recv_tail
+                            recv_types
+                                .receiver(caller_owner_ref, recv_tail, recv_is_call)
+                                .map(|(t, s)| (t.to_string(), s))
+                        })
+                        // A generic parameter (`M multimap()`, `T value`) names no type: resolve
+                        // the call as if the receiver were untyped.
+                        .filter(|(t, _)| {
+                            let short = t.rsplit("::").next().unwrap_or(t);
+                            !(short.len() <= 2
+                                && short.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                                && !known_class_names.contains(short)
+                                && !supertypes_by_class.contains_key(short))
+                        })
+                        .or_else(|| {
+                            let named: Option<String> = if recv_is_call {
+                                None
+                            } else if recv_tail
                                 .chars()
                                 .next()
                                 .map(|c| c.is_ascii_uppercase())
@@ -7529,11 +7531,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 Some(recv_tail.to_string())
                             } else {
                                 None
-                            }
+                            };
+                            named.map(|t| (t, TySource::Hierarchy))
                         })
                 };
 
-                if let Some(type_name) = inferred_type {
+                if let Some((type_name, ty_src)) = inferred_type {
                     let php_qualified = src_file.language == Language::Php && type_name.contains('\\');
                     let ty = if php_qualified {
                         type_name.rsplit('\\').next().unwrap_or(&type_name)
@@ -7822,7 +7825,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                         // Since `clean_type` resolved to a concrete local/imported class `cls` that
                         // does NOT have `callee_name`, block Priority 2d/5 from guessing an unrelated method!
-                        if resolved.is_empty() {
+                        // A guessed type may be the wrong class, so it never blocks them.
+                        if resolved.is_empty() && ty_src != TySource::Guess {
                             has_known_external_type = true;
                         }
                     } else {
@@ -8011,6 +8015,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     // (e.g. `self._pool = httpcore.ConnectionPool(...)`, `Generator`, `Vec`, `Context`),
                     // never fall through to untyped Priority 2d or Priority 5 and match an unrelated repo method!
                     if resolved.is_empty()
+                        && ty_src != TySource::Guess
                         && clean_type
                             .chars()
                             .next()
@@ -8184,6 +8189,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         });
                         if owned_by_root {
                             imp_hits.clear();
+                        }
+                    }
+                    // PHP: `$builder->select()` with `select` in several imported files: keep the
+                    // class this file imports under the variable's name (`use ...\Query\Builder;`
+                    // rather than `use ...\Eloquent\Builder as EloquentBuilder;`).
+                    if src_file.language == Language::Php && imp_hits.len() > 1 {
+                        let mut chars = recv_tail.chars();
+                        let class_name: Option<String> = chars
+                            .next()
+                            .map(|c| c.to_ascii_uppercase().to_string() + chars.as_str());
+                        let named_fid = class_name
+                            .as_deref()
+                            .and_then(|n| file_imp_binds.and_then(|b| b.get(n)))
+                            .map(|(fid, _)| fid);
+                        if let Some(fid) = named_fid {
+                            if imp_hits.iter().any(|d| d.file_id == fid) {
+                                imp_hits.retain(|d| d.file_id == fid);
+                            }
                         }
                     }
                     if imp_hits.len() == 1 {
@@ -8790,12 +8813,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
                         {
                             for dst in list {
+                                // A bare `resolve()` never calls another class's method
+                                // (`Container::resolve`): PHP needs `$this->` or `X::` for that.
                                 if matches!(
                                     src_file.language,
                                     Language::Rust
                                         | Language::TypeScript
                                         | Language::Tsx
                                         | Language::JavaScript
+                                        | Language::Php
                                 ) && dst.kind == SymbolKind::Method
                                 {
                                     continue;
@@ -8887,99 +8913,37 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .map(|o| o.to_string());
 
             let lookup_owner_field_ty = |owner: &str, fname: &str| -> Option<String> {
-                if let Some(t) = field_type_by_owner.get(&(owner, fname)) {
-                    return Some((*t).to_string());
-                }
-                let mut visited: HashSet<String> = HashSet::new();
-                let mut q: std::collections::VecDeque<(String, usize)> =
-                    std::collections::VecDeque::new();
-                visited.insert(owner.to_string());
-                q.push_back((owner.to_string(), 0));
-                while let Some((cur, depth)) = q.pop_front() {
-                    if depth >= 6 {
-                        continue;
-                    }
-                    if let Some(bases) = supertypes_by_class.get(cur.as_str()) {
-                        for b in bases {
-                            if let Some(t) =
-                                field_type_by_owner.get(&(*b, fname)) {
-                                return Some((*t).to_string());
-                            }
-                            if visited.insert(b.to_string()) {
-                                q.push_back((b.to_string(), depth + 1));
-                            }
-                        }
-                    }
-                }
-                None
+                recv_types
+                    .in_hierarchy(
+                        &field_type_by_owner,
+                        &field_owner_conflicts,
+                        field_types_by_name.get(fname),
+                        owner,
+                        fname,
+                    )
+                    .map(str::to_string)
+            };
+            // A field typed on the caller's class, its ancestors, or once in the file and imports.
+            let scoped_field_ty = |fname: &str| -> Option<String> {
+                recv_types
+                    .field(caller_owner_short.as_deref(), fname)
+                    .filter(|(_, src)| *src != TySource::Guess)
+                    .map(|(t, _)| t.to_string())
             };
 
             let inferred_callable_ty: Option<String> = if receiver.is_none() {
                 let raw_bind = lookup_local_bind(callee_name);
                 match raw_bind {
-                    Some(ref s) if s.starts_with("@ret:") => {
-                        let fname = &s[5..];
-                        caller_owner_short
-                            .as_ref()
-                            .and_then(|o| fn_return_type_by_owner.get(&(o.as_str(), fname)).map(|t| t.to_string()))
-                            .or_else(|| {
-                                let cands = fn_return_types_by_name.get(fname)?;
-                                let uniq: HashSet<&str> = cands.iter().map(|(_, t)| *t).collect();
-                                if uniq.len() == 1 {
-                                    uniq.into_iter().next().map(|x| x.to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                    }
-                    Some(ref s) if s.starts_with("@field:") => {
-                        let fname = &s[7..];
-                        caller_owner_short
-                            .as_deref()
-                            .and_then(|o| lookup_owner_field_ty(o, fname))
-                            .or_else(|| {
-                                let cands = field_types_by_name.get(fname)?;
-                                let scoped: HashSet<&str> = cands
-                                    .iter()
-                                    .filter(|(fid, _)| {
-                                        *fid == *file_id
-                                            || file_imports
-                                                .map(|imps| imps.contains(fid))
-                                                .unwrap_or(false)
-                                    })
-                                    .map(|(_, t)| *t)
-                                    .collect();
-                                if scoped.len() == 1 {
-                                    scoped.into_iter().next().map(|x| x.to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                    }
+                    Some(ref s) if s.starts_with("@ret:") => recv_types
+                        .ret(caller_owner_short.as_deref(), &s[5..])
+                        .map(|(t, _)| t.to_string()),
+                    Some(ref s) if s.starts_with("@field:") => scoped_field_ty(&s[7..]),
                     Some(s) if s.starts_with('@') => None,
                     other => other.map(str::to_string),
                 }
             } else if let Some(recv_raw) = receiver.as_deref() {
                 if recv_raw == "self" || recv_raw == "cls" {
-                    caller_owner_short
-                        .as_deref()
-                        .and_then(|o| lookup_owner_field_ty(o, callee_name))
-                        .or_else(|| {
-                            let cands = field_types_by_name.get(callee_name.as_str())?;
-                            let scoped: HashSet<&str> = cands
-                                .iter()
-                                .filter(|(fid, _)| {
-                                    *fid == *file_id
-                                        || file_imports.map(|imps| imps.contains(fid)).unwrap_or(false)
-                                })
-                                .map(|(_, t)| *t)
-                                .collect();
-                            if scoped.len() == 1 {
-                                scoped.into_iter().next().map(|x| x.to_string())
-                            } else {
-                                None
-                            }
-                        })
+                    scoped_field_ty(callee_name.as_str())
                 } else {
                     let rtail = recv_raw.rsplit('.').next().unwrap_or(recv_raw);
                     let r_ty = lookup_local_bind(rtail).filter(|s| !s.starts_with('@'));
@@ -9125,7 +9089,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .unwrap_or(false)
             })
             .unwrap_or(false);
-        let is_explicit_type_recv = receiver
+        let is_explicit_type_recv = recv_new_obj.is_none() && receiver
             .as_deref()
             .map(|r| {
                 let tail = r
@@ -10389,6 +10353,190 @@ fn resolve_py_submodule(
 
 /// Walk class inheritance ancestors (`supertypes_by_class`) via BFS up to depth 6 to resolve
 /// inherited `self.method()`, `cls.method()`, and `super().method()` calls without sibling cross-wiring.
+/// Where a receiver type came from. Only `Guess` (a name unique in the whole repo, but not
+/// declared on the caller's class, its ancestors, its file or its imports) may be wrong, so a
+/// guessed type never vetoes the later by-name rules when it lacks the called method.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TySource {
+    Hierarchy,
+    Scoped,
+    Guess,
+}
+
+/// Field and method-return types for receivers (`$this->compiler`, `self.store()`), shared by
+/// every typed-receiver rule. Each lookup tries the caller's class, then its ancestors, then a
+/// name declared only once in the file and its imports, then a name unique in the repo.
+struct RecvTypes<'m, 'a> {
+    field_type_by_owner: &'m HashMap<(&'a str, &'a str), &'a str>,
+    /// Keys of `field_type_by_owner` whose short owner name has more than one type.
+    field_owner_conflicts: &'m HashSet<(&'a str, &'a str)>,
+    field_types_by_name: &'m HashMap<&'a str, Vec<(i64, &'a str)>>,
+    fn_return_type_by_owner: &'m HashMap<(&'a str, &'a str), &'a str>,
+    fn_return_owner_conflicts: &'m HashSet<(&'a str, &'a str)>,
+    fn_return_types_by_name: &'m HashMap<&'a str, Vec<(i64, &'a str)>>,
+    /// Supertypes per class definition, by short name: `(file, qualified name, bases)`.
+    class_bases: &'m HashMap<&'a str, Vec<(i64, &'a str, Vec<&'a str>)>>,
+    file_id: i64,
+    file_imports: Option<&'m HashSet<i64>>,
+    /// A type found by name alone is only a guess: PHP receivers drop `$`, so a local `$table`
+    /// reads like the property `$this->table`, and chained calls (`->from()->where()`) are not
+    /// marked as calls.
+    names_are_guesses: bool,
+}
+
+impl<'m, 'a> RecvTypes<'m, 'a> {
+    /// `owner.name` declared on `owner` (exact, then its short name) or its nearest ancestor.
+    /// Owner keys are short names, which classes in different files can share (`AsList` nested
+    /// in three files): the caller's class prefers the type declared in its own file, and an
+    /// ancestor whose key has several types is skipped.
+    fn in_hierarchy(
+        &self,
+        by_owner: &HashMap<(&'a str, &'a str), &'a str>,
+        conflicts: &HashSet<(&'a str, &'a str)>,
+        by_name: Option<&Vec<(i64, &'a str)>>,
+        owner: &str,
+        name: &str,
+    ) -> Option<&'a str> {
+        let in_this_file = || {
+            let mut types = by_name?.iter().filter(|(fid, _)| *fid == self.file_id).map(|(_, t)| *t);
+            let first = types.next()?;
+            types.all(|t| t == first).then_some(first)
+        };
+        if let Some(t) = by_owner.get(&(owner, name)) {
+            return Some(if conflicts.contains(&(owner, name)) {
+                in_this_file().unwrap_or(*t)
+            } else {
+                *t
+            });
+        }
+        let short = owner.rsplit("::").next().unwrap_or(owner);
+        let short = short.rsplit('.').next().unwrap_or(short);
+        // A nested class (`Multimaps::AsMap::EntrySet`) is keyed by its short name, which other
+        // files' classes share: take only a type declared in the caller's own file.
+        if short != owner && by_owner.contains_key(&(short, name)) {
+            if let Some(t) = in_this_file() {
+                return Some(t);
+            }
+        }
+        let mut seen: Vec<&str> = vec![short];
+        let mut q: std::collections::VecDeque<(&str, usize)> = std::collections::VecDeque::new();
+        q.push_back((short, 0));
+        while let Some((cur, depth)) = q.pop_front() {
+            if depth >= 6 {
+                continue;
+            }
+            let qname = (depth == 0).then_some(owner);
+            for b in self.bases(cur, qname).into_iter().flatten() {
+                if seen.contains(b) {
+                    continue;
+                }
+                if let Some(t) = by_owner.get(&(*b, name)) {
+                    if !conflicts.contains(&(*b, name)) {
+                        return Some(*t);
+                    }
+                }
+                seen.push(b);
+                q.push_back((b, depth + 1));
+            }
+        }
+        None
+    }
+
+    /// Supertypes of the class `short`, when it names one class: the caller's own (`qname` in
+    /// this file, else the only `short` here), else the only `short` in this file and its
+    /// imports, else the only one in the repo. Many classes share a short name (`EntrySet`).
+    fn bases(&self, short: &str, qname: Option<&str>) -> Option<&'m Vec<&'a str>> {
+        let defs = self.class_bases.get(short)?;
+        if let Some(q) = qname {
+            if let Some(d) = defs.iter().find(|d| d.0 == self.file_id && d.1 == q) {
+                return Some(&d.2);
+            }
+        }
+        fn only<T>(mut it: impl Iterator<Item = T>) -> Option<T> {
+            match (it.next(), it.next()) {
+                (Some(d), None) => Some(d),
+                _ => None,
+            }
+        }
+        only(defs.iter().filter(|d| d.0 == self.file_id))
+            .or_else(|| {
+                let imps = self.file_imports?;
+                only(defs.iter().filter(|d| d.0 == self.file_id || imps.contains(&d.0)))
+            })
+            .or_else(|| only(defs.iter()))
+            .map(|d| &d.2)
+    }
+
+    /// A type for `name` from the by-name list: the only one declared in the file or its imports
+    /// (`Scoped`), else the only one in the repo (`Guess`).
+    fn by_name(&self, cands: Option<&Vec<(i64, &'a str)>>) -> Option<(&'a str, TySource)> {
+        let cands = cands?;
+        let mut scoped: Option<&str> = None;
+        let mut scoped_many = false;
+        let mut first: Option<&str> = None;
+        let mut many = false;
+        for (fid, ty) in cands {
+            match first {
+                None => first = Some(ty),
+                Some(f) if f != *ty => many = true,
+                _ => {}
+            }
+            if *fid == self.file_id || self.file_imports.is_some_and(|imps| imps.contains(fid)) {
+                match scoped {
+                    None => scoped = Some(ty),
+                    Some(s) if s != *ty => scoped_many = true,
+                    _ => {}
+                }
+            }
+        }
+        match (scoped, scoped_many, first, many) {
+            (Some(s), false, _, _) if self.names_are_guesses => Some((s, TySource::Guess)),
+            (Some(s), false, _, _) => Some((s, TySource::Scoped)),
+            (_, _, Some(f), false) => Some((f, TySource::Guess)),
+            _ => None,
+        }
+    }
+
+    fn field(&self, owner: Option<&str>, name: &str) -> Option<(&'a str, TySource)> {
+        let cands = self.field_types_by_name.get(name);
+        owner
+            .and_then(|o| {
+                self.in_hierarchy(self.field_type_by_owner, self.field_owner_conflicts, cands, o, name)
+            })
+            .map(|t| (t, TySource::Hierarchy))
+            .or_else(|| self.by_name(cands))
+    }
+
+    fn ret(&self, owner: Option<&str>, name: &str) -> Option<(&'a str, TySource)> {
+        let cands = self.fn_return_types_by_name.get(name);
+        owner
+            .and_then(|o| {
+                self.in_hierarchy(self.fn_return_type_by_owner, self.fn_return_owner_conflicts, cands, o, name)
+            })
+            .map(|t| (t, TySource::Hierarchy))
+            .or_else(|| self.by_name(cands))
+    }
+
+    /// The type of a receiver named `name`: a property (`$this->compiler`) or a method's return
+    /// value. A receiver marked as a call (`$this->compiler()`) is never a property; an unmarked
+    /// one may still be a call (`$a->b()->c()`). Types on the caller's class and its ancestors
+    /// win over file-scoped names, which win over repo-wide guesses; at a tie the property wins.
+    fn receiver(&self, owner: Option<&str>, name: &str, is_call: bool) -> Option<(&'a str, TySource)> {
+        let field = if is_call { None } else { self.field(owner, name) };
+        let ret = self.ret(owner, name);
+        match (field, ret) {
+            (Some(f), Some(r)) => Some(if r.1 == TySource::Hierarchy && f.1 != TySource::Hierarchy
+                || r.1 == TySource::Scoped && f.1 == TySource::Guess
+            {
+                r
+            } else {
+                f
+            }),
+            (f, r) => f.or(r),
+        }
+    }
+}
+
 fn resolve_in_ancestors<'a>(
     owner: &str,
     callee_name: &str,

@@ -2183,6 +2183,18 @@ impl CodeGraph {
                 .unwrap_or(0);
             scored.push((rank, prod_in_deg, prod_file_in, total_in_deg, s));
         }
+        // A bare name means a function, method or type when one has it: a field, property or
+        // variable of that name (`$env` on some class) then ranks below all of them, tests included.
+        if path_filter.is_none() && !sym_query_norm.contains('.') {
+            let named_callable = scored.iter().any(|e| {
+                e.4.kind.is_callable_or_type() && e.4.name.eq_ignore_ascii_case(&sym_query_norm)
+            });
+            if named_callable {
+                for e in scored.iter_mut().filter(|e| e.4.kind.is_non_callable_member()) {
+                    e.0 -= 60;
+                }
+            }
+        }
 
         let has_path_filter = path_filter.is_some();
         scored.sort_by(|a, b| {
@@ -2334,10 +2346,10 @@ impl CodeGraph {
         let mut hop1_callers: Vec<ImpactCaller> = Vec::new();
         let mut hop1_seen: HashSet<(Option<i64>, i64, usize)> = HashSet::new();
         let mut hop1_sym_ids: HashSet<i64> = HashSet::new();
-        // (file_path, is_test) -> caller_qname -> (def_lines, Vec<call_line>)
+        // (file_path, is_test) -> caller_qname -> (def_lines, call lines, name_only, inherit lines)
         let mut all_hop1_map: HashMap<
             (String, bool),
-            HashMap<String, (Option<(usize, usize)>, Vec<usize>, bool)>,
+            HashMap<String, (Option<(usize, usize)>, Vec<usize>, bool, Vec<usize>)>,
         > = HashMap::new();
         // Distinct hop-1 callers whose edge to `target` is a name-only match (no import, receiver
         // type or same-file scope backs it). Keyed by (caller file, caller symbol) for determinism.
@@ -2478,8 +2490,12 @@ impl CodeGraph {
                         .or_default();
                     let g_entry = f_entry
                         .entry(qname)
-                        .or_insert_with(|| (def_lines, Vec::new(), false));
-                    g_entry.1.push(line);
+                        .or_insert_with(|| (def_lines, Vec::new(), false, Vec::new()));
+                    if e.kind == EdgeKind::Inherits {
+                        g_entry.3.push(line);
+                    } else {
+                        g_entry.1.push(line);
+                    }
                     g_entry.2 |= name_only;
                 }
 
@@ -2636,23 +2652,28 @@ impl CodeGraph {
             .map(|((file_path, is_test), grp_map)| {
                 let mut groups: Vec<CallerFunctionGroup> = grp_map
                     .into_iter()
-                    .map(|(caller_qname, (def_lines, mut call_lines, name_only))| {
+                    .map(|(caller_qname, (def_lines, mut call_lines, name_only, mut inherit_lines))| {
                         call_lines.sort_unstable();
                         call_lines.dedup();
+                        inherit_lines.sort_unstable();
+                        inherit_lines.dedup();
                         CallerFunctionGroup {
                             caller_qname,
                             def_lines,
                             call_lines,
                             name_only,
+                            inherit_lines,
                         }
                     })
                     .collect();
+                let first_line = |g: &CallerFunctionGroup| {
+                    let c = g.call_lines.first().copied().unwrap_or(usize::MAX);
+                    let i = g.inherit_lines.first().copied().unwrap_or(usize::MAX);
+                    c.min(i)
+                };
                 groups.sort_by(|a, b| {
-                    a.call_lines
-                        .first()
-                        .copied()
-                        .unwrap_or(usize::MAX)
-                        .cmp(&b.call_lines.first().copied().unwrap_or(usize::MAX))
+                    first_line(a)
+                        .cmp(&first_line(b))
                         .then_with(|| a.caller_qname.cmp(&b.caller_qname))
                         .then_with(|| a.def_lines.cmp(&b.def_lines))
                 });

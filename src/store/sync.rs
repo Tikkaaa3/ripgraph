@@ -213,15 +213,22 @@ impl GraphStore {
         if changed.is_empty() {
             return Ok(Vec::new());
         }
-        let ph = vec!["?"; changed.len()].join(",");
         let inherits_code = crate::model::EdgeKind::Inherits.as_code();
+        // A base class is a symbol, so each step goes through the file's symbols
+        // (edges are indexed by file only where the symbol id is NULL).
         let mut stmt = self.conn.prepare(&format!(
             "WITH RECURSIVE descendants(fid) AS (
-                SELECT src_file_id FROM edges WHERE kind={inherits_code} AND dst_file_id IN ({ph})
+                SELECT e.src_file_id FROM edges e WHERE e.kind={inherits_code} AND {}
                 UNION
-                SELECT e.src_file_id FROM edges e JOIN descendants d ON e.dst_file_id=d.fid
-                WHERE e.kind={inherits_code}
-             ) SELECT fid FROM descendants"
+                SELECT e.src_file_id FROM descendants d
+                JOIN symbols s ON s.file_id=d.fid
+                JOIN edges e ON e.dst_symbol_id=s.id AND e.kind={inherits_code}
+             ) SELECT fid FROM descendants",
+            super::edges_into_files_of(
+                "e.",
+                &super::numbered_ph(changed.len()),
+                &inherits_code.to_string()
+            )
         ))?;
         let mut ids = stmt
             .query_map(rusqlite::params_from_iter(changed), |r| r.get(0))?

@@ -154,7 +154,8 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
         let _ = read_line_and_arity(blob, &mut pos, ver)?;
         if recv != 0 {
             let value = strings.get(recv - 1).ok_or_else(|| anyhow::anyhow!("invalid receiver id"))?;
-            let tail = value.trim().trim_end_matches("::").rsplit(['.', ':']).next().unwrap_or("");
+            let value = value.strip_prefix("new ").unwrap_or(value);
+            let tail = value.trim().trim_end_matches("()").trim_end_matches("::").rsplit(['.', ':']).next().unwrap_or("");
             if names.contains(tail) {
                 return Ok(true);
             }

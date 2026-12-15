@@ -14,7 +14,63 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "51";
+const SCHEMA_VERSION: &str = "54";
+
+/// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
+pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {
+    format!("{alias}src_file_id IN ({files})")
+}
+
+/// Every row whose destination lies in `files` (SQL placeholders, written twice: use numbered
+/// ones, see `numbered_ph`). `idx_edges_dst_file` holds the rows without a destination symbol and
+/// every import; any other row lies in its destination symbol's file and is found through
+/// `idx_edges_dst_sym`. The two lookups are separate subqueries because, as one `OR`, SQLite
+/// reads the symbol-less side through `idx_edges_dst_sym` and walks every such row in the repo.
+pub(crate) fn edges_into_files(alias: &str, files: &str) -> String {
+    into_files(alias, files, None)
+}
+
+/// `edges_into_files` limited to the edge kinds `kinds` (a SQL list of kind codes).
+pub(crate) fn edges_into_files_of(alias: &str, files: &str, kinds: &str) -> String {
+    into_files(alias, files, Some(kinds))
+}
+
+fn into_files(alias: &str, files: &str, kinds: Option<&str>) -> String {
+    let imports = EdgeKind::Imports.as_code();
+    if kinds.is_some_and(|k| k.trim() == imports.to_string()) {
+        return format!(
+            "({alias}dst_file_id IN ({files}) AND ({alias}dst_symbol_id IS NULL OR {alias}kind = {imports}) \
+             AND {alias}kind = {imports})"
+        );
+    }
+    let (kx, ky) = match kinds {
+        Some(k) => (format!(" AND ex.kind IN ({k})"), format!(" AND ey.kind IN ({k})")),
+        None => (String::new(), String::new()),
+    };
+    format!(
+        "{alias}rowid IN (SELECT ex.rowid FROM edges ex \
+         WHERE ex.dst_symbol_id IN (SELECT id FROM symbols WHERE file_id IN ({files})) \
+         AND ex.kind != {imports}{kx} \
+         UNION ALL SELECT ey.rowid FROM edges ey INDEXED BY idx_edges_dst_file \
+         WHERE (ey.dst_symbol_id IS NULL OR ey.kind = {imports}) AND ey.dst_file_id IN ({files}){ky})"
+    )
+}
+
+/// `?1,?2,...,?n`: placeholders a query can repeat while binding each value once.
+pub(crate) fn numbered_ph(n: usize) -> String {
+    (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",")
+}
+
+/// Delete a file's edges that the symbol cascade does not reach (rows without a symbol id).
+fn delete_symbolless_file_edges(tx: &rusqlite::Transaction<'_>, file_id: i64) -> Result<()> {
+    tx.prepare_cached("DELETE FROM edges WHERE src_symbol_id IS NULL AND src_file_id = ?1")?
+        .execute(params![file_id])?;
+    tx.prepare_cached(
+        "DELETE FROM edges INDEXED BY idx_edges_dst_file WHERE dst_symbol_id IS NULL AND dst_file_id = ?1",
+    )?
+    .execute(params![file_id])?;
+    Ok(())
+}
 const BULK_BATCH_ROWS: usize = 64;
 
 // The high byte is reserved for compressed per-file records. Fingerprints are
@@ -96,9 +152,12 @@ const EDGE_KIND_TRIGGERS_SQL: &str = "
     CREATE TRIGGER IF NOT EXISTS trg_edges_kind_ai AFTER INSERT ON edges BEGIN
         INSERT INTO edge_kind_counts (kind, n) VALUES (new.kind, 1)
         ON CONFLICT(kind) DO UPDATE SET n = n + 1;
+        INSERT INTO edge_kind_counts (kind, n) SELECT 7, 1 WHERE new.test_mirror = 1
+        ON CONFLICT(kind) DO UPDATE SET n = n + 1;
     END;
     CREATE TRIGGER IF NOT EXISTS trg_edges_kind_ad AFTER DELETE ON edges BEGIN
         UPDATE edge_kind_counts SET n = n - 1 WHERE kind = old.kind;
+        UPDATE edge_kind_counts SET n = n - 1 WHERE kind = 7 AND old.test_mirror = 1;
     END;
     CREATE TRIGGER IF NOT EXISTS trg_edges_kind_au AFTER UPDATE OF kind ON edges BEGIN
         UPDATE edge_kind_counts SET n = n - 1 WHERE kind = old.kind;
@@ -231,6 +290,7 @@ struct EdgeKey {
     weight: u64,
     line: Option<i64>,
     detail: Cow<'static, str>,
+    test_mirror: bool,
 }
 
 #[derive(Default)]
@@ -248,7 +308,7 @@ impl EdgeDiff {
     ) -> Result<()> {
         let sql = format!(
             "SELECT e.id, e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind,
-                    e.weight, e.line, d.text
+                    e.weight, e.line, d.text, e.test_mirror
              FROM edges e
              JOIN edge_details d ON d.id = e.detail_id
              WHERE {condition}"
@@ -270,14 +330,16 @@ impl EdgeDiff {
                 weight: row.get::<_, f64>(6)?.to_bits(),
                 line: row.get(7)?,
                 detail: crate::model::intern_edge_detail(row.get_ref(8)?.as_str()?),
+                test_mirror: row.get::<_, i64>(9)? != 0,
             };
             self.remaining.entry(key).or_default().push(id);
         }
         Ok(())
     }
 
-    fn keep(&mut self, edge: &ResolvedEdge) -> bool {
+    fn keep(&mut self, edge: &ResolvedEdge, test_mirror: bool) -> bool {
         let key = EdgeKey {
+            test_mirror,
             src: edge.src_file_id,
             dst: edge.dst_file_id,
             src_symbol: edge.src_symbol_id,
@@ -454,10 +516,86 @@ fn stored_weight(w: f64) -> rusqlite::types::Value {
     }
 }
 
-type EncodedEdgeRow = (i64, i64, Option<i64>, Option<i64>, i64, f64, Option<i64>, i64);
+type EncodedEdgeRow = (i64, i64, Option<i64>, Option<i64>, i64, f64, Option<i64>, i64, i64);
 
 const EDGE_INSERT_PREFIX: &str =
-    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id)";
+    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id, test_mirror)";
+
+/// A test's call into non-test code is resolved as two edges: the `calls` (or, for a static class
+/// reference, `references`) edge and a `test_of` twin with the same ends and line. The twin is not
+/// stored; its parent row carries `test_mirror = 1` and readers rebuild it with `test_mirror_of`.
+const TEST_MIRROR_CALL: (EdgeKind, f64, &str) = (EdgeKind::Calls, 0.92, "test_call");
+const TEST_MIRROR_STATIC: (EdgeKind, f64, &str) = (EdgeKind::References, 0.90, "test_static_class_ref");
+
+/// The parent kind of a foldable `test_of` twin.
+fn test_mirror_parent_kind(e: &ResolvedEdge) -> Option<EdgeKind> {
+    if e.kind != EdgeKind::TestOf || e.dst_symbol_id.is_none() {
+        return None;
+    }
+    [TEST_MIRROR_CALL, TEST_MIRROR_STATIC]
+        .into_iter()
+        .find(|(_, w, d)| e.weight == *w && e.detail.as_ref() == *d)
+        .map(|(k, _, _)| k)
+}
+
+/// Row order of an edge query: the order the old full file indexes gave.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeOrder {
+    Any,
+    BySrcFile,
+    ByDstFileKind,
+}
+
+/// The `test_of` twin a `test_mirror` row stands for.
+pub(crate) fn test_mirror_of(parent: &GraphEdge) -> GraphEdge {
+    let (_, weight, detail) = if parent.kind == EdgeKind::Calls {
+        TEST_MIRROR_CALL
+    } else {
+        TEST_MIRROR_STATIC
+    };
+    GraphEdge {
+        src_file_id: parent.src_file_id,
+        dst_file_id: parent.dst_file_id,
+        src_symbol_id: parent.src_symbol_id,
+        dst_symbol_id: parent.dst_symbol_id,
+        kind: EdgeKind::TestOf,
+        weight,
+        line: parent.line,
+        detail: Cow::Borrowed(detail),
+    }
+}
+
+/// Pair each foldable twin with its parent: `marks[i]` is 1 for a parent that carries its twin,
+/// 2 for a twin left out, else 0. Edges arrive grouped by ends (`dedup_resolved_edges` order), so
+/// both sit in one run of equal `(files, symbols)`; a twin without a parent there stays a row.
+fn fold_test_mirrors(edges: &[ResolvedEdge], marks: &mut Vec<u8>) {
+    marks.clear();
+    marks.resize(edges.len(), 0);
+    let ends = |e: &ResolvedEdge| (e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id);
+    let mut start = 0;
+    while start < edges.len() {
+        let k = ends(&edges[start]);
+        let mut end = start + 1;
+        while end < edges.len() && ends(&edges[end]) == k {
+            end += 1;
+        }
+        if end - start >= 2 {
+            for m in start..end {
+                let Some(pk) = test_mirror_parent_kind(&edges[m]) else {
+                    continue;
+                };
+                let line = edges[m].line;
+                if let Some(p) = (start..end)
+                    .find(|&p| marks[p] == 0 && edges[p].kind == pk && edges[p].line == line)
+                {
+                    marks[p] = 1;
+                    marks[m] = 2;
+                }
+            }
+        }
+        start = end;
+    }
+}
 
 pub struct EdgeBatchWriter<'conn> {
     tx: rusqlite::Transaction<'conn>,
@@ -469,6 +607,8 @@ pub struct EdgeBatchWriter<'conn> {
     bulk_agg: Option<readagg::BulkAggAccumulator>,
     dirty_syms: std::collections::HashSet<i64>,
     dirty_srcs: std::collections::HashSet<i64>,
+    /// Reused `fold_test_mirrors` marks.
+    marks: Vec<u8>,
 }
 
 impl<'conn> EdgeBatchWriter<'conn> {
@@ -487,7 +627,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
             None
         };
         let batch_sql = if diff.is_none() {
-            multi_insert_sql(EDGE_INSERT_PREFIX, 8, BULK_BATCH_ROWS)
+            multi_insert_sql(EDGE_INSERT_PREFIX, 9, BULK_BATCH_ROWS)
         } else {
             String::new()
         };
@@ -501,6 +641,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
             bulk_agg,
             dirty_syms: std::collections::HashSet::new(),
             dirty_srcs: std::collections::HashSet::new(),
+            marks: Vec::new(),
         })
     }
 
@@ -508,7 +649,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
         debug_assert_eq!(self.buf.len(), BULK_BATCH_ROWS);
         let mut stmt = self.tx.prepare_cached(&self.batch_sql)?;
         for (i, r) in self.buf.iter().enumerate() {
-            let base = i * 8;
+            let base = i * 9;
             stmt.raw_bind_parameter(base + 1, r.0)?;
             stmt.raw_bind_parameter(base + 2, r.1)?;
             stmt.raw_bind_parameter(base + 3, r.2)?;
@@ -517,6 +658,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
             stmt.raw_bind_parameter(base + 6, stored_weight(r.5))?;
             stmt.raw_bind_parameter(base + 7, r.6)?;
             stmt.raw_bind_parameter(base + 8, r.7)?;
+            stmt.raw_bind_parameter(base + 9, r.8)?;
         }
         stmt.raw_execute()?;
         self.buf.clear();
@@ -528,11 +670,11 @@ impl<'conn> EdgeBatchWriter<'conn> {
             return Ok(());
         }
         let mut stmt = self.tx.prepare_cached(
-            "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id, test_mirror)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for r in self.buf.drain(..) {
-            stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7])?;
+            stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7, r.8])?;
         }
         Ok(())
     }
@@ -541,10 +683,18 @@ impl<'conn> EdgeBatchWriter<'conn> {
         if edges.is_empty() {
             return Ok(());
         }
+        let mut marks = std::mem::take(&mut self.marks);
+        fold_test_mirrors(edges, &mut marks);
+        let res = self.write_marked_edges(edges, &marks);
+        self.marks = marks;
+        res
+    }
+
+    fn write_marked_edges(&mut self, edges: &[ResolvedEdge], marks: &[u8]) -> Result<()> {
         if self.diff.is_some() {
             let mut pending: Vec<EncodedEdgeRow> = Vec::new();
-            for e in edges {
-                if self.diff.as_mut().unwrap().keep(e) {
+            for (e, &mark) in edges.iter().zip(marks) {
+                if mark == 2 || self.diff.as_mut().unwrap().keep(e, mark == 1) {
                     continue;
                 }
                 let detail_id = self.details.get_or_insert(&self.tx, e.detail.as_ref())?;
@@ -557,15 +707,16 @@ impl<'conn> EdgeBatchWriter<'conn> {
                     e.weight,
                     e.line.map(|l| l as i64),
                     detail_id,
+                    i64::from(mark == 1),
                 ));
             }
             if !pending.is_empty() {
                 let mut stmt = self.tx.prepare_cached(
-                    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id, test_mirror)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 for r in pending {
-                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7])?;
+                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7, r.8])?;
                     if let Some(dst_sid) = r.3 {
                         self.dirty_syms.insert(dst_sid);
                     }
@@ -576,11 +727,15 @@ impl<'conn> EdgeBatchWriter<'conn> {
             }
             return Ok(());
         }
-        for e in edges {
+        for (e, &mark) in edges.iter().zip(marks) {
             let code = e.kind.as_code();
+            // Counts and read aggregates see the twin as the edge it stands for.
             self.kind_counts[code as usize] += 1;
             if let Some(ref mut agg) = self.bulk_agg {
                 agg.observe(e);
+            }
+            if mark == 2 {
+                continue;
             }
             let detail_id = self.details.get_or_insert(&self.tx, e.detail.as_ref())?;
             self.buf.push((
@@ -592,6 +747,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
                 e.weight,
                 e.line.map(|l| l as i64),
                 detail_id,
+                i64::from(mark == 1),
             ));
             if self.buf.len() == BULK_BATCH_ROWS {
                 self.flush_full_batch()?;
@@ -1044,7 +1200,6 @@ const INGEST_INDEXES_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
     CREATE INDEX IF NOT EXISTS idx_bindings_file ON bindings(file_id);
     CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
-    CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
     CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
     CREATE INDEX IF NOT EXISTS idx_barrel_exports_src ON barrel_exports(src_file_id);
 ";
@@ -1667,8 +1822,8 @@ impl GraphStore {
 
             CREATE TABLE IF NOT EXISTS edges (
                 id INTEGER PRIMARY KEY,
-                src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                dst_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                src_file_id INTEGER NOT NULL,
+                dst_file_id INTEGER NOT NULL,
                 src_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
                 dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
                 kind INTEGER NOT NULL,
@@ -1678,7 +1833,10 @@ impl GraphStore {
                          THEN weight_code / 100.0 ELSE weight_code END
                 ) VIRTUAL,
                 line INTEGER,
-                detail_id INTEGER NOT NULL DEFAULT 0
+                detail_id INTEGER NOT NULL DEFAULT 0,
+                -- 1: this `calls` / `references` row from test code also stands for its `test_of`
+                -- twin (same ends and line), which is not stored; see `test_mirror_of`.
+                test_mirror INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
@@ -1689,10 +1847,9 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
             CREATE INDEX IF NOT EXISTS idx_bindings_file ON bindings(file_id);
             CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
-            CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
             CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
             CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
-            CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
+            CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind) WHERE dst_symbol_id IS NULL OR kind = 3;
             CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
@@ -1850,7 +2007,10 @@ impl GraphStore {
                 }
                 {
                     let mut st = tx.prepare_cached(
-                        "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id = ?1 AND src_file_id != ?1",
+                        &format!(
+                            "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.src_file_id != ?1",
+                            edges_into_files("e.", "?1")
+                        ),
                     )?;
                     let mut rows = st.query(params![id])?;
                     while let Some(r) = rows.next()? {
@@ -1862,6 +2022,7 @@ impl GraphStore {
                     params![id],
                 )?;
                 tx.execute("DELETE FROM fts.files_fts WHERE rowid = ?1", params![id])?;
+                delete_symbolless_file_edges(&tx, id)?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
                 removed += 1;
             }
@@ -1897,7 +2058,10 @@ impl GraphStore {
                 }
                 {
                     let mut st = tx.prepare_cached(
-                        "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id = ?1 AND src_file_id != ?1",
+                        &format!(
+                            "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.src_file_id != ?1",
+                            edges_into_files("e.", "?1")
+                        ),
                     )?;
                     let mut rows = st.query(params![id])?;
                     while let Some(r) = rows.next()? {
@@ -1909,6 +2073,7 @@ impl GraphStore {
                     params![id],
                 )?;
                 tx.execute("DELETE FROM fts.files_fts WHERE rowid = ?1", params![id])?;
+                delete_symbolless_file_edges(&tx, id)?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
                 removed += 1;
             }
@@ -2860,7 +3025,7 @@ impl GraphStore {
             writer.tx.execute_batch(
                 "
                 CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
-                CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
+                CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind) WHERE dst_symbol_id IS NULL OR kind = 3;
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
@@ -2988,7 +3153,7 @@ impl GraphStore {
             writer.tx.execute_batch(
                 "
                 CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
-                CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
+                CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind) WHERE dst_symbol_id IS NULL OR kind = 3;
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
@@ -3022,13 +3187,16 @@ impl GraphStore {
         let cochange_code = EdgeKind::CoChange.as_code();
         let route_code = EdgeKind::RouteLink.as_code();
         for chunk in replace_src_fids.chunks(400) {
-            let ph = vec!["?"; chunk.len()].join(",");
-            let cond = format!("e.src_file_id IN ({ph}) AND e.kind != {cochange_code}");
+            let ph = numbered_ph(chunk.len());
+            let cond = format!("{} AND e.kind != {cochange_code}", edges_from_files("e.", &ph));
             diff.load(&tx, &cond, chunk, &mut seen)?;
         }
         for chunk in clear_route_dst_fids.chunks(400) {
-            let ph = vec!["?"; chunk.len()].join(",");
-            let cond = format!("e.dst_file_id IN ({ph}) AND e.kind = {route_code}");
+            let ph = numbered_ph(chunk.len());
+            let cond = format!(
+                "{} AND e.kind = {route_code}",
+                edges_into_files_of("e.", &ph, &route_code.to_string())
+            );
             diff.load(&tx, &cond, chunk, &mut seen)?;
         }
         drop(seen);
@@ -3555,10 +3723,9 @@ impl GraphStore {
             if chunk.is_empty() {
                 continue;
             }
-            let ph = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id IN ({}) AND kind != 1",
-                ph
+                "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.kind != 1",
+                edges_into_files("e.", &numbered_ph(chunk.len()))
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -3577,10 +3744,9 @@ impl GraphStore {
                 }
                 let mut next = Vec::new();
                 for chunk in frontier.chunks(400) {
-                    let ph = vec!["?"; chunk.len()].join(",");
                     let sql = format!(
-                        "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id IN ({}) AND kind = 3",
-                        ph
+                        "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.kind = 3",
+                        edges_into_files_of("e.", &numbered_ph(chunk.len()), "3")
                     );
                     let mut stmt = self.conn.prepare(&sql)?;
                     let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -3917,13 +4083,27 @@ impl GraphStore {
         }
         let chunk = &file_ids[..file_ids.len().min(200)];
         let in_set: std::collections::HashSet<i64> = chunk.iter().copied().collect();
-        let ph = vec!["?"; chunk.len()].join(",");
+        let ph = numbered_ph(chunk.len());
         let mut out: Vec<GraphEdge> = Vec::new();
         for outgoing in [true, false] {
             let col = if outgoing { "src_file_id" } else { "dst_file_id" };
+            let in_files = |ph: &str| {
+                if outgoing {
+                    edges_from_files("e.", ph)
+                } else {
+                    edges_into_files("e.", ph)
+                }
+            };
+            // Same row order as the old full `(src_file_id)` / `(dst_file_id, kind)` indexes.
+            let order = if outgoing {
+                EdgeOrder::BySrcFile
+            } else {
+                EdgeOrder::ByDstFileKind
+            };
             let counts: HashMap<i64, usize> = {
                 let sql = format!(
-                    "SELECT {col}, count(*) FROM edges WHERE {col} IN ({ph}) GROUP BY {col}"
+                    "SELECT e.{col}, count(*) + sum(e.test_mirror) FROM edges e WHERE {} GROUP BY e.{col}",
+                    in_files(&ph)
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -3950,13 +4130,13 @@ impl GraphStore {
             // Incoming edges whose source is in the set were already taken as outgoing edges.
             let skip_dup = |e: &GraphEdge| !outgoing && in_set.contains(&e.src_file_id);
             for c in whole.chunks(500) {
-                let ph = vec!["?"; c.len()].join(",");
-                let mut part = self.edges_where(&format!("e.{col} IN ({ph})"), c)?;
+                let ph = numbered_ph(c.len());
+                let mut part = self.edges_where(&in_files(&ph), order, c)?;
                 part.retain(|e| !skip_dup(e));
                 out.extend(part);
             }
             if let Some(fid) = cut {
-                let mut part = self.edges_where(&format!("e.{col} = ?"), &[fid])?;
+                let mut part = self.edges_where(&in_files("?1"), order, &[fid])?;
                 part.retain(|e| !skip_dup(e));
                 let peer = |e: &GraphEdge| if outgoing { e.dst_file_id } else { e.src_file_id };
                 let rank = |a: &GraphEdge, b: &GraphEdge| {
@@ -3995,16 +4175,67 @@ impl GraphStore {
         Ok(out)
     }
 
-    fn edges_where(&self, cond: &str, params: &[i64]) -> Result<Vec<GraphEdge>> {
+    fn edges_where(&self, cond: &str, order: EdgeOrder, params: &[i64]) -> Result<Vec<GraphEdge>> {
+        self.read_edges(cond, order, None, rusqlite::params_from_iter(params.iter()))
+    }
+
+    /// Edge rows matching `cond` (over `edges e` joined to `edge_details d`), with the `test_of`
+    /// twin of each `test_mirror` row rebuilt. `kinds` lists the wanted kind codes (`None`: all);
+    /// `order` is the row order `cond` asks for, which a twin keeps as if it were stored.
+    fn read_edges<P: rusqlite::Params>(
+        &self,
+        cond: &str,
+        order: EdgeOrder,
+        kinds: Option<&str>,
+        params: P,
+    ) -> Result<Vec<GraphEdge>> {
+        let wanted: Option<Vec<i64>> =
+            kinds.map(|k| k.split(',').filter_map(|c| c.trim().parse().ok()).collect());
+        let twins = wanted.as_ref().is_none_or(|w| w.contains(&EdgeKind::TestOf.as_code()));
+        let kind_filter = match (kinds, twins) {
+            (None, _) => String::new(),
+            (Some(k), false) => format!(" AND e.kind IN ({k})"),
+            (Some(k), true) => format!(" AND (e.kind IN ({k}) OR e.test_mirror = 1)"),
+        };
+        let order_sql = match order {
+            EdgeOrder::Any => "",
+            EdgeOrder::BySrcFile => " ORDER BY e.src_file_id, e.id",
+            EdgeOrder::ByDstFileKind => " ORDER BY e.dst_file_id, e.kind, e.id",
+        };
         let sql = format!(
-            "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
+            "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text, e.test_mirror
              FROM edges e
              JOIN edge_details d ON d.id = e.detail_id
-             WHERE {cond}"
+             WHERE {cond}{kind_filter}{order_sql}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_edge)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let mut rows = stmt.query(params)?;
+        let mut out = Vec::new();
+        let mut any_twin = false;
+        while let Some(r) = rows.next()? {
+            let e = Self::row_to_edge(r)?;
+            let mirror = twins && r.get::<_, i64>(8)? != 0;
+            let keep = wanted.as_ref().is_none_or(|w| w.contains(&e.kind.as_code()));
+            let twin = mirror.then(|| test_mirror_of(&e));
+            if keep {
+                out.push(e);
+            }
+            if let Some(t) = twin {
+                any_twin = true;
+                out.push(t);
+            }
+        }
+        // By `(dst_file_id, kind)` a twin goes after the other kinds of its file, in row order.
+        if order == EdgeOrder::ByDstFileKind && any_twin {
+            let mut keyed: Vec<(i64, i64, usize, GraphEdge)> = out
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| (e.dst_file_id, e.kind.as_code(), i, e))
+                .collect();
+            keyed.sort_by_key(|(f, k, i, _)| (*f, *k, *i));
+            out = keyed.into_iter().map(|(_, _, _, e)| e).collect();
+        }
+        Ok(out)
     }
 
     /// Streams the rows of `symbols_for_file_ids` (same query, so each file's rows come in the
@@ -4100,11 +4331,12 @@ impl GraphStore {
         let mut out = Vec::new();
         let _ = out.try_reserve_exact(self.edge_count()?);
         let mut stmt = self.conn.prepare(
-            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id FROM edges",
+            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id, test_mirror FROM edges",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let did = r.get::<_, i64>(7)? as usize;
+            let mirror = r.get::<_, i64>(8)? != 0;
             out.push(GraphEdge {
                 src_file_id: r.get(0)?,
                 dst_file_id: r.get(1)?,
@@ -4115,6 +4347,10 @@ impl GraphStore {
                 line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
                 detail: details.get_cow(did),
             });
+            if mirror {
+                let twin = test_mirror_of(out.last().expect("just pushed"));
+                out.push(twin);
+            }
         }
         Ok(out)
     }
@@ -4269,17 +4505,13 @@ impl GraphStore {
         let mut missing_src_sids: std::collections::HashSet<i64> = std::collections::HashSet::new();
         for chunk in cand_vec.chunks(500) {
             let ph = vec!["?"; chunk.len()].join(",");
-            let esql = format!(
-                "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
-                 FROM edges e
-                 JOIN edge_details d ON d.id = e.detail_id
-                 WHERE e.dst_symbol_id IN ({})",
-                ph
-            );
-            let mut estmt = self.conn.prepare(&esql)?;
-            let erows = estmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::row_to_edge)?;
-            for er in erows {
-                let e = er?;
+            let erows = self.read_edges(
+                &format!("e.dst_symbol_id IN ({ph})"),
+                EdgeOrder::Any,
+                None,
+                rusqlite::params_from_iter(chunk.iter()),
+            )?;
+            for e in erows {
                 needed_fids.insert(e.src_file_id);
                 needed_fids.insert(e.dst_file_id);
                 if let Some(ssid) = e.src_symbol_id {
@@ -5615,6 +5847,18 @@ impl GraphStore {
             }
             pre_scored.push((rank, prod_in_deg, total_in_deg, s));
         }
+        // Same rule as `CodeGraph::find_target_symbols`: a field, property or variable never masks
+        // a function, method or type of the same bare name.
+        if path_filter.is_none() && !sym_query_norm.contains('.') {
+            let named_callable = pre_scored.iter().any(|e| {
+                e.3.kind.is_callable_or_type() && e.3.name.eq_ignore_ascii_case(&sym_query_norm)
+            });
+            if named_callable {
+                for e in pre_scored.iter_mut().filter(|e| e.3.kind.is_non_callable_member()) {
+                    e.0 -= 60;
+                }
+            }
+        }
 
         if pre_scored.is_empty() {
             return Ok(Vec::new());
@@ -5636,16 +5880,15 @@ impl GraphStore {
             fids.sort_unstable();
             fids.dedup();
             for chunk in fids.chunks(400) {
-                let ph = vec!["?"; chunk.len()].join(",");
                 let sql = format!(
                     "SELECT e.dst_file_id, COUNT(*)
                      FROM edges e
                      JOIN files sf ON sf.id = e.src_file_id
-                     WHERE e.dst_file_id IN ({})
+                     WHERE {}
                        AND e.kind IN (0, 3, 4, 5)
                        AND sf.is_test = 0
                      GROUP BY e.dst_file_id",
-                    ph
+                    edges_into_files_of("e.", &numbered_ph(chunk.len()), "0, 3, 4, 5")
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -6351,28 +6594,31 @@ impl GraphStore {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let sql = match kinds_sql {
-                Some(kf) => format!(
-                    "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
-                     FROM edges e
-                     JOIN edge_details d ON d.id = e.detail_id
-                     WHERE e.{} IN ({}) AND e.kind IN ({})",
-                    col, placeholders, kf
-                ),
-                None => format!(
-                    "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
-                     FROM edges e
-                     JOIN edge_details d ON d.id = e.detail_id
-                     WHERE e.{} IN ({})",
-                    col, placeholders
-                ),
+            // By file: `edges_from_files` / `edges_into_files`, in `(src_file_id)` /
+            // `(dst_file_id, kind)` index order.
+            let (cond, order) = match col {
+                "src_file_id" => {
+                    (edges_from_files("e.", &numbered_ph(chunk.len())), EdgeOrder::BySrcFile)
+                }
+                "dst_file_id" => {
+                    let ph = numbered_ph(chunk.len());
+                    // A folded `test_of` row is stored under its parent's kind: no pushdown then.
+                    let cond = match kinds_sql {
+                        Some(k) if !k.split(',').any(|c| c.trim() == "7") => {
+                            edges_into_files_of("e.", &ph, k)
+                        }
+                        _ => edges_into_files("e.", &ph),
+                    };
+                    (cond, EdgeOrder::ByDstFileKind)
+                }
+                _ => (format!("e.{} IN ({})", col, vec!["?"; chunk.len()].join(",")), EdgeOrder::Any),
             };
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::row_to_edge)?;
-            for r in rows {
-                out.push(r?);
-            }
+            out.extend(self.read_edges(
+                &cond,
+                order,
+                kinds_sql,
+                rusqlite::params_from_iter(chunk.iter()),
+            )?);
         }
         Ok(out)
     }
@@ -6424,18 +6670,24 @@ impl GraphStore {
         }
 
         // Fallback for very generic callee names with >64 definitions: drive from `src_fids`.
-        let name_placeholders = vec!["?"; callee_names.len()].join(",");
         for chunk in src_fids.chunks(300) {
-            let fid_placeholders = vec!["?"; chunk.len()].join(",");
+            // Numbered: the file ids are bound once and read twice (see `edges_from_files`).
+            let fid_placeholders = numbered_ph(chunk.len());
+            let name_placeholders = (chunk.len() + 1..=chunk.len() + callee_names.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            // Old `(src_file_id)` index order.
             let sql = format!(
                 "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
                  FROM edges e
                  JOIN edge_details d ON d.id = e.detail_id
                  JOIN symbols ds ON ds.id = e.dst_symbol_id
-                 WHERE e.src_file_id IN ({})
+                 WHERE {}
                    AND e.kind IN (0, 5)
-                   AND ds.name IN ({})",
-                fid_placeholders, name_placeholders
+                   AND ds.name IN ({})
+                 ORDER BY e.src_file_id, e.id",
+                edges_from_files("e.", &fid_placeholders), name_placeholders
             );
             let mut params_vec: Vec<rusqlite::types::Value> =
                 Vec::with_capacity(chunk.len() + callee_names.len());
@@ -8547,19 +8799,28 @@ impl GraphStore {
     }
 
     fn compute_and_cache_edge_kind_counts(&self) -> Result<HashMap<String, usize>> {
-        let mut by_code: Vec<(i64, usize)> = Vec::new();
-        let mut edge_kinds = HashMap::new();
+        let mut counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
         {
+            // A `test_mirror` row also counts its folded `test_of` twin.
             let mut stmt = self
                 .conn
-                .prepare("SELECT kind, COUNT(*) FROM edges GROUP BY kind")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize)))?;
+                .prepare("SELECT kind, COUNT(*), SUM(test_mirror) FROM edges GROUP BY kind")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize))
+            })?;
             for r in rows {
-                let (k, v) = r?;
-                by_code.push((k, v));
-                edge_kinds.insert(EdgeKind::from_code(k).as_str().to_string(), v);
+                let (k, v, twins) = r?;
+                *counts.entry(k).or_default() += v;
+                if twins > 0 {
+                    *counts.entry(EdgeKind::TestOf.as_code()).or_default() += twins;
+                }
             }
         }
+        let by_code: Vec<(i64, usize)> = counts.into_iter().collect();
+        let edge_kinds: HashMap<String, usize> = by_code
+            .iter()
+            .map(|&(k, v)| (EdgeKind::from_code(k).as_str().to_string(), v))
+            .collect();
         let _ = self.conn.execute_batch("BEGIN IMMEDIATE");
         let res = (|| -> Result<()> {
             self.conn.execute("DELETE FROM edge_kind_counts", [])?;

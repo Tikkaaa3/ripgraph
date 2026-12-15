@@ -709,7 +709,7 @@ pub(crate) fn recompute_symbol_caller_stats(
             "SELECT e.dst_symbol_id, e.src_symbol_id, e.kind, d.text,
                     sf.is_test, COALESCE(ss.is_test, 0),
                     COALESCE(ss.file_id, -1), COALESCE(ss.signature, ''), COALESCE(ss.qualified_name, ''),
-                    ds.file_id, ds.qualified_name
+                    ds.file_id, ds.qualified_name, e.test_mirror
              FROM edges e
              JOIN files sf ON sf.id = e.src_file_id
              JOIN edge_details d ON d.id = e.detail_id
@@ -728,7 +728,8 @@ pub(crate) fn recompute_symbol_caller_stats(
             let is_test = r.get::<_, i64>(4)? != 0 || r.get::<_, i64>(5)? != 0;
 
             let st = stats.entry(dst_sid).or_default();
-            st.total_in_deg += 1;
+            // A `test_mirror` row also stands for its folded `test_of` twin.
+            st.total_in_deg += 1 + r.get::<_, i64>(11)? as u32;
             if matches!(kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits)
                 && !is_test
             {
@@ -809,14 +810,14 @@ pub(crate) fn recompute_file_edge_agg(
     fids.sort_unstable();
     let mut agg: FastMap<i64, FastMap<(i64, u8, u64), u32>> = FastMap::default();
     for chunk in fids.chunks(400) {
-        let ph = vec!["?"; chunk.len()].join(",");
         let sql = format!(
-            "SELECT e.src_file_id, e.dst_file_id, e.kind, e.weight, d.text
+            "SELECT e.src_file_id, e.dst_file_id, e.kind, e.weight, d.text, e.test_mirror
              FROM edges e
              JOIN edge_details d ON d.id = e.detail_id
-             WHERE e.src_file_id IN ({})
-               AND e.src_file_id != e.dst_file_id",
-            ph
+             WHERE {}
+               AND e.src_file_id != e.dst_file_id
+             ORDER BY e.src_file_id, e.id",
+            super::edges_from_files("e.", &super::numbered_ph(chunk.len()))
         );
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -827,10 +828,22 @@ pub(crate) fn recompute_file_edge_agg(
             let weight: f64 = r.get(3)?;
             let cls = classify_detail(r.get_ref(4)?.as_str()?);
             let kd = ((kind_code as u8) << 4) | (cls & 0x0f);
-            *agg.entry(src)
-                .or_default()
-                .entry((dst, kd, weight.to_bits()))
-                .or_insert(0) += 1;
+            let per_dst = agg.entry(src).or_default();
+            *per_dst.entry((dst, kd, weight.to_bits())).or_insert(0) += 1;
+            if r.get::<_, i64>(5)? != 0 {
+                let twin = super::test_mirror_of(&crate::model::GraphEdge {
+                    src_file_id: src,
+                    dst_file_id: dst,
+                    src_symbol_id: None,
+                    dst_symbol_id: None,
+                    kind: EdgeKind::from_code(kind_code),
+                    weight,
+                    line: None,
+                    detail: std::borrow::Cow::Borrowed(""),
+                });
+                let kd = ((twin.kind.as_code() as u8) << 4) | (classify_detail(&twin.detail) & 0x0f);
+                *per_dst.entry((dst, kd, twin.weight.to_bits())).or_insert(0) += 1;
+            }
         }
     }
 
