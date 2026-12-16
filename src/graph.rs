@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 pub fn is_name_only_detail(detail: &str) -> bool {
     matches!(
         detail,
-        "unique_global" | "low_conf_global" | "py_property_unique_global"
+        "unique_global" | "low_conf_global" | "py_property_unique_global" | "overload_ambiguous"
     )
 }
 
@@ -3664,7 +3664,27 @@ impl CodeGraph {
         // 5. Callees only. Preserve inheritance and references for reverse impact.
         let mut forward_deps: Vec<Symbol> = Vec::new();
         let mut fwd_seen = HashSet::new();
-        if let Some(out_edges) = self.sym_out.get(&target.id) {
+        // A Swift type's callees include its inits' calls (the subgraph loads those edges).
+        let mut fwd_srcs: Vec<i64> = vec![target.id];
+        if matches!(target.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum) {
+            let init_qn = format!("{}::init", target.qualified_name);
+            let mut inits: Vec<i64> = self
+                .symbols
+                .values()
+                .filter(|s| s.kind == SymbolKind::Method && s.qualified_name == init_qn)
+                .map(|s| s.id)
+                .collect();
+            inits.sort_unstable();
+            fwd_srcs.extend(inits);
+        }
+        let fwd_out: Vec<usize> = fwd_srcs
+            .iter()
+            .filter_map(|sid| self.sym_out.get(sid))
+            .flatten()
+            .copied()
+            .collect();
+        if !fwd_out.is_empty() {
+            let out_edges = &fwd_out;
             let mut scored_fwd: Vec<(f64, &Symbol)> = Vec::new();
             for &eidx in out_edges {
                 let e = &self.edges[eidx];
@@ -3672,7 +3692,7 @@ impl CodeGraph {
                     continue;
                 }
                 if let Some(dst_sid) = e.dst_symbol_id {
-                    if dst_sid != target.id {
+                    if !fwd_srcs.contains(&dst_sid) {
                         if let Some(s) = self.symbols.get(&dst_sid) {
                             if fwd_seen.insert((s.file_id, s.qualified_name.as_str(), e.line)) {
                                 scored_fwd.push((e.weight, s));

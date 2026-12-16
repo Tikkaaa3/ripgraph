@@ -100,6 +100,8 @@ pub(crate) struct DecodedResolverFile {
     pub field_types: Vec<(i64, String, String, String)>,
     pub supertypes: Vec<(i64, String, String)>,
     pub py_prop_sets: Vec<(String, String)>,
+    /// Swift functions and inits: `(symbol id, parameter list)`.
+    pub swift_sigs: Vec<(i64, crate::swift_args::SwiftSig)>,
 }
 
 /// Encode S2 resolver blob AND derive the 64-byte S0 `Fingerprints` directly from its
@@ -161,8 +163,13 @@ pub(crate) fn encode_with_fingerprints(
         pf.language,
         Language::Java | Language::CSharp | Language::Cpp | Language::C
     );
-    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>)> =
+    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>, usize)> =
         Vec::with_capacity(pf.symbols.len());
+    // Swift parameter lists by declaration line; a list goes to the first callable there.
+    let mut swift_params: FastMap<usize, &str> = FastMap::default();
+    for (line, params) in pf.swift_params.iter().rev() {
+        swift_params.insert(*line, params);
+    }
     let mut enc_sups: Vec<(usize, usize)> = Vec::new();
     for (s, (flags, rty)) in pf.symbols.iter().zip(sym_precomp.iter()) {
         let name_sid = intern_str(s.name.as_str(), &mut strings, &mut str_idx);
@@ -176,10 +183,25 @@ pub(crate) fn encode_with_fingerprints(
         } else {
             None
         };
-        let eff_flags = if arity.is_some() {
+        let mut eff_flags = if arity.is_some() {
             *flags | super::SYM_FLAG_HAS_ARITY
         } else {
             *flags
+        };
+        let params_sid = if matches!(
+            s.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Field
+        ) {
+            swift_params.remove(&s.start_line)
+        } else {
+            None
+        };
+        let params_sid = match params_sid {
+            Some(p) => {
+                eff_flags |= super::SYM_FLAG_SWIFT_PARAMS;
+                intern_str(p, &mut strings, &mut str_idx)
+            }
+            None => 0,
         };
         let bools = (s.exported as u8) | ((s.is_test as u8) << 1);
         enc_syms.push((
@@ -190,6 +212,7 @@ pub(crate) fn encode_with_fingerprints(
             eff_flags,
             ret_plus1,
             arity,
+            params_sid,
         ));
         for sup in &s.supertypes {
             let sup_sid = intern_str(sup.as_str(), &mut strings, &mut str_idx);
@@ -255,7 +278,7 @@ pub(crate) fn encode_with_fingerprints(
         iface.extend_from_slice(s.as_bytes());
     }
     write_varint(enc_syms.len(), &mut iface);
-    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1, arity) in enc_syms {
+    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1, arity, params_sid) in enc_syms {
         write_varint(name_sid, &mut iface);
         write_varint(qname_sid, &mut iface);
         iface.push(kind_code);
@@ -265,6 +288,9 @@ pub(crate) fn encode_with_fingerprints(
         if let Some((amin, amax)) = arity {
             iface.push(amin);
             iface.push(amax);
+        }
+        if flags & super::SYM_FLAG_SWIFT_PARAMS != 0 {
+            write_varint(params_sid, &mut iface);
         }
     }
     write_varint(enc_binds.len(), &mut iface);
@@ -352,14 +378,22 @@ pub(crate) fn encode_with_fingerprints(
     (blob, interface::Fingerprints(fp_bytes))
 }
 
+/// Which import rows `decode` keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportRows {
+    All,
+    /// Skipped without allocating (e.g. non-target file under persisted barrels).
+    None,
+    /// Only the `__php_ns__:` row: the PHP class map needs every file's namespace.
+    PhpNamespace,
+}
+
 /// Decode one file's S2 resolver blob into the exact structures consumed by `resolver.rs`.
-/// When `decode_imports` is false (e.g. non-target file under persisted barrels), import rows
-/// are skipped without allocating.
 pub(crate) fn decode(
     file_id: i64,
     first_sym_id: i64,
     blob: &[u8],
-    decode_imports: bool,
+    import_rows: ImportRows,
 ) -> Result<DecodedResolverFile> {
     let unpacked = super::unpack_blob(blob)?;
     let blob = unpacked.as_ref();
@@ -392,6 +426,7 @@ pub(crate) fn decode(
 
     let n_syms = read_varint(iface, &mut ipos)?;
     let mut symbols = Vec::with_capacity(n_syms);
+    let mut swift_sigs = Vec::new();
     let mut headings = Vec::new();
     let mut fn_returns = Vec::new();
     for idx in 0..n_syms {
@@ -408,6 +443,13 @@ pub(crate) fn decode(
         } else {
             (0, u8::MAX)
         };
+        if (flags & super::SYM_FLAG_SWIFT_PARAMS) != 0 {
+            let params = str_at(&strings, read_varint(iface, &mut ipos)?)?;
+            if let Some(sig) = crate::swift_args::SwiftSig::from_stored(params) {
+                swift_sigs.push((first_sym_id + idx as i64, sig));
+            }
+        }
+        let flags = flags & !super::SYM_FLAG_SWIFT_PARAMS;
 
         let start_line = read_varint(local, &mut lpos)?;
         let end_line = read_varint(local, &mut lpos)?;
@@ -480,19 +522,22 @@ pub(crate) fn decode(
     }
 
     let mut imports = crate::symindex::RawImports::default();
-    if decode_imports {
+    if import_rows != ImportRows::None {
         let n_imps = read_varint(iface, &mut ipos)?;
         for _ in 0..n_imps {
             let raw_mod = str_at(&strings, read_varint(iface, &mut ipos)?)?;
             let imp_name = opt_str_ref(&strings, read_varint(iface, &mut ipos)?)?;
             let alias = opt_str_ref(&strings, read_varint(iface, &mut ipos)?)?;
             let line = read_varint(local, &mut lpos)?;
-            imports.push(file_id, raw_mod, imp_name, alias, line);
+            if import_rows == ImportRows::All || raw_mod.starts_with("__php_ns__:") {
+                imports.push(file_id, raw_mod, imp_name, alias, line);
+            }
         }
     }
 
     Ok(DecodedResolverFile {
         symbols,
+        swift_sigs,
         headings,
         fn_returns,
         default_export,
@@ -524,6 +569,7 @@ mod tests {
             is_es_module: true,
             file_fts_text: String::new(),
             has_parse_error: false,
+            swift_params: Vec::new(),
             symbols: vec![
                 ParsedSymbol {
                     name: "Foo".into(),
@@ -583,7 +629,7 @@ mod tests {
         assert_ne!(fp1.0[32..], fp2.0[32..], "local hash should differ");
 
         // Decode with imports enabled and disabled.
-        let dec = decode(7, 100, &blob1, true).unwrap();
+        let dec = decode(7, 100, &blob1, ImportRows::All).unwrap();
         assert_eq!(dec.symbols.len(), 2);
         assert_eq!(dec.symbols[0].id, 100);
         assert_eq!(dec.symbols[1].id, 101);
@@ -601,7 +647,7 @@ mod tests {
         assert_eq!(dec.imports.len(), 1);
         assert_eq!(dec.imports.get(0).4, 1);
 
-        let dec_no_imp = decode(7, 100, &blob1, false).unwrap();
+        let dec_no_imp = decode(7, 100, &blob1, ImportRows::None).unwrap();
         assert_eq!(dec_no_imp.imports.len(), 0);
         assert_eq!(dec_no_imp.symbols.len(), 2);
     }

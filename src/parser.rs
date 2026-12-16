@@ -649,6 +649,7 @@ fn parse_file_from_bytes_detailed(
         } else {
             0
         }),
+        swift_params: Vec::new(),
     };
 
     let t_walk = if crate::timings_active() {
@@ -847,6 +848,7 @@ fn parse_file_from_bytes_detailed(
         literals: ctx.literals,
         file_fts_text: build_file_fts_text(&source, is_test),
         has_parse_error,
+        swift_params: ctx.swift_params,
     })
 }
 
@@ -938,6 +940,7 @@ fn parse_markdown(
         literals: Vec::new(),
         file_fts_text: build_file_fts_text(source, is_test),
         has_parse_error: false,
+        swift_params: Vec::new(),
     }
 }
 
@@ -1091,6 +1094,7 @@ fn parse_powershell(
                             callee_name: tok.to_string(),
                             line: ln,
                             arg_count: None,
+                            labels: None,
                         });
                     }
                 }
@@ -1156,6 +1160,7 @@ fn parse_powershell(
         literals: Vec::new(),
         file_fts_text: build_file_fts_text(source, is_test),
         has_parse_error: false,
+        swift_params: Vec::new(),
     }
 }
 
@@ -1232,6 +1237,7 @@ fn parse_shell(
                             callee_name: tok.to_string(),
                             line: ln,
                             arg_count: None,
+                            labels: None,
                         });
                     }
                 }
@@ -1301,6 +1307,7 @@ fn parse_shell(
         literals: Vec::new(),
         file_fts_text: build_file_fts_text(source, is_test),
         has_parse_error: false,
+        swift_params: Vec::new(),
     }
 }
 
@@ -1482,6 +1489,7 @@ fn parse_sql(
         literals: Vec::new(),
         file_fts_text: build_file_fts_text(source, is_test),
         has_parse_error: false,
+        swift_params: Vec::new(),
     }
 }
 
@@ -1532,6 +1540,8 @@ struct ExtractCtx<'a, 't> {
     // the children of `node`'s parent, and `sib_end` tracks the arena watermark after `node`'s children.
     ancestors: Vec<(Node<'t>, usize, usize, usize)>,
     sibling_arena: Vec<Node<'t>>,
+    /// See `ParsedFile::swift_params`.
+    swift_params: Vec<(usize, Box<str>)>,
 }
 
 impl<'a, 't> ExtractCtx<'a, 't> {
@@ -1616,6 +1626,16 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             .last()
             .cloned()
             .unwrap_or_else(|| "<module>".to_string())
+    }
+
+    /// Swift call sites: a call in a type body outside any function (a property initializer,
+    /// a property wrapper `@Option(...)`) belongs to the type, so the type lists it as a callee.
+    fn swift_caller(&self) -> String {
+        match (self.active_fn_stack.last(), self.scope_stack.is_empty()) {
+            (Some(f), _) => f.clone(),
+            (None, false) => self.scope_stack.join("::"),
+            (None, true) => "<module>".to_string(),
+        }
     }
 
     #[inline]
@@ -2725,6 +2745,22 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             if is_ts_method {
                 ctx.ts_method_last_idx
                     .insert(sym.qualified_name.clone(), sym_idx);
+            }
+            if ctx.language == Language::Swift
+                && matches!(
+                    kind,
+                    "function_declaration" | "protocol_function_declaration" | "init_declaration"
+                )
+            {
+                if let Some(params) = swift_param_list(node, ctx) {
+                    ctx.swift_params.push((sym.start_line, params));
+                }
+            }
+            if ctx.language == Language::Swift && kind == "enum_entry" {
+                let data = node.child_by_field_name("data_contents").map(|d| ctx.text(d));
+                if let Some(sig) = crate::swift_args::parse_enum_case(data) {
+                    ctx.swift_params.push((sym.start_line, sig.to_stored()));
+                }
             }
             ctx.symbols.push(sym);
             if is_nested_sym {
@@ -4647,6 +4683,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
                     callee_name: callee.to_string(),
                     line: call_line,
                     arg_count: None,
+                    labels: None,
                 });
             }
         }
@@ -4664,6 +4701,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
             callee_name: callee.to_string(),
             line: first.start_position().row + 1,
             arg_count: None,
+            labels: None,
         });
     } else {
         let _ = fallback_line;
@@ -4965,11 +5003,181 @@ fn extract_swift_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Str
     Some((pname.to_string(), ty))
 }
 
+/// A Swift `func` / `init` parameter list in `swift_args::SwiftSig`'s stored form, read from the
+/// whole declaration header (the stored signature is cut at 180 chars).
+fn swift_param_list(node: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
+    let name = node.child_by_field_id(ctx.ids.f_name)?;
+    let end = node
+        .child_by_field_id(ctx.ids.f_body)
+        .map_or(node.end_byte(), |b| b.start_byte());
+    let src = ctx.source;
+    let head = src.get(node.start_byte()..name.start_byte())?;
+    let rest = src.get(name.end_byte()..end.max(name.end_byte()))?;
+    crate::swift_args::parse_parts(head, rest).map(|sig| sig.to_stored())
+}
+
+/// Shape code of a Swift argument value (see `ParsedCall::labels`): `t` tuple literal, `c`
+/// closure, `a` array or dictionary literal, `s` string literal, `l` other literal, or none
+/// (a value of unknown type).
+fn swift_arg_shape(value: Node, ctx: &ExtractCtx) -> Option<char> {
+    match ctx.kind_of(value) {
+        "tuple_expression" => (value.named_child_count() >= 2).then_some('t'),
+        "lambda_literal" => Some('c'),
+        "line_string_literal" | "multi_line_string_literal" | "raw_string_literal" => Some('s'),
+        "integer_literal" | "real_literal" | "hex_literal" | "oct_literal" | "bin_literal"
+        | "boolean_literal" => Some('l'),
+        "array_literal" | "dictionary_literal" => Some('a'),
+        _ => None,
+    }
+}
+
+/// The argument shape of a Swift call or constructor (`ParsedCall::labels`), read from its
+/// `call_suffix` / `constructor_suffix`. `None` for subscripts and calls without a suffix.
+fn swift_call_labels(call: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
+    let mut cur = call.walk();
+    let suffix = call
+        .named_children(&mut cur)
+        .find(|n| matches!(ctx.kind_of(*n), "call_suffix" | "constructor_suffix"))?;
+    let mut out = String::new();
+    // `await f()` and `try await f()`: the async overload is the one called.
+    let mut up = call.parent();
+    for _ in 0..2 {
+        match up.map(|p| ctx.kind_of(p)) {
+            Some("await_expression") => {
+                out.push('^');
+                break;
+            }
+            Some("try_expression") => up = up.and_then(|p| p.parent()),
+            _ => break,
+        }
+    }
+    let mut first = true;
+    let mut push_item = |out: &mut String, label: &str, shape: Option<char>| {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(label);
+        if let Some(c) = shape {
+            out.push(':');
+            out.push(c);
+        }
+    };
+    let mut sc = suffix.walk();
+    let mut pending_label: Option<&str> = None;
+    if sc.goto_first_child() {
+        loop {
+            let n = sc.node();
+            let field = sc.field_name();
+            match ctx.kind_of(n) {
+                "value_arguments" => {
+                    if ctx.text(n).trim_start().starts_with('[') {
+                        return None;
+                    }
+                    let mut ac = n.walk();
+                    for arg in n.named_children(&mut ac) {
+                        if ctx.kind_of(arg) != "value_argument" {
+                            continue;
+                        }
+                        let label = arg
+                            .child_by_field_name("name")
+                            .map(|l| ctx.text(l).trim().trim_matches('`'))
+                            .filter(|l| !l.is_empty())
+                            .unwrap_or("_");
+                        let shape = arg
+                            .child_by_field_id(ctx.ids.f_value)
+                            .and_then(|v| swift_arg_shape(v, ctx));
+                        push_item(&mut out, label, shape);
+                    }
+                }
+                "simple_identifier" if field == Some("name") => {
+                    pending_label = Some(ctx.text(n).trim());
+                }
+                "lambda_literal" => {
+                    let label = pending_label.take().unwrap_or("{");
+                    push_item(&mut out, label, Some('c'));
+                }
+                _ => {}
+            }
+            if !sc.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    Some(out.into_boxed_str())
+}
+
+/// The type an implicit member call `.foo(...)` is looked up in, when the code names it: the
+/// declared type of the property it initializes (`let x: T = .foo()`), or the enclosing
+/// function's return type for `return .foo()`.
+fn swift_implicit_member_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut p = call.parent()?;
+    while matches!(ctx.kind_of(p), "try_expression" | "await_expression") {
+        p = p.parent()?;
+    }
+    let raw = match ctx.kind_of(p) {
+        "property_declaration" => {
+            let mut cur = p.walk();
+            let ann = p
+                .named_children(&mut cur)
+                .find(|ch| ctx.kind_of(*ch) == "type_annotation")?;
+            ctx.text(ann).trim().trim_start_matches(':').trim()
+        }
+        "control_transfer_statement" if ctx.text(p).trim_start().starts_with("return") => {
+            let mut a = p.parent();
+            loop {
+                let n = a?;
+                match ctx.kind_of(n) {
+                    "lambda_literal" => return None,
+                    "function_declaration" => {
+                        break ctx.text(n.child_by_field_id(ctx.ids.f_return_type)?).trim();
+                    }
+                    _ => a = n.parent(),
+                }
+            }
+        }
+        _ => return None,
+    };
+    let raw = raw.trim_end_matches(['?', '!']).trim();
+    if raw == "Self" {
+        return ctx.scope_stack.last().cloned();
+    }
+    let ty = clean_kotlin_swift_type_name(raw);
+    (is_ident(&ty) && ty.starts_with(|c: char| c.is_ascii_uppercase())).then_some(ty)
+}
+
 fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut ExtractCtx<'a, 't>) {
     let Some(first) = node.named_child(0) else {
         return;
     };
+    let labels = swift_call_labels(node, ctx);
     let fk = ctx.kind_of(first);
+    if fk == "prefix_expression" {
+        // Implicit member `.foo(...)` / `.init(...)`: a member of the contextual type.
+        let raw = ctx.text(first).trim();
+        let Some(member) = raw.strip_prefix('.').map(str::trim) else {
+            return;
+        };
+        if !is_ident(member) {
+            return;
+        }
+        let ty = swift_implicit_member_type(node, ctx);
+        let (receiver, callee) = match (member, ty) {
+            ("init", Some(ty)) => ("@new".to_string(), ty),
+            ("init", None) => return,
+            (_, Some(ty)) => (format!("@implicit:{ty}"), member.to_string()),
+            (_, None) => ("@implicit".to_string(), member.to_string()),
+        };
+        ctx.calls.push(ParsedCall {
+            caller_qualified_name: ctx.swift_caller(),
+            receiver: Some(receiver),
+            callee_name: callee,
+            line: first.start_position().row + 1,
+            arg_count: None,
+            labels,
+        });
+        return;
+    }
     if fk == "navigation_expression" {
         let target_n = first.child_by_field_id(ctx.ids.f_target);
         let suffix_n = first.child_by_field_id(ctx.ids.f_suffix);
@@ -4978,8 +5186,36 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
             .unwrap_or(first);
         let callee = ctx.text(callee_node).trim().trim_start_matches('.').trim();
         let call_line = callee_node.start_position().row + 1;
-        let recv = target_n.and_then(|t| {
-            let raw = ctx.text(t).trim();
+        let target_raw = target_n.map(|t| ctx.text(t).trim()).unwrap_or("");
+        if callee == "init" {
+            // `self.init(...)` / `Self.init(...)` delegate to an init of the enclosing type,
+            // `super.init(...)` to the superclass init; `T.init(...)` constructs `T`.
+            let (receiver, callee_name) = match target_raw {
+                "self" | "Self" => match ctx.scope_stack.last() {
+                    Some(cls) => ("@new".to_string(), cls.clone()),
+                    None => return,
+                },
+                "super" => ("@super_ctor".to_string(), "@ctor".to_string()),
+                t => {
+                    let ty = clean_kotlin_swift_type_name(t);
+                    if !is_ident(&ty) || !ty.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        return;
+                    }
+                    ("@new".to_string(), ty)
+                }
+            };
+            ctx.calls.push(ParsedCall {
+                caller_qualified_name: ctx.swift_caller(),
+                receiver: Some(receiver),
+                callee_name,
+                line: call_line,
+                arg_count: None,
+                labels,
+            });
+            return;
+        }
+        let recv = target_n.and_then(|_| {
+            let raw = target_raw;
             if matches!(raw, "self" | "Self" | "super") {
                 Some(raw.to_string())
             } else {
@@ -4989,11 +5225,12 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
         });
         if is_ident(callee) {
             ctx.calls.push(ParsedCall {
-                caller_qualified_name: ctx.current_caller(),
+                caller_qualified_name: ctx.swift_caller(),
                 receiver: recv,
                 callee_name: callee.to_string(),
                 line: call_line,
                 arg_count: None,
+                labels,
             });
         }
         return;
@@ -5004,12 +5241,19 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_uppercase());
+        // `Self(...)` constructs the enclosing type.
+        let callee = match (callee, ctx.scope_stack.last()) {
+            ("Self", Some(cls)) => cls.clone(),
+            ("Self", None) => return,
+            _ => callee.to_string(),
+        };
         ctx.calls.push(ParsedCall {
-            caller_qualified_name: ctx.current_caller(),
+            caller_qualified_name: ctx.swift_caller(),
             receiver: is_ctor.then(|| "@new".to_string()),
-            callee_name: callee.to_string(),
+            callee_name: callee,
             line: first.start_position().row + 1,
             arg_count: None,
+            labels,
         });
     } else {
         let _ = fallback_line;
@@ -5062,11 +5306,12 @@ fn extract_swift_attribute_call<'a, 't>(
         return;
     }
     ctx.calls.push(ParsedCall {
-        caller_qualified_name: ctx.current_caller(),
+        caller_qualified_name: ctx.swift_caller(),
         receiver: Some("@new".to_string()),
         callee_name: leaf.to_string(),
         line: fallback_line,
         arg_count: None,
+        labels: None,
     });
 }
 
@@ -7229,6 +7474,30 @@ fn strip_angle_generics(raw: &str) -> String {
         }
     }
     out
+}
+
+/// The class named after `extends` in the class enclosing `node` (`Base` for
+/// `class A extends ns.Base<T> implements I`); `None` for a mixin call or no `extends`.
+fn js_parent_class(node: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if matches!(
+            ctx.kind_of(n),
+            "class_declaration" | "class" | "abstract_class_declaration"
+        ) {
+            let mut cursor = n.walk();
+            let heritage = n
+                .children(&mut cursor)
+                .find(|ch| ctx.kind_of(*ch) == "class_heritage")?;
+            let text = strip_angle_generics(ctx.text(heritage));
+            let rest = text.trim_start().strip_prefix("extends")?;
+            let target = rest.split("implements").next()?.trim();
+            let leaf = target.rsplit('.').next()?.trim();
+            return is_ident(leaf).then(|| leaf.to_string());
+        }
+        cur = n.parent();
+    }
+    None
 }
 
 fn extract_js_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
@@ -10194,6 +10463,7 @@ fn extract_call<'a, 't>(
                         callee_name: ty,
                         line: ty_node.start_position().row + 1,
                         arg_count,
+                        labels: None,
                     });
                 }
             }
@@ -10213,6 +10483,7 @@ fn extract_call<'a, 't>(
                             callee_name: callee,
                             line: call_line,
                             arg_count,
+                            labels: None,
                         });
                     }
                     return;
@@ -10279,6 +10550,7 @@ fn extract_call<'a, 't>(
                                     callee_name: cls_ty,
                                     line: call_line,
                                     arg_count: None,
+                                    labels: None,
                                 });
                                 return;
                             }
@@ -10295,6 +10567,7 @@ fn extract_call<'a, 't>(
                             callee_name: format!("{callee}="),
                             line: call_line,
                             arg_count: Some(1),
+                            labels: None,
                         });
                         return;
                     }
@@ -10305,6 +10578,7 @@ fn extract_call<'a, 't>(
                             callee_name: callee.to_string(),
                             line: call_line,
                             arg_count: None,
+                            labels: None,
                         });
                     }
                 }
@@ -10381,6 +10655,7 @@ fn extract_call<'a, 't>(
                     callee_name: ident.to_string(),
                     line: fallback_line,
                     arg_count: None,
+                    labels: None,
                 });
             }
             return;
@@ -10395,6 +10670,7 @@ fn extract_call<'a, 't>(
                         callee_name: "__construct".to_string(),
                         line: fallback_line,
                         arg_count: None,
+                        labels: None,
                     });
                 } else {
                     ctx.calls.push(ParsedCall {
@@ -10403,6 +10679,7 @@ fn extract_call<'a, 't>(
                         callee_name: ty,
                         line: fallback_line,
                         arg_count: None,
+                        labels: None,
                     });
                 }
             }
@@ -10432,12 +10709,25 @@ fn extract_call<'a, 't>(
                         }
                     }
                     // `(new Route(...))->bind()`: an instance call on a new object, marked
-                    // `new Route` so it is not taken for a static `Route::bind()`.
-                    let inner = if ctx.kind_of(n) == "parenthesized_expression" {
-                        n.named_child(0).unwrap_or(n)
-                    } else {
-                        n
+                    // `new Route` so it is not taken for a static `Route::bind()`. A chain on it
+                    // (`(new C(...))->map(...)->sort()`) is marked the same way.
+                    let unparen = |x: Node<'t>| {
+                        if ctx.kind_of(x) == "parenthesized_expression" {
+                            x.named_child(0).unwrap_or(x)
+                        } else {
+                            x
+                        }
                     };
+                    let mut inner = unparen(n);
+                    while matches!(
+                        ctx.kind_of(inner),
+                        "member_call_expression" | "nullsafe_member_call_expression"
+                    ) {
+                        match inner.child_by_field_id(ctx.ids.f_object) {
+                            Some(o) => inner = unparen(o),
+                            None => break,
+                        }
+                    }
                     let clean = clean_php_receiver(ctx.text(n));
                     if ctx.kind_of(inner) == "object_creation_expression"
                         && kind != "scoped_call_expression"
@@ -10458,6 +10748,7 @@ fn extract_call<'a, 't>(
                         callee_name: callee.to_string(),
                         line: call_line,
                         arg_count: None,
+                        labels: None,
                     });
                 }
             }
@@ -10493,6 +10784,7 @@ fn extract_call<'a, 't>(
                         callee_name: callee,
                         line: call_line,
                         arg_count,
+                        labels: None,
                     });
                 }
             }
@@ -10508,6 +10800,7 @@ fn extract_call<'a, 't>(
                         callee_name: ty,
                         line: ty_node.start_position().row + 1,
                         arg_count,
+                        labels: None,
                     });
                 }
             }
@@ -10535,6 +10828,7 @@ fn extract_call<'a, 't>(
                     callee_name: target_ty,
                     line: fallback_line,
                     arg_count,
+                    labels: None,
                 });
             }
             return;
@@ -10555,6 +10849,7 @@ fn extract_call<'a, 't>(
                     callee_name: "@ctor".to_string(),
                     line: fallback_line,
                     arg_count,
+                    labels: None,
                 });
             } else if head == "this" {
                 if let Some(cls_name) = ctx.scope_stack.last() {
@@ -10564,6 +10859,7 @@ fn extract_call<'a, 't>(
                         callee_name: cls_name.clone(),
                         line: fallback_line,
                         arg_count,
+                        labels: None,
                     });
                 }
             }
@@ -10600,6 +10896,7 @@ fn extract_call<'a, 't>(
                         callee_name: callee.to_string(),
                         line: call_line,
                         arg_count,
+                        labels: None,
                     });
                 }
             }
@@ -10615,6 +10912,7 @@ fn extract_call<'a, 't>(
                         callee_name: ty,
                         line: ty_node.start_position().row + 1,
                         arg_count,
+                        labels: None,
                     });
                 }
             }
@@ -10630,6 +10928,7 @@ fn extract_call<'a, 't>(
                         callee_name: "@ctor".to_string(),
                         line: cn.start_position().row + 1,
                         arg_count,
+                        labels: None,
                     });
                 } else if kw == "this" {
                     if let Some(cls_name) = ctx.scope_stack.last() {
@@ -10639,6 +10938,7 @@ fn extract_call<'a, 't>(
                             callee_name: cls_name.clone(),
                             line: cn.start_position().row + 1,
                             arg_count,
+                            labels: None,
                         });
                     }
                 }
@@ -10661,6 +10961,7 @@ fn extract_call<'a, 't>(
                         callee_name: callee.to_string(),
                         line: fallback_line,
                         arg_count: None,
+                        labels: None,
                     });
                 }
             }
@@ -10675,6 +10976,7 @@ fn extract_call<'a, 't>(
                     callee_name: "@ctor".to_string(),
                     line: fallback_line,
                     arg_count: None,
+                    labels: None,
                 });
             } else if raw.starts_with("this") {
                 if let Some(cls) = ctx.scope_stack.last() {
@@ -10684,6 +10986,7 @@ fn extract_call<'a, 't>(
                         callee_name: cls.clone(),
                         line: fallback_line,
                         arg_count: None,
+                        labels: None,
                     });
                 }
             }
@@ -10697,12 +11000,14 @@ fn extract_call<'a, 't>(
             if let Some(ct) = node.child_by_field_id(ctx.ids.f_constructed_type) {
                 let ty = clean_kotlin_swift_type_name(ctx.text(ct));
                 if !ty.is_empty() {
+                    let labels = swift_call_labels(node, ctx);
                     ctx.calls.push(ParsedCall {
-                        caller_qualified_name: ctx.current_caller(),
+                        caller_qualified_name: ctx.swift_caller(),
                         receiver: Some("@new".to_string()),
                         callee_name: ty,
                         line: ct.start_position().row + 1,
                         arg_count: None,
+                        labels,
                     });
                 }
             }
@@ -10726,6 +11031,7 @@ fn extract_call<'a, 't>(
                             callee_name: ty,
                             line: fallback_line,
                             arg_count: None,
+                            labels: None,
                         });
                     }
                 } else if is_ident(rhs) {
@@ -10736,6 +11042,7 @@ fn extract_call<'a, 't>(
                         callee_name: rhs.to_string(),
                         line: fallback_line,
                         arg_count: None,
+                        labels: None,
                     });
                 }
             }
@@ -10771,6 +11078,7 @@ fn extract_call<'a, 't>(
                                 callee_name: task_name.to_string(),
                                 line: fallback_line,
                                 arg_count: None,
+                                labels: None,
                             });
                         }
                     }
@@ -10792,6 +11100,7 @@ fn extract_call<'a, 't>(
                                     callee_name: task_name.to_string(),
                                     line: fallback_line,
                                     arg_count: None,
+                                    labels: None,
                                 });
                             }
                         }
@@ -10849,6 +11158,7 @@ fn extract_call<'a, 't>(
                                     callee_name: a_callee.to_string(),
                                     line: child.start_position().row + 1,
                                     arg_count: None,
+                                    labels: None,
                                 });
                             }
                         }
@@ -10919,6 +11229,19 @@ fn extract_call<'a, 't>(
     ) && recv_clean.is_none()
         && matches!(callee, "import" | "super" | "require")
     {
+        // `super(...)` calls the parent class constructor: a constructor call like `new Parent()`.
+        if callee == "super" {
+            if let Some(parent) = js_parent_class(node, ctx) {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: Some("@new".to_string()),
+                    callee_name: parent,
+                    line,
+                    arg_count: None,
+                    labels: None,
+                });
+            }
+        }
         return;
     }
 
@@ -10942,6 +11265,7 @@ fn extract_call<'a, 't>(
                             callee_name: cmd.to_string(),
                             line,
                             arg_count: None,
+                            labels: None,
                         });
                     }
                     break;
@@ -10956,6 +11280,7 @@ fn extract_call<'a, 't>(
         callee_name: callee.to_string(),
         line,
         arg_count,
+        labels: None,
     });
 }
 
@@ -11060,6 +11385,7 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
                         callee_name: callee.to_string(),
                         line: ch.start_position().row + 1,
                         arg_count: None,
+                        labels: None,
                     });
                 }
                 // Also recurse into the argument list `(...)` for nested calls!
@@ -11240,6 +11566,7 @@ fn emit_rust_type_ref(name: &str, line: usize, ctx: &mut ExtractCtx) {
             callee_name: clean.to_string(),
             line,
             arg_count: None,
+            labels: None,
         });
     }
 }
@@ -11357,6 +11684,7 @@ fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
                         callee_name: leaf.to_string(),
                         line,
                         arg_count: None,
+                        labels: None,
                     });
                 } else if ctx.language != Language::JavaScript {
                     emit_rust_type_ref(leaf, line, ctx);
@@ -11394,6 +11722,7 @@ fn extract_ts_jsx_call(node: Node, ctx: &mut ExtractCtx) {
                 callee_name: prop.to_string(),
                 line,
                 arg_count: None,
+                labels: None,
             });
         }
     } else {
@@ -11411,6 +11740,7 @@ fn extract_ts_jsx_call(node: Node, ctx: &mut ExtractCtx) {
                 callee_name: raw.to_string(),
                 line,
                 arg_count: None,
+                labels: None,
             });
         }
     }
@@ -11487,6 +11817,7 @@ fn extract_ts_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         callee_name: attr.to_string(),
         line: node.start_position().row + 1,
         arg_count: None,
+        labels: None,
     });
 }
 
@@ -11537,6 +11868,7 @@ fn extract_ts_destructured_property_reads(node: Node, ctx: &mut ExtractCtx) {
                     callee_name: attr.to_string(),
                     line: ch.start_position().row + 1,
                     arg_count: None,
+                    labels: None,
                 });
             }
         }
@@ -11596,6 +11928,7 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                     callee_name: name.to_string(),
                     line,
                     arg_count: None,
+                    labels: None,
                 });
             }
         }
@@ -11618,6 +11951,7 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                         callee_name: prop.to_string(),
                         line,
                         arg_count: None,
+                        labels: None,
                     });
                 }
             }
@@ -11716,6 +12050,7 @@ fn extract_ts_value_ref<'a, 't>(
                             callee_name: name.to_string(),
                             line: ch.start_position().row + 1,
                             arg_count: None,
+                            labels: None,
                         });
                     }
                 }
@@ -11841,6 +12176,7 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                     callee_name: name.to_string(),
                     line,
                     arg_count: None,
+                    labels: None,
                 });
             }
         }
@@ -11863,6 +12199,7 @@ fn emit_py_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                         callee_name: attr.to_string(),
                         line,
                         arg_count: None,
+                        labels: None,
                     });
                 }
             }
@@ -12156,6 +12493,7 @@ fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
                     callee_name: name.to_string(),
                     line,
                     arg_count: None,
+                    labels: None,
                 });
             }
         }
@@ -12175,6 +12513,7 @@ fn extract_py_decorator_call(node: Node, ctx: &mut ExtractCtx) {
                     callee_name: attr.to_string(),
                     line,
                     arg_count: None,
+                    labels: None,
                 });
             }
         }
@@ -12287,6 +12626,7 @@ fn extract_py_property_read<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>
         callee_name: attr.to_string(),
         line: node.start_position().row + 1,
         arg_count: None,
+        labels: None,
     });
 }
 
@@ -12540,6 +12880,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),
         ancestors: Vec::with_capacity(64),
         sibling_arena: Vec::with_capacity(64),
+        swift_params: Vec::new(),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);
 

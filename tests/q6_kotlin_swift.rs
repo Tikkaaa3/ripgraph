@@ -523,7 +523,7 @@ fn swift_extensions_stay_in_their_package_when_targets_share_a_name() {
 }
 
 #[test]
-fn swift_ambiguous_initializers_only_link_the_type() {
+fn swift_initializer_labels_pick_the_init() {
     let tmp = TempDir::new().unwrap();
     write_file(
         &tmp,
@@ -531,28 +531,159 @@ fn swift_ambiguous_initializers_only_link_the_type() {
         r#"struct Foo {
     init(count: Int) {}
     init(label: String) {}
+    init(_ a: Int) {}
+    init(_ b: String) {}
 }
 func makeFoo() { let _ = Foo(count: 1) }
+func makeOther(v: Int) { let _ = Foo(v) }
 "#,
     );
     ripgraph::index_repo(tmp.path(), 0, true).unwrap();
     let store = GraphStore::open(tmp.path()).unwrap();
     let symbols = store.all_symbols().unwrap();
-    let caller = symbols.iter().find(|s| s.name == "makeFoo").unwrap();
     let ty = symbols.iter().find(|s| s.name == "Foo").unwrap();
-    assert_eq!(
+    let init_at = |line: usize| {
         symbols
             .iter()
-            .filter(|s| s.qualified_name == "Foo::init")
-            .count(),
-        2
-    );
-    let links: Vec<_> = store
-        .all_edges()
-        .unwrap()
-        .into_iter()
-        .filter(|e| e.kind == EdgeKind::Calls && e.src_symbol_id == Some(caller.id))
-        .map(|e| e.dst_symbol_id)
+            .find(|s| s.qualified_name == "Foo::init" && s.start_line == line)
+            .unwrap()
+            .id
+    };
+    let edges = store.all_edges().unwrap();
+    let links = |caller: &str| {
+        let caller = symbols.iter().find(|s| s.name == caller).unwrap();
+        let mut out: Vec<_> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.src_symbol_id == Some(caller.id))
+            .map(|e| (e.dst_symbol_id, e.detail.to_string()))
+            .collect();
+        out.sort();
+        out
+    };
+    // `count:` fits one init.
+    let made = links("makeFoo");
+    assert_eq!(made.len(), 2, "{made:?}");
+    assert!(made.iter().any(|(d, _)| *d == Some(ty.id)));
+    assert!(made.iter().any(|(d, r)| *d == Some(init_at(2)) && r != "overload_ambiguous"));
+    // An unlabeled value of unknown type fits both `_` inits: both linked, marked ambiguous.
+    let other = links("makeOther");
+    let ambiguous: Vec<_> = other
+        .iter()
+        .filter(|(_, r)| r == "overload_ambiguous")
+        .map(|(d, _)| *d)
         .collect();
-    assert_eq!(links, [Some(ty.id)]);
+    assert_eq!(ambiguous.len(), 2, "{other:?}");
+    assert!(ambiguous.contains(&Some(init_at(4))) && ambiguous.contains(&Some(init_at(5))));
+}
+
+/// Swift call forms resolved by member kind, scope and argument labels (cgbench Swift report).
+#[test]
+fn swift_labels_implicit_members_ctor_forms_and_scope() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "Sources/App/Lib.swift",
+        r#"protocol Emitter {
+    func emit(_ d: String)
+}
+extension Emitter {
+    func emit(warning message: String) {}
+    func emit(error message: String) {}
+}
+final class Scope: Emitter {
+    func emit(_ d: String) {}
+}
+enum Kind {
+    case plain
+    case tagged(String)
+    static func make(name: String) -> Kind { .plain }
+}
+struct Version {
+    init(_ major: Int) {}
+}
+struct Config {
+    struct Version {
+        init(_ raw: Int) {}
+    }
+    let v: Config.Version = .init(1)
+}
+class Base {
+    init(base: Int) {}
+}
+final class Sub: Base {
+    init() { super.init(base: 1) }
+    convenience init(flag: Bool) { self.init() }
+}
+struct Loader {
+    func load() -> Int { 0 }
+    func load() async -> Int { 0 }
+}
+struct Pairs {
+    func check() {}
+}
+func XCTAssertEqual<T: Equatable, U: Equatable>(_ lhs: (T, U), _ rhs: (T, U)) {}
+struct Outer {
+    struct A { func run() { helper(1) } func helper(_ x: Int) {} }
+    struct B { func helper(_ x: Int) {} }
+}
+"#,
+    );
+    write_file(
+        &tmp,
+        "Sources/App/Use.swift",
+        r#"func useAll(scope: Scope, loader: Loader) async {
+    scope.emit(warning: "w")
+    let k: Kind = .tagged("x")
+    let m: Kind = .make(name: "n")
+    let v = Version(1)
+    _ = Pairs.check
+    _ = await loader.load()
+    XCTAssertEqual(v, 2)
+    XCTAssertEqual((1, 2), (1, 2))
+}
+"#,
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let edges = store.all_edges().unwrap();
+    let qn = |id: Option<i64>| {
+        id.and_then(|id| symbols.iter().find(|s| s.id == id))
+            .map(|s| format!("{}@{}", s.qualified_name, s.start_line))
+            .unwrap_or_default()
+    };
+    let calls_at = |file: &str, line: usize| {
+        let mut out: Vec<String> = edges
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
+                    && e.line == Some(line)
+                    && symbols.iter().any(|s| {
+                        Some(s.id) == e.src_symbol_id
+                            && store.all_files().unwrap().iter().any(|f| f.id == s.file_id && f.path.ends_with(file))
+                    })
+            })
+            .map(|e| qn(e.dst_symbol_id))
+            .collect();
+        out.sort();
+        out
+    };
+    // A label the class lacks: the protocol extension overload.
+    assert_eq!(calls_at("Use.swift", 2), ["Emitter::emit@5"]);
+    // Implicit members: an enum case and a static func of the declared type.
+    assert_eq!(calls_at("Use.swift", 3), ["Kind::tagged@13"]);
+    assert_eq!(calls_at("Use.swift", 4), ["Kind::make@14"]);
+    // A bare `Version(...)` outside `Config` is the top-level type, never `Config.Version`.
+    assert_eq!(calls_at("Use.swift", 5), ["Version::init@17", "Version@16"]);
+    // `await` picks the async overload.
+    assert_eq!(calls_at("Use.swift", 7), ["Loader::load@34"]);
+    // A tuple-taking helper needs tuple arguments.
+    assert!(calls_at("Use.swift", 8).is_empty(), "{:?}", calls_at("Use.swift", 8));
+    assert_eq!(calls_at("Use.swift", 9), ["XCTAssertEqual@39"]);
+    // `.init(...)` of a declared nested type; `super.init` / `self.init` by labels.
+    assert_eq!(calls_at("Lib.swift", 23), ["Config::Version::init@21", "Config::Version@20"]);
+    assert_eq!(calls_at("Lib.swift", 29), ["Base::init@26"]);
+    assert_eq!(calls_at("Lib.swift", 30), ["Sub::init@29", "Sub@28"]);
+    // A bare call finds the innermost enclosing type's member.
+    assert_eq!(calls_at("Lib.swift", 41), ["Outer::A::helper@41"]);
 }

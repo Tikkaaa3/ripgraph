@@ -18,6 +18,7 @@ pub mod reranker;
 pub mod resolver;
 pub mod setup;
 pub mod store;
+pub(crate) mod swift_args;
 pub(crate) mod symindex;
 pub mod ui;
 

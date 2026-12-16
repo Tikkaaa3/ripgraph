@@ -484,6 +484,13 @@ pub struct ParsedCall {
     pub line: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arg_count: Option<u8>,
+    /// Swift only: the call's argument shape, one comma-separated item per argument in order.
+    /// Each item is the argument label (`_` when unlabeled, `{` for an unlabeled trailing
+    /// closure) plus an optional `:` and shape code (`t` tuple literal, `c` closure, `a` array or
+    /// dictionary literal, `s` string literal, `l` other literal). A leading `^` marks a call
+    /// written under `await`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +533,9 @@ pub struct ParsedFile {
     pub file_fts_text: String,
     /// True when the tree-sitter parse tree contained one or more ERROR / MISSING nodes.
     pub has_parse_error: bool,
+    /// Swift functions and inits: `(start_line, parameter list)` in `swift_args::SwiftSig`'s
+    /// stored form, read from the whole declaration (stored signatures are cut at 180 chars).
+    pub swift_params: Vec<(usize, Box<str>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -656,6 +666,8 @@ pub fn intern_edge_detail(s: &str) -> Cow<'static, str> {
         "imported_ns_call" => Cow::Borrowed("imported_ns_call"),
         "unique_global" => Cow::Borrowed("unique_global"),
         "low_conf_global" => Cow::Borrowed("low_conf_global"),
+        "overload_ambiguous" => Cow::Borrowed("overload_ambiguous"),
+        "implicit_member" => Cow::Borrowed("implicit_member"),
         "static_class_ref" => Cow::Borrowed("static_class_ref"),
         "celery_task_call" => Cow::Borrowed("celery_task_call"),
         "py_property_self" => Cow::Borrowed("py_property_self"),

@@ -2,6 +2,9 @@ use crate::model::{FastMap, ParsedCall};
 use anyhow::{bail, Result};
 
 const FORMAT_VERSION: u8 = 2;
+/// Format 3 adds per-call argument labels (Swift). It is written only for blobs that carry
+/// labels, so other files keep format 2 and its one-bit line field.
+const FORMAT_VERSION_LABELS: u8 = 3;
 
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
@@ -57,7 +60,7 @@ pub fn encode<'a>(calls: &'a [ParsedCall]) -> Vec<u8> {
         }
     };
 
-    let mut encoded_calls: Vec<(usize, usize, usize, usize, Option<u8>)> =
+    let mut encoded_calls: Vec<(usize, usize, usize, usize, Option<u8>, usize)> =
         Vec::with_capacity(calls.len());
     for c in calls {
         let caller_sid = intern(&c.caller_qualified_name);
@@ -66,43 +69,60 @@ pub fn encode<'a>(calls: &'a [ParsedCall]) -> Vec<u8> {
             Some(r) => intern(r) + 1,
         };
         let callee_sid = intern(&c.callee_name);
-        encoded_calls.push((caller_sid, recv_sid_plus1, callee_sid, c.line, c.arg_count));
+        let labels_plus1 = match c.labels.as_deref() {
+            None => 0,
+            Some(l) => intern(l) + 1,
+        };
+        encoded_calls.push((caller_sid, recv_sid_plus1, callee_sid, c.line, c.arg_count, labels_plus1));
     }
+    let with_labels = encoded_calls.iter().any(|c| c.5 != 0);
 
     let str_bytes: usize = strings.iter().map(|s| s.len() + 2).sum();
     let mut out = Vec::with_capacity(16 + str_bytes + encoded_calls.len() * 6);
-    out.push(FORMAT_VERSION);
+    out.push(if with_labels { FORMAT_VERSION_LABELS } else { FORMAT_VERSION });
     write_varint(strings.len(), &mut out);
     for s in &strings {
         write_varint(s.len(), &mut out);
         out.extend_from_slice(s.as_bytes());
     }
     write_varint(encoded_calls.len(), &mut out);
-    for (caller_sid, recv_plus1, callee_sid, line, arg_count) in encoded_calls {
+    for (caller_sid, recv_plus1, callee_sid, line, arg_count, labels_plus1) in encoded_calls {
         write_varint(caller_sid, &mut out);
         write_varint(recv_plus1, &mut out);
         write_varint(callee_sid, &mut out);
-        match arg_count {
-            Some(argc) => {
-                write_varint((line << 1) | 1, &mut out);
-                out.push(argc);
-            }
-            None => {
-                write_varint(line << 1, &mut out);
-            }
+        let line_bits = if with_labels {
+            (line << 2) | (usize::from(labels_plus1 != 0) << 1)
+        } else {
+            line << 1
+        };
+        write_varint(line_bits | usize::from(arg_count.is_some()), &mut out);
+        if let Some(argc) = arg_count {
+            out.push(argc);
+        }
+        if labels_plus1 != 0 {
+            write_varint(labels_plus1 - 1, &mut out);
         }
     }
     out
 }
 
+/// Reads a call's line, argument count and (format 3) argument-label string id.
 #[inline]
-fn read_line_and_arity(blob: &[u8], pos: &mut usize, ver: u8) -> Result<(usize, Option<u8>)> {
+fn read_line_and_arity(
+    blob: &[u8],
+    pos: &mut usize,
+    ver: u8,
+) -> Result<(usize, Option<u8>, Option<usize>)> {
     let raw = read_varint(blob, pos)?;
     if ver == 1 {
-        return Ok((raw, None));
+        return Ok((raw, None, None));
     }
     let has_arg = (raw & 1) != 0;
-    let line = raw >> 1;
+    let (line, has_labels) = if ver >= FORMAT_VERSION_LABELS {
+        (raw >> 2, (raw & 2) != 0)
+    } else {
+        (raw >> 1, false)
+    };
     let arg_count = if has_arg {
         if *pos >= blob.len() {
             bail!("truncated arg_count in call blob");
@@ -113,7 +133,8 @@ fn read_line_and_arity(blob: &[u8], pos: &mut usize, ver: u8) -> Result<(usize, 
     } else {
         None
     };
-    Ok((line, arg_count))
+    let labels = if has_labels { Some(read_varint(blob, pos)?) } else { None };
+    Ok((line, arg_count, labels))
 }
 
 fn parse_string_table<'a>(blob: &'a [u8], pos: &mut usize) -> Result<(u8, Vec<&'a str>)> {
@@ -122,7 +143,7 @@ fn parse_string_table<'a>(blob: &'a [u8], pos: &mut usize) -> Result<(u8, Vec<&'
     }
     let ver = blob[0];
     *pos = 1;
-    if ver != 1 && ver != FORMAT_VERSION {
+    if ver != 1 && ver != FORMAT_VERSION && ver != FORMAT_VERSION_LABELS {
         bail!("unsupported call blob version {}", ver);
     }
     let n_strings = read_varint(blob, pos)?;
@@ -164,8 +185,9 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
     Ok(false)
 }
 
-/// One decoded call: (caller qname, receiver, callee name, line, argument count).
-pub type BorrowedCall<'a> = (&'a str, Option<&'a str>, &'a str, usize, Option<u8>);
+/// One decoded call: (caller qname, receiver, callee name, line, argument count, Swift argument
+/// labels as described on `ParsedCall::labels`).
+pub type BorrowedCall<'a> = (&'a str, Option<&'a str>, &'a str, usize, Option<u8>, Option<&'a str>);
 
 fn next_borrowed<'a>(
     blob: &'a [u8],
@@ -176,7 +198,15 @@ fn next_borrowed<'a>(
     let caller_sid = read_varint(blob, pos)?;
     let recv_plus1 = read_varint(blob, pos)?;
     let callee_sid = read_varint(blob, pos)?;
-    let (line, arg_count) = read_line_and_arity(blob, pos, ver)?;
+    let (line, arg_count, labels_sid) = read_line_and_arity(blob, pos, ver)?;
+    let labels = match labels_sid {
+        Some(sid) => Some(
+            *strings
+                .get(sid)
+                .ok_or_else(|| anyhow::anyhow!("invalid labels_sid {} in call blob", sid))?,
+        ),
+        None => None,
+    };
     let caller = *strings
         .get(caller_sid)
         .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
@@ -191,7 +221,7 @@ fn next_borrowed<'a>(
     let callee = *strings
         .get(callee_sid)
         .ok_or_else(|| anyhow::anyhow!("invalid callee_sid {} in call blob", callee_sid))?;
-    Ok((caller, recv, callee, line, arg_count))
+    Ok((caller, recv, callee, line, arg_count, labels))
 }
 
 /// Decode all calls from a call blob into borrowed `&str` tuples (zero String allocations),
@@ -268,7 +298,7 @@ pub fn decode(
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let (line, _) = read_line_and_arity(blob, &mut pos, ver)?;
+        let (line, _, _) = read_line_and_arity(blob, &mut pos, ver)?;
         let caller = *strings
             .get(caller_sid)
             .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
@@ -308,7 +338,7 @@ pub fn decode_matching_callee(
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let (line, _) = read_line_and_arity(blob, &mut pos, ver)?;
+        let (line, _, _) = read_line_and_arity(blob, &mut pos, ver)?;
         if callee_sid != target_sid {
             continue;
         }
@@ -363,7 +393,7 @@ pub fn visit_matching_callees(
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let (line, _) = read_line_and_arity(blob, &mut pos, ver)?;
+        let (line, _, _) = read_line_and_arity(blob, &mut pos, ver)?;
         if !wanted_sids.get(callee_sid).copied().unwrap_or(false) {
             continue;
         }
@@ -406,6 +436,7 @@ mod tests {
                 callee_name: "init_αβγ".to_string(),
                 line: 1,
                 arg_count: None,
+                labels: None,
             },
             ParsedCall {
                 caller_qualified_name: "Service::処理".to_string(),
@@ -413,6 +444,7 @@ mod tests {
                 callee_name: "send".to_string(),
                 line: 42,
                 arg_count: Some(2),
+                labels: None,
             },
             ParsedCall {
                 caller_qualified_name: "Service::処理".to_string(),
@@ -420,6 +452,7 @@ mod tests {
                 callee_name: "send".to_string(),
                 line: 99,
                 arg_count: Some(0),
+                labels: None,
             },
         ];
         let blob = encode(&calls);
@@ -466,6 +499,7 @@ mod tests {
                 callee_name: format!("callee_{}", i % 100),
                 line: i + 1,
                 arg_count: None,
+                labels: None,
             });
         }
         let blob = encode(&calls);
