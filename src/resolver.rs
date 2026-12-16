@@ -1328,6 +1328,27 @@ impl RustWorkspaceGraph {
         None
     }
 
+    /// Whether an `impl` in `impl_path` can be in scope for code in `caller_path` as a trait
+    /// implemented in the caller's crate: the same package, and the same target (each file or
+    /// directory under `tests/`, `benches/` or `examples/` is its own crate) or the package's
+    /// library, which those targets depend on.
+    fn same_target_or_lib(&self, impl_path: &str, caller_path: &str) -> bool {
+        let unit = |path: &str| -> Option<(String, Option<String>)> {
+            let pref = self.crate_prefix_of(path)?;
+            let rest = if pref.is_empty() { path } else { &path[pref.len() + 1..] };
+            let mut segs = rest.splitn(3, '/');
+            let first = segs.next().unwrap_or("");
+            let sub = matches!(first, "tests" | "benches" | "examples")
+                .then(|| segs.next().map(|second| format!("{first}/{second}")))
+                .flatten();
+            Some((pref.to_string(), sub))
+        };
+        match (unit(impl_path), unit(caller_path)) {
+            (Some((ip, isub)), Some((cp, csub))) => ip == cp && (isub.is_none() || isub == csub),
+            _ => false,
+        }
+    }
+
     /// True if `src_path` is legally allowed by `Cargo.toml` to depend on `dst_path`.
     /// When `src_path` is inside a known workspace crate `A`:
     /// - Same crate (`A == B`) is always reachable.
@@ -4621,6 +4642,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .filter_map(|(id, sig)| Some((id, crate::swift_args::parse(&sig)?)))
             .collect()
     });
+    // Ruby attribute readers and writers (`attr_reader :options`) by file and qualified name: a
+    // receiverless `options` in the class's methods calls the reader (the caller maps skip
+    // properties).
+    let mut ruby_attrs: HashMap<(i64, &str), &ResolverSymbol> = HashMap::new();
+    for s in &symbols {
+        if s.kind == SymbolKind::Property
+            && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Ruby)
+        {
+            ruby_attrs.entry((s.file_id, s.qualified_name())).or_insert(s);
+        }
+    }
     // Swift enum cases by name, for implicit member calls `.tagged(x)`; the name indexes skip
     // fields.
     let mut swift_enum_cases: HashMap<&str, Vec<&ResolverSymbol>> = HashMap::new();
@@ -4953,6 +4985,43 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
 
+            // Ruby looks a constant up in the enclosing namespaces, innermost first: `class Child
+            // < Base` in `Grape::Validators` is `Grape::Validators::Base`, not another `Base`.
+            if scoped_chosen.is_empty()
+                && src_file_opt.is_some_and(|f| f.language == Language::Ruby)
+            {
+                if let Some(cands) = syms_by_name.get(short_sup) {
+                    let sup = supertype_name.trim_start_matches("::");
+                    let mut scope: &str = sym_qname.as_str();
+                    loop {
+                        let parent = scope.rsplit_once("::").map(|(p, _)| p);
+                        let want = match parent {
+                            Some(p) => format!("{p}::{sup}"),
+                            None => sup.to_string(),
+                        };
+                        let hits: Vec<&ResolverSymbol> = cands
+                            .iter()
+                            .copied()
+                            .filter(|c| {
+                                Some(c.id) != src_sym_id
+                                    && is_class_like(c)
+                                    && c.qualified_name() == want
+                                    && file_by_id
+                                        .get(&c.file_id)
+                                        .is_some_and(|f| f.language == Language::Ruby)
+                            })
+                            .collect();
+                        if !hits.is_empty() {
+                            scoped_chosen = hits;
+                            break;
+                        }
+                        match parent {
+                            Some(p) => scope = p,
+                            None => break,
+                        }
+                    }
+                }
+            }
             let (chosen, inh_weight) = if !scoped_chosen.is_empty() {
                 (scoped_chosen, 0.94)
             } else if let Some(targets) = syms_by_name.get(short_sup) {
@@ -5348,6 +5417,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 // PHP marks `redirect()->m()` receivers as `@fncall:redirect`: a plain function's result.
                 let recv_fn_call = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("@fncall:"));
                 let receiver_s = recv_fn_call.or(receiver_s);
+                // Ruby `@rbself`: a receiver name that is no local (`scope.x`), a call on `self`
+                // resolved on the caller's class and its ancestors only.
+                let rb_self_only =
+                    src_file.language == Language::Ruby && receiver_s == Some("@rbself");
+                let receiver_s = if rb_self_only { None } else { receiver_s };
+                // Ruby `@new:Gem` (`Gem::Version.new`): a constructor call whose class sits under
+                // that namespace.
+                let (receiver_s, rb_new_ns) = match receiver_s {
+                    Some(r) if src_file.language == Language::Ruby && r.starts_with("@new:") => {
+                        (Some("@new"), Some(&r["@new:".len()..]))
+                    }
+                    other => (other, None),
+                };
                 // Swift closure parameters (`{ result in result.check(..) }`): `@clt:<Type>:<name>`
                 // or `@cl:<callee>:<i>:<name>`, typed by the closure `callee` takes.
                 let (receiver_s, closure_ty): (Option<&str>, Option<(String, TySource)>) =
@@ -5566,8 +5648,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 .is_some_and(|rest| rest.starts_with("::"))
                     })
             };
+            let in_rb_ns = |s: &&ResolverSymbol| {
+                rb_new_ns.is_none_or(|ns| {
+                    let qn = s.qualified_name();
+                    qn.strip_suffix(callee_name.as_str())
+                        .and_then(|head| head.strip_suffix("::"))
+                        .is_some_and(|head| {
+                            head == ns || head.ends_with(&format!("::{ns}"))
+                        })
+                })
+            };
             let is_ctor_target = |s: &&ResolverSymbol| {
-                (matches!(s.kind, SymbolKind::Class | SymbolKind::Struct)
+                in_rb_ns(s)
+                    && (matches!(s.kind, SymbolKind::Class | SymbolKind::Struct)
                     || (src_file.language == Language::Swift && s.kind == SymbolKind::Enum)
                     || (matches!(
                         src_file.language,
@@ -5681,7 +5774,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
                         {
                             for s in list {
-                                if is_ctor_target(s) {
+                                // TS constructs classes only: an unbound `new Response(..)` is
+                                // the Web API class, not an imported module's function.
+                                if is_ctor_target(s)
+                                    && (s.kind == SymbolKind::Class
+                                        || !matches!(
+                                            src_file.language,
+                                            Language::TypeScript | Language::Tsx
+                                        ))
+                                {
                                     class_hits.push((*s, 0.90, "new_imported"));
                                 }
                             }
@@ -5712,6 +5813,27 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .filter(|s| {
                             is_ctor_target(s)
                                 && !hidden_from_global(src_file, s)
+                                // TS constructs classes only: an unbound `new Response(..)` is
+                                // the Web API class, not a repo's `const Response = (..) => ..`.
+                                && (s.kind == SymbolKind::Class
+                                    || !matches!(
+                                        src_file.language,
+                                        Language::TypeScript | Language::Tsx
+                                    ))
+                                // A class declared in another test file (in its `describe(..)`
+                                // callback, or exported to tests that import it) is not a
+                                // global of this module.
+                                && !(s.file_id != src_file.id
+                                    && matches!(
+                                        src_file.language,
+                                        Language::TypeScript | Language::Tsx | Language::JavaScript
+                                    )
+                                    && (file_by_id.get(&s.file_id).is_some_and(|f| f.is_test)
+                                        || s.qualified_name().split("::").any(|seg| {
+                                            seg.starts_with("describe:")
+                                                || seg.starts_with("it(")
+                                                || seg.starts_with("test(")
+                                        })))
                                 && file_by_id.get(&s.file_id).is_some_and(|df| {
                                     languages_compatible(src_file.language, df.language)
                                 })
@@ -8112,6 +8234,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                                 || (src_file.language == Language::Rust
                                                     && rust_ws.crate_prefix_of(sp)
                                                         == rust_ws.crate_prefix_of(cls_path))
+                                                // A local trait implemented for a foreign type
+                                                // (`impl PackageIdSpecQuery for PackageIdSpec`
+                                                // in the caller's crate).
+                                                || (src_file.language == Language::Rust
+                                                    && rust_ws.same_target_or_lib(sp, &src_file.path))
                                                 || (src_file.language == Language::Go
                                                     && parent_dir(sp) == parent_dir(cls_path))
                                                 || (matches!(
@@ -8987,15 +9114,33 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             resolved.push((*dst, 0.96, "self_method"));
                         }
                     }
+                    // The class's own `attr_reader` / `attr_accessor` (`options[:message]`).
+                    if resolved.is_empty() {
+                        if let Some(dst) = ruby_attrs.get(&(*file_id, candidate_qname.as_str())) {
+                            resolved.push((*dst, 0.96, "self_attr"));
+                        }
+                    }
                     if resolved.is_empty() {
                         if let Some(list) = syms_by_type_method
                             .get(&(owner_short, callee_name.as_str()))
                         {
+                            // A reopened class has the caller's qualified owner name, not just its
+                            // short name (`Grape::Middleware::Base` is not
+                            // `Grape::Validations::Validators::Base`).
+                            let same_owner = |qn: &str| -> bool {
+                                let Some((o, _)) = qn.rsplit_once("::") else {
+                                    return true;
+                                };
+                                o == owner
+                                    || o.ends_with(&format!("::{owner}"))
+                                    || owner.ends_with(&format!("::{o}"))
+                            };
                             let reopened: Vec<&ResolverSymbol> = list
                                 .iter()
                                 .copied()
                                 .filter(|s| {
                                     Some(s.id) != src_sym_id
+                                        && same_owner(s.qualified_name())
                                         && file_by_id
                                             .get(&s.file_id)
                                             .is_some_and(|f| f.language == Language::Ruby)
@@ -9028,7 +9173,41 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             }
                         }
                     }
+                    // An ancestor's `attr_reader` (`config` of `RuboCop::Cop::Base` in a cop).
+                    if resolved.is_empty() {
+                        if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
+                            let mut seen: HashSet<i64> = HashSet::default();
+                            seen.insert(cls.id);
+                            let mut level: Vec<i64> = vec![cls.id];
+                            for _ in 0..6 {
+                                let mut next: Vec<i64> = Vec::new();
+                                for id in &level {
+                                    for &b in resolved_bases_by_sym_id.get(id).into_iter().flatten() {
+                                        if !seen.insert(b) {
+                                            continue;
+                                        }
+                                        let Some(base) = sym_by_id.get(&b) else {
+                                            continue;
+                                        };
+                                        let qn = format!("{}::{}", base.qualified_name(), callee_name);
+                                        if let Some(dst) = ruby_attrs.get(&(base.file_id, qn.as_str())) {
+                                            resolved.push((*dst, 0.94, "inherited_self_attr"));
+                                        }
+                                        next.push(b);
+                                    }
+                                }
+                                if !resolved.is_empty() || next.is_empty() {
+                                    break;
+                                }
+                                level = next;
+                            }
+                        }
+                    }
                 }
+            }
+
+            if rb_self_only && resolved.is_empty() {
+                continue;
             }
 
             // 1b: Same-file symbol (plus Go same-package sibling `.go` files in the same directory)

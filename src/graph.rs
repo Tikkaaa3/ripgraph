@@ -3181,7 +3181,9 @@ impl CodeGraph {
                 if !owner_exact.is_empty() {
                     if let Some(raw_list) = self.raw_calls_by_callee.get(owner_exact) {
                         for (fid, _caller_qname, recv, line) in raw_list {
-                            if !matches!(recv.as_deref(), Some("@new") | Some("@type")) {
+                            if !(matches!(recv.as_deref(), Some("@new") | Some("@type"))
+                                || recv.as_deref().is_some_and(|r| r.starts_with("@new:")))
+                            {
                                 continue;
                             }
                             if resolved_call_names_at_line.contains(&(*fid, *line, target.name.as_str()))
@@ -3670,6 +3672,18 @@ impl CodeGraph {
         if matches!(target.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum) {
             let init_qn = format!("{}::init", target.qualified_name);
             let prefix = format!("{}::", target.qualified_name);
+            // Another declaration with this qualified name (test files each declaring `struct Foo`)
+            // owns the members inside it; extensions declare no symbol.
+            let others: Vec<(i64, usize, usize)> = self
+                .symbols
+                .values()
+                .filter(|s| {
+                    s.id != target.id
+                        && s.qualified_name == target.qualified_name
+                        && matches!(s.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum)
+                })
+                .map(|s| (s.file_id, s.start_line, s.end_line))
+                .collect();
             let mut inits: Vec<i64> = self
                 .symbols
                 .values()
@@ -3680,6 +3694,15 @@ impl CodeGraph {
                             && s.qualified_name
                                 .strip_prefix(&prefix)
                                 .is_some_and(|rest| !rest.contains("::"))
+                })
+                .filter(|s| {
+                    let line = s.start_line;
+                    s.file_id == target.file_id
+                        && target.start_line <= line
+                        && line <= target.end_line
+                        || !others
+                            .iter()
+                            .any(|&(fid, a, b)| fid == s.file_id && a <= line && line <= b)
                 })
                 .map(|s| s.id)
                 .collect();
@@ -3703,7 +3726,7 @@ impl CodeGraph {
                 if let Some(dst_sid) = e.dst_symbol_id {
                     if !fwd_srcs.contains(&dst_sid) {
                         if let Some(s) = self.symbols.get(&dst_sid) {
-                            if fwd_seen.insert((s.file_id, s.qualified_name.as_str(), e.line)) {
+                            if fwd_seen.insert((s.id, e.line)) {
                                 scored_fwd.push((e.weight, s));
                             }
                         }
@@ -3780,7 +3803,7 @@ impl CodeGraph {
                     });
                     let mut sites = HashSet::new();
                     for (_, call_line, dst_sym) in cands.into_iter()
-                        .filter(|(_, line, dst)| sites.insert((*line, dst.file_id, dst.qualified_name.as_str())))
+                        .filter(|(_, line, dst)| sites.insert((*line, dst.id)))
                         .take(if hop == 1 { usize::MAX } else { 6 })
                     {
                         if !visited_fwd.insert(dst_sym.id) {
@@ -3943,10 +3966,20 @@ impl CodeGraph {
             // OR as a bare indexed/on-disk file path (`tokio/src/runtime/runtime.rs`, `Cargo.toml`).
             let hits = self.find_target_symbols(spec);
             if let Some(first) = hits.first() {
-                // Overloads: every definition of that name in the same file, in line order.
+                // Overloads: every definition of that name in the same file, in line order. A
+                // `file:name` spec without a type also takes same-name members of other types
+                // there (two `validate` methods in one file): the spec cannot tell them apart.
+                let short_in_file = Self::split_path_and_sym(spec).and_then(|(_, sym)| {
+                    let unqualified = !sym.contains("::") && !sym.contains('.') && !sym.contains('#');
+                    (unqualified && first.name == sym).then_some(sym)
+                });
                 let mut same: Vec<&Symbol> = hits
                     .iter()
-                    .filter(|s| s.file_id == first.file_id && s.qualified_name == first.qualified_name)
+                    .filter(|s| {
+                        s.file_id == first.file_id
+                            && (s.qualified_name == first.qualified_name
+                                || short_in_file.is_some_and(|n| s.name == n && s.kind == first.kind))
+                    })
                     .collect();
                 same.sort_by_key(|s| (s.start_line, s.end_line));
                 same.dedup_by_key(|s| (s.start_line, s.end_line));

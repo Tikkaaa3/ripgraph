@@ -3562,10 +3562,13 @@ fn extract_symbol<'a, 't>(
                     if ctx.language == Language::JavaScript {
                         // Q5.4: `module.exports = function noopSet() {}` -> keep `noopSet` (never `module::exports`!)
                         if lhs_txt == "module.exports" {
+                            // An anonymous one (`module.exports = function (fastify, opts) {}`)
+                            // is the module's `exports`.
                             let fn_name = right
                                 .child_by_field_id(ctx.ids.f_name)
                                 .map(|n| ctx.text(n).trim())
-                                .filter(|s| is_ident(s))?;
+                                .filter(|s| is_ident(s))
+                                .unwrap_or("exports");
                             return Some((
                                 make_sym(
                                     fn_name,
@@ -9944,6 +9947,16 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     // A `match`, `if`, block, loop or closure value has the type of its arms or
                     // body, not of the first path in its text (`match self.ignore {
                     // RootIgnore::Unloaded(ref i) => i.clone(), .. }` is not a `RootIgnore`).
+                    if ctx.kind_of(val) == "closure_expression" {
+                        // `let f = |c: Execs| -> Execs { .. }`: `f(x).run()` is a call on an
+                        // `Execs`, so the declared return type types the name.
+                        let ret = val
+                            .child_by_field_id(ctx.ids.f_return_type)
+                            .map(|t| clean_type_name(ctx.text(t)))
+                            .filter(|t| !t.is_empty());
+                        ctx.bind_local(var, ret.unwrap_or_else(|| "@local".to_string()));
+                        return;
+                    }
                     if matches!(
                         ctx.kind_of(val),
                         "match_expression"
@@ -9952,9 +9965,17 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                             | "unsafe_block"
                             | "async_block"
                             | "loop_expression"
-                            | "closure_expression"
                     ) {
-                        ctx.bind_local(var, "@local".to_string());
+                        // `let summary = match pair { Some(p) => summary.with(p), None => summary }`
+                        // rebinds the name to a value of its own type: keep the earlier binding
+                        // (a `summary: Summary` parameter types the calls before and after).
+                        let keeps_type = ctx
+                            .lookup_local_type(var)
+                            .is_some_and(|t| !t.starts_with('@'))
+                            && rust_value_yields_var(val, var, ctx, 0);
+                        if !keeps_type {
+                            ctx.bind_local(var, "@local".to_string());
+                        }
                         return;
                     }
                     let vtxt = ctx.text(val).trim();
@@ -10669,9 +10690,29 @@ fn extract_call<'a, 't>(
                                     .map(|c| c.is_ascii_uppercase())
                                     .unwrap_or(false)
                             {
+                                // `Gem::Version.new`: the namespace rides on the receiver
+                                // (`@new:Gem`) so only a class under it matches.
+                                let raw_recv = node
+                                    .child_by_field_id(ctx.ids.f_receiver)
+                                    .map(|r| ctx.text(r))
+                                    .unwrap_or(recv.as_str());
+                                let ns = raw_recv
+                                    .trim()
+                                    .trim_start_matches("::")
+                                    .rsplit_once("::")
+                                    .map(|(ns, _)| ns.trim())
+                                    .filter(|ns| {
+                                        ns.split("::").all(|seg| {
+                                            is_ident(seg)
+                                                && seg.starts_with(|c: char| c.is_ascii_uppercase())
+                                        })
+                                    });
                                 ctx.calls.push(ParsedCall {
                                     caller_qualified_name: ctx.current_caller(),
-                                    receiver: Some("@new".to_string()),
+                                    receiver: Some(match ns {
+                                        Some(ns) => format!("@new:{ns}"),
+                                        None => "@new".to_string(),
+                                    }),
                                     callee_name: cls_ty,
                                     line: call_line,
                                     arg_count: None,
@@ -10749,13 +10790,29 @@ fn extract_call<'a, 't>(
                     return;
                 }
                 if pk == "call"
-                    && (parent
+                    && parent
                         .child_by_field_id(ctx.ids.f_method)
                         .is_some_and(|m| m.id() == node.id())
-                        || parent
-                            .child_by_field_id(ctx.ids.f_receiver)
-                            .is_some_and(|r| r.id() == node.id()))
                 {
+                    return;
+                }
+                // A receiver that is no local (`scope.full_name(x)` with `attr_reader :scope`)
+                // calls a method of `self`: `@rbself` resolves it on the caller's class only.
+                if pk == "call"
+                    && parent
+                        .child_by_field_id(ctx.ids.f_receiver)
+                        .is_some_and(|r| r.id() == node.id())
+                {
+                    if ctx.lookup_local_type(ident).is_none() {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: Some("@rbself".to_string()),
+                            callee_name: ident.to_string(),
+                            line: fallback_line,
+                            arg_count: None,
+                            labels: None,
+                        });
+                    }
                     return;
                 }
                 if matches!(pk, "assignment" | "operator_assignment")
@@ -13558,5 +13615,43 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+/// Whether a Rust `match` / `if` / block value has an arm or branch whose value is the bare
+/// name `var` (`None => summary`): the rebinding then has the type `var` had.
+fn rust_value_yields_var(node: Node, var: &str, ctx: &ExtractCtx, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let yields = |n: Node| -> bool {
+        let t = ctx.text(n).trim().trim_end_matches(',').trim();
+        t == var || rust_value_yields_var(n, var, ctx, depth + 1)
+    };
+    match ctx.kind_of(node) {
+        "match_expression" => {
+            let Some(body) = node.child_by_field_id(ctx.ids.f_body) else {
+                return false;
+            };
+            let mut cur = body.walk();
+            let arms: Vec<Node> = body.named_children(&mut cur).collect();
+            arms.into_iter().any(|arm| {
+                ctx.kind_of(arm) == "match_arm"
+                    && arm.child_by_field_id(ctx.ids.f_value).is_some_and(yields)
+            })
+        }
+        "if_expression" => {
+            node.child_by_field_id(ctx.ids.f_consequence).is_some_and(yields)
+                || node.child_by_field_id(ctx.ids.f_alternative).is_some_and(|alt| {
+                    let mut cur = alt.walk();
+                    let kids: Vec<Node> = alt.named_children(&mut cur).collect();
+                    kids.into_iter().any(yields)
+                })
+        }
+        "block" | "unsafe_block" | "async_block" => {
+            let count = node.named_child_count();
+            count > 0 && node.named_child((count - 1) as u32).is_some_and(yields)
+        }
+        _ => false,
     }
 }

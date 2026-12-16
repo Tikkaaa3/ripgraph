@@ -4293,6 +4293,35 @@ impl GraphStore {
     }
 
     /// Fast file-scoped symbol loader for `slice`, `slice --outline`, and `map` (avoids loading all 46K+ symbols!).
+    /// Every symbol in one file with this name (a definition, its overloads, and same-name
+    /// members of other types there).
+    pub fn symbols_in_file_named(&self, file_id: i64, name: &str) -> Result<Vec<Symbol>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             WHERE s.file_id = ?1 AND s.name = ?2
+             ORDER BY s.start_line",
+        )?;
+        let rows = stmt.query_map(params![file_id, name], |r| {
+            Ok(Symbol {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                file_path: r.get(2)?,
+                name: r.get(3)?,
+                qualified_name: r.get(4)?,
+                kind: SymbolKind::from_str(r.get_ref(5)?.as_str()?),
+                start_line: r.get::<_, i64>(6)? as usize,
+                end_line: r.get::<_, i64>(7)? as usize,
+                signature: r.get(8)?,
+                doc: r.get(9)?,
+                exported: r.get::<_, i64>(10)? != 0,
+                is_test: r.get::<_, i64>(11)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn symbols_for_file_ids(&self, file_ids: &[i64]) -> Result<Vec<Symbol>> {
         if file_ids.is_empty() {
             return Ok(Vec::new());
@@ -4649,30 +4678,73 @@ impl GraphStore {
     }
 
     /// Ids of a type's `init` methods and properties (Swift), in its declaration or any extension.
-    pub fn type_init_ids(&self, type_qname: &str) -> Result<Vec<i64>> {
+    /// Several types can share a qualified name (test files each declaring `struct Foo`): a member
+    /// inside another declaration of that name belongs to that one, not to `target`.
+    pub fn type_init_ids(&self, target: &Symbol) -> Result<Vec<i64>> {
+        let type_qname = target.qualified_name.as_str();
+        // (id, file_id, start_line)
+        let mut members: Vec<(i64, i64, usize)> = Vec::new();
         let mut stmt = self.conn.prepare_cached(
-            "SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id
+            "SELECT s.id, s.file_id, s.start_line FROM symbols s JOIN files f ON f.id = s.file_id
              WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.qualified_name = ?1
                AND s.kind = 'method' AND f.language = 'swift'",
         )?;
-        let rows = stmt.query_map([format!("{type_qname}::init")], |r| r.get::<_, i64>(0))?;
-        let mut ids: Vec<i64> = rows.collect::<std::result::Result<_, _>>()?;
+        let rows = stmt.query_map([format!("{type_qname}::init")], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize))
+        })?;
+        for row in rows {
+            members.push(row?);
+        }
         // Its properties too: calls in initializers, getters and wrapper attributes belong to them.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT s.id, s.qualified_name FROM symbols s JOIN files f ON f.id = s.file_id
+            "SELECT s.id, s.qualified_name, s.file_id, s.start_line FROM symbols s
+             JOIN files f ON f.id = s.file_id
              WHERE s.qualified_name >= ?1 COLLATE NOCASE AND s.qualified_name < ?2 COLLATE NOCASE
                AND s.kind = 'property' AND f.language = 'swift'",
         )?;
         let prefix = format!("{type_qname}::");
         let rows = stmt.query_map([prefix.clone(), format!("{type_qname}:;")], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)? as usize,
+            ))
         })?;
         for row in rows {
-            let (id, qn) = row?;
+            let (id, qn, fid, line) = row?;
             if qn.strip_prefix(&prefix).is_some_and(|rest| !rest.contains("::")) {
-                ids.push(id);
+                members.push((id, fid, line));
             }
         }
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Other declarations with this qualified name (extensions declare no symbol).
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_id, start_line, end_line FROM symbols
+             WHERE qualified_name = ?1 COLLATE NOCASE AND qualified_name = ?1
+               AND kind IN ('class', 'struct', 'enum') AND id != ?2",
+        )?;
+        let others: Vec<(i64, usize, usize)> = stmt
+            .query_map(rusqlite::params![type_qname, target.id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut ids: Vec<i64> = members
+            .into_iter()
+            .filter(|&(_, fid, line)| {
+                let in_target =
+                    fid == target.file_id && target.start_line <= line && line <= target.end_line;
+                in_target
+                    || !others
+                        .iter()
+                        .any(|&(ofid, os, oe)| ofid == fid && os <= line && line <= oe)
+            })
+            .map(|(id, _, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
         Ok(ids)
     }
 
@@ -7511,7 +7583,7 @@ impl GraphStore {
         let mut fwd_frontier: Vec<i64> = vec![target.id];
         // A Swift type's callees include the calls its inits make.
         if matches!(target.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum) {
-            for id in self.type_init_ids(&target.qualified_name)? {
+            for id in self.type_init_ids(&target)? {
                 if visited_fwd.insert(id) {
                     fwd_frontier.push(id);
                 }

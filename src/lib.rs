@@ -3069,21 +3069,37 @@ pub fn run_slice(
                         let hits = store.find_target_symbols_sql(s, 1, false)?;
                         if hits.is_empty() {
                             any_miss = true;
-                        } else {
-                            for sym in hits {
-                                matched_fids.push(sym.file_id);
-                                if seen_sym_ids.insert(sym.id) {
-                                    matched_syms.push(sym);
+                        }
+                        for sym in hits {
+                            matched_fids.push(sym.file_id);
+                            // Every definition of that name in the file (overloads, and
+                            // same-name members of other types), whatever else the batch holds.
+                            for o in store.symbols_in_file_named(sym.file_id, &sym.name)? {
+                                if seen_sym_ids.insert(o.id) {
+                                    matched_syms.push(o);
                                 }
+                            }
+                            if seen_sym_ids.insert(sym.id) {
+                                matched_syms.push(sym);
                             }
                         }
                     }
                 }
             } else {
-                let hits = store.find_target_symbols_sql(s, 1, false)?;
+                // Callers break ties between same-ranked definitions (`Fn` in `src/` over a
+                // vendored `libs/` copy), as `impact` does.
+                let hits = store.find_target_symbols_sql(s, 1, true)?;
                 if !hits.is_empty() {
                     for sym in hits {
                         matched_fids.push(sym.file_id);
+                        // Its overloads: same file, same qualified name.
+                        for o in store.symbols_in_file_named(sym.file_id, &sym.name)?
+                            .into_iter()
+                            .filter(|o| o.qualified_name == sym.qualified_name) {
+                            if seen_sym_ids.insert(o.id) {
+                                matched_syms.push(o);
+                            }
+                        }
                         if seen_sym_ids.insert(sym.id) {
                             matched_syms.push(sym);
                         }

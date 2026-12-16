@@ -652,6 +652,8 @@ pub fn intern_edge_detail(s: &str) -> Cow<'static, str> {
         "escaping_fn" => Cow::Borrowed("escaping_fn"),
         "nested_def" => Cow::Borrowed("nested_def"),
         "self_method" => Cow::Borrowed("self_method"),
+        "self_attr" => Cow::Borrowed("self_attr"),
+        "inherited_self_attr" => Cow::Borrowed("inherited_self_attr"),
         "inherited_self_method" => Cow::Borrowed("inherited_self_method"),
         "super_method" => Cow::Borrowed("super_method"),
         "subclass_method" => Cow::Borrowed("subclass_method"),
