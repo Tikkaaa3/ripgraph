@@ -390,3 +390,74 @@ public class Runner {
         "both paramSvc.Current.Save() and item.Owner.Save() must resolve to Customer::Save; got {run_saves}"
     );
 }
+
+#[test]
+fn java_same_arity_overloads_and_name_guessed_external_receivers() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/org/x/io/IOUtils.java",
+        r#"package org.x.io;
+
+public class IOUtils {
+    public static long consume(final java.io.InputStream input) { return 0; }
+    public static long consume(final java.io.Reader input) { return 1; }
+    public static void copy(Object a, Object b) {}
+    public static void copy(Object a, String b) {}
+    public static void copy(String a, Object b) {}
+    public static void copy(String a, String b) {}
+}
+"#,
+    );
+    write_file(
+        &tmp,
+        "src/main/java/org/x/io/FileUtils.java",
+        r#"package org.x.io;
+
+public class FileUtils {
+    public static void checksum(java.io.InputStream in) {
+        IOUtils.consume(in);
+        IOUtils.copy(in, in);
+    }
+
+    public static void run(java.util.List<Object> list) {
+        list.forEach(cmd -> cmd.assertExitCode(2));
+    }
+}
+"#,
+    );
+    write_file(
+        &tmp,
+        "src/main/java/org/x/io/Harness.java",
+        r#"package org.x.io;
+
+public class Harness {
+    private ProcessBuilder cmd;
+    public void assertExitCode(int code) {}
+}
+"#,
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let edges = store.all_edges().unwrap();
+    let files = store.all_files().unwrap();
+    let fu = files.iter().find(|f| f.path.ends_with("FileUtils.java")).unwrap().id;
+    let at = |line: usize| {
+        let mut out: Vec<String> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.src_file_id == fu && e.line == Some(line))
+            .filter_map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id))
+            .map(|s| format!("{}@{}", s.qualified_name, s.start_line))
+            .collect();
+        out.sort();
+        out
+    };
+    // Two same-arity overloads of a same-package class: both, marked ambiguous.
+    assert_eq!(at(5), ["IOUtils::consume@4", "IOUtils::consume@5"]);
+    // Four never fan out.
+    assert!(at(6).is_empty(), "{:?}", at(6));
+    // `cmd` is typed only by a same-named field elsewhere (`ProcessBuilder`, not in the repo):
+    // that guess still allows a method name unique in the repo.
+    assert_eq!(at(10), ["Harness::assertExitCode@5"]);
+}

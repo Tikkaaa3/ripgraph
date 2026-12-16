@@ -14,7 +14,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "55";
+const SCHEMA_VERSION: &str = "56";
 
 /// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
 pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {
@@ -4648,7 +4648,7 @@ impl GraphStore {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Ids of a type's `init` methods (Swift), in its declaration or any extension.
+    /// Ids of a type's `init` methods and properties (Swift), in its declaration or any extension.
     pub fn type_init_ids(&self, type_qname: &str) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id
@@ -4656,7 +4656,24 @@ impl GraphStore {
                AND s.kind = 'method' AND f.language = 'swift'",
         )?;
         let rows = stmt.query_map([format!("{type_qname}::init")], |r| r.get::<_, i64>(0))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let mut ids: Vec<i64> = rows.collect::<std::result::Result<_, _>>()?;
+        // Its properties too: calls in initializers, getters and wrapper attributes belong to them.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.qualified_name FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.qualified_name >= ?1 COLLATE NOCASE AND s.qualified_name < ?2 COLLATE NOCASE
+               AND s.kind = 'property' AND f.language = 'swift'",
+        )?;
+        let prefix = format!("{type_qname}::");
+        let rows = stmt.query_map([prefix.clone(), format!("{type_qname}:;")], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, qn) = row?;
+            if qn.strip_prefix(&prefix).is_some_and(|rest| !rest.contains("::")) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     /// Signatures of every Swift function and method, for overload matching by argument labels

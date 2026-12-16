@@ -687,3 +687,106 @@ struct Outer {
     // A bare call finds the innermost enclosing type's member.
     assert_eq!(calls_at("Lib.swift", 41), ["Outer::A::helper@41"]);
 }
+
+#[test]
+fn swift_property_callers_local_functions_and_slice_overloads() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "Sources/App/Help.swift",
+        r#"struct Help {
+    var visibility: Int
+    init(visibility: Int) {
+        self.visibility = visibility
+    }
+    static var hidden: Help {
+        Help(visibility: 1)
+    }
+    var guid: String { guid(suffix: nil) }
+    func guid(suffix: String?) -> String { "" }
+    func guid(prefix: Int) -> String { "" }
+}
+func run() {
+    func step(_ args: String..., verbose: Bool = true) {}
+    step("a", "b")
+}
+func other() {
+    func step(_ args: String...) {}
+    step("c")
+}
+"#,
+    );
+    write_file(
+        &tmp,
+        "Sources/App/Term.swift",
+        r#"struct Term {
+    func intersect(with other: Term) -> Term? { nil }
+    func intersect(withRequirement r: Int) -> Term? { nil }
+    func difference(with other: Term) -> Term? {
+        self.intersect(with: other)
+    }
+    func log(changes: [(Int, String)]) {}
+    func run(_ c: [(Int, String)]) {
+        self.log(changes: c)
+    }
+    @_disfavoredOverload
+    static func message(for e: Int) -> String { "" }
+    static func message(for e: Int, columns: Int? = nil) -> String { "" }
+    static func use() -> String { message(for: 1) }
+}
+"#,
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let edges = store.all_edges().unwrap();
+    let qn = |id: Option<i64>| {
+        id.and_then(|id| symbols.iter().find(|s| s.id == id))
+            .map(|s| format!("{}@{}", s.qualified_name, s.start_line))
+            .unwrap_or_default()
+    };
+    let files = store.all_files().unwrap();
+    let file_id = |name: &str| files.iter().find(|f| f.path.ends_with(name)).unwrap().id;
+    let (help, term) = (file_id("Help.swift"), file_id("Term.swift"));
+    let at_in = |fid: i64, line: usize| {
+        let mut out: Vec<(String, String)> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.src_file_id == fid && e.line == Some(line))
+            .map(|e| (qn(e.src_symbol_id), qn(e.dst_symbol_id)))
+            .collect();
+        out.sort();
+        out
+    };
+    let at = |line: usize| at_in(help, line);
+    // A call in a computed property belongs to the property, so `Help` lists it as a caller.
+    assert_eq!(
+        at(7),
+        [
+            ("Help::hidden@6".to_string(), "Help::init@3".to_string()),
+            ("Help::hidden@6".to_string(), "Help@1".to_string()),
+        ]
+    );
+    // A property calling the same-named method is not recursion.
+    assert_eq!(at(9), [("Help::guid@9".to_string(), "Help::guid@10".to_string())]);
+    // A local function of the caller shadows another body's local function of that name.
+    assert_eq!(at(15), [("run@13".to_string(), "step@14".to_string())]);
+    assert_eq!(at(19), [("other@17".to_string(), "step@18".to_string())]);
+    // `self.f(...)` picks among every overload of `f` by labels.
+    let dst = |line: usize| at_in(term, line).into_iter().map(|(_, d)| d).collect::<Vec<_>>();
+    assert_eq!(dst(5), ["Term::intersect@2"]);
+    // A labeled argument binds to an array-of-tuples parameter.
+    assert_eq!(dst(9), ["Term::log@7"]);
+    // `@_disfavoredOverload` loses to an overload that also fits.
+    assert_eq!(dst(14), ["Term::message@13"]);
+
+    // `slice file:name` returns every overload in the file.
+    let out = ripgraph::run_slice(
+        tmp.path(),
+        &["Sources/App/Help.swift:guid".to_string()],
+        4000,
+        OutputFormat::Json,
+        false,
+    )
+    .unwrap();
+    assert!(out.contains("L10-10") && out.contains("L11-11"), "{out}");
+}

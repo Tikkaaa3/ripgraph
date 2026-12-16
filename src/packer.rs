@@ -1432,21 +1432,33 @@ pub fn pack_impact_result(
     if show_forward_chains && !report.forward_chains.is_empty() {
         let mut sec = if format == OutputFormat::Xml {
             format!(
-                "<forward_call_chains count=\"{}\">\n",
-                report.forward_chains.len()
+                "<forward_call_chains count=\"{}\" hop1=\"{}\">\n",
+                report.forward_chains.len(),
+                report.forward_hop1
             )
         } else {
             format!(
-                "### Multi-Hop Forward Call Chains ({})\n",
-                report.forward_chains.len()
+                "### Multi-Hop Forward Call Chains ({}, {} direct)\n",
+                report.forward_chains.len(),
+                report.forward_hop1
             )
         };
+        let mut shown = 0usize;
         for ch in &report.forward_chains {
             let line = format!("  {}\n", ch);
-            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 18 > hard_limit {
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 40 > hard_limit {
                 break;
             }
             sec.push_str(&line);
+            shown += 1;
+        }
+        if shown < report.forward_chains.len() {
+            let cut_hop1 = report.forward_hop1.saturating_sub(shown);
+            sec.push_str(&format!(
+                "  ... (+{} more, {} of them direct callees; raise --budget to list them)\n",
+                report.forward_chains.len() - shown,
+                cut_hop1
+            ));
         }
         if format == OutputFormat::Xml {
             sec.push_str("</forward_call_chains>\n\n");

@@ -830,6 +830,30 @@ fn parse_file_from_bytes_detailed(
         }
     }
 
+    // Swift: a call in a type body outside any function sits in a property (an initializer, a
+    // computed getter, a wrapper attribute): that property is its caller, not the type, so
+    // `static var hidden: Help { Help(visibility: .hidden) }` is a caller of `Help`.
+    if language == Language::Swift {
+        let props: Vec<(&str, &str, usize, usize)> = ctx
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Property)
+            .filter_map(|s| {
+                let (owner, _) = s.qualified_name.rsplit_once("::")?;
+                Some((s.qualified_name.as_str(), owner, s.start_line, s.end_line))
+            })
+            .collect();
+        if !props.is_empty() {
+            for c in &mut ctx.calls {
+                if let Some(p) = props.iter().find(|p| {
+                    p.1 == c.caller_qualified_name && p.2 <= c.line && c.line <= p.3
+                }) {
+                    c.caller_qualified_name = p.0.to_string();
+                }
+            }
+        }
+    }
+
     ParseOutcome::Parsed(ParsedFile {
         rel_path: rel_path.to_string(),
         language,
@@ -5095,7 +5119,23 @@ fn swift_call_labels(call: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
                 }
                 "lambda_literal" => {
                     let label = pending_label.take().unwrap_or("{");
-                    push_item(&mut out, label, Some('c'));
+                    // A trailing closure with declared parameters (`{ path, cleanup in`) records
+                    // their count, which picks among overloads taking closures of other arities.
+                    let declared = n
+                        .child_by_field_id(ctx.ids.f_type)
+                        .and_then(|t| t.named_child(0))
+                        .filter(|p| ctx.kind_of(*p) == "lambda_function_type_parameters")
+                        .map(|p| {
+                            let mut c = p.walk();
+                            let k = p
+                                .named_children(&mut c)
+                                .filter(|x| ctx.kind_of(*x) == "lambda_parameter")
+                                .count();
+                            k
+                        })
+                        .filter(|&k| k <= 9);
+                    let shape = declared.map_or('c', |k| char::from(b'0' + k as u8));
+                    push_item(&mut out, label, Some(shape));
                 }
                 _ => {}
             }
@@ -5144,6 +5184,66 @@ fn swift_implicit_member_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
     }
     let ty = clean_kotlin_swift_type_name(raw);
     (is_ident(&ty) && ty.starts_with(|c: char| c.is_ascii_uppercase())).then_some(ty)
+}
+
+/// The receiver for a call on `name` when the innermost closure around the call declares it:
+/// `@clt:<Type>:<name>` for `{ (name: Type) in .. }`, `@cl:<callee>:<i>:<name>` for parameter
+/// `i` of a trailing closure passed to `callee` (`PackageGraphTester(g) { result in .. }`), so
+/// the resolver reads its type from the parameter `callee` declares. `None` when no closure in
+/// the enclosing function declares `name`, or the one that does is not a trailing closure.
+fn swift_closure_param_receiver(name: &str, ctx: &ExtractCtx<'_, '_>) -> Option<String> {
+    if !is_ident(name) {
+        return None;
+    }
+    for &(anc, ..) in ctx.ancestors.iter().rev() {
+        match ctx.kind_of(anc) {
+            "function_declaration" | "init_declaration" | "class_body" | "protocol_body"
+            | "computed_property" | "source_file" => return None,
+            "lambda_literal" => {}
+            _ => continue,
+        }
+        let Some(params) = anc
+            .child_by_field_id(ctx.ids.f_type)
+            .and_then(|t| t.named_child(0))
+            .filter(|p| ctx.kind_of(*p) == "lambda_function_type_parameters")
+        else {
+            continue;
+        };
+        let mut cur = params.walk();
+        let Some((i, param)) = params
+            .named_children(&mut cur)
+            .filter(|p| ctx.kind_of(*p) == "lambda_parameter")
+            .enumerate()
+            .find(|(_, p)| {
+                p.child_by_field_id(ctx.ids.f_name)
+                    .is_some_and(|n| ctx.text(n).trim() == name)
+            })
+        else {
+            continue;
+        };
+        if let Some(ty) = param.child_by_field_id(ctx.ids.f_type) {
+            let ty = clean_kotlin_swift_type_name(ctx.text(ty));
+            return (is_ident(&ty) && ty.starts_with(|c: char| c.is_ascii_uppercase()))
+                .then(|| format!("@clt:{ty}:{name}"));
+        }
+        let call = anc
+            .parent()
+            .filter(|p| ctx.kind_of(*p) == "call_suffix")
+            .and_then(|p| p.parent())
+            .filter(|p| ctx.kind_of(*p) == "call_expression")?;
+        let head = call.named_child(0)?;
+        let callee_node = match ctx.kind_of(head) {
+            "simple_identifier" => head,
+            "navigation_expression" => {
+                let suf = head.child_by_field_id(ctx.ids.f_suffix)?;
+                suf.child_by_field_id(ctx.ids.f_suffix).unwrap_or(suf)
+            }
+            _ => return None,
+        };
+        let callee = ctx.text(callee_node).trim().trim_start_matches('.');
+        return is_ident(callee).then(|| format!("@cl:{callee}:{i}:{name}"));
+    }
+    None
 }
 
 fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut ExtractCtx<'a, 't>) {
@@ -5214,10 +5314,17 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
             });
             return;
         }
-        let recv = target_n.and_then(|_| {
+        let recv = target_n.and_then(|t| {
             let raw = target_raw;
             if matches!(raw, "self" | "Self" | "super") {
                 Some(raw.to_string())
+            } else if ctx.kind_of(t) == "simple_identifier" {
+                // A closure parameter (`{ result in result.checkTarget(..) }`) is typed by the
+                // closure the called function takes.
+                swift_closure_param_receiver(raw, ctx).or_else(|| {
+                    let c = clean_java_csharp_receiver(raw);
+                    (!c.is_empty()).then_some(c)
+                })
             } else {
                 let c = clean_java_csharp_receiver(raw);
                 (!c.is_empty()).then_some(c)
@@ -9834,6 +9941,22 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     }
                 }
                 if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
+                    // A `match`, `if`, block, loop or closure value has the type of its arms or
+                    // body, not of the first path in its text (`match self.ignore {
+                    // RootIgnore::Unloaded(ref i) => i.clone(), .. }` is not a `RootIgnore`).
+                    if matches!(
+                        ctx.kind_of(val),
+                        "match_expression"
+                            | "if_expression"
+                            | "block"
+                            | "unsafe_block"
+                            | "async_block"
+                            | "loop_expression"
+                            | "closure_expression"
+                    ) {
+                        ctx.bind_local(var, "@local".to_string());
+                        return;
+                    }
                     let vtxt = ctx.text(val).trim();
                     // Unwrap smart-pointer / wrapper constructors (`Arc::new(Writer::open(...))`, `Box::new(...)`)
                     let mut expr = vtxt;
@@ -10211,7 +10334,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // Swift local variables (`let x: Type`, `let x = Type(...)`)
         (Language::Swift, "property_declaration") => {
-            if !ctx.active_fn_stack.is_empty() {
+            // Locals, and file-level globals (`let builder = DependencyGraphBuilder()` in a test
+            // file, used by its test methods). Stored properties are fields.
+            if !ctx.active_fn_stack.is_empty() || ctx.scope_stack.is_empty() {
                 if let Some((pname, pty)) = extract_swift_prop_name_and_type(node, ctx) {
                     if !pty.is_empty() {
                         ctx.bind_local(&pname, pty);
@@ -10708,6 +10833,19 @@ fn extract_call<'a, 't>(
                             return format!("{}()", ctx.text(method).trim());
                         }
                     }
+                    // `redirect()->route()`: the result of a plain function call, marked
+                    // `@fncall:redirect` so the resolver types it from a function's return type,
+                    // never from a property or a same-named method.
+                    if ctx.kind_of(n) == "function_call_expression" {
+                        if let Some(f) = n.child_by_field_id(ctx.ids.f_function) {
+                            if matches!(ctx.kind_of(f), "name" | "qualified_name") {
+                                let fname = clean_php_type_name(ctx.text(f));
+                                if is_ident(&fname) {
+                                    return format!("@fncall:{fname}");
+                                }
+                            }
+                        }
+                    }
                     // `(new Route(...))->bind()`: an instance call on a new object, marked
                     // `new Route` so it is not taken for a static `Route::bind()`. A chain on it
                     // (`(new C(...))->map(...)->sort()`) is marked the same way.
@@ -10888,8 +11026,25 @@ fn extract_call<'a, 't>(
                     clean_java_csharp_receiver(ctx.text(n))
                 })
                 .filter(|s| !s.is_empty());
+            // `BoundedInputStream.builder().setMaxCount(n)`: the receiver `builder` is a call
+            // result, marked `builder()` so the resolver never types it from a same-named field of
+            // another class (`StringBuilderWriter.builder`).
+            // Only static calls on a type (`Type.factory()`): an instance call's result
+            // (`collection.spliterator()`) keeps its library type from the field map.
+            let obj_is_call = node.child_by_field_id(ctx.ids.f_object).is_some_and(|n| {
+                ctx.kind_of(n) == "method_invocation"
+                    && n.child_by_field_id(ctx.ids.f_object).is_some_and(|o| {
+                        ctx.kind_of(o) == "identifier"
+                            && ctx.text(o).chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    })
+                    && obj.as_deref().is_some_and(|o| {
+                        is_ident(o)
+                            && n.child_by_field_id(ctx.ids.f_name).is_some_and(|m| ctx.text(m) == o)
+                    })
+            });
             if let Some(callee) = name {
                 if !is_noise_call_with_recv(ctx.language, callee, obj.as_deref()) {
+                    let obj = if obj_is_call { obj.map(|o| format!("{o}()")) } else { obj };
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: obj,

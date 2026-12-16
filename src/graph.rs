@@ -3664,14 +3664,23 @@ impl CodeGraph {
         // 5. Callees only. Preserve inheritance and references for reverse impact.
         let mut forward_deps: Vec<Symbol> = Vec::new();
         let mut fwd_seen = HashSet::new();
-        // A Swift type's callees include its inits' calls (the subgraph loads those edges).
+        // A Swift type's callees include the calls of its inits and properties (initializers,
+        // getters, wrapper attributes); the subgraph loads those edges.
         let mut fwd_srcs: Vec<i64> = vec![target.id];
         if matches!(target.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum) {
             let init_qn = format!("{}::init", target.qualified_name);
+            let prefix = format!("{}::", target.qualified_name);
             let mut inits: Vec<i64> = self
                 .symbols
                 .values()
-                .filter(|s| s.kind == SymbolKind::Method && s.qualified_name == init_qn)
+                .filter(|s| {
+                    s.kind == SymbolKind::Method && s.qualified_name == init_qn
+                        || s.kind == SymbolKind::Property
+                            && s.file_path.ends_with(".swift")
+                            && s.qualified_name
+                                .strip_prefix(&prefix)
+                                .is_some_and(|rest| !rest.contains("::"))
+                })
                 .map(|s| s.id)
                 .collect();
             inits.sort_unstable();
@@ -3718,14 +3727,18 @@ impl CodeGraph {
         }
 
         // 5b. Multi-hop production forward call chains (Hop 1..max_depth via `sym_out`) for `--direction callees|both`
+        // Hop 1 lists every direct callee (the packer's token budget bounds the output and reports
+        // what it cuts); deeper hops keep 6 per caller and 22 lines in all.
         let mut forward_chains: Vec<String> = Vec::new();
+        let mut forward_hop1 = 0usize;
         {
-            let mut visited_fwd: HashSet<i64> = HashSet::new();
-            visited_fwd.insert(target.id);
-            let mut fwd_frontier: Vec<(i64, String)> = vec![(
-                target.id,
-                format!("{}:{}", target.file_path, target.qualified_name),
-            )];
+            let mut visited_fwd: HashSet<i64> = fwd_srcs.iter().copied().collect();
+            let mut fwd_frontier: Vec<(i64, String)> = fwd_srcs
+                .iter()
+                .filter_map(|sid| self.symbols.get(sid))
+                .map(|s| (s.id, format!("{}:{}", s.file_path, s.qualified_name)))
+                .collect();
+            let mut deeper_lines = 0usize;
             for hop in 1..=max_depth.min(3) {
                 let mut next_frontier: Vec<(i64, String)> = Vec::new();
                 for (cur_sid, cur_chain) in &fwd_frontier {
@@ -3768,7 +3781,7 @@ impl CodeGraph {
                     let mut sites = HashSet::new();
                     for (_, call_line, dst_sym) in cands.into_iter()
                         .filter(|(_, line, dst)| sites.insert((*line, dst.file_id, dst.qualified_name.as_str())))
-                        .take(6)
+                        .take(if hop == 1 { usize::MAX } else { 6 })
                     {
                         if !visited_fwd.insert(dst_sym.id) {
                             continue;
@@ -3782,7 +3795,11 @@ impl CodeGraph {
                             dst_sym.start_line,
                             dst_sym.end_line
                         );
-                        if forward_chains.len() < 22 {
+                        if hop == 1 {
+                            forward_hop1 += 1;
+                            forward_chains.push(format!("[hop{}] {}", hop, next_chain));
+                        } else if deeper_lines < 22 {
+                            deeper_lines += 1;
                             forward_chains.push(format!("[hop{}] {}", hop, next_chain));
                         }
                         if next_frontier.len() < 12 {
@@ -3794,7 +3811,7 @@ impl CodeGraph {
                     }
                 }
                 fwd_frontier = next_frontier;
-                if fwd_frontier.is_empty() || forward_chains.len() >= 22 {
+                if fwd_frontier.is_empty() || deeper_lines >= 22 {
                     break;
                 }
             }
@@ -3841,6 +3858,7 @@ impl CodeGraph {
             deeper_entry_points,
             forward_deps,
             forward_chains,
+            forward_hop1,
             tests,
             cochange_files,
         })
@@ -3924,17 +3942,26 @@ impl CodeGraph {
             // Otherwise treat as a symbol query (`Type::method`, `ApiError`, `file:Type::method`),
             // OR as a bare indexed/on-disk file path (`tokio/src/runtime/runtime.rs`, `Cargo.toml`).
             let hits = self.find_target_symbols(spec);
-            if let Some(sym) = hits.first() {
-                out.push(ResolvedSlice {
-                    label: spec.to_string(),
-                    file_path: sym.file_path.clone(),
-                    start_line: sym.start_line,
-                    end_line: sym.end_line,
-                    enclosing_symbol: Some(format!(
-                        "{} (L{}-{})",
-                        sym.qualified_name, sym.start_line, sym.end_line
-                    )),
-                });
+            if let Some(first) = hits.first() {
+                // Overloads: every definition of that name in the same file, in line order.
+                let mut same: Vec<&Symbol> = hits
+                    .iter()
+                    .filter(|s| s.file_id == first.file_id && s.qualified_name == first.qualified_name)
+                    .collect();
+                same.sort_by_key(|s| (s.start_line, s.end_line));
+                same.dedup_by_key(|s| (s.start_line, s.end_line));
+                for sym in same {
+                    out.push(ResolvedSlice {
+                        label: spec.to_string(),
+                        file_path: sym.file_path.clone(),
+                        start_line: sym.start_line,
+                        end_line: sym.end_line,
+                        enclosing_symbol: Some(format!(
+                            "{} (L{}-{})",
+                            sym.qualified_name, sym.start_line, sym.end_line
+                        )),
+                    });
+                }
                 continue;
             }
 

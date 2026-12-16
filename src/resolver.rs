@@ -1180,11 +1180,17 @@ fn normalize_rel_path(path: &str) -> String {
 // Keep the package root in the key because monorepos often repeat target names.
 fn swift_target(path: &str) -> (&str, bool, &str) {
     for (dir, test) in [("Sources/", false), ("Tests/", true)] {
-        if let Some((root, rest)) = path.rsplit_once(dir) {
-            if root.is_empty() || root.ends_with('/') {
-                if let Some((target, _)) = rest.split_once('/') {
-                    return (root, test, target);
-                }
+        // The last whole `Sources/` / `Tests/` path segment: a test target's own name ends in
+        // `Tests` (`Tests/SBOMModelTests/SPMFixtures/A.swift` is in target `SBOMModelTests`).
+        let at = path
+            .match_indices(dir)
+            .map(|(i, _)| i)
+            .filter(|&i| i == 0 || path.as_bytes()[i - 1] == b'/')
+            .last();
+        if let Some(i) = at {
+            let (root, rest) = (&path[..i], &path[i + dir.len()..]);
+            if let Some((target, _)) = rest.split_once('/') {
+                return (root, test, target);
             }
         }
     }
@@ -1196,6 +1202,19 @@ fn parent_dir(rel_path: &str) -> &str {
         Some(idx) => &rel_path[..idx],
         None => "",
     }
+}
+
+/// A private Rust item in `def` is visible to its own module and that module's children: files
+/// under the folder of `mod.rs` / `lib.rs` / `main.rs`, or under `walk/` for `walk.rs`. A sibling
+/// file (`incremental.rs` next to `walk.rs`) cannot call it.
+fn rust_private_visible(def: &str, user: &str) -> bool {
+    let file = def.rsplit('/').next().unwrap_or(def);
+    let dir = if matches!(file, "mod.rs" | "lib.rs" | "main.rs") {
+        parent_dir(def)
+    } else {
+        def.strip_suffix(".rs").unwrap_or(def)
+    };
+    dir.is_empty() || user.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn file_stem_path(rel_path: &str) -> String {
@@ -2907,10 +2926,10 @@ fn swift_pick_overloads<M: PartialEq>(
     sigs: &crate::swift_args::SwiftSigs,
     module: &HashMap<i64, M>,
 ) {
-    use crate::swift_args::{awaited, fit_cost, S_ASYNC};
+    use crate::swift_args::{awaited, fit_cost, S_ASYNC, S_DISFAVORED};
     let want_async = awaited(call);
-    // (candidate, cost with the sync/async mismatch as a tie-breaker), `None` without signature.
-    let mut scored: Vec<((&ResolverSymbol, f64, &'static str), Option<(u32, bool)>)> =
+    // (candidate, (disfavored, cost, sync/async mismatch)), `None` without signature.
+    let mut scored: Vec<((&ResolverSymbol, f64, &'static str), Option<(bool, u32, bool)>)> =
         Vec::with_capacity(cands.len());
     for c in cands.drain(..) {
         match sigs.get(&c.0.id) {
@@ -2918,7 +2937,8 @@ fn swift_pick_overloads<M: PartialEq>(
             Some(sig) => {
                 if let Some(cost) = fit_cost(sig, call) {
                     let mismatch = (sig.bits & S_ASYNC != 0) != want_async;
-                    scored.push((c, Some((cost, mismatch))));
+                    let disfavored = sig.bits & S_DISFAVORED != 0;
+                    scored.push((c, Some((disfavored, cost, mismatch))));
                 }
             }
         }
@@ -4604,8 +4624,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Swift enum cases by name, for implicit member calls `.tagged(x)`; the name indexes skip
     // fields.
     let mut swift_enum_cases: HashMap<&str, Vec<&ResolverSymbol>> = HashMap::new();
+    // Swift properties as callers: calls in an initializer, getter or wrapper attribute belong to
+    // the property (the caller maps skip properties, which are never call targets).
+    let mut swift_props: HashMap<(i64, &str), Vec<&ResolverSymbol>> = HashMap::new();
     if !swift_targets.is_empty() {
         for s in &symbols {
+            if s.kind == SymbolKind::Property && swift_targets.contains_key(&s.file_id) {
+                swift_props.entry((s.file_id, s.qualified_name())).or_default().push(s);
+            }
             if s.kind == SymbolKind::Field
                 && swift_targets.contains_key(&s.file_id)
                 && s.qualified_name().rsplit_once("::").is_some_and(|(owner, _)| {
@@ -5094,6 +5120,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     let mut fn_return_type_by_owner: HashMap<(&str, &str), &str> = HashMap::new();
     let mut fn_return_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
+    // Return types of free functions only (no owner): `redirect()->route()` in PHP.
+    let mut free_fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     for (file_id, name, qname, rty) in &fn_returns {
         let mut rty = rty.as_str();
         if rty == "Self" {
@@ -5137,6 +5165,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let entry = fn_return_types_by_name.entry(name.as_str()).or_default();
         if !entry.iter().any(|(fid, t)| *fid == *file_id && *t == rty) {
             entry.push((*file_id, rty));
+        }
+        if !qname.contains("::") && !qname.contains('.') {
+            let entry = free_fn_return_types_by_name.entry(name.as_str()).or_default();
+            if !entry.iter().any(|(fid, t)| *fid == *file_id && *t == rty) {
+                entry.push((*file_id, rty));
+            }
         }
     }
 
@@ -5311,14 +5345,51 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 // return type. Strip the marker so every other rule sees the plain name.
                 // Other languages keep their receivers as parsed (`base()` in Rust).
                 let is_php = src_file.language == Language::Php;
-                let recv_is_call =
-                    is_php && receiver_s.is_some_and(|r| r.len() > 2 && r.ends_with("()"));
+                // PHP marks `redirect()->m()` receivers as `@fncall:redirect`: a plain function's result.
+                let recv_fn_call = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("@fncall:"));
+                let receiver_s = recv_fn_call.or(receiver_s);
+                // Swift closure parameters (`{ result in result.check(..) }`): `@clt:<Type>:<name>`
+                // or `@cl:<callee>:<i>:<name>`, typed by the closure `callee` takes.
+                let (receiver_s, closure_ty): (Option<&str>, Option<(String, TySource)>) =
+                    match receiver_s.filter(|_| src_file.language == Language::Swift) {
+                        Some(r) if r.starts_with("@clt:") => {
+                            let (ty, name) = r["@clt:".len()..].split_once(':').unwrap_or(("", r));
+                            (Some(name), (!ty.is_empty()).then(|| (ty.to_string(), TySource::Hierarchy)))
+                        }
+                        Some(r) if r.starts_with("@cl:") => {
+                            let mut it = r["@cl:".len()..].splitn(3, ':');
+                            let (callee, idx, name) = (it.next(), it.next(), it.next());
+                            let ty = callee.zip(idx.and_then(|i| i.parse::<usize>().ok())).and_then(|(c, i)| {
+                                let mut found: Option<&str> = None;
+                                for d in syms_by_name.get(c).into_iter().flatten() {
+                                    let Some(t) = swift_sigs
+                                        .get(&d.id)
+                                        .and_then(|sig| crate::swift_args::closure_param_type(sig, i))
+                                    else {
+                                        continue;
+                                    };
+                                    match found {
+                                        None => found = Some(t),
+                                        Some(f) if f != t => return None,
+                                        _ => {}
+                                    }
+                                }
+                                found.map(|t| (t.to_string(), TySource::Scoped))
+                            });
+                            (name.or(Some(r)), ty)
+                        }
+                        _ => (receiver_s, None),
+                    };
+                // Java marks `x.builder().m()` receivers the same way (`builder()`).
+                let recv_is_call = recv_fn_call.is_some()
+                    || (is_php || src_file.language == Language::Java)
+                        && receiver_s.is_some_and(|r| r.len() > 2 && r.ends_with("()"));
                 // PHP marks `(new X(...))->m()` receivers as `new X`: an instance of `X`, not `X::m()`.
                 let recv_new_obj = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("new "));
                 let receiver = receiver_s
                     .map(|r| match recv_new_obj {
                         Some(ty) => ty,
-                        None if recv_is_call => &r[..r.len() - 2],
+                        None if recv_is_call && recv_fn_call.is_none() => &r[..r.len() - 2],
                         None => r,
                     })
                     .map(StrRef);
@@ -5341,6 +5412,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                             && s.start_line <= *line
                                             && *line <= s.end_line
                                     })
+                                })
+                                .or_else(|| {
+                                    swift_props
+                                        .get(&(*file_id, caller_qname.as_str()))?
+                                        .iter()
+                                        .copied()
+                                        .find(|s| s.start_line <= *line && *line <= s.end_line)
                                 })
                                 .or(other)
                         }
@@ -5518,6 +5596,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 for s in list {
                     if is_ctor_target(s) {
                         class_hits.push((*s, 0.94, "new_same_file"));
+                    }
+                }
+            }
+            // Tests and closures reuse a class name in sibling scopes (`test('a', () => {
+            // class Mock {}; new Mock() })`). The one declared earlier inside the calling
+            // scope wins.
+            if matches!(
+                src_file.language,
+                Language::JavaScript | Language::TypeScript | Language::Tsx
+            ) && class_hits.len() > 1
+            {
+                if let Some(caller) = src_sym {
+                    // Whole lines only: minified bundles put every scope on one line.
+                    let inside = |s: &ResolverSymbol| {
+                        caller.start_line < s.start_line && s.end_line < *line
+                    };
+                    if class_hits.iter().filter(|(s, _, _)| inside(s)).count() == 1 {
+                        class_hits.retain(|(s, _, _)| inside(s));
                     }
                 }
             }
@@ -6876,6 +6972,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let mut resolved: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
         let mut is_self_recv_call = false;
         let mut has_known_external_type = false;
+        // The veto above came only from a receiver typed by its name alone (a field of the same
+        // name elsewhere): it still blocks the guessing fallbacks, but not a method name that is
+        // unique in the repo (`cmd.assert_exit_code(2)` where some struct has `cmd: Command`).
+        let mut external_type_is_guess = false;
+        // Java same-arity overloads of the receiver's class (at most three), linked as ambiguous
+        // when no other tier resolves the call.
+        let mut java_overloads: Vec<&ResolverSymbol> = Vec::new();
         // Receiver is `@member:<T>` (`const env = server.environments.ssr`, `server: T`): a property
         // value of a `T`. Typed and field-inference tiers still apply (`const c = runner.hmrClient` ->
         // `HMRClient`); the untyped guess from imported files is dropped when it would pick a method of
@@ -6952,15 +7055,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     let candidate_qname_colon = format!("{}::{}", owner, callee_name);
                     let candidate_qname_dot = format!("{}.{}", owner, callee_name);
+                    // Every same-file overload: Swift picks by argument labels below.
                     if matches!(
                         src_file.language,
-                        Language::Java | Language::CSharp | Language::Cpp
+                        Language::Java | Language::CSharp | Language::Cpp | Language::Swift
                     ) {
                         if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
                             for dst in list {
                                 if (dst.qualified_name() == candidate_qname_colon
                                     || dst.qualified_name() == candidate_qname_dot)
-                                    && arg_count.map_or(true, |k| dst.matches_arity(k))
+                                    && (src_file.language == Language::Swift
+                                        || arg_count.map_or(true, |k| dst.matches_arity(k)))
                                 {
                                     resolved.push((*dst, 0.96, "self_method"));
                                 }
@@ -7624,6 +7729,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
 
                 // A call result (`$this->compiler()`) is never a local variable.
                 let raw_local_bind = if recv_is_call { None } else { lookup_recv_bind(recv_tail) };
+                let rust_untyped_local = src_file.language == Language::Rust
+                    && !recv_raw.contains('.')
+                    && raw_local_bind.as_deref() == Some("@local");
                 recv_member_root = raw_local_bind
                     .as_deref()
                     .and_then(|s| s.strip_prefix("@member:"))
@@ -7707,11 +7815,41 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 let inferred_type: Option<(String, TySource)> = if has_known_external_type || !resolved.is_empty() {
                     None
                 } else {
-                    java_csharp_chain_type
+                    closure_ty
+                        .clone()
+                        .or(java_csharp_chain_type)
                         .or(resolved_local_bind)
                         .or_else(|| {
+                            if recv_fn_call.is_some() {
+                                if let Some((t, s)) =
+                                    recv_types.by_name(free_fn_return_types_by_name.get(recv_tail))
+                                {
+                                    return Some((t.to_string(), s));
+                                }
+                            }
+                            // A Rust local bound from a `match` / `if` / block value has no known
+                            // type; a same-named field (`self.ignore` for `let ignore = match
+                            // self.ignore {..}`) is no evidence of it.
+                            if rust_untyped_local {
+                                return None;
+                            }
                             recv_types
-                                .receiver(caller_owner_ref, recv_tail, recv_is_call)
+                                .receiver(caller_owner_ref, recv_tail, recv_is_call && is_php && recv_fn_call.is_none())
+                                // A Java call result (`BoundedInputStream.builder().m()`) typed as a
+                                // library type by a same-named field of another class
+                                // (`StringBuilderWriter.builder`) when repo methods carry the name.
+                                .filter(|(t, s)| {
+                                    let short = t.split('<').next().unwrap_or(t).trim();
+                                    let short = short.rsplit('.').next().unwrap_or(short);
+                                    !(recv_is_call
+                                        && src_file.language == Language::Java
+                                        && *s != TySource::Hierarchy
+                                        && !known_class_names.contains(short)
+                                        && !supertypes_by_class.contains_key(short)
+                                        && syms_by_name.get(recv_tail).is_some_and(|l| {
+                                            l.iter().any(|m| m.kind == SymbolKind::Method)
+                                        }))
+                                })
                                 .map(|(t, s)| (t.to_string(), s))
                         })
                         // A generic parameter (`M multimap()`, `T value`) names no type: resolve
@@ -7926,11 +8064,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     }
                                 })
                                 .collect();
-                            // For Java same-arity overloads (e.g. `IOUtils.copy(a, b)` with 4 overloads
-                            // of arity 2), never fan out across every overload when arity doesn't uniquely
-                            // disambiguate them.
+                            // Java same-arity overloads (`IOUtils.consume(in)` for `consume(InputStream)`
+                            // and `consume(Reader)`): up to three are all linked and marked ambiguous, so
+                            // coverage reads partial; more (`IOUtils.copy(a, b)`, 4 of arity 2) never fan out.
+                            // Inherited and interface-implementation tiers below go first.
                             if src_file.language == Language::Java && matched.len() > 1 {
                                 has_known_external_type = true;
+                                if matched.len() <= 3 {
+                                    java_overloads = matched;
+                                }
                             } else {
                                 for dst in matched {
                                     resolved.push((dst, 0.96, "typed_recv_scoped"));
@@ -8258,6 +8400,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         && !syms_by_name.contains_key(clean_type.as_str())
                         && !supertypes_by_class.contains_key(clean_type.as_str())
                     {
+                        // Rust, Java and Kotlin only: in Swift a local of a library type (`let
+                        // container = try decoder.container(...)`) and in JS a DOM object
+                        // (`dispatchEvent`) share method names with repo types.
+                        external_type_is_guess = !has_known_external_type
+                            && ty_src == TySource::Guess
+                            && matches!(
+                                src_file.language,
+                                Language::Rust | Language::Java | Language::Kotlin
+                            );
                         has_known_external_type = true;
                     }
                     // TS/JS: the receiver's type is imported from an external package
@@ -8274,7 +8425,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         && file_imp_binds.and_then(|m| m.get(clean_type.as_str())).is_none()
                     {
                         has_known_external_type = true;
+                        external_type_is_guess = false;
                     }
+                }
+            }
+            if resolved.is_empty() && !java_overloads.is_empty() {
+                for dst in java_overloads.drain(..) {
+                    resolved.push((dst, 0.80, "overload_ambiguous"));
                 }
             }
 
@@ -8335,7 +8492,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .filter(|dst| {
                             Some(dst.id) != src_sym_id
                                 && (dst.kind == SymbolKind::Method
-                                    || (src_file.language != Language::Rust
+                                    // PHP `$x->f()` / `X::f()` never calls a plain function.
+                                    || (!matches!(src_file.language, Language::Rust | Language::Php)
                                         && dst.kind == SymbolKind::Function))
                                 && (!is_rust_dot_call || dst.has_rust_self_param())
                         })
@@ -9084,6 +9242,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             }
                         }
                     }
+                    // Swift overloads (`withTemporaryDirectory` x6) share a name: labels, closure
+                    // arity and `await` pick among them before the count cap.
+                    if src_file.language == Language::Swift && imp_hits.len() > 3 {
+                        if let Some(call) = call_labels {
+                            let mut fit: Vec<(&ResolverSymbol, f64, &'static str)> =
+                                imp_hits.iter().map(|d| (*d, 0.85, "imported_file")).collect();
+                            swift_pick_overloads(&mut fit, call, &swift_sigs, &swift_targets);
+                            if !fit.is_empty() {
+                                imp_hits = fit.into_iter().map(|(d, _, _)| d).collect();
+                            }
+                        }
+                    }
                     if !imp_hits.is_empty() && imp_hits.len() <= 3 {
                         // ES-module visibility gate (counted above, filtered here: removal only).
                         // When every hit is gated, stop: falling through to the global tier
@@ -9346,7 +9516,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if resolved.is_empty()
             && !is_self_recv_call
             && !is_explicit_type_recv
-            && !has_known_external_type
+            && (!has_known_external_type || external_type_is_guess)
             && (!is_dot_instance_call || dot_name_is_distinctive)
             && callee_name.len() >= 4
             && !ignored_calls.contains(callee_name.as_str())
@@ -9394,7 +9564,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             // `pub(crate)` / `pub(super)` symbols ARE callable across files within the same crate!
                             if !is_crate_visible
                                 && s.file_id != *file_id
-                                && parent_dir(&src_file.path) != parent_dir(&df.path)
+                                && !rust_private_visible(&df.path, &src_file.path)
                             {
                                 return false;
                             }
@@ -9671,6 +9841,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let best = resolved.iter().map(|(d, _, _)| depth(d)).max().unwrap_or(0);
             if best > 0 {
                 resolved.retain(|(d, _, _)| depth(d) == best);
+            }
+        }
+        // A function declared inside the caller's body shadows same-named local functions of
+        // other bodies (`localExecute` in two test methods of one class).
+        if src_file.language == Language::Swift && receiver.is_none() && resolved.len() > 1 {
+            if let Some(s) = src_sym {
+                let local = |d: &ResolverSymbol| {
+                    d.file_id == s.file_id
+                        && d.id != s.id
+                        && s.start_line <= d.start_line
+                        && d.end_line <= s.end_line
+                };
+                if resolved.iter().any(|(d, _, _)| local(d)) {
+                    resolved.retain(|(d, _, _)| local(d));
+                }
             }
         }
         if let (Language::Swift, Some(call)) = (src_file.language, call_labels) {

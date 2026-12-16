@@ -26,9 +26,15 @@ pub const S_STATIC: u8 = 2;
 /// The stored signature was cut before the parameter list ended: parameters after the last
 /// complete one are unknown.
 const S_TRUNCATED: u8 = 4;
+/// Marked `@_disfavoredOverload`: Swift picks it only when no other overload fits.
+pub const S_DISFAVORED: u8 = 8;
 
 /// A Swift callable's parameter list in one allocation: items joined by `,`, each a flag
-/// character (`'@' + P_*`) followed by the external label (`_` when unlabeled).
+/// character (`'@' + P_*`) followed by the external label (`_` when unlabeled). When the last
+/// closure-typed parameter has a parsable function type, its closure's parameter count and types
+/// follow after `|`: `<count>:` then the types joined by `,` (empty where not a plain type), as
+/// in `@_,D_|1:PackageGraphResult` for `(_ g: ModulesGraph, _ body: (PackageGraphResult) throws
+/// -> Void)`.
 pub struct SwiftSig {
     enc: Box<str>,
     pub bits: u8,
@@ -253,7 +259,11 @@ pub fn parse_parts(head: &str, rest: &str) -> Option<SwiftSig> {
     if head.split_whitespace().any(|w| w == "static" || w == "class") {
         bits |= S_STATIC;
     }
+    if head.contains("@_disfavoredOverload") {
+        bits |= S_DISFAVORED;
+    }
     let mut enc = String::new();
+    let mut closure_types: Option<String> = None;
     let items = top_level_split(inner, b',');
     let n = items.len();
     for (k, item) in items.into_iter().enumerate() {
@@ -276,13 +286,100 @@ pub fn parse_parts(head: &str, rest: &str) -> Option<SwiftSig> {
         };
         let label = label.trim_matches('`');
         let flags = param_flags(&item[colon + 1..]);
+        if flags & P_FUNC != 0 {
+            closure_types = closure_param_types(&item[colon + 1..]);
+        }
         if !enc.is_empty() {
             enc.push(',');
         }
         enc.push(char::from(b'@' + flags));
         enc.push_str(label);
     }
+    if let Some(ct) = closure_types {
+        enc.push('|');
+        enc.push_str(&ct);
+    }
     Some(SwiftSig { enc: enc.into_boxed_str(), bits })
+}
+
+/// The parameter count and types of a closure-typed parameter (`@escaping (A, [B]) async throws
+/// -> C` -> `2:A,`): plain type names (`Module.A` -> `A`, generics dropped), empty for
+/// collections, tuples and functions. `None` when the type is not a function type.
+fn closure_param_types(ty_and_default: &str) -> Option<String> {
+    let mut ty = top_level_split(ty_and_default, b'=')[0].trim();
+    while let Some(rest) = ty.strip_prefix('@') {
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        ty = rest[end..].trim_start();
+    }
+    // An optional closure: `((A) -> Void)?`.
+    if let Some(inner) = ty.strip_suffix('?').or_else(|| ty.strip_suffix('!')) {
+        let inner = inner.trim();
+        if let Some(i) = inner.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            ty = i.trim();
+        }
+    }
+    let rest = ty.strip_prefix('(')?;
+    let mut depth = 1i32;
+    let mut close = None;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let params = &rest[..close?];
+    if !rest[close? + 1..].contains("->") {
+        return None;
+    }
+    // A trailing comma (`(A, B,) -> C`) adds no parameter.
+    let items: Vec<&str> =
+        top_level_split(params, b',').into_iter().filter(|p| !p.trim().is_empty()).collect();
+    let mut out = format!("{}:", items.len());
+    for (k, p) in items.into_iter().enumerate() {
+        if k > 0 {
+            out.push(',');
+        }
+        // `_ name: T` / `name: T` inside a function type.
+        let p = match top_level_split(p, b':').as_slice() {
+            [_, t] => t.trim(),
+            _ => p.trim(),
+        };
+        let p = p.strip_prefix("inout ").unwrap_or(p).trim();
+        let p = p.trim_end_matches(['?', '!']);
+        let p = p.split('<').next().unwrap_or(p).trim();
+        let p = p.rsplit('.').next().unwrap_or(p);
+        if !p.is_empty()
+            && p.starts_with(|c: char| c.is_ascii_uppercase())
+            && p.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            out.push_str(p);
+        }
+    }
+    Some(out)
+}
+
+/// The type of parameter `i` of the closure a call's trailing closure binds to (see `SwiftSig`).
+pub fn closure_param_type(sig: SigRef<'_>, i: usize) -> Option<&str> {
+    let (_, info) = sig.enc.split_once('|')?;
+    let (_, types) = info.split_once(':')?;
+    types.split(',').nth(i).filter(|t| !t.is_empty())
+}
+
+/// How many parameters the closure of the last closure-typed parameter takes.
+fn closure_arity(enc: &str) -> Option<usize> {
+    enc.split_once('|')?.1.split_once(':')?.0.parse().ok()
+}
+
+/// A closure argument: `c`, or the count of its declared parameters (`0`..`9`).
+fn is_closure_shape(shape: u8) -> bool {
+    shape == b'c' || shape.is_ascii_digit()
 }
 
 /// A borrowed parameter list (see `SwiftSig`).
@@ -396,8 +493,11 @@ impl SwiftSig {
 /// plain value of unknown type is taken to be no tuple. Swift values are rarely tuples, and a
 /// same-named library function usually takes the call instead: `XCTAssertEqual(a, b)` is
 /// XCTest's, not a repo helper taking `(T, U)` pairs.
-fn shape_fits(flags: u8, shape: Option<u8>) -> bool {
-    if flags & P_TUPLE != 0 {
+fn shape_fits(flags: u8, shape: Option<u8>, labeled: bool) -> bool {
+    // An unlabeled tuple parameter needs a tuple literal (an array literal for an array of
+    // tuples): XCTest's `XCTAssertEqual(a, b)` is not a repo helper over tuples. A label is
+    // evidence enough (`log(changes: changes)` for `changes: [(A, B)]`).
+    if flags & P_TUPLE != 0 && !labeled {
         let want = if flags & P_COLLECTION != 0 { b'a' } else { b't' };
         return shape == Some(want);
     }
@@ -407,11 +507,14 @@ fn shape_fits(flags: u8, shape: Option<u8>) -> bool {
     if flags & P_FUNC != 0 {
         return !matches!(shape, b'l' | b's' | b'a' | b't');
     }
+    if is_closure_shape(shape) && flags & P_STRING != 0 {
+        return false;
+    }
     if flags & P_COLLECTION != 0 {
         return shape == b'a';
     }
     if flags & P_STRING != 0 {
-        return !matches!(shape, b'a' | b't' | b'c');
+        return !matches!(shape, b'a' | b't');
     }
     true
 }
@@ -426,20 +529,24 @@ pub fn fits(sig: &SwiftSig, call: &str) -> bool {
 }
 
 /// Like `fits`, with how loosely the call binds when it does: one point per parameter left to
-/// its default or an empty variadic, and one per string literal passed to a non-string
-/// parameter. Swift prefers the overload that needs fewer of both (`init()` over
+/// its default or an empty variadic, one for arguments bound to a variadic, and one per string
+/// literal passed to a non-string parameter. Swift prefers the overload that needs fewer of both (`init()` over
 /// `init(emptyFiles: String...)`, `f(_ a:)` over `f(_ a:, b: Int = 0)`).
 pub fn fit_cost(sig: SigRef<'_>, call: &str) -> Option<u32> {
     let call = call.strip_prefix('^').unwrap_or(call);
     let truncated = sig.bits & S_TRUNCATED != 0;
-    let params: Vec<(u8, &str)> = if sig.enc.is_empty() {
+    let enc = sig.enc.split('|').next().unwrap_or("");
+    let params: Vec<(u8, &str)> = if enc.is_empty() {
         Vec::new()
     } else {
-        sig.enc
+        enc
             .split(',')
             .map(|p| (p.as_bytes()[0] - b'@', &p[1..]))
             .collect()
     };
+    // The closure count stored in the signature belongs to the last closure-typed parameter.
+    let last_func = params.iter().rposition(|&(f, _)| f & P_FUNC != 0);
+    let arity = closure_arity(sig.enc);
     let mut i = 0usize;
     let mut cost = 0u32;
     let mut variadic_open = false;
@@ -462,6 +569,16 @@ pub fn fit_cost(sig: SigRef<'_>, call: &str) -> Option<u32> {
                     if flags & P_FUNC != 0
                         || flags & (P_DEFAULT | P_TUPLE | P_COLLECTION | P_VARIADIC | P_STRING) == 0
                     {
+                        // `{ path, cleanup in .. }` takes two parameters: not `(AbsolutePath) -> R`.
+                        if let (Some(k), Some(n), true) = (
+                            shape.filter(u8::is_ascii_digit).map(|d| usize::from(d - b'0')),
+                            arity,
+                            last_func == Some(i - 1),
+                        ) {
+                            if k != n {
+                                return None;
+                            }
+                        }
                         break;
                     }
                     cost += 1;
@@ -473,13 +590,18 @@ pub fn fit_cost(sig: SigRef<'_>, call: &str) -> Option<u32> {
                     return truncated.then_some(cost);
                 };
                 if plabel == label {
-                    if !shape_fits(flags, shape) {
+                    if !shape_fits(flags, shape, label != "_") {
                         return None;
                     }
                     if shape == Some(b's') && flags & P_STRING == 0 {
                         cost += 1;
                     }
                     variadic_open = flags & P_VARIADIC != 0;
+                    if variadic_open {
+                        // Swift ranks a variadic parameter below a plain one
+                        // (`appending(_ component: String)` over `appending(_ components: String...)`).
+                        cost += 1;
+                    }
                     i += 1;
                     break;
                 }
@@ -509,6 +631,25 @@ mod tests {
 
     fn fit(sig: &str, call: &str) -> bool {
         fits(&parse(sig).expect("parse"), call)
+    }
+
+    #[test]
+    fn closure_parameter_types_and_arity() {
+        let sig = |s: &str| parse(s).expect("parse");
+        let t = sig("public func PackageGraphTester(_ graph: ModulesGraph, _ result: (PackageGraphResult) throws -> Void) rethrows");
+        assert_eq!(closure_param_type(t.as_ref(), 0), Some("PackageGraphResult"));
+        let t = sig("func check(do body: @escaping (Basics.Graph, [Diagnostic], Int?,) async throws -> ()) async");
+        assert_eq!(closure_param_type(t.as_ref(), 0), Some("Graph"));
+        assert_eq!(closure_param_type(t.as_ref(), 1), None);
+        assert_eq!(closure_param_type(t.as_ref(), 2), Some("Int"));
+        // A trailing closure's declared parameter count picks the overload.
+        let one = sig("func withTemp<R>(prefix: String = \"\", _ body: (String) throws -> R) rethrows -> R");
+        let two = sig("func withTemp<R>(prefix: String = \"\", _ body: (String, @escaping (String) -> Void) throws -> R) rethrows -> R");
+        assert!(fits(&one, "{:1") && !fits(&one, "{:2"));
+        assert!(fits(&two, "{:2") && !fits(&two, "{:1"));
+        assert!(fits(&one, "{:c") && fits(&two, "{:c"));
+        // A closure never binds to a string parameter.
+        assert!(!fits(&sig("func f(_ s: String)"), "_:1"));
     }
 
     #[test]
@@ -569,6 +710,18 @@ mod tests {
         assert!(!fit(t, "destinationBuildParameters"));
         assert!(fit("public init()", ""));
         assert!(!fit("public init()", "_"));
+        let d = parse_parts("@_disfavoredOverload\n  public static func ", "fullMessage(for _error: Error) -> String")
+            .unwrap();
+        assert!(d.bits & S_DISFAVORED != 0 && d.bits & S_STATIC != 0);
+    }
+
+    #[test]
+    fn labeled_tuple_params_take_any_value() {
+        let log = "private func log(changes: [(PackageReference, Change)], store: Store)";
+        assert!(fit(log, "changes,store"));
+        let helper = "public func XCTAssertEqual<T>(_ a: [(container: T, version: Version)], _ e: [T: Version])";
+        assert!(!fit(helper, "_,_"));
+        assert!(fit(helper, "_:a,_:a"));
     }
 
     #[test]
