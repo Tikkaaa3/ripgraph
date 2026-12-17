@@ -3,6 +3,73 @@
 use super::*;
 use std::collections::HashSet;
 
+/// A Kotlin extension function's signature: `fun <T> Receiver<T>.name(...)`.
+fn kotlin_ext_sig(sig: &str) -> bool {
+    let Some(at) = sig.find("fun ").filter(|&i| i == 0 || sig.as_bytes()[i - 1] == b' ') else {
+        return false;
+    };
+    let mut rest = sig[at + 4..].trim_start();
+    if rest.starts_with('<') {
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { return false };
+        rest = rest[end + 1..].trim_start();
+    }
+    let mut depth = 0i32;
+    for c in rest.chars() {
+        match c {
+            '<' | '(' if depth == 0 && c == '(' => return false,
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            '.' if depth == 0 => return true,
+            ' ' | ':' | '=' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The declared return type of a C# method (`private PluginsController CreateController()` ->
+/// `PluginsController`): the word before its name. Generic and built-in value types
+/// (`Task<T>`, `void`, `int`) type no receiver a repo method could be called on.
+/// The declared type of a Kotlin top-level property (`val ByteArrayPool: ObjectPool<ByteArray> = ..`).
+pub(super) fn kotlin_val_type(sig: &str, name: &str) -> Option<String> {
+    let at = [format!("val {name}:"), format!("var {name}:")]
+        .iter()
+        .find_map(|p| sig.find(p.as_str()).map(|i| i + p.len()))?;
+    let rest = sig[at..].trim_start();
+    let end = rest.find(['=', '{', '<', '?', ' ', '(']).unwrap_or(rest.len());
+    let ty = rest[..end].rsplit('.').next()?;
+    (ty.starts_with(|c: char| c.is_ascii_uppercase()) && ty.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .then(|| ty.to_string())
+}
+
+pub(super) fn csharp_return_type(sig: &str, name: &str) -> Option<String> {
+    let sig = sig.strip_prefix("@nested ").unwrap_or(sig);
+    let pos = sig.match_indices(name).map(|(i, _)| i).find(|&i| {
+        sig[..i].ends_with(' ') && sig[i + name.len()..].starts_with(['(', '<'])
+    })?;
+    let ret = sig[..pos].split_whitespace().last()?.trim_end_matches('?');
+    let ret = ret.rsplit('.').next().unwrap_or(ret);
+    let ok = !ret.is_empty()
+        && ret.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && ret.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ok.then(|| ret.to_string())
+}
+
 pub(super) fn php_return_type(sig: &str, doc: &str) -> Option<String> {
     let explicit = sig.rsplit_once(')').and_then(|(_, tail)| tail.trim().strip_prefix(':'));
     let raw = explicit.or_else(|| doc.split_once("@return").map(|(_, tail)| tail))?;
@@ -43,6 +110,9 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     }
     if sig.starts_with("actual ") || sig.contains(" actual ") {
         flags |= SYM_FLAG_KT_ACTUAL;
+    }
+    if matches!(kind, SymbolKind::Function | SymbolKind::Method) && kotlin_ext_sig(sig) {
+        flags |= SYM_FLAG_KT_EXT;
     }
     if matches!(kind, SymbolKind::Function | SymbolKind::Method) {
         if crate::resolver::rust_sig_has_self_param(sig) {
@@ -113,15 +183,25 @@ pub(crate) fn parse_param_arity(kind: SymbolKind, sig: &str) -> Option<(u8, u8)>
         if p.is_empty() {
             return;
         }
-        if p == "..." || p.contains("...") || p.starts_with("params ") || p.contains(" params ") {
+        if p == "..."
+            || p.contains("...")
+            || p.starts_with("params ")
+            || p.contains(" params ")
+            || p.starts_with("vararg ")
+            || p.contains(" vararg ")
+        {
             has_varargs = true;
             return;
         }
         // Top-level `=` indicates a default argument (C#/C++)
         let mut has_default = false;
         let mut d = 0i32;
+        let mut prev = ' ';
         for ch in p.chars() {
+            let arrow = ch == '>' && prev == '-';
+            prev = ch;
             match ch {
+                '>' if arrow => {}
                 '(' | '[' | '<' | '{' => d += 1,
                 ')' | ']' | '>' | '}' => d -= 1,
                 '=' if d == 0 => {
@@ -141,7 +221,7 @@ pub(crate) fn parse_param_arity(kind: SymbolKind, sig: &str) -> Option<(u8, u8)>
             b'(' => p_depth += 1,
             b')' => p_depth -= 1,
             b'<' => a_depth += 1,
-            b'>' if a_depth > 0 => a_depth -= 1,
+            b'>' if a_depth > 0 && (i == 0 || ib[i - 1] != b'-') => a_depth -= 1,
             b'[' | b'{' => b_depth += 1,
             b']' | b'}' => b_depth -= 1,
             b',' if p_depth == 0 && a_depth == 0 && b_depth == 0 => {

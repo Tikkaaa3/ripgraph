@@ -264,7 +264,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         ) => true,
         (Language::Rust, "use_declaration" | "mod_item") => true,
         (Language::Go, "import_spec") => true,
-        (Language::CSharp, "using_directive") => true,
+        (Language::CSharp, "using_directive" | "namespace_declaration" | "file_scoped_namespace_declaration") => true,
         (Language::Java, "import_declaration") => true,
         (Language::C | Language::Cpp, "preproc_include") => true,
         (Language::Ruby, "call") => true,
@@ -422,6 +422,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                     | "object_creation_expression"
                     | "implicit_object_creation_expression"
                     | "constructor_initializer"
+                    | "attribute"
             )
             | (
                 Language::Java,
@@ -432,7 +433,11 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             )
             | (
                 Language::Kotlin,
-                "call_expression" | "callable_reference" | "constructor_delegation_call"
+                "call_expression"
+                    | "callable_reference"
+                    | "constructor_delegation_call"
+                    | "constructor_invocation"
+                    | "infix_expression"
             )
             | (
                 Language::Swift,
@@ -618,7 +623,8 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "enum_member_declaration"
             | "indexer_declaration"
             | "operator_declaration"
-            | "conversion_operator_declaration",
+            | "conversion_operator_declaration"
+            | "local_function_statement",
         ) => true,
         (
             Language::C | Language::Cpp,

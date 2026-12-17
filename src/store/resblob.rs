@@ -132,6 +132,10 @@ pub(crate) fn encode_with_fingerprints(
         let (mut flags, rty) = interface::signature_inputs(s.kind, &s.signature);
         let rty = if rty.is_none() && pf.language == Language::Php && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
             interface::php_return_type(&s.signature, &s.doc)
+        } else if rty.is_none() && pf.language == Language::CSharp && s.kind == SymbolKind::Method {
+            interface::csharp_return_type(&s.signature, &s.name)
+        } else if rty.is_none() && pf.language == Language::Kotlin && s.kind == SymbolKind::Variable && !s.qualified_name.contains("::") {
+            interface::kotlin_val_type(&s.signature, &s.name)
         } else { rty };
         if nested.contains(&(i as i64)) {
             flags |= SYM_FLAG_TEST_NESTED;
@@ -161,7 +165,7 @@ pub(crate) fn encode_with_fingerprints(
     // Pass 1: intern every string and collect compact integer tuples.
     let track_arity = matches!(
         pf.language,
-        Language::Java | Language::CSharp | Language::Cpp | Language::C
+        Language::Java | Language::CSharp | Language::Cpp | Language::C | Language::Kotlin
     );
     let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>, usize)> =
         Vec::with_capacity(pf.symbols.len());

@@ -369,6 +369,8 @@ pub const SYM_FLAG_KT_EXPECT: u16 = 1 << 11;
 pub const SYM_FLAG_KT_ACTUAL: u16 = 1 << 12;
 /// Resolver blob only: a Swift parameter list follows the symbol (`swift_args`).
 pub const SYM_FLAG_SWIFT_PARAMS: u16 = 1 << 13;
+/// Kotlin extension function (`fun Route.get(...)`).
+pub const SYM_FLAG_KT_EXT: u16 = 1 << 14;
 
 /// Lightweight symbol representation for `resolver.rs` (omits `doc`, duplicated `file_path`,
 /// and full `signature` strings — cuts resolver symbol memory by ~70%).
@@ -485,6 +487,10 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_kt_actual(&self) -> bool {
         (self.flags & SYM_FLAG_KT_ACTUAL) != 0
+    }
+    #[inline]
+    pub fn is_kt_ext(&self) -> bool {
+        (self.flags & SYM_FLAG_KT_EXT) != 0
     }
     #[inline]
     pub fn matches_arity(&self, argc: u8) -> bool {
@@ -3391,10 +3397,14 @@ impl GraphStore {
             let (mut flags, return_type) = interface::signature_inputs(kind, &sig);
         let return_type = if return_type.is_none() && lang == Language::Php && matches!(kind, SymbolKind::Function | SymbolKind::Method) {
             interface::php_return_type(&sig, r.get_ref(8)?.as_str()?)
+        } else if return_type.is_none() && lang == Language::CSharp && kind == SymbolKind::Method {
+            interface::csharp_return_type(&sig, &name)
+        } else if return_type.is_none() && lang == Language::Kotlin && kind == SymbolKind::Variable && !qualified_name.contains("::") {
+            interface::kotlin_val_type(&sig, &name)
         } else { return_type };
             let (arity_min, arity_max) = if matches!(
                 lang,
-                Language::Java | Language::CSharp | Language::Cpp | Language::C
+                Language::Java | Language::CSharp | Language::Cpp | Language::C | Language::Kotlin
             ) {
                 if let Some((amin, amax)) = interface::parse_param_arity(kind, &sig) {
                     flags |= SYM_FLAG_HAS_ARITY;
@@ -7674,6 +7684,13 @@ impl GraphStore {
         let mut raw_calls: Vec<(i64, String, Option<String>, String, usize)> = Vec::new();
         if direction != crate::model::ImpactDirection::Callees {
             raw_calls = self.raw_calls_for_callees(&[target.name.as_str()])?;
+            // Swift `.init(..)` of an unnamed type may build this type (see `swift_init_target`).
+            let swift_init_target = crate::graph::swift_init_target(&target, file_map.get(&target.file_id).map(|f| f.language));
+            if swift_init_target && target.name != "init" {
+                let mut inits = self.raw_calls_for_callees(&["init"])?;
+                inits.retain(|(_, _, recv, _, _)| recv.as_deref() == Some("@implicit"));
+                raw_calls.extend(inits);
+            }
             if target.signature.starts_with("@nested ") {
                 raw_calls.retain(|(fid, _, _, _, _)| *fid == target.file_id);
             }
@@ -7735,6 +7752,9 @@ impl GraphStore {
                 raw_fids.sort_unstable();
                 raw_fids.dedup();
                 let mut check_names: Vec<String> = vec![target.name.clone()];
+                if swift_init_target && target.name != "init" {
+                    check_names.push("init".to_string());
+                }
                 if is_py_call {
                     let mut seen_cn: HashSet<String> = HashSet::new();
                     seen_cn.insert(target.name.clone());
@@ -7794,9 +7814,116 @@ impl GraphStore {
             }
         }
 
+        let extra_importers = self.package_importers(&target, &raw_calls, &file_map)?;
         let files: Vec<FileRecord> = file_map.into_values().collect();
         let symbols: Vec<Symbol> = sym_map.into_values().collect();
-        Ok(crate::graph::CodeGraph::build(files, symbols, all_edges).with_raw_calls(raw_calls))
+        Ok(crate::graph::CodeGraph::build(files, symbols, all_edges)
+            .with_raw_calls(raw_calls)
+            .with_extra_importers(extra_importers))
+    }
+
+    /// The files of `raw_calls` that see `target` through a package or module rather than a file
+    /// import: Kotlin files of its package or importing it (`import pkg.*`, `import pkg.name`),
+    /// Swift files of its module or importing that module.
+    fn package_importers(
+        &self,
+        target: &Symbol,
+        raw_calls: &[(i64, String, Option<String>, String, usize)],
+        file_map: &HashMap<i64, FileRecord>,
+    ) -> Result<std::collections::HashSet<i64>> {
+        let mut out: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let Some(tf) = file_map.get(&target.file_id) else {
+            return Ok(out);
+        };
+        let callers: std::collections::HashSet<i64> = raw_calls.iter().map(|r| r.0).collect();
+        if callers.is_empty() {
+            return Ok(out);
+        }
+        match tf.language {
+            Language::Kotlin => {
+                let pkg: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT raw_module FROM imports WHERE file_id = ?1 AND raw_module LIKE '__kt_package__:%' LIMIT 1",
+                        [target.file_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .map(|m| m["__kt_package__:".len()..].to_string());
+                let Some(pkg) = pkg else { return Ok(out) };
+                let owner = target
+                    .qualified_name
+                    .rsplit_once("::")
+                    .map(|(o, _)| o.rsplit("::").next().unwrap_or(o).to_string())
+                    .unwrap_or_default();
+                let mut stmt = self.conn.prepare(
+                    "SELECT file_id FROM imports WHERE raw_module = ?1 \
+                     OR (raw_module = ?2 AND imported_name = '*') \
+                     OR (imported_name IN (?3, ?4) AND raw_module = ?2 || '.' || imported_name)",
+                )?;
+                let rows = stmt.query_map(
+                    rusqlite::params![format!("__kt_package__:{pkg}"), pkg, target.name, owner],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                for r in rows {
+                    let fid = r?;
+                    if callers.contains(&fid) {
+                        out.insert(fid);
+                    }
+                }
+            }
+            Language::CSharp => {
+                let ns: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT raw_module FROM imports WHERE file_id = ?1 AND raw_module LIKE '__cs_namespace__:%' LIMIT 1",
+                        [target.file_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .map(|m| m["__cs_namespace__:".len()..].to_string());
+                let Some(ns) = ns else { return Ok(out) };
+                // The same namespace or one nested in it, or `using` it.
+                let mut stmt = self.conn.prepare(
+                    "SELECT file_id FROM imports WHERE raw_module = ?1 OR raw_module = ?2 \
+                     OR substr(raw_module, 1, length(?3)) = ?3",
+                )?;
+                let rows = stmt.query_map(
+                    rusqlite::params![format!("__cs_namespace__:{ns}"), ns, format!("__cs_namespace__:{ns}.")],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                for r in rows {
+                    let fid = r?;
+                    if callers.contains(&fid) {
+                        out.insert(fid);
+                    }
+                }
+            }
+            Language::Swift => {
+                let (root, _, module) = crate::resolver::swift_target(&tf.path);
+                if module.is_empty() {
+                    return Ok(out);
+                }
+                for fid in &callers {
+                    if let Some(f) = file_map.get(fid) {
+                        let (r, _, m) = crate::resolver::swift_target(&f.path);
+                        if r == root && m == module {
+                            out.insert(*fid);
+                        }
+                    }
+                }
+                let mut stmt = self.conn.prepare("SELECT file_id FROM imports WHERE raw_module = ?1")?;
+                let rows = stmt.query_map([module], |r| r.get::<_, i64>(0))?;
+                for r in rows {
+                    let fid = r?;
+                    if callers.contains(&fid) {
+                        out.insert(fid);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
     }
 
     // =========================================================================

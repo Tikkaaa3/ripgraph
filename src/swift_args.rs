@@ -389,6 +389,14 @@ pub struct SigRef<'a> {
     pub bits: u8,
 }
 
+impl<'a> SigRef<'a> {
+    /// The external labels of the parameters (`_` when unlabeled).
+    pub fn labels(&self) -> impl Iterator<Item = &'a str> + 'a {
+        let list = self.enc.split('|').next().unwrap_or("");
+        list.split(',').filter(|p| p.len() > 1).map(|p| &p[1..])
+    }
+}
+
 /// Every Swift callable's parameter list for one resolver run: ids sorted for binary search,
 /// lists in one string. A map of boxed strings would cost about twice the memory.
 #[derive(Default)]

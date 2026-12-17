@@ -151,6 +151,17 @@ pub struct CodeGraph {
     pub file_in: IdMap<Vec<usize>>,
     /// Raw AST calls indexed by `callee_name` for deterministic `coverage="exact"|"partial"` diagnostics.
     pub raw_calls_by_callee: HashMap<String, Vec<(i64, String, Option<String>, usize)>>,
+    /// Files that see the `impact` target through a package or module import rather than a
+    /// file import (Kotlin `import pkg.*`, the same Kotlin package or Swift module).
+    pub extra_importers: HashSet<i64>,
+}
+
+/// A Swift type, or a Swift initializer: an `.init(..)` whose type the code does not name may
+/// build it, so `impact` counts unresolved ones in the files that see the type.
+pub fn swift_init_target(target: &Symbol, lang: Option<crate::model::Language>) -> bool {
+    lang == Some(crate::model::Language::Swift)
+        && (matches!(target.kind, SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum)
+            || (target.kind == SymbolKind::Method && target.name == "init"))
 }
 
 pub fn canonical_ident(s: &str) -> String {
@@ -216,7 +227,13 @@ impl CodeGraph {
             file_out,
             file_in,
             raw_calls_by_callee: HashMap::new(),
+            extra_importers: HashSet::new(),
         }
+    }
+
+    pub fn with_extra_importers(mut self, files: HashSet<i64>) -> Self {
+        self.extra_importers = files;
+        self
     }
 
     /// Content-stable symbol order (file path, start line, qualified name) for score ties:
@@ -245,6 +262,8 @@ impl CodeGraph {
     ) -> Self {
         let mut map: HashMap<String, Vec<(i64, String, Option<String>, usize)>> = HashMap::new();
         for (fid, caller, recv, callee, line) in raw_calls {
+            // Kotlin `@kl:<callees>` marks a bare call inside DSL lambdas: still a bare call here.
+            let recv = recv.filter(|r| !r.starts_with("@kl:"));
             map.entry(callee).or_default().push((fid, caller, recv, line));
         }
         self.raw_calls_by_callee = map;
@@ -263,6 +282,7 @@ impl CodeGraph {
         let mut seen: crate::model::FastMap<String, crate::model::FastSet<(i64, String, Option<String>, usize)>> =
             crate::model::FastMap::default();
         for (fid, caller, recv, callee, line) in raw_calls {
+            let recv = recv.filter(|r| !r.starts_with("@kl:"));
             let entry = self.raw_calls_by_callee.entry(callee.clone()).or_default();
             let set = seen.entry(callee).or_insert_with(|| {
                 let mut s = crate::model::FastSet::with_capacity_and_hasher(entry.len(), Default::default());
@@ -2732,6 +2752,7 @@ impl CodeGraph {
                 })
                 .unwrap_or_default();
             s.insert(target.file_id);
+            s.extend(self.extra_importers.iter().copied());
             s
         } else {
             HashSet::new()
@@ -2762,6 +2783,9 @@ impl CodeGraph {
             && !target.signature.starts_with("declare ")
             && !target.signature.contains("export default");
         let target_is_nested = target.signature.starts_with("@nested ");
+        let target_cs_ext = target.kind == SymbolKind::Method
+            && target.signature.contains("(this ")
+            && self.files.get(&target.file_id).is_some_and(|f| f.language == crate::model::Language::CSharp);
         let target_nested_owner = if target_is_nested {
             target.qualified_name.rsplit_once("::").map(|(o, _)| o)
         } else {
@@ -3076,6 +3100,11 @@ impl CodeGraph {
                                 .unwrap_or(false)
                             && r_tail != "Self"
                             && r_tail.to_ascii_lowercase() != *owner_l
+                            // A call result (`Lookup().HasKey()`) is no type name, and a C#
+                            // extension method is called on values of other types
+                            // (`item.Owner.HasKey()`), PascalCase properties included.
+                            && !r_tail.ends_with(')')
+                            && !target_cs_ext
                         {
                             continue;
                         }
@@ -3205,6 +3234,30 @@ impl CodeGraph {
                             }
                         }
                     }
+                }
+            }
+        }
+        // Swift `.init(..)` whose type the code does not name, in files that see the type.
+        if swift_init_target(&target, self.files.get(&target.file_id).map(|f| f.language)) {
+            let type_name = if target.name == "init" {
+                target
+                    .qualified_name
+                    .rsplit_once("::")
+                    .map(|(o, _)| o.rsplit("::").next().unwrap_or(o))
+                    .unwrap_or("")
+            } else {
+                target.name.as_str()
+            };
+            for (fid, _caller, recv, line) in self.raw_calls_by_callee.get("init").into_iter().flatten() {
+                if recv.as_deref() != Some("@implicit")
+                    || (*fid != target.file_id && !self.extra_importers.contains(fid))
+                    || resolved_call_names_at_line.contains(&(*fid, *line, "init"))
+                    || resolved_call_names_at_line.contains(&(*fid, *line, type_name))
+                {
+                    continue;
+                }
+                if let Some(f) = self.files.get(fid) {
+                    unres_by_file.entry(f.path.clone()).or_default().push(*line);
                 }
             }
         }
@@ -3896,6 +3949,23 @@ impl CodeGraph {
     /// Resolve a batch of slice targets while also returning actionable `UnresolvedSliceSpec`
     /// diagnostics (`did_you_mean` hints when a symbol lives in another file, or closest file paths)
     /// and supporting bare-file slicing for any existing repo file (e.g. `Cargo.toml`, scripts).
+    /// The type `ctor` constructs when `ctor` is a constructor named after a type among `hits`
+    /// in the same file (`Foo::Foo` in class `Foo`).
+    fn type_of_constructor<'s>(ctor: &Symbol, hits: &'s [Symbol]) -> Option<&'s Symbol> {
+        if ctor.kind != SymbolKind::Method {
+            return None;
+        }
+        let (owner, leaf) = ctor.qualified_name.rsplit_once("::")?;
+        if leaf != ctor.name || owner.rsplit("::").next() != Some(ctor.name.as_str()) {
+            return None;
+        }
+        hits.iter().find(|t| {
+            t.file_id == ctor.file_id
+                && t.qualified_name == owner
+                && matches!(t.kind, SymbolKind::Class | SymbolKind::Struct)
+        })
+    }
+
     pub fn resolve_slice_specs_with_diagnostics<F>(
         &self,
         specs: &[String],
@@ -3966,6 +4036,9 @@ impl CodeGraph {
             // OR as a bare indexed/on-disk file path (`tokio/src/runtime/runtime.rs`, `Cargo.toml`).
             let hits = self.find_target_symbols(spec);
             if let Some(first) = hits.first() {
+                // A constructor shares its type's name (C#, Java, C++), and a name means the type:
+                // the type replaces its constructors.
+                let first = Self::type_of_constructor(first, &hits).unwrap_or(first);
                 // Overloads: every definition of that name in the same file, in line order. A
                 // `file:name` spec without a type also takes same-name members of other types
                 // there (two `validate` methods in one file): the spec cannot tell them apart.
@@ -3978,7 +4051,10 @@ impl CodeGraph {
                     .filter(|s| {
                         s.file_id == first.file_id
                             && (s.qualified_name == first.qualified_name
-                                || short_in_file.is_some_and(|n| s.name == n && s.kind == first.kind))
+                                || short_in_file.is_some_and(|n| {
+                                    let callable = |k: SymbolKind| matches!(k, SymbolKind::Function | SymbolKind::Method);
+                                    s.name == n && (s.kind == first.kind || (callable(s.kind) && callable(first.kind)))
+                                }))
                     })
                     .collect();
                 same.sort_by_key(|s| (s.start_line, s.end_line));

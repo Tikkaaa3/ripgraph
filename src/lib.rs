@@ -179,14 +179,30 @@ impl StageTimer {
 #[cfg(feature = "dhat-heap")]
 pub static DHAT_PROFILER: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);
 
-/// Files at least this large count against [`LARGE_PARSE_BUDGET`].
+/// Files that cost at least this much ([`large_parse_cost`]) count against [`LARGE_PARSE_BUDGET`].
 const LARGE_PARSE_MIN: i64 = 64 * 1024;
-/// Source bytes of large files parsed at the same time. A tree-sitter tree costs about 50 bytes
-/// per source byte (a 480 KB PHP file builds a 25 MB tree), so large files that happen to be
-/// parsed together set the parse-phase peak, and more parse threads make that likelier. 1 MiB
-/// caps it; smaller budgets serialized enough large files to slow Prometheus and Laravel by half
-/// or more.
+/// Source bytes of large files parsed at the same time (see [`large_parse_cost`]). A
+/// tree-sitter tree costs about 50 bytes per source byte (a 480 KB PHP file builds a 25 MB
+/// tree), so large files that happen to be parsed together set the parse-phase peak, and more
+/// parse threads make that likelier. 1 MiB caps it; smaller budgets serialized enough large
+/// files to slow Prometheus and Laravel by half or more.
 const LARGE_PARSE_BUDGET: i64 = 1024 * 1024;
+
+/// What a file counts against [`LARGE_PARSE_BUDGET`]: its bytes, or half of them for a Swift or
+/// Java file once there are 12 parse threads. The budget caps tree memory, and Swift and Java
+/// trees hold about 0.21 nodes per source byte against 0.49 for JavaScript and 0.32 for PHP, so
+/// two MiB of them stay under the trees one MiB of JavaScript builds. On a many-core machine one
+/// MiB serialized swift-package-manager (40 files over 64 KiB, 5.8 MB; wall time doubled with
+/// most threads idle). A two-MiB budget for every language raised the three.js peak by 65 MB on
+/// 16 threads, so the denser languages keep one MiB.
+fn large_parse_cost(rel_path: &str, size: i64) -> i64 {
+    let sparse = rel_path.ends_with(".swift") || rel_path.ends_with(".java");
+    if sparse && rayon::current_num_threads() >= 12 {
+        size / 2
+    } else {
+        size
+    }
+}
 
 /// Parse `items` on the current Rayon pool and send each result to `tx`.
 ///
@@ -1119,11 +1135,11 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                             .num_threads(worker_threads)
                             .build()
                         {
-                            pool.install(|| parse_bounded(to_parse, |x| x.2, &parse, tx));
+                            pool.install(|| parse_bounded(to_parse, |x| large_parse_cost(&x.1, x.2), &parse, tx));
                             return;
                         }
                     }
-                    parse_bounded(to_parse, |x| x.2, &parse, tx);
+                    parse_bounded(to_parse, |x| large_parse_cost(&x.1, x.2), &parse, tx);
                 });
                 let parsed_n = store.upsert_prepared_stream(is_bulk_empty, rx.iter(), &mut timer)?;
                 let cochanges = cochange_handle.join().ok();
@@ -3092,10 +3108,12 @@ pub fn run_slice(
                 if !hits.is_empty() {
                     for sym in hits {
                         matched_fids.push(sym.file_id);
-                        // Its overloads: same file, same qualified name.
+                        // Its overloads: same file, same qualified name; for a constructor, also
+                        // its type, which the name means.
+                        let owner = sym.qualified_name.rsplit_once("::").map(|(o, _)| o);
                         for o in store.symbols_in_file_named(sym.file_id, &sym.name)?
                             .into_iter()
-                            .filter(|o| o.qualified_name == sym.qualified_name) {
+                            .filter(|o| o.qualified_name == sym.qualified_name || Some(o.qualified_name.as_str()) == owner) {
                             if seen_sym_ids.insert(o.id) {
                                 matched_syms.push(o);
                             }

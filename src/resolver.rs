@@ -1178,7 +1178,7 @@ fn normalize_rel_path(path: &str) -> String {
 }
 
 // Keep the package root in the key because monorepos often repeat target names.
-fn swift_target(path: &str) -> (&str, bool, &str) {
+pub(crate) fn swift_target(path: &str) -> (&str, bool, &str) {
     for (dir, test) in [("Sources/", false), ("Tests/", true)] {
         // The last whole `Sources/` / `Tests/` path segment: a test target's own name ends in
         // `Tests` (`Tests/SBOMModelTests/SPMFixtures/A.swift` is in target `SBOMModelTests`).
@@ -2366,7 +2366,7 @@ fn resolve_module_to_file(
             None
         }
         Language::Go | Language::Java | Language::CSharp | Language::Kotlin => {
-            if src_file.language == Language::Kotlin && raw.starts_with("__kt_package__:") {
+            if raw.starts_with("__kt_package__:") || raw.starts_with("__cs_namespace__:") {
                 return None;
             }
             let as_path = raw.replace('.', "/");
@@ -3488,12 +3488,25 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut field_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
     let mut field_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     let mut csharp_ext_methods: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
+    // The same entries by method name: `(file_id, defining_class)` of every C# extension method.
+    let mut csharp_ext_by_name: HashMap<&str, Vec<(i64, &str, &str)>> = HashMap::new();
+    // Kotlin functions whose last parameter is a lambda with a receiver: name -> receiver types.
+    let mut kotlin_lambda_recv: HashMap<&str, Vec<&str>> = HashMap::new();
     for (fid, owner, fname, fty) in &raw_field_types {
+        if owner == "@klr:" {
+            let v = kotlin_lambda_recv.entry(fname.as_str()).or_default();
+            if !v.contains(&fty.as_str()) {
+                v.push(fty.as_str());
+            }
+            let _ = fid;
+            continue;
+        }
         if let Some(target_ty) = owner.strip_prefix("@ext:") {
             csharp_ext_methods
                 .entry((target_ty, fname.as_str()))
                 .or_default()
                 .push((*fid, fty.as_str()));
+            csharp_ext_by_name.entry(fname.as_str()).or_default().push((*fid, fty.as_str(), target_ty));
             continue;
         }
         let key = (owner.as_str(), fname.as_str());
@@ -4613,6 +4626,31 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
     }
+    // Kotlin: the packages a file imports with `pkg.*`, and the names it imports one by one.
+    let mut kotlin_star_pkgs: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut kotlin_named_imports: HashMap<(i64, usize), Vec<Box<str>>> = HashMap::new();
+    for (fid, module, name, _, _) in raw_imports.iter() {
+        // `import a.b.*` is module `a.b`; `import a.b.f` is module `a.b.f`, name `f`.
+        let Some(name) = name else { continue };
+        let pkg_path: &str = match module.strip_suffix(&*name).and_then(|m| m.strip_suffix('.')) {
+            Some(p) if name != "*" => p,
+            _ => module,
+        };
+        let Some(&pkg) = package_ids.get(pkg_path) else {
+            continue;
+        };
+        if !file_by_id.get(&fid).is_some_and(|f| f.language == Language::Kotlin) {
+            continue;
+        }
+        if name == "*" {
+            let v = kotlin_star_pkgs.entry(fid).or_default();
+            if !v.contains(&pkg) {
+                v.push(pkg);
+            }
+        } else {
+            kotlin_named_imports.entry((fid, pkg)).or_default().push(name.into());
+        }
+    }
     let mut packages: HashMap<usize, Vec<i64>> = HashMap::new();
     let mut swift_targets = HashMap::new();
     let mut targets: HashMap<_, Vec<i64>> = HashMap::new();
@@ -4659,6 +4697,26 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Swift properties as callers: calls in an initializer, getter or wrapper attribute belong to
     // the property (the caller maps skip properties, which are never call targets).
     let mut swift_props: HashMap<(i64, &str), Vec<&ResolverSymbol>> = HashMap::new();
+    // Swift initializers by each external label they take, for `.init(path: .., line: ..)`
+    // whose contextual type the code does not name.
+    let mut swift_inits_by_label: HashMap<&str, Vec<&ResolverSymbol>> = HashMap::new();
+    if !swift_targets.is_empty() {
+        for s in syms_by_name.get("init").into_iter().flatten().copied() {
+            if s.kind != SymbolKind::Method || !swift_targets.contains_key(&s.file_id) {
+                continue;
+            }
+            if let Some(sig) = swift_sigs.get(&s.id) {
+                for label in sig.labels() {
+                    if label != "_" {
+                        let v = swift_inits_by_label.entry(label).or_default();
+                        if v.last().is_none_or(|l| l.id != s.id) {
+                            v.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !swift_targets.is_empty() {
         for s in &symbols {
             if s.kind == SymbolKind::Property && swift_targets.contains_key(&s.file_id) {
@@ -5379,6 +5437,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 file_imports,
                 names_are_guesses: src_file.language == Language::Php,
             };
+            // A Kotlin top-level function of file `id` named `name` is in scope here: same file or
+            // package, or its package imported with `.*` or the name imported.
+            let kotlin_fn_visible = |id: i64, name: &str| {
+                id == *file_id
+                    || kotlin_package.get(&id).is_some_and(|p| {
+                        kotlin_package.get(file_id) == Some(p)
+                            || kotlin_star_pkgs.get(file_id).is_some_and(|v| v.contains(p))
+                            || kotlin_named_imports
+                                .get(&(*file_id, *p))
+                                .is_some_and(|v| v.iter().any(|n| &**n == name))
+                    })
+            };
             let extension_visible = |id: i64| {
                 id == *file_id || file_imports.is_some_and(|set| set.contains(&id))
                     || match src_file.language {
@@ -5419,13 +5489,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 let receiver_s = recv_fn_call.or(receiver_s);
                 // Ruby `@rbself`: a receiver name that is no local (`scope.x`), a call on `self`
                 // resolved on the caller's class and its ancestors only.
+                // Kotlin `a shr b`: an infix call whose receiver type the parser does not know.
+                // Only the Kotlin extension tier below resolves it.
+                let kt_infix =
+                    src_file.language == Language::Kotlin && receiver_s == Some("@infix");
+                let receiver_s = if kt_infix { None } else { receiver_s };
+                // Kotlin `@kl:param,routing`: a bare call inside the trailing lambdas of those
+                // callees, whose lambda receivers are implicit receivers of the call.
+                let kt_lambdas = receiver_s
+                    .filter(|_| src_file.language == Language::Kotlin)
+                    .and_then(|r| r.strip_prefix("@kl:"));
+                let receiver_s = if kt_lambdas.is_some() { None } else { receiver_s };
                 let rb_self_only =
                     src_file.language == Language::Ruby && receiver_s == Some("@rbself");
                 let receiver_s = if rb_self_only { None } else { receiver_s };
                 // Ruby `@new:Gem` (`Gem::Version.new`): a constructor call whose class sits under
                 // that namespace.
                 let (receiver_s, rb_new_ns) = match receiver_s {
-                    Some(r) if src_file.language == Language::Ruby && r.starts_with("@new:") => {
+                    Some(r) if matches!(src_file.language, Language::Ruby | Language::CSharp) && r.starts_with("@new:") => {
                         (Some("@new"), Some(&r["@new:".len()..]))
                     }
                     other => (other, None),
@@ -5464,7 +5545,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     };
                 // Java marks `x.builder().m()` receivers the same way (`builder()`).
                 let recv_is_call = recv_fn_call.is_some()
-                    || (is_php || src_file.language == Language::Java)
+                    || (is_php || matches!(src_file.language, Language::Java | Language::CSharp))
                         && receiver_s.is_some_and(|r| r.len() > 2 && r.ends_with("()"));
                 // PHP marks `(new X(...))->m()` receivers as `new X`: an instance of `X`, not `X::m()`.
                 let recv_new_obj = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("new "));
@@ -5651,6 +5732,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let in_rb_ns = |s: &&ResolverSymbol| {
                 rb_new_ns.is_none_or(|ns| {
                     let qn = s.qualified_name();
+                    // C# names carry no namespace: the outer segment of an alias target may be
+                    // one, so a top-level type fits too.
+                    if src_file.language == Language::CSharp && qn == callee_name.as_str() {
+                        return true;
+                    }
                     qn.strip_suffix(callee_name.as_str())
                         .and_then(|head| head.strip_suffix("::"))
                         .is_some_and(|head| {
@@ -6040,6 +6126,64 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // Swift types, if there is only one.
         if let Some(hint) = receiver.as_deref().and_then(|r| r.strip_prefix("@implicit")) {
             let hint = hint.strip_prefix(':');
+            // `.init(path: p, line: 1)` with no named contextual type: the initializers whose
+            // labels fit the call, when they all belong to one type.
+            if callee_name.as_str() == "init" && hint.is_none() {
+                let Some(call) = call_labels else { continue };
+                let first = call.trim_start_matches('^').split(',').next().unwrap_or("");
+                let first = first.split(':').next().unwrap_or("");
+                if first.is_empty() || first == "_" || first == "{" {
+                    continue;
+                }
+                let mut hits: Vec<(&ResolverSymbol, f64, &'static str)> = swift_inits_by_label
+                    .get(first)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|s| {
+                        Some(s.id) != src_sym_id
+                            && (src_is_test
+                                || !(s.is_test || file_by_id.get(&s.file_id).is_some_and(|f| f.is_test)))
+                    })
+                    .map(|s| (s, 0.75, "implicit_init"))
+                    .collect();
+                swift_pick_overloads(&mut hits, call, &swift_sigs, &swift_targets);
+                // The caller's own module first.
+                if hits.iter().any(|(s, _, _)| swift_targets.get(&s.file_id) == swift_targets.get(file_id)) {
+                    hits.retain(|(s, _, _)| swift_targets.get(&s.file_id) == swift_targets.get(file_id));
+                }
+                fn owner(s: &ResolverSymbol) -> Option<&str> {
+                    s.qualified_name().rsplit_once("::").map(|(o, _)| o)
+                }
+                let one_type = hits.first().and_then(|(s, _, _)| {
+                    let o = owner(s)?;
+                    let f = s.file_id;
+                    hits.iter()
+                        .all(|(h, _, _)| owner(h) == Some(o) && swift_targets.get(&h.file_id) == swift_targets.get(&f))
+                        .then_some((o, f))
+                });
+                if let Some((owner_q, owner_fid)) = one_type {
+                    let mut dsts: Vec<&ResolverSymbol> = hits.iter().map(|(s, _, _)| *s).collect();
+                    if let Some(ty) = sym_by_file_qname.get(&(owner_fid, owner_q)) {
+                        if is_class_like(ty) {
+                            dsts.push(*ty);
+                        }
+                    }
+                    for dst in dsts {
+                        edges.push(ResolvedEdge {
+                            src_file_id: *file_id,
+                            dst_file_id: dst.file_id,
+                            src_symbol_id: src_sym_id,
+                            dst_symbol_id: Some(dst.id),
+                            kind: EdgeKind::Calls,
+                            weight: 0.75,
+                            line: Some(*line),
+                            detail: Cow::Borrowed("implicit_init"),
+                        });
+                    }
+                }
+                continue;
+            }
             let mut hits: Vec<(&ResolverSymbol, f64, &'static str)> = syms_by_name
                 .get(callee_name.as_str())
                 .into_iter()
@@ -7111,7 +7255,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let mut dispatch_type: Option<String> = None;
         let mut dispatch_class_id: Option<i64> = None;
 
-        if let Some(recv_raw) = receiver {
+        if kt_infix {
+            // Resolved only by the Kotlin extension tier.
+        } else if let Some(recv_raw) = receiver {
             let recv = recv_raw
                 .trim()
                 .trim_start_matches("this.")
@@ -7920,11 +8066,35 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 None
                             }
                         });
-                    for seg in segs {
+                    let mut segs = segs.peekable();
+                    while let Some(seg) = segs.next() {
                         let Some((ref ct, src)) = cur_ty else {
                             break;
                         };
                         let ct_short = ct.rsplit("::").next().unwrap_or(ct);
+                        // A C# call segment (`Handle()`, or the last one of a call receiver, whose
+                        // marker is stripped): the method's return type, or an extension
+                        // method's on this type.
+                        let call_seg = seg
+                            .strip_suffix("()")
+                            .or_else(|| (recv_is_call && segs.peek().is_none()).then_some(seg))
+                            .filter(|_| src_file.language == Language::CSharp);
+                        if let Some(m) = call_seg {
+                            let own = (!fn_return_owner_conflicts.contains(&(ct_short, m)))
+                                .then(|| fn_return_type_by_owner.get(&(ct_short, m)))
+                                .flatten();
+                            let ext = || {
+                                let hits = csharp_ext_methods.get(&(ct_short, m))?;
+                                let mut tys = hits.iter().filter_map(|(_, owner)| {
+                                    let owner_short = owner.rsplit("::").next().unwrap_or(owner);
+                                    fn_return_type_by_owner.get(&(owner_short, m))
+                                });
+                                let first = tys.next()?;
+                                tys.all(|t| t == first).then_some(first)
+                            };
+                            cur_ty = own.or_else(ext).map(|s| ((*s).to_string(), src));
+                            continue;
+                        }
                         cur_ty = field_type_by_owner
                             .get(&(ct_short, seg))
                             .map(|s| ((*s).to_string(), src));
@@ -8738,6 +8908,100 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            // C# extension method on a receiver of unknown type (`User.GetUserId()`, a property of
+            // a framework base class): the extension methods of that name whose parameters fit the
+            // call (the `this` parameter counts), when at most three do.
+            // A receiver of a known non-repo type (`string key`) takes only extensions of that
+            // type, of `object` or of a type parameter (`this T value`).
+            let cs_recv_is_repo_type = !recv.contains('.')
+                && !recv.contains('(')
+                && known_class_names.contains(recv);
+            // A repo type named like the receiver (`User.GetUserId()` next to a `User` entity)
+            // that has no such member is not the receiver: C# would reject the call.
+            let cs_recv_ty_hint = dispatch_type
+                .as_deref()
+                .or_else(|| cs_recv_is_repo_type.then_some(recv));
+            // An instance method that takes other arguments does not hide an extension method
+            // (`item.HasImage(type)` next to `BaseItem.HasImage(type, index)`).
+            let cs_arity_miss = src_file.language == Language::CSharp
+                && !resolved.is_empty()
+                && arg_count.is_some_and(|k| {
+                    resolved.iter().all(|(d, _, why)| {
+                        !d.matches_arity(if *why == "csharp_ext_method" { k.saturating_add(1) } else { k })
+                    })
+                });
+            if cs_arity_miss {
+                resolved.clear();
+            }
+            if resolved.is_empty()
+                && src_file.language == Language::CSharp
+                && !is_super_recv
+                && cs_recv_ty_hint.is_none_or(|t| {
+                    !known_class_names.contains(t)
+                        || cs_arity_miss
+                        || syms_by_type_method.get(&(t, callee_name.as_str())).is_none()
+                })
+            {
+                // The hint type and its supertypes, which its extensions may extend.
+                let mut cs_hint_types: Vec<&str> = Vec::new();
+                if let Some(t) = cs_recv_ty_hint {
+                    cs_hint_types.push(t);
+                    let mut i = 0;
+                    while i < cs_hint_types.len() && cs_hint_types.len() < 32 {
+                        if let Some(sups) = supertypes_by_class.get(cs_hint_types[i]) {
+                            for sup in sups {
+                                let sup = sup.split('<').next().unwrap_or(sup).trim();
+                                if !cs_hint_types.contains(&sup) {
+                                    cs_hint_types.push(sup);
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                if let Some(exts) = csharp_ext_by_name.get(callee_name.as_str()) {
+                    let mut hits: Vec<&ResolverSymbol> = Vec::new();
+                    for &(ext_fid, ext_owner, ext_ty) in exts {
+                        // A typed receiver takes extensions of its type, `object` or a type
+                        // parameter; a repo type (often guessed from a property name) also takes
+                        // extensions of a non-repo type, which its typed tier never tried.
+                        if let Some(t) = cs_recv_ty_hint {
+                            let generic = ext_ty.len() <= 2 && ext_ty.starts_with('T')
+                                || ext_ty.len() > 1 && ext_ty.starts_with('T') && ext_ty[1..].starts_with(|c: char| c.is_ascii_uppercase());
+                            let foreign = known_class_names.contains(t) && !known_class_names.contains(ext_ty);
+                            let inherited = cs_hint_types.contains(&ext_ty);
+                            if !(ext_ty.eq_ignore_ascii_case(t) || ext_ty == "object" || generic || foreign || inherited) {
+                                continue;
+                            }
+                        }
+                        let Some(list) = syms_by_file_name.get(&(ext_fid, callee_name.as_str())) else {
+                            continue;
+                        };
+                        for dst in list {
+                            let owner_ok = ext_owner.is_empty()
+                                || dst.qualified_name().rsplit_once("::").is_some_and(|(o, _)| {
+                                    o == ext_owner || o.rsplit("::").next() == Some(ext_owner)
+                                });
+                            if owner_ok
+                                && arg_count.is_none_or(|k| dst.matches_arity(k.saturating_add(1)))
+                                && !hits.iter().any(|h| h.id == dst.id)
+                            {
+                                hits.push(*dst);
+                            }
+                        }
+                    }
+                    if hits.len() > 1 && !src_is_test {
+                        hits.retain(|d| !d.is_test && !file_by_id.get(&d.file_id).is_some_and(|f| f.is_test));
+                    }
+                    if hits.len() == 1 {
+                        resolved.push((hits[0], 0.75, "csharp_ext_untyped"));
+                    } else if hits.len() <= 3 {
+                        for dst in hits {
+                            resolved.push((dst, 0.65, "csharp_ext_untyped"));
+                        }
+                    }
+                }
+            }
         } else {
             // Unqualified call `callee_name(...)`
             // 0: Skip Rust unqualified calls explicitly imported from stdlib/external crates
@@ -8766,6 +9030,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // Only the property key is ever looked up, never the local name.
             // (key, value-destructured, function the value came from, array element)
             let mut destr_key: Option<(String, bool, Option<String>, bool)> = None;
+            // C# local function of the caller's method (or an enclosing one): it shadows every
+            // member of that name.
+            if src_file.language == Language::CSharp {
+                if let Some(target_q) = lookup_local_bind(callee_name).and_then(|t| t.strip_prefix("@fn:")) {
+                    if let Some(dst) = sym_by_file_qname.get(&(*file_id, target_q)) {
+                        if Some(dst.id) != src_sym_id {
+                            resolved.push((*dst, 0.96, "local_fn"));
+                        }
+                    }
+                }
+            }
             // 0b: In TS/TSX/JS, skip bare calls to external package imports or local parameters/variables
             // (e.g. `new Promise((resolve) => { resolve(1); })`, `<ExternalDialog />`)
             if matches!(
@@ -9652,6 +9927,196 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
 
+        // Kotlin: receivers of the enclosing DSL lambdas (`param("x") { get { } }`: `Route`)
+        // and their supertypes.
+        let mut lam_types: Vec<&str> = Vec::new();
+        for c in kt_lambdas.into_iter().flat_map(|l| l.split(',')) {
+            for t in kotlin_lambda_recv.get(c).into_iter().flatten() {
+                if !lam_types.contains(t) {
+                    lam_types.push(t);
+                }
+            }
+        }
+        let mut i = 0;
+        while i < lam_types.len() && lam_types.len() < 32 {
+            if let Some(sups) = supertypes_by_class.get(lam_types[i]) {
+                for sup in sups {
+                    let sup = sup.split('<').next().unwrap_or(sup).trim();
+                    let sup = sup.rsplit('.').next().unwrap_or(sup);
+                    if !lam_types.contains(&sup) {
+                        lam_types.push(sup);
+                    }
+                }
+            }
+            i += 1;
+        }
+        // A Kotlin bare call never reaches a private member of an unrelated class in another
+        // file (`forEachSegment { }` in `SegmentedByteString` is not `Buffer`'s private one).
+        if src_file.language == Language::Kotlin && receiver.is_none() && !kt_infix && !resolved.is_empty() {
+            let related = |o: &str| owner_caller.split("::").any(|seg| seg == o) || lam_types.contains(&o);
+            resolved.retain(|(d, _, _)| {
+                !(d.kind == SymbolKind::Method
+                    && !d.exported
+                    && !d.is_kt_ext()
+                    && d.file_id != *file_id
+                    && d.qualified_name()
+                        .rsplit_once("::")
+                        .is_some_and(|(o, _)| !related(o.rsplit("::").next().unwrap_or(o))))
+            });
+        }
+        // Kotlin extension function (`fun Buffer.commonRangeEquals(..)`) called on a receiver of
+        // unknown type (`file.toPath().sink()`), on the implicit receiver of a lambda
+        // (`test { client -> }`), on `this` (a bare call inside the extended class) or infix
+        // (`b and 0xff`): the extensions of that name whose parameters fit the call, when at most
+        // three do. A typed receiver takes only extensions of its type or its supertypes.
+        if resolved.is_empty() && src_file.language == Language::Kotlin {
+            let hint = dispatch_type.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+            // A receiver naming a top-level property (`ByteArrayPool.useInstance { }`) has the
+            // property's declared type.
+            let val_ty = receiver
+                .as_deref()
+                .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_alphanumeric() || c == '_') && !hint.is_some_and(|t| known_class_names.contains(t)))
+                .and_then(|r| {
+                    let mut tys = free_fn_return_types_by_name
+                        .get(r)?
+                        .iter()
+                        .filter(|(fid, _)| kotlin_fn_visible(*fid, r))
+                        .map(|(_, t)| *t);
+                    let first = tys.next()?;
+                    tys.all(|t| t == first).then_some(first)
+                });
+            let hint = val_ty.or(hint);
+            let mut hint_types: Vec<&str> = Vec::new();
+            if let Some(t) = hint {
+                hint_types.push(t.rsplit(['.', ':']).next().unwrap_or(t));
+                let mut i = 0;
+                while i < hint_types.len() && hint_types.len() < 32 {
+                    if let Some(sups) = supertypes_by_class.get(hint_types[i]) {
+                        for sup in sups {
+                            let sup = sup.split('<').next().unwrap_or(sup).trim();
+                            if !hint_types.contains(&sup) {
+                                hint_types.push(sup);
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            let hint_is_repo = hint_types.first().is_some_and(|t| known_class_names.contains(t));
+            // A member of an implicit lambda receiver (`routing { route("/x") }` on `Routing`).
+            if !lam_types.is_empty() {
+                let mut members: Vec<&ResolverSymbol> = Vec::new();
+                for t in &lam_types {
+                    for s in syms_by_type_method.get(&(*t, callee_name.as_str())).into_iter().flatten() {
+                        if !s.is_kt_ext()
+                            && Some(s.id) != src_sym_id
+                            && arg_count.is_none_or(|k| s.matches_arity(k))
+                            && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
+                            && !members.iter().any(|m| m.id == s.id)
+                        {
+                            members.push(*s);
+                        }
+                    }
+                    if !members.is_empty() {
+                        break;
+                    }
+                }
+                if members.len() == 1 {
+                    resolved.push((members[0], 0.8, "kotlin_lambda_member"));
+                } else if members.len() <= 3 {
+                    for dst in members {
+                        resolved.push((dst, 0.7, "kotlin_lambda_member"));
+                    }
+                }
+            }
+            let all = syms_by_name.get(callee_name.as_str());
+            // A bare call to a plain top-level function of that name is no extension call.
+            let plain_fn = receiver.is_none()
+                && !kt_infix
+                && all.into_iter().flatten().any(|s| {
+                    s.kind == SymbolKind::Function
+                        && !s.is_kt_ext()
+                        && Some(s.id) != src_sym_id
+                        && arg_count.is_none_or(|k| s.matches_arity(k))
+                        && kotlin_fn_visible(s.file_id, callee_name.as_str())
+                        && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
+                });
+            fn ext_ty(s: &ResolverSymbol) -> Option<&str> {
+                (s.kind == SymbolKind::Method)
+                    .then(|| s.qualified_name().rsplit_once("::").map(|(o, _)| o.rsplit("::").next().unwrap_or(o)))
+                    .flatten()
+            }
+            let generic = |t: &str| t.len() == 1 && t.starts_with(|c: char| c.is_ascii_uppercase());
+            let mut hits: Vec<&ResolverSymbol> = if !resolved.is_empty() {
+                Vec::new()
+            } else {
+                all.into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|s| {
+                        s.is_kt_ext()
+                            && Some(s.id) != src_sym_id
+                            && arg_count.is_none_or(|k| s.matches_arity(k))
+                            && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
+                            && match (hint, ext_ty(s)) {
+                                (None, _) => true,
+                                (Some(_), None) => !hint_is_repo,
+                                (Some(_), Some(e)) => {
+                                    generic(e) || e == "Any" || hint_types.contains(&e) || (hint_is_repo && !known_class_names.contains(e))
+                                }
+                            }
+                    })
+                    .collect()
+            };
+            if hits.iter().any(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e))) {
+                hits.retain(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e)));
+            } else if plain_fn {
+                // An extension of an implicit lambda receiver wins over a top-level function;
+                // any other extension does not.
+                hits.clear();
+            }
+            if hits.len() > 1 {
+                // Prefer extensions of the enclosing class for a bare call (`this` is implicit).
+                if receiver.is_none() && !kt_infix {
+                    let owner = owner_caller.rsplit_once("::").map(|(o, _)| o.rsplit("::").next().unwrap_or(o));
+                    if let Some(o) = owner {
+                        if hits.iter().any(|s| ext_ty(s) == Some(o)) {
+                            hits.retain(|s| ext_ty(s) == Some(o));
+                        }
+                    }
+                }
+            }
+            let visible: Vec<&ResolverSymbol> = hits
+                .iter()
+                .copied()
+                .filter(|s| extension_visible(s.file_id) || kotlin_fn_visible(s.file_id, callee_name.as_str()))
+                .collect();
+            // An extension from another package is callable only through an import.
+            let mut hits = visible;
+            if hits.len() > 1 && !src_is_test {
+                hits.retain(|d| !d.is_test && !file_by_id.get(&d.file_id).is_some_and(|f| f.is_test));
+            }
+            if hits.len() == 1 {
+                resolved.push((hits[0], 0.7, "kotlin_ext"));
+            } else if hits.len() <= 3 {
+                for dst in hits {
+                    resolved.push((dst, 0.6, "kotlin_ext"));
+                }
+            }
+        }
+
+        // Several candidates of a bare call in DSL lambdas: those of the lambdas' receivers.
+        if resolved.len() > 1 && !lam_types.is_empty() {
+            let owner_of = |d: &ResolverSymbol| -> bool {
+                d.qualified_name()
+                    .rsplit_once("::")
+                    .is_some_and(|(o, _)| lam_types.contains(&o.rsplit("::").next().unwrap_or(o)))
+            };
+            if resolved.iter().any(|(d, _, _)| owner_of(d)) {
+                resolved.retain(|(d, _, _)| owner_of(d));
+            }
+        }
+
         // Priority 5: Conservative global name fallback ONLY if unambiguous, same language family,
         // Cargo.toml-reachable, non-`self.` receiver, and visibility/kind-compatible.
         // Note: `unique_global` uses `weight = 0.55` (< 0.80 cycle gate), so `cycles` ignores it
@@ -9693,6 +10158,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let dot_name_is_distinctive =
             (callee_name.contains('_') && callee_name.len() >= 7) || callee_name.len() >= 10;
         if resolved.is_empty()
+            && !kt_infix
             && !is_self_recv_call
             && !is_explicit_type_recv
             && (!has_known_external_type || external_type_is_guess)
@@ -9967,13 +10433,78 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
 
+        // Kotlin multiplatform: a call that reaches an `actual` declaration calls its `expect`
+        // declaration (same package, same name and kind).
+        if src_file.language == Language::Kotlin && resolved.iter().any(|(d, _, _)| d.is_kt_actual()) {
+            let mut seen: HashSet<i64> = HashSet::new();
+            let mut out: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::with_capacity(resolved.len());
+            for (d, w, why) in resolved.drain(..) {
+                let d = if d.is_kt_actual() {
+                    syms_by_name
+                        .get(d.name())
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .find(|e| {
+                            e.is_kt_expect()
+                                && e.kind == d.kind
+                                && e.qualified_name() == d.qualified_name()
+                                && kotlin_package.get(&e.file_id) == kotlin_package.get(&d.file_id)
+                        })
+                        .unwrap_or(d)
+                } else {
+                    d
+                };
+                if seen.insert(d.id) {
+                    out.push((d, w, why));
+                }
+            }
+            resolved = out;
+        }
+        // Kotlin bare call: a top-level function it cannot see (another package, not imported)
+        // gives way to the ones it can (`makeString(n)` with `import io.ktor.client.tests.utils.*`).
+        if src_file.language == Language::Kotlin
+            && receiver.is_none()
+            && !kt_infix
+            && resolved.iter().any(|(d, _, _)| {
+                d.kind == SymbolKind::Function
+                    && !d.qualified_name().contains("::")
+                    && !kotlin_fn_visible(d.file_id, d.name())
+            })
+        {
+            let visible: Vec<&ResolverSymbol> = syms_by_name
+                .get(callee_name.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|s| {
+                    s.kind == SymbolKind::Function
+                        && !s.qualified_name().contains("::")
+                        && !s.is_kt_ext()
+                        && Some(s.id) != src_sym_id
+                        && arg_count.is_none_or(|k| s.matches_arity(k))
+                        && kotlin_fn_visible(s.file_id, s.name())
+                        && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
+                })
+                .collect();
+            if !visible.is_empty() && visible.len() <= 3 {
+                resolved.clear();
+                let w = if visible.len() == 1 { 0.8 } else { 0.6 };
+                for dst in visible {
+                    resolved.push((dst, w, "kotlin_visible_fn"));
+                }
+            } else if !visible.is_empty() {
+                resolved.clear();
+            }
+        }
+
         if matches!(
             src_file.language,
             Language::Java | Language::CSharp | Language::Cpp
         ) {
             if let Some(argc) = arg_count {
                 resolved.retain(|(dst, _, reason)| {
-                    if *reason == "csharp_ext_method" {
+                    if matches!(*reason, "csharp_ext_method" | "csharp_ext_untyped") {
                         dst.matches_arity(argc.saturating_add(1))
                     } else {
                         dst.matches_arity(argc)

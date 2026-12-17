@@ -636,6 +636,9 @@ fn parse_file_from_bytes_detailed(
         ts_decorated_param_types: FastSet::default(),
         seen_nested_qnames: FastSet::default(),
         nested_spans: Vec::new(),
+        cs_mock_types: HashMap::new(),
+        cs_type_aliases: HashMap::new(),
+        cs_mock_lambdas: Vec::new(),
         returned_idents: FastSet::default(),
         local_obj_return_idents: FastMap::default(),
         ts_method_last_idx: FastMap::default(),
@@ -1556,6 +1559,13 @@ struct ExtractCtx<'a, 't> {
     ts_decorated_param_types: FastSet<&'a str>,
     seen_nested_qnames: FastSet<String>,
     nested_spans: Vec<NestedSpan>,
+    /// C# Moq mocks of this file: variable or field name -> mocked type (`Mock<IFoo> foo`).
+    cs_mock_types: HashMap<String, String>,
+    /// C# `using Alias = Namespace.Type;` of this file: alias -> dotted target.
+    cs_type_aliases: HashMap<String, String>,
+    /// C# Moq setup lambdas: (byte range, parameter, mocked type). A call on the parameter
+    /// inside the range calls the mocked type.
+    cs_mock_lambdas: Vec<(usize, usize, String, String)>,
     returned_idents: FastSet<(String, String)>,
     local_obj_return_idents: FastMap<(String, String), Vec<String>>,
     ts_method_last_idx: FastMap<String, usize>,
@@ -2244,6 +2254,20 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         (Language::Go, "import_spec") => {
             extract_go_import(node, ctx);
         }
+        // The file's namespace, for `impact` to tell which files see its types.
+        (Language::CSharp, "namespace_declaration" | "file_scoped_namespace_declaration") => {
+            if let Some(n) = node.child_by_field_name("name") {
+                let ns = ctx.text(n).trim();
+                if !ns.is_empty() {
+                    ctx.imports.push(ParsedImport {
+                        raw_module: format!("__cs_namespace__:{ns}"),
+                        imported_name: None,
+                        alias: None,
+                        line: node.start_position().row + 1,
+                    });
+                }
+            }
+        }
         (Language::CSharp, "using_directive") => {
             let txt = ctx.text(node).trim();
             let module = txt
@@ -2251,6 +2275,13 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 .trim()
                 .trim_end_matches(';')
                 .trim();
+            // `using Scenario = Polly.Specs.Helpers.PolicyExtensionsAsync.ExceptionAndOrCancellationScenario;`
+            if let Some((alias, target)) = module.split_once('=') {
+                let (alias, target) = (alias.trim(), target.trim());
+                if is_ident(alias) && !target.contains('<') {
+                    ctx.cs_type_aliases.insert(alias.to_string(), target.to_string());
+                }
+            }
             if !module.is_empty() {
                 ctx.imports.push(ParsedImport {
                     raw_module: module.to_string(),
@@ -2786,7 +2817,17 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     ctx.swift_params.push((sym.start_line, sig.to_stored()));
                 }
             }
+            // Kotlin `fun Route.param(name: String, build: Route.() -> Unit)`: calls in the
+            // trailing lambda of `param(..) { }` have an implicit `Route` receiver.
+            if ctx.language == Language::Kotlin && kind == "function_declaration" {
+                if let Some(ty) = kotlin_last_param_lambda_receiver(&sym.signature) {
+                    ctx.field_types.push(("@klr:".to_string(), name.to_string(), ty.to_string()));
+                }
+            }
             ctx.symbols.push(sym);
+            if kind == "local_function_statement" && ctx.language == Language::CSharp {
+                ctx.bind_local(&name, format!("@fn:{qname}"));
+            }
             if is_nested_sym {
                 nested_span_idx = Some(ctx.nested_spans.len());
                 ctx.nested_spans.push(NestedSpan {
@@ -4105,6 +4146,20 @@ fn extract_symbol<'a, 't>(
                         true,
                     ))
                 }
+                // A C# local function (`static bool HandleInner(...)` in a method body): a nested
+                // symbol that bare calls in its method reach through an `@fn:` binding. Calls in
+                // its body stay the method's callees.
+                "local_function_statement" if ctx.language == Language::CSharp => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
+                    if !is_ident(name) {
+                        return None;
+                    }
+                    let owner = ctx.active_fn_stack.last()?;
+                    let mut sym = make_sym_nested(name, SymbolKind::Function, start_line, end_line, node, ctx);
+                    sym.qualified_name = format!("{owner}::{name}");
+                    sym.signature.insert_str(0, "@nested ");
+                    Some((sym, false, false))
+                }
                 _ => None,
             }
         }
@@ -4709,7 +4764,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
                     receiver: (!recv.is_empty()).then_some(recv),
                     callee_name: callee.to_string(),
                     line: call_line,
-                    arg_count: None,
+                    arg_count: count_call_args(node, ctx),
                     labels: None,
                 });
             }
@@ -4722,17 +4777,140 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_uppercase());
+        let receiver = if is_ctor {
+            Some("@new".to_string())
+        } else {
+            kotlin_enclosing_lambda_callees(ctx).map(|c| format!("@kl:{c}"))
+        };
         ctx.calls.push(ParsedCall {
             caller_qualified_name: ctx.current_caller(),
-            receiver: is_ctor.then(|| "@new".to_string()),
+            receiver,
             callee_name: callee.to_string(),
             line: first.start_position().row + 1,
-            arg_count: None,
+            arg_count: count_call_args(node, ctx),
             labels: None,
         });
     } else {
         let _ = fallback_line;
     }
+}
+
+/// The callees whose trailing lambdas enclose the current Kotlin call, innermost first, at most
+/// two (`routing { param("x") { get { } } }` gives `param,routing` for `get`). Stops at the
+/// enclosing declaration.
+fn kotlin_enclosing_lambda_callees(ctx: &ExtractCtx) -> Option<String> {
+    let anc = &ctx.ancestors;
+    let mut out = String::new();
+    let mut found = 0;
+    let mut i = anc.len().saturating_sub(1);
+    while i >= 4 && found < 2 {
+        i -= 1;
+        let k = ctx.kind_of(anc[i].0);
+        if matches!(k, "function_declaration" | "class_body" | "property_declaration" | "secondary_constructor" | "anonymous_initializer") {
+            break;
+        }
+        if k != "lambda_literal" || ctx.kind_of(anc[i - 1].0) != "annotated_lambda" {
+            continue;
+        }
+        // `call_expression > annotated_lambda`, or with a `call_suffix` between them.
+        let call = if ctx.kind_of(anc[i - 2].0) == "call_suffix" { anc[i - 3].0 } else { anc[i - 2].0 };
+        if ctx.kind_of(call) != "call_expression" {
+            continue;
+        }
+        let Some(mut f) = call.named_child(0) else {
+            continue;
+        };
+        // `r.param("x") { }`: the arguments form an inner call.
+        for _ in 0..3 {
+            if ctx.kind_of(f) != "call_expression" {
+                break;
+            }
+            match f.named_child(0) {
+                Some(g) => f = g,
+                None => break,
+            }
+        }
+        let name_node = if ctx.kind_of(f) == "navigation_expression" {
+            let mut cur = f.walk();
+            let last = f.named_children(&mut cur).last();
+            last
+        } else {
+            Some(f)
+        };
+        let Some(nn) = name_node else { continue };
+        let name = ctx.text(nn).trim().trim_start_matches("?.").trim_start_matches('.').trim();
+        if !is_ident(name) {
+            continue;
+        }
+        if found > 0 {
+            out.push(',');
+        }
+        out.push_str(name);
+        found += 1;
+    }
+    (found > 0).then_some(out)
+}
+
+/// The receiver type `X` of a Kotlin function's last parameter when it is a function type with
+/// a receiver (`build: Route.() -> Unit`, `block: suspend CoroutineScope.(T) -> Unit`).
+pub(crate) fn kotlin_last_param_lambda_receiver(sig: &str) -> Option<&str> {
+    let at = sig.find("fun ")?;
+    let bytes = sig.as_bytes();
+    let mut angle = 0i32;
+    let mut open = None;
+    for (i, &b) in bytes.iter().enumerate().skip(at + 4) {
+        match b {
+            b'<' => angle += 1,
+            b'>' if angle > 0 => angle -= 1,
+            b'(' if angle == 0 => {
+                open = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let open = open?;
+    let mut depth = 0i32;
+    let mut last_start = open + 1;
+    let mut close = None;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'(' | b'<' | b'[' | b'{' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b')' | b'>' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 && b == b')' {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b',' if depth == 1 => last_start = i + 1,
+            _ => {}
+        }
+    }
+    let last = sig[last_start..close?].trim();
+    let ty = last.split_once(':')?.1.trim();
+    let ty = ty.strip_prefix("suspend ").unwrap_or(ty).trim_start();
+    let end = ty.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '<' || c == '>' || c == '*' || c == ' ' || c == ','))?;
+    if !ty[end..].starts_with('(') || !ty[..end].ends_with('.') {
+        return None;
+    }
+    let recv = ty[..end - 1].trim();
+    let recv = recv.split('<').next()?.trim();
+    // A nested type (`Parameter.Builder`) would be keyed by its last segment, which many
+    // classes share; a type parameter of the function (`<T> f(block: T.() -> Unit)`) names no
+    // class.
+    if recv.contains('.') || recv.len() == 1 || matches!(recv, "Unit" | "Any") {
+        return None;
+    }
+    let generics = sig[at + 4..].trim_start();
+    if let Some(g) = generics.strip_prefix('<') {
+        let g = &g[..g.find('>').unwrap_or(g.len())];
+        if g.split(',').any(|p| p.trim().trim_start_matches("reified ").split(':').next().map(str::trim) == Some(recv)) {
+            return None;
+        }
+    }
+    (!recv.is_empty() && recv.starts_with(|c: char| c.is_ascii_uppercase()) && is_ident(recv)).then_some(recv)
 }
 
 fn swift_is_exported(node: Node, ctx: &ExtractCtx) -> bool {
@@ -5267,7 +5445,9 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
         let ty = swift_implicit_member_type(node, ctx);
         let (receiver, callee) = match (member, ty) {
             ("init", Some(ty)) => ("@new".to_string(), ty),
-            ("init", None) => return,
+            // The resolver finds the type by the argument labels; `impact` counts the ones it
+            // cannot as unresolved callers of the module's types.
+            ("init", None) => ("@implicit".to_string(), member.to_string()),
             (_, Some(ty)) => (format!("@implicit:{ty}"), member.to_string()),
             (_, None) => ("@implicit".to_string(), member.to_string()),
         };
@@ -6402,6 +6582,81 @@ fn clean_java_csharp_type_name(raw: &str) -> String {
         String::new()
     } else {
         tail.to_string()
+    }
+}
+
+/// Remember `foo` as a mock of `IFoo` when `node` creates a `Mock<IFoo>` assigned to `foo`
+/// (`var foo = new Mock<IFoo>()`, `_foo = new Mock<IFoo>()`, `Mock<IFoo> foo = new()`).
+fn csharp_record_mock<'a, 't>(node: Node<'t>, ty_text: &str, ctx: &mut ExtractCtx<'a, 't>) {
+    let Some(inner) = ty_text.trim().strip_prefix("Mock<").and_then(|r| r.strip_suffix('>')) else {
+        return;
+    };
+    let mocked = clean_java_csharp_type_name(inner);
+    if mocked.is_empty() {
+        return;
+    }
+    let mut cur = ctx.parent_of(node);
+    for _ in 0..3 {
+        let Some(p) = cur else { return };
+        let name = match ctx.kind_of(p) {
+            "variable_declarator" => p.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim()),
+            "assignment_expression" => p
+                .child_by_field_id(ctx.ids.f_left)
+                .map(|n| ctx.text(n).trim())
+                .map(|t| t.rsplit('.').next().unwrap_or(t)),
+            _ => None,
+        };
+        if let Some(name) = name.filter(|n| is_ident(n)) {
+            ctx.cs_mock_types.insert(name.to_string(), mocked);
+            return;
+        }
+        cur = ctx.parent_of(p);
+    }
+}
+
+/// The single parameter of the lambda that is the first argument of the call `node`
+/// (`ds` in `mock.Setup(ds => ...)`).
+fn csharp_first_lambda_param<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<(&'a str, (usize, usize))> {
+    let args = node.child_by_field_id(ctx.ids.f_arguments)?;
+    let mut c = args.walk();
+    let first = args.named_children(&mut c).find(|a| ctx.kind_of(*a) == "argument")?;
+    let lambda = first.named_child(0).filter(|l| ctx.kind_of(*l) == "lambda_expression")?;
+    let params = lambda.child_by_field_id(ctx.ids.f_parameters)?;
+    let name = match ctx.kind_of(params) {
+        "implicit_parameter" | "identifier" => ctx.text(params).trim(),
+        "parameter_list" => {
+            let mut pc = params.walk();
+            let mut ps = params.named_children(&mut pc).filter(|p| ctx.kind_of(*p) == "parameter");
+            let (Some(p), None) = (ps.next(), ps.next()) else { return None };
+            ctx.text(p.child_by_field_id(ctx.ids.f_name)?).trim()
+        }
+        _ => return None,
+    };
+    is_ident(name).then_some((name, (lambda.start_byte(), lambda.end_byte())))
+}
+
+/// A C# receiver chain of names, member accesses and calls as `a.b().c()` (generic arguments
+/// and call arguments dropped), or `None` for anything else.
+fn csharp_chain_receiver<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize) -> Option<String> {
+    if depth > 12 {
+        return None;
+    }
+    match ctx.kind_of(n) {
+        "identifier" => Some(ctx.text(n).trim().to_string()),
+        "generic_name" => {
+            let t = strip_cpp_template_args(ctx.text(n).trim());
+            is_ident(&t).then_some(t)
+        }
+        "member_access_expression" => {
+            let left = csharp_chain_receiver(n.child_by_field_id(ctx.ids.f_expression)?, ctx, depth + 1)?;
+            let name = strip_cpp_template_args(ctx.text(n.child_by_field_id(ctx.ids.f_name)?).trim());
+            is_ident(&name).then(|| format!("{left}.{name}"))
+        }
+        "invocation_expression" => {
+            let f = csharp_chain_receiver(n.child_by_field_id(ctx.ids.f_function)?, ctx, depth + 1)?;
+            Some(format!("{f}()"))
+        }
+        _ => None,
     }
 }
 
@@ -8623,7 +8878,12 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                                     .any(|mc| ctx.kind_of(mc) == "modifier" && ctx.text(mc).trim() == "this");
                                 if has_this {
                                     if let Some(tn) = first_param.child_by_field_id(ctx.ids.f_type) {
-                                        let target_ty = clean_java_csharp_type_name(ctx.text(tn));
+                                        let mut target_ty = clean_java_csharp_type_name(ctx.text(tn));
+                                        // Built-in types too (`this string str`).
+                                        let raw_ty = ctx.text(tn).trim().trim_end_matches('?');
+                                        if target_ty.is_empty() && is_ident(raw_ty) && raw_ty != "var" {
+                                            target_ty = raw_ty.to_string();
+                                        }
                                         if !target_ty.is_empty() {
                                             ctx.field_types.push((
                                                 format!("@ext:{}", target_ty),
@@ -10488,6 +10748,25 @@ fn callee_name_row<'a, 't>(mut node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> usiz
 }
 
 fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<u8> {
+    // Kotlin: value arguments plus a trailing lambda (`get { }`, `foo(a) { }`).
+    if ctx.language == Language::Kotlin {
+        if !matches!(ctx.kind_of(call_node), "call_expression" | "constructor_invocation") {
+            return None;
+        }
+        let mut n = 0usize;
+        let mut cur = call_node.walk();
+        for ch in call_node.named_children(&mut cur) {
+            match ctx.kind_of(ch) {
+                "value_arguments" => {
+                    let mut ac = ch.walk();
+                    n += ch.named_children(&mut ac).filter(|a| ctx.kind_of(*a) == "value_argument").count();
+                }
+                "annotated_lambda" => n += 1,
+                _ => {}
+            }
+        }
+        return Some(n.min(254) as u8);
+    }
     if !matches!(
         ctx.language,
         Language::Java | Language::CSharp | Language::Cpp | Language::C
@@ -10955,9 +11234,28 @@ fn extract_call<'a, 't>(
                 let (recv, callee, call_line) = if fk == "member_access_expression" {
                     let expr_n = fn_n.child_by_field_id(ctx.ids.f_expression);
                     let name_n = fn_n.child_by_field_id(ctx.ids.f_name);
-                    let r = expr_n
-                        .map(|n| clean_java_csharp_receiver(ctx.text(n)))
-                        .filter(|s| !s.is_empty());
+                    // `CreateController().GetPluginImage()`: the receiver is the result of a bare
+                    // call, marked `CreateController()` so the resolver types it from that
+                    // method's return type.
+                    let bare_call = expr_n
+                        .filter(|n| ctx.kind_of(*n) == "invocation_expression")
+                        .and_then(|n| n.child_by_field_id(ctx.ids.f_function))
+                        .filter(|f| matches!(ctx.kind_of(*f), "identifier" | "generic_name"))
+                        .map(|f| strip_cpp_template_args(ctx.text(f).trim()))
+                        .filter(|f| is_ident(f));
+                    // `Policy.Handle<E>().Or<F>().CircuitBreaker()`: a call chain, kept as
+                    // `Policy.Handle().Or()` so the resolver follows each return type.
+                    let chain = expr_n
+                        .filter(|n| bare_call.is_none() && ctx.kind_of(*n) == "invocation_expression")
+                        .and_then(|n| csharp_chain_receiver(n, ctx, 0))
+                        .filter(|c| c.contains('.'));
+                    let r = match (bare_call, chain) {
+                        (Some(f), _) => Some(format!("{f}()")),
+                        (None, Some(c)) => Some(c),
+                        (None, None) => expr_n
+                            .map(|n| clean_java_csharp_receiver(ctx.text(n)))
+                            .filter(|s| !s.is_empty()),
+                    };
                     let raw_c = name_n.map(|n| ctx.text(n).trim()).unwrap_or("");
                     let c = strip_cpp_template_args(raw_c);
                     let cl = name_n
@@ -10968,6 +11266,33 @@ fn extract_call<'a, 't>(
                     let raw_c = ctx.text(fn_n).trim();
                     let c = strip_cpp_template_args(raw_c);
                     (None, c, fn_n.start_position().row + 1)
+                };
+                // `fixture.Freeze<Mock<ITaskManager>>()` returns a mock too.
+                if let Some(i) = ctx.text(fn_n).find("<Mock<") {
+                    let t = ctx.text(fn_n)[i + 1..].trim_end().strip_suffix('>').map(str::to_owned);
+                    if let Some(t) = t {
+                        csharp_record_mock(node, &t, ctx);
+                    }
+                }
+                // Moq: `mock.Setup(ds => ds.GetFilePaths(...))` calls the mocked type's member.
+                if matches!(
+                    callee.as_str(),
+                    "Setup" | "SetupGet" | "SetupSet" | "SetupSequence" | "Verify" | "VerifyGet" | "VerifySet"
+                ) {
+                    if let Some(ty) = recv.as_deref().and_then(|r| ctx.cs_mock_types.get(r)).cloned() {
+                        if let Some((param, range)) = csharp_first_lambda_param(node, ctx) {
+                            ctx.cs_mock_lambdas.push((range.0, range.1, param.to_string(), ty));
+                        }
+                    }
+                }
+                // A call on a Moq setup lambda's parameter is a call on the mocked type.
+                let recv = match recv {
+                    Some(r) if !ctx.cs_mock_lambdas.is_empty() => {
+                        let at = node.start_byte();
+                        let mocked = ctx.cs_mock_lambdas.iter().rev().find(|(a, b, p, _)| *a <= at && at < *b && *p == r);
+                        Some(mocked.map_or(r, |m| m.3.clone()))
+                    }
+                    other => other,
                 };
                 if !callee.is_empty()
                     && is_ident(&callee)
@@ -10987,11 +11312,24 @@ fn extract_call<'a, 't>(
         }
         (Language::CSharp, "object_creation_expression") => {
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
-                let ty = clean_java_csharp_type_name(ctx.text(ty_node));
+                csharp_record_mock(node, ctx.text(ty_node), ctx);
+                let mut ty = clean_java_csharp_type_name(ctx.text(ty_node));
+                let mut receiver = "@new".to_string();
+                // An alias names its target type; its outer type (`PolicyExtensionsAsync`) picks
+                // between nested types of one name.
+                if let Some(target) = ctx.cs_type_aliases.get(ctx.text(ty_node).trim()) {
+                    let mut segs = target.rsplit('.');
+                    if let Some(last) = segs.next().filter(|l| is_ident(l)) {
+                        ty = last.to_string();
+                        if let Some(outer) = segs.next().filter(|o| is_ident(o)) {
+                            receiver = format!("@new:{outer}");
+                        }
+                    }
+                }
                 if !ty.is_empty() {
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
-                        receiver: Some("@new".to_string()),
+                        receiver: Some(receiver),
                         callee_name: ty,
                         line: ty_node.start_position().row + 1,
                         arg_count,
@@ -10999,6 +11337,47 @@ fn extract_call<'a, 't>(
                     });
                 }
             }
+            return;
+        }
+        // `[JellyfinMigration(...)]` constructs a `JellyfinMigrationAttribute`; named arguments
+        // (`Inherited = true`) set properties and are not constructor arguments.
+        (Language::CSharp, "attribute") => {
+            let Some(name_node) = node.child_by_field_id(ctx.ids.f_name) else {
+                return;
+            };
+            let name = clean_java_csharp_type_name(ctx.text(name_node));
+            if name.is_empty() {
+                return;
+            }
+            let callee_name = if name.ends_with("Attribute") { name } else { format!("{name}Attribute") };
+            let mut positional = 0u8;
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                if ctx.kind_of(ch) != "attribute_argument_list" {
+                    continue;
+                }
+                let mut ac = ch.walk();
+                for a in ch.named_children(&mut ac) {
+                    if ctx.kind_of(a) != "attribute_argument" {
+                        continue;
+                    }
+                    let t = ctx.text(a);
+                    let head = t.split(['=', ':', '(', '"']).next().unwrap_or("");
+                    let named = t.len() > head.len() && matches!(t.as_bytes()[head.len()], b'=' | b':')
+                        && !t[head.len()..].starts_with("==") && !t[head.len()..].starts_with("::");
+                    if !named {
+                        positional = positional.saturating_add(1);
+                    }
+                }
+            }
+            ctx.calls.push(ParsedCall {
+                caller_qualified_name: ctx.current_caller(),
+                receiver: Some("@new".to_string()),
+                callee_name,
+                line: name_node.start_position().row + 1,
+                arg_count: Some(positional),
+                labels: None,
+            });
             return;
         }
         (Language::CSharp, "implicit_object_creation_expression") => {
@@ -11010,6 +11389,7 @@ fn extract_call<'a, 't>(
                 let pk = ctx.kind_of(p);
                 if matches!(pk, "variable_declaration" | "property_declaration") {
                     if let Some(tn) = p.child_by_field_id(ctx.ids.f_type) {
+                        csharp_record_mock(node, ctx.text(tn), ctx);
                         target_ty = clean_java_csharp_type_name(ctx.text(tn));
                     }
                     break;
@@ -11173,6 +11553,55 @@ fn extract_call<'a, 't>(
                         callee_name: callee.to_string(),
                         line: fallback_line,
                         arg_count: None,
+                        labels: None,
+                    });
+                }
+            }
+            return;
+        }
+        // `class CIOApplicationCall(...) : BaseApplicationCall(application)` and
+        // `object : ForwardingSink(sink) { ... }` call the supertype's constructor.
+        (Language::Kotlin, "constructor_invocation") => {
+            if !ctx.parent_of(node).is_some_and(|p| ctx.kind_of(p) == "delegation_specifier") {
+                return;
+            }
+            let mut c = node.walk();
+            let ty_node = node.named_children(&mut c).find(|ch| !matches!(ctx.kind_of(*ch), "value_arguments"));
+            let Some(ty_node) = ty_node else { return };
+            let ty = clean_kotlin_swift_type_name(ctx.text(ty_node));
+            if !is_ident(&ty) {
+                return;
+            }
+            let caller = match ctx.active_fn_stack.last() {
+                Some(f) => f.clone(),
+                None if !ctx.scope_stack.is_empty() => ctx.scope_stack.join("::"),
+                None => "<module>".to_string(),
+            };
+            ctx.calls.push(ParsedCall {
+                caller_qualified_name: caller,
+                receiver: Some("@new".to_string()),
+                callee_name: ty,
+                line: ty_node.start_position().row + 1,
+                arg_count,
+                labels: None,
+            });
+            return;
+        }
+        // `b and 0xff`, `f leftRotate s`: a call of the infix function named by the operator.
+        // Recorded for completeness only (`@infix`): without the operand's type the infix
+        // function of that name is unknown (`Int.and` is the standard library's).
+        (Language::Kotlin, "infix_expression") => {
+            let mut c = node.walk();
+            let op = node.named_children(&mut c).nth(1).filter(|o| ctx.kind_of(*o) == "identifier");
+            if let Some(op) = op {
+                let name = ctx.text(op).trim();
+                if is_ident(name) {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some("@infix".to_string()),
+                        callee_name: name.to_string(),
+                        line: op.start_position().row + 1,
+                        arg_count: Some(1),
                         labels: None,
                     });
                 }
@@ -13086,6 +13515,9 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ts_decorated_param_types: FastSet::default(),
         seen_nested_qnames: FastSet::default(),
         nested_spans: Vec::new(),
+        cs_mock_types: HashMap::new(),
+        cs_type_aliases: HashMap::new(),
+        cs_mock_lambdas: Vec::new(),
         returned_idents: FastSet::default(),
         local_obj_return_idents: FastMap::default(),
         ts_method_last_idx: FastMap::default(),
