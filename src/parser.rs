@@ -4897,10 +4897,10 @@ pub(crate) fn kotlin_last_param_lambda_receiver(sig: &str) -> Option<&str> {
     }
     let recv = ty[..end - 1].trim();
     let recv = recv.split('<').next()?.trim();
-    // A nested type (`Parameter.Builder`) would be keyed by its last segment, which many
-    // classes share; a type parameter of the function (`<T> f(block: T.() -> Unit)`) names no
+    // A nested type stays qualified (`Parameters.Builder`): its last segment alone is shared by
+    // many classes. A type parameter of the function (`<T> f(block: T.() -> Unit)`) names no
     // class.
-    if recv.contains('.') || recv.len() == 1 || matches!(recv, "Unit" | "Any") {
+    if recv.len() == 1 || matches!(recv, "Unit" | "Any") {
         return None;
     }
     let generics = sig[at + 4..].trim_start();
@@ -4910,7 +4910,8 @@ pub(crate) fn kotlin_last_param_lambda_receiver(sig: &str) -> Option<&str> {
             return None;
         }
     }
-    (!recv.is_empty() && recv.starts_with(|c: char| c.is_ascii_uppercase()) && is_ident(recv)).then_some(recv)
+    let class_like = |seg: &str| !seg.is_empty() && seg.starts_with(|c: char| c.is_ascii_uppercase()) && is_ident(seg);
+    recv.split('.').all(class_like).then_some(recv)
 }
 
 fn swift_is_exported(node: Node, ctx: &ExtractCtx) -> bool {
@@ -6633,6 +6634,34 @@ fn csharp_first_lambda_param<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -
         _ => return None,
     };
     is_ident(name).then_some((name, (lambda.start_byte(), lambda.end_byte())))
+}
+
+/// Test, ASP.NET, serialization and annotation attributes of the .NET libraries, which a repo
+/// does not declare: recording each use (Jellyfin: about 10k) as a constructor call only cost
+/// parse and resolve time.
+fn csharp_framework_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "Fact" | "Theory" | "InlineData" | "MemberData" | "ClassData" | "Trait" | "Collection"
+            | "Test" | "TestCase" | "TestCaseSource" | "TestFixture" | "SetUp" | "TearDown" | "OneTimeSetUp"
+            | "OneTimeTearDown" | "TestMethod" | "TestClass" | "TestInitialize" | "TestCleanup" | "DataRow"
+            | "DataTestMethod" | "FromQuery" | "FromRoute" | "FromBody" | "FromForm" | "FromHeader"
+            | "FromServices" | "HttpGet" | "HttpPost" | "HttpPut" | "HttpDelete" | "HttpPatch" | "HttpHead"
+            | "HttpOptions" | "Route" | "ApiController" | "ProducesResponseType" | "Produces" | "Consumes"
+            | "AllowAnonymous" | "ApiExplorerSettings" | "NonAction" | "JsonPropertyName" | "JsonIgnore"
+            | "JsonConverter" | "JsonInclude" | "JsonConstructor" | "JsonExtensionData" | "JsonProperty"
+            | "XmlElement" | "XmlIgnore" | "XmlArray" | "XmlArrayItem" | "XmlRoot" | "DataMember"
+            | "DataContract" | "IgnoreDataMember" | "Required" | "StringLength" | "MaxLength" | "MinLength"
+            | "Range" | "Key" | "Column" | "Table" | "NotMapped" | "ForeignKey" | "DefaultValue" | "Description"
+            | "DisplayName" | "Browsable" | "EditorBrowsable" | "Obsolete" | "Serializable" | "NonSerialized"
+            | "Flags" | "DllImport" | "LibraryImport" | "MethodImpl" | "StructLayout" | "SuppressMessage"
+            | "UnconditionalSuppressMessage" | "DebuggerDisplay" | "DebuggerStepThrough" | "DebuggerHidden"
+            | "CallerMemberName" | "CallerFilePath" | "CallerLineNumber" | "NotNull" | "MaybeNull"
+            | "NotNullWhen" | "MaybeNullWhen" | "NotNullIfNotNull" | "MemberNotNull" | "DoesNotReturn"
+            | "AllowNull" | "DisallowNull" | "EnumeratorCancellation" | "Conditional" | "AttributeUsage"
+            | "CompilerGenerated" | "GeneratedCode" | "ExcludeFromCodeCoverage" | "InternalsVisibleTo"
+            | "ThreadStatic" | "Pure" | "Experimental" | "SetsRequiredMembers" | "ModuleInitializer"
+    )
 }
 
 /// A C# receiver chain of names, member accesses and calls as `a.b().c()` (generic arguments
@@ -10765,6 +10794,14 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
                 _ => {}
             }
         }
+        // `get("/a") { }` parses as a call wrapping `get("/a")`: the call is recorded from the
+        // inner node, so the outer node's trailing lambda is one more argument.
+        if let Some(outer) = ctx.parent_of(call_node) {
+            if ctx.kind_of(outer) == "call_expression" && outer.named_child(0) == Some(call_node) {
+                let mut cur = outer.walk();
+                n += outer.named_children(&mut cur).filter(|c| ctx.kind_of(*c) == "annotated_lambda").count();
+            }
+        }
         return Some(n.min(254) as u8);
     }
     if !matches!(
@@ -11267,11 +11304,21 @@ fn extract_call<'a, 't>(
                     let c = strip_cpp_template_args(raw_c);
                     (None, c, fn_n.start_position().row + 1)
                 };
-                // `fixture.Freeze<Mock<ITaskManager>>()` returns a mock too.
-                if let Some(i) = ctx.text(fn_n).find("<Mock<") {
-                    let t = ctx.text(fn_n)[i + 1..].trim_end().strip_suffix('>').map(str::to_owned);
-                    if let Some(t) = t {
-                        csharp_record_mock(node, &t, ctx);
+                // `fixture.Freeze<Mock<ITaskManager>>()` returns a mock too. Only the method's
+                // generic name is read: the whole callee text of a long chain is not.
+                let generic_name = match ctx.kind_of(fn_n) {
+                    "generic_name" => Some(fn_n),
+                    "member_access_expression" => {
+                        fn_n.child_by_field_id(ctx.ids.f_name).filter(|n| ctx.kind_of(*n) == "generic_name")
+                    }
+                    _ => None,
+                };
+                if let Some(g) = generic_name {
+                    let gt = ctx.text(g);
+                    if let Some(i) = gt.find("<Mock<") {
+                        if let Some(t) = gt[i + 1..].trim_end().strip_suffix('>').map(str::to_owned) {
+                            csharp_record_mock(node, &t, ctx);
+                        }
                     }
                 }
                 // Moq: `mock.Setup(ds => ds.GetFilePaths(...))` calls the mocked type's member.
@@ -11346,7 +11393,7 @@ fn extract_call<'a, 't>(
                 return;
             };
             let name = clean_java_csharp_type_name(ctx.text(name_node));
-            if name.is_empty() {
+            if name.is_empty() || csharp_framework_attribute(name.strip_suffix("Attribute").unwrap_or(&name)) {
                 return;
             }
             let callee_name = if name.ends_with("Attribute") { name } else { format!("{name}Attribute") };

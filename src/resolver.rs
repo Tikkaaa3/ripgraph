@@ -9929,26 +9929,34 @@ fn resolve_and_store_edges_impl<'s, 'w>(
 
         // Kotlin: receivers of the enclosing DSL lambdas (`param("x") { get { } }`: `Route`)
         // and their supertypes.
+        // The receiver types of the enclosing DSL lambdas with their supertypes: all of them, and
+        // those of the innermost lambda alone (Kotlin looks there first).
         let mut lam_types: Vec<&str> = Vec::new();
-        for c in kt_lambdas.into_iter().flat_map(|l| l.split(',')) {
+        let mut inner_types: Vec<&str> = Vec::new();
+        for (level, c) in kt_lambdas.into_iter().flat_map(|l| l.split(',')).enumerate() {
             for t in kotlin_lambda_recv.get(c).into_iter().flatten() {
                 if !lam_types.contains(t) {
                     lam_types.push(t);
                 }
-            }
-        }
-        let mut i = 0;
-        while i < lam_types.len() && lam_types.len() < 32 {
-            if let Some(sups) = supertypes_by_class.get(lam_types[i]) {
-                for sup in sups {
-                    let sup = sup.split('<').next().unwrap_or(sup).trim();
-                    let sup = sup.rsplit('.').next().unwrap_or(sup);
-                    if !lam_types.contains(&sup) {
-                        lam_types.push(sup);
-                    }
+                if level == 0 && !inner_types.contains(t) {
+                    inner_types.push(t);
                 }
             }
-            i += 1;
+        }
+        for types in [&mut lam_types, &mut inner_types] {
+            let mut i = 0;
+            while i < types.len() && types.len() < 32 {
+                if let Some(sups) = supertypes_by_class.get(types[i]) {
+                    for sup in sups {
+                        let sup = sup.split('<').next().unwrap_or(sup).trim();
+                        let sup = sup.rsplit('.').next().unwrap_or(sup);
+                        if !types.contains(&sup) {
+                            types.push(sup);
+                        }
+                    }
+                }
+                i += 1;
+            }
         }
         // A Kotlin bare call never reaches a private member of an unrelated class in another
         // file (`forEachSegment { }` in `SegmentedByteString` is not `Buffer`'s private one).
@@ -10004,10 +10012,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
             let hint_is_repo = hint_types.first().is_some_and(|t| known_class_names.contains(t));
             // A member of an implicit lambda receiver (`routing { route("/x") }` on `Routing`).
-            if !lam_types.is_empty() {
+            // Only the innermost lambda's: an outer lambda's member loses to an extension of the
+            // inner receiver (`application { install(X) }` in `testApplication { }`).
+            if !inner_types.is_empty() {
                 let mut members: Vec<&ResolverSymbol> = Vec::new();
-                for t in &lam_types {
-                    for s in syms_by_type_method.get(&(*t, callee_name.as_str())).into_iter().flatten() {
+                for t in &inner_types {
+                    // A nested receiver (`Parameters.Builder`) is looked up by its last segment
+                    // and must match the member's whole owner.
+                    let (key_t, full) = match t.rsplit_once('.') {
+                        Some((_, last)) => (last, Some(t.replace('.', "::"))),
+                        None => (*t, None),
+                    };
+                    for s in syms_by_type_method.get(&(key_t, callee_name.as_str())).into_iter().flatten() {
+                        if let Some(full) = &full {
+                            let owner = s.qualified_name().rsplit_once("::").map_or("", |(o, _)| o);
+                            if !(owner == full || owner.strip_suffix(full.as_str()).is_some_and(|p| p.ends_with("::"))) {
+                                continue;
+                            }
+                        }
                         if !s.is_kt_ext()
                             && Some(s.id) != src_sym_id
                             && arg_count.is_none_or(|k| s.matches_arity(k))
@@ -10095,6 +10117,31 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let mut hits = visible;
             if hits.len() > 1 && !src_is_test {
                 hits.retain(|d| !d.is_test && !file_by_id.get(&d.file_id).is_some_and(|f| f.is_test));
+            }
+            // Extensions of different types while the receiver's type is unknown
+            // (`x.buffer()` on `Source` or `Sink`): any pick is a guess, so none is linked.
+            if hint.is_none() && hits.len() > 1 && !hits.iter().any(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e))) {
+                // A builtin-type extension (`fun Int.f()`) is a `Function` without its type.
+                let first = ext_ty(hits[0]);
+                if hits.iter().any(|s| ext_ty(s) != first || s.kind == SymbolKind::Function) {
+                    hits.clear();
+                }
+            }
+            // An infix call on a builtin type (`b and 0xff`): the left operand's type is unknown
+            // and the standard library defines the same operators for the other types.
+            if kt_infix
+                && hits.iter().any(|s| {
+                    s.kind == SymbolKind::Function
+                        || ext_ty(s).is_some_and(|e| {
+                        matches!(
+                            e,
+                            "Byte" | "Short" | "Int" | "Long" | "Float" | "Double" | "Char" | "Boolean" | "String"
+                                | "UByte" | "UShort" | "UInt" | "ULong" | "Number" | "CharSequence"
+                        )
+                    })
+                })
+            {
+                hits.clear();
             }
             if hits.len() == 1 {
                 resolved.push((hits[0], 0.7, "kotlin_ext"));
@@ -10433,33 +10480,29 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
 
-        // Kotlin multiplatform: a call that reaches an `actual` declaration calls its `expect`
-        // declaration (same package, same name and kind).
+        // Kotlin multiplatform: a call that reaches an `actual` declaration also calls its
+        // `expect` declaration (same package, same name and kind); common code calling the
+        // `expect` stays a caller of each platform's `actual`.
         if src_file.language == Language::Kotlin && resolved.iter().any(|(d, _, _)| d.is_kt_actual()) {
-            let mut seen: HashSet<i64> = HashSet::new();
-            let mut out: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::with_capacity(resolved.len());
-            for (d, w, why) in resolved.drain(..) {
-                let d = if d.is_kt_actual() {
-                    syms_by_name
-                        .get(d.name())
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .find(|e| {
-                            e.is_kt_expect()
-                                && e.kind == d.kind
-                                && e.qualified_name() == d.qualified_name()
-                                && kotlin_package.get(&e.file_id) == kotlin_package.get(&d.file_id)
-                        })
-                        .unwrap_or(d)
-                } else {
-                    d
-                };
-                if seen.insert(d.id) {
-                    out.push((d, w, why));
+            let mut seen: HashSet<i64> = resolved.iter().map(|(d, _, _)| d.id).collect();
+            let mut extra: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
+            for &(d, w, why) in resolved.iter() {
+                if !d.is_kt_actual() {
+                    continue;
+                }
+                let expect = syms_by_name.get(d.name()).into_iter().flatten().copied().find(|e| {
+                    e.is_kt_expect()
+                        && e.kind == d.kind
+                        && e.qualified_name() == d.qualified_name()
+                        && kotlin_package.get(&e.file_id) == kotlin_package.get(&d.file_id)
+                });
+                if let Some(e) = expect {
+                    if seen.insert(e.id) {
+                        extra.push((e, w, why));
+                    }
                 }
             }
-            resolved = out;
+            resolved.extend(extra);
         }
         // Kotlin bare call: a top-level function it cannot see (another package, not imported)
         // gives way to the ones it can (`makeString(n)` with `import io.ktor.client.tests.utils.*`).
@@ -10510,6 +10553,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         dst.matches_arity(argc)
                     }
                 });
+                // More than three C# extension overloads fit the argument count (Polly's
+                // `WaitAndRetryAsync`: 17 fit two arguments) and differ in parameter types the
+                // resolver does not know: any pick is a guess, and impact lists the site as
+                // unresolved instead.
+                let is_ext = |r: &str| matches!(r, "csharp_ext_method" | "csharp_ext_untyped");
+                if src_file.language == Language::CSharp && resolved.iter().filter(|(_, _, r)| is_ext(r)).count() > 3 {
+                    resolved.retain(|(_, _, r)| !is_ext(r));
+                }
             }
         }
 

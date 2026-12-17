@@ -126,7 +126,9 @@ fn kotlin_supertype_constructor_infix_and_receiver_extension_calls() {
     );
     ripgraph::index_repo(tmp.path(), 0, true).unwrap();
     let infix = calls_at(&tmp, "okio/Use.kt", 5);
-    assert!(infix.iter().any(|c| c.starts_with("and@")), "{infix:?}");
+    // The left operand's type is unknown and the standard library has `and` for the other
+    // types: no link, so impact on `Byte.and` says its coverage is partial.
+    assert!(!infix.iter().any(|c| c.starts_with("and@")), "{infix:?}");
     let sup = calls_at(&tmp, "okio/Use.kt", 6);
     assert!(sup.iter().any(|c| c.starts_with("ForwardingSink@")), "{sup:?}");
     let ext = calls_at(&tmp, "okio/Use.kt", 7);
@@ -179,7 +181,9 @@ fn kotlin_property_receivers_visible_packages_and_expect_declarations() {
     let make = calls_at(&tmp, "tests/ContentTest.kt", 9);
     assert_eq!(make, vec!["makeString@tests/common/src/io/ktor/tests/utils/Gen.kt".to_string()]);
     let utc = calls_at(&tmp, "tests/ContentTest.kt", 10);
-    assert_eq!(utc, vec!["withUtc@lib/src/commonMain/kotlin/okio/Time.kt".to_string()]);
+    // The expect declaration and each platform's actual one.
+    assert!(utc.contains(&"withUtc@lib/src/commonMain/kotlin/okio/Time.kt".to_string()), "{utc:?}");
+    assert!(utc.contains(&"withUtc@lib/src/jvmMain/kotlin/okio/TimeJvm.kt".to_string()), "{utc:?}");
 }
 
 #[test]

@@ -7872,6 +7872,16 @@ impl GraphStore {
                     }
                 }
             }
+            // An extension method is called by its simple name wherever its namespace is in
+            // scope, often through a project-wide `global using` that is not indexed: every C#
+            // file calling that name counts.
+            Language::CSharp if target.signature.contains("(this ") => {
+                for fid in callers {
+                    if file_map.get(&fid).is_none_or(|f| f.language == Language::CSharp) {
+                        out.insert(fid);
+                    }
+                }
+            }
             Language::CSharp => {
                 let ns: Option<String> = self
                     .conn
