@@ -816,6 +816,9 @@ pub struct UnresolvedVerdict {
 pub struct ImpactReport {
     pub target: Symbol,
     pub coverage: String,
+    /// Why coverage is `partial` when no listed site explains it (an operator target).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coverage_note: String,
     /// Distinct hop-1 callers (caller symbol, or file for module-level code) linked only by name.
     /// Any such caller makes `coverage` `partial`.
     #[serde(default)]
@@ -850,4 +853,72 @@ pub struct ImpactReport {
     pub forward_hop1: usize,
     pub tests: Vec<Symbol>,
     pub cochange_files: Vec<(String, f64)>,
+}
+
+/// Reverse searches for `::` and literal trims without the Two-Way searcher that a `&str`
+/// pattern builds on every call (Jellyfin: 376M instructions in `StrSearcher::new` alone).
+pub(crate) trait StrCc {
+    fn rsplit_once_cc(&self) -> Option<(&str, &str)>;
+    fn rsplit_cc(&self) -> RSplitCc<'_>;
+    fn trim_start_lit(&self, p: &str) -> &str;
+    fn trim_end_lit(&self, p: &str) -> &str;
+}
+pub(crate) struct RSplitCc<'a>(Option<&'a str>);
+#[inline]
+fn rfind_cc(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = b.len();
+    while i >= 2 {
+        if b[i - 1] == b':' && b[i - 2] == b':' {
+            return Some(i - 2);
+        }
+        i -= 1;
+    }
+    None
+}
+impl<'a> Iterator for RSplitCc<'a> {
+    type Item = &'a str;
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        let s = self.0?;
+        match rfind_cc(s) {
+            Some(i) => {
+                self.0 = Some(&s[..i]);
+                Some(&s[i + 2..])
+            }
+            None => self.0.take(),
+        }
+    }
+}
+impl StrCc for str {
+    #[inline]
+    fn rsplit_once_cc(&self) -> Option<(&str, &str)> {
+        rfind_cc(self).map(|i| (&self[..i], &self[i + 2..]))
+    }
+    #[inline]
+    fn rsplit_cc(&self) -> RSplitCc<'_> {
+        RSplitCc(Some(self))
+    }
+    #[inline]
+    fn trim_start_lit(&self, p: &str) -> &str {
+        let mut s = self;
+        if p.is_empty() {
+            return s;
+        }
+        while let Some(r) = s.strip_prefix(p) {
+            s = r;
+        }
+        s
+    }
+    #[inline]
+    fn trim_end_lit(&self, p: &str) -> &str {
+        let mut s = self;
+        if p.is_empty() {
+            return s;
+        }
+        while let Some(r) = s.strip_suffix(p) {
+            s = r;
+        }
+        s
+    }
 }

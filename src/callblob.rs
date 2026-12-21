@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use crate::model::{FastMap, ParsedCall};
 use anyhow::{bail, Result};
 
@@ -176,7 +177,7 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
         if recv != 0 {
             let value = strings.get(recv - 1).ok_or_else(|| anyhow::anyhow!("invalid receiver id"))?;
             let value = value.strip_prefix("new ").unwrap_or(value);
-            let tail = value.trim().trim_end_matches("()").trim_end_matches("::").rsplit(['.', ':']).next().unwrap_or("");
+            let tail = value.trim().trim_end_lit("()").trim_end_lit("::").rsplit(['.', ':']).next().unwrap_or("");
             if names.contains(tail) {
                 return Ok(true);
             }

@@ -7,6 +7,7 @@
 //! first symbol, groups are ranges of one shared pointer array, and lookups return the same
 //! slices and references as before, in the same insertion order.
 
+use crate::model::StrCc as _;
 use crate::store::ResolverSymbol;
 use hashbrown::HashTable;
 use std::hash::{BuildHasher, Hash};
@@ -138,10 +139,10 @@ impl<'a> Unique<'a> {
 /// `Owner::method`, as the type-method index keys it.
 pub(crate) fn type_method_key(qualified_name: &str) -> Option<(&str, &str)> {
     let (owner, meth) = qualified_name
-        .rsplit_once("::")
+        .rsplit_once_cc()
         .or_else(|| qualified_name.rsplit_once('.'))?;
     let owner_short = owner
-        .rsplit("::")
+        .rsplit_cc()
         .next()
         .unwrap_or(owner)
         .rsplit('.')

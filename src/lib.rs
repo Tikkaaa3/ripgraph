@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 pub mod callblob;
 pub mod cpp_prepass;
 pub mod git;
@@ -2935,7 +2936,7 @@ fn ensure_files_fresh(
     }
     // Also catch newly created files that were not yet in the SQLite index
     for raw in raw_paths {
-        let norm = raw.trim().replace('\\', "/").trim_start_matches("./").to_string();
+        let norm = raw.trim().replace('\\', "/").trim_start_lit("./").to_string();
         if !norm.is_empty()
             && !files.iter().any(|f| f.path == norm || f.path.ends_with(&format!("/{}", norm)))
             && repo_root.join(&norm).is_file()
@@ -3110,7 +3111,7 @@ pub fn run_slice(
                         matched_fids.push(sym.file_id);
                         // Its overloads: same file, same qualified name; for a constructor, also
                         // its type, which the name means.
-                        let owner = sym.qualified_name.rsplit_once("::").map(|(o, _)| o);
+                        let owner = sym.qualified_name.rsplit_once_cc().map(|(o, _)| o);
                         for o in store.symbols_in_file_named(sym.file_id, &sym.name)?
                             .into_iter()
                             .filter(|o| o.qualified_name == sym.qualified_name || Some(o.qualified_name.as_str()) == owner) {
@@ -4440,7 +4441,7 @@ pub fn run_dead_with_limit(
                     })
                     .unwrap_or(false);
                 if is_ts {
-                    let cls_short = cls_name.rsplit("::").next().unwrap_or(&cls_name).trim();
+                    let cls_short = cls_name.rsplit_cc().next().unwrap_or(&cls_name).trim();
                     let sup_short = sup_name
                         .split('<')
                         .next()

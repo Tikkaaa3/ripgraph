@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use std::collections::HashSet;
 
 use anyhow::Result;
@@ -287,7 +288,7 @@ impl BulkAggAccumulator {
             for i in nested_idx {
                 let s = &symbols[i];
                 let mut cur = s.qualified_name();
-                while let Some((prefix, _)) = cur.rsplit_once("::") {
+                while let Some((prefix, _)) = cur.rsplit_once_cc() {
                     if let Some(aids) = qname_to_ids.get(&(s.file_id, prefix)) {
                         nested_ancestors
                             .entry(s.id)
@@ -381,7 +382,7 @@ impl BulkAggAccumulator {
             }
             for (nsid, fid, qn) in nested_rows {
                 let mut cur = qn.as_str();
-                while let Some((prefix, _)) = cur.rsplit_once("::") {
+                while let Some((prefix, _)) = cur.rsplit_once_cc() {
                     if let Some(aids) = qname_to_ids.get(&(fid, prefix.to_string())) {
                         nested_ancestors
                             .entry(nsid)

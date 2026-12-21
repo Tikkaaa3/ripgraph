@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use crate::model::{EdgeKind, FileRecord, GraphEdge, Language, ParsedFile, Symbol, SymbolKind};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -428,6 +429,53 @@ impl SymNames {
         let end = if self.name_off == self.qn_len { self.buf.len() } else { self.qn_len as usize };
         // SAFETY: `new` makes `name_off..end` a suffix of the qualified name or the appended name.
         unsafe { self.buf.get_unchecked(self.name_off as usize..end) }
+    }
+}
+
+/// A function or method return type for the resolver: the symbol's names packed as in
+/// [`SymNames`] plus the type, two allocations instead of three and no second copy of the short
+/// name. Kept for the whole resolve, one per function or method with a known return type.
+pub struct FnReturn {
+    pub file_id: i64,
+    names: SymNames,
+    rty: Box<str>,
+}
+
+impl FnReturn {
+    pub fn new(file_id: i64, name: &str, qualified_name: &str, return_type: &str) -> Self {
+        FnReturn { file_id, names: SymNames::new(name, qualified_name), rty: return_type.into() }
+    }
+    #[inline]
+    pub fn name(&self) -> &str {
+        self.names.name()
+    }
+    #[inline]
+    pub fn qualified_name(&self) -> &str {
+        self.names.qualified_name()
+    }
+    #[inline]
+    pub fn return_type(&self) -> &str {
+        &self.rty
+    }
+}
+
+impl PartialEq for FnReturn {
+    fn eq(&self, o: &Self) -> bool {
+        self.file_id == o.file_id
+            && self.name() == o.name()
+            && self.qualified_name() == o.qualified_name()
+            && self.rty == o.rty
+    }
+}
+
+impl std::fmt::Debug for FnReturn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FnReturn")
+            .field("file_id", &self.file_id)
+            .field("name", &self.name())
+            .field("qualified_name", &self.qualified_name())
+            .field("return_type", &self.return_type())
+            .finish()
     }
 }
 
@@ -3364,7 +3412,7 @@ impl GraphStore {
     ) -> Result<(
         Vec<ResolverSymbol>,
         Vec<(i64, i64, usize, String, String)>,
-        Vec<(i64, String, String, String)>,
+        Vec<FnReturn>,
     )> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.start_line, s.end_line,
@@ -3399,6 +3447,8 @@ impl GraphStore {
             interface::php_return_type(&sig, r.get_ref(8)?.as_str()?)
         } else if return_type.is_none() && lang == Language::CSharp && kind == SymbolKind::Method {
             interface::csharp_return_type(&sig, &name)
+        } else if return_type.is_none() && lang == Language::Java && kind == SymbolKind::Method {
+            interface::java_return_type(&sig, &name)
         } else if return_type.is_none() && lang == Language::Kotlin && kind == SymbolKind::Variable && !qualified_name.contains("::") {
             interface::kotlin_val_type(&sig, &name)
         } else { return_type };
@@ -3416,7 +3466,7 @@ impl GraphStore {
                 (0, u8::MAX)
             };
             if let Some(rty) = return_type {
-                fn_returns.push((file_id, name.clone(), qualified_name.clone(), rty));
+                fn_returns.push(FnReturn::new(file_id, &name, &qualified_name, &rty));
             }
 
             syms.push(ResolverSymbol {
@@ -6986,7 +7036,7 @@ impl GraphStore {
                 }
             }
             let leaf = sym_query
-                .rsplit("::")
+                .rsplit_cc()
                 .next()
                 .unwrap_or(&sym_query)
                 .rsplit('.')
@@ -7053,7 +7103,7 @@ impl GraphStore {
 
         // 2. Unqualified / `Type::method` / `mod::fn` query: indexed exact case-insensitive lookup first!
         let sym_colon = orig_sym_query.replace('.', "::");
-        let leaf = sym_colon.rsplit("::").next().unwrap_or(&sym_colon);
+        let leaf = sym_colon.rsplit_cc().next().unwrap_or(&sym_colon);
         // SQLite 3.55+ does not apply multi-index OR across COLLATE NOCASE indexes;
         // a covering-index UNION subquery guarantees O(log N) lookup on both indexes.
         let mut exact_stmt = self.conn.prepare(
@@ -7815,11 +7865,113 @@ impl GraphStore {
         }
 
         let extra_importers = self.package_importers(&target, &raw_calls, &file_map)?;
+        let owner_facts = if raw_calls.is_empty() {
+            None
+        } else {
+            self.owner_facts(&target, file_map.get(&target.file_id).map(|f| f.language))?
+        };
         let files: Vec<FileRecord> = file_map.into_values().collect();
         let symbols: Vec<Symbol> = sym_map.into_values().collect();
         Ok(crate::graph::CodeGraph::build(files, symbols, all_edges)
             .with_raw_calls(raw_calls)
-            .with_extra_importers(extra_importers))
+            .with_extra_importers(extra_importers)
+            .with_owner_facts(owner_facts))
+    }
+
+    /// The repository root of a per-repo index (`<root>/.ripgraph/index.db`); `None` for a
+    /// global index.
+    fn repo_root(&self) -> Option<PathBuf> {
+        let dir = self.db_path.parent()?;
+        (dir.file_name()? == ".ripgraph").then(|| dir.parent().map(Path::to_path_buf)).flatten()
+    }
+
+    /// Namespaces of the C# files declaring the transitive subtypes of a method target's owner
+    /// (at most 64 subtypes).
+    fn cs_subtype_namespaces(&self, target: &Symbol) -> Result<Vec<String>> {
+        let Some(oq) = target.qualified_name.rsplit_once_cc().map(|(o, _)| o) else {
+            return Ok(Vec::new());
+        };
+        let mut frontier: Vec<i64> = self
+            .symbols_for_file_ids(&[target.file_id])?
+            .iter()
+            .filter(|s| s.qualified_name == oq && crate::graph::is_owner_type_kind(s.kind))
+            .map(|s| s.id)
+            .collect();
+        let mut seen: std::collections::HashSet<i64> = frontier.iter().copied().collect();
+        let mut sub_files: Vec<i64> = Vec::new();
+        let inherits_sql = EdgeKind::Inherits.as_code().to_string();
+        for _ in 0..crate::graph::OWNER_INHERITOR_DEPTH {
+            if frontier.is_empty() || seen.len() > 64 {
+                break;
+            }
+            let edges = self.edges_by_id_col("dst_symbol_id", &frontier, Some(&inherits_sql))?;
+            frontier = Vec::new();
+            for e in edges {
+                if let Some(sid) = e.src_symbol_id.filter(|sid| seen.insert(*sid)) {
+                    frontier.push(sid);
+                    if e.src_file_id != target.file_id && !sub_files.contains(&e.src_file_id) {
+                        sub_files.push(e.src_file_id);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT raw_module FROM imports WHERE file_id = ?1 AND raw_module LIKE '__cs_namespace__:%' LIMIT 1",
+        )?;
+        for fid in sub_files {
+            if let Some(m) = stmt.query_row([fid], |r| r.get::<_, String>(0)).optional()? {
+                let ns = m["__cs_namespace__:".len()..].to_string();
+                if !out.contains(&ns) {
+                    out.push(ns);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `OwnerFacts` for an `impact` target with an owner type, read from the store: the owner's
+    /// declarations and members in the target's file, its transitive subtypes, and whether the
+    /// repo declares a type of the owner's name.
+    fn owner_facts(
+        &self,
+        target: &Symbol,
+        lang: Option<Language>,
+    ) -> Result<Option<crate::graph::OwnerFacts>> {
+        let Some(oq) = target.qualified_name.rsplit_once_cc().map(|(o, _)| o) else {
+            return Ok(None);
+        };
+        let file_syms = self.symbols_for_file_ids(&[target.file_id])?;
+        let mut frontier: Vec<i64> = file_syms
+            .iter()
+            .filter(|s| s.qualified_name == oq && crate::graph::is_owner_type_kind(s.kind))
+            .map(|s| s.id)
+            .collect();
+        let mut seen: std::collections::HashSet<i64> = frontier.iter().copied().collect();
+        let mut inheritors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let inherits_sql = EdgeKind::Inherits.as_code().to_string();
+        for _ in 0..crate::graph::OWNER_INHERITOR_DEPTH {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next: Vec<i64> = self
+                .edges_by_id_col("dst_symbol_id", &frontier, Some(&inherits_sql))?
+                .into_iter()
+                .filter_map(|e| e.src_symbol_id)
+                .filter(|sid| seen.insert(*sid))
+                .collect();
+            next.sort_unstable();
+            for s in self.symbols_by_ids_slim(&next, None)? {
+                inheritors.insert(s.name.to_ascii_lowercase());
+            }
+            frontier = next;
+        }
+        let facts = crate::graph::owner_facts_from(target, lang, file_syms.iter(), inheritors, |short| {
+            self.symbols_by_names_for_types(&[short.to_string()])
+                .map(|v| v.iter().any(|s| s.name == short))
+                .unwrap_or(true)
+        });
+        Ok(Some(facts))
     }
 
     /// The files of `raw_calls` that see `target` through a package or module rather than a file
@@ -7853,8 +8005,8 @@ impl GraphStore {
                 let Some(pkg) = pkg else { return Ok(out) };
                 let owner = target
                     .qualified_name
-                    .rsplit_once("::")
-                    .map(|(o, _)| o.rsplit("::").next().unwrap_or(o).to_string())
+                    .rsplit_once_cc()
+                    .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o).to_string())
                     .unwrap_or_default();
                 let mut stmt = self.conn.prepare(
                     "SELECT file_id FROM imports WHERE raw_module = ?1 \
@@ -7893,19 +8045,51 @@ impl GraphStore {
                     .optional()?
                     .map(|m| m["__cs_namespace__:".len()..].to_string());
                 let Some(ns) = ns else { return Ok(out) };
+                // The target's namespace, and for a method those of the owner's subtypes: a
+                // call on a subtype (`AudioBook.GetUserDataKeys()`) reaches an inherited method.
+                let mut namespaces: Vec<String> = vec![ns];
+                for sub_ns in self.cs_subtype_namespaces(target)? {
+                    if !namespaces.contains(&sub_ns) {
+                        namespaces.push(sub_ns);
+                    }
+                }
                 // The same namespace or one nested in it, or `using` it.
                 let mut stmt = self.conn.prepare(
                     "SELECT file_id FROM imports WHERE raw_module = ?1 OR raw_module = ?2 \
                      OR substr(raw_module, 1, length(?3)) = ?3",
                 )?;
-                let rows = stmt.query_map(
-                    rusqlite::params![format!("__cs_namespace__:{ns}"), ns, format!("__cs_namespace__:{ns}.")],
-                    |r| r.get::<_, i64>(0),
-                )?;
-                for r in rows {
-                    let fid = r?;
-                    if callers.contains(&fid) {
-                        out.insert(fid);
+                for ns in &namespaces {
+                    let rows = stmt.query_map(
+                        rusqlite::params![format!("__cs_namespace__:{ns}"), ns, format!("__cs_namespace__:{ns}.")],
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    for r in rows {
+                        let fid = r?;
+                        if callers.contains(&fid) {
+                            out.insert(fid);
+                        }
+                    }
+                }
+                // Project-wide usings: MSBuild `<Using Include="Ns" />` items apply to every C#
+                // file below the project or `Directory.Build.*` file that declares them.
+                if let Some(root) = self.repo_root() {
+                    let mut dir_usings: HashMap<PathBuf, Vec<String>> = HashMap::new();
+                    for fid in &callers {
+                        if out.contains(fid) {
+                            continue;
+                        }
+                        let Some(f) = file_map.get(fid).filter(|f| f.language == Language::CSharp) else {
+                            continue;
+                        };
+                        let mut dir = root.join(&f.path);
+                        let mut sees = false;
+                        while dir.pop() && dir.starts_with(&root) && !sees {
+                            let usings = dir_usings.entry(dir.clone()).or_insert_with(|| msbuild_usings(&dir));
+                            sees = usings.iter().any(|u| namespaces.contains(u));
+                        }
+                        if sees {
+                            out.insert(*fid);
+                        }
                     }
                 }
             }
@@ -8455,7 +8639,7 @@ impl GraphStore {
                     return true;
                 }
                 if kind == SymbolKind::Method {
-                    if let Some((owner_q, _)) = qname.rsplit_once("::") {
+                    if let Some((owner_q, _)) = qname.rsplit_once_cc() {
                         if interface_owners.contains(&(file_id, owner_q.to_string())) {
                             return true;
                         }
@@ -8473,7 +8657,7 @@ impl GraphStore {
                                 if callable_owners.contains(&(file_id, cur.to_string())) {
                                     return true;
                                 }
-                                if let Some((parent, _)) = cur.rsplit_once("::") {
+                                if let Some((parent, _)) = cur.rsplit_once_cc() {
                                     cur = parent;
                                 } else {
                                     break;
@@ -8804,9 +8988,9 @@ impl GraphStore {
                         let target_is_setter = s.signature.starts_with("@setter ");
                         let owner_type_lower: Option<String> = s
                             .qualified_name
-                            .rsplit_once("::")
+                            .rsplit_once_cc()
                             .map(|(owner, _)| {
-                                owner.rsplit("::").next().unwrap_or(owner).to_ascii_lowercase()
+                                owner.rsplit_cc().next().unwrap_or(owner).to_ascii_lowercase()
                             })
                             .filter(|o| o.len() >= 3);
                         let empty_set: HashSet<i64> = HashSet::new();
@@ -8880,11 +9064,11 @@ impl GraphStore {
                                         .trim();
                                     if matches!(rt, "self" | "this" | "Self" | "cls") {
                                         if let Some((caller_owner, _)) = caller_qname
-                                            .rsplit_once("::")
+                                            .rsplit_once_cc()
                                             .or_else(|| caller_qname.rsplit_once('.'))
                                         {
                                             let co_short = caller_owner
-                                                .rsplit("::")
+                                                .rsplit_cc()
                                                 .next()
                                                 .unwrap_or(caller_owner)
                                                 .rsplit('.')
@@ -8899,7 +9083,7 @@ impl GraphStore {
                                         }
                                     } else {
                                         let r_tail = rt
-                                            .rsplit("::")
+                                            .rsplit_cc()
                                             .next()
                                             .unwrap_or(rt)
                                             .rsplit('.')
@@ -9317,6 +9501,31 @@ fn prepare_file_content_tokens(raw: &str) -> String {
             }
         } else {
             push_expanded_word(trimmed, &mut out);
+        }
+    }
+    out
+}
+
+/// The namespaces of the non-static MSBuild `<Using Include="Ns" />` items declared in `dir`'s
+/// `Directory.Build.props`, `Directory.Build.targets` and `*.csproj` files.
+fn msbuild_usings(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else { return out };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if !(name == "Directory.Build.props" || name == "Directory.Build.targets" || name.ends_with(".csproj")) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(ent.path()) else { continue };
+        for item in text.split("<Using ").skip(1) {
+            let item = item.split('>').next().unwrap_or("");
+            if item.contains("Static=\"true\"") || item.contains("Alias=") {
+                continue;
+            }
+            if let Some(v) = item.split("Include=\"").nth(1).and_then(|r| r.split('"').next()) {
+                out.push(v.trim().to_string());
+            }
         }
     }
     out

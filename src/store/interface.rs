@@ -70,6 +70,40 @@ pub(super) fn csharp_return_type(sig: &str, name: &str) -> Option<String> {
     ok.then(|| ret.to_string())
 }
 
+/// A Java method's declared return type, without type arguments (`ImmutableList<E> copyOf(..)`
+/// returns `ImmutableList`). None for `void`, primitives and arrays.
+pub(super) fn java_return_type(sig: &str, name: &str) -> Option<String> {
+    let sig = sig.strip_prefix("@nested ").unwrap_or(sig);
+    let pos = sig.match_indices(name).map(|(i, _)| i).find(|&i| {
+        sig[..i].ends_with(' ') && sig[i + name.len()..].trim_start().starts_with('(')
+    })?;
+    let mut head = sig[..pos].trim_end();
+    if head.ends_with('>') {
+        let mut depth = 0i32;
+        let mut open = None;
+        for (i, c) in head.char_indices().rev() {
+            match c {
+                '>' => depth += 1,
+                '<' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        head = head[..open?].trim_end();
+    }
+    let ret = head.rsplit(|c: char| c.is_whitespace() || c == '>').next()?;
+    let ret = ret.rsplit('.').next().unwrap_or(ret);
+    let ok = !ret.is_empty()
+        && ret.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && ret.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ok.then(|| ret.to_string())
+}
+
 pub(super) fn php_return_type(sig: &str, doc: &str) -> Option<String> {
     let explicit = sig.rsplit_once(')').and_then(|(_, tail)| tail.trim().strip_prefix(':'));
     let raw = explicit.or_else(|| doc.split_once("@return").map(|(_, tail)| tail))?;

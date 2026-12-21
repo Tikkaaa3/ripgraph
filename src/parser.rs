@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use crate::model::{
     FastMap, FastSet, Language, ParsedCall, ParsedFile, ParsedImport, ParsedSymbol, SkipReason,
     SymbolKind,
@@ -618,6 +619,7 @@ fn parse_file_from_bytes_detailed(
         in_ts_type_depth: 0,
         ts_decorated_class_depth: 0,
         in_anon_class_depth: 0,
+        java_anon_types: Vec::new(),
         in_interface_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),
@@ -679,7 +681,7 @@ fn parse_file_from_bytes_detailed(
     if !ctx.returned_idents.is_empty() {
         for s in &mut ctx.symbols {
             if let Some(rest) = s.signature.strip_prefix("@nested ") {
-                if let Some((owner_q, _)) = s.qualified_name.rsplit_once("::") {
+                if let Some((owner_q, _)) = s.qualified_name.rsplit_once_cc() {
                     if ctx.returned_idents.contains(&(owner_q.to_string(), s.name.clone())) {
                         s.signature = format!("@escaping {}", rest);
                     }
@@ -842,7 +844,7 @@ fn parse_file_from_bytes_detailed(
             .iter()
             .filter(|s| s.kind == SymbolKind::Property)
             .filter_map(|s| {
-                let (owner, _) = s.qualified_name.rsplit_once("::")?;
+                let (owner, _) = s.qualified_name.rsplit_once_cc()?;
                 Some((s.qualified_name.as_str(), owner, s.start_line, s.end_line))
             })
             .collect();
@@ -1541,6 +1543,10 @@ struct ExtractCtx<'a, 't> {
     in_ts_type_depth: usize,
     ts_decorated_class_depth: usize,
     in_anon_class_depth: usize,
+    /// Java: the named supertype and body byte range of each enclosing anonymous class
+    /// (`new T() { .. }`), or "" for an enum constant body. Bare calls inside the body resolve on
+    /// it first.
+    java_anon_types: Vec<(String, usize, usize)>,
     in_interface_depth: usize,
     symbols: Vec<ParsedSymbol>,
     imports: Vec<ParsedImport>,
@@ -1711,7 +1717,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             return Some(self.local_bindings[idx].2.clone());
         }
         let mut parent = cur;
-        while let Some((p, _)) = parent.rsplit_once("::") {
+        while let Some((p, _)) = parent.rsplit_once_cc() {
             if let Some(&idx) = self.local_binding_index.get(p).and_then(|m| m.get(var)) {
                 return Some(self.local_bindings[idx].2.clone());
             }
@@ -1745,10 +1751,10 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 || line.starts_with('#')
             {
                 let cleaned = line
-                    .trim_start_matches("///")
-                    .trim_start_matches("//")
-                    .trim_start_matches("/**")
-                    .trim_end_matches("*/")
+                    .trim_start_lit("///")
+                    .trim_start_lit("//")
+                    .trim_start_lit("/**")
+                    .trim_end_lit("*/")
                     .trim_start_matches('*')
                     .trim_start_matches('#')
                     .trim();
@@ -2133,6 +2139,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
                 if entered_anon_class {
                     ctx.in_anon_class_depth = ctx.in_anon_class_depth.saturating_sub(1);
+                    ctx.java_anon_types.pop();
                 }
                 if entered_interface {
                     ctx.in_interface_depth = ctx.in_interface_depth.saturating_sub(1);
@@ -2271,7 +2278,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         (Language::CSharp, "using_directive") => {
             let txt = ctx.text(node).trim();
             let module = txt
-                .trim_start_matches("using")
+                .trim_start_lit("using")
                 .trim()
                 .trim_end_matches(';')
                 .trim();
@@ -2294,9 +2301,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         (Language::Java, "import_declaration") => {
             let txt = ctx.text(node).trim();
             let module = txt
-                .trim_start_matches("import")
+                .trim_start_lit("import")
                 .trim()
-                .trim_start_matches("static")
+                .trim_start_lit("static")
                 .trim()
                 .trim_end_matches(';')
                 .trim();
@@ -2372,7 +2379,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             let txt = ctx
                 .text(node)
                 .trim()
-                .trim_start_matches("use")
+                .trim_start_lit("use")
                 .trim()
                 .trim_end_matches(';')
                 .trim();
@@ -2419,7 +2426,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             let txt = ctx
                 .text(node)
                 .trim()
-                .trim_start_matches("import")
+                .trim_start_lit("import")
                 .trim()
                 .trim_end_matches(';')
                 .trim();
@@ -2667,6 +2674,15 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         {
             ctx.in_anon_class_depth += 1;
             entered_anon_class = true;
+            let ty = node
+                .child_by_field_id(ctx.ids.f_type)
+                .map(|t| clean_java_csharp_type_name(ctx.text(t)))
+                .unwrap_or_default();
+            let ty = ty.rsplit('.').next().unwrap_or("").to_string();
+            let mut cur = node.walk();
+            let body = node.named_children(&mut cur).find(|ch| ctx.kind_of(*ch) == "class_body");
+            let (s, e) = body.map_or((0, 0), |b| (b.start_byte(), b.end_byte()));
+            ctx.java_anon_types.push((ty, s, e));
         }
     } else if ctx.language == Language::Rust
         && ((kind == "mod_item" && ctx.field(node, ctx.ids.f_body).is_some())
@@ -2857,6 +2873,10 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         {
             ctx.in_anon_class_depth += 1;
             entered_anon_class = true;
+            let (s, e) = node
+                .child_by_field_id(ctx.ids.f_body)
+                .map_or((0, 0), |b| (b.start_byte(), b.end_byte()));
+            ctx.java_anon_types.push((String::new(), s, e));
         }
         if matches!(ctx.language, Language::Java | Language::CSharp)
             && ctx.in_anon_class_depth == 0
@@ -2887,6 +2907,14 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         || (ctx.language == Language::Ruby && matches!(kind, "call" | "assignment"))
     {
         emit_extra_php_ruby_symbols(node, kind, ctx);
+        // `Info = Struct.new(:a, :b) do def create = a.new end`: the block is the class body.
+        if ctx.language == Language::Ruby && kind == "assignment" {
+            if let Some(cname) = ruby_struct_with_body(node, ctx) {
+                ctx.scope_stack.push(cname.to_string());
+                ctx.scope_is_namespace.push(false);
+                pushed_scope = true;
+            }
+        }
     } else if ctx.language == Language::Swift && kind == "class_declaration" {
         // Swift `extension Foo: Protocol { ... }` pushes `Foo` onto scope_stack without emitting
         // a duplicate class symbol!
@@ -2895,7 +2923,14 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             .is_some_and(|dk| ctx.text(dk).trim() == "extension")
         {
             if let Some(nn) = node.child_by_field_id(ctx.ids.f_name) {
-                let ext_name = clean_kotlin_swift_type_name(ctx.text(nn));
+                let raw = ctx.text(nn).trim();
+                let mut ext_name = clean_kotlin_swift_type_name(raw);
+                // `extension [String]` / `extension [K: V]`: the sugared library type.
+                if ext_name.is_empty() {
+                    if let Some(lit) = swift_collection_literal_type(raw) {
+                        ext_name = lit.to_string();
+                    }
+                }
                 if !ext_name.is_empty() {
                     ctx.scope_stack.push(ext_name);
                     ctx.scope_is_namespace.push(false);
@@ -4169,7 +4204,7 @@ fn extract_symbol<'a, 't>(
                 let raw_name = extract_c_declarator_name(decl, ctx)?;
                 let trimmed = ctx.text(node).trim_start();
                 let exported = !trimmed.starts_with("static ");
-                if let Some((owner_raw, meth_raw)) = raw_name.rsplit_once("::") {
+                if let Some((owner_raw, meth_raw)) = raw_name.rsplit_once_cc() {
                     let owner_clean = strip_cpp_template_args(owner_raw.trim());
                     let meth_clean = strip_cpp_template_args(meth_raw.trim());
                     if meth_clean.is_empty() || is_cpp_keyword(&meth_clean) {
@@ -4396,14 +4431,35 @@ fn extract_symbol<'a, 't>(
     }
 }
 
+/// `Array` / `Dictionary` for a Swift collection literal or sugared type (`[a, b]`, `[String]`,
+/// `[K: V]`); `None` for anything else.
+fn swift_collection_literal_type(raw: &str) -> Option<&'static str> {
+    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut depth = 0i32;
+    let mut dict = false;
+    for c in inner.chars() {
+        match c {
+            '[' | '(' | '<' | '{' => depth += 1,
+            ']' | ')' | '>' | '}' => depth -= 1,
+            ':' if depth == 0 => dict = true,
+            _ => {}
+        }
+        if depth < 0 {
+            // `[a][b]`: not one literal.
+            return None;
+        }
+    }
+    Some(if dict { "Dictionary" } else { "Array" })
+}
+
 fn clean_kotlin_swift_type_name(raw: &str) -> String {
     let stripped = strip_cpp_template_args(raw);
     let head = stripped.split('(').next().unwrap_or(&stripped).trim();
     let trimmed = head
-        .trim_start_matches("inout ")
-        .trim_start_matches("some ")
-        .trim_start_matches("any ")
-        .trim_start_matches("vararg ")
+        .trim_start_lit("inout ")
+        .trim_start_lit("some ")
+        .trim_start_lit("any ")
+        .trim_start_lit("vararg ")
         .trim_end_matches(|c: char| matches!(c, '?' | '!' | ' '))
         .trim();
     let leaf = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
@@ -4749,7 +4805,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
                 .text(suffix_n)
                 .trim()
                 .trim_start_matches('.')
-                .trim_start_matches("?.")
+                .trim_start_lit("?.")
                 .trim();
             let call_line = suffix_n.start_position().row + 1;
             let recv_raw = ctx.text(target_n).trim();
@@ -4838,7 +4894,7 @@ fn kotlin_enclosing_lambda_callees(ctx: &ExtractCtx) -> Option<String> {
             Some(f)
         };
         let Some(nn) = name_node else { continue };
-        let name = ctx.text(nn).trim().trim_start_matches("?.").trim_start_matches('.').trim();
+        let name = ctx.text(nn).trim().trim_start_lit("?.").trim_start_matches('.').trim();
         if !is_ident(name) {
             continue;
         }
@@ -4872,6 +4928,7 @@ pub(crate) fn kotlin_last_param_lambda_receiver(sig: &str) -> Option<&str> {
     let open = open?;
     let mut depth = 0i32;
     let mut last_start = open + 1;
+    let mut prev_start = open + 1;
     let mut close = None;
     for (i, &b) in bytes.iter().enumerate().skip(open) {
         match b {
@@ -4884,11 +4941,19 @@ pub(crate) fn kotlin_last_param_lambda_receiver(sig: &str) -> Option<&str> {
                     break;
                 }
             }
-            b',' if depth == 1 => last_start = i + 1,
+            b',' if depth == 1 => {
+                prev_start = last_start;
+                last_start = i + 1;
+            }
             _ => {}
         }
     }
-    let last = sig[last_start..close?].trim();
+    let close = close?;
+    let mut last = sig[last_start..close].trim();
+    // A trailing comma (`configure: T.() -> Unit,\n)`) leaves an empty last parameter.
+    if last.is_empty() && last_start > open + 1 {
+        last = sig[prev_start..last_start - 1].trim();
+    }
     let ty = last.split_once(':')?.1.trim();
     let ty = ty.strip_prefix("suspend ").unwrap_or(ty).trim_start();
     let end = ty.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '<' || c == '>' || c == '*' || c == ' ' || c == ','))?;
@@ -4906,7 +4971,7 @@ pub(crate) fn kotlin_last_param_lambda_receiver(sig: &str) -> Option<&str> {
     let generics = sig[at + 4..].trim_start();
     if let Some(g) = generics.strip_prefix('<') {
         let g = &g[..g.find('>').unwrap_or(g.len())];
-        if g.split(',').any(|p| p.trim().trim_start_matches("reified ").split(':').next().map(str::trim) == Some(recv)) {
+        if g.split(',').any(|p| p.trim().trim_start_lit("reified ").split(':').next().map(str::trim) == Some(recv)) {
             return None;
         }
     }
@@ -5429,9 +5494,30 @@ fn swift_closure_param_receiver(name: &str, ctx: &ExtractCtx<'_, '_>) -> Option<
 }
 
 fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut ExtractCtx<'a, 't>) {
-    let Some(first) = node.named_child(0) else {
+    let Some(mut first) = node.named_child(0) else {
         return;
     };
+    // tree-sitter-swift attaches the call suffix to a whole prefix or binary expression
+    // (`!a.b()`, `x + f(y)`): the called expression is its operand / right-hand operand.
+    for _ in 0..16 {
+        let field = match ctx.kind_of(first) {
+            "prefix_expression" if !ctx.text(first).trim_start().starts_with('.') => "target",
+            "additive_expression"
+            | "multiplicative_expression"
+            | "comparison_expression"
+            | "equality_expression"
+            | "conjunction_expression"
+            | "disjunction_expression"
+            | "infix_expression" => "rhs",
+            "nil_coalescing_expression" => "if_nil",
+            "range_expression" => "end",
+            _ => break,
+        };
+        match first.child_by_field_name(field) {
+            Some(inner) => first = inner,
+            None => return,
+        }
+    }
     let labels = swift_call_labels(node, ctx);
     let fk = ctx.kind_of(first);
     if fk == "prefix_expression" {
@@ -5502,6 +5588,9 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
             let raw = target_raw;
             if matches!(raw, "self" | "Self" | "super") {
                 Some(raw.to_string())
+            } else if let Some(lit) = swift_collection_literal_type(raw) {
+                // `[a, b].f()`, `[k: v].f()` (a one-element `[T.self]` is not an `array_literal`).
+                Some(lit.to_string())
             } else if ctx.kind_of(t) == "simple_identifier" {
                 // A closure parameter (`{ result in result.checkTarget(..) }`) is typed by the
                 // closure the called function takes.
@@ -5949,7 +6038,7 @@ fn extract_php_var_doc_type(doc: &str) -> Option<String> {
     let idx = doc.find("@var")?;
     let rest = doc[idx + 4..].trim_start();
     let tok = rest.split_whitespace().next()?;
-    let clean = clean_php_type_name(tok.trim_end_matches("[]"));
+    let clean = clean_php_type_name(tok.trim_end_lit("[]"));
     (!clean.is_empty()).then_some(clean)
 }
 
@@ -6041,8 +6130,8 @@ fn extract_php_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
 }
 
 fn clean_ruby_const_name(raw: &str) -> String {
-    let t = raw.trim().trim_start_matches("::").trim();
-    let leaf = t.rsplit("::").next().unwrap_or(t).trim();
+    let t = raw.trim().trim_start_lit("::").trim();
+    let leaf = t.rsplit_cc().next().unwrap_or(t).trim();
     if is_ident(leaf) {
         leaf.to_string()
     } else {
@@ -6485,11 +6574,13 @@ fn emit_extra_php_ruby_symbols<'a, 't>(
                             let mut cur = args.walk();
                             for ch in args.named_children(&mut cur) {
                                 if let Some(fname) = extract_ruby_symbol_arg_name(ctx.text(ch)) {
+                                    // The members are declared on the `Struct.new(..)` line; a
+                                    // `do .. end` body below is not theirs.
                                     ctx.symbols.push(make_sym(
                                         &fname,
                                         SymbolKind::Property,
                                         start_line,
-                                        end_line,
+                                        r.start_position().row + 1,
                                         true,
                                         Vec::new(),
                                         node,
@@ -6516,6 +6607,27 @@ fn emit_extra_php_ruby_symbols<'a, 't>(
         }
         _ => {}
     }
+}
+
+/// The constant `X` of `X = Struct.new(..) do .. end` (or `Data.define`) when the call has a block.
+fn ruby_struct_with_body<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<&'a str> {
+    let lhs = node.child_by_field_id(ctx.ids.f_left)?;
+    if ctx.kind_of(lhs) != "constant" {
+        return None;
+    }
+    let r = node.child_by_field_id(ctx.ids.f_right)?;
+    if ctx.kind_of(r) != "call" {
+        return None;
+    }
+    let rrecv = r.child_by_field_id(ctx.ids.f_receiver).map(|n| ctx.text(n).trim())?;
+    let rmeth = r.child_by_field_id(ctx.ids.f_method).map(|n| ctx.text(n).trim())?;
+    if !((rrecv == "Struct" && rmeth == "new") || (rrecv == "Data" && rmeth == "define")) {
+        return None;
+    }
+    let mut cur = r.walk();
+    let has_block = r.named_children(&mut cur).any(|c| matches!(ctx.kind_of(c), "do_block" | "block"));
+    let cname = ctx.text(lhs).trim();
+    (has_block && is_ident(cname)).then_some(cname)
 }
 
 fn clean_java_csharp_type_name(raw: &str) -> String {
@@ -6667,26 +6779,117 @@ fn csharp_framework_attribute(name: &str) -> bool {
 /// A C# receiver chain of names, member accesses and calls as `a.b().c()` (generic arguments
 /// and call arguments dropped), or `None` for anything else.
 fn csharp_chain_receiver<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize) -> Option<String> {
+    let mut out = String::new();
+    csharp_chain_into(n, ctx, depth, &mut out).then_some(out)
+}
+
+fn csharp_chain_into<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize, out: &mut String) -> bool {
     if depth > 12 {
-        return None;
+        return false;
     }
     match ctx.kind_of(n) {
-        "identifier" => Some(ctx.text(n).trim().to_string()),
+        "identifier" => {
+            out.push_str(ctx.text(n).trim());
+            true
+        }
         "generic_name" => {
             let t = strip_cpp_template_args(ctx.text(n).trim());
-            is_ident(&t).then_some(t)
+            if !is_ident(&t) {
+                return false;
+            }
+            out.push_str(&t);
+            true
         }
         "member_access_expression" => {
-            let left = csharp_chain_receiver(n.child_by_field_id(ctx.ids.f_expression)?, ctx, depth + 1)?;
-            let name = strip_cpp_template_args(ctx.text(n.child_by_field_id(ctx.ids.f_name)?).trim());
-            is_ident(&name).then(|| format!("{left}.{name}"))
+            let Some(e) = n.child_by_field_id(ctx.ids.f_expression) else { return false };
+            if !csharp_chain_into(e, ctx, depth + 1, out) {
+                return false;
+            }
+            let Some(nm) = n.child_by_field_id(ctx.ids.f_name) else { return false };
+            let name = strip_cpp_template_args(ctx.text(nm).trim());
+            if !is_ident(&name) {
+                return false;
+            }
+            out.push('.');
+            out.push_str(&name);
+            true
         }
         "invocation_expression" => {
-            let f = csharp_chain_receiver(n.child_by_field_id(ctx.ids.f_function)?, ctx, depth + 1)?;
-            Some(format!("{f}()"))
+            let Some(f) = n.child_by_field_id(ctx.ids.f_function) else { return false };
+            if !csharp_chain_into(f, ctx, depth + 1, out) {
+                return false;
+            }
+            out.push_str("()");
+            true
         }
-        _ => None,
+        _ => false,
     }
+}
+
+/// A Java call-on-call receiver rooted at a type as a chain (`Ordering.natural()`), so the
+/// resolver follows each step's return type. `None` when a step is not a plain identifier, field
+/// or call.
+fn java_chain_receiver<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<String> {
+    fn into<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize, out: &mut String) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        match ctx.kind_of(n) {
+            "identifier" | "this" => {
+                out.push_str(ctx.text(n).trim());
+                true
+            }
+            "field_access" => {
+                let (Some(o), Some(f)) = (
+                    n.child_by_field_id(ctx.ids.f_object),
+                    n.child_by_field_id(ctx.ids.f_field),
+                ) else {
+                    return false;
+                };
+                if !into(o, ctx, depth + 1, out) {
+                    return false;
+                }
+                out.push('.');
+                out.push_str(ctx.text(f).trim());
+                true
+            }
+            "method_invocation" => {
+                let Some(nm) = n.child_by_field_id(ctx.ids.f_name) else { return false };
+                if let Some(o) = n.child_by_field_id(ctx.ids.f_object) {
+                    if !into(o, ctx, depth + 1, out) {
+                        return false;
+                    }
+                    out.push('.');
+                }
+                out.push_str(ctx.text(nm).trim());
+                out.push_str("()");
+                true
+            }
+            // `new Tester().configure(..).run()`: the chain starts at an instance of `Tester`.
+            // Not an anonymous class, whose methods are not the named type's.
+            "object_creation_expression" if depth > 0 => {
+                let Some(ty) = n.child_by_field_id(ctx.ids.f_type) else { return false };
+                let mut cur = n.walk();
+                if n.named_children(&mut cur).any(|c| ctx.kind_of(c) == "class_body") {
+                    return false;
+                }
+                let ty = clean_java_csharp_type_name(ctx.text(ty));
+                if ty.is_empty() || ty.contains('.') {
+                    return false;
+                }
+                out.push_str(&ty);
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut out = String::new();
+    // Only a static chain (`Type.factory().m()`): an instance chain's steps are often library
+    // calls the repo has no return type for, where the last step's name types it better.
+    (into(n, ctx, 0, &mut out)
+        && out.contains('.')
+        && out.starts_with(|c: char| c.is_ascii_uppercase()))
+    .then_some(out)
 }
 
 fn clean_java_csharp_receiver(raw: &str) -> String {
@@ -7167,7 +7370,7 @@ fn clean_cpp_type_name(raw: &str) -> String {
     let trimmed = s
         .trim_end_matches(|c: char| matches!(c, '*' | '&' | ' '))
         .trim();
-    let tail = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
+    let tail = trimmed.rsplit_cc().next().unwrap_or(trimmed).trim();
     if tail.is_empty() || is_c_primitive_type(tail) || is_cpp_keyword(tail) {
         String::new()
     } else {
@@ -7192,7 +7395,7 @@ fn extract_cpp_base_classes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
                 ) {
                     let clean = strip_cpp_template_args(ctx.text(bch));
                     let leaf = clean
-                        .rsplit("::")
+                        .rsplit_cc()
                         .next()
                         .unwrap_or(&clean)
                         .trim()
@@ -7230,7 +7433,7 @@ fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
             } else if name.is_empty() {
                 None
             } else {
-                Some(format!("{}::{}", scope.trim_end_matches("::"), name))
+                Some(format!("{}::{}", scope.trim_end_lit("::"), name))
             }
         }
         "template_function" | "template_method" => node
@@ -7930,7 +8133,7 @@ fn extract_js_import<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 if let (Some(l), Some(r)) = (txt.find('{'), txt.find('}')) {
                     if r > l && !txt[..l].contains("default") {
                         for part in txt[l + 1..r].split(',') {
-                            let p = part.trim().trim_start_matches("type ").trim();
+                            let p = part.trim().trim_start_lit("type ").trim();
                             if let Some(orig) = p.split_whitespace().next() {
                                 if is_ident(orig) {
                                     ctx.local_reexports.insert(orig);
@@ -8053,10 +8256,10 @@ fn extract_js_import<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     // Parse default / namespace / wildcard import or re-export
     if let Some(from_idx) = txt.find(" from ") {
         let head = txt[..from_idx]
-            .trim_start_matches("import")
-            .trim_start_matches("export")
+            .trim_start_lit("import")
+            .trim_start_lit("export")
             .trim()
-            .trim_start_matches("type ")
+            .trim_start_lit("type ")
             .trim();
         if let Some(as_idx) = head.find("* as ") {
             let alias = head[as_idx + 5..].trim().trim_end_matches(',').trim();
@@ -8349,8 +8552,8 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
     }
 
     fn join_mod_prefix(prefix: &str, seg: &str) -> String {
-        let p = prefix.trim().trim_end_matches("::");
-        let s = seg.trim().trim_start_matches("::").trim_end_matches("::");
+        let p = prefix.trim().trim_end_lit("::");
+        let s = seg.trim().trim_start_lit("::").trim_end_lit("::");
         if p.is_empty() {
             s.to_string()
         } else if s.is_empty() {
@@ -8371,7 +8574,7 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
         }
         if let (Some(l), Some(r)) = (e.find('{'), e.rfind('}')) {
             if r > l {
-                let head = e[..l].trim().trim_end_matches("::");
+                let head = e[..l].trim().trim_end_lit("::");
                 let next_prefix = join_mod_prefix(prefix, head);
                 for item in split_top_level_commas(&e[l + 1..r]) {
                     parse_rust_use_tree(&next_prefix, item, push_item);
@@ -8390,7 +8593,7 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
         if path_part == "self" {
             // `use crate::spaces::saved::{self, Layout};` -> bind `saved` itself!
             if !prefix.is_empty() {
-                if let Some((parent, last)) = prefix.rsplit_once("::") {
+                if let Some((parent, last)) = prefix.rsplit_once_cc() {
                     push_item(parent, Some(last), alias);
                 } else {
                     push_item(prefix, None, alias);
@@ -8399,7 +8602,7 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
             return;
         }
         let full = join_mod_prefix(prefix, path_part);
-        if let Some((mod_part, last)) = full.rsplit_once("::") {
+        if let Some((mod_part, last)) = full.rsplit_once_cc() {
             push_item(mod_part, Some(last), alias);
         } else {
             push_item(&full, None, alias);
@@ -8460,8 +8663,8 @@ fn clean_go_type_name(raw: &str) -> String {
     let s = raw
         .trim()
         .trim_start_matches('*')
-        .trim_start_matches("[]")
-        .trim_start_matches("...")
+        .trim_start_lit("[]")
+        .trim_start_lit("...")
         .trim();
     // Skip composite type syntax like `map[...]...`, `chan ...`, `func(...)`, `interface{...}`, `struct{...}`
     if s.starts_with("map[")
@@ -10141,7 +10344,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             if let Some((lhs, rhs)) = txt.split_once(':') {
                 let var = lhs
                     .trim()
-                    .trim_start_matches("mut ")
+                    .trim_start_lit("mut ")
                     .trim_end_matches('?')
                     .trim();
                 let mut ty = clean_type_name(rhs.split('=').next().unwrap_or(rhs));
@@ -10221,7 +10424,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     .and_then(|s| s.strip_suffix(')'))
                     .unwrap_or(raw_pat)
                     .trim();
-                let var = unwrapped_pat.trim_start_matches("mut ").trim();
+                let var = unwrapped_pat.trim_start_lit("mut ").trim();
                 if !is_ident(var) {
                     return;
                 }
@@ -10290,7 +10493,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     let head_before_call = expr.split('(').next().unwrap_or(expr).trim();
                     if head_before_call.contains("::") {
                         let type_seg = head_before_call
-                            .rsplit("::")
+                            .rsplit_cc()
                             .skip(1)
                             .find_map(|seg| {
                                 let t = clean_type_name(seg);
@@ -10335,7 +10538,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         .rsplit('.')
                         .next()
                         .unwrap_or(&cleaned)
-                        .rsplit("::")
+                        .rsplit_cc()
                         .next()
                         .unwrap_or(&cleaned)
                         .trim();
@@ -10889,8 +11092,8 @@ fn extract_cpp_call_target_inner<'a, 't>(
                     return Some("this".to_string());
                 }
                 let stripped = raw
-                    .trim_start_matches("this->")
-                    .trim_start_matches("(*this).")
+                    .trim_start_lit("this->")
+                    .trim_start_lit("(*this).")
                     .trim();
                 let cleaned = clean_receiver(stripped);
                 if cleaned.is_empty() {
@@ -11014,8 +11217,8 @@ fn extract_call<'a, 't>(
                                     .unwrap_or(recv.as_str());
                                 let ns = raw_recv
                                     .trim()
-                                    .trim_start_matches("::")
-                                    .rsplit_once("::")
+                                    .trim_start_lit("::")
+                                    .rsplit_once_cc()
                                     .map(|(ns, _)| ns.trim())
                                     .filter(|ns| {
                                         ns.split("::").all(|seg| {
@@ -11080,6 +11283,36 @@ fn extract_call<'a, 't>(
             }
             if let Some(parent) = ctx.parent_of(node) {
                 let pk = ctx.kind_of(parent);
+                // `def f(a, captures = union_captures)`: a default value calls `union_captures`
+                // unless it names an earlier parameter.
+                if matches!(pk, "optional_parameter" | "keyword_parameter")
+                    && parent
+                        .child_by_field_id(ctx.ids.f_value)
+                        .is_some_and(|v| v.id() == node.id())
+                {
+                    let earlier_param = ctx.parent_of(parent).is_some_and(|list| {
+                        let mut cur = list.walk();
+                        let found = list.named_children(&mut cur)
+                            .take_while(|p| p.id() != parent.id())
+                            .any(|p| {
+                                p.child_by_field_id(ctx.ids.f_name)
+                                    .or_else(|| (ctx.kind_of(p) == "identifier").then_some(p))
+                                    .is_some_and(|n| ctx.text(n).trim() == ident)
+                            });
+                        found
+                    });
+                    if !earlier_param && ctx.lookup_local_type(ident).is_none() {
+                        ctx.calls.push(ParsedCall {
+                            caller_qualified_name: ctx.current_caller(),
+                            receiver: None,
+                            callee_name: ident.to_string(),
+                            line: fallback_line,
+                            arg_count: None,
+                            labels: None,
+                        });
+                    }
+                    return;
+                }
                 if matches!(
                     pk,
                     "method"
@@ -11289,8 +11522,24 @@ fn extract_call<'a, 't>(
                     let r = match (bare_call, chain) {
                         (Some(f), _) => Some(format!("{f}()")),
                         (None, Some(c)) => Some(c),
+                        // `PolicyResult<TResult>.Failure(..)`, `Ns.Service<A, B>.Merge(..)`: the
+                        // generic type is the receiver, not its last type argument.
                         (None, None) => expr_n
-                            .map(|n| clean_java_csharp_receiver(ctx.text(n)))
+                            .and_then(|n| {
+                                let generic = match ctx.kind_of(n) {
+                                    "generic_name" => true,
+                                    "member_access_expression" => n
+                                        .child_by_field_id(ctx.ids.f_name)
+                                        .is_some_and(|nm| ctx.kind_of(nm) == "generic_name"),
+                                    _ => false,
+                                };
+                                if generic {
+                                    csharp_chain_receiver(n, ctx, 0)
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| expr_n.map(|n| clean_java_csharp_receiver(ctx.text(n))))
                             .filter(|s| !s.is_empty()),
                     };
                     let raw_c = name_n.map(|n| ctx.text(n).trim()).unwrap_or("");
@@ -11368,6 +11617,27 @@ fn extract_call<'a, 't>(
                     let mut segs = target.rsplit('.');
                     if let Some(last) = segs.next().filter(|l| is_ident(l)) {
                         ty = last.to_string();
+                        if let Some(outer) = segs.next().filter(|o| is_ident(o)) {
+                            receiver = format!("@new:{outer}");
+                        }
+                    }
+                } else if ctx.kind_of(ty_node) == "qualified_name" {
+                    // `new Outer.Inner { .. }`: the qualifier picks between nested types of one
+                    // name (a namespace qualifier still fits a top-level type).
+                    let raw = ctx.text(ty_node);
+                    let mut plain = String::with_capacity(raw.len());
+                    let mut depth = 0usize;
+                    for c in raw.chars() {
+                        match c {
+                            '<' => depth += 1,
+                            '>' => depth = depth.saturating_sub(1),
+                            c if depth == 0 && !c.is_whitespace() => plain.push(c),
+                            _ => {}
+                        }
+                    }
+                    let plain = plain.rsplit("::").next().unwrap_or(&plain);
+                    let mut segs = plain.rsplit('.');
+                    if segs.next().is_some() {
                         if let Some(outer) = segs.next().filter(|o| is_ident(o)) {
                             receiver = format!("@new:{outer}");
                         }
@@ -11507,6 +11777,12 @@ fn extract_call<'a, 't>(
                             return ty;
                         }
                     }
+                    // `Ordering.natural().nullsLast()`: the whole chain, typed step by step.
+                    if ctx.kind_of(n) == "method_invocation" {
+                        if let Some(chain) = java_chain_receiver(n, ctx) {
+                            return chain;
+                        }
+                    }
                     clean_java_csharp_receiver(ctx.text(n))
                 })
                 .filter(|s| !s.is_empty());
@@ -11529,6 +11805,20 @@ fn extract_call<'a, 't>(
             if let Some(callee) = name {
                 if !is_noise_call_with_recv(ctx.language, callee, obj.as_deref()) {
                     let obj = if obj_is_call { obj.map(|o| format!("{o}()")) } else { obj };
+                    // A bare call inside `new T() { .. }` may be one of `T`'s methods.
+                    // Not one in the constructor arguments (`new T(size()) { .. }`).
+                    let obj = obj.or_else(|| {
+                        if node.child_by_field_id(ctx.ids.f_object).is_some() {
+                            return None;
+                        }
+                        let (s, e) = (node.start_byte(), node.end_byte());
+                        let (ty, _, _) = ctx
+                            .java_anon_types
+                            .iter()
+                            .rev()
+                            .find(|(_, bs, be)| *bs <= s && e <= *be)?;
+                        (!ty.is_empty()).then(|| format!("@anon:{ty}"))
+                    });
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: obj,
@@ -11590,7 +11880,7 @@ fn extract_call<'a, 't>(
         }
         (Language::Kotlin, "callable_reference") => {
             let raw = ctx.text(node).trim();
-            if let Some((lhs, rhs)) = raw.rsplit_once("::") {
+            if let Some((lhs, rhs)) = raw.rsplit_once_cc() {
                 let callee = rhs.trim();
                 let recv = clean_kotlin_swift_type_name(lhs);
                 if is_ident(callee) {
@@ -11707,7 +11997,7 @@ fn extract_call<'a, 't>(
         }
         (Language::Java, "method_reference") => {
             let raw = ctx.text(node).trim();
-            if let Some((lhs_raw, rhs_raw)) = raw.rsplit_once("::") {
+            if let Some((lhs_raw, rhs_raw)) = raw.rsplit_once_cc() {
                 let rhs = rhs_raw.trim();
                 let lhs = lhs_raw.trim();
                 if rhs == "new" {
@@ -11808,7 +12098,7 @@ fn extract_call<'a, 't>(
                 if matches!(ctx.kind_of(child), "scoped_identifier" | "generic_function") {
                     let arg_raw = ctx.text(child).trim();
                     let arg_no_turbo = strip_rust_turbofish(arg_raw);
-                    if let Some((alhs, arhs)) = arg_no_turbo.rsplit_once("::") {
+                    if let Some((alhs, arhs)) = arg_no_turbo.rsplit_once_cc() {
                         let a_callee = arhs.split('<').next().unwrap_or(arhs).trim();
                         // Lowercase tail excludes enum variants (`Option::None`) and ALL_CAPS consts (`BAR_WIDTH`)
                         let is_fn_val = is_ident(a_callee)
@@ -11820,7 +12110,7 @@ fn extract_call<'a, 't>(
                                 .unwrap_or(false)
                             && a_callee.chars().any(|c| c.is_ascii_lowercase());
                         if is_fn_val {
-                            let alhs_trim = alhs.trim().trim_start_matches("::");
+                            let alhs_trim = alhs.trim().trim_start_lit("::");
                             let a_recv = if alhs_trim.contains("::")
                                 && alhs_trim
                                     .split("::")
@@ -11872,13 +12162,13 @@ fn extract_call<'a, 't>(
         (Some(clean_receiver(lhs)), rhs.trim())
     } else if let Some((lhs, rhs)) = raw.rsplit_once('.') {
         (Some(clean_receiver(lhs)), rhs.trim())
-    } else if let Some((lhs, rhs)) = raw.rsplit_once("::") {
+    } else if let Some((lhs, rhs)) = raw.rsplit_once_cc() {
         // Preserve `::` scoped module/crate paths (`app_core::store`, `crate::images`,
         // `std::fs`, `super::util`) AND preserve a trailing `::` on single-segment lowercase
         // module prefixes (`state::`, `saved::`, `fs::`) so downstream resolver & `impact`
         // NEVER confuse module calls (`state::zooms_from_json()`) with dot-instance calls (`meta.is_file()`)!
         let lhs_trim = lhs.trim();
-        let trimmed_leading = lhs_trim.trim_start_matches("::");
+        let trimmed_leading = lhs_trim.trim_start_lit("::");
         let is_clean_scoped_path = trimmed_leading.contains("::")
             && trimmed_leading
                 .split("::")
@@ -13004,7 +13294,7 @@ fn extract_py_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
         "raise_statement" => {
             let txt = ctx.text(node);
             let first = txt
-                .trim_start_matches("raise")
+                .trim_start_lit("raise")
                 .trim()
                 .split(['(', ' '])
                 .next()
@@ -13353,7 +13643,7 @@ fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         return false;
     };
     let raw_name = ctx.text(macro_node).trim();
-    let leaf = raw_name.rsplit("::").next().unwrap_or(raw_name);
+    let leaf = raw_name.rsplit_cc().next().unwrap_or(raw_name);
     if leaf != "actions" {
         return false;
     }
@@ -13454,7 +13744,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         return false;
     };
     let raw_name = ctx.text(macro_node).trim();
-    let leaf = raw_name.rsplit("::").next().unwrap_or(raw_name);
+    let leaf = raw_name.rsplit_cc().next().unwrap_or(raw_name);
     let is_item_wrapper = (leaf.starts_with("cfg_") && leaf != "cfg_if")
         || matches!(leaf, "pin_project" | "pin_project_lite");
     if !is_item_wrapper {
@@ -13544,6 +13834,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         in_ts_type_depth: 0,
         ts_decorated_class_depth: 0,
         in_anon_class_depth: 0,
+        java_anon_types: Vec::new(),
         in_interface_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),
@@ -13648,8 +13939,8 @@ fn strip_trailing_call_args(mut s: &str) -> &str {
 fn clean_receiver(raw: &str) -> String {
     let trimmed = raw
         .trim()
-        .trim_start_matches("self.")
-        .trim_start_matches("this.")
+        .trim_start_lit("self.")
+        .trim_start_lit("this.")
         .trim_start_matches('&')
         .trim_start_matches('*');
 
@@ -13680,7 +13971,7 @@ fn clean_receiver(raw: &str) -> String {
             None => break,
         }
     }
-    if let Some((ty_part, method_part)) = stripped.rsplit_once("::") {
+    if let Some((ty_part, method_part)) = stripped.rsplit_once_cc() {
         let ty_clean = ty_part
             .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
             .find(|s| !s.is_empty())
@@ -13723,9 +14014,9 @@ fn clean_type_name(raw: &str) -> String {
         return String::new();
     }
     let mut unwrapped_py = trimmed
-        .trim_start_matches("typing.")
-        .trim_start_matches("typing_extensions.")
-        .trim_start_matches("t.");
+        .trim_start_lit("typing.")
+        .trim_start_lit("typing_extensions.")
+        .trim_start_lit("t.");
     for py_wrap in [
         "Annotated[",
         "Optional[",
@@ -13742,18 +14033,18 @@ fn clean_type_name(raw: &str) -> String {
     }
     let s = unwrapped_py
         .trim_start_matches('&')
-        .trim_start_matches("mut ")
-        .trim_start_matches("readonly ")
-        .trim_start_matches("Option<")
-        .trim_start_matches("Result<")
-        .trim_start_matches("Arc<")
-        .trim_start_matches("Box<")
-        .trim_start_matches("Vec<")
-        .trim_start_matches("Promise<")
-        .trim_start_matches("Readonly<")
-        .trim_start_matches("Partial<")
-        .trim_start_matches("Required<")
-        .trim_start_matches("Array<")
+        .trim_start_lit("mut ")
+        .trim_start_lit("readonly ")
+        .trim_start_lit("Option<")
+        .trim_start_lit("Result<")
+        .trim_start_lit("Arc<")
+        .trim_start_lit("Box<")
+        .trim_start_lit("Vec<")
+        .trim_start_lit("Promise<")
+        .trim_start_lit("Readonly<")
+        .trim_start_lit("Partial<")
+        .trim_start_lit("Required<")
+        .trim_start_lit("Array<")
         .split('<')
         .next()
         .unwrap_or("")
@@ -13767,11 +14058,11 @@ fn clean_type_name(raw: &str) -> String {
         .next()
         .unwrap_or("")
         .trim()
-        .trim_end_matches("[]")
+        .trim_end_lit("[]")
         .trim_end_matches(|c| c == '>' || c == ']' || c == '?' || c == ';' || c == ',')
         .trim();
     let base = s
-        .rsplit("::")
+        .rsplit_cc()
         .next()
         .unwrap_or(s)
         .rsplit('.')

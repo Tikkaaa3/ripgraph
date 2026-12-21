@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use crate::model::{Language, SkippedSummary};
 use anyhow::Result;
 use ignore::WalkBuilder;
@@ -692,7 +693,7 @@ pub fn git_diff_changed_lines(
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
-                    .trim_end_matches("@@");
+                    .trim_end_lit("@@");
                 let (start_str, count_str) = range_token
                     .split_once(',')
                     .unwrap_or((range_token, "1"));

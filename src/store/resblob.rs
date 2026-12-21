@@ -92,7 +92,7 @@ fn opt_str_ref<'a>(strings: &[&'a str], id_plus1: usize) -> Result<Option<&'a st
 pub(crate) struct DecodedResolverFile {
     pub symbols: Vec<ResolverSymbol>,
     pub headings: Vec<(i64, i64, usize, String, String)>,
-    pub fn_returns: Vec<(i64, String, String, String)>,
+    pub fn_returns: Vec<super::FnReturn>,
     pub default_export: Option<String>,
     pub module_bindings: Vec<(String, String)>,
     pub member_bindings: Vec<(String, String, String)>,
@@ -134,6 +134,8 @@ pub(crate) fn encode_with_fingerprints(
             interface::php_return_type(&s.signature, &s.doc)
         } else if rty.is_none() && pf.language == Language::CSharp && s.kind == SymbolKind::Method {
             interface::csharp_return_type(&s.signature, &s.name)
+        } else if rty.is_none() && pf.language == Language::Java && s.kind == SymbolKind::Method {
+            interface::java_return_type(&s.signature, &s.name)
         } else if rty.is_none() && pf.language == Language::Kotlin && s.kind == SymbolKind::Variable && !s.qualified_name.contains("::") {
             interface::kotlin_val_type(&s.signature, &s.name)
         } else { rty };
@@ -464,7 +466,7 @@ pub(crate) fn decode(
         }
         if ret_plus1 != 0 {
             let rty = str_at(&strings, ret_plus1 - 1)?;
-            fn_returns.push((file_id, name.to_string(), qname.to_string(), rty.to_string()));
+            fn_returns.push(super::FnReturn::new(file_id, name, qname, rty));
         }
         symbols.push(ResolverSymbol {
             id: sym_id,
@@ -638,7 +640,7 @@ mod tests {
         assert_eq!(dec.symbols[0].id, 100);
         assert_eq!(dec.symbols[1].id, 101);
         assert!(dec.symbols[0].is_export_default());
-        assert_eq!(dec.fn_returns, vec![(7, "make".into(), "Foo::make".into(), "Bar".into())]);
+        assert_eq!(dec.fn_returns, vec![super::super::FnReturn::new(7, "make", "Foo::make", "Bar")]);
         assert_eq!(dec.default_export.as_deref(), Some("Foo"));
         assert_eq!(dec.module_bindings, vec![("svc".into(), "Foo".into())]);
         assert_eq!(

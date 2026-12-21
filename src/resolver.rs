@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use crate::model::{
     EdgeKind, FastCollectionExt as _, FastMap as HashMap, FastSet as HashSet, FileRecord, Language,
     SymbolKind,
@@ -764,7 +765,7 @@ fn collect_pkg_export_targets(val: &serde_json::Value, out: &mut Vec<String>) {
 /// path it is compiled from (`src/node/index`, extension resolved later). Workspace packages are
 /// indexed from source, where `dist/` does not exist.
 fn pkg_build_target_to_src(raw: &str) -> Option<String> {
-    let t = raw.trim().trim_start_matches("./");
+    let t = raw.trim().trim_start_lit("./");
     let rest = ["dist/", "build/", "lib/", "out/", "esm/", "cjs/"]
         .iter()
         .find_map(|p| t.strip_prefix(p))?;
@@ -1064,7 +1065,7 @@ fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> TsConfigPaths
         // Also check `main` / `module` when pointing to source files (non-dist)
         for field in ["source", "module", "main"] {
             if let Some(m) = val.get(field).and_then(|v| v.as_str()) {
-                let norm_m = m.trim().trim_start_matches("./");
+                let norm_m = m.trim().trim_start_lit("./");
                 if !norm_m.is_empty() && !norm_m.starts_with("dist/") && !norm_m.starts_with("build/") {
                     let t = join_ts_target_prefix(rel_base, norm_m);
                     if !t.is_empty() {
@@ -1195,6 +1196,89 @@ pub(crate) fn swift_target(path: &str) -> (&str, bool, &str) {
         }
     }
     (parent_dir(path), false, "")
+}
+
+/// The package part of a Java source path: the directories below the last source-root segment
+/// (`java`, `src`, `test`, `tests`, `main`), so `src/test/java/p/A.java` and
+/// `src/main/java/p/B.java` share `p`. Without such a segment, the parent directory.
+fn java_package_dir(rel_path: &str) -> &str {
+    let dir = parent_dir(rel_path);
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    for seg in dir.split('/') {
+        let next = pos + seg.len() + 1;
+        if matches!(seg, "java" | "src" | "test" | "tests" | "main") {
+            start = next.min(dir.len());
+        }
+        pos = next;
+    }
+    &dir[start..]
+}
+
+/// Among candidates that are copies of one file in two source trees (`guava/src/x/A.java`,
+/// `android/guava/src/x/A.java`), keep the copy that shares the most leading directories with
+/// the caller; keep all when the caller is equally close to each.
+fn prefer_caller_tree<T>(cands: &mut Vec<T>, caller_path: &str, paths: &[&str]) {
+    if cands.len() < 2 || paths.len() != cands.len() {
+        return;
+    }
+    // `a` ends with `/{b}`, tested without building the string (this runs for every pair).
+    let under = |a: &str, b: &str| {
+        a.len() > b.len() && a.ends_with(b) && a.as_bytes()[a.len() - b.len() - 1] == b'/'
+    };
+    let twin = |a: &str, b: &str| under(a, b) || under(b, a);
+    let has_twin = |i: usize| paths.iter().enumerate().any(|(j, p)| j != i && twin(paths[i], p));
+    if !(0..paths.len()).any(has_twin) {
+        return;
+    }
+    let depth: Vec<usize> = paths
+        .iter()
+        .map(|p| crate::graph::shared_dir_prefix_depth(caller_path, p))
+        .collect();
+    // Drop a candidate whose twin is strictly closer to the caller.
+    let keep: Vec<bool> = (0..paths.len())
+        .map(|i| {
+            !(0..paths.len()).any(|j| j != i && twin(paths[i], paths[j]) && depth[j] > depth[i])
+        })
+        .collect();
+    let mut k = keep.iter();
+    cands.retain(|_| *k.next().unwrap_or(&true));
+}
+
+/// The platform family of a Kotlin multiplatform source set named in `path` (`ktor-io/jvm/src`,
+/// `okio/src/nativeMain/kotlin`): 1 JVM, 2 JS/Wasm, 3 native; 0 for common, mixed or unknown sets.
+fn kotlin_platform_family(path: &str) -> u8 {
+    let segs: Vec<&str> = path.split('/').collect();
+    for (i, seg) in segs.iter().enumerate() {
+        // `<set>/src`, `<set>/test` (ktor layout) or `src/<set>Main` (Gradle default).
+        let set = if matches!(segs.get(i + 1), Some(&"src") | Some(&"test")) && i + 1 < segs.len() - 1 {
+            *seg
+        } else if i > 0 && segs[i - 1] == "src" {
+            seg.strip_suffix("Main").or_else(|| seg.strip_suffix("Test")).unwrap_or("")
+        } else {
+            continue;
+        };
+        let fam = match set {
+            "jvm" | "android" | "desktop" | "jvmAndAndroid" => 1,
+            "js" | "wasmJs" | "wasmWasi" | "wasm" | "web" | "jsAndWasmShared" => 2,
+            "posix" | "nix" | "linux" | "darwin" | "windows" | "mingw" | "native" | "ios" | "macos"
+            | "tvos" | "watchos" | "apple" | "linuxX64" | "linuxArm64" | "macosX64" | "macosArm64"
+            | "mingwX64" => 3,
+            _ => 0,
+        };
+        // A module directory before `src` (`okio/src/jvmMain`) names no set: keep looking.
+        if fam != 0 || set.starts_with("common") {
+            return fam;
+        }
+    }
+    0
+}
+
+/// A Kotlin file at `caller` can see a declaration at `decl`: their source sets are not of two
+/// different platform families.
+fn kotlin_platforms_compatible(caller: &str, decl: &str) -> bool {
+    let (a, b) = (kotlin_platform_family(caller), kotlin_platform_family(decl));
+    a == 0 || b == 0 || a == b
 }
 
 fn parent_dir(rel_path: &str) -> &str {
@@ -1686,7 +1770,7 @@ fn load_python_source_roots(repo_root: &Path, cfg_scan: &ConfigScan) -> Vec<Stri
         let clean = r
             .replace('\\', "/")
             .trim()
-            .trim_start_matches("./")
+            .trim_start_lit("./")
             .trim_matches('/')
             .to_string();
         if !clean.is_empty() && clean != "." && !roots.contains(&clean) {
@@ -1740,7 +1824,7 @@ fn load_python_source_roots(repo_root: &Path, cfg_scan: &ConfigScan) -> Vec<Stri
         let s = sub
             .replace('\\', "/")
             .trim()
-            .trim_start_matches("./")
+            .trim_start_lit("./")
             .trim_matches('/')
             .to_string();
         if prefix.is_empty() {
@@ -2094,7 +2178,7 @@ fn resolve_module_to_file(
         }
         Language::Rust => {
             // Examples: "crate::store::GraphStore", "crate::model", "super::parser", "self::sub", "mod_name"
-            let cleaned = raw.trim_start_matches("::");
+            let cleaned = raw.trim_start_lit("::");
             let segments: Vec<&str> = cleaned.split("::").filter(|s| !s.is_empty()).collect();
             if segments.is_empty() {
                 return None;
@@ -2429,7 +2513,7 @@ fn resolve_module_to_file(
             let inc = raw
                 .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'))
                 .replace('\\', "/");
-            let inc = inc.trim_start_matches("./");
+            let inc = inc.trim_start_lit("./");
             if inc.is_empty() {
                 return None;
             }
@@ -2534,7 +2618,7 @@ fn resolve_module_to_file(
             None
         }
         Language::Ruby => {
-            let norm = raw.trim().trim_start_matches("./").replace('\\', "/");
+            let norm = raw.trim().trim_start_lit("./").replace('\\', "/");
             if norm.is_empty() {
                 return None;
             }
@@ -2934,6 +3018,38 @@ pub(crate) fn mention_tokens<'a>(name: &'a str, doc: &'a str) -> impl Iterator<I
         .filter(|s| s.len() >= 6)
 }
 
+/// The Swift library type `ty` is `owner` or conforms to the standard library protocol `owner`
+/// (a fixed table of standard library facts; other library types match only themselves).
+fn swift_stdlib_conforms(ty: &str, owner: &str) -> bool {
+    if ty == owner {
+        return true;
+    }
+    const SEQ: &[&str] = &["Sequence", "Collection"];
+    const ARRAY: &[&str] = &[
+        "Sequence",
+        "Collection",
+        "BidirectionalCollection",
+        "RandomAccessCollection",
+        "MutableCollection",
+        "RangeReplaceableCollection",
+    ];
+    const STRING: &[&str] = &[
+        "Sequence",
+        "Collection",
+        "BidirectionalCollection",
+        "RangeReplaceableCollection",
+        "StringProtocol",
+    ];
+    let protocols: &[&str] = match ty {
+        "Array" | "ContiguousArray" | "ArraySlice" => ARRAY,
+        "String" | "Substring" => STRING,
+        "Set" => &["Sequence", "Collection", "SetAlgebra"],
+        "Dictionary" => SEQ,
+        _ => &[],
+    };
+    protocols.contains(&owner)
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Keeps the Swift candidates whose parameter labels fit the call's arguments (`call`, see
 /// `ParsedCall::labels`); candidates without a known signature stay. Among overloads of one
@@ -3225,7 +3341,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let r = |fid: i64| rank.get(&fid).copied().unwrap_or(u32::MAX);
             symbols.par_sort_by_cached_key(|s| (r(s.file_id), s.id));
             headings.par_sort_by_cached_key(|h| (r(h.0), h.1));
-            fn_returns.par_sort_by_cached_key(|x| r(x.0));
+            fn_returns.par_sort_by_cached_key(|x| r(x.file_id));
             raw_imports.sort_by_file_key(r);
             raw_field_types.par_sort_by_cached_key(|x| r(x.0));
             raw_supertypes.par_sort_by_cached_key(|x| r(x.0));
@@ -3492,13 +3608,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut csharp_ext_by_name: HashMap<&str, Vec<(i64, &str, &str)>> = HashMap::new();
     // Kotlin functions whose last parameter is a lambda with a receiver: name -> receiver types.
     let mut kotlin_lambda_recv: HashMap<&str, Vec<&str>> = HashMap::new();
+    // The same per declaring file, for the functions a call resolved to.
+    let mut kotlin_lambda_recv_by_file: HashMap<(i64, &str), Vec<&str>> = HashMap::new();
     for (fid, owner, fname, fty) in &raw_field_types {
         if owner == "@klr:" {
             let v = kotlin_lambda_recv.entry(fname.as_str()).or_default();
             if !v.contains(&fty.as_str()) {
                 v.push(fty.as_str());
             }
-            let _ = fid;
+            let v = kotlin_lambda_recv_by_file.entry((*fid, fname.as_str())).or_default();
+            if !v.contains(&fty.as_str()) {
+                v.push(fty.as_str());
+            }
             continue;
         }
         if let Some(target_ty) = owner.strip_prefix("@ext:") {
@@ -3821,7 +3942,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
                 if src_file.language == Language::Rust {
                     if let Some(orig) = iname.strip_prefix("__reexport__:") {
-                        let joined = format!("{}::{}", raw_module.trim_end_matches("::"), orig);
+                        let joined = format!("{}::{}", raw_module.trim_end_lit("::"), orig);
                         if let Some(mod_fid) =
                             resolve_rust_exact_submodule(src_file, &joined, &path_to_id, &rust_crates)
                         {
@@ -4144,7 +4265,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     .unwrap_or(false)
                         })
                         .and_then(|iname| {
-                            let joined = format!("{}::{}", raw_module.trim_end_matches("::"), iname);
+                            let joined = format!("{}::{}", raw_module.trim_end_lit("::"), iname);
                             resolve_rust_exact_submodule(src_file, &joined, &path_to_id, &rust_crates)
                                 .or_else(|| {
                                     let parent_fid = resolve_mod_cached(mod_resolve_cache, src_file, raw_module)?;
@@ -4198,7 +4319,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }) else {
                     if src_file.language == Language::Rust && !is_reexport {
                         let first_seg = raw_module
-                            .trim_start_matches("::")
+                            .trim_start_lit("::")
                             .split("::")
                             .next()
                             .unwrap_or("");
@@ -4208,7 +4329,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             let local_sym = alias
                                 .map(str::to_string)
                                 .or_else(|| imported_name.map(str::to_string))
-                                .or_else(|| raw_module.rsplit("::").next().map(|s| s.to_string()));
+                                .or_else(|| raw_module.rsplit_cc().next().map(|s| s.to_string()));
                             if let Some(k) = local_sym {
                                 if k != "*" && !k.is_empty() {
                                     f_rust_ext.insert(k);
@@ -4353,7 +4474,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 } else {
                     imported_name.as_deref().or_else(|| {
                         if src_file.language == Language::Rust {
-                            let tail = raw_module.rsplit("::").next()?;
+                            let tail = raw_module.rsplit_cc().next()?;
                             if syms_by_file_name.contains_key(&(dst_file_id, tail)) {
                                 return Some(tail);
                             }
@@ -4636,6 +4757,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             Some(p) if name != "*" => p,
             _ => module,
         };
+        // `import okio.Path.Companion.toPath`: a member of a class (or its companion) of package
+        // `okio`, named like any top-level function of that package.
+        let mut pkg_path = pkg_path;
+        while name != "*" && !package_ids.contains_key(pkg_path) {
+            match pkg_path.rsplit_once('.') {
+                Some((head, last)) if last.starts_with(|c: char| c.is_ascii_uppercase()) => pkg_path = head,
+                _ => break,
+            }
+        }
         let Some(&pkg) = package_ids.get(pkg_path) else {
             continue;
         };
@@ -4724,7 +4854,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
             if s.kind == SymbolKind::Field
                 && swift_targets.contains_key(&s.file_id)
-                && s.qualified_name().rsplit_once("::").is_some_and(|(owner, _)| {
+                && s.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| {
                     sym_by_file_qname
                         .get(&(s.file_id, owner))
                         .is_some_and(|o| o.kind == SymbolKind::Enum)
@@ -4886,7 +5016,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if let Some((owner_qname, _)) = s
             .qualified_name()
-            .rsplit_once("::")
+            .rsplit_once_cc()
             .or_else(|| s.qualified_name().rsplit_once('.'))
         {
             if let Some(cls) = sym_by_file_qname.get(&(s.file_id, owner_qname)) {
@@ -4937,7 +5067,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let src_sym_id = src_sym.map(|s| s.id);
             let src_line = src_sym.map(|s| s.start_line);
             let short_sup = supertype_name
-                .rsplit("::")
+                .rsplit_cc()
                 .next()
                 .unwrap_or(supertype_name)
                 .rsplit('.')
@@ -4969,7 +5099,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             } else {
-                if let Some((enclosing_prefix, _)) = sym_qname.rsplit_once("::") {
+                if let Some((enclosing_prefix, _)) = sym_qname.rsplit_once_cc() {
                     let fn_base_qname = format!("{}::{}", enclosing_prefix, short_sup);
                     if let Some(dst) = sym_by_file_qname.get(&(*file_id, fn_base_qname.as_str())) {
                         if Some(dst.id) != src_sym_id && is_class_like(dst) {
@@ -5049,10 +5179,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 && src_file_opt.is_some_and(|f| f.language == Language::Ruby)
             {
                 if let Some(cands) = syms_by_name.get(short_sup) {
-                    let sup = supertype_name.trim_start_matches("::");
+                    let sup = supertype_name.trim_start_lit("::");
                     let mut scope: &str = sym_qname.as_str();
                     loop {
-                        let parent = scope.rsplit_once("::").map(|(p, _)| p);
+                        let parent = scope.rsplit_once_cc().map(|(p, _)| p);
                         let want = match parent {
                             Some(p) => format!("{p}::{sup}"),
                             None => sup.to_string(),
@@ -5077,6 +5207,27 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             Some(p) => scope = p,
                             None => break,
                         }
+                    }
+                }
+            }
+            // PHP resolves an unqualified class name in the current namespace first (`class
+            // MySqlConnection extends Connection` in `Illuminate\Database`), before any global one.
+            if scoped_chosen.is_empty()
+                && supertype_name == short_sup
+                && src_file_opt.is_some_and(|f| f.language == Language::Php)
+            {
+                if let (Some(ns), Some(cands)) = (php_ns_by_file.get(file_id), syms_by_name.get(short_sup)) {
+                    let hits: Vec<&ResolverSymbol> = cands
+                        .iter()
+                        .copied()
+                        .filter(|c| {
+                            Some(c.id) != src_sym_id
+                                && is_class_like(c)
+                                && php_ns_by_file.get(&c.file_id) == Some(ns)
+                        })
+                        .collect();
+                    if hits.len() == 1 {
+                        scoped_chosen = hits;
                     }
                 }
             }
@@ -5209,7 +5360,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Build inheritance lookup for legacy fallback traversal. The lookups below borrow from
     // `raw_supertypes` and `fn_returns`, which stay alive, instead of copying ~10 strings per class.
     fn short_type_name(q: &str) -> &str {
-        q.rsplit("::").next().unwrap_or(q).rsplit('.').next().unwrap_or(q)
+        q.rsplit_cc().next().unwrap_or(q).rsplit('.').next().unwrap_or(q)
     }
     let mut supertypes_by_class: HashMap<&str, Vec<&str>> = HashMap::new();
     for (_fid, sym_qname, supertype_name) in &raw_supertypes {
@@ -5249,14 +5400,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut fn_return_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
     // Return types of free functions only (no owner): `redirect()->route()` in PHP.
     let mut free_fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
-    for (file_id, name, qname, rty) in &fn_returns {
-        let mut rty = rty.as_str();
+    for fr in &fn_returns {
+        let (file_id, name, qname) = (&fr.file_id, fr.name(), fr.qualified_name());
+        let mut rty = fr.return_type();
         if rty == "Self" {
             if let Some((owner, _)) = qname
-                .rsplit_once("::")
+                .rsplit_once_cc()
                 .or_else(|| qname.rsplit_once('.'))
             {
-                let clean_owner = owner.rsplit("::").next().unwrap_or(owner);
+                let clean_owner = owner.rsplit_cc().next().unwrap_or(owner);
                 if clean_owner
                     .chars()
                     .next()
@@ -5272,12 +5424,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
         if let Some((owner, _)) = qname
-            .rsplit_once("::")
+            .rsplit_once_cc()
             .or_else(|| qname.rsplit_once('.'))
         {
-            let owner_short = owner.rsplit("::").next().unwrap_or(owner);
+            let owner_short = owner.rsplit_cc().next().unwrap_or(owner);
             if !owner_short.is_empty() {
-                let key = (owner_short, name.as_str());
+                let key = (owner_short, name);
                 match fn_return_type_by_owner.get(&key) {
                     Some(prev) if *prev != rty => {
                         fn_return_owner_conflicts.insert(key);
@@ -5289,12 +5441,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
         }
-        let entry = fn_return_types_by_name.entry(name.as_str()).or_default();
+        let entry = fn_return_types_by_name.entry(name).or_default();
         if !entry.iter().any(|(fid, t)| *fid == *file_id && *t == rty) {
             entry.push((*file_id, rty));
         }
         if !qname.contains("::") && !qname.contains('.') {
-            let entry = free_fn_return_types_by_name.entry(name.as_str()).or_default();
+            let entry = free_fn_return_types_by_name.entry(name).or_default();
             if !entry.iter().any(|(fid, t)| *fid == *file_id && *t == rty) {
                 entry.push((*file_id, rty));
             }
@@ -5328,10 +5480,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             py_setter_names.insert(s.name());
             if let Some((owner, _)) = s
                 .qualified_name()
-                .rsplit_once("::")
+                .rsplit_once_cc()
                 .or_else(|| s.qualified_name().rsplit_once('.'))
             {
-                let owner_short = owner.rsplit("::").next().unwrap_or(owner);
+                let owner_short = owner.rsplit_cc().next().unwrap_or(owner);
                 if !owner_short.is_empty() {
                     py_setter_owners.insert((owner_short, s.name()));
                 }
@@ -5436,6 +5588,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 file_id: *file_id,
                 file_imports,
                 names_are_guesses: src_file.language == Language::Php,
+                anc_cache: std::cell::RefCell::new(HashMap::new()),
             };
             // A Kotlin top-level function of file `id` named `name` is in scope here: same file or
             // package, or its package imported with `.*` or the name imported.
@@ -5478,8 +5631,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 &common_ignored
             };
 
+            // Kotlin: the declaring files of what each callee name last resolved to in this file,
+            // for the receiver types of its trailing lambdas (`apiKey("k") { validate { } }`).
+            let mut kt_last_resolved: HashMap<&str, Vec<i64>> = HashMap::new();
             for (caller_qname_s, receiver_s, callee_name_s, line_val, arg_count, call_labels) in calls {
                 let caller_qname = &StrRef(caller_qname_s);
+                // Set again below when this call resolves; a call that does not resolve (or leaves
+                // by an early path) must not keep an earlier same-named call's targets.
+                if src_file.language == Language::Kotlin {
+                    kt_last_resolved.remove(callee_name_s);
+                }
                 // PHP marks `$this->x()` receivers as `x()`: a call result, typed only by `x`'s
                 // return type. Strip the marker so every other rule sees the plain name.
                 // Other languages keep their receivers as parsed (`base()` in Rust).
@@ -5500,6 +5661,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .filter(|_| src_file.language == Language::Kotlin)
                     .and_then(|r| r.strip_prefix("@kl:"));
                 let receiver_s = if kt_lambdas.is_some() { None } else { receiver_s };
+                // Java `@anon:T`: a bare call inside `new T() { .. }`, resolved on `T` and its
+                // ancestors first, then as any bare call.
+                let java_anon = receiver_s
+                    .filter(|_| src_file.language == Language::Java)
+                    .and_then(|r| r.strip_prefix("@anon:"));
+                let receiver_s = if java_anon.is_some() { None } else { receiver_s };
                 let rb_self_only =
                     src_file.language == Language::Ruby && receiver_s == Some("@rbself");
                 let receiver_s = if rb_self_only { None } else { receiver_s };
@@ -5564,7 +5731,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         Some(s) if s.start_line <= *line && *line <= s.end_line => Some(s),
                         other => {
                             let short = caller_qname
-                                .rsplit("::")
+                                .rsplit_cc()
                                 .next()
                                 .unwrap_or(caller_qname.as_str());
                             syms_by_file_name
@@ -5597,7 +5764,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if !sym.is_nested_local() {
                             break;
                         }
-                        if let Some((parent, _)) = cur.rsplit_once("::") {
+                        if let Some((parent, _)) = cur.rsplit_once_cc() {
                             cur = parent;
                         } else {
                             break;
@@ -5612,7 +5779,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     if let Some(scopes) = file_fn_scopes {
                         let mut cur: &str = caller_qname.as_str();
-                        while let Some((parent, _)) = cur.rsplit_once("::") {
+                        while let Some((parent, _)) = cur.rsplit_once_cc() {
                             if let Some(&v) = scopes.get(parent).and_then(|m| m.get(var)) {
                                 return Some(v);
                             }
@@ -5639,7 +5806,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     if let Some(scopes) = file_fn_scopes {
                         let mut cur: &str = caller_qname.as_str();
-                        while let Some((parent, _)) = cur.rsplit_once("::") {
+                        while let Some((parent, _)) = cur.rsplit_once_cc() {
                             if let Some(&v) = scopes
                                 .get(parent)
                                 .and_then(|m| m.get(var))
@@ -5662,7 +5829,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     if let Some(scopes) = file_fn_scopes {
                         let mut cur: &str = caller_qname.as_str();
-                        while let Some((parent, _)) = cur.rsplit_once("::") {
+                        while let Some((parent, _)) = cur.rsplit_once_cc() {
                             if scopes.get(parent).map(|m| m.contains_key(var)).unwrap_or(false) {
                                 return true;
                             }
@@ -5718,11 +5885,45 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // resolve to constructor (`Type::Type` / `Type::__construct` / `Type::initialize` / `Type::constructor`)
         // filtered by arity where available, AND link to the Class/Struct (or JS constructor Function).
         if receiver.as_deref() == Some("@new") {
+            // Kotlin: `Deflater(nowrap = true)` inside a class that declares `fun Deflater(..)`
+            // calls that member, which shadows the class's constructor.
+            if src_file.language == Language::Kotlin && !owner_caller.is_empty() {
+                let member: Vec<&ResolverSymbol> = syms_by_file_name
+                    .get(&(*file_id, callee_name.as_str()))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|s| {
+                        s.kind == SymbolKind::Method
+                            && Some(s.id) != src_sym_id
+                            // A secondary constructor (`Segment::Segment`) is not such a member.
+                            && s.qualified_name().rsplit_once_cc().is_some_and(|(o, _)| {
+                                o.rsplit_cc().next() != Some(callee_name.as_str())
+                                    && (owner_caller == o
+                                        || owner_caller.strip_prefix(o).is_some_and(|r| r.starts_with("::")))
+                            })
+                            && arg_count.map_or(true, |k| s.matches_arity(k))
+                    })
+                    .collect();
+                if member.len() == 1 {
+                    edges.push(ResolvedEdge {
+                        src_file_id: *file_id,
+                        dst_file_id: member[0].file_id,
+                        src_symbol_id: src_sym_id,
+                        dst_symbol_id: Some(member[0].id),
+                        kind: EdgeKind::Calls,
+                        weight: 0.9,
+                        line: Some(*line),
+                        detail: Cow::Borrowed("self_method"),
+                    });
+                    continue;
+                }
+            }
             // A Swift nested type (`Outer.Version`) is named bare only inside `Outer` or an
             // extension of it; elsewhere a bare `Version(...)` is another type.
             let swift_nested_visible = |s: &ResolverSymbol| {
                 src_file.language != Language::Swift
-                    || s.qualified_name().rsplit_once("::").is_none_or(|(outer, _)| {
+                    || s.qualified_name().rsplit_once_cc().is_none_or(|(outer, _)| {
                         owner_caller == outer
                             || owner_caller
                                 .strip_prefix(outer)
@@ -5876,6 +6077,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            // Kotlin multiplatform: a class in a source set of another platform family is not
+            // visible (a `nix` file never sees a `jvm` class of its package).
+            if src_file.language == Language::Kotlin && !class_hits.is_empty() {
+                class_hits.retain(|(s, _, _)| {
+                    file_by_id
+                        .get(&s.file_id)
+                        .is_none_or(|f| kotlin_platforms_compatible(&src_file.path, &f.path))
+                });
+            }
             if class_hits.is_empty() && src_file.language == Language::Java {
                 let sd = parent_dir(&src_file.path);
                 if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
@@ -5922,6 +6132,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                         })))
                                 && file_by_id.get(&s.file_id).is_some_and(|df| {
                                     languages_compatible(src_file.language, df.language)
+                                        && (src_file.language != Language::Kotlin
+                                            || kotlin_platforms_compatible(&src_file.path, &df.path))
                                 })
                         })
                         .collect();
@@ -5948,7 +6160,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if src_file.language == Language::Swift && class_hits.len() > 1 {
                 let depth = |d: &ResolverSymbol| {
                     d.qualified_name()
-                        .rsplit_once("::")
+                        .rsplit_once_cc()
                         .filter(|(outer, _)| {
                             owner_caller == *outer
                                 || owner_caller
@@ -5982,7 +6194,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     && swift_targets.contains_key(&s.file_id)
                                     && (swift_targets.get(&s.file_id) == swift_targets.get(&cls.file_id)
                                         || extension_visible(s.file_id))
-                                    && s.qualified_name().rsplit_once("::")
+                                    && s.qualified_name().rsplit_once_cc()
                                         .is_some_and(|(owner, _)| owner == cls.qualified_name())
                             }).collect();
                             match call_labels {
@@ -6009,10 +6221,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         for s in list {
                             if s.kind == SymbolKind::Method
                                 && s.qualified_name()
-                                    .rsplit_once("::")
+                                    .rsplit_once_cc()
                                     .is_some_and(|(o, _)| {
                                         o == cls.qualified_name()
-                                            || o.rsplit("::").next() == Some(cls.name())
+                                            || o.rsplit_cc().next() == Some(cls.name())
                                     })
                                 && arg_count.map_or(true, |k| s.matches_arity(k))
                             {
@@ -6074,7 +6286,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // resolve to base class constructor matching arity.
         if receiver.as_deref() == Some("@super_ctor") {
             if let Some((owner, _)) = owner_caller
-                .rsplit_once("::")
+                .rsplit_once_cc()
                 .or_else(|| owner_caller.rsplit_once('.'))
             {
                 if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
@@ -6153,7 +6365,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     hits.retain(|(s, _, _)| swift_targets.get(&s.file_id) == swift_targets.get(file_id));
                 }
                 fn owner(s: &ResolverSymbol) -> Option<&str> {
-                    s.qualified_name().rsplit_once("::").map(|(o, _)| o)
+                    s.qualified_name().rsplit_once_cc().map(|(o, _)| o)
                 }
                 let one_type = hits.first().and_then(|(s, _, _)| {
                     let o = owner(s)?;
@@ -6208,8 +6420,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if let Some(ty) = hint {
                 let owned_by = |s: &ResolverSymbol| {
                     s.qualified_name()
-                        .rsplit_once("::")
-                        .is_some_and(|(owner, _)| owner.rsplit("::").next() == Some(ty))
+                        .rsplit_once_cc()
+                        .is_some_and(|(owner, _)| owner.rsplit_cc().next() == Some(ty))
                 };
                 if hits.iter().any(|(s, _, _)| owned_by(s)) {
                     hits.retain(|(s, _, _)| owned_by(s));
@@ -6395,9 +6607,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
             let prop_recv = prop_recv_raw
                 .trim()
-                .trim_start_matches("self.")
-                .trim_start_matches("cls.")
-                .trim_start_matches("this.");
+                .trim_start_lit("self.")
+                .trim_start_lit("cls.")
+                .trim_start_lit("this.");
             let prop_tail = prop_recv.rsplit('.').next().unwrap_or(prop_recv);
             let mut prop_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
             let mut prop_known_external = false;
@@ -6469,7 +6681,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .next()
                         .unwrap_or(&type_name)
                         .trim()
-                        .rsplit("::")
+                        .rsplit_cc()
                         .next()
                         .unwrap_or(&type_name)
                         .to_string();
@@ -6631,9 +6843,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
             let set_recv = set_recv_raw
                 .trim()
-                .trim_start_matches("self.")
-                .trim_start_matches("cls.")
-                .trim_start_matches("this.");
+                .trim_start_lit("self.")
+                .trim_start_lit("cls.")
+                .trim_start_lit("this.");
             let set_tail = set_recv.rsplit('.').next().unwrap_or(set_recv);
             let mut set_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
             let caller_owner = owner_caller
@@ -6694,7 +6906,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .next()
                         .unwrap_or(&type_name)
                         .trim()
-                        .rsplit("::")
+                        .rsplit_cc()
                         .next()
                         .unwrap_or(&type_name)
                         .to_string();
@@ -6787,7 +6999,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
                 if let Some(scopes) = file_fn_scopes {
                     let mut cur: &str = caller_qname.as_str();
-                    while let Some((parent, _)) = cur.rsplit_once("::") {
+                    while let Some((parent, _)) = cur.rsplit_once_cc() {
                         if let Some(&v) = scopes.get(parent).and_then(|m| m.get(var)) {
                             return Some(v);
                         }
@@ -6799,11 +7011,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if let Some(val_recv_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@val:")) {
                 let val_recv = val_recv_raw
                     .trim()
-                    .trim_start_matches("this.")
-                    .trim_start_matches("self.");
+                    .trim_start_lit("this.")
+                    .trim_start_lit("self.");
                 let val_tail = val_recv.rsplit('.').next().unwrap_or(val_recv);
                 let caller_owner = owner_caller
-                    .rsplit_once("::")
+                    .rsplit_once_cc()
                     .or_else(|| owner_caller.rsplit_once('.'))
                     .map(|(o, _)| o.to_string());
                 if matches!(val_recv_raw, "this" | "self" | "cls") {
@@ -6993,12 +7205,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                                 | SymbolKind::Class
                                                 | SymbolKind::Constant
                                         ) && Some(dst.id) != src_sym_id
-                                            && dst.qualified_name().rsplit_once("::").is_some_and(
+                                            && dst.qualified_name().rsplit_once_cc().is_some_and(
                                                 |(owner, _)| {
                                                     // A `describe:` block is a test scope, not a function
                                                     // that could destructure its own closure.
                                                     owner
-                                                        .rsplit("::")
+                                                        .rsplit_cc()
                                                         .next()
                                                         .is_some_and(|seg| seg.starts_with("describe:"))
                                                         || (caller_qname.as_str() != owner
@@ -7260,21 +7472,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         } else if let Some(recv_raw) = receiver {
             let recv = recv_raw
                 .trim()
-                .trim_start_matches("this.")
-                .trim_start_matches("self.")
-                .trim_end_matches("::");
+                .trim_start_lit("this.")
+                .trim_start_lit("self.")
+                .trim_end_lit("::");
             let recv_tail = recv
                 .rsplit('.')
                 .next()
                 .unwrap_or(recv)
-                .rsplit("::")
+                .rsplit_cc()
                 .next()
                 .unwrap_or(recv);
 
             // Attribute writers are declarations in the outline, but callable on assignment.
             if src_file.language == Language::Ruby && callee_name.ends_with('=') {
                 let owner = if recv_tail == "self" {
-                    owner_caller.rsplit("::").nth(1).unwrap_or("")
+                    owner_caller.rsplit_cc().nth(1).unwrap_or("")
                 } else {
                     recv_tail
                 };
@@ -7302,12 +7514,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             {
                 is_self_recv_call = true;
                 let enclosing_owner = owner_caller
-                    .rsplit_once("::")
+                    .rsplit_once_cc()
                     .or_else(|| owner_caller.rsplit_once('.'))
                     .map(|(o, _)| o);
                 if let Some(owner) = enclosing_owner {
                     let owner_short = owner
-                        .rsplit("::")
+                        .rsplit_cc()
                         .next()
                         .unwrap_or(owner)
                         .rsplit('.')
@@ -7441,7 +7653,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             } else if is_super_recv {
                 if let Some((owner, _)) = owner_caller
-                    .rsplit_once("::")
+                    .rsplit_once_cc()
                     .or_else(|| owner_caller.rsplit_once('.'))
                 {
                     if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
@@ -7518,8 +7730,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if resolved.is_empty() && !is_super_recv && src_file.language == Language::Rust {
                 let clean_mod_recv = recv_raw
                     .trim()
-                    .trim_start_matches("::")
-                    .trim_end_matches("::");
+                    .trim_start_lit("::")
+                    .trim_end_lit("::");
                 let first_seg = clean_mod_recv.split("::").next().unwrap_or("");
                 let is_rust_stdlib_root = matches!(first_seg, "std" | "core" | "alloc");
                 let is_rust_stdlib_mod = matches!(
@@ -7983,7 +8195,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // `request.payload -> RecordPayload`), OR looks like an UpperCamelCase Type name
             if resolved.is_empty() {
                 let caller_owner = owner_caller
-                    .rsplit_once("::")
+                    .rsplit_once_cc()
                     .or_else(|| owner_caller.rsplit_once('.'))
                     .map(|(o, _)| o.to_string());
 
@@ -8039,6 +8251,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     other => other.map(|s| (s.to_string(), TySource::Hierarchy)),
                 };
 
+                // Java: the class a chain's last call returns when it is nested in that call's
+                // owner (`Tailer.builder()` returns `Tailer::Builder`, not another `Builder`).
+                let mut chain_cls: Option<&ResolverSymbol> = None;
                 let java_csharp_chain_type: Option<(String, TySource)> = if matches!(
                     src_file.language,
                     Language::Java
@@ -8071,14 +8286,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         let Some((ref ct, src)) = cur_ty else {
                             break;
                         };
-                        let ct_short = ct.rsplit("::").next().unwrap_or(ct);
+                        let ct_short = ct.rsplit_cc().next().unwrap_or(ct);
                         // A C# call segment (`Handle()`, or the last one of a call receiver, whose
                         // marker is stripped): the method's return type, or an extension
                         // method's on this type.
                         let call_seg = seg
                             .strip_suffix("()")
                             .or_else(|| (recv_is_call && segs.peek().is_none()).then_some(seg))
-                            .filter(|_| src_file.language == Language::CSharp);
+                            .filter(|_| matches!(src_file.language, Language::CSharp | Language::Java));
                         if let Some(m) = call_seg {
                             let own = (!fn_return_owner_conflicts.contains(&(ct_short, m)))
                                 .then(|| fn_return_type_by_owner.get(&(ct_short, m)))
@@ -8086,18 +8301,51 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             let ext = || {
                                 let hits = csharp_ext_methods.get(&(ct_short, m))?;
                                 let mut tys = hits.iter().filter_map(|(_, owner)| {
-                                    let owner_short = owner.rsplit("::").next().unwrap_or(owner);
+                                    let owner_short = owner.rsplit_cc().next().unwrap_or(owner);
                                     fn_return_type_by_owner.get(&(owner_short, m))
                                 });
                                 let first = tys.next()?;
                                 tys.all(|t| t == first).then_some(first)
                             };
+                            let owner_short = ct_short.to_string();
                             cur_ty = own.or_else(ext).map(|s| ((*s).to_string(), src));
+                            // A fluent step (`Builder setX(..)` on `Tailer::Builder`) keeps its class.
+                            let prev_cls = chain_cls.take();
+                            if let (Some(c), Some((t, _))) = (prev_cls, &cur_ty) {
+                                if c.name() == t.as_str() && owner_short == t.as_str() {
+                                    chain_cls = Some(c);
+                                }
+                            }
+                            if src_file.language == Language::Java && chain_cls.is_none() {
+                                if let Some((t, _)) = &cur_ty {
+                                    let nested = format!("{owner_short}::{t}");
+                                    let mut hits: Vec<&ResolverSymbol> = syms_by_name
+                                        .get(t.as_str())
+                                        .into_iter()
+                                        .flatten()
+                                        .copied()
+                                        .filter(|c| {
+                                            is_class_like(c)
+                                                && (c.qualified_name() == nested
+                                                    || c.qualified_name().ends_with(&format!("::{nested}")))
+                                        })
+                                        .collect();
+                                    let paths: Vec<&str> = hits
+                                        .iter()
+                                        .map(|s| file_by_id.get(&s.file_id).map_or("", |f| f.path.as_str()))
+                                        .collect();
+                                    prefer_caller_tree(&mut hits, &src_file.path, &paths);
+                                    if let [c] = hits.as_slice() {
+                                        chain_cls = Some(*c);
+                                    }
+                                }
+                            }
                             continue;
                         }
                         cur_ty = field_type_by_owner
                             .get(&(ct_short, seg))
                             .map(|s| ((*s).to_string(), src));
+                        chain_cls = None;
                     }
                     cur_ty
                 } else {
@@ -8148,7 +8396,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         // the call as if the receiver were untyped. Not in Go, which binds
                         // `t *testing.T` as `T`.
                         .filter(|(t, _)| {
-                            let short = t.rsplit("::").next().unwrap_or(t);
+                            let short = t.rsplit_cc().next().unwrap_or(t);
                             !(matches!(
                                 src_file.language,
                                 Language::Java
@@ -8210,9 +8458,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .next()
                         .unwrap_or(&type_name)
                         .trim_start_matches('&')
-                        .trim_start_matches("mut ")
+                        .trim_start_lit("mut ")
                         .trim()
-                        .rsplit("::")
+                        .rsplit_cc()
                         .next()
                         .unwrap_or(&type_name)
                         .to_string();
@@ -8234,7 +8482,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     // global short-name lookup: enclosing fn -> same file -> explicit import -> star import.
                     // Prevents `class Model(Base)` in `use_lazy.py` from colliding with `tc/base.py:Model`
                     // or `tests/test_aliases.py:test_x::Model(BaseModel)` from colliding with `Model(RootModel)`!
-                    let mut lex_cls: Option<&ResolverSymbol> = None;
+                    let mut lex_cls: Option<&ResolverSymbol> = chain_cls.filter(|c| {
+                        closure_ty.is_none() && c.name() == clean_type.as_str()
+                    });
                     if php_qualified {
                         let suffix = format!("{}.php", type_name.replace('\\', "/"));
                         let mut classes = syms_by_name.get(clean_type.as_str()).into_iter()
@@ -8324,7 +8574,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 .iter()
                                 .copied()
                                 .filter(|s| {
+                                    // A nested class of another file is not in scope by its
+                                    // simple name.
                                     is_class_like(s)
+                                        && s.qualified_name() == s.name()
                                         && file_by_id.get(&s.file_id).is_some_and(|f| {
                                             f.language == Language::Java
                                                 && parent_dir(&f.path) == sd
@@ -8517,32 +8770,36 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                             .unwrap_or(false)
                                 })
                                 .collect();
-                            let java_same_pkg_unique: Option<&ResolverSymbol> =
+                            // Java siblings of the caller's package (no import needed). The package
+                            // is read from the source layout, so `src/test/java/p` and
+                            // `src/main/java/p` are one package.
+                            let mut java_same_pkg: Vec<&ResolverSymbol> =
                                 if scoped.is_empty() && src_file.language == Language::Java {
-                                    let sd = parent_dir(&src_file.path);
-                                    let mut sibs = list.iter().copied().filter(|s| {
-                                        arg_count.map_or(true, |k| s.matches_arity(k))
-                                            && file_by_id
-                                                .get(&s.file_id)
-                                                .map(|f| {
+                                    let sp = java_package_dir(&src_file.path);
+                                    list.iter()
+                                        .copied()
+                                        .filter(|s| {
+                                            arg_count.map_or(true, |k| s.matches_arity(k))
+                                                && file_by_id.get(&s.file_id).is_some_and(|f| {
                                                     f.language == Language::Java
-                                                        && parent_dir(&f.path) == sd
+                                                        && java_package_dir(&f.path) == sp
                                                 })
-                                                .unwrap_or(false)
-                                    });
-                                    match (sibs.next(), sibs.next()) {
-                                        (Some(only), None) => Some(only),
-                                        _ => None,
-                                    }
+                                        })
+                                        .collect()
                                 } else {
-                                    None
+                                    Vec::new()
                                 };
+                            let pkg_paths: Vec<&str> = java_same_pkg
+                                .iter()
+                                .map(|s| file_by_id.get(&s.file_id).map_or("", |f| f.path.as_str()))
+                                .collect();
+                            prefer_caller_tree(&mut java_same_pkg, &src_file.path, &pkg_paths);
                             if !scoped.is_empty() {
                                 for dst in scoped {
                                     resolved.push((*dst, 0.96, "typed_recv_scoped"));
                                 }
-                            } else if let Some(dst) = java_same_pkg_unique {
-                                resolved.push((dst, 0.96, "typed_recv_scoped"));
+                            } else if java_same_pkg.len() == 1 {
+                                resolved.push((java_same_pkg[0], 0.96, "typed_recv_scoped"));
                             } else {
                                 // Prefer exported (`pub`) production definitions over crate-internal helpers
                                 // when multiple same-name types exist across modules (e.g. `runtime::Handle::current`
@@ -8569,6 +8826,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                                 .unwrap_or(false)
                                     })
                                     .collect();
+                                // Java: only the overloads that fit the arity, and of two copies of
+                                // one source tree the one under the caller's root.
+                                let java = src_file.language == Language::Java;
+                                let narrow = |v: &mut Vec<&&ResolverSymbol>| {
+                                    if !java {
+                                        return;
+                                    }
+                                    if v.iter().any(|s| arg_count.map_or(true, |k| s.matches_arity(k))) {
+                                        v.retain(|s| arg_count.map_or(true, |k| s.matches_arity(k)));
+                                    }
+                                    let paths: Vec<&str> = v
+                                        .iter()
+                                        .map(|s| file_by_id.get(&s.file_id).map_or("", |f| f.path.as_str()))
+                                        .collect();
+                                    prefer_caller_tree(v, &src_file.path, &paths);
+                                };
+                                let mut prod_list = prod_list;
+                                narrow(&mut prod_list);
                                 let exported_prod: Vec<&&ResolverSymbol> = prod_list
                                     .iter()
                                     .copied()
@@ -8582,12 +8857,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     } else {
                                         &[]
                                     };
+                                let mut all_list: Vec<&&ResolverSymbol> = list.iter().collect();
+                                narrow(&mut all_list);
                                 if !chosen.is_empty() && chosen.len() <= 3 {
                                     for dst in chosen {
                                         resolved.push((**dst, 0.88, "typed_recv_global"));
                                     }
-                                } else if list.len() <= 3 && src_file.language != Language::Rust {
-                                    for dst in list {
+                                } else if all_list.len() <= 3 && src_file.language != Language::Rust {
+                                    for dst in all_list {
                                         resolved.push((*dst, 0.88, "typed_recv_global"));
                                     }
                                 }
@@ -8657,10 +8934,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     {
                                         for dst in list {
                                             let owner_ok = ext_owner.is_empty()
-                                                || dst.qualified_name().rsplit_once("::").is_some_and(
+                                                || dst.qualified_name().rsplit_once_cc().is_some_and(
                                                     |(o, _)| {
                                                         o == ext_owner
-                                                            || o.rsplit("::").next()
+                                                            || o.rsplit_cc().next()
                                                                 == Some(ext_owner)
                                                     },
                                                 );
@@ -8679,6 +8956,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             }
                             if !resolved.is_empty() {
                                 break;
+                            }
+                        }
+                    }
+                    // Kotlin: an extension function is in scope only in its package or through an
+                    // import. One reached through the receiver's type from elsewhere is another
+                    // package's same-named extension (`HttpMessage.contentLength()` in a file that
+                    // imports only `ApplicationRequest.contentLength()`).
+                    // A guessed receiver type that only reached such extensions was a wrong guess.
+                    if src_file.language == Language::Kotlin && !resolved.is_empty() {
+                        resolved.retain(|(d, _, _)| {
+                            !d.is_kt_ext()
+                                || extension_visible(d.file_id)
+                                || kotlin_fn_visible(d.file_id, callee_name.as_str())
+                        });
+                        if resolved.is_empty() {
+                            has_known_external_type = false;
+                            if ty_src == TySource::Guess {
+                                dispatch_type = None;
                             }
                         }
                     }
@@ -8729,6 +9024,54 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if resolved.is_empty() && !java_overloads.is_empty() {
                 for dst in java_overloads.drain(..) {
                     resolved.push((dst, 0.80, "overload_ambiguous"));
+                }
+            }
+            // Swift: a call on a library type (`[1, 2].uniquing()`, `String(x).snakeCased()`)
+            // reaches a method the repo adds in an extension of a library type or protocol
+            // (`extension Sequence`). Link it when exactly one such method fits the labels.
+            if resolved.is_empty()
+                && src_file.language == Language::Swift
+                && recv_tail != "Self"
+                && recv_tail.starts_with(|c: char| c.is_ascii_uppercase())
+                && recv_tail.chars().all(|c| c.is_alphanumeric() || c == '_')
+            {
+                let declares_type = |name: &str| {
+                    syms_by_name.get(name).is_some_and(|v| {
+                        v.iter().any(|s| {
+                            matches!(
+                                s.kind,
+                                SymbolKind::Class
+                                    | SymbolKind::Struct
+                                    | SymbolKind::Enum
+                                    | SymbolKind::Interface
+                                    | SymbolKind::TypeAlias
+                            )
+                        })
+                    })
+                };
+                if !declares_type(recv_tail) {
+                    let mut hits: Vec<(&ResolverSymbol, f64, &'static str)> = syms_by_name
+                        .get(callee_name.as_str())
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|d| {
+                            d.kind == SymbolKind::Method
+                                && Some(d.id) != src_sym_id
+                                && file_by_id.get(&d.file_id).is_some_and(|f| f.language == Language::Swift)
+                                && d.qualified_name().rsplit_once_cc().is_some_and(|(o, _)| {
+                                    let o = o.rsplit_cc().next().unwrap_or(o);
+                                    !declares_type(o) && swift_stdlib_conforms(recv_tail, o)
+                                })
+                        })
+                        .map(|d| (d, 0.7, "swift_libtype_ext"))
+                        .collect();
+                    if let Some(call) = call_labels {
+                        swift_pick_overloads(&mut hits, call, &swift_sigs, &swift_targets);
+                    }
+                    if hits.len() == 1 {
+                        resolved.push(hits[0]);
+                    }
                 }
             }
 
@@ -8873,8 +9216,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     if let Some(root) = recv_member_root.as_deref() {
                         let owned_by_root = imp_hits.iter().any(|d| {
                             d.qualified_name()
-                                .rsplit_once("::")
-                                .is_some_and(|(owner, _)| owner.rsplit("::").next() == Some(root))
+                                .rsplit_once_cc()
+                                .is_some_and(|(owner, _)| owner.rsplit_cc().next() == Some(root))
                         });
                         if owned_by_root {
                             imp_hits.clear();
@@ -8979,8 +9322,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         };
                         for dst in list {
                             let owner_ok = ext_owner.is_empty()
-                                || dst.qualified_name().rsplit_once("::").is_some_and(|(o, _)| {
-                                    o == ext_owner || o.rsplit("::").next() == Some(ext_owner)
+                                || dst.qualified_name().rsplit_once_cc().is_some_and(|(o, _)| {
+                                    o == ext_owner || o.rsplit_cc().next() == Some(ext_owner)
                                 });
                             if owner_ok
                                 && arg_count.is_none_or(|k| dst.matches_arity(k.saturating_add(1)))
@@ -9162,7 +9505,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     .copied()
                                     .filter(|dst| {
                                         Some(dst.id) != src_sym_id
-                                            && dst.qualified_name().rsplit_once("::").is_some_and(
+                                            && dst.qualified_name().rsplit_once_cc().is_some_and(
                                                 |(owner, _)| {
                                                     caller_qname.as_str() != owner
                                                         && !caller_qname
@@ -9205,7 +9548,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     // test-file helpers, whose flat qnames carry no owner.
                     let source_owner = |fid: i64, dst: &ResolverSymbol| -> Option<bool> {
                         let h = hint?;
-                        let (owner, _) = dst.qualified_name().rsplit_once("::")?;
+                        let (owner, _) = dst.qualified_name().rsplit_once_cc()?;
                         let owner_top = owner.split("::").next().unwrap_or(owner);
                         if owner_top == h {
                             return Some(true);
@@ -9235,7 +9578,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if Some(dst.id) == src_sym_id {
                             return false;
                         }
-                        match dst.qualified_name().rsplit_once("::") {
+                        match dst.qualified_name().rsplit_once_cc() {
                             Some((owner, _)) => {
                                 caller_qname.as_str() != owner
                                     && !caller_qname
@@ -9371,11 +9714,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // (3) superclass & include/extend/prepend mixins, (4) existing fallback.
             if resolved.is_empty() && src_file.language == Language::Ruby {
                 if let Some((owner, _)) = owner_caller
-                    .rsplit_once("::")
+                    .rsplit_once_cc()
                     .or_else(|| owner_caller.rsplit_once('.'))
                 {
                     let owner_short = owner
-                        .rsplit("::")
+                        .rsplit_cc()
                         .next()
                         .unwrap_or(owner)
                         .rsplit('.')
@@ -9403,7 +9746,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             // short name (`Grape::Middleware::Base` is not
                             // `Grape::Validations::Validators::Base`).
                             let same_owner = |qn: &str| -> bool {
-                                let Some((o, _)) = qn.rsplit_once("::") else {
+                                let Some((o, _)) = qn.rsplit_once_cc() else {
                                     return true;
                                 };
                                 o == owner
@@ -9481,6 +9824,39 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
 
+            if let Some(anon_ty) = java_anon.filter(|_| resolved.is_empty()) {
+                let mut hits: Vec<&ResolverSymbol> = Vec::new();
+                for cls in syms_by_name.get(anon_ty).into_iter().flatten() {
+                    if !matches!(cls.kind, SymbolKind::Class | SymbolKind::Interface)
+                        || file_by_id.get(&cls.file_id).is_none_or(|f| f.language != Language::Java)
+                    {
+                        continue;
+                    }
+                    let own = methods_by_class_id.get(&(cls.id, callee_name.as_str()));
+                    let found: Vec<&ResolverSymbol> = match own {
+                        Some(l) if !l.is_empty() => l.to_vec(),
+                        _ => resolve_method_in_base_ids(cls.id, callee_name),
+                    };
+                    for m in found {
+                        if arg_count.is_none_or(|k| m.matches_arity(k)) && !hits.iter().any(|h| h.id == m.id) {
+                            hits.push(m);
+                        }
+                    }
+                }
+                let paths: Vec<&str> = hits
+                    .iter()
+                    .map(|s| file_by_id.get(&s.file_id).map_or("", |f| f.path.as_str()))
+                    .collect();
+                prefer_caller_tree(&mut hits, &src_file.path, &paths);
+                // A few twins at most (`guava` and `android/guava` copies): more is a name too
+                // common to pin down.
+                if hits.len() <= 2 {
+                    for m in hits {
+                        resolved.push((m, 0.9, "anon_class_method"));
+                    }
+                }
+            }
+
             if rb_self_only && resolved.is_empty() {
                 continue;
             }
@@ -9549,7 +9925,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     )
                 {
                     if let Some((owner, _)) = owner_caller
-                        .rsplit_once("::")
+                        .rsplit_once_cc()
                         .or_else(|| owner_caller.rsplit_once('.'))
                     {
                         if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
@@ -9559,7 +9935,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 }
                             }
                         } else if matches!(src_file.language, Language::Kotlin | Language::Swift) {
-                            let owner_short = owner.rsplit("::").next().unwrap_or(owner);
+                            let owner_short = owner.rsplit_cc().next().unwrap_or(owner);
                             if let Some(list) =
                                 syms_by_type_method.get(&(owner_short, callee_name.as_str()))
                             {
@@ -9822,7 +10198,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .next()
                     .unwrap_or(&ty_name)
                     .trim()
-                    .rsplit("::")
+                    .rsplit_cc()
                     .next()
                     .unwrap_or(&ty_name)
                     .to_string();
@@ -9933,20 +10309,33 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // those of the innermost lambda alone (Kotlin looks there first).
         let mut lam_types: Vec<&str> = Vec::new();
         let mut inner_types: Vec<&str> = Vec::new();
+        let mut inner_own: Vec<&str> = Vec::new();
         for (level, c) in kt_lambdas.into_iter().flat_map(|l| l.split(',')).enumerate() {
-            for t in kotlin_lambda_recv.get(c).into_iter().flatten() {
+            // Those of the functions the enclosing call resolved to; all same-named ones when it
+            // did not resolve or they declare none.
+            let mut own: Vec<&str> = Vec::new();
+            for fid in kt_last_resolved.get(c).into_iter().flatten() {
+                for t in kotlin_lambda_recv_by_file.get(&(*fid, c)).into_iter().flatten() {
+                    if !own.contains(t) {
+                        own.push(t);
+                    }
+                }
+            }
+            let all = kotlin_lambda_recv.get(c).map_or(&[][..], |v| v.as_slice());
+            for t in own.iter().chain(all) {
                 if !lam_types.contains(t) {
                     lam_types.push(t);
                 }
-                if level == 0 && !inner_types.contains(t) {
-                    inner_types.push(t);
-                }
+            }
+            if level == 0 {
+                inner_own = own;
+                inner_types.extend(all.iter().copied());
             }
         }
-        for types in [&mut lam_types, &mut inner_types] {
+        fn expand<'t>(types: &mut Vec<&'t str>, sups_by: &HashMap<&str, Vec<&'t str>>) {
             let mut i = 0;
             while i < types.len() && types.len() < 32 {
-                if let Some(sups) = supertypes_by_class.get(types[i]) {
+                if let Some(sups) = sups_by.get(types[i]) {
                     for sup in sups {
                         let sup = sup.split('<').next().unwrap_or(sup).trim();
                         let sup = sup.rsplit('.').next().unwrap_or(sup);
@@ -9958,6 +10347,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 i += 1;
             }
         }
+        expand(&mut lam_types, &supertypes_by_class);
+        // The innermost lambda's receivers in lookup order: those of the function its call
+        // resolved to and their supertypes first, then those of every same-named function.
+        expand(&mut inner_own, &supertypes_by_class);
+        expand(&mut inner_types, &supertypes_by_class);
+        for t in std::mem::take(&mut inner_types) {
+            if !inner_own.contains(&t) {
+                inner_own.push(t);
+            }
+        }
+        inner_types = inner_own;
         // A Kotlin bare call never reaches a private member of an unrelated class in another
         // file (`forEachSegment { }` in `SegmentedByteString` is not `Buffer`'s private one).
         if src_file.language == Language::Kotlin && receiver.is_none() && !kt_infix && !resolved.is_empty() {
@@ -9968,8 +10368,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     && !d.is_kt_ext()
                     && d.file_id != *file_id
                     && d.qualified_name()
-                        .rsplit_once("::")
-                        .is_some_and(|(o, _)| !related(o.rsplit("::").next().unwrap_or(o))))
+                        .rsplit_once_cc()
+                        .is_some_and(|(o, _)| !related(o.rsplit_cc().next().unwrap_or(o))))
             });
         }
         // Kotlin extension function (`fun Buffer.commonRangeEquals(..)`) called on a receiver of
@@ -10025,7 +10425,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     };
                     for s in syms_by_type_method.get(&(key_t, callee_name.as_str())).into_iter().flatten() {
                         if let Some(full) = &full {
-                            let owner = s.qualified_name().rsplit_once("::").map_or("", |(o, _)| o);
+                            let owner = s.qualified_name().rsplit_once_cc().map_or("", |(o, _)| o);
                             if !(owner == full || owner.strip_suffix(full.as_str()).is_some_and(|p| p.ends_with("::"))) {
                                 continue;
                             }
@@ -10065,7 +10465,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 });
             fn ext_ty(s: &ResolverSymbol) -> Option<&str> {
                 (s.kind == SymbolKind::Method)
-                    .then(|| s.qualified_name().rsplit_once("::").map(|(o, _)| o.rsplit("::").next().unwrap_or(o)))
+                    .then(|| s.qualified_name().rsplit_once_cc().map(|(o, _)| o.rsplit_cc().next().unwrap_or(o)))
                     .flatten()
             }
             let generic = |t: &str| t.len() == 1 && t.starts_with(|c: char| c.is_ascii_uppercase());
@@ -10100,7 +10500,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if hits.len() > 1 {
                 // Prefer extensions of the enclosing class for a bare call (`this` is implicit).
                 if receiver.is_none() && !kt_infix {
-                    let owner = owner_caller.rsplit_once("::").map(|(o, _)| o.rsplit("::").next().unwrap_or(o));
+                    let owner = owner_caller.rsplit_once_cc().map(|(o, _)| o.rsplit_cc().next().unwrap_or(o));
                     if let Some(o) = owner {
                         if hits.iter().any(|s| ext_ty(s) == Some(o)) {
                             hits.retain(|s| ext_ty(s) == Some(o));
@@ -10156,8 +10556,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if resolved.len() > 1 && !lam_types.is_empty() {
             let owner_of = |d: &ResolverSymbol| -> bool {
                 d.qualified_name()
-                    .rsplit_once("::")
-                    .is_some_and(|(o, _)| lam_types.contains(&o.rsplit("::").next().unwrap_or(o)))
+                    .rsplit_once_cc()
+                    .is_some_and(|(o, _)| lam_types.contains(&o.rsplit_cc().next().unwrap_or(o)))
             };
             if resolved.iter().any(|(d, _, _)| owner_of(d)) {
                 resolved.retain(|(d, _, _)| owner_of(d));
@@ -10177,6 +10577,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let is_dot_instance_call = receiver
             .as_deref()
             .map(|r| {
+                // A call-result chain (`Type.factory().m()`) is an instance call on the result.
+                let r = if recv_is_call { r.rsplit('.').next().unwrap_or(r) } else { r };
                 !r.contains("::")
                     && r.chars()
                         .next()
@@ -10189,8 +10591,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .map(|r| {
                 let tail = r
                     .trim()
-                    .trim_end_matches("::")
-                    .rsplit("::")
+                    .trim_end_lit("::")
+                    .rsplit_cc()
                     .next()
                     .unwrap_or("")
                     .rsplit('.')
@@ -10372,7 +10774,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
                 let Some((base_owner, _)) = dst
                     .qualified_name()
-                    .rsplit_once("::")
+                    .rsplit_once_cc()
                     .or_else(|| dst.qualified_name().rsplit_once('.'))
                 else {
                     continue;
@@ -10590,7 +10992,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if src_file.language == Language::Swift && receiver.is_none() && resolved.len() > 1 {
             let depth = |d: &ResolverSymbol| {
                 d.qualified_name()
-                    .rsplit_once("::")
+                    .rsplit_once_cc()
                     .filter(|(owner, _)| {
                         caller_qname
                             .as_str()
@@ -10629,10 +11031,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     // protocol extension when the type declares only `emit(_:)`).
                     let mut seen: HashSet<i64> = HashSet::new();
                     for (d, w, _) in &before {
-                        let Some((owner_q, _)) = d.qualified_name().rsplit_once("::") else {
+                        let Some((owner_q, _)) = d.qualified_name().rsplit_once_cc() else {
                             continue;
                         };
-                        let owner_short = owner_q.rsplit("::").next().unwrap_or(owner_q);
+                        let owner_short = owner_q.rsplit_cc().next().unwrap_or(owner_q);
                         let mut queue: Vec<(i64, usize)> = syms_by_name
                             .get(owner_short)
                             .into_iter()
@@ -10677,6 +11079,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
 
+        if src_file.language == Language::Kotlin && !resolved.is_empty() {
+            let mut fids: Vec<i64> = resolved.iter().map(|(d, _, _)| d.file_id).collect();
+            fids.dedup();
+            kt_last_resolved.insert(callee_name_s, fids);
+        }
         let mut emitted_static_class_refs: HashSet<i64> = HashSet::new();
         for (dst, weight, reason) in resolved {
             let eff_reason = if Some(dst.id) == src_sym_id {
@@ -10709,7 +11116,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .and_then(|cid| sym_by_id.get(&cid).copied())
                     .or_else(|| {
                         dst.qualified_name()
-                            .rsplit_once("::")
+                            .rsplit_once_cc()
                             .and_then(|(owner_q, _)| {
                                 sym_by_file_qname.get(&(dst.file_id, owner_q)).copied()
                             })
@@ -10726,7 +11133,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 if let Some(cls) = owner_cls {
                     let is_same_owner = *file_id == cls.file_id
                         && owner_caller
-                            .rsplit_once("::")
+                            .rsplit_once_cc()
                             .or_else(|| owner_caller.rsplit_once('.'))
                             .map(|(o, _)| o == cls.qualified_name() || o == cls.name())
                             .unwrap_or(false);
@@ -10797,7 +11204,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .filter_map(|e| Some((e.src_symbol_id?, e.dst_symbol_id?)))
                         .collect();
                     for ns in nested_list {
-                        if let Some((owner_q, _)) = ns.qualified_name().rsplit_once("::") {
+                        if let Some((owner_q, _)) = ns.qualified_name().rsplit_once_cc() {
                             if let Some(owner_sym) = sym_by_file_qname.get(&(*file_id, owner_q)) {
                                 if !existing_pairs.contains(&(owner_sym.id, ns.id)) {
                                     edges.push(ResolvedEdge {
@@ -11251,7 +11658,7 @@ fn resolve_rust_exact_submodule(
     path_to_id: &HashMap<&str, i64>,
     rust_crates: &HashMap<String, String>,
 ) -> Option<i64> {
-    let cleaned = raw_path.trim().trim_start_matches("::").trim_end_matches("::");
+    let cleaned = raw_path.trim().trim_start_lit("::").trim_end_lit("::");
     let segments: Vec<&str> = cleaned.split("::").filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
         return None;
@@ -11645,6 +12052,7 @@ struct RecvTypes<'m, 'a> {
     /// reads like the property `$this->table`, and chained calls (`->from()->where()`) are not
     /// marked as calls.
     names_are_guesses: bool,
+    anc_cache: std::cell::RefCell<HashMap<String, Vec<&'a str>>>,
 }
 
 impl<'m, 'a> RecvTypes<'m, 'a> {
@@ -11672,7 +12080,7 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
                 *t
             });
         }
-        let short = owner.rsplit("::").next().unwrap_or(owner);
+        let short = owner.rsplit_cc().next().unwrap_or(owner);
         let short = short.rsplit('.').next().unwrap_or(short);
         // A nested class (`Multimaps::AsMap::EntrySet`) is keyed by its short name, which other
         // files' classes share: take only a type declared in the caller's own file.
@@ -11681,28 +12089,35 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
                 return Some(t);
             }
         }
-        let mut seen: Vec<&str> = vec![short];
-        let mut q: std::collections::VecDeque<(&str, usize)> = std::collections::VecDeque::new();
-        q.push_back((short, 0));
-        while let Some((cur, depth)) = q.pop_front() {
-            if depth >= 6 {
-                continue;
-            }
-            let qname = (depth == 0).then_some(owner);
-            for b in self.bases(cur, qname).into_iter().flatten() {
-                if seen.contains(b) {
+        // The ancestors in walk order depend only on the owner: computed once per owner per file.
+        let hit = |list: &[&'a str]| {
+            list.iter()
+                .find_map(|b| by_owner.get(&(*b, name)).filter(|_| !conflicts.contains(&(*b, name))).copied())
+        };
+        if let Some(list) = self.anc_cache.borrow().get(owner) {
+            return hit(list);
+        }
+        let mut list: Vec<&'a str> = Vec::new();
+        if self.bases(short, Some(owner)).is_some_and(|b| !b.is_empty()) {
+            let mut q: std::collections::VecDeque<(&str, usize)> = std::collections::VecDeque::new();
+            q.push_back((short, 0));
+            while let Some((cur, depth)) = q.pop_front() {
+                if depth >= 6 {
                     continue;
                 }
-                if let Some(t) = by_owner.get(&(*b, name)) {
-                    if !conflicts.contains(&(*b, name)) {
-                        return Some(*t);
+                let qname = (depth == 0).then_some(owner);
+                for b in self.bases(cur, qname).into_iter().flatten() {
+                    if *b == short || list.contains(b) {
+                        continue;
                     }
+                    list.push(*b);
+                    q.push_back((*b, depth + 1));
                 }
-                seen.push(b);
-                q.push_back((b, depth + 1));
             }
         }
-        None
+        let r = hit(&list);
+        self.anc_cache.borrow_mut().insert(owner.to_string(), list);
+        r
     }
 
     /// Supertypes of the class `short`, when it names one class: the caller's own (`qname` in
@@ -11811,7 +12226,7 @@ fn resolve_in_ancestors<'a>(
     file_by_id: &HashMap<i64, &FileRecord>,
 ) -> Vec<&'a ResolverSymbol> {
     let owner_short = owner
-        .rsplit("::")
+        .rsplit_cc()
         .next()
         .unwrap_or(owner)
         .rsplit('.')
@@ -11997,7 +12412,7 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
         let ret_ty = first_ret.split_whitespace().last().unwrap_or(first_ret);
         ret_ty
             .trim_start_matches('*')
-            .trim_start_matches("[]")
+            .trim_start_lit("[]")
             .trim()
     } else if let Some(paren_end) = trimmed_sig.rfind(')') {
         let after = trimmed_sig[paren_end + 1..].trim();
@@ -12041,7 +12456,7 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
 
         // Unwrap generic containers: Result<T, E>, Option<T>, Arc<T>, Box<T>, Rc<T>, Promise<T>, Optional<T>, Cow<'a, T>
         if let Some(lt) = trimmed.find('<') {
-            let outer = trimmed[..lt].trim().rsplit("::").next().unwrap_or("");
+            let outer = trimmed[..lt].trim().rsplit_cc().next().unwrap_or("");
             if matches!(
                 outer,
                 "Result"
@@ -12097,7 +12512,7 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
         .unwrap_or(first_union)
         .trim();
     let leaf = no_generics
-        .rsplit("::")
+        .rsplit_cc()
         .next()
         .unwrap_or(no_generics)
         .rsplit('.')

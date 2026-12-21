@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use crate::graph::{ResolvedSlice, UnresolvedSliceSpec};
 use crate::model::{EdgeKind, FileRecord, ImpactDirection, ImpactReport, RankedSymbol, Symbol, SymbolKind};
 use serde_json::json;
@@ -1563,10 +1564,15 @@ pub fn pack_impact_result(
     };
     if format == OutputFormat::Xml {
         format!(
-            "<impact_pack target=\"{}:{}\" coverage=\"{}\" name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
+            "<impact_pack target=\"{}:{}\" coverage=\"{}\"{} name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
             xml_escape_attr(&report.target.file_path),
             xml_escape_attr(&report.target.qualified_name),
             xml_escape_attr(&report.coverage),
+            if report.coverage_note.is_empty() {
+                String::new()
+            } else {
+                format!(" coverage_note=\"{}\"", xml_escape_attr(&report.coverage_note))
+            },
             report.name_only_callers,
             xml_escape_attr(classifier_used),
             report.prod_hop1_count,
@@ -1587,7 +1593,7 @@ pub fn pack_impact_result(
             ""
         };
         format!(
-            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {} · name_only_callers: {}\n\n{}",
+            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {}{} · name_only_callers: {}\n\n{}",
             report.target.file_path,
             report.target.qualified_name,
             report.prod_hop1_count,
@@ -1597,6 +1603,11 @@ pub fn pack_impact_result(
             final_used,
             budget,
             report.coverage,
+            if report.coverage_note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", report.coverage_note)
+            },
             report.name_only_callers,
             body
         )
@@ -1833,7 +1844,7 @@ fn group_nested_locals_by_owner<'a>(
         std::collections::HashMap::new();
     for ns in nested_syms {
         let mut cur = ns.qualified_name.as_str();
-        while let Some((parent, _)) = cur.rsplit_once("::") {
+        while let Some((parent, _)) = cur.rsplit_once_cc() {
             if let Some(&owner_id) = top_by_qname.get(parent) {
                 by_owner.entry(owner_id).or_default().push(ns.name.as_str());
                 break;

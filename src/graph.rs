@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use crate::model::{
     CallerFileSummary, CallerFunctionGroup, EdgeKind, FileRecord, GraphEdge, ImpactCaller,
     ImpactReport, RankedSymbol, Symbol, SymbolKind,
@@ -36,6 +37,47 @@ fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
         && src.qualified_name.len() > ancestor.qualified_name.len() + 2
         && src.qualified_name.starts_with(&ancestor.qualified_name)
         && src.qualified_name.as_bytes()[ancestor.qualified_name.len()..].starts_with(b"::")
+}
+
+/// An operator function: its uses (`a < b`, `x[i]`, `f(x)` on a value, `x { }`) are not calls in
+/// the syntax tree, so the index never records them.
+fn is_operator_function(target: &Symbol, lang: crate::model::Language) -> bool {
+    use crate::model::Language as L;
+    if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method) {
+        return false;
+    }
+    let name = target.name.as_str();
+    let starts_ident = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    match lang {
+        L::Swift | L::Ruby => !name.is_empty() && !starts_ident,
+        L::Kotlin => {
+            let head = target.signature.split_once("fun ").map_or("", |(h, _)| h);
+            head.split_whitespace().any(|w| w == "operator")
+        }
+        L::CSharp | L::Cpp => name.strip_prefix("operator").is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_some_and(|c| !(c.is_alphanumeric() || c == '_'))
+        }),
+        L::Python => matches!(
+            name,
+            "__call__" | "__lt__" | "__le__" | "__gt__" | "__ge__" | "__eq__" | "__ne__"
+                | "__getitem__" | "__setitem__" | "__delitem__" | "__contains__" | "__len__"
+                | "__iter__" | "__next__" | "__bool__" | "__hash__" | "__enter__" | "__exit__"
+                | "__aenter__" | "__aexit__" | "__aiter__" | "__anext__" | "__await__"
+                | "__add__" | "__radd__" | "__iadd__" | "__sub__" | "__rsub__" | "__isub__"
+                | "__mul__" | "__rmul__" | "__imul__" | "__matmul__" | "__rmatmul__"
+                | "__truediv__" | "__rtruediv__" | "__itruediv__" | "__floordiv__"
+                | "__rfloordiv__" | "__mod__" | "__rmod__" | "__pow__" | "__rpow__"
+                | "__and__" | "__rand__" | "__iand__" | "__or__" | "__ror__" | "__ior__"
+                | "__xor__" | "__rxor__" | "__ixor__" | "__lshift__" | "__rshift__"
+                | "__neg__" | "__pos__" | "__invert__" | "__abs__"
+        ),
+        _ => false,
+    }
 }
 
 const STOP_WORDS: &[&str] = &[
@@ -154,6 +196,66 @@ pub struct CodeGraph {
     /// Files that see the `impact` target through a package or module import rather than a
     /// file import (Kotlin `import pkg.*`, the same Kotlin package or Swift module).
     pub extra_importers: HashSet<i64>,
+    /// Owner-type facts for the `impact` target, set by the lazy subgraph loader.
+    pub owner_facts: Option<OwnerFacts>,
+}
+
+/// Facts about an `impact` target's owner type used to judge same-name raw calls.
+#[derive(Debug, Default, Clone)]
+pub struct OwnerFacts {
+    /// Lower-case names of the owner's transitive subtypes.
+    pub inheritors: HashSet<String>,
+    /// Names of the owner's value members (enum entries, constants, fields, properties).
+    pub member_names: HashSet<String>,
+    /// Any conforming type may be a call's receiver: a Swift protocol, or an extension of a
+    /// type the repo does not declare.
+    pub any_conformer: bool,
+}
+
+/// Depth of the subtype walk in `OwnerFacts::inheritors`.
+pub const OWNER_INHERITOR_DEPTH: usize = 8;
+
+/// Symbol kinds that declare a type (an owner whose subtypes and members matter).
+pub fn is_owner_type_kind(k: SymbolKind) -> bool {
+    matches!(
+        k,
+        SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Enum
+    )
+}
+
+/// `OwnerFacts` from the owner's declarations and members in the target's file, the owner's
+/// subtype names, and whether the repo declares a type named like the owner anywhere.
+pub fn owner_facts_from<'a>(
+    target: &Symbol,
+    lang: Option<crate::model::Language>,
+    target_file_syms: impl Iterator<Item = &'a Symbol>,
+    inheritors: HashSet<String>,
+    owner_type_declared: impl FnOnce(&str) -> bool,
+) -> OwnerFacts {
+    let Some(oq) = target.qualified_name.rsplit_once_cc().map(|(o, _)| o) else {
+        return OwnerFacts::default();
+    };
+    let mut owner_kinds: Vec<SymbolKind> = Vec::new();
+    let mut member_names: HashSet<String> = HashSet::new();
+    for s in target_file_syms {
+        if s.qualified_name == oq && is_owner_type_kind(s.kind) {
+            owner_kinds.push(s.kind);
+        } else if matches!(
+            s.kind,
+            SymbolKind::Field | SymbolKind::Property | SymbolKind::Constant | SymbolKind::Variable
+        ) && s.qualified_name.rsplit_once_cc().is_some_and(|(o, _)| o == oq)
+        {
+            member_names.insert(s.name.clone());
+        }
+    }
+    let any_conformer = lang == Some(crate::model::Language::Swift)
+        && (owner_kinds.contains(&SymbolKind::Interface)
+            || (owner_kinds.is_empty() && !owner_type_declared(oq.rsplit_cc().next().unwrap_or(oq))));
+    OwnerFacts {
+        inheritors,
+        member_names,
+        any_conformer,
+    }
 }
 
 /// A Swift type, or a Swift initializer: an `.init(..)` whose type the code does not name may
@@ -228,12 +330,64 @@ impl CodeGraph {
             file_in,
             raw_calls_by_callee: HashMap::new(),
             extra_importers: HashSet::new(),
+            owner_facts: None,
         }
     }
 
     pub fn with_extra_importers(mut self, files: HashSet<i64>) -> Self {
         self.extra_importers = files;
         self
+    }
+
+    pub fn with_owner_facts(mut self, facts: Option<OwnerFacts>) -> Self {
+        self.owner_facts = facts;
+        self
+    }
+
+    /// `OwnerFacts` from the symbols and edges in memory (a fully loaded graph).
+    fn owner_facts_in_memory(&self, target: &Symbol) -> OwnerFacts {
+        let Some(oq) = target.qualified_name.rsplit_once_cc().map(|(o, _)| o) else {
+            return OwnerFacts::default();
+        };
+        let file_syms: Vec<&Symbol> = self
+            .symbols_by_file
+            .get(&target.file_id)
+            .map(|v| v.iter().filter_map(|id| self.symbols.get(id)).collect())
+            .unwrap_or_default();
+        let mut frontier: Vec<i64> = file_syms
+            .iter()
+            .filter(|s| s.qualified_name == oq && is_owner_type_kind(s.kind))
+            .map(|s| s.id)
+            .collect();
+        let mut seen: HashSet<i64> = frontier.iter().copied().collect();
+        let mut inheritors: HashSet<String> = HashSet::new();
+        for _ in 0..OWNER_INHERITOR_DEPTH {
+            let mut next = Vec::new();
+            for id in &frontier {
+                for &ei in self.sym_in.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    let e = &self.edges[ei];
+                    if e.kind != EdgeKind::Inherits {
+                        continue;
+                    }
+                    if let Some(sid) = e.src_symbol_id.filter(|sid| seen.insert(*sid)) {
+                        if let Some(s) = self.symbols.get(&sid) {
+                            inheritors.insert(s.name.to_ascii_lowercase());
+                        }
+                        next.push(sid);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        let lang = self.files.get(&target.file_id).map(|f| f.language);
+        owner_facts_from(target, lang, file_syms.into_iter(), inheritors, |short| {
+            self.symbols
+                .values()
+                .any(|s| s.name == short && (is_owner_type_kind(s.kind) || s.kind == SymbolKind::TypeAlias))
+        })
     }
 
     /// Content-stable symbol order (file path, start line, qualified name) for score ties:
@@ -262,8 +416,9 @@ impl CodeGraph {
     ) -> Self {
         let mut map: HashMap<String, Vec<(i64, String, Option<String>, usize)>> = HashMap::new();
         for (fid, caller, recv, callee, line) in raw_calls {
-            // Kotlin `@kl:<callees>` marks a bare call inside DSL lambdas: still a bare call here.
-            let recv = recv.filter(|r| !r.starts_with("@kl:"));
+            // Kotlin `@kl:<callees>` marks a bare call inside DSL lambdas, Java `@anon:<T>` one inside
+            // an anonymous class: still a bare call here.
+            let recv = recv.filter(|r| !r.starts_with("@kl:") && !r.starts_with("@anon:"));
             map.entry(callee).or_default().push((fid, caller, recv, line));
         }
         self.raw_calls_by_callee = map;
@@ -282,7 +437,7 @@ impl CodeGraph {
         let mut seen: crate::model::FastMap<String, crate::model::FastSet<(i64, String, Option<String>, usize)>> =
             crate::model::FastMap::default();
         for (fid, caller, recv, callee, line) in raw_calls {
-            let recv = recv.filter(|r| !r.starts_with("@kl:"));
+            let recv = recv.filter(|r| !r.starts_with("@kl:") && !r.starts_with("@anon:"));
             let entry = self.raw_calls_by_callee.entry(callee.clone()).or_default();
             let set = seen.entry(callee).or_insert_with(|| {
                 let mut s = crate::model::FastSet::with_capacity_and_hasher(entry.len(), Default::default());
@@ -1213,7 +1368,7 @@ impl CodeGraph {
                 }
             }
             if name_matched_any && name_l != "constructor" {
-                if let Some((owner, _)) = s.qualified_name.rsplit_once("::") {
+                if let Some((owner, _)) = s.qualified_name.rsplit_once_cc() {
                     let qname_owner_parts: crate::model::FastSet<String> =
                         tokenize_identifier(owner).into_iter().collect();
                     if !qname_owner_parts.is_empty() {
@@ -2031,6 +2186,26 @@ impl CodeGraph {
                                 .then_with(|| a.4.signature.cmp(&b.4.signature))
                                 .then_with(|| a.4.id.cmp(&b.4.id))
                         });
+                        // Several symbols start on the queried line (a C# record's positional
+                        // properties, a Kotlin `data class X(val a: A)`): the declaration that
+                        // encloses the others is what the line names.
+                        let best_file = line_hits[0].4.file_path.clone();
+                        let starts_here: Vec<usize> = (0..line_hits.len())
+                            .filter(|&i| line_hits[i].4.file_path == best_file && line_hits[i].4.start_line == target_line)
+                            .collect();
+                        if starts_here.len() >= 2 {
+                            let encloses_all = starts_here.iter().copied().find(|&i| {
+                                let o = line_hits[i].4;
+                                starts_here.iter().all(|&j| {
+                                    let m = line_hits[j].4;
+                                    o.start_line <= m.start_line && m.end_line <= o.end_line
+                                })
+                            });
+                            if let Some(i) = encloses_all.filter(|&i| i != 0) {
+                                let hit = line_hits.remove(i);
+                                line_hits.insert(0, hit);
+                            }
+                        }
                         return line_hits.into_iter().map(|(_, _, _, _, s)| s.clone()).collect();
                     }
                 }
@@ -2410,11 +2585,69 @@ impl CodeGraph {
             })
             .unwrap_or_default();
 
+        // A Kotlin `actual` is also reached through calls to its `expect` (the resolver links a
+        // call in shared code to the `expect` only). Keep a caller of the `expect` unless it sits
+        // closer to another `actual` of it than to the target (a sibling platform source set).
+        let mut via_expect_eidxs: Vec<usize> = Vec::new();
+        for &oi in self.sym_out.get(&target.id).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let oe = &self.edges[oi];
+            if oe.kind != EdgeKind::Inherits || oe.detail != "kt_actual" {
+                continue;
+            }
+            let Some(expect_id) = oe.dst_symbol_id else {
+                continue;
+            };
+            let expect_in = self.sym_in.get(&expect_id).map(|v| v.as_slice()).unwrap_or(&[]);
+            let other_actual_paths: Vec<&str> = expect_in
+                .iter()
+                .map(|&i| &self.edges[i])
+                .filter(|e| e.kind == EdgeKind::Inherits && e.detail == "kt_actual")
+                .filter_map(|e| e.src_symbol_id)
+                .filter(|&sid| sid != target.id)
+                .filter_map(|sid| self.symbols.get(&sid))
+                .map(|s| s.file_path.as_str())
+                .collect();
+            for &ii in expect_in {
+                let e = &self.edges[ii];
+                if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
+                    || e.src_symbol_id == Some(expect_id)
+                {
+                    continue;
+                }
+                let Some(cf) = self.files.get(&e.src_file_id) else {
+                    continue;
+                };
+                let own = shared_dir_prefix_depth(&cf.path, &target.file_path);
+                if other_actual_paths
+                    .iter()
+                    .any(|p| shared_dir_prefix_depth(&cf.path, p) > own)
+                {
+                    continue;
+                }
+                via_expect_eidxs.push(ii);
+            }
+        }
+        let target_in_eidxs: Vec<usize> = if via_expect_eidxs.is_empty() {
+            Vec::new()
+        } else {
+            let mut v: Vec<usize> = self.sym_in.get(&target.id).cloned().unwrap_or_default();
+            v.extend(via_expect_eidxs);
+            v
+        };
+
         // 1. Direct incoming symbol-level edges (Calls, Inherits, TestOf, DocMentions)
-        if let Some(eidxs) = self.sym_in.get(&target.id) {
+        if let Some(eidxs) = (!target_in_eidxs.is_empty())
+            .then_some(&target_in_eidxs)
+            .or_else(|| self.sym_in.get(&target.id))
+        {
             for &eidx in eidxs {
                 let e = &self.edges[eidx];
-                if is_self_or_nested_desc(e.src_symbol_id) {
+                // A recursive call is a real call site of the target: list it (the target as its
+                // own hop-1 caller) but never expand it to deeper hops or count it as a test.
+                let is_recursive = e.src_symbol_id == Some(target.id)
+                    && matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
+                    && !target.is_test;
+                if is_self_or_nested_desc(e.src_symbol_id) && !is_recursive {
                     continue;
                 }
                 let src_file = match self.files.get(&e.src_file_id) {
@@ -2520,7 +2753,9 @@ impl CodeGraph {
                 }
 
                 if let Some(ref s) = src_sym {
-                    hop1_sym_ids.insert(s.id);
+                    if !is_recursive {
+                        hop1_sym_ids.insert(s.id);
+                    }
                 }
 
                 let caller_label = src_sym
@@ -2715,9 +2950,17 @@ impl CodeGraph {
         // When `target` is a class/struct method (`Class::method`), scope unresolved hits to files that
         // import `target.file_id`, equal `target.file_id`, or use a receiver mentioning the owning type
         // so generic method names like `create`/`get`/`run` don't flood `<unresolved_same_name>` with 80+ noise sites!
+        // A guess (a name-only tier, one of several imported methods, one of several lambda
+        // members) to ANOTHER same-named symbol does not prove the site is not the target's.
         let mut resolved_call_names_at_line: HashSet<(i64, usize, &str)> = HashSet::new();
         for e in &self.edges {
             if e.kind == EdgeKind::Calls || e.kind == EdgeKind::References {
+                let guess = is_name_only_detail(&e.detail)
+                    || e.detail == "imported_file_method_multi"
+                    || (e.detail == "kotlin_lambda_member" && e.weight < 0.75);
+                if guess && e.dst_symbol_id != Some(target.id) {
+                    continue;
+                }
                 if let (Some(ln), Some(dst_id)) = (e.line, e.dst_symbol_id) {
                     if let Some(dst_sym) = self.symbols.get(&dst_id) {
                         resolved_call_names_at_line.insert((
@@ -2731,8 +2974,8 @@ impl CodeGraph {
         }
         let owner_type_lower: Option<String> = target
             .qualified_name
-            .rsplit_once("::")
-            .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner).to_ascii_lowercase())
+            .rsplit_once_cc()
+            .map(|(owner, _)| owner.rsplit_cc().next().unwrap_or(owner).to_ascii_lowercase())
             .filter(|o| o.len() >= 3);
         let importing_files: HashSet<i64> = if owner_type_lower.is_some() {
             let mut s: HashSet<i64> = self
@@ -2786,8 +3029,20 @@ impl CodeGraph {
         let target_cs_ext = target.kind == SymbolKind::Method
             && target.signature.contains("(this ")
             && self.files.get(&target.file_id).is_some_and(|f| f.language == crate::model::Language::CSharp);
+        // The owner type: its transitive inheritors (a `self` call there can reach the target),
+        // its own members (an enum entry or constant receiver is a value of the owner), and
+        // whether any conforming type may be the receiver (a Swift protocol, or an extension of a
+        // type the repo does not declare). A lazily loaded subgraph gets them from the store.
+        let facts_computed;
+        let facts: &OwnerFacts = match &self.owner_facts {
+            Some(f) => f,
+            None => {
+                facts_computed = self.owner_facts_in_memory(&target);
+                &facts_computed
+            }
+        };
         let target_nested_owner = if target_is_nested {
-            target.qualified_name.rsplit_once("::").map(|(o, _)| o)
+            target.qualified_name.rsplit_once_cc().map(|(o, _)| o)
         } else {
             None
         };
@@ -2803,7 +3058,7 @@ impl CodeGraph {
                 // (the resolver omits self-edges), never this target.
                 if recv.is_none()
                     && *fid != target.file_id
-                    && caller_qname.rsplit("::").next() == Some(target.name.as_str())
+                    && caller_qname.rsplit_cc().next() == Some(target.name.as_str())
                 {
                     continue;
                 }
@@ -2850,9 +3105,9 @@ impl CodeGraph {
                 // Skip obvious Rust stdlib module calls (`std::fs::remove_file`, `fs::remove_file`, `io::...`)
                 // so stdlib functions never pollute `<unresolved_same_name>` for local functions with the same name.
                 if let Some(r) = recv.as_deref() {
-                    let clean_r = r.trim().trim_start_matches("::").trim_end_matches("::");
+                    let clean_r = r.trim().trim_start_lit("::").trim_end_lit("::");
                     let first_seg = clean_r.split("::").next().unwrap_or("");
-                    let tail_seg = clean_r.rsplit("::").next().unwrap_or(clean_r);
+                    let tail_seg = clean_r.rsplit_cc().next().unwrap_or(clean_r);
                     let is_rust_file = self
                         .files
                         .get(fid)
@@ -2886,10 +3141,24 @@ impl CodeGraph {
                 if resolved_call_names_at_line.contains(&(*fid, *line, target.name.as_str())) {
                     continue;
                 }
-                // Never flag recursive self-calls or internal calls inside the target symbol's own body
-                // as "unresolved callers" (resolver intentionally omits self-edges).
+                // Inside the target's own body, a bare or `self`-like call that no edge resolved is
+                // treated as recursion the resolver left unlinked (or a call to the parent's method);
+                // a call on another receiver (a call result, a local) may be a real unlinked site.
                 if *fid == target.file_id && *line >= target.start_line && *line <= target.end_line {
-                    continue;
+                    let self_like = match recv.as_deref().map(str::trim) {
+                        None | Some("") => true,
+                        Some(r) => {
+                            matches!(
+                                r,
+                                "self" | "this" | "$this" | "Self" | "static" | "cls" | "super"
+                                    | "parent" | "base" | "@implicit"
+                            ) || r.starts_with("this@")
+                                || r.starts_with("super@")
+                        }
+                    };
+                    if self_like {
+                        continue;
+                    }
                 }
                 // Skip raw calls in incompatible languages (e.g. `.mjs` script vs `.rs` target)
                 let src_lang = self.files.get(fid).map(|f| f.language);
@@ -3001,11 +3270,11 @@ impl CodeGraph {
                             .trim();
                         if matches!(rt, "self" | "this" | "$this" | "Self" | "cls") {
                             if let Some((caller_owner, _)) = caller_qname
-                                .rsplit_once("::")
+                                .rsplit_once_cc()
                                 .or_else(|| caller_qname.rsplit_once('.'))
                             {
                                 let co_short = caller_owner
-                                    .rsplit("::")
+                                    .rsplit_cc()
                                     .next()
                                     .unwrap_or(caller_owner)
                                     .rsplit('.')
@@ -3014,6 +3283,7 @@ impl CodeGraph {
                                     .to_ascii_lowercase();
                                 let is_related_owner = co_short.is_empty()
                                     || co_short == *owner_l
+                                    || facts.inheritors.contains(&co_short)
                                     || self.sym_in.get(&target.id).is_some_and(|ins| {
                                         ins.iter().any(|&ei| {
                                             let e = &self.edges[ei];
@@ -3085,7 +3355,7 @@ impl CodeGraph {
                             }
                         }
                         let r_tail = r
-                            .rsplit("::")
+                            .rsplit_cc()
                             .next()
                             .unwrap_or(r)
                             .rsplit('.')
@@ -3105,6 +3375,8 @@ impl CodeGraph {
                             // (`item.Owner.HasKey()`), PascalCase properties included.
                             && !r_tail.ends_with(')')
                             && !target_cs_ext
+                            && !facts.any_conformer
+                            && !facts.member_names.contains(r_tail)
                         {
                             continue;
                         }
@@ -3113,8 +3385,14 @@ impl CodeGraph {
                         .as_deref()
                         .map(|r| {
                             let rl = r.to_ascii_lowercase();
+                            let last = rl
+                                .rsplit(['.', ':', '>'])
+                                .next()
+                                .unwrap_or(rl.as_str())
+                                .trim_start_matches('$');
                             rl.contains(owner_l.as_str())
                                 || (rl.len() >= 5 && owner_l.contains(rl.as_str()))
+                                || (last.len() >= 5 && owner_l.contains(last))
                         })
                         .unwrap_or(false);
                     if !importing_files.contains(fid) && !recv_matches {
@@ -3204,8 +3482,8 @@ impl CodeGraph {
             if is_ctor_target {
                 let owner_exact = target
                     .qualified_name
-                    .rsplit_once("::")
-                    .map(|(o, _)| o.rsplit("::").next().unwrap_or(o))
+                    .rsplit_once_cc()
+                    .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o))
                     .unwrap_or("");
                 if !owner_exact.is_empty() {
                     if let Some(raw_list) = self.raw_calls_by_callee.get(owner_exact) {
@@ -3242,8 +3520,8 @@ impl CodeGraph {
             let type_name = if target.name == "init" {
                 target
                     .qualified_name
-                    .rsplit_once("::")
-                    .map(|(o, _)| o.rsplit("::").next().unwrap_or(o))
+                    .rsplit_once_cc()
+                    .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o))
                     .unwrap_or("")
             } else {
                 target.name.as_str()
@@ -3273,10 +3551,21 @@ impl CodeGraph {
         // Name-only hop-1 links are guesses, so they make coverage `partial` just like unresolved
         // same-name call sites do.
         let name_only_callers = name_only_caller_keys.len();
-        let coverage = if unresolved_same_name.is_empty() && name_only_callers == 0 {
+        // Uses of an operator (`a < b`, `x[i]`, `x { }`) are not calls in the syntax tree and are
+        // never recorded, so an empty or short caller list for one cannot be called complete.
+        let operator_target = self
+            .files
+            .get(&target.file_id)
+            .is_some_and(|f| is_operator_function(&target, f.language));
+        let coverage = if unresolved_same_name.is_empty() && name_only_callers == 0 && !operator_target {
             "exact".to_string()
         } else {
             "partial".to_string()
+        };
+        let coverage_note = if operator_target {
+            "operator uses are not indexed".to_string()
+        } else {
+            String::new()
         };
 
         // 2. Hop-2 callers (reverse callers of non-hub Hop-1 symbols)
@@ -3379,7 +3668,7 @@ impl CodeGraph {
                 let Some(ref h1_sym) = h1.symbol else {
                     continue;
                 };
-                if is_caller_test(h1) {
+                if h1_sym.id == target.id || is_caller_test(h1) {
                     continue;
                 }
                 let Some(in_edges) = self.sym_in.get(&h1_sym.id) else {
@@ -3915,6 +4204,7 @@ impl CodeGraph {
         Ok(ImpactReport {
             target,
             coverage,
+            coverage_note,
             name_only_callers,
             unresolved_same_name,
             unresolved_verdicts: Vec::new(),
@@ -3955,8 +4245,8 @@ impl CodeGraph {
         if ctor.kind != SymbolKind::Method {
             return None;
         }
-        let (owner, leaf) = ctor.qualified_name.rsplit_once("::")?;
-        if leaf != ctor.name || owner.rsplit("::").next() != Some(ctor.name.as_str()) {
+        let (owner, leaf) = ctor.qualified_name.rsplit_once_cc()?;
+        if leaf != ctor.name || owner.rsplit_cc().next() != Some(ctor.name.as_str()) {
             return None;
         }
         hits.iter().find(|t| {
@@ -3984,7 +4274,7 @@ impl CodeGraph {
             }
             // Check `path:start-end` or `path:line`
             if let Some((left, right)) = spec.rsplit_once(':') {
-                let norm_path = left.replace('\\', "/").trim_start_matches("./").to_string();
+                let norm_path = left.replace('\\', "/").trim_start_lit("./").to_string();
                 let r_clean = right.trim_start_matches('L').trim_start_matches('l');
                 if let Some((a_s, b_s)) = r_clean.split_once('-') {
                     let b_clean = b_s.trim_start_matches('L').trim_start_matches('l');
@@ -4075,7 +4365,7 @@ impl CodeGraph {
             }
 
             if !spec.contains(':') && (spec.contains('/') || spec.contains('\\') || spec.contains('.')) {
-                let norm = spec.replace('\\', "/").trim_start_matches("./").to_string();
+                let norm = spec.replace('\\', "/").trim_start_lit("./").to_string();
                 if let Some(f) = self.find_indexed_file(&norm) {
                     out.push(ResolvedSlice {
                         label: spec.to_string(),
@@ -4113,7 +4403,7 @@ impl CodeGraph {
 
             // Emit actionable diagnostic + did_you_mean hints so misses are never silent!
             if let Some((path_part, sym_part)) = Self::split_path_and_sym(spec) {
-                let norm_path = path_part.replace('\\', "/").trim_start_matches("./").to_string();
+                let norm_path = path_part.replace('\\', "/").trim_start_lit("./").to_string();
                 let mut suggestions: Vec<String> = global_symbol_lookup(sym_part)
                     .into_iter()
                     .take(5)
@@ -4175,7 +4465,7 @@ impl CodeGraph {
     }
 
     fn find_indexed_file(&self, norm: &str) -> Option<&FileRecord> {
-        let lower = norm.trim_start_matches("./").to_ascii_lowercase();
+        let lower = norm.trim_start_lit("./").to_ascii_lowercase();
         self.files
             .values()
             .filter(|f| f.path.eq_ignore_ascii_case(&lower))
@@ -6016,8 +6306,8 @@ impl CodeGraph {
             let target_is_setter = s.signature.starts_with("@setter ");
             let owner_type_lower: Option<String> = s
                 .qualified_name
-                .rsplit_once("::")
-                .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner).to_ascii_lowercase())
+                .rsplit_once_cc()
+                .map(|(owner, _)| owner.rsplit_cc().next().unwrap_or(owner).to_ascii_lowercase())
                 .filter(|o| o.len() >= 3);
             let importing_files: HashSet<i64> = {
                 let mut set: HashSet<i64> = self
@@ -6109,11 +6399,11 @@ impl CodeGraph {
                             .trim();
                         if matches!(rt, "self" | "this" | "Self" | "cls") {
                             if let Some((caller_owner, _)) = caller_qname
-                                .rsplit_once("::")
+                                .rsplit_once_cc()
                                 .or_else(|| caller_qname.rsplit_once('.'))
                             {
                                 let co_short = caller_owner
-                                    .rsplit("::")
+                                    .rsplit_cc()
                                     .next()
                                     .unwrap_or(caller_owner)
                                     .rsplit('.')
@@ -6128,7 +6418,7 @@ impl CodeGraph {
                             }
                         } else {
                             let r_tail = rt
-                                .rsplit("::")
+                                .rsplit_cc()
                                 .next()
                                 .unwrap_or(rt)
                                 .rsplit('.')
@@ -6233,7 +6523,7 @@ impl CodeGraph {
                 return true;
             }
             if s.kind == SymbolKind::Method {
-                if let Some((owner_q, _)) = s.qualified_name.rsplit_once("::") {
+                if let Some((owner_q, _)) = s.qualified_name.rsplit_once_cc() {
                     if interface_owners.contains(&(s.file_id, owner_q)) {
                         return true;
                     }
@@ -6253,7 +6543,7 @@ impl CodeGraph {
                             if callable_owners.contains(&(s.file_id, cur)) {
                                 return true;
                             }
-                            if let Some((parent, _)) = cur.rsplit_once("::") {
+                            if let Some((parent, _)) = cur.rsplit_once_cc() {
                                 cur = parent;
                             } else {
                                 break;
