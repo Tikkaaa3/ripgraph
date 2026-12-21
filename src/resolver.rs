@@ -1201,7 +1201,7 @@ pub(crate) fn swift_target(path: &str) -> (&str, bool, &str) {
 /// The package part of a Java source path: the directories below the last source-root segment
 /// (`java`, `src`, `test`, `tests`, `main`), so `src/test/java/p/A.java` and
 /// `src/main/java/p/B.java` share `p`. Without such a segment, the parent directory.
-fn java_package_dir(rel_path: &str) -> &str {
+pub(crate) fn java_package_dir(rel_path: &str) -> &str {
     let dir = parent_dir(rel_path);
     let mut start = 0usize;
     let mut pos = 0usize;
@@ -1213,6 +1213,243 @@ fn java_package_dir(rel_path: &str) -> &str {
         pos = next;
     }
     &dir[start..]
+}
+
+/// The simple parameter types of a Java method signature (`public B set(final String s, int.. n)`
+/// gives `["String", "int[]"]`), `None` when it cannot be read.
+fn java_param_types(sig: &str) -> Option<Vec<String>> {
+    let open = sig.find('(')?;
+    let mut depth = 0i32;
+    let mut close = None;
+    for (i, c) in sig[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inner = &sig[open + 1..close?];
+    let mut params: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut angle = 0i32;
+    for c in inner.chars() {
+        match c {
+            '<' => {
+                angle += 1;
+            }
+            '>' => {
+                angle -= 1;
+            }
+            ',' if angle == 0 => {
+                params.push(std::mem::take(&mut cur));
+            }
+            _ if angle == 0 => cur.push(c),
+            _ => {}
+        }
+    }
+    if !cur.trim().is_empty() {
+        params.push(cur);
+    }
+    params
+        .iter()
+        .map(|p| {
+            let words: Vec<&str> = p
+                .split_whitespace()
+                .filter(|w| !w.starts_with('@') && *w != "final")
+                .collect();
+            if words.len() < 2 {
+                return None;
+            }
+            let ty = words[..words.len() - 1].join("");
+            let (ty, varargs) = match ty.strip_suffix("...") {
+                Some(t) => (t.to_string(), true),
+                None => (ty, false),
+            };
+            let base = ty.rsplit('.').next().unwrap_or(&ty).to_string();
+            Some(if varargs { format!("{base}[]") } else { base })
+        })
+        .collect()
+}
+
+/// The one overload whose parameter types fit the call's argument hints (`?` unknown): none
+/// contradicts a shown type, and it matches the most shown types exactly.
+fn java_pick_overload(
+    cands: &[&ResolverSymbol],
+    hints: &[&str],
+    params: &HashMap<i64, Vec<String>>,
+) -> Option<usize> {
+    const ATOMIC: &[&str] = &[
+        "String", "int", "long", "short", "byte", "char", "boolean", "float", "double", "byte[]",
+        "char[]", "int[]", "long[]",
+    ];
+    let widens = |from: &str, to: &str| -> bool {
+        matches!(
+            (from, to),
+            ("int", "long" | "float" | "double" | "Integer" | "Number" | "Object")
+                | ("long", "float" | "double" | "Long" | "Number" | "Object")
+                | ("char", "int" | "long" | "Character" | "Object")
+                | ("float", "double" | "Float" | "Number" | "Object")
+                | ("double", "Double" | "Number" | "Object")
+                | ("boolean", "Boolean" | "Object")
+                | ("String", "CharSequence" | "Object" | "Comparable" | "Serializable")
+        )
+    };
+    let mut scored: Vec<(usize, usize)> = Vec::new();
+    for (i, c) in cands.iter().enumerate() {
+        let Some(ps) = params.get(&c.id) else {
+            return None;
+        };
+        if ps.len() != hints.len() {
+            continue;
+        }
+        let mut exact = 0usize;
+        let mut ok = true;
+        for (h, p) in hints.iter().zip(ps) {
+            if *h == "?" {
+                continue;
+            }
+            if h == p {
+                exact += 1;
+                continue;
+            }
+            let h_atomic = ATOMIC.contains(h);
+            let p_atomic = ATOMIC.contains(&p.as_str());
+            // A shown type that cannot convert to the parameter: a literal or array to another
+            // atomic type, a literal to a class (other than its box or `Object`), or an object to
+            // a primitive, `String` or array.
+            // A type parameter (`T`, `E2`) takes anything.
+            let p_generic = p.len() <= 2 && p.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            if !p_generic && ((h_atomic && !widens(h, p)) || (!h_atomic && p_atomic)) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            scored.push((i, exact));
+        }
+    }
+    let best = scored.iter().map(|s| s.1).max()?;
+    let top: Vec<usize> = scored.iter().filter(|s| s.1 == best).map(|s| s.0).collect();
+    (top.len() == 1 && (best > 0 || scored.len() == 1)).then(|| top[0])
+}
+
+/// Java: the nested class a supertype name means when the usual lookups find none.
+/// `Outer.Inner` names `Outer::Inner`; a simple name is a member type of an enclosing class or
+/// of one of that class's supertypes, innermost enclosing class first, nearest supertype first.
+#[allow(clippy::too_many_arguments)]
+fn java_nested_supertype<'a>(
+    file_id: i64,
+    sym_qname: &str,
+    supertype_name: &str,
+    short_sup: &str,
+    java_cands: &[&'a ResolverSymbol],
+    java_supers_by_class: &HashMap<(i64, &str), Vec<&str>>,
+    syms_by_name: &SymsByName<'a>,
+    file_by_id: &HashMap<i64, &FileRecord>,
+) -> Vec<&'a ResolverSymbol> {
+    let pkg_of = |fid: i64| file_by_id.get(&fid).map_or("", |f| java_package_dir(&f.path));
+    let caller_pkg = pkg_of(file_id);
+    let pick = |hits: Vec<&'a ResolverSymbol>| -> Vec<&'a ResolverSymbol> {
+        if hits.len() <= 1 {
+            return hits;
+        }
+        let same_pkg: Vec<&'a ResolverSymbol> =
+            hits.iter().copied().filter(|c| pkg_of(c.file_id) == caller_pkg).collect();
+        if same_pkg.len() == 1 {
+            same_pkg
+        } else {
+            Vec::new()
+        }
+    };
+    let base = supertype_name.split('<').next().unwrap_or(supertype_name).trim();
+    if base.contains('.') {
+        let want = base.replace('.', "::");
+        let hits: Vec<&'a ResolverSymbol> = java_cands
+            .iter()
+            .copied()
+            .filter(|c| {
+                let q = c.qualified_name();
+                q == want
+                    || q.ends_with(&format!("::{want}"))
+                    || (q.contains("::") && want.ends_with(&format!("::{q}")))
+            })
+            .collect();
+        return pick(hits);
+    }
+    // The class symbol a supertype name of class `(fid, q)` refers to, when it is unambiguous.
+    let class_of = |fid: i64, name: &str| -> Option<&'a ResolverSymbol> {
+        let short = name.split('<').next().unwrap_or(name).trim();
+        let short = short.rsplit('.').next().unwrap_or(short);
+        let cands: Vec<&'a ResolverSymbol> = syms_by_name
+            .get(short)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|c| {
+                java_class_kind(c.kind)
+                    && file_by_id.get(&c.file_id).is_some_and(|f| f.language == Language::Java)
+            })
+            .collect();
+        let same_file: Vec<&'a ResolverSymbol> = cands.iter().copied().filter(|c| c.file_id == fid).collect();
+        if same_file.len() == 1 {
+            return Some(same_file[0]);
+        }
+        let top: Vec<&'a ResolverSymbol> = cands.iter().copied().filter(|c| c.qualified_name() == c.name()).collect();
+        if top.len() == 1 {
+            return Some(top[0]);
+        }
+        let fpkg = pkg_of(fid);
+        let same_pkg: Vec<&'a ResolverSymbol> = top.iter().copied().filter(|c| pkg_of(c.file_id) == fpkg).collect();
+        (same_pkg.len() == 1).then(|| same_pkg[0])
+    };
+    let mut scope = sym_qname;
+    while let Some((enc, _)) = scope.rsplit_once_cc() {
+        let mut frontier: Vec<(i64, String)> = vec![(file_id, enc.to_string())];
+        let mut seen: HashSet<(i64, String)> = HashSet::default();
+        seen.extend(frontier.iter().cloned());
+        for _ in 0..6 {
+            let mut next: Vec<(i64, String)> = Vec::new();
+            for (fid, q) in &frontier {
+                for sup in java_supers_by_class.get(&(*fid, q.as_str())).into_iter().flatten() {
+                    let Some(sc) = class_of(*fid, sup) else {
+                        continue;
+                    };
+                    let want = format!("{}::{}", sc.qualified_name(), short_sup);
+                    let hits: Vec<&'a ResolverSymbol> = java_cands
+                        .iter()
+                        .copied()
+                        .filter(|c| c.file_id == sc.file_id && c.qualified_name() == want)
+                        .collect();
+                    if !hits.is_empty() {
+                        return pick(hits);
+                    }
+                    let key = (sc.file_id, sc.qualified_name().to_string());
+                    if seen.insert(key.clone()) {
+                        next.push(key);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        scope = enc;
+    }
+    Vec::new()
+}
+
+fn java_class_kind(k: SymbolKind) -> bool {
+    matches!(
+        k,
+        SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Enum
+    )
 }
 
 /// Among candidates that are copies of one file in two source trees (`guava/src/x/A.java`,
@@ -1229,6 +1466,7 @@ fn prefer_caller_tree<T>(cands: &mut Vec<T>, caller_path: &str, paths: &[&str]) 
     let twin = |a: &str, b: &str| under(a, b) || under(b, a);
     let has_twin = |i: usize| paths.iter().enumerate().any(|(j, p)| j != i && twin(paths[i], p));
     if !(0..paths.len()).any(has_twin) {
+        java_copies_keep_main(cands, caller_path, paths);
         return;
     }
     let depth: Vec<usize> = paths
@@ -1241,8 +1479,53 @@ fn prefer_caller_tree<T>(cands: &mut Vec<T>, caller_path: &str, paths: &[&str]) 
             !(0..paths.len()).any(|j| j != i && twin(paths[i], paths[j]) && depth[j] > depth[i])
         })
         .collect();
+    let kept_paths: Vec<&str> = paths.iter().zip(&keep).filter(|(_, k)| **k).map(|(p, _)| *p).collect();
     let mut k = keep.iter();
     cands.retain(|_| *k.next().unwrap_or(&true));
+    java_copies_keep_main(cands, caller_path, &kept_paths);
+}
+
+/// Copies of one Java class in several source trees that none of them shares with the caller
+/// (`guava/src/..`, `android/guava/src/..` and `guava-gwt/src-super/../super/..` for a caller in
+/// `guava-tests/`): keep the main tree's copy, the one with the shortest path.
+fn java_copies_keep_main<T>(cands: &mut Vec<T>, caller_path: &str, paths: &[&str]) {
+    if cands.len() < 2 || paths.len() != cands.len() || !paths.iter().all(|p| p.ends_with(".java")) {
+        return;
+    }
+    let Some(main) = (0..paths.len()).min_by_key(|&i| (paths[i].len(), paths[i])) else {
+        return;
+    };
+    let main_path = paths[main];
+    let (main_dir, base) = main_path.rsplit_once('/').unwrap_or(("", main_path));
+    let pkg = java_package_dir(main_path);
+    let copy_of_main = |p: &str| {
+        let (dir, b) = p.rsplit_once('/').unwrap_or(("", p));
+        b == base && (dir == main_dir || (!pkg.is_empty() && (dir == pkg || dir.ends_with(&format!("/{pkg}")))))
+    };
+    if !paths.iter().all(|p| copy_of_main(p)) {
+        return;
+    }
+    // A caller inside one of the trees keeps that tree's copy; otherwise the main tree's.
+    let depth: Vec<usize> = paths.iter().map(|p| crate::graph::shared_dir_prefix_depth(caller_path, p)).collect();
+    let max_d = depth.iter().copied().max().unwrap_or(0);
+    let main = if depth.iter().any(|&d| d != max_d) {
+        let closest: Vec<usize> = (0..paths.len()).filter(|&i| depth[i] == max_d).collect();
+        if closest.len() != 1 {
+            return;
+        }
+        closest[0]
+    } else {
+        if paths.iter().filter(|p| p.len() == main_path.len()).count() > 1 {
+            return;
+        }
+        main
+    };
+    let mut i = 0usize;
+    cands.retain(|_| {
+        let keep = i == main;
+        i += 1;
+        keep
+    });
 }
 
 /// The platform family of a Kotlin multiplatform source set named in `path` (`ktor-io/jvm/src`,
@@ -1278,6 +1561,39 @@ fn kotlin_platform_family(path: &str) -> u8 {
 /// different platform families.
 fn kotlin_platforms_compatible(caller: &str, decl: &str) -> bool {
     let (a, b) = (kotlin_platform_family(caller), kotlin_platform_family(decl));
+    // `nonJvmMain` / `nonWasmMain`: every platform but the named one, so a JVM caller never sees
+    // a `nonJvm` declaration (nor a `nonJvm` caller a JVM one).
+    fn source_set(p: &str) -> Option<&str> {
+        let mut prev = "";
+        for seg in p.split('/') {
+            if prev == "src" {
+                if let Some(set) = seg.strip_suffix("Main").or_else(|| seg.strip_suffix("Test")) {
+                    return Some(set);
+                }
+            }
+            prev = seg;
+        }
+        None
+    }
+    let excludes = |non_set: Option<&str>, other: &str, other_family: u8| -> bool {
+        let Some(excluded) = non_set.and_then(|s| s.strip_prefix("non")) else {
+            return false;
+        };
+        let other_set = source_set(other).unwrap_or("");
+        match excluded {
+            "Jvm" => other_family == 1,
+            "Native" => other_family == 3,
+            "Js" => other_set == "js",
+            "Wasm" => other_set.starts_with("wasm"),
+            "Apple" => matches!(other_set, "apple" | "ios" | "macos" | "tvos" | "watchos" | "darwin")
+                || other_set.starts_with("ios")
+                || other_set.starts_with("macos"),
+            _ => false,
+        }
+    };
+    if excludes(source_set(decl), caller, a) || excludes(source_set(caller), decl, b) {
+        return false;
+    }
     a == 0 || b == 0 || a == b
 }
 
@@ -4810,6 +5126,28 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .filter_map(|(id, sig)| Some((id, crate::swift_args::parse(&sig)?)))
             .collect()
     });
+    // Java overloads of one name in one class: their parameter types, so a call whose
+    // arguments show their types (`ParsedCall::labels` `@jargs:..`) links the overload they fit.
+    let java_overload_params: HashMap<i64, Vec<String>> = {
+        let mut groups: HashMap<(i64, &str), Vec<i64>> = HashMap::default();
+        for s in &symbols {
+            if s.kind == SymbolKind::Method
+                && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Java)
+            {
+                groups.entry((s.file_id, s.qualified_name())).or_default().push(s.id);
+            }
+        }
+        let ids: Vec<i64> = groups.into_values().filter(|v| v.len() > 1).flatten().collect();
+        if ids.is_empty() {
+            HashMap::default()
+        } else {
+            reader
+                .signatures_for_ids(&ids)?
+                .into_iter()
+                .filter_map(|(id, sig)| Some((id, java_param_types(&sig)?)))
+                .collect()
+        }
+    };
     // Ruby attribute readers and writers (`attr_reader :options`) by file and qualified name: a
     // receiverless `options` in the class's methods calls the reader (the caller maps skip
     // properties).
@@ -5057,6 +5395,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     {
         let mut inh_edges: Vec<ResolvedEdge> = Vec::new();
         let mut barrel_cache: BarrelCache = BarrelCache::new();
+        // Java: the declared supertype names of each class, for member types inherited by
+        // nested classes (`java_nested_supertype`).
+        let mut java_supers_by_class: HashMap<(i64, &str), Vec<&str>> = HashMap::default();
+        for (fid, q, sup) in &raw_supertypes {
+            if file_by_id.get(fid).is_some_and(|f| f.language == Language::Java) {
+                java_supers_by_class.entry((*fid, q.as_str())).or_default().push(sup.as_str());
+            }
+        }
         for (file_id, sym_qname, supertype_name) in &raw_supertypes {
             if let Some(ref sset) = scoped_set {
                 if !sset.contains(file_id) {
@@ -5207,6 +5553,37 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             Some(p) => scope = p,
                             None => break,
                         }
+                    }
+                }
+            }
+            // Java: a nested supertype named by its simple name is in scope as a member type of
+            // an enclosing class or of that class's supertypes (`class Builder extends
+            // AbstractBuilder<..>` inside `AccumulatorPathVisitor extends CountingPathVisitor` is
+            // `CountingPathVisitor.AbstractBuilder`); `Outer.Inner` names the nested class directly.
+            if scoped_chosen.is_empty()
+                && src_file_opt.is_some_and(|f| f.language == Language::Java)
+            {
+                if let Some(cands) = syms_by_name.get(short_sup) {
+                    let java_cands: Vec<&ResolverSymbol> = cands
+                        .iter()
+                        .copied()
+                        .filter(|c| {
+                            Some(c.id) != src_sym_id
+                                && is_class_like(c)
+                                && file_by_id.get(&c.file_id).is_some_and(|f| f.language == Language::Java)
+                        })
+                        .collect();
+                    if !java_cands.is_empty() {
+                        scoped_chosen = java_nested_supertype(
+                            *file_id,
+                            sym_qname,
+                            supertype_name,
+                            short_sup,
+                            &java_cands,
+                            &java_supers_by_class,
+                            &syms_by_name,
+                            &file_by_id,
+                        );
                     }
                 }
             }
@@ -7470,6 +7847,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if kt_infix {
             // Resolved only by the Kotlin extension tier.
         } else if let Some(recv_raw) = receiver {
+            // Go `routes[]`: an element of `routes` (see the parser), typed by the element type.
+            let go_elem_recv = src_file.language == Language::Go && recv_raw.ends_with("[]");
+            let recv_raw = if go_elem_recv { StrRef(&recv_raw[..recv_raw.len() - 2]) } else { recv_raw };
             let recv = recv_raw
                 .trim()
                 .trim_start_lit("this.")
@@ -8286,7 +8666,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         let Some((ref ct, src)) = cur_ty else {
                             break;
                         };
-                        let ct_short = ct.rsplit_cc().next().unwrap_or(ct);
+                        // `IOSpliterator<T>` / `IOComparator<? super T>`: look members up on the raw type.
+                        let ct_raw = ct.split('<').next().unwrap_or(ct).trim();
+                        let ct_short = ct_raw.rsplit_cc().next().unwrap_or(ct_raw);
+                        let ct_short = ct_short.rsplit('.').next().unwrap_or(ct_short);
                         // A C# call segment (`Handle()`, or the last one of a call receiver, whose
                         // marker is stripped): the method's return type, or an extension
                         // method's on this type.
@@ -8373,8 +8756,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             if rust_untyped_local {
                                 return None;
                             }
+                            // A Java instance chain (`delegate.getComparator().m()`) whose steps
+                            // were not typed: its last step is a call on another object, so the
+                            // caller's own class is no evidence of its type.
+                            let java_instance_chain = src_file.language == Language::Java
+                                && recv_is_call
+                                && recv_raw.contains('.')
+                                && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
+                            let tail_owner = if java_instance_chain { None } else { caller_owner_ref };
                             recv_types
-                                .receiver(caller_owner_ref, recv_tail, recv_is_call && is_php && recv_fn_call.is_none())
+                                .receiver(tail_owner, recv_tail, recv_is_call && is_php && recv_fn_call.is_none())
                                 // A Java call result (`BoundedInputStream.builder().m()`) typed as a
                                 // library type by a same-named field of another class
                                 // (`StringBuilderWriter.builder`) when repo methods carry the name.
@@ -8446,6 +8837,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         })
                 };
 
+                // Go element receiver: the element type of a named slice, array or map type
+                // (`type RouteList []Route`). A type with no element entry is already the
+                // element's: a `[]Segment` field or local is bound as `Segment`.
+                let inferred_type = if go_elem_recv {
+                    inferred_type.map(|(t, src)| {
+                        let short = t.trim_start_matches('*');
+                        let short = short.rsplit('.').next().unwrap_or(short);
+                        match field_type_by_owner.get(&(short, "[]")) {
+                            Some(e) => ((*e).to_string(), src),
+                            None => (t, src),
+                        }
+                    })
+                } else {
+                    inferred_type
+                };
                 if let Some((type_name, ty_src)) = inferred_type {
                     let php_qualified = src_file.language == Language::Php && type_name.contains('\\');
                     let ty = if php_qualified {
@@ -9022,6 +9428,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
             if resolved.is_empty() && !java_overloads.is_empty() {
+                // The overload the argument types fit, when the call shows them.
+                if let Some(hints) = call_labels.as_deref().and_then(|l| l.strip_prefix("@jargs:")) {
+                    let hints: Vec<&str> = hints.split(',').collect();
+                    if let Some(i) = java_pick_overload(&java_overloads, &hints, &java_overload_params) {
+                        resolved.push((java_overloads[i], 0.94, "typed_recv_scoped"));
+                        java_overloads.clear();
+                    }
+                }
                 for dst in java_overloads.drain(..) {
                     resolved.push((dst, 0.80, "overload_ambiguous"));
                 }
@@ -10882,6 +11296,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
 
+        // Kotlin multiplatform: a declaration in a source set of another platform family is not
+        // visible to the caller (a `jvmTest` call never reaches a `nonJvmMain` or `nativeMain` one).
+        if src_file.language == Language::Kotlin && resolved.len() > 1 {
+            let visible = |d: &ResolverSymbol| {
+                file_by_id
+                    .get(&d.file_id)
+                    .is_none_or(|f| f.language != Language::Kotlin || kotlin_platforms_compatible(&src_file.path, &f.path))
+            };
+            if resolved.iter().any(|(d, _, _)| visible(d)) {
+                resolved.retain(|(d, _, _)| visible(d));
+            }
+        }
+
         // Kotlin multiplatform: a call that reaches an `actual` declaration also calls its
         // `expect` declaration (same package, same name and kind); common code calling the
         // `expect` stays a caller of each platform's `actual`.
@@ -11129,6 +11556,22 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 | SymbolKind::Interface
                                 | SymbolKind::Trait
                         )
+                    })
+                    // The class the call names: `HeadersDataPool.borrow()` on an object that
+                    // inherits `borrow` from `DefaultPool` names `HeadersDataPool`, not `DefaultPool`.
+                    .filter(|c| {
+                        let named = receiver
+                            .as_deref()
+                            .map(|r| {
+                                let r = r.trim().trim_end_lit("::");
+                                let r = r.split('<').next().unwrap_or(r);
+                                r.rsplit_cc().next().unwrap_or(r).rsplit('.').next().unwrap_or(r).trim()
+                            })
+                            .unwrap_or("");
+                        named.is_empty()
+                            || matches!(named, "Self" | "Companion")
+                            || !named.starts_with(|ch: char| ch.is_uppercase())
+                            || c.name() == named
                     });
                 if let Some(cls) = owner_cls {
                     let is_same_owner = *file_id == cls.file_id

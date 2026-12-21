@@ -4810,6 +4810,23 @@ impl GraphStore {
 
     /// Signatures of every Swift function and method, for overload matching by argument labels
     /// (`swift_args`). Empty for repos without Swift.
+    /// The signatures of the given symbols (Java overloads, told apart by parameter types).
+    pub fn signatures_for_ids(&self, ids: &[i64]) -> Result<Vec<(i64, String)>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!("SELECT id, signature FROM symbols WHERE id IN ({ph})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn swift_callable_signatures(&self) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.signature FROM symbols s JOIN files f ON f.id = s.file_id

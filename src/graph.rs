@@ -39,6 +39,13 @@ fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
         && src.qualified_name.as_bytes()[ancestor.qualified_name.len()..].starts_with(b"::")
 }
 
+/// A single identifier (`caddycmd`, `os`): no member access, call, index or type assertion.
+fn is_plain_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 /// An operator function: its uses (`a < b`, `x[i]`, `f(x)` on a value, `x { }`) are not calls in
 /// the syntax tree, so the index never records them.
 fn is_operator_function(target: &Symbol, lang: crate::model::Language) -> bool {
@@ -2953,12 +2960,23 @@ impl CodeGraph {
         // A guess (a name-only tier, one of several imported methods, one of several lambda
         // members) to ANOTHER same-named symbol does not prove the site is not the target's.
         let mut resolved_call_names_at_line: HashSet<(i64, usize, &str)> = HashSet::new();
+        // Those guesses by site, checked below against the site's receiver: a guess that is the
+        // more specific match still rules the site out.
+        let mut guessed_other_at_line: HashMap<(i64, usize, &str), Vec<i64>> = HashMap::new();
         for e in &self.edges {
             if e.kind == EdgeKind::Calls || e.kind == EdgeKind::References {
                 let guess = is_name_only_detail(&e.detail)
                     || e.detail == "imported_file_method_multi"
                     || (e.detail == "kotlin_lambda_member" && e.weight < 0.75);
                 if guess && e.dst_symbol_id != Some(target.id) {
+                    if let (Some(ln), Some(dst_id)) = (e.line, e.dst_symbol_id) {
+                        if let Some(dst_sym) = self.symbols.get(&dst_id) {
+                            guessed_other_at_line
+                                .entry((e.src_file_id, ln, dst_sym.name.as_str()))
+                                .or_default()
+                                .push(dst_id);
+                        }
+                    }
                     continue;
                 }
                 if let (Some(ln), Some(dst_id)) = (e.line, e.dst_symbol_id) {
@@ -3141,6 +3159,42 @@ impl CodeGraph {
                 if resolved_call_names_at_line.contains(&(*fid, *line, target.name.as_str())) {
                     continue;
                 }
+                // A guess to another same-named symbol rules the site out when it is the more
+                // specific match: the receiver names the guessed symbol's owner type and not the
+                // target's (`val.(ConfigLoader).LoadConfig()`), or the guessed symbol is in the
+                // calling file or a file it imports while the target is in another file.
+                if let Some(dsts) = guessed_other_at_line.get(&(*fid, *line, target.name.as_str())) {
+                    let rl = recv.as_deref().unwrap_or("").to_ascii_lowercase();
+                    let target_owner_l = target
+                        .qualified_name
+                        .rsplit_once_cc()
+                        .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o).to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let names_target_owner = target_owner_l.len() >= 3 && rl.contains(&target_owner_l);
+                    let caller_imports = |dst_file: i64| {
+                        self.file_out.get(fid).is_some_and(|v| {
+                            v.iter().any(|&i| {
+                                let e = &self.edges[i];
+                                e.kind == EdgeKind::Imports && e.dst_file_id == dst_file
+                            })
+                        })
+                    };
+                    let more_specific = *fid != target.file_id
+                        && !names_target_owner
+                        && dsts.iter().filter_map(|d| self.symbols.get(d)).any(|d| {
+                            let d_owner_l = d
+                                .qualified_name
+                                .rsplit_once_cc()
+                                .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o).to_ascii_lowercase())
+                                .unwrap_or_default();
+                            (d_owner_l.len() >= 3 && rl.contains(&d_owner_l))
+                                || d.file_id == *fid
+                                || (caller_imports(d.file_id) && !caller_imports(target.file_id))
+                        });
+                    if more_specific {
+                        continue;
+                    }
+                }
                 // Inside the target's own body, a bare or `self`-like call that no edge resolved is
                 // treated as recursion the resolver left unlinked (or a call to the parent's method);
                 // a call on another receiver (a call result, a local) may be a real unlinked site.
@@ -3157,6 +3211,38 @@ impl CodeGraph {
                         }
                     };
                     if self_like {
+                        continue;
+                    }
+                    // Another receiver in the target's own body is usually delegation to another
+                    // type's same-named method (`os.Open(name)` in `OsFS.Open`, `self.seq.is_exact()`
+                    // in `is_exact`). It may be the target only when the receiver names the owner
+                    // type, or is a parameter the signature declares with the owner type
+                    // (`other.compareTo(..)` in `compareTo(Foo other)`).
+                    let r = recv.as_deref().map(str::trim).unwrap_or("");
+                    let owner_short = target
+                        .qualified_name
+                        .rsplit_once_cc()
+                        .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o))
+                        .unwrap_or("");
+                    let rl = r.to_ascii_lowercase();
+                    let names_owner = !owner_short.is_empty() && rl.contains(&owner_short.to_ascii_lowercase());
+                    let root = r
+                        .trim_start_matches(['&', '*', '$', '('])
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("");
+                    let param_of_owner_type = !root.is_empty()
+                        && !owner_short.is_empty()
+                        && target.signature.split_once('(').is_some_and(|(_, params)| {
+                            params.split([',', '(', ')']).any(|p| {
+                                let words: Vec<&str> = p
+                                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                    .filter(|w| !w.is_empty())
+                                    .collect();
+                                words.contains(&root) && words.contains(&owner_short)
+                            })
+                        });
+                    if !names_owner && !param_of_owner_type {
                         continue;
                     }
                 }
@@ -3234,6 +3320,16 @@ impl CodeGraph {
                                 .next()
                                 .map(|c| c.is_ascii_lowercase() || c == '_')
                                 .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        // Go reaches a free function through a package name only
+                        // (`caddycmd.LoadConfig`): a call on a value (`x.y.F()`, `f().F()`) is a
+                        // method call.
+                        // Go package names are lower case, so `ConfigLoader` (from
+                        // `val.(ConfigLoader)`) is a type.
+                        if src_lang == Some(crate::model::Language::Go)
+                            && (!is_plain_ident(rt) || rt.starts_with(|c: char| c.is_uppercase()))
                         {
                             continue;
                         }
@@ -3395,7 +3491,23 @@ impl CodeGraph {
                                 || (last.len() >= 5 && owner_l.contains(last))
                         })
                         .unwrap_or(false);
-                    if !importing_files.contains(fid) && !recv_matches {
+                    // Java classes of one package see each other without an import: a call on a
+                    // call result there (`delegate.getComparator().asComparator()`) may be the
+                    // target's. Plain variable receivers are left to the receiver checks, so
+                    // library calls (`list.size()`) in a large package never count.
+                    let java_same_pkg_call_result = recv.as_deref().is_some_and(|r| r.trim_end().ends_with(')'))
+                        // A static method is never called on a value.
+                        && !target.signature.split('(').next().unwrap_or("").split_whitespace().any(|w| w == "static")
+                        && match (self.files.get(fid), self.files.get(&target.file_id)) {
+                            (Some(cf), Some(tf)) => {
+                                cf.language == crate::model::Language::Java
+                                    && tf.language == crate::model::Language::Java
+                                    && crate::resolver::java_package_dir(&cf.path)
+                                        == crate::resolver::java_package_dir(&tf.path)
+                            }
+                            _ => false,
+                        };
+                    if !importing_files.contains(fid) && !recv_matches && !java_same_pkg_call_result {
                         continue;
                     }
                 }
@@ -4060,9 +4172,22 @@ impl CodeGraph {
         if !fwd_out.is_empty() {
             let out_edges = &fwd_out;
             let mut scored_fwd: Vec<(f64, &Symbol)> = Vec::new();
+            // At a site linked to its static method, the override links are dispatch guesses
+            // for callers of the overrides, not callees of this function (see the hop list).
+            let static_sites: HashSet<(Option<i64>, usize)> = out_edges
+                .iter()
+                .map(|&i| &self.edges[i])
+                .filter(|e| e.kind == EdgeKind::Calls && e.detail != "polymorphic_override")
+                .filter_map(|e| e.line.map(|l| (e.src_symbol_id, l)))
+                .collect();
             for &eidx in out_edges {
                 let e = &self.edges[eidx];
                 if e.kind != EdgeKind::Calls {
+                    continue;
+                }
+                if e.detail == "polymorphic_override"
+                    && e.line.is_some_and(|l| static_sites.contains(&(e.src_symbol_id, l)))
+                {
                     continue;
                 }
                 if let Some(dst_sid) = e.dst_symbol_id {
@@ -4111,9 +4236,21 @@ impl CodeGraph {
                         continue;
                     };
                     let mut cands: Vec<(f64, usize, &Symbol)> = Vec::new();
+                    // A call the resolver linked to its static method also links to that method's
+                    // overrides (`polymorphic_override`, for callers of an override). As a callee
+                    // the call names the static method: list only that one at such a site.
+                    let static_lines: HashSet<usize> = out_edges
+                        .iter()
+                        .map(|&i| &self.edges[i])
+                        .filter(|e| e.kind == EdgeKind::Calls && e.detail != "polymorphic_override")
+                        .filter_map(|e| e.line)
+                        .collect();
                     for &eidx in out_edges {
                         let e = &self.edges[eidx];
                         if e.kind != EdgeKind::Calls {
+                            continue;
+                        }
+                        if e.detail == "polymorphic_override" && e.line.is_some_and(|l| static_lines.contains(&l)) {
                             continue;
                         }
                         let Some(dst_sid) = e.dst_symbol_id else {

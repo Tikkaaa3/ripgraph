@@ -6574,13 +6574,13 @@ fn emit_extra_php_ruby_symbols<'a, 't>(
                             let mut cur = args.walk();
                             for ch in args.named_children(&mut cur) {
                                 if let Some(fname) = extract_ruby_symbol_arg_name(ctx.text(ch)) {
-                                    // The members are declared on the `Struct.new(..)` line; a
-                                    // `do .. end` body below is not theirs.
+                                    // A member spans the whole `X = Struct.new(..) do .. end`
+                                    // statement, as the reference indexes record it.
                                     ctx.symbols.push(make_sym(
                                         &fname,
                                         SymbolKind::Property,
                                         start_line,
-                                        r.start_position().row + 1,
+                                        end_line,
                                         true,
                                         Vec::new(),
                                         node,
@@ -6826,6 +6826,86 @@ fn csharp_chain_into<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize
     }
 }
 
+/// The types of a Java call's arguments where the syntax shows them (`"a"` String, `1` int,
+/// `new X(..)` X, `new byte[]{..}` byte[], `(T) x` T, `X.getInstance(..)` X), `?` elsewhere, as
+/// `@jargs:String,?,X`; `None` when no argument shows its type. Same-arity overloads are told
+/// apart by them.
+fn java_arg_type_hints<'a, 't>(call: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<Box<str>> {
+    let args = call.child_by_field_id(ctx.ids.f_arguments)?;
+    let mut cur = args.walk();
+    let mut out = String::from("@jargs:");
+    let mut any = false;
+    let mut n = 0usize;
+    for a in args.named_children(&mut cur) {
+        let k = ctx.kind_of(a);
+        if matches!(k, "line_comment" | "block_comment") {
+            continue;
+        }
+        let hint: Option<String> = match k {
+            "string_literal" | "text_block" => Some("String".into()),
+            "decimal_integer_literal" | "hex_integer_literal" | "octal_integer_literal" | "binary_integer_literal" => {
+                let t = ctx.text(a).trim();
+                Some(if t.ends_with(['l', 'L']) { "long" } else { "int" }.into())
+            }
+            "decimal_floating_point_literal" => {
+                let t = ctx.text(a).trim();
+                Some(if t.ends_with(['f', 'F']) { "float" } else { "double" }.into())
+            }
+            "character_literal" => Some("char".into()),
+            "true" | "false" => Some("boolean".into()),
+            "object_creation_expression" => {
+                let mut c2 = a.walk();
+                let anon = a.named_children(&mut c2).any(|c| ctx.kind_of(c) == "class_body");
+                a.child_by_field_id(ctx.ids.f_type)
+                    .map(|t| clean_java_csharp_type_name(ctx.text(t)))
+                    .filter(|t| !anon && !t.is_empty())
+                    .map(|t| t.rsplit('.').next().unwrap_or(&t).to_string())
+            }
+            "array_creation_expression" => a
+                .child_by_field_id(ctx.ids.f_type)
+                .map(|t| ctx.text(t).trim().to_string())
+                .filter(|t| is_ident(t))
+                .map(|t| format!("{t}[]")),
+            "cast_expression" => a
+                .child_by_field_id(ctx.ids.f_type)
+                .map(|t| clean_java_csharp_type_name(ctx.text(t)))
+                .filter(|t| !t.is_empty())
+                .map(|t| t.rsplit('.').next().unwrap_or(&t).to_string()),
+            // `MessageDigest.getInstance(..)`, `Charset.forName(..)`: a static factory of its class.
+            "method_invocation" => {
+                let obj = a.child_by_field_id(ctx.ids.f_object);
+                let name = a.child_by_field_id(ctx.ids.f_name).map(|nm| ctx.text(nm).trim());
+                match (obj, name) {
+                    (Some(o), Some(nm))
+                        if ctx.kind_of(o) == "identifier"
+                            && matches!(nm, "getInstance" | "valueOf" | "forName" | "newInstance") =>
+                    {
+                        let t = ctx.text(o).trim();
+                        t.starts_with(|c: char| c.is_ascii_uppercase()).then(|| t.to_string())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if n > 0 {
+            out.push(',');
+        }
+        n += 1;
+        match hint {
+            Some(h) if !h.contains(',') => {
+                out.push_str(&h);
+                any = true;
+            }
+            _ => out.push('?'),
+        }
+        if n > 12 {
+            return None;
+        }
+    }
+    any.then(|| out.into_boxed_str())
+}
+
 /// A Java call-on-call receiver rooted at a type as a chain (`Ordering.natural()`), so the
 /// resolver follows each step's return type. `None` when a step is not a plain identifier, field
 /// or call.
@@ -6884,12 +6964,26 @@ fn java_chain_receiver<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<
         }
     }
     let mut out = String::new();
-    // Only a static chain (`Type.factory().m()`): an instance chain's steps are often library
-    // calls the repo has no return type for, where the last step's name types it better.
-    (into(n, ctx, 0, &mut out)
-        && out.contains('.')
-        && out.starts_with(|c: char| c.is_ascii_uppercase()))
-    .then_some(out)
+    if !(into(n, ctx, 0, &mut out) && out.contains('.')) {
+        return None;
+    }
+    // A static chain (`Type.factory().m()`) is typed step by step from the type.
+    if out.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return Some(out);
+    }
+    // An instance chain on a field or local (`delegate.getComparator().m()`, `this.a.b().m()`):
+    // the resolver types it from the root's declared type, and when a step has no known return
+    // type, by the last step's name without assuming the caller's own class is the receiver
+    // (the last name alone, `getComparator`, read as `this.getComparator()`).
+    let chain = out.strip_prefix("this.").unwrap_or(&out);
+    let root = chain.split('.').next().unwrap_or("");
+    (chain.contains('.')
+        && chain.ends_with("()")
+        && root != "this"
+        && root != "super"
+        && root.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && is_ident(root))
+    .then(|| chain.to_string())
 }
 
 fn clean_java_csharp_receiver(raw: &str) -> String {
@@ -11825,7 +11919,7 @@ fn extract_call<'a, 't>(
                         callee_name: callee.to_string(),
                         line: call_line,
                         arg_count,
-                        labels: None,
+                        labels: java_arg_type_hints(node, ctx),
                     });
                 }
             }
@@ -12161,7 +12255,33 @@ fn extract_call<'a, 't>(
     let (receiver, callee) = if let Some((lhs, rhs)) = raw.rsplit_once("->") {
         (Some(clean_receiver(lhs)), rhs.trim())
     } else if let Some((lhs, rhs)) = raw.rsplit_once('.') {
-        (Some(clean_receiver(lhs)), rhs.trim())
+        // Go `routes[i].M()`: the receiver is an element of `routes`, marked `routes[]` so the
+        // resolver types it by the element type, never as the container's own type.
+        let lhs_t = lhs.trim();
+        // Go `val.(ConfigLoader).M()`: the receiver is a value of the asserted type.
+        let go_asserted = (ctx.language == Language::Go)
+            .then(|| lhs_t.strip_suffix(')'))
+            .flatten()
+            .and_then(|h| h.rsplit_once(".("))
+            .map(|(_, ty)| ty.trim().trim_start_matches('*'))
+            .map(|ty| ty.rsplit('.').next().unwrap_or(ty))
+            .filter(|ty| is_ident(ty));
+        let recv = match go_asserted {
+            Some(ty) => ty.to_string(),
+            None => clean_receiver(lhs),
+        };
+        let recv = if go_asserted.is_some() {
+            recv
+        } else if ctx.language == Language::Go
+            && lhs_t.ends_with(']')
+            && is_ident(&recv)
+            && lhs_t.strip_suffix(']').and_then(|h| h.rsplit_once('[')).is_some_and(|(b, _)| b.trim().ends_with(recv.as_str()))
+        {
+            format!("{recv}[]")
+        } else {
+            recv
+        };
+        (Some(recv), rhs.trim())
     } else if let Some((lhs, rhs)) = raw.rsplit_once_cc() {
         // Preserve `::` scoped module/crate paths (`app_core::store`, `crate::images`,
         // `std::fs`, `super::util`) AND preserve a trailing `::` on single-segment lowercase
@@ -13630,6 +13750,28 @@ fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
                 let raw = ctx.text(ty).trim();
                 let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
                 emit_rust_type_ref(leaf, line, ctx);
+            }
+        }
+        // `type RouteList []Route` / `[N]Route` / `map[K]Route`: the element type, as the
+        // pseudo-field `[]`, so an element receiver (`routes[i].M()`) is typed `Route`.
+        "type_spec" => {
+            let (Some(name), Some(tn)) =
+                (node.child_by_field_id(ctx.ids.f_name), node.child_by_field_id(ctx.ids.f_type))
+            else {
+                return;
+            };
+            let elem = match ctx.kind_of(tn) {
+                "slice_type" | "array_type" => tn.child_by_field_name("element"),
+                "map_type" => tn.child_by_field_id(ctx.ids.f_value),
+                _ => None,
+            };
+            if let Some(en) = elem {
+                let et = ctx.text(en).trim().trim_start_matches('*');
+                let et = et.rsplit('.').next().unwrap_or(et);
+                if is_ident(et) {
+                    let name = ctx.text(name).trim().to_string();
+                    ctx.field_types.push((name, "[]".to_string(), et.to_string()));
+                }
             }
         }
         _ => {}

@@ -463,7 +463,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             "type_identifier" | "new_expression",
         ) => true,
         (Language::Python, "type" | "except_clause" | "raise_statement") => true,
-        (Language::Go, "type_identifier" | "composite_literal") => true,
+        (Language::Go, "type_identifier" | "composite_literal" | "type_spec") => true,
         _ => false,
     };
     if is_type_ref {
