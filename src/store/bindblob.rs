@@ -3,7 +3,7 @@
 //! small `bindings` table; all other scopes are interned per file here.
 use crate::model::FastMap;
 use anyhow::{bail, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const FORMAT_VERSION: u8 = 1;
 
@@ -207,23 +207,14 @@ pub(crate) fn decode_triples(blob: &[u8], out: &mut Vec<(String, String, String)
     Ok(())
 }
 
-/// Fast scan for `@ret:<name>` or `@field:<name>` type hints without allocating.
-pub(crate) fn uses_ret_or_field_hint(blob: &[u8], names: &HashSet<&str>) -> Result<bool> {
-    if blob.is_empty() || names.is_empty() {
+/// Whether a binding has a type hint that `wanted` accepts, without allocating.
+pub(crate) fn uses_hint(blob: &[u8], wanted: impl Fn(&str) -> bool) -> Result<bool> {
+    if blob.is_empty() {
         return Ok(false);
     }
     let mut pos = 0;
     let strings = parse_string_table(blob, &mut pos)?;
-    let mut interesting = false;
-    for s in &strings {
-        if (s.starts_with("@ret:") || s.starts_with("@field:"))
-            && s.split_once(':').is_some_and(|(_, name)| names.contains(name))
-        {
-            interesting = true;
-            break;
-        }
-    }
-    if !interesting {
+    if !strings.iter().any(|s| wanted(s)) {
         return Ok(false);
     }
     let n = read_varint(blob, &mut pos)?;
@@ -231,14 +222,8 @@ pub(crate) fn uses_ret_or_field_hint(blob: &[u8], names: &HashSet<&str>) -> Resu
         let _sid = read_varint(blob, &mut pos)?;
         let _vid = read_varint(blob, &mut pos)?;
         let hid = read_varint(blob, &mut pos)?;
-        if let Some(hint) = strings.get(hid) {
-            if (hint.starts_with("@ret:") || hint.starts_with("@field:"))
-                && hint
-                    .split_once(':')
-                    .is_some_and(|(_, name)| names.contains(name))
-            {
-                return Ok(true);
-            }
+        if strings.get(hid).is_some_and(|hint| wanted(hint)) {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -271,9 +256,8 @@ mod tests {
         decode_triples(&blob, &mut triples).unwrap();
         assert_eq!(triples.len(), 3);
 
-        let hit: HashSet<&str> = ["make_thing"].into_iter().collect();
-        let miss: HashSet<&str> = ["other"].into_iter().collect();
-        assert!(uses_ret_or_field_hint(&blob, &hit).unwrap());
-        assert!(!uses_ret_or_field_hint(&blob, &miss).unwrap());
+        assert!(uses_hint(&blob, |hint| hint == "@ret:make_thing").unwrap());
+        // Module bindings are stored elsewhere.
+        assert!(!uses_hint(&blob, |hint| hint == "Foo").unwrap());
     }
 }

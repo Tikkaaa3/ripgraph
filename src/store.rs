@@ -18,6 +18,11 @@ use interface::Fingerprints;
 
 const SCHEMA_VERSION: &str = "61";
 
+/// Methods that run when their type is built: a call names the type instead.
+fn is_constructor_name(name: &str) -> bool {
+    matches!(name, "__init__" | "constructor" | "init" | "initialize" | "__construct")
+}
+
 /// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
 pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {
     format!("{alias}src_file_id IN ({files})")
@@ -3307,16 +3312,19 @@ impl GraphStore {
         writer.finish_diff()
     }
 
+    fn has_resolver_inputs(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='resolver_inputs')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// S2: load all files and their compact per-file resolver blobs in one table scan.
     /// Returns `Ok(None)` if `resolver_inputs` is absent or any file lacks an S2 blob,
     /// allowing fallback to the legacy 6-table loader (e.g., tests dropping `resolver_inputs`).
     pub(crate) fn load_resolver_blobs(&self) -> Result<Option<Vec<(FileRecord, i64, Vec<u8>)>>> {
-        let has_table: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='resolver_inputs')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_table {
+        if !self.has_resolver_inputs()? {
             return Ok(None);
         }
         let mut stmt = self.conn.prepare(
@@ -7969,9 +7977,8 @@ impl GraphStore {
         let skipped_callers = match file_map.get(&target.file_id) {
             Some(f) if direction != crate::model::ImpactDirection::Callees => {
                 // A constructor is called by its type's name.
-                let owner = target.qualified_name.rsplit_cc().nth(1).filter(|_| {
-                    matches!(target.name.as_str(), "__init__" | "constructor" | "init" | "initialize" | "__construct")
-                });
+                let owner =
+                    target.qualified_name.rsplit_cc().nth(1).filter(|_| is_constructor_name(&target.name));
                 let names: Vec<&str> = std::iter::once(target.name.as_str()).chain(owner).collect();
                 self.skipped_files_calling(&names, f.language)?
             }

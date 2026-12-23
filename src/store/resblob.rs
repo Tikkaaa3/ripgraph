@@ -448,17 +448,13 @@ pub(crate) enum ImportRows {
     PhpNamespace,
 }
 
-/// Decode one file's S2 resolver blob into the exact structures consumed by `resolver.rs`.
-pub(crate) fn decode(
-    file_id: i64,
-    first_sym_id: i64,
-    blob: &[u8],
-    import_rows: ImportRows,
-) -> Result<DecodedResolverFile> {
-    let unpacked = super::unpack_blob(blob)?;
-    let blob = unpacked.as_ref();
+/// The interface section of an unpacked blob, the local section, the interface's string table and
+/// the position after it.
+type Sections<'b> = (&'b [u8], &'b [u8], Vec<&'b str>, usize);
+
+fn sections(blob: &[u8]) -> Result<Sections<'_>> {
     if blob.is_empty() {
-        bail!("empty resolver blob for file_id {}", file_id);
+        bail!("empty resolver blob");
     }
     let mut pos = 0usize;
     let ver = read_u8(blob, &mut pos)?;
@@ -473,16 +469,38 @@ pub(crate) fn decode(
     let local = &blob[pos + iface_len..];
 
     let mut ipos = 0usize;
-    let mut lpos = 0usize;
-
     let _lang = read_u8(iface, &mut ipos)?;
     let _meta = read_u8(iface, &mut ipos)?;
-
     let n_strings = read_varint(iface, &mut ipos)?;
     let mut strings: Vec<&str> = Vec::with_capacity(n_strings);
     for _ in 0..n_strings {
         strings.push(read_str(iface, &mut ipos)?);
     }
+    Ok((iface, local, strings, ipos))
+}
+
+/// The names of the file's functions whose return type `wanted` accepts, and of such fields.
+pub(crate) fn members_of_type(blob: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+    if !sections(super::unpack_blob(blob)?.as_ref())?.2.iter().any(|s| wanted(s)) {
+        return Ok(Vec::new());
+    }
+    let file = decode(0, 0, blob, ImportRows::None)?;
+    let returns = file.fn_returns.iter().filter(|f| wanted(f.return_type())).map(|f| f.name().to_owned());
+    let fields = file.field_types.into_iter().filter(|f| wanted(&f.3)).map(|f| f.2);
+    Ok(returns.chain(fields).collect())
+}
+
+/// Decode one file's S2 resolver blob into the exact structures consumed by `resolver.rs`.
+pub(crate) fn decode(
+    file_id: i64,
+    first_sym_id: i64,
+    blob: &[u8],
+    import_rows: ImportRows,
+) -> Result<DecodedResolverFile> {
+    let unpacked = super::unpack_blob(blob)?;
+    let (iface, local, strings, mut ipos) =
+        sections(unpacked.as_ref()).with_context(|| format!("file_id {file_id}"))?;
+    let mut lpos = 0usize;
 
     let n_syms = read_varint(iface, &mut ipos)?;
     let mut symbols = Vec::with_capacity(n_syms);

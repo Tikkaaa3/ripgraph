@@ -1,5 +1,7 @@
-use super::GraphStore;
+use super::{resblob, GraphStore};
+use crate::model::StrCc;
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -7,6 +9,7 @@ pub(crate) struct SyncInputs {
     symbols: HashMap<String, Vec<Definition>>,
     receiver_types: HashMap<String, Vec<(i64, String, String)>>,
     routes: HashSet<(i64, String)>,
+    supertypes: Vec<(String, String)>,
 }
 
 #[derive(PartialEq)]
@@ -32,6 +35,32 @@ fn changed_keys<T: PartialEq>(a: &HashMap<String, T>, b: &HashMap<String, T>) ->
     keys
 }
 
+fn last_segment(name: &str) -> &str {
+    name.rsplit(|c: char| matches!(c, ':' | '.' | '\\')).next().unwrap_or(name)
+}
+
+/// Every name reached from `start` over `steps`, `start` itself only if a step leads back to it.
+fn reach<'p>(start: &HashSet<String>, steps: impl Iterator<Item = (&'p String, &'p String)>) -> HashSet<String> {
+    let mut next: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (from, to) in steps {
+        next.entry(from).or_default().push(to);
+    }
+    let mut seen = HashSet::new();
+    let mut stack: Vec<&str> = start.iter().map(String::as_str).collect();
+    while let Some(name) = stack.pop() {
+        for &to in next.get(name).into_iter().flatten() {
+            if seen.insert(to.to_owned()) {
+                stack.push(to);
+            }
+        }
+    }
+    seen
+}
+
+fn names_any(text: &str, names: &HashSet<String>) -> bool {
+    !names.is_empty() && text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| names.contains(word))
+}
+
 impl GraphStore {
     // Keep ownership, multiplicity and declaration order. A set of bare signatures
     // loses changes such as moving the same method between two implementations.
@@ -40,8 +69,10 @@ impl GraphStore {
         let mut symbols = self.conn.prepare(
             "SELECT s.name, s.qualified_name, s.kind, s.signature, s.exported, s.is_test, f.is_module
              FROM symbols s JOIN files f ON f.id=s.file_id WHERE s.file_id=?1 ORDER BY s.id")?;
-        let mut fields = self.conn.prepare(
-            "SELECT owner_type, field_name, field_type FROM field_types WHERE file_id=?1 ORDER BY id")?;
+        let mut resolver_input = match self.has_resolver_inputs()? {
+            true => Some(self.conn.prepare("SELECT blob FROM resolver_inputs WHERE file_id=?1")?),
+            false => None,
+        };
         let mut literals = self.conn.prepare(
             "SELECT DISTINCT value FROM literals JOIN files ON files.id=literals.file_id
              WHERE file_id=?1 AND files.is_test=0",
@@ -50,6 +81,21 @@ impl GraphStore {
         ids.sort_unstable();
         ids.dedup();
         for file in ids {
+            let blob: Option<Option<Vec<u8>>> =
+                resolver_input.as_mut().map(|q| q.query_row([file], |r| r.get(0)).optional()).transpose()?;
+            if let Some(blob) = blob.flatten() {
+                let decoded = resblob::decode(file, 0, &blob, resblob::ImportRows::None)?;
+                for f in &decoded.fn_returns {
+                    let entry = (file, f.qualified_name().to_owned(), f.return_type().to_owned());
+                    inputs.receiver_types.entry(f.name().to_owned()).or_default().push(entry);
+                }
+                for (_, owner, field, ty) in decoded.field_types {
+                    inputs.receiver_types.entry(field).or_default().push((file, owner, ty));
+                }
+                for (_, class, base) in &decoded.supertypes {
+                    inputs.supertypes.push((last_segment(class).to_owned(), last_segment(base).to_owned()));
+                }
+            }
             let mut rows = symbols.query([file])?;
             while let Some(row) = rows.next()? {
                 let name: String = row.get(0)?;
@@ -65,26 +111,7 @@ impl GraphStore {
                 if crate::model::is_nested_sig(&def.signature) {
                     continue;
                 }
-                if matches!(def.kind.as_str(), "function" | "method") {
-                    if let Some(ret) =
-                        crate::resolver::extract_signature_return_type(&def.signature)
-                    {
-                        inputs
-                            .receiver_types
-                            .entry(name.clone())
-                            .or_default()
-                            .push((file, def.qualified_name.clone(), ret));
-                    }
-                }
                 inputs.symbols.entry(name).or_default().push(def);
-            }
-            let mut rows = fields.query([file])?;
-            while let Some(row) = rows.next()? {
-                inputs.receiver_types.entry(row.get(1)?).or_default().push((
-                    file,
-                    row.get(0)?,
-                    row.get(2)?,
-                ));
             }
             for value in literals.query_map([file], |row| row.get::<_, String>(0))? {
                 inputs.routes.insert((file, value?));
@@ -99,8 +126,48 @@ impl GraphStore {
         new: &SyncInputs,
         affected: &mut HashSet<i64>,
     ) -> Result<usize> {
-        let names = changed_keys(&old.symbols, &new.symbols);
+        let mut names = changed_keys(&old.symbols, &new.symbols);
+        let changed_defs = || {
+            names.iter().flat_map(|name| [old, new].into_iter().filter_map(move |i| i.symbols.get(name)).flatten())
+        };
+        let mut classes: HashSet<String> = changed_defs()
+            .filter(|d| matches!(d.kind.as_str(), "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|d| last_segment(&d.qualified_name).to_owned())
+            .collect();
+        for (a, b) in [(old, new), (new, old)] {
+            let other: HashSet<_> = b.supertypes.iter().collect();
+            classes.extend(a.supertypes.iter().filter(|p| !other.contains(p)).map(|p| p.0.clone()));
+        }
+        // A constructor is called by the name of its type, or of a type that inherits it.
+        let built: HashSet<String> = changed_defs()
+            .filter_map(|d| d.qualified_name.rsplit_once_cc())
+            .filter(|(_, name)| super::is_constructor_name(name))
+            .map(|(owner, _)| last_segment(owner).to_owned())
+            .collect();
+        if !classes.is_empty() || !built.is_empty() {
+            let bases = self.supertype_pairs(&old.supertypes)?;
+            names.extend(reach(&built, bases.iter().map(|(class, base)| (base, class))));
+            names.extend(built);
+            names.sort_unstable();
+            names.dedup();
+            self.extend_override_callers(&classes, &bases, affected)?;
+        }
         affected.extend(self.file_ids_referencing_names(&names)?);
+
+        // A Kotlin `actual` declaration links to its `expect` one without naming a file.
+        let mut actuals = self.conn.prepare(
+            "SELECT file_id FROM symbols WHERE name=?1 COLLATE NOCASE AND signature LIKE '%actual %'",
+        )?;
+        for name in &names {
+            let expected = |i: &SyncInputs| {
+                i.symbols.get(name).is_some_and(|defs| defs.iter().any(|d| d.signature.contains("expect ")))
+            };
+            if expected(old) || expected(new) {
+                for file in actuals.query_map([name], |r| r.get::<_, i64>(0))? {
+                    affected.insert(file?);
+                }
+            }
+        }
 
         // A heading with no previous outgoing edge can gain one when a name
         // becomes unambiguous. Match tokens with the resolver's exact rules.
@@ -158,8 +225,13 @@ impl GraphStore {
         }
 
         // A changed global type hint can redirect x.method() even when neither
-        // the method name nor any existing destination was edited.
-        let types = changed_keys(&old.receiver_types, &new.receiver_types);
+        // the method name nor any existing destination was edited. So can a class that comes or
+        // goes: for a variable of that type, and for what a function or field of that type gives.
+        let mut types = changed_keys(&old.receiver_types, &new.receiver_types);
+        if !classes.is_empty() {
+            types.extend(self.members_of_type(&classes)?);
+            types.extend(classes.iter().cloned());
+        }
         if !types.is_empty() {
             let types: HashSet<_> = types.iter().map(String::as_str).collect();
             let mut stmt = self
@@ -174,17 +246,14 @@ impl GraphStore {
                     affected.insert(fid);
                 }
             }
-            let mut stmt = self.conn.prepare(
-                "SELECT file_id, type_hint FROM bindings
-                 WHERE type_hint GLOB '@ret:*' OR type_hint GLOB '@field:*'",
-            )?;
+            let hint_changed = |hint: &str| match hint.strip_prefix("@ret:").or_else(|| hint.strip_prefix("@field:")) {
+                Some(name) => types.contains(name),
+                None => names_any(hint, &classes),
+            };
+            let mut stmt = self.conn.prepare("SELECT file_id, type_hint FROM bindings")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let hint = row.get_ref(1)?.as_str()?;
-                if hint
-                    .split_once(':')
-                    .is_some_and(|(_, name)| types.contains(name))
-                {
+                if hint_changed(row.get_ref(1)?.as_str()?) {
                     affected.insert(row.get(0)?);
                 }
             }
@@ -195,16 +264,100 @@ impl GraphStore {
             while let Some(row) = rows.next()? {
                 let fid = row.get(0)?;
                 if !affected.contains(&fid)
-                    && super::bindblob::uses_ret_or_field_hint(
-                        &super::unpack_blob(row.get_ref(1)?.as_blob()?)?,
-                        &types,
-                    )?
+                    && super::bindblob::uses_hint(&super::unpack_blob(row.get_ref(1)?.as_blob()?)?, hint_changed)?
                 {
                     affected.insert(fid);
                 }
             }
         }
         Ok(names.len())
+    }
+
+    /// `(class, base)` for every class, by last name, with the pairs in `old` added. A base known
+    /// by an import alias gets a pair to its own name.
+    fn supertype_pairs(&self, old: &[(String, String)]) -> Result<Vec<(String, String)>> {
+        let mut pairs = old.to_vec();
+        let mut stmt = self.conn.prepare("SELECT symbol_qname, supertype_name FROM supertypes")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let class = last_segment(row.get_ref(0)?.as_str()?);
+            pairs.push((class.to_owned(), last_segment(row.get_ref(1)?.as_str()?).to_owned()));
+        }
+        let bases: HashSet<&str> = pairs.iter().map(|(_, base)| base.as_str()).collect();
+        let mut aliases = Vec::new();
+        let mut stmt =
+            self.conn.prepare("SELECT alias, imported_name FROM imports WHERE alias IS NOT NULL AND imported_name IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (alias, name) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
+            if alias != name && bases.contains(alias) {
+                aliases.push((alias.to_owned(), name.to_owned()));
+            }
+        }
+        pairs.extend(aliases);
+        Ok(pairs)
+    }
+
+    /// Functions that return one of these classes, and fields that hold one.
+    fn members_of_type(&self, classes: &HashSet<String>) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        if !self.has_resolver_inputs()? {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare("SELECT blob FROM resolver_inputs")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.extend(resblob::members_of_type(row.get_ref(0)?.as_blob()?, |t| names_any(t, classes))?);
+        }
+        Ok(out)
+    }
+
+    /// A call on a base class also links to the overrides below it. When a class between the two
+    /// comes, goes or changes, those links change although no file on either side did.
+    /// `classes` changed. They are matched by name, so each stands for its namesakes too.
+    fn extend_override_callers(
+        &self,
+        classes: &HashSet<String>,
+        bases: &[(String, String)],
+        affected: &mut HashSet<i64>,
+    ) -> Result<()> {
+        let mut subs = reach(classes, bases.iter().map(|(class, base)| (base, class)));
+        let mut bases = reach(classes, bases.iter().map(|(class, base)| (class, base)));
+        subs.extend(classes.iter().cloned());
+        bases.extend(classes.iter().cloned());
+        let mut methods = self.conn.prepare(
+            "SELECT m.id, m.name, m.qualified_name FROM symbols c JOIN symbols m ON m.file_id=c.file_id
+             WHERE c.name=?1 COLLATE NOCASE AND m.kind='method'",
+        )?;
+        let mut methods_of = |class: &str| -> Result<Vec<(i64, String)>> {
+            let mut out = Vec::new();
+            let mut rows = methods.query([class])?;
+            while let Some(row) = rows.next()? {
+                let owner = row.get_ref(2)?.as_str()?.rsplit_once_cc().map(|(o, _)| last_segment(o));
+                if owner == Some(class) {
+                    out.push((row.get(0)?, row.get(1)?));
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            Ok(out)
+        };
+        let mut overriding: HashSet<String> = HashSet::new();
+        for class in &subs {
+            overriding.extend(methods_of(class)?.into_iter().map(|(_, name)| name));
+        }
+        let calls_code = crate::model::EdgeKind::Calls.as_code();
+        let mut callers = self.conn.prepare(&format!(
+            "SELECT DISTINCT src_file_id FROM edges WHERE dst_symbol_id=?1 AND kind={calls_code}"
+        ))?;
+        for class in &bases {
+            for (id, _) in methods_of(class)?.iter().filter(|(_, name)| overriding.contains(name)) {
+                for file in callers.query_map([id], |r| r.get::<_, i64>(0))? {
+                    affected.insert(file?);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The files whose imports may go through the package file (`__init__.py`, `index.ts`) of one of
@@ -334,7 +487,6 @@ impl ChangeSet {
         let mut find = store
             .conn
             .prepare_cached("SELECT id FROM files WHERE path=?1")?;
-        use rusqlite::OptionalExtension;
         for (rel, removing) in files
             .iter()
             .map(|f| (&f.parsed.rel_path, false))

@@ -1174,3 +1174,59 @@ fn sync_sees_a_config_file_that_git_brings_back() {
         assert_eq!(links_of(&tmp, "web/app/main.ts"), before);
     }
 }
+
+#[test]
+fn sync_redoes_calls_that_name_the_type_of_a_constructor_in_another_file() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Package.swift", "// swift-tools-version:5.5\n");
+    write_file(&tmp, "Sources/Kit/ToolSheet.swift", "public struct ToolSheet {\n  var title: String\n}\n");
+    write_file(
+        &tmp,
+        "Sources/Kit/Dump.swift",
+        "extension ToolSheet {\n  init(plainName: String) {\n    self.title = plainName\n  }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "Sources/Kit/Make.swift",
+        "func makeSheet() -> ToolSheet {\n  return ToolSheet(plainName: \"x\")\n}\n",
+    );
+    delete_and_restore(&tmp, "Sources/Kit/Dump.swift", "Sources/Kit/Make.swift");
+}
+
+#[test]
+fn sync_redoes_calls_on_a_type_that_comes_or_goes() {
+    // `Row` is only named in a doc comment, and the call does not name it at all.
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/Row.php", "<?php\nnamespace App;\nclass Row {\n    public function trimCells() {}\n}\n");
+    write_file(&tmp, "src/Other.php", "<?php\nnamespace App;\nclass Other {\n    public function trimCells() {}\n}\n");
+    write_file(
+        &tmp,
+        "src/Sheet.php",
+        "<?php\nnamespace App;\nclass Sheet {\n    /**\n     * @return \\App\\Row\n     */\n    public function headRow() {}\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/Use.php",
+        "<?php\nnamespace App;\nclass UseSheet {\n    public function go(Sheet $s) {\n        $s->headRow()->trimCells();\n    }\n}\n",
+    );
+    delete_and_restore(&tmp, "src/Row.php", "src/Use.php");
+}
+
+#[test]
+fn sync_redoes_override_links_when_a_class_between_them_comes_or_goes() {
+    let tmp = TempDir::new().unwrap();
+    let java = |name: &str, text: &str| write_file(&tmp, &format!("src/main/java/p/{name}.java"), &format!("package p;\n{text}"));
+    java("Source", "public interface Source {\n    String fetchText();\n}\n");
+    java("MiddleSource", "public abstract class MiddleSource implements Source {\n}\n");
+    java("FileSource", "public class FileSource extends MiddleSource {\n    public String fetchText() { return \"\"; }\n}\n");
+    java("Reader", "public class Reader {\n    String read(Source s) { return s.fetchText(); }\n}\n");
+    delete_and_restore(&tmp, "src/main/java/p/MiddleSource.java", "src/main/java/p/Reader.java");
+}
+
+#[test]
+fn sync_links_a_kotlin_actual_to_an_expect_that_comes_or_goes() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "lib/src/commonMain/kotlin/p/Common.kt", "package p\n\nexpect fun openLatch(): Int\n");
+    write_file(&tmp, "lib/src/jvmMain/kotlin/p/Jvm.kt", "package p\n\nactual fun openLatch(): Int = 1\n");
+    delete_and_restore(&tmp, "lib/src/commonMain/kotlin/p/Common.kt", "lib/src/jvmMain/kotlin/p/Jvm.kt");
+}
