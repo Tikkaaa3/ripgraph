@@ -5809,6 +5809,25 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if !inh_edges.is_empty() {
             writer.write_edges(&dedup_resolved_edges(inh_edges))?;
         }
+        // Stored edges come back in no order: put the bases of each class back in declared order,
+        // as in a fresh index (a class before its interfaces, Python's method resolution order).
+        if scoped_set.is_some() {
+            let mut declared_at: HashMap<(i64, &str), Vec<&str>> = HashMap::new();
+            for (fid, class, base) in &raw_supertypes {
+                let base = base.rsplit_cc().next().unwrap_or(base);
+                declared_at.entry((*fid, class)).or_default().push(base.rsplit('.').next().unwrap_or(base));
+            }
+            for (class, bases) in resolved_bases_by_sym_id.iter_mut().filter(|(_, bases)| bases.len() > 1) {
+                let Some(class) = sym_by_id.get(class) else { continue };
+                let names = declared_at.get(&(class.file_id, class.qualified_name()));
+                bases.sort_by_key(|id| {
+                    let base = sym_by_id.get(id);
+                    let at = base.and_then(|b| names?.iter().position(|n| *n == b.name()));
+                    let path = base.and_then(|b| file_by_id.get(&b.file_id)).map(|f| f.path.as_str());
+                    (at.unwrap_or(usize::MAX), path, base.map(|b| b.start_line))
+                });
+            }
+        }
     }
 
     // Build inheritance lookup for legacy fallback traversal. The lookups below borrow from
@@ -5858,6 +5877,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     let mut fn_return_type_by_owner: HashMap<(&str, &str), &str> = HashMap::new();
     let mut fn_return_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
+    // Java, Kotlin: methods that return the type they are called on (`B setFile(..)` of
+    // `AbstractBuilder<T, B extends AbstractBuilder<T, B>>`), by owner and name.
+    let mut returns_receiver: HashSet<(&str, &str)> = HashSet::new();
     // Return types of free functions only (no owner): `redirect()->route()` in PHP.
     let mut free_fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     for fr in &fn_returns {
@@ -5876,6 +5898,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .unwrap_or(false)
                 {
                     rty = clean_owner;
+                    if file_by_id.get(file_id).is_some_and(|f| matches!(f.language, Language::Java | Language::Kotlin)) {
+                        returns_receiver.insert((clean_owner, name));
+                    }
                 } else {
                     continue;
                 }
@@ -6052,6 +6077,44 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     ids.sort_unstable_by_key(|id| path_rank.get(id).copied());
                     ids
                 }))
+            };
+            // Java, Kotlin: the return type of method `m` that `class` inherits, with `None` for the
+            // type it is called on. Nothing when the nearest class that has `m` leaves the type open.
+            let inherited_return = |class: &ResolverSymbol, m: &str| -> Option<Option<&str>> {
+                let mut seen = vec![class.id];
+                let mut next = 0;
+                while next < seen.len() && seen.len() < 64 {
+                    for &base in resolved_bases_by_sym_id.get(&seen[next]).into_iter().flatten() {
+                        if seen.contains(&base) {
+                            continue;
+                        }
+                        seen.push(base);
+                        if methods_by_class_id.contains_key(&(base, m)) {
+                            let key = (sym_by_id.get(&base)?.name(), m);
+                            if fn_return_owner_conflicts.contains(&key) {
+                                return None;
+                            }
+                            if returns_receiver.contains(&key) {
+                                return Some(None);
+                            }
+                            return fn_return_type_by_owner.get(&key).map(|t| Some(*t));
+                        }
+                    }
+                    next += 1;
+                }
+                None
+            };
+            // The class of that name, when there is one (of two copies of a source tree, the caller's).
+            let only_class_named = |name: &str| -> Option<&ResolverSymbol> {
+                let path = |c: &ResolverSymbol| file_by_id.get(&c.file_id).map_or("", |f| f.path.as_str());
+                let mut classes: Vec<&ResolverSymbol> =
+                    syms_by_name.get(name)?.iter().copied().filter(|c| is_class_like(c)).collect();
+                let paths: Vec<&str> = classes.iter().map(|c| path(c)).collect();
+                prefer_caller_tree(&mut classes, &src_file.path, &paths);
+                match classes.as_slice() {
+                    [class] => Some(*class),
+                    _ => None,
+                }
             };
             let recv_types = RecvTypes {
                 field_type_by_owner: &field_type_by_owner,
@@ -8824,6 +8887,20 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 let first = tys.next()?;
                                 tys.all(|t| t == first).then_some(first)
                             };
+                            // An inherited method (`LockableFileWriter.builder().setFile(f)`, from
+                            // `AbstractOriginSupplier`). One that returns its receiver keeps the class.
+                            if own.is_none() && matches!(src_file.language, Language::Java | Language::Kotlin) {
+                                let class = chain_cls
+                                    .filter(|c| c.name() == ct_short)
+                                    .or_else(|| only_class_named(ct_short));
+                                if let Some(ret) = class.and_then(|c| inherited_return(c, m)) {
+                                    chain_cls = class.filter(|_| ret.is_none());
+                                    if let Some(t) = ret {
+                                        cur_ty = Some((t.to_string(), src));
+                                    }
+                                    continue;
+                                }
+                            }
                             let owner_short = ct_short.to_string();
                             cur_ty = own.or_else(ext).map(|s| ((*s).to_string(), src));
                             // A fluent step (`Builder setX(..)` on `Tailer::Builder`) keeps its class.

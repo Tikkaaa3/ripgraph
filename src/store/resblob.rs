@@ -153,6 +153,21 @@ pub(crate) fn encode_with_fingerprints(
         }
         sym_precomp.push((flags, rty));
     }
+    if matches!(pf.language, Language::Java | Language::Kotlin) {
+        let self_params: FastMap<&str, &str> = pf
+            .symbols
+            .iter()
+            .zip(&headers)
+            .filter(|(s, _)| matches!(s.kind, SymbolKind::Class | SymbolKind::Interface))
+            .filter_map(|(s, h)| Some((s.qualified_name.as_str(), interface::self_type_param(h, &s.name)?)))
+            .collect();
+        for (s, (_, rty)) in pf.symbols.iter().zip(sym_precomp.iter_mut()) {
+            let owner = s.qualified_name.rsplit_once_cc().map_or("", |(o, _)| o);
+            if rty.is_some() && self_params.get(owner).copied() == rty.as_deref() {
+                *rty = Some("Self".to_string());
+            }
+        }
+    }
 
     // Intern all interface-section strings in a file-local table.
     let mut strings: Vec<&str> = Vec::with_capacity(pf.symbols.len() * 2 + pf.imports.len() * 2);

@@ -985,3 +985,29 @@ fn a_build_package_below_a_source_root_is_indexed_and_synced() {
     assert_eq!(calls_at(&tmp, "build/Extra.java", 3), make);
     assert!(!output_indexed());
 }
+
+#[test]
+fn java_chain_over_inherited_builder_methods_keeps_the_builder() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/p/AbstractMaker.java",
+        "package p;\npublic abstract class AbstractMaker<T, B extends AbstractMaker<T, B>> {\n  public B withInput(String s) { return null; }\n  public abstract T makeIt();\n}\n",
+    );
+    for name in ["Lamp", "Chair"] {
+        write_file(
+            &tmp,
+            &format!("src/main/java/p/{name}.java"),
+            &format!("package p;\npublic class {name} {{\n  public static class Builder extends AbstractMaker<{name}, Builder> {{\n    public Builder setGloss(int g) {{ return this; }}\n    public {name} makeIt() {{ return null; }}\n  }}\n  public static Builder builder() {{ return new Builder(); }}\n}}\n"),
+        );
+    }
+    write_file(
+        &tmp,
+        "src/main/java/q/Use.java",
+        "package q;\nimport p.Chair;\nimport p.Lamp;\nclass Use {\n  void a() {\n    Lamp.builder()\n        .withInput(\"x\")\n        .setGloss(1)\n        .makeIt();\n  }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "q/Use.java", 7), ["AbstractMaker::withInput@src/main/java/p/AbstractMaker.java"]);
+    assert_eq!(calls_at(&tmp, "q/Use.java", 8), ["Lamp::Builder::setGloss@src/main/java/p/Lamp.java"]);
+    assert_eq!(calls_at(&tmp, "q/Use.java", 9), ["Lamp::Builder::makeIt@src/main/java/p/Lamp.java"]);
+}

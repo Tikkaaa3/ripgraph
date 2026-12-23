@@ -3450,6 +3450,7 @@ impl GraphStore {
         let mut headings = Vec::new();
         let mut fn_returns = Vec::new();
         let mut partial_classes: std::collections::HashSet<(i64, String)> = Default::default();
+        let mut self_params: std::collections::HashMap<(i64, String), String> = Default::default();
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
@@ -3496,6 +3497,14 @@ impl GraphStore {
                 fn_returns.push(FnReturn::new(file_id, &name, &qualified_name, &rty));
             }
 
+            if matches!(lang, Language::Java | Language::Kotlin)
+                && matches!(kind, SymbolKind::Class | SymbolKind::Interface)
+            {
+                if let Some(param) = interface::self_type_param(&sig, &name) {
+                    self_params.insert((file_id, qualified_name.clone()), param.to_string());
+                }
+            }
+
             if interface::is_partial_class(lang, kind, &sig) {
                 partial_classes.insert((file_id, qualified_name.clone()));
             }
@@ -3518,6 +3527,14 @@ impl GraphStore {
             for s in syms.iter_mut().filter(|s| s.file_private) {
                 let owner = s.qualified_name().rsplit_once_cc().map_or("", |(o, _)| o);
                 s.file_private = !partial_classes.contains(&(s.file_id, owner.to_string()));
+            }
+        }
+        if !self_params.is_empty() {
+            for f in &mut fn_returns {
+                let owner = f.qualified_name().rsplit_once_cc().map_or("", |(o, _)| o);
+                if self_params.get(&(f.file_id, owner.to_string())).is_some_and(|p| **p == *f.rty) {
+                    f.rty = "Self".into();
+                }
             }
         }
         Ok((syms, headings, fn_returns))

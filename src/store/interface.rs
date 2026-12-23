@@ -145,6 +145,34 @@ pub(super) fn java_return_type(sig: &str, name: &str) -> Option<String> {
     ok.then(|| ret.to_string())
 }
 
+/// The type parameter of a Java or Kotlin class that stands for the class itself: `B` of
+/// `AbstractBuilder<T, B extends AbstractBuilder<T, B>>`. A method that returns it returns the
+/// type it is called on.
+pub(super) fn self_type_param<'s>(sig: &'s str, class: &str) -> Option<&'s str> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let uses = |text: &'s str| {
+        text.match_indices(class).map(|(i, _)| i).filter(move |&i| {
+            !text[..i].ends_with(is_word) && text[i + class.len()..].starts_with('<')
+        })
+    };
+    let params = &sig[uses(sig).next()? + class.len() + 1..];
+    let param = uses(params).find_map(|i| {
+        let head = params[..i].trim_end();
+        let head = head.strip_suffix("extends").or_else(|| head.strip_suffix(':'))?.trim_end();
+        head.rsplit(|c: char| !is_word(c)).next().filter(|p| !p.is_empty())
+    });
+    param
+}
+
+#[test]
+fn self_type_params() {
+    let java = "public abstract class Base<T, B extends Base<T, B>> extends Other<T, B>";
+    assert_eq!(self_type_param(java, "Base"), Some("B"));
+    assert_eq!(self_type_param("interface Conf<out T : Conf<T, O>, O : Opt>", "Conf"), Some("T"));
+    assert_eq!(self_type_param("class Box<T extends List<T>>", "Box"), None);
+    assert_eq!(self_type_param("static class Builder<T> extends Outer.Builder<T>", "Builder"), None);
+}
+
 pub(super) fn php_return_type(sig: &str, doc: &str) -> Option<String> {
     let explicit = sig.rsplit_once(')').and_then(|(_, tail)| tail.trim().strip_prefix(':'));
     let raw = explicit.or_else(|| doc.split_once("@return").map(|(_, tail)| tail))?;
