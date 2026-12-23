@@ -803,3 +803,38 @@ fn java_static_import_links_to_the_method_of_the_named_class() {
     // Near miss: the calling class has the method, so the import does not count.
     assert_eq!(calls_at(&tmp, "q/Use.java", 14), ["Own::sureOf@src/q/Use.java"]);
 }
+
+#[test]
+fn a_name_imported_from_a_library_is_not_the_repo_one() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/Retry.kt",
+        "package q\n\nclass RetryConfig {\n    fun postpone(ms: Long) {}\n}\n\nfun String.shorten(): String = this\n",
+    );
+    write_file(
+        &tmp,
+        "src/Lib.kt",
+        "package r\n\nimport kotlinx.coroutines.postpone\nimport okio.lib.shorten\n\nfun a() {\n    postpone(5)\n    val s = \"abc\".shorten()\n}\n\nclass Own {\n    fun postpone(ms: Long) {}\n    fun b() {\n        postpone(5)\n    }\n}\n",
+    );
+    // Near miss: the import names the repo's own package.
+    write_file(&tmp, "src/Repo.kt", "package r\n\nimport q.shorten\n\nfun c() {\n    val s = \"abc\".shorten()\n}\n");
+    write_file(&tmp, "src/main/java/p/Spans.java", "package p;\npublic class Spans {\n  public static int onlyOne(int k) { return k; }\n}\n");
+    write_file(
+        &tmp,
+        "src/main/java/p/UseLib.java",
+        "package p;\nimport static java.util.Collections.onlyOne;\nclass UseLib {\n  void a() { onlyOne(1); }\n}\n",
+    );
+    write_file(&tmp, "app/Mail/Letter.php", "<?php\nnamespace App\\Mail;\nclass Letter {}\n");
+    write_file(&tmp, "app/Mail/A.php", "<?php\nnamespace App\\Mail;\nuse Symfony\\Mime\\Letter;\nclass A {\n    function f() { return new Letter(); }\n}\n");
+    write_file(&tmp, "app/Mail/B.php", "<?php\nnamespace App\\Mail;\nclass B {\n    function f() { return new Letter(); }\n}\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "Lib.kt", 7), Vec::<String>::new());
+    assert_eq!(calls_at(&tmp, "Lib.kt", 8), Vec::<String>::new());
+    // A method of the calling class is proven, whatever the file imports.
+    assert_eq!(calls_at(&tmp, "Lib.kt", 14), ["Own::postpone@src/Lib.kt"]);
+    assert_eq!(calls_at(&tmp, "Repo.kt", 6), ["shorten@src/Retry.kt"]);
+    assert_eq!(calls_at(&tmp, "UseLib.java", 4), Vec::<String>::new());
+    assert_eq!(calls_at(&tmp, "Mail/A.php", 5), Vec::<String>::new());
+    assert_eq!(calls_at(&tmp, "Mail/B.php", 4), ["Letter@app/Mail/Letter.php"]);
+}

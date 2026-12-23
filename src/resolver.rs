@@ -2232,6 +2232,32 @@ fn load_python_source_roots(repo_root: &Path, cfg_scan: &ConfigScan) -> Vec<Stri
 /// The package or namespace each Kotlin and PHP file declares.
 type DeclaredPackages = HashMap<i64, Box<str>>;
 
+/// Java and Kotlin: the package and the class of an import (`a.b` and `C` of `a.b.C.member`). The
+/// class is the first capitalized name; without one, the last name (`okio` and `buffer`).
+fn jvm_import_parts(raw: &str) -> (&str, &str) {
+    let mut start = 0;
+    let mut class = raw;
+    for seg in raw.split('.') {
+        class = seg;
+        if seg.starts_with(|c: char| c.is_uppercase()) {
+            break;
+        }
+        start += seg.len() + 1;
+    }
+    let start = start.min(raw.len() - class.len());
+    (raw[..start].trim_end_matches('.'), class)
+}
+
+/// Whether the last folders of `dir` spell `package` (`src/main/java/a/b` and `a.b`).
+fn dir_is_package(dir: &str, package: &str) -> bool {
+    let same = |d: u8, p: u8| d == p || (d == b'/' && p == b'.');
+    dir.len() >= package.len()
+        && dir.bytes().rev().zip(package.bytes().rev()).all(|(d, p)| same(d, p))
+        && (dir.len() == package.len()
+            || package.is_empty()
+            || dir.as_bytes()[dir.len() - package.len() - 1] == b'/')
+}
+
 /// Java and Kotlin: the file of the class an import names, be it `a.b.C`, a nested `a.b.C.D` or a
 /// member `a.b.C.m`. That file is called after the class and belongs to the package the import
 /// gives. A file of another package is another class, even when no other file has the name:
@@ -2243,18 +2269,7 @@ fn jvm_class_file(
     file_by_id: &HashMap<i64, &FileRecord>,
     declared: &DeclaredPackages,
 ) -> Option<i64> {
-    let mut start = 0;
-    let mut class = raw;
-    for seg in raw.split('.') {
-        class = seg;
-        if seg.starts_with(|c: char| c.is_uppercase()) {
-            break;
-        }
-        start += seg.len() + 1;
-    }
-    let start = start.min(raw.len() - class.len());
-    let package = raw[..start].trim_end_matches('.');
-    let path = raw[..start + class.len()].replace('.', "/");
+    let (package, class) = jvm_import_parts(raw);
     let mut best: Option<(usize, i64)> = None;
     let mut found = 0usize;
     let mut tied = false;
@@ -2264,12 +2279,7 @@ fn jvm_class_file(
         };
         let named = match (f.language, declared.get(&id)) {
             (Language::Kotlin, Some(p)) => **p == *package,
-            (Language::Java | Language::Kotlin, _) => {
-                let stem_path = f.path.rsplit_once('.').map_or(f.path.as_str(), |(p, _)| p);
-                stem_path
-                    .strip_suffix(path.as_str())
-                    .is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
-            }
+            (Language::Java | Language::Kotlin, _) => dir_is_package(parent_dir(&f.path), package),
             _ => false,
         };
         if !named {
@@ -5034,11 +5044,61 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
     }
+    // Java, Kotlin, PHP: the names a file imports one by one from a library (`import
+    // kotlinx.coroutines.delay`, `use Symfony\Component\Mime\Address`). In that file the name is
+    // the library's, whatever the repo calls the same. A name counts as the library's when the repo
+    // has neither its package nor its class; only names that a repo symbol carries are kept. With
+    // `as`, only the new name is taken.
+    let mut library_names: HashSet<(i64, &str)> = HashSet::new();
+    {
+        let mut packages: HashSet<&str> = HashSet::new();
+        for (_, module, _, _, _) in raw_imports.iter() {
+            let package = module.strip_prefix("__kt_package__:").or_else(|| module.strip_prefix("__php_ns__:"));
+            packages.extend(package);
+        }
+        let mut in_repo: HashMap<&str, bool> = HashMap::new();
+        for keep_repo_names in [true, false] {
+            for (fid, module, name, alias, _) in raw_imports.iter() {
+                let Some(name) = name.filter(|n| *n != "*") else { continue };
+                let Some(lang) = file_by_id.get(&fid).map(|f| f.language) else { continue };
+                if !matches!(lang, Language::Java | Language::Kotlin | Language::Php) {
+                    continue;
+                }
+                // The name borrowed from the symbol: the raw imports are freed below.
+                let Some(local) = syms_by_name.get(alias.unwrap_or(name)).and_then(|v| v.first()) else {
+                    continue;
+                };
+                let of_repo = *in_repo.entry(module).or_insert_with(|| {
+                    if lang == Language::Php {
+                        let path = module.trim_start_lit("function ").trim_start_lit("const ");
+                        let (namespace, last) = path.rsplit_once('/').unwrap_or(("", path));
+                        return path.contains(['{', '}'])
+                            || packages.contains(namespace)
+                            || (namespace.is_empty()
+                                && syms_by_name.get(last).is_some_and(|v| v.iter().any(|s| !declared.contains_key(&s.file_id))));
+                    }
+                    let (package, class) = jvm_import_parts(module);
+                    packages.contains(package)
+                        || syms_by_name.get(class).is_some_and(|v| {
+                            v.iter().any(|s| {
+                                file_by_id.get(&s.file_id).is_some_and(|f| {
+                                    f.language == Language::Java && dir_is_package(parent_dir(&f.path), package)
+                                })
+                            })
+                        })
+                });
+                if !of_repo && keep_repo_names {
+                    library_names.insert((fid, local.name()));
+                } else if of_repo && !keep_repo_names {
+                    library_names.remove(&(fid, local.name()));
+                }
+            }
+        }
+    }
     // Kotlin: the packages a file imports with `pkg.*`, and the names it imports one by one.
     let mut kotlin_star_pkgs: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut kotlin_named_imports: HashMap<(i64, usize), Vec<Box<str>>> = HashMap::new();
-    let mut kotlin_external_classes: HashSet<(i64, &str)> = HashSet::new();
-    for (fid, module, name, alias, _) in raw_imports.iter() {
+    for (fid, module, name, _, _) in raw_imports.iter() {
         // `import a.b.*` is module `a.b`; `import a.b.f` is module `a.b.f`, name `f`.
         let Some(name) = name else { continue };
         let pkg_path: &str = match module.strip_suffix(&*name).and_then(|m| m.strip_suffix('.')) {
@@ -5055,22 +5115,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
         let Some(&pkg) = package_ids.get(pkg_path) else {
-            // `import java.io.IOException`: a class of another library, which shadows the repo's
-            // same-named classes in this file (okio's `expect class IOException`). Kept only for
-            // names a repo class carries. `import java.io.IOException as JIOException` takes only
-            // the new name.
-            let local = alias.as_deref().unwrap_or(name);
-            if name != "*"
-                && local.starts_with(|c: char| c.is_ascii_uppercase())
-                && file_by_id.get(&fid).is_some_and(|f| f.language == Language::Kotlin)
-            {
-                // The name borrowed from the symbol: the raw imports are freed below.
-                if let Some(s) = syms_by_name.get(local).and_then(|v| {
-                    v.iter().find(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct))
-                }) {
-                    kotlin_external_classes.insert((fid, s.name()));
-                }
-            }
             continue;
         };
         if !file_by_id.get(&fid).is_some_and(|f| f.language == Language::Kotlin) {
@@ -6461,8 +6505,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            // `import java.io.IOException;`: the call constructs that class, not a repo one.
+            let library_class = library_names.contains(&(*file_id, callee_name.as_str()));
             // 1c. PHP: a class of the file's own namespace needs no `use`.
-            if class_hits.is_empty() && src_file.language == Language::Php {
+            if class_hits.is_empty() && src_file.language == Language::Php && !library_class {
                 if let Some(fid) = php_same_namespace_file(callee_name.as_str()) {
                     if let Some(list) = syms_by_file_name.get(&(fid, callee_name.as_str())) {
                         for s in list {
@@ -6473,13 +6519,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
-            // Kotlin `import java.io.IOException`: the call constructs that class, not a repo one.
-            let kt_external_class = src_file.language == Language::Kotlin
-                && kotlin_external_classes.contains(&(*file_id, callee_name.as_str()));
             // 2. Imported files (and Java same-package siblings). Not PHP: a `use` names one
             // class (bound in 1b), and another imported file's same-named class is either
             // imported under an alias or not imported at all.
-            if class_hits.is_empty() && src_file.language != Language::Php && !kt_external_class {
+            if class_hits.is_empty() && src_file.language != Language::Php && !library_class {
                 if let Some(imps) = file_imports {
                     for dst_fid in imps {
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
@@ -6510,7 +6553,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .is_none_or(|f| kotlin_platforms_compatible(&src_file.path, &f.path))
                 });
             }
-            if class_hits.is_empty() && src_file.language == Language::Java {
+            if class_hits.is_empty() && src_file.language == Language::Java && !library_class {
                 let sd = parent_dir(&src_file.path);
                 if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
                     for s in all_hits {
@@ -6525,7 +6568,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
             // 3. Unique repo-wide compatible type
-            if class_hits.is_empty() && !kt_external_class {
+            if class_hits.is_empty() && !library_class {
                 if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
                     let compat: Vec<&ResolverSymbol> = all_hits
                         .iter()
@@ -11429,6 +11472,37 @@ fn resolve_and_store_edges_impl<'s, 'w>(
 
         // However the receiver was typed.
         resolved.retain(|(dst, _, _)| !closed_here(dst));
+
+        // `import kotlinx.coroutines.delay`: a call by that name is the library's, so a repo
+        // declaration found by name alone is not it. What the calling class, its supertypes or the
+        // receiver's type prove stays. In Java and PHP an import names bare calls only; in Kotlin
+        // extension functions as well.
+        if (receiver.is_none() || src_file.language == Language::Kotlin)
+            && !resolved.is_empty()
+            && library_names.contains(&(*file_id, callee_name.as_str()))
+        {
+            // In this file: a function, or a method of a class around the call.
+            let around = |dst: &ResolverSymbol| {
+                dst.file_id == *file_id
+                    && dst.qualified_name().rsplit_once_cc().is_none_or(|(class, _)| {
+                        let class = class.strip_suffix("::Companion").unwrap_or(class);
+                        caller_qname.strip_prefix(class).is_some_and(|rest| rest.starts_with("::"))
+                    })
+            };
+            resolved.retain(|(dst, _, why)| {
+                around(dst)
+                    || !matches!(
+                        *why,
+                        "same_file"
+                            | "unique_global"
+                            | "low_conf_global"
+                            | "imported_file"
+                            | "imported_file_method"
+                            | "imported_file_method_multi"
+                            | "kotlin_ext"
+                    )
+            });
+        }
 
         // Polymorphic dispatch: when a call resolves to a base-class method (e.g.
         // `transport.handle_request(...)` -> `BaseTransport::handle_request`), also link to
