@@ -1230,3 +1230,19 @@ fn sync_links_a_kotlin_actual_to_an_expect_that_comes_or_goes() {
     write_file(&tmp, "lib/src/jvmMain/kotlin/p/Jvm.kt", "package p\n\nactual fun openLatch(): Int = 1\n");
     delete_and_restore(&tmp, "lib/src/commonMain/kotlin/p/Common.kt", "lib/src/jvmMain/kotlin/p/Jvm.kt");
 }
+
+#[test]
+fn rust_call_result_named_like_a_std_module_is_no_module() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n");
+    write_file(
+        &tmp,
+        "src/lib.rs",
+        "pub struct Execs { env: std::path::PathBuf }\nimpl Execs {\n    pub fn env(&mut self, k: &str) -> &mut Self { self }\n    pub fn run(&mut self) {}\n    pub fn var(&self) {}\n}\n\npub fn go(e: &mut Execs) {\n    e.env(\"A\").run();\n    std::env::var(\"A\");\n    use std::env;\n    env::var(\"A\");\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "src/lib.rs", 9), ["Execs::env@src/lib.rs", "Execs::run@src/lib.rs"]);
+    // Near miss: the module itself.
+    assert!(calls_at(&tmp, "src/lib.rs", 10).is_empty());
+    assert!(calls_at(&tmp, "src/lib.rs", 12).is_empty());
+}

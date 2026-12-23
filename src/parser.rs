@@ -751,7 +751,6 @@ fn parse_file_from_bytes_inner(
             0
         }),
         swift_params: Vec::new(),
-        rust_calls_on_results: Vec::new(),
     };
 
     let t_walk = if crate::timings_active() {
@@ -953,23 +952,6 @@ fn parse_file_from_bytes_inner(
                     c.caller_qualified_name = p.0.to_string();
                 }
             }
-        }
-    }
-
-    // Rust: `me.manifest().contents()` in a function that also has a variable `manifest`. The
-    // receiver is marked as a call (`manifest()`), so the variable's type is not taken for it.
-    for i in std::mem::take(&mut ctx.rust_calls_on_results) {
-        let call = &ctx.calls[i as usize];
-        let Some(recv) = call.receiver.as_deref() else { continue };
-        let mut scope = Some(call.caller_qualified_name.as_str());
-        let mut bound = false;
-        while let Some(s) = scope.filter(|_| !bound) {
-            bound = ctx.local_binding_index.get(s).is_some_and(|vars| vars.contains_key(recv));
-            scope = s.rsplit_once_cc().map(|(parent, _)| parent);
-        }
-        if bound {
-            let marked = format!("{recv}()");
-            ctx.calls[i as usize].receiver = Some(marked);
         }
     }
 
@@ -1704,8 +1686,6 @@ struct ExtractCtx<'a, 't> {
     // the children of `node`'s parent, and `sib_end` tracks the arena watermark after `node`'s children.
     ancestors: Vec<(Node<'t>, usize, usize, usize)>,
     sibling_arena: Vec<Node<'t>>,
-    /// Rust calls on the result of a method call (`me.manifest().contents()`), by index in `calls`.
-    rust_calls_on_results: Vec<u32>,
     /// See `ParsedFile::swift_params`.
     swift_params: Vec<(usize, Box<str>)>,
 }
@@ -12742,9 +12722,12 @@ fn extract_call<'a, 't>(
         }
     }
 
-    if ctx.language == Language::Rust && recv_clean.is_some() && is_rust_method_call_result(raw) {
-        ctx.rust_calls_on_results.push(ctx.calls.len() as u32);
-    }
+    // Rust: `me.manifest().contents()`. The receiver is marked as a call (`manifest()`), so that
+    // the type of a variable, field or module of that name is not taken for it.
+    let recv_clean = match recv_clean {
+        Some(r) if ctx.language == Language::Rust && is_rust_method_call_result(raw) => Some(r + "()"),
+        r => r,
+    };
     ctx.calls.push(ParsedCall {
         caller_qualified_name: ctx.current_caller(),
         receiver: recv_clean,
@@ -14420,7 +14403,6 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ancestors: Vec::with_capacity(64),
         sibling_arena: Vec::with_capacity(64),
         swift_params: Vec::new(),
-        rust_calls_on_results: Vec::new(),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);
 

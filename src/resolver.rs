@@ -8405,6 +8405,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .trim_start_lit("::")
                     .trim_end_lit("::");
                 let first_seg = clean_mod_recv.split("::").next().unwrap_or("");
+                // A module is written with `::` (`env::`); a plain lower-case name (`env`) is a value.
+                let is_value = !recv_raw.contains("::") && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
                 let is_rust_stdlib_root = matches!(first_seg, "std" | "core" | "alloc");
                 let is_rust_stdlib_mod = matches!(
                     recv_tail,
@@ -8470,9 +8472,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .is_some()
                     && resolve_rust_exact_submodule(src_file, first_seg, &path_to_id, &rust_crates)
                         .is_none();
-                if is_rust_stdlib_root
+                if (is_rust_stdlib_root && !is_value)
                     || is_inline_ext_crate
-                    || (!has_local_shadow && (is_ext_binding || is_rust_stdlib_mod))
+                    || (!has_local_shadow && !is_value && (is_ext_binding || is_rust_stdlib_mod))
                 {
                     results.set(CallResult::Outside);
                     continue;
