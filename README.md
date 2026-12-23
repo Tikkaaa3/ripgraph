@@ -345,7 +345,10 @@ SQLite may keep `-wal` and `-shm` files next to both index databases between run
 | `src/parser.rs` | Iterative 16-language Tree-sitter + script/SQL/Markdown AST, DI/barrel/macro/type-ref & test-block extractor |
 | `src/store.rs` | Incremental SQLite WAL store, `symbols_fts` FTS5 BM25, `file_roles` cache, `.git/info/exclude` & `--global` |
 | `src/git.rs` | `.gitignore`-aware parallel walker, `git log` co-change miner & `git diff` hunk parser |
-| `src/resolver.rs` | 3-layer import/barrel/workspace/`go.mod`, scoped call, inheritance, route/IPC, test & co-change resolver |
+| `src/resolver.rs` | Import/barrel/workspace/`go.mod`, inheritance, route/IPC, test & co-change resolver |
+| `src/resolver/calls/` | What each call refers to, one file per kind: receivers, known types, module paths, bare names, constructors, overrides |
+| `src/resolver/facts.rs` | What the resolver knows about each language: names too common to follow, overloads, types spread over files |
+| `src/call_result.rs` | Why each call has a link or not, which decides between `exact` and `partial` |
 | `src/graph.rs` | Hybrid FTS5 + IDF/PageRank retrieval, Hop 0..4+ impact traversal & BFS `find_shortest_paths` |
 | `src/reranker.rs` | Calibrated Laya `/v1/systemone` `choice` engine (risk triage, intent search, call disambiguation, role labels) |
 | `src/laya.rs` | 1-command Laya lifecycle manager (`install`, `start`, `stop`, `status`, `logs`) |
