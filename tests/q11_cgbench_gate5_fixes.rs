@@ -528,3 +528,21 @@ fn an_unlinked_java_call_makes_a_kotlin_answer_partial() {
     // Python can't call the Kotlin method, so its call says nothing.
     assert_eq!(coverage(&tmp, "src/p/Pong.kt:L4"), "exact");
 }
+
+#[test]
+fn go_element_of_a_slice_or_map_of_pointers_has_the_element_type() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "a.go",
+        "package x\n\ntype Target struct{ n int }\n\nfunc (t *Target) hashIt() uint64 { return 0 }\n\ntype Other struct{}\n\nfunc (o *Other) hashIt() uint64 { return 1 }\n\nfunc A(targets []*Target, rest ...*Other) {\n\ttargets[0].hashIt()\n\trest[0].hashIt()\n}\n\nfunc B(fs []func() *Target) {\n\tfs[0].hashIt()\n}\n\nfunc C(byName map[[2]int]*Target, k [2]int) {\n\tbyName[k].hashIt()\n\tall := []*Other{}\n\tall[0].hashIt()\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "a.go", 12), ["Target::hashIt@a.go"]);
+    assert_eq!(calls_at(&tmp, "a.go", 13), ["Other::hashIt@a.go"]);
+    // The element is a function: it has no methods of `Target`.
+    let f = calls_at(&tmp, "a.go", 17);
+    assert!(!f.iter().any(|c| c.starts_with("Target")), "{f:?}");
+    assert_eq!(calls_at(&tmp, "a.go", 21), ["Target::hashIt@a.go"]);
+    assert_eq!(calls_at(&tmp, "a.go", 23), ["Other::hashIt@a.go"]);
+}

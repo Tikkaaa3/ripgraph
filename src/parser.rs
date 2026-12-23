@@ -8934,6 +8934,29 @@ fn is_go_builtin_type(t: &str) -> bool {
     )
 }
 
+/// The type of a Go variable for its calls: of a slice, array or map the element's, because such a
+/// type has no methods of its own (`targets []*Target`, `byName map[string]*Target`).
+fn go_variable_type(raw: &str) -> String {
+    let after_map_key = |s: &str| {
+        let mut depth = 0i32;
+        s.char_indices().find_map(|(i, c)| {
+            depth += (c == '[') as i32 - (c == ']') as i32;
+            (c == ']' && depth == 0).then_some(i + 1)
+        })
+    };
+    let mut s = raw.trim();
+    loop {
+        let inner = match s.strip_prefix("map") {
+            Some(m) if m.starts_with('[') => after_map_key(m).and_then(|i| m.get(i..)),
+            _ => s.strip_prefix('*').or_else(|| s.strip_prefix("[]")),
+        };
+        match inner {
+            Some(inner) => s = inner.trim_start(),
+            None => return clean_go_type_name(s),
+        }
+    }
+}
+
 fn clean_go_type_name(raw: &str) -> String {
     let s = raw
         .trim()
@@ -9018,7 +9041,7 @@ fn extract_go_rhs_hint(val: Node, ctx: &ExtractCtx) -> Option<String> {
     }
     if ctx.kind_of(cur) == "composite_literal" {
         if let Some(tn) = cur.child_by_field_id(ctx.ids.f_type) {
-            let ty = clean_go_type_name(ctx.text(tn));
+            let ty = go_variable_type(ctx.text(tn));
             if !ty.is_empty() {
                 return Some(ty);
             }
@@ -10837,12 +10860,12 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             }
         }
         // Go function/method parameters (`r *http.Request, store *Store`)
-        (Language::Go, "parameter_declaration") => {
+        (Language::Go, "parameter_declaration" | "variadic_parameter_declaration") => {
             if ctx.active_fn_stack.is_empty() {
                 return;
             }
             if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
-                let fty = clean_go_type_name(ctx.text(t));
+                let fty = go_variable_type(ctx.text(t));
                 if !fty.is_empty() {
                     if let Some(fid) = std::num::NonZeroU16::new(ctx.ids.f_name) {
                         let mut cursor = node.walk();
@@ -10864,7 +10887,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     return;
                 }
                 if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
-                    let fty = clean_go_type_name(ctx.text(t));
+                    let fty = go_variable_type(ctx.text(t));
                     if !fty.is_empty() {
                         ctx.bind_local(var, fty);
                         return;

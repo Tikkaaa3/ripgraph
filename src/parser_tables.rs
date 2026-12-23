@@ -315,7 +315,10 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         (Language::Rust, "let_declaration") => true,
         (
             Language::Go,
-            "parameter_declaration" | "var_spec" | "short_var_declaration",
+            "parameter_declaration"
+                | "variadic_parameter_declaration"
+                | "var_spec"
+                | "short_var_declaration",
         ) => true,
         (
             Language::Java,
