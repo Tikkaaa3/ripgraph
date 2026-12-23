@@ -8833,14 +8833,25 @@ fn resolve_and_store_edges_impl<'s, 'w>(
 
                 // Go element receiver: the element type of a named slice, array or map type
                 // (`type RouteList []Route`). A type with no element entry is already the
-                // element's: a `[]Segment` field or local is bound as `Segment`.
+                // element's: a `[]Segment` field or local is bound as `Segment`. So is a
+                // `[]labels.Labels` one (`type Labels []Label`): when the element is a repo struct
+                // that can't have the method (it embeds nothing) and the bound type has it, the
+                // binding already named the element. An interface or library element may have it.
                 let inferred_type = if go_elem_recv {
                     inferred_type.map(|(t, src)| {
                         let short = t.trim_start_matches('*');
                         let short = short.rsplit('.').next().unwrap_or(short);
+                        let has = |ty: &str| syms_by_type_method.get(&(ty, callee_name.as_str())).is_some();
+                        let plain_struct = |ty: &str| {
+                            !supertypes_by_class.contains_key(ty)
+                                && syms_by_name.get(ty).is_some_and(|v| {
+                                    let mut types = v.iter().filter(|s| is_class_like(s) || s.kind == SymbolKind::Interface).peekable();
+                                    types.peek().is_some() && types.all(|s| s.kind == SymbolKind::Struct)
+                                })
+                        };
                         match field_type_by_owner.get(&(short, "[]")) {
-                            Some(e) => ((*e).to_string(), src),
-                            None => (t, src),
+                            Some(e) if has(e) || !has(short) || !plain_struct(e) => ((*e).to_string(), src),
+                            _ => (t, src),
                         }
                     })
                 } else {

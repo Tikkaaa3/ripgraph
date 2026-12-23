@@ -1,0 +1,97 @@
+//! Calls found or lost at the 99e3a9c cgbench gate, each rule with its own example and a near miss.
+
+use ripgraph::model::{EdgeKind, ImpactDirection};
+use ripgraph::packer::OutputFormat;
+use ripgraph::reranker::ClassifierBackend;
+use ripgraph::store::GraphStore;
+use std::fs;
+use tempfile::TempDir;
+
+fn write_file(dir: &TempDir, rel: &str, content: &str) {
+    let p = dir.path().join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, content).unwrap();
+}
+
+/// Call edges at `file:line` as destination `qualified_name@path`.
+fn calls_at(tmp: &TempDir, file: &str, line: usize) -> Vec<String> {
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let files = store.all_files().unwrap();
+    let fid = files.iter().find(|f| f.path.ends_with(file)).unwrap().id;
+    let qn = |id: Option<i64>| {
+        id.and_then(|id| symbols.iter().find(|s| s.id == id))
+            .map(|s| format!("{}@{}", s.qualified_name, s.file_path))
+            .unwrap_or_default()
+    };
+    let mut out: Vec<String> = store
+        .all_edges()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls && e.src_file_id == fid && e.line == Some(line))
+        .map(|e| qn(e.dst_symbol_id))
+        .collect();
+    out.sort();
+    out
+}
+
+#[allow(dead_code)]
+fn impact(tmp: &TempDir, spec: &str, direction: ImpactDirection) -> String {
+    ripgraph::run_multi_impact_with_options(
+        tmp.path(),
+        &[spec.to_string()],
+        None,
+        1,
+        1_000_000,
+        1_000_000,
+        true,
+        ClassifierBackend::None,
+        OutputFormat::Json,
+        false,
+        true,
+        direction,
+    )
+    .unwrap()
+}
+
+#[allow(dead_code)]
+fn coverage(tmp: &TempDir, spec: &str) -> String {
+    let out = impact(tmp, spec, ImpactDirection::Callers);
+    let at = out.find("\"coverage\": \"").unwrap_or_else(|| panic!("{out}"));
+    let rest = &out[at + "\"coverage\": \"".len()..];
+    rest[..rest.find('"').unwrap()].to_string()
+}
+
+#[test]
+fn go_element_of_a_slice_of_named_slices_keeps_the_bound_type() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "labels.go",
+        "package x\n\ntype Label struct{ Name string }\n\ntype Labels []Label\n\nfunc (ls Labels) Get(name string) string {\n\treturn \"\"\n}\n",
+    );
+    write_file(
+        &tmp,
+        "use.go",
+        "package x\n\nfunc use() string {\n\tvar series []Labels\n\treturn series[0].Get(\"name\")\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at5 = calls_at(&tmp, "use.go", 5);
+    assert!(at5.iter().any(|c| c.starts_with("Labels::Get@")), "{at5:?}");
+}
+
+#[test]
+fn go_element_of_a_named_slice_of_interfaces_is_not_the_slice() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "ast.go",
+        "package x\n\ntype Node interface{ Pos() int }\n\ntype Expr interface {\n\tNode\n}\n\ntype Exprs []Expr\n\nfunc (es Exprs) Pos() int {\n\treturn es[0].Pos()\n}\n\ntype Errs []error\n\nfunc (e Errs) Error() string {\n\treturn e[0].Error()\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    // The element is an `Expr`, which embeds `Node`, or a library type: never the slice itself.
+    for line in [12, 18] {
+        let at = calls_at(&tmp, "ast.go", line);
+        assert!(!at.iter().any(|c| c.starts_with("Exprs::") || c.starts_with("Errs::")), "{line}: {at:?}");
+    }
+}
