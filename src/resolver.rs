@@ -2229,6 +2229,82 @@ fn load_python_source_roots(repo_root: &Path, cfg_scan: &ConfigScan) -> Vec<Stri
     roots
 }
 
+/// The package or namespace each Kotlin and PHP file declares.
+type DeclaredPackages = HashMap<i64, Box<str>>;
+
+/// Java and Kotlin: the file of the class an import names, be it `a.b.C`, a nested `a.b.C.D` or a
+/// member `a.b.C.m`. That file is called after the class and belongs to the package the import
+/// gives. A file of another package is another class, even when no other file has the name:
+/// `java.nio.file.Path` is not the repo's `io/ktor/util/Path.kt`.
+fn jvm_class_file(
+    src_file: &FileRecord,
+    raw: &str,
+    stem_to_ids: &HashMap<&str, Vec<i64>>,
+    file_by_id: &HashMap<i64, &FileRecord>,
+    declared: &DeclaredPackages,
+) -> Option<i64> {
+    let mut start = 0;
+    let mut class = raw;
+    for seg in raw.split('.') {
+        class = seg;
+        if seg.starts_with(|c: char| c.is_uppercase()) {
+            break;
+        }
+        start += seg.len() + 1;
+    }
+    let start = start.min(raw.len() - class.len());
+    let package = raw[..start].trim_end_matches('.');
+    let path = raw[..start + class.len()].replace('.', "/");
+    let mut best: Option<(usize, i64)> = None;
+    let mut found = 0usize;
+    let mut tied = false;
+    for &id in stem_to_ids.get(class)? {
+        let Some(f) = file_by_id.get(&id).filter(|f| f.id != src_file.id) else {
+            continue;
+        };
+        let named = match (f.language, declared.get(&id)) {
+            (Language::Kotlin, Some(p)) => **p == *package,
+            (Language::Java | Language::Kotlin, _) => {
+                let stem_path = f.path.rsplit_once('.').map_or(f.path.as_str(), |(p, _)| p);
+                stem_path
+                    .strip_suffix(path.as_str())
+                    .is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
+            }
+            _ => false,
+        };
+        if !named {
+            continue;
+        }
+        found += 1;
+        let depth = crate::graph::shared_dir_prefix_depth(&src_file.path, &f.path);
+        match best {
+            Some((d, _)) if depth < d => {}
+            Some((d, _)) if depth == d => tied = true,
+            _ => {
+                best = Some((depth, id));
+                tied = false;
+            }
+        }
+    }
+    // Several source sets hold the class (guava's `android/` copy): the nearest one.
+    best.filter(|&(depth, _)| found == 1 || (depth >= 1 && !tied)).map(|(_, id)| id)
+}
+
+/// Java and Kotlin: a name written like a class (`Path`, `T`), not like a method or a constant
+/// (`sort`, `MAX_SIZE`).
+fn jvm_class_like(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_uppercase()) && (name.len() == 1 || name.contains(|c: char| c.is_lowercase()))
+}
+
+/// Java and Kotlin: whether an import names a member of a class (`a.b.C.sort`, `a.b.C.MAX_SIZE`)
+/// and not a class. It makes that one name visible: neither `C` nor its nested classes.
+fn names_jvm_member(language: Language, raw: &str) -> bool {
+    matches!(language, Language::Java | Language::Kotlin)
+        && raw
+            .rsplit_once('.')
+            .is_some_and(|(path, last)| last != "*" && !jvm_class_like(last) && path.split('.').any(jvm_class_like))
+}
+
 fn resolve_module_to_file(
     src_file: &FileRecord,
     raw_module: &str,
@@ -2240,6 +2316,7 @@ fn resolve_module_to_file(
     py_roots: &[String],
     all_path_segments: &HashSet<&str>,
     php_classes: &HashMap<String, Option<i64>>,
+    declared: &DeclaredPackages,
 ) -> Option<i64> {
     let raw = raw_module.trim().trim_matches('"').trim_matches('\'');
     if raw.is_empty() {
@@ -2621,8 +2698,14 @@ fn resolve_module_to_file(
             }
             None
         }
-        Language::Go | Language::Java | Language::CSharp | Language::Kotlin => {
-            if raw.starts_with("__kt_package__:") || raw.starts_with("__cs_namespace__:") {
+        Language::Java | Language::Kotlin => {
+            if raw.starts_with("__kt_package__:") {
+                return None;
+            }
+            jvm_class_file(src_file, raw, stem_to_ids, file_by_id, declared)
+        }
+        Language::Go | Language::CSharp => {
+            if raw.starts_with("__cs_namespace__:") {
                 return None;
             }
             let as_path = raw.replace('.', "/");
@@ -2631,16 +2714,15 @@ fn resolve_module_to_file(
             }
             // Suffix match on last 1–2 segments against repo file stems
             let tail = as_path.rsplit('/').next().unwrap_or(&as_path);
-            if let Some(ids) = stem_to_ids.get(tail) {
+            // C# `using A.B;` opens a namespace: a file that happens to be called `B.cs` is no
+            // part of it. Only `using static A.B;` and `using X = A.B;` name a type.
+            let names_type =
+                src_file.language != Language::CSharp || raw.starts_with("static ") || raw.contains('=');
+            if let Some(ids) = stem_to_ids.get(tail).filter(|_| names_type) {
                 if ids.len() == 1 && ids[0] != src_file.id {
                     return Some(ids[0]);
                 }
-                if ids.len() > 1
-                    && matches!(
-                        src_file.language,
-                        Language::Java | Language::CSharp | Language::Kotlin
-                    )
-                {
+                if ids.len() > 1 && src_file.language == Language::CSharp {
                     let suffix = format!("/{as_path}");
                     let suffix_matches: Vec<(i64, &str)> = ids
                         .iter()
@@ -2775,7 +2857,11 @@ fn resolve_module_to_file(
                     }
                     let stem_path = df.path.rsplit_once('.').map(|(p, _)| p).unwrap_or(&df.path);
                     let suffix_match = stem_path == norm || stem_path.ends_with(&suffix);
-                    if suffix_match || ids.len() == 1 {
+                    // A file that declares another namespace holds another class: `use Exception;`
+                    // is not `Illuminate\Foundation\Exceptions\Renderer\Exception`.
+                    let namespace = norm.rsplit_once('/').map_or("", |(ns, _)| ns);
+                    let same_namespace = declared.get(&id).is_none_or(|ns| **ns == *namespace);
+                    if same_namespace && (suffix_match || ids.len() == 1) {
                         let depth = crate::graph::shared_dir_prefix_depth(&src_file.path, &df.path);
                         let key = (usize::from(suffix_match), depth, id);
                         if best.map_or(true, |b| key.0 > b.0 || (key.0 == b.0 && key.1 > b.1)) {
@@ -3910,15 +3996,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // when two files claim the same name.
     let mut php_classes: HashMap<String, Option<i64>> = HashMap::new();
     // Owned: the import rows are freed before the call pass reads this.
-    let mut php_ns_by_file: HashMap<i64, Box<str>> = HashMap::new();
+    let mut declared: DeclaredPackages = HashMap::new();
     for (fid, module, _, _, _) in raw_imports.iter() {
+        if let Some(package) = module.strip_prefix("__kt_package__:") {
+            declared.entry(fid).or_insert_with(|| package.into());
+            continue;
+        }
         let Some(ns) = module.strip_prefix("__php_ns__:") else {
             continue;
         };
         let Some(f) = file_by_id.get(&fid).filter(|f| f.language == Language::Php) else {
             continue;
         };
-        php_ns_by_file.entry(fid).or_insert_with(|| ns.into());
+        declared.entry(fid).or_insert_with(|| ns.into());
         let stem = Path::new(&f.path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
         if stem.is_empty() {
             continue;
@@ -4000,6 +4090,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     &py_roots,
                     &all_path_segments,
                     &php_classes,
+                    &declared,
                 );
                 (k, res)
             })
@@ -4041,6 +4132,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             &py_roots,
             &all_path_segments,
             &php_classes,
+            &declared,
         )
     };
     let resolve_py_sub_cached =
@@ -4345,6 +4437,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let mut f_imp_files: HashSet<i64> = HashSet::new();
             let mut f_star_files: Vec<i64> = Vec::new();
             let mut f_imp_binds: HashMap<String, (i64, Option<String>)> = HashMap::new();
+            let mut f_more_binds: Vec<(String, i64)> = Vec::new();
             let mut f_go_pkg_binds: HashMap<String, Vec<i64>> = HashMap::new();
             let mut f_go_ext: HashSet<String> = HashSet::new();
             let mut f_rust_ext: HashSet<String> = HashSet::new();
@@ -4644,7 +4737,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     continue;
                 }
 
-                f_imp_files.insert(dst_file_id);
+                let jvm_member = names_jvm_member(src_file.language, raw_module);
+                if !jvm_member {
+                    f_imp_files.insert(dst_file_id);
+                }
                 if imported_name.as_deref() == Some("*") && !f_star_files.contains(&dst_file_id) {
                     f_star_files.push(dst_file_id);
                 }
@@ -4672,7 +4768,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         &barrel_named,
                         barrel_cache,
                     ) {
-                        f_imp_files.insert(real_fid);
+                        if !jvm_member {
+                            f_imp_files.insert(real_fid);
+                        }
                         (real_fid, Some(real_sid))
                     } else if iname == "default"
                         && matches!(
@@ -4818,7 +4916,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 effective_imported.map(|s| s.to_string())
                             }
                         });
-                    f_imp_binds.insert(k, (resolved_dst_fid, bound_orig_name));
+                    match f_imp_binds.get(&k) {
+                        Some(&(fid, _)) if jvm_member && src_file.language == Language::Java => {
+                            if fid != resolved_dst_fid {
+                                f_more_binds.push((k, resolved_dst_fid));
+                            }
+                        }
+                        _ => {
+                            f_imp_binds.insert(k, (resolved_dst_fid, bound_orig_name));
+                        }
+                    }
                 }
             }
 
@@ -4827,7 +4934,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 edges: dedup_resolved_edges(f_edges),
                 imp_files: f_imp_files,
                 star_files: f_star_files,
-                imp_binds: ImportBinds::from_map(f_imp_binds),
+                imp_binds: ImportBinds::from_map(f_imp_binds, f_more_binds),
                 go_pkg_binds: f_go_pkg_binds,
                 go_ext: NameSet::from_set(f_go_ext),
                 rust_ext: NameSet::from_set(f_rust_ext),
@@ -5511,14 +5618,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 && supertype_name == short_sup
                 && src_file_opt.is_some_and(|f| f.language == Language::Php)
             {
-                if let (Some(ns), Some(cands)) = (php_ns_by_file.get(file_id), syms_by_name.get(short_sup)) {
+                if let (Some(ns), Some(cands)) = (declared.get(file_id), syms_by_name.get(short_sup)) {
                     let hits: Vec<&ResolverSymbol> = cands
                         .iter()
                         .copied()
                         .filter(|c| {
                             Some(c.id) != src_sym_id
                                 && is_class_like(c)
-                                && php_ns_by_file.get(&c.file_id) == Some(ns)
+                                && declared.get(&c.file_id) == Some(ns)
                         })
                         .collect();
                     if hits.len() == 1 {
@@ -5928,7 +6035,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 if file_imp_binds.is_some_and(|b| b.contains_key(name)) {
                     return None;
                 }
-                let ns = php_ns_by_file.get(file_id)?;
+                let ns = declared.get(file_id)?;
                 php_classes
                     .get(format!("{ns}/{name}").as_str())
                     .copied()
@@ -8168,6 +8275,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             &py_roots,
                             &all_path_segments,
                             &php_classes,
+                            &declared,
                         )
                     };
                     if let Some(dst_fid) = inline_dst_fid {
@@ -8269,7 +8377,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
-            if resolved.is_empty() && !is_super_recv {
+            // Java, Kotlin: a statically imported method or constant is no class. In
+            // `transpose.edges()` next to `import static p.Graphs.transpose;`, or in
+            // `transpose(g).edges()`, the type comes from the variable or from what the call returns.
+            let member_import =
+                matches!(src_file.language, Language::Java | Language::Kotlin) && !jvm_class_like(recv_tail);
+            if resolved.is_empty() && !is_super_recv && !member_import {
                 if let Some(binds) = file_imp_binds {
                     if let Some((dst_fid, orig_name)) = binds.get(recv_tail) {
                         if let Some(orig) = orig_name {
@@ -8429,7 +8542,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 }
                             }
                         }
-                        if resolved.is_empty() {
+                        // A Java file is no namespace: what class `C` and its supertypes lack is not
+                        // a method of another class in `C`'s file.
+                        if resolved.is_empty() && src_file.language != Language::Java {
                             let is_rust_mod_ns = src_file.language == Language::Rust
                                 && recv_tail
                                     .chars()
@@ -9901,6 +10016,28 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            // Java: the calling class or one around it has a method of this name, its own or
+            // inherited. An anonymous class (`java_anon`) has those of its supertype as well.
+            let java_member_in_scope = || {
+                let has = |id: i64| {
+                    methods_by_class_id.get(&(id, callee_name.as_str())).is_some_and(|l| !l.is_empty())
+                        || !resolve_method_in_base_ids(id, callee_name).is_empty()
+                };
+                let mut scope = owner_caller;
+                while let Some((owner, _)) = scope.rsplit_once_cc() {
+                    if sym_by_file_qname.get(&(*file_id, owner)).is_some_and(|c| has(c.id)) {
+                        return true;
+                    }
+                    scope = owner;
+                }
+                java_anon.is_some_and(|ty| {
+                    syms_by_name.get(ty).into_iter().flatten().any(|c| {
+                        matches!(c.kind, SymbolKind::Class | SymbolKind::Interface)
+                            && file_by_id.get(&c.file_id).is_some_and(|f| f.language == Language::Java)
+                            && has(c.id)
+                    })
+                })
+            };
             // 1a: Explicit imported symbol binding (a renamed destructured local never names an import;
             // `const { t } = useI18n()` next to `import { t }` keeps today's import link; an array
             // element is positional and never names an import)
@@ -9909,7 +10046,25 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .as_ref()
                     .is_none_or(|(k, _, _, array)| !*array && k.as_str() == callee_name.as_str())
             {
-                if let Some(binds) = file_imp_binds {
+                // Java: `import static a.b.C.m;` brings the methods `m` of class `C`, its own or
+                // inherited, unless the calling class or one around it has an `m` too.
+                if src_file.language == Language::Java {
+                    for dst_fid in file_imp_binds.into_iter().flat_map(|b| b.files(callee_name.as_str())) {
+                        let class = file_by_id.get(&dst_fid).and_then(|f| {
+                            let stem = Path::new(&f.path).file_stem()?.to_str()?;
+                            sym_by_file_qname.get(&(dst_fid, stem)).copied()
+                        });
+                        let mut found: Vec<&ResolverSymbol> = Vec::new();
+                        if let Some(class) = class.filter(|_| !java_member_in_scope()) {
+                            found.extend(methods_by_class_id.get(&(class.id, callee_name.as_str())).into_iter().flatten());
+                            if found.is_empty() {
+                                found = resolve_method_in_base_ids(class.id, callee_name);
+                            }
+                        }
+                        found.retain(|m| arg_count.is_none_or(|k| m.matches_arity(k)));
+                        resolved.extend(found.into_iter().map(|m| (m, 1.0, "imported_symbol")));
+                    }
+                } else if let Some(binds) = file_imp_binds {
                     if let Some((dst_fid, orig_name)) = binds.get(callee_name.as_str()) {
                         let target_name = orig_name.as_deref().unwrap_or(callee_name);
                         if let Some(list) =

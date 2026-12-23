@@ -725,3 +725,81 @@ fn a_private_modifier_that_leaves_the_declaration_open() {
     let kt = calls_at(&tmp, "b.kt", 4);
     assert!(kt.iter().any(|c| c.starts_with("MediaKind")), "{kt:?}");
 }
+
+/// `imports` edges of a file, as target paths.
+fn imports_of(tmp: &TempDir, file: &str) -> Vec<String> {
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let files = store.all_files().unwrap();
+    let path = |id: i64| files.iter().find(|f| f.id == id).unwrap().path.clone();
+    let fid = files.iter().find(|f| f.path.ends_with(file)).unwrap().id;
+    let mut out: Vec<String> = store
+        .all_edges()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Imports && e.src_file_id == fid)
+        .map(|e| path(e.dst_file_id))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[test]
+fn an_import_is_not_a_repo_file_of_another_package() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/main/java/p/out/ByteSink.java", "package p.out;\npublic class ByteSink {\n  public void drain() {}\n}\n");
+    write_file(
+        &tmp,
+        "src/main/java/p/Lib.java",
+        "package p;\nimport java.io.ByteSink;\nclass Lib {\n  void run() { ByteSink s = make(); }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/Own.java",
+        "package p;\nimport p.out.ByteSink;\nclass Own {\n  void run() { new ByteSink(); }\n}\n",
+    );
+    write_file(&tmp, "k/src/Trail.kt", "package q.util\n\nfun trailOf(s: String) = s\n");
+    write_file(&tmp, "k/src/UseLib.kt", "package q\n\nimport java.nio.file.Trail\n\nfun a(t: Trail) = t\n");
+    // Kotlin sources often leave out the common part of the package: the declaration counts.
+    write_file(&tmp, "k/src/UseOwn.kt", "package q\n\nimport q.util.Trail\n\nfun b(t: Trail) = t\n");
+    write_file(&tmp, "app/Screen/Failure.php", "<?php\nnamespace App\\Screen;\nclass Failure {}\n");
+    write_file(&tmp, "app/A.php", "<?php\nnamespace App;\nuse Failure;\nclass A { function f() { throw new Failure(); } }\n");
+    write_file(&tmp, "app/B.php", "<?php\nnamespace App;\nuse App\\Screen\\Failure;\nclass B { function f() { throw new Failure(); } }\n");
+    write_file(&tmp, "cs/Docs/Telemetry.cs", "namespace Docs;\npublic class Telemetry { }\n");
+    write_file(&tmp, "cs/Use.cs", "using Polly.Telemetry;\nnamespace App;\npublic class Use { }\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(imports_of(&tmp, "p/Lib.java"), Vec::<String>::new());
+    assert_eq!(imports_of(&tmp, "p/Own.java"), ["src/main/java/p/out/ByteSink.java"]);
+    assert_eq!(imports_of(&tmp, "UseLib.kt"), Vec::<String>::new());
+    assert_eq!(imports_of(&tmp, "UseOwn.kt"), ["k/src/Trail.kt"]);
+    assert_eq!(imports_of(&tmp, "app/A.php"), Vec::<String>::new());
+    assert_eq!(imports_of(&tmp, "app/B.php"), ["app/Screen/Failure.php"]);
+    assert_eq!(imports_of(&tmp, "cs/Use.cs"), Vec::<String>::new());
+}
+
+#[test]
+fn java_static_import_links_to_the_method_of_the_named_class() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/p/Checks.java",
+        "package p;\npublic class Checks extends BaseChecks {\n  public static <T> T sureOf(T t) { return t; }\n  public static <T> T sureOf(T t, String why) { return t; }\n  static class Inner {\n    static void sureOf(int k) {}\n    void begin() {}\n  }\n  public static Inner inner() { return new Inner(); }\n}\n",
+    );
+    write_file(&tmp, "src/p/BaseChecks.java", "package p;\npublic class BaseChecks {\n  public static void tidyUp(int k) {}\n}\n");
+    write_file(&tmp, "src/p/Alt.java", "package p;\npublic class Alt {\n  public static int sureOf(int a, int b, int c) { return a; }\n}\n");
+    write_file(
+        &tmp,
+        "src/q/Use.java",
+        "package q;\nimport static p.Alt.sureOf;\nimport static p.Checks.inner;\nimport static p.Checks.sureOf;\nimport static p.Checks.tidyUp;\nclass Use {\n  void a() { sureOf(\"x\"); }\n  void b() { tidyUp(1); }\n  void c() { sureOf(1, 2, 3); }\n  void d(Runnable inner) { inner.begin(); }\n}\nclass Own {\n  void sureOf(String s) {}\n  void a() { sureOf(\"x\"); }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "q/Use.java", 7), ["Checks::sureOf@src/p/Checks.java"]);
+    // Inherited static methods come with the class.
+    assert_eq!(calls_at(&tmp, "q/Use.java", 8), ["BaseChecks::tidyUp@src/p/BaseChecks.java"]);
+    // Two classes give the name: the arguments choose.
+    assert_eq!(calls_at(&tmp, "q/Use.java", 9), ["Alt::sureOf@src/p/Alt.java"]);
+    // A variable called like the imported method is no class.
+    assert_eq!(calls_at(&tmp, "q/Use.java", 10), Vec::<String>::new());
+    // Near miss: the calling class has the method, so the import does not count.
+    assert_eq!(calls_at(&tmp, "q/Use.java", 14), ["Own::sureOf@src/q/Use.java"]);
+}

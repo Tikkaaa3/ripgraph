@@ -289,14 +289,18 @@ struct BindEntry {
 }
 
 impl ImportBinds {
+    /// `more`: further bindings of names already in `map` (Java imports `Sets.filter` and
+    /// `Collections2.filter` side by side, and the arguments choose).
     pub(crate) fn from_map<S: std::hash::BuildHasher>(
         map: std::collections::HashMap<String, (i64, Option<String>), S>,
+        more: Vec<(String, i64)>,
     ) -> Self {
-        Self::from_rows(map.into_iter().map(|(k, (fid, orig))| (k, fid, orig)).collect())
+        let rows = map.into_iter().map(|(k, (fid, orig))| (k, fid, orig));
+        Self::from_rows(rows.chain(more.into_iter().map(|(k, fid)| (k, fid, None))).collect())
     }
 
     fn from_rows(mut rows: Vec<(String, i64, Option<String>)>) -> Self {
-        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        rows.sort_unstable();
         let mut text = String::with_capacity(
             rows.iter()
                 .map(|(k, _, o)| k.len() + o.as_ref().filter(|o| *o != k).map_or(0, |o| o.len()))
@@ -340,6 +344,12 @@ impl ImportBinds {
 
     pub(crate) fn contains_key(&self, key: &str) -> bool {
         self.get(key).is_some()
+    }
+
+    /// Every file local `key` is bound to. Only Java binds a name more than once.
+    pub(crate) fn files<'a>(&'a self, key: &'a str) -> impl Iterator<Item = i64> + 'a {
+        let start = self.entries.partition_point(|e| self.str_at(e.key) < key);
+        self.entries[start..].iter().take_while(move |e| self.str_at(e.key) == key).map(|e| e.fid)
     }
 
     /// Each binding as (bound file, name in that file).
