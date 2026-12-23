@@ -8714,7 +8714,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
                             let tail_owner = if java_instance_chain { None } else { caller_owner_ref };
                             recv_types
-                                .receiver(tail_owner, recv_tail, recv_is_call && is_php && recv_fn_call.is_none())
+                                .receiver(
+                                    tail_owner,
+                                    recv_tail,
+                                    recv_is_call
+                                        && (is_php || src_file.language == Language::Rust)
+                                        && recv_fn_call.is_none(),
+                                )
                                 // A Java call result (`BoundedInputStream.builder().m()`) typed as a
                                 // library type by a same-named field of another class
                                 // (`StringBuilderWriter.builder`) when repo methods carry the name.
