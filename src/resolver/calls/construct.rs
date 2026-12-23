@@ -1,0 +1,651 @@
+//! Calls that make an object: `new T()`, `super(..)`, Swift `.member(..)`.
+
+use super::*;
+
+/// Dedicated path for `@new` constructor calls (`new Type(...)`, C++/Java/C#/PHP/JS):
+/// resolve to constructor (`Type::Type` / `Type::__construct` / `Type::initialize` / `Type::constructor`)
+/// filtered by arity where available, AND link to the Class/Struct (or JS constructor Function).
+pub(super) fn link_new(
+    cx: &Call,
+    barrel_cache: &mut BarrelCache,
+    edges: &mut Vec<ResolvedEdge>,
+    results: &mut CallResults,
+) {
+    let &Call {
+        file, ref callee_name, ref line, arg_count, call_labels, src_sym, src_sym_id, owner_caller,
+        rb_new_ns,
+        ..
+    } = cx;
+    let &File { repo, src_file, file_id, file_imp_binds, .. } = file;
+    let &Repo {
+        file_by_id, sym_by_id, syms_by_name, syms_by_file_name, syms_by_type_method,
+        known_class_names, library_types, barrel_star, barrel_named, swift_targets, swift_sigs,
+        ..
+    } = repo;
+    // Kotlin: `Deflater(nowrap = true)` inside a class that declares `fun Deflater(..)`
+    // calls that member, which shadows the class's constructor.
+    if src_file.language == Language::Kotlin && !owner_caller.is_empty() {
+        let member: Vec<&ResolverSymbol> = syms_by_file_name
+            .get(&(*file_id, callee_name.as_str()))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|s| {
+                s.kind == SymbolKind::Method
+                    && Some(s.id) != src_sym_id
+                    // A secondary constructor (`Segment::Segment`) is not such a member.
+                    && s.qualified_name().rsplit_once_cc().is_some_and(|(o, _)| {
+                        o.rsplit_cc().next() != Some(callee_name.as_str())
+                            && (owner_caller == o
+                                || owner_caller.strip_prefix(o).is_some_and(|r| r.starts_with("::")))
+                    })
+                    && arg_count.map_or(true, |k| s.matches_arity(k))
+            })
+            .collect();
+        if member.len() == 1 {
+            edges.push(ResolvedEdge {
+                src_file_id: *file_id,
+                dst_file_id: member[0].file_id,
+                src_symbol_id: src_sym_id,
+                dst_symbol_id: Some(member[0].id),
+                kind: EdgeKind::Calls,
+                weight: 0.9,
+                line: Some(*line),
+                detail: Cow::Borrowed("self_method"),
+            });
+            return;
+        }
+    }
+    let mut rb_new_ns = rb_new_ns;
+    if let Some(outer) = rb_new_ns.filter(|_| src_file.language == Language::Java) {
+        let nested = format!("{outer}::{callee_name}");
+        let declared = syms_by_name.get(callee_name.as_str()).into_iter().flatten().any(|s| {
+            s.qualified_name().strip_suffix(nested.as_str()).is_some_and(|q| q.is_empty() || q.ends_with("::"))
+        });
+        if !declared && !known_class_names.contains(outer) {
+            results.set(CallResult::Outside);
+            return;
+        }
+        // `Outer` gets the class from its own base.
+        if !declared {
+            rb_new_ns = None;
+        }
+    }
+    // A Swift nested type (`Outer.Version`) is named bare only inside `Outer` or an
+    // extension of it; elsewhere a bare `Version(...)` is another type.
+    let swift_nested_visible = |s: &ResolverSymbol| {
+        src_file.language != Language::Swift
+            || s.qualified_name().rsplit_once_cc().is_none_or(|(outer, _)| {
+                owner_caller == outer
+                    || owner_caller
+                        .strip_prefix(outer)
+                        .is_some_and(|rest| rest.starts_with("::"))
+            })
+    };
+    let in_rb_ns = |s: &&ResolverSymbol| {
+        rb_new_ns.is_none_or(|ns| {
+            let qn = s.qualified_name();
+            // C# names carry no namespace: the outer segment of an alias target may be
+            // one, so a top-level type fits too.
+            if src_file.language == Language::CSharp && qn == callee_name.as_str() {
+                return true;
+            }
+            qn.strip_suffix(callee_name.as_str())
+                .and_then(|head| head.strip_suffix("::"))
+                .is_some_and(|head| {
+                    head == ns || head.ends_with(&format!("::{ns}"))
+                })
+        })
+    };
+    let is_ctor_target = |s: &&ResolverSymbol| {
+        in_rb_ns(s)
+            && (matches!(s.kind, SymbolKind::Class | SymbolKind::Struct)
+            || (src_file.language == Language::Swift && s.kind == SymbolKind::Enum)
+            || (matches!(
+                src_file.language,
+                Language::JavaScript
+                    | Language::TypeScript
+                    | Language::Tsx
+                    | Language::Kotlin
+                    | Language::Swift
+            ) && s.kind == SymbolKind::Function))
+            && swift_nested_visible(s)
+            && !cx.closed_here(s)
+    };
+    let ctor_method_name: Option<&str> = match src_file.language {
+        Language::Php => Some("__construct"),
+        Language::Ruby => Some("initialize"),
+        Language::Swift => Some("init"),
+        Language::Cpp | Language::C | Language::Java | Language::CSharp | Language::Kotlin => {
+            Some(callee_name.as_str())
+        }
+        _ => None,
+    };
+    let mut class_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
+    let mut ctor_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
+
+    // 1. Same-file class/constructor
+    if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
+        for s in list {
+            if is_ctor_target(s) {
+                class_hits.push((*s, 0.94, "new_same_file"));
+            }
+        }
+    }
+    // Tests and closures reuse a class name in sibling scopes (`test('a', () => {
+    // class Mock {}; new Mock() })`). The one declared earlier inside the calling
+    // scope wins.
+    if matches!(
+        src_file.language,
+        Language::JavaScript | Language::TypeScript | Language::Tsx
+    ) && class_hits.len() > 1
+    {
+        if let Some(caller) = src_sym {
+            // Whole lines only: minified bundles put every scope on one line.
+            let inside = |s: &ResolverSymbol| {
+                caller.start_line < s.start_line && s.end_line < *line
+            };
+            if class_hits.iter().filter(|(s, _, _)| inside(s)).count() == 1 {
+                class_hits.retain(|(s, _, _)| inside(s));
+            }
+        }
+    }
+    // Bundlers reuse short constructor names in independent closures. A file
+    // match alone cannot distinguish them. Prefer an explicit local binding.
+    if src_file.language == Language::JavaScript && class_hits.len() > 1 {
+        if let Some(target) = cx.lookup_local_bind(callee_name)
+            .and_then(|binding| binding.strip_prefix("@fn:"))
+        {
+            class_hits.retain(|(s, _, _)| s.qualified_name() == target);
+        }
+        if class_hits.len() != 1 {
+            results.set(CallResult::NotVisible);
+            return;
+        }
+    }
+    // 1b. Explicit imported binding (`const Em = require('./emitter'); new Em()` or aliased import)
+    if class_hits.is_empty() {
+        if let Some((dst_fid, orig_opt)) =
+            file_imp_binds.and_then(|m| m.get(callee_name.as_str()))
+        {
+            let lookup = orig_opt.as_deref().unwrap_or(callee_name.as_str());
+            if let Some((_rfid, rsid)) = resolve_through_barrels(
+                dst_fid,
+                lookup,
+                &syms_by_file_name,
+                &barrel_star,
+                &barrel_named,
+                barrel_cache,
+            ) {
+                if let Some(s) = sym_by_id.get(&rsid) {
+                    if is_ctor_target(s) {
+                        class_hits.push((*s, 0.92, "new_imported"));
+                    }
+                }
+            }
+            if class_hits.is_empty() {
+                if let Some(list) = syms_by_file_name.get(&(dst_fid, lookup)) {
+                    for s in list {
+                        if is_ctor_target(s) {
+                            class_hits.push((*s, 0.92, "new_imported"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `import java.io.IOException;`: the call constructs that class, not a repo one.
+    let library_class = library_types.library_names.contains(&(*file_id, callee_name.as_str()));
+    // 1c. PHP: a class of the file's own namespace needs no `use`.
+    if class_hits.is_empty() && src_file.language == Language::Php && !library_class {
+        if let Some(fid) = cx.file.php_same_namespace_file(callee_name.as_str()) {
+            if let Some(list) = syms_by_file_name.get(&(fid, callee_name.as_str())) {
+                for s in list {
+                    if is_ctor_target(s) {
+                        class_hits.push((*s, 0.92, "new_imported"));
+                    }
+                }
+            }
+        }
+    }
+    // 2. Imported files (and Java same-package siblings). Not PHP: a `use` names one
+    // class (bound in 1b), and another imported file's same-named class is either
+    // imported under an alias or not imported at all.
+    if class_hits.is_empty() && src_file.language != Language::Php && !library_class {
+        if let Some(imps) = cx.file.imports_by_path() {
+            for dst_fid in imps {
+                if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
+                {
+                    for s in list {
+                        // TS constructs classes only: an unbound `new Response(..)` is
+                        // the Web API class, not an imported module's function.
+                        if is_ctor_target(s)
+                            && (s.kind == SymbolKind::Class
+                                || !matches!(
+                                    src_file.language,
+                                    Language::TypeScript | Language::Tsx
+                                ))
+                        {
+                            class_hits.push((*s, 0.90, "new_imported"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Kotlin multiplatform: a class in a source set of another platform family is not
+    // visible (a `nix` file never sees a `jvm` class of its package).
+    if src_file.language == Language::Kotlin && !class_hits.is_empty() {
+        class_hits.retain(|(s, _, _)| {
+            file_by_id
+                .get(&s.file_id)
+                .is_none_or(|f| kotlin_platforms_compatible(&src_file.path, &f.path))
+        });
+    }
+    if class_hits.is_empty() && src_file.language == Language::Java && !library_class {
+        let sd = parent_dir(&src_file.path);
+        if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
+            for s in all_hits {
+                if is_ctor_target(s)
+                    && file_by_id.get(&s.file_id).is_some_and(|f| {
+                        f.language == Language::Java && parent_dir(&f.path) == sd
+                    })
+                {
+                    class_hits.push((*s, 0.90, "new_same_package"));
+                }
+            }
+            // The same package in another source folder (`src/test/java` and `src/main/java`).
+            if class_hits.is_empty() {
+                let package = java_package_dir(&src_file.path);
+                let path_of = |s: &ResolverSymbol| file_by_id.get(&s.file_id).map_or("", |f| f.path.as_str());
+                let mut found: Vec<&ResolverSymbol> = all_hits
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        is_ctor_target(s)
+                            && (rb_new_ns.is_some() || s.qualified_name() == s.name())
+                            && path_of(s).ends_with(".java")
+                            && java_package_dir(path_of(s)) == package
+                    })
+                    .collect();
+                let paths: Vec<&str> = found.iter().map(|s| path_of(s)).collect();
+                prefer_caller_tree(&mut found, &src_file.path, &paths);
+                if let [only] = found.as_slice() {
+                    class_hits.push((*only, 0.90, "new_same_package"));
+                }
+            }
+        }
+    }
+    // 3. Unique repo-wide compatible type
+    if class_hits.is_empty() && !library_class {
+        if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
+            let compat: Vec<&ResolverSymbol> = all_hits
+                .iter()
+                .copied()
+                .filter(|s| {
+                    is_ctor_target(s)
+                        && !repo.hidden_from_global(src_file, s)
+                        // TS constructs classes only: an unbound `new Response(..)` is
+                        // the Web API class, not a repo's `const Response = (..) => ..`.
+                        && (s.kind == SymbolKind::Class
+                            || !matches!(
+                                src_file.language,
+                                Language::TypeScript | Language::Tsx
+                            ))
+                        // A class declared in another test file (in its `describe(..)`
+                        // callback, or exported to tests that import it) is not a
+                        // global of this module.
+                        && !(s.file_id != src_file.id
+                            && matches!(
+                                src_file.language,
+                                Language::TypeScript | Language::Tsx | Language::JavaScript
+                            )
+                            && (file_by_id.get(&s.file_id).is_some_and(|f| f.is_test)
+                                || s.qualified_name().split("::").any(|seg| {
+                                    seg.starts_with("describe:")
+                                        || seg.starts_with("it(")
+                                        || seg.starts_with("test(")
+                                })))
+                        && file_by_id.get(&s.file_id).is_some_and(|df| {
+                            languages_compatible(src_file.language, df.language)
+                                && (src_file.language != Language::Kotlin
+                                    || kotlin_platforms_compatible(&src_file.path, &df.path))
+                        })
+                })
+                .collect();
+            let prod: Vec<&ResolverSymbol> = compat
+                .iter()
+                .copied()
+                .filter(|s| {
+                    !s.is_test
+                        && !file_by_id
+                            .get(&s.file_id)
+                            .map(|f| f.is_test)
+                            .unwrap_or(false)
+                })
+                .collect();
+            let eff = if !prod.is_empty() { prod } else { compat };
+            if eff.len() == 1 {
+                class_hits.push((eff[0], 0.82, "new_global"));
+            }
+        }
+    }
+
+    // Inside `Config`, a bare `Version` is `Config.Version`: the innermost enclosing
+    // type's nested type shadows outer and top-level ones.
+    if src_file.language == Language::Swift && class_hits.len() > 1 {
+        let depth = |d: &ResolverSymbol| {
+            d.qualified_name()
+                .rsplit_once_cc()
+                .filter(|(outer, _)| {
+                    owner_caller == *outer
+                        || owner_caller
+                            .strip_prefix(outer)
+                            .is_some_and(|rest| rest.starts_with("::"))
+                })
+                .map_or(0, |(outer, _)| outer.len())
+        };
+        let best = class_hits.iter().map(|(d, _, _)| depth(d)).max().unwrap_or(0);
+        if best > 0 {
+            class_hits.retain(|(d, _, _)| depth(d) == best);
+        }
+    }
+    // A capitalized Swift function (`XCTAssertEqual(a, b)`) is a call like any other: its
+    // overloads must fit the arguments.
+    if let (Language::Swift, Some(call)) = (src_file.language, call_labels) {
+        if class_hits.iter().any(|(s, _, _)| swift_sigs.contains_key(&s.id)) {
+            swift_pick_overloads(&mut class_hits, call, &swift_sigs, &swift_targets);
+        }
+    }
+    // Look up explicit constructor method on each resolved class (or up its superclass chain)
+    if let Some(cm) = ctor_method_name {
+        for &(cls, w, reason) in &class_hits {
+            if src_file.language == Language::Swift {
+                // Keep the type edge and choose the init whose parameter labels fit
+                // the call. Without labels, only when the type and its extensions
+                // agree on one init.
+                if let Some(inits) = syms_by_type_method.get(&(cls.name(), cm)) {
+                    let visible: Vec<&ResolverSymbol> = inits.iter().copied().filter(|s| {
+                        s.kind == SymbolKind::Method
+                            && swift_targets.contains_key(&s.file_id)
+                            && (swift_targets.get(&s.file_id) == swift_targets.get(&cls.file_id)
+                                || cx.file.extension_visible(s.file_id))
+                            && s.qualified_name().rsplit_once_cc()
+                                .is_some_and(|(owner, _)| owner == cls.qualified_name())
+                    }).collect();
+                    match call_labels {
+                        Some(call) => {
+                            let mut fit: Vec<(&ResolverSymbol, f64, &'static str)> =
+                                visible.into_iter().map(|s| (s, w, reason)).collect();
+                            swift_pick_overloads(&mut fit, call, &swift_sigs, &swift_targets);
+                            ctor_hits.extend(fit);
+                        }
+                        None => {
+                            if let [init] = visible.as_slice() {
+                                ctor_hits.push((*init, w, reason));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if !matches!(cls.kind, SymbolKind::Class | SymbolKind::Struct) {
+                continue;
+            }
+            let mut found_for_cls = false;
+            if let Some(list) = syms_by_file_name.get(&(cls.file_id, cm)) {
+                for s in list {
+                    if s.kind == SymbolKind::Method
+                        && s.qualified_name()
+                            .rsplit_once_cc()
+                            .is_some_and(|(o, _)| {
+                                o == cls.qualified_name()
+                                    || o.rsplit_cc().next() == Some(cls.name())
+                            })
+                        && arg_count.map_or(true, |k| s.matches_arity(k))
+                    {
+                        ctor_hits.push((*s, w, reason));
+                        found_for_cls = true;
+                    }
+                }
+            }
+            if !found_for_cls {
+                for anc_ctor in repo.resolve_method_in_base_ids(cls.id, cm) {
+                    if arg_count.map_or(true, |k| anc_ctor.matches_arity(k)) {
+                        ctor_hits.push((anc_ctor, w - 0.04, "new_inherited_ctor"));
+                    }
+                }
+            }
+        }
+    }
+
+    for (dst, weight, reason) in ctor_hits {
+        if Some(dst.id) == src_sym_id || cx.closed_here(dst) {
+            continue;
+        }
+        edges.push(ResolvedEdge {
+            src_file_id: *file_id,
+            dst_file_id: dst.file_id,
+            src_symbol_id: src_sym_id,
+            dst_symbol_id: Some(dst.id),
+            kind: EdgeKind::Calls,
+            weight,
+            line: Some(*line),
+            detail: Cow::Borrowed(reason),
+        });
+    }
+    // A Swift type body building its own type (`static var x: Self { self.init() }`)
+    // is a construction site like any other, not recursion.
+    let src_is_type_body = src_file.language == Language::Swift
+        && src_sym.is_some_and(|s| {
+            matches!(s.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum)
+        });
+    for (dst, weight, reason) in class_hits {
+        if Some(dst.id) == src_sym_id && !src_is_type_body {
+            continue;
+        }
+        edges.push(ResolvedEdge {
+            src_file_id: *file_id,
+            dst_file_id: dst.file_id,
+            src_symbol_id: src_sym_id,
+            dst_symbol_id: Some(dst.id),
+            kind: EdgeKind::Calls,
+            weight,
+            line: Some(*line),
+            detail: Cow::Borrowed(reason),
+        });
+    }
+    let declared = known_class_names.contains(callee_name.as_str());
+    results.set(if declared { CallResult::NotVisible } else { CallResult::Outside });
+}
+
+/// Dedicated path for `@super_ctor` (`super(...)` in Java / `: base(...)` in C#):
+/// resolve to base class constructor matching arity.
+pub(super) fn link_super_ctor(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &mut CallResults) {
+    let &Call { file, ref line, arg_count, call_labels, src_sym_id, owner_caller, .. } = cx;
+    let &File { repo, src_file, file_id, .. } = file;
+    let &Repo {
+        sym_by_id, sym_by_file_qname, methods_by_class_id, resolved_bases_by_sym_id, swift_targets,
+        swift_sigs,
+        ..
+    } = repo;
+    if let Some((owner, _)) = owner_caller
+        .rsplit_once_cc()
+        .or_else(|| owner_caller.rsplit_once('.'))
+    {
+        if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
+            if let Some(bases) = resolved_bases_by_sym_id.get(&cls.id) {
+                for &base_id in bases {
+                    let Some(base_cls) = sym_by_id.get(&base_id) else {
+                        continue;
+                    };
+                    let ctor_key = match src_file.language {
+                        Language::Php => "__construct",
+                        Language::Swift => "init",
+                        _ => base_cls.name(),
+                    };
+                    if let Some(ctors) =
+                        methods_by_class_id.get(&(base_id, ctor_key))
+                    {
+                        let mut picked: Vec<(&ResolverSymbol, f64, &'static str)> =
+                            ctors.iter().filter(|s| !cx.closed_here(s)).map(|s| (*s, 0.94, "super_ctor")).collect();
+                        if let (Language::Swift, Some(call)) = (src_file.language, call_labels) {
+                            swift_pick_overloads(&mut picked, call, &swift_sigs, &swift_targets);
+                        }
+                        for (dst, weight, reason) in picked {
+                            if arg_count.map_or(true, |k| dst.matches_arity(k))
+                                && Some(dst.id) != src_sym_id
+                            {
+                                edges.push(ResolvedEdge {
+                                    src_file_id: *file_id,
+                                    dst_file_id: dst.file_id,
+                                    src_symbol_id: src_sym_id,
+                                    dst_symbol_id: Some(dst.id),
+                                    kind: EdgeKind::Calls,
+                                    weight,
+                                    line: Some(*line),
+                                    detail: Cow::Borrowed(reason),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    results.set(CallResult::NoMember);
+}
+
+/// Swift `.foo(...)`: a static member or enum case of the contextual type. `@implicit:T`
+/// when the code names the type (`let x: T = .foo()`); otherwise, or when `T` has no
+/// such member here, the one static member or enum case called `foo` among the repo's
+/// Swift types, if there is only one.
+pub(super) fn link_implicit_member(
+    cx: &Call,
+    hint: &str,
+    edges: &mut Vec<ResolvedEdge>,
+    results: &mut CallResults,
+) {
+    let &Call { file, ref callee_name, ref line, call_labels, src_sym_id, src_is_test, .. } = cx;
+    let &File { repo, file_id, .. } = file;
+    let &Repo {
+        file_by_id, sym_by_file_qname, syms_by_name, swift_targets, swift_sigs, swift_enum_cases,
+        swift_inits_by_label,
+        ..
+    } = repo;
+    let hint = hint.strip_prefix(':');
+    // `.init(path: p, line: 1)` with no named contextual type: the initializers whose
+    // labels fit the call, when they all belong to one type.
+    if callee_name.as_str() == "init" && hint.is_none() {
+        let Some(call) = call_labels else {
+            results.set(CallResult::NoType);
+            return;
+        };
+        let first = call.trim_start_matches('^').split(',').next().unwrap_or("");
+        let first = first.split(':').next().unwrap_or("");
+        if first.is_empty() || first == "_" || first == "{" {
+            results.set(CallResult::NoType);
+            return;
+        }
+        let mut hits: Vec<(&ResolverSymbol, f64, &'static str)> = swift_inits_by_label
+            .get(first)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|s| {
+                Some(s.id) != src_sym_id
+                    && !cx.closed_here(s)
+                    && (src_is_test
+                        || !(s.is_test || file_by_id.get(&s.file_id).is_some_and(|f| f.is_test)))
+            })
+            .map(|s| (s, 0.75, "implicit_init"))
+            .collect();
+        swift_pick_overloads(&mut hits, call, &swift_sigs, &swift_targets);
+        // The caller's own module first.
+        if hits.iter().any(|(s, _, _)| swift_targets.get(&s.file_id) == swift_targets.get(file_id)) {
+            hits.retain(|(s, _, _)| swift_targets.get(&s.file_id) == swift_targets.get(file_id));
+        }
+        fn owner(s: &ResolverSymbol) -> Option<&str> {
+            s.qualified_name().rsplit_once_cc().map(|(o, _)| o)
+        }
+        let one_type = hits.first().and_then(|(s, _, _)| {
+            let o = owner(s)?;
+            let f = s.file_id;
+            hits.iter()
+                .all(|(h, _, _)| owner(h) == Some(o) && swift_targets.get(&h.file_id) == swift_targets.get(&f))
+                .then_some((o, f))
+        });
+        if let Some((owner_q, owner_fid)) = one_type {
+            let mut dsts: Vec<&ResolverSymbol> = hits.iter().map(|(s, _, _)| *s).collect();
+            if let Some(ty) = sym_by_file_qname.get(&(owner_fid, owner_q)) {
+                if repo.is_class_like(ty) {
+                    dsts.push(*ty);
+                }
+            }
+            for dst in dsts {
+                edges.push(ResolvedEdge {
+                    src_file_id: *file_id,
+                    dst_file_id: dst.file_id,
+                    src_symbol_id: src_sym_id,
+                    dst_symbol_id: Some(dst.id),
+                    kind: EdgeKind::Calls,
+                    weight: 0.75,
+                    line: Some(*line),
+                    detail: Cow::Borrowed("implicit_init"),
+                });
+            }
+        }
+        results.set(CallResult::NoType);
+        return;
+    }
+    let mut hits: Vec<(&ResolverSymbol, f64, &'static str)> = syms_by_name
+        .get(callee_name.as_str())
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|s| {
+            s.kind == SymbolKind::Method
+                && swift_sigs
+                    .get(&s.id)
+                    .is_some_and(|g| g.bits & crate::swift_args::S_STATIC != 0)
+        })
+        .chain(swift_enum_cases.get(callee_name.as_str()).into_iter().flatten().copied())
+        .filter(|s| {
+            swift_targets.contains_key(&s.file_id)
+                && Some(s.id) != src_sym_id
+                && (src_is_test
+                    || !(s.is_test
+                        || file_by_id.get(&s.file_id).is_some_and(|f| f.is_test)))
+        })
+        .map(|s| (s, 0.80, "implicit_member"))
+        .collect();
+    if let Some(ty) = hint {
+        let owned_by = |s: &ResolverSymbol| {
+            s.qualified_name()
+                .rsplit_once_cc()
+                .is_some_and(|(owner, _)| owner.rsplit_cc().next() == Some(ty))
+        };
+        if hits.iter().any(|(s, _, _)| owned_by(s)) {
+            hits.retain(|(s, _, _)| owned_by(s));
+            for h in hits.iter_mut() {
+                h.1 = 0.92;
+            }
+        }
+    }
+    if let Some(call) = call_labels {
+        swift_pick_overloads(&mut hits, call, &swift_sigs, &swift_targets);
+    }
+    if let [(dst, weight, reason)] = hits.as_slice() {
+        edges.push(ResolvedEdge {
+            src_file_id: *file_id,
+            dst_file_id: dst.file_id,
+            src_symbol_id: src_sym_id,
+            dst_symbol_id: Some(dst.id),
+            kind: EdgeKind::Calls,
+            weight: *weight,
+            line: Some(*line),
+            detail: Cow::Borrowed(reason),
+        });
+    }
+    results.set(CallResult::NoType);
+}
