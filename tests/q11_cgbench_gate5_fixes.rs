@@ -470,3 +470,22 @@ fn java_override_has_the_parameter_types_of_the_method_called() {
     let other = impact(&tmp, "src/main/java/p/ExactMatcher.java:L6", ImpactDirection::Callers);
     assert!(!other.contains("Use.java"), "{other}");
 }
+
+#[test]
+fn python_callees_keep_the_override_an_isinstance_check_narrows_to() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "reports.py",
+        "class BaseReport:\n    def _to_json(self):\n        return {}\n\n\nclass TestReport(BaseReport):\n    pass\n",
+    );
+    write_file(
+        &tmp,
+        "subtests.py",
+        "from reports import TestReport\n\n\nclass SubtestReport(TestReport):\n    def _to_json(self):\n        return {}\n\n\ndef to_serializable(report: TestReport):\n    if isinstance(report, SubtestReport):\n        return report._to_json()\n    return None\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let out = impact(&tmp, "subtests.py:to_serializable", ImpactDirection::Callees);
+    assert!(out.contains("SubtestReport::_to_json"), "{out}");
+    assert!(out.contains("BaseReport::_to_json"), "{out}");
+}

@@ -46,6 +46,14 @@ fn is_plain_ident(s: &str) -> bool {
         && s.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
+impl CodeGraph {
+    /// Python narrows a receiver at run time (`isinstance(report, SubtestReport)`), so an
+    /// override linked at a call site is as likely a callee as the declared type's method.
+    fn dispatch_keeps_overrides(&self, file_id: i64) -> bool {
+        self.files.get(&file_id).is_some_and(|f| f.language == crate::model::Language::Python)
+    }
+}
+
 /// An operator function: its uses (`a < b`, `x[i]`, `f(x)` on a value, `x { }`) are not calls in
 /// the syntax tree, so the index never records them.
 fn is_operator_function(target: &Symbol, lang: crate::model::Language) -> bool {
@@ -4208,6 +4216,7 @@ impl CodeGraph {
                 }
                 if e.detail == "polymorphic_override"
                     && e.line.is_some_and(|l| static_sites.contains(&(e.src_symbol_id, l)))
+                    && !self.dispatch_keeps_overrides(e.src_file_id)
                 {
                     continue;
                 }
@@ -4271,7 +4280,10 @@ impl CodeGraph {
                         if e.kind != EdgeKind::Calls {
                             continue;
                         }
-                        if e.detail == "polymorphic_override" && e.line.is_some_and(|l| static_lines.contains(&l)) {
+                        if e.detail == "polymorphic_override"
+                            && e.line.is_some_and(|l| static_lines.contains(&l))
+                            && !self.dispatch_keeps_overrides(e.src_file_id)
+                        {
                             continue;
                         }
                         let Some(dst_sid) = e.dst_symbol_id else {
