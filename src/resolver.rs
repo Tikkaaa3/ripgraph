@@ -3920,7 +3920,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut kotlin_lambda_recv: HashMap<&str, Vec<&str>> = HashMap::new();
     // The same per declaring file, for the functions a call resolved to.
     let mut kotlin_lambda_recv_by_file: HashMap<(i64, &str), Vec<&str>> = HashMap::new();
+    // Ruby `alias new old` names (pseudo-fields `@alias:<new>`), checked before a lookup.
+    let mut ruby_alias_names: HashSet<&str> = HashSet::new();
     for (fid, owner, fname, fty) in &raw_field_types {
+        if let Some(new) = fname.strip_prefix("@alias:") {
+            ruby_alias_names.insert(new);
+        }
         if owner == "@klr:" {
             let v = kotlin_lambda_recv.entry(fname.as_str()).or_default();
             if !v.contains(&fty.as_str()) {
@@ -5151,6 +5156,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Ruby)
         {
             ruby_attrs.entry((s.file_id, s.qualified_name())).or_insert(s);
+        }
+    }
+    // Ruby classes and modules by file, for calls in a class body (`self.command_name = :x`),
+    // whose caller is the file.
+    let mut ruby_classes_by_file: HashMap<i64, Vec<&ResolverSymbol>> = HashMap::new();
+    for s in &symbols {
+        if matches!(s.kind, SymbolKind::Class | SymbolKind::Module)
+            && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Ruby)
+        {
+            ruby_classes_by_file.entry(s.file_id).or_default().push(s);
         }
     }
     // Swift enum cases by name, for implicit member calls `.tagged(x)`; the name indexes skip
@@ -10157,6 +10172,20 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             resolved.push((*dst, 0.96, "self_attr"));
                         }
                     }
+                    // `alias captured_by_block? captured_by_block`: the old method or attribute.
+                    if resolved.is_empty() && ruby_alias_names.contains(callee_name.as_str()) {
+                        if let Some(old) = field_type_by_owner.get(&(owner_short, format!("@alias:{callee_name}").as_str())) {
+                            let old_q = format!("{owner}::{old}");
+                            if let Some(dst) = sym_by_file_qname
+                                .get(&(*file_id, old_q.as_str()))
+                                .or_else(|| ruby_attrs.get(&(*file_id, old_q.as_str())))
+                            {
+                                if Some(dst.id) != src_sym_id {
+                                    resolved.push((*dst, 0.95, "self_alias"));
+                                }
+                            }
+                        }
+                    }
                     if resolved.is_empty() {
                         if let Some(list) = syms_by_type_method
                             .get(&(owner_short, callee_name.as_str()))
@@ -10543,6 +10572,48 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             resolved.push((dst, 0.95, "tauri_ipc"));
                         }
                     }
+                }
+            }
+        }
+
+        // Ruby class body (`class Sub < Base; self.command_name = :sub`): the caller is the file
+        // and `self` is the innermost class at the line; its own and its ancestors' methods
+        // and attributes (`class << self; attr_accessor :command_name`) are in scope.
+        if resolved.is_empty()
+            && src_file.language == Language::Ruby
+            && caller_qname == "<module>"
+            && receiver.as_deref().is_none_or(|r| r.trim() == "self")
+        {
+            let cls = ruby_classes_by_file
+                .get(file_id)
+                .and_then(|v| v.iter().filter(|c| c.start_line <= *line && *line <= c.end_line).max_by_key(|c| c.start_line));
+            if let Some(cls) = cls {
+                let mut seen: HashSet<i64> = HashSet::default();
+                seen.insert(cls.id);
+                let mut level: Vec<i64> = vec![cls.id];
+                for depth in 0..7 {
+                    let mut next: Vec<i64> = Vec::new();
+                    for id in &level {
+                        let Some(c) = sym_by_id.get(id) else {
+                            continue;
+                        };
+                        let q = format!("{}::{}", c.qualified_name(), callee_name);
+                        if let Some(dst) = sym_by_file_qname
+                            .get(&(c.file_id, q.as_str()))
+                            .or_else(|| ruby_attrs.get(&(c.file_id, q.as_str())))
+                        {
+                            resolved.push((*dst, if depth == 0 { 0.96 } else { 0.94 }, "class_body_self"));
+                        }
+                        for &b in resolved_bases_by_sym_id.get(id).into_iter().flatten() {
+                            if seen.insert(b) {
+                                next.push(b);
+                            }
+                        }
+                    }
+                    if !resolved.is_empty() || next.is_empty() {
+                        break;
+                    }
+                    level = next;
                 }
             }
         }

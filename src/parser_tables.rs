@@ -636,7 +636,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         ) => true,
         (
             Language::Ruby,
-            "class" | "module" | "method" | "singleton_method" | "call" | "assignment",
+            "class" | "module" | "method" | "singleton_method" | "call" | "assignment" | "alias",
         ) => true,
         (
             Language::Php,

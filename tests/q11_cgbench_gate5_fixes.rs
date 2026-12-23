@@ -95,3 +95,41 @@ fn go_element_of_a_named_slice_of_interfaces_is_not_the_slice() {
         assert!(!at.iter().any(|c| c.starts_with("Exprs::") || c.starts_with("Errs::")), "{line}: {at:?}");
     }
 }
+
+#[test]
+fn ruby_alias_and_class_body_self_calls() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "lib/variable.rb",
+        "module M\n  class Variable\n    attr_reader :captured_by_block\n\n    alias captured_by_block? captured_by_block\n\n    def mark\n      return if captured_by_block?\n    end\n  end\nend\n",
+    );
+    write_file(
+        &tmp,
+        "lib/base.rb",
+        "module M\n  class Base\n    class << self\n      attr_accessor :command_name\n    end\n  end\nend\n",
+    );
+    write_file(
+        &tmp,
+        "lib/sub.rb",
+        "module M\n  class Sub < Base\n    self.command_name = :sub\n\n    def run\n      1\n    end\n  end\nend\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at8 = calls_at(&tmp, "lib/variable.rb", 8);
+    assert!(at8.iter().any(|c| c.starts_with("M::Variable::captured_by_block@")), "{at8:?}");
+    let at3 = calls_at(&tmp, "lib/sub.rb", 3);
+    assert!(at3.iter().any(|c| c.starts_with("M::Base::command_name=@")), "{at3:?}");
+}
+
+#[test]
+fn ruby_alias_belongs_to_its_own_class() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "lib/range.rb",
+        "class Range2\n  attr_reader :column\n  alias_method :last_column, :column\n\n  def span\n    last_column\n  end\nend\n\nclass Offense\n  def last_column\n    2\n  end\n\n  def size\n    last_column\n  end\nend\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "lib/range.rb", 6), ["Range2::column@lib/range.rb"]);
+    assert_eq!(calls_at(&tmp, "lib/range.rb", 16), ["Offense::last_column@lib/range.rb"]);
+}

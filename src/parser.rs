@@ -2999,7 +2999,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         emit_extra_java_csharp_symbols(node, kind, ctx);
     } else if (ctx.language == Language::Php
         && matches!(kind, "property_declaration" | "const_declaration"))
-        || (ctx.language == Language::Ruby && matches!(kind, "call" | "assignment"))
+        || (ctx.language == Language::Ruby && matches!(kind, "call" | "assignment" | "alias"))
     {
         emit_extra_php_ruby_symbols(node, kind, ctx);
         // `Info = Struct.new(:a, :b) do def create = a.new end`: the block is the class body.
@@ -6481,6 +6481,18 @@ fn extract_ruby_symbol_arg_name(raw: &str) -> Option<String> {
     }
 }
 
+fn push_ruby_alias(new: &str, old: &str, ctx: &mut ExtractCtx) {
+    let ok = |s: &str| {
+        let s = s.trim_end_matches(['?', '!', '=']);
+        !s.is_empty() && is_ident(s)
+    };
+    if let Some(owner) = ctx.scope_stack.last() {
+        if ok(new) && ok(old) && new != old {
+            ctx.field_types.push((owner.clone(), format!("@alias:{new}"), old.to_string()));
+        }
+    }
+}
+
 fn emit_extra_php_ruby_symbols<'a, 't>(
     node: Node<'t>,
     kind: &str,
@@ -6537,6 +6549,20 @@ fn emit_extra_php_ruby_symbols<'a, 't>(
                 }
             }
         }
+        // `alias captured_by_block? captured_by_block`: a call of the new name in the class
+        // calls the old method or attribute (pseudo-field `@alias:<new>` of the class).
+        (Language::Ruby, "alias") => {
+            if !ctx.active_fn_stack.is_empty() {
+                return;
+            }
+            let (Some(new), Some(old)) =
+                (node.child_by_field_id(ctx.ids.f_name), node.child_by_field_id(ctx.ids.f_alias))
+            else {
+                return;
+            };
+            let (new, old) = (ctx.text(new).trim(), ctx.text(old).trim());
+            push_ruby_alias(new, old, ctx);
+        }
         (Language::Ruby, "call") => {
             if !ctx.active_fn_stack.is_empty() || ctx.scope_stack.is_empty() {
                 return;
@@ -6582,6 +6608,16 @@ fn emit_extra_php_ruby_symbols<'a, 't>(
                                 ));
                             }
                         }
+                    }
+                }
+                "alias_method" => {
+                    let mut cur = args.walk();
+                    let names: Vec<String> = args
+                        .named_children(&mut cur)
+                        .filter_map(|ch| extract_ruby_symbol_arg_name(ctx.text(ch)))
+                        .collect();
+                    if let [new, old] = names.as_slice() {
+                        push_ruby_alias(new, old, ctx);
                     }
                 }
                 "def_delegator" => {
