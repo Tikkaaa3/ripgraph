@@ -207,6 +207,57 @@ impl GraphStore {
         Ok(names.len())
     }
 
+    /// The files whose imports may go through the package file (`__init__.py`, `index.ts`) of one of
+    /// these folders, directly or through other package files. An import is matched on the
+    /// folder's own name, or on `.` or Rust's `super` from inside the folder.
+    fn file_ids_importing_packages(&self, mut dirs: HashSet<String>) -> Result<HashSet<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.file_id, f.path, i.raw_module FROM imports i JOIN files f ON f.id=i.file_id",
+        )?;
+        let mut out = HashSet::new();
+        let mut seen = dirs.clone();
+        while !dirs.is_empty() {
+            let names: HashSet<&str> = dirs.iter().filter_map(|d| d.rsplit('/').next()).filter(|n| !n.is_empty()).collect();
+            let mut next = HashSet::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let file: i64 = row.get(0)?;
+                let path = row.get_ref(1)?.as_str()?;
+                let module = row.get_ref(2)?.as_str()?;
+                let inside = || dirs.iter().any(|d| path.strip_prefix(d.as_str()).is_some_and(|p| d.is_empty() || p.starts_with('/')));
+                if out.contains(&file)
+                    || !(module.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).any(|part| names.contains(part))
+                        || ((module.starts_with('.') || relative_rust(module)) && inside()))
+                {
+                    continue;
+                }
+                out.insert(file);
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                if is_package_file(name) && seen.insert(dir.to_owned()) {
+                    next.insert(dir.to_owned());
+                }
+            }
+            drop(rows);
+            dirs = next;
+        }
+        Ok(out)
+    }
+
+    fn file_ids_importing(&self, fids: &[i64]) -> Result<HashSet<i64>> {
+        let imports_code = crate::model::EdgeKind::Imports.as_code().to_string();
+        let mut out = HashSet::new();
+        for chunk in fids.chunks(400) {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.kind = {imports_code}",
+                super::edges_into_files_of("e.", &super::numbered_ph(chunk.len()), &imports_code)
+            ))?;
+            for id in stmt.query_map(rusqlite::params_from_iter(chunk), |r| r.get::<_, i64>(0))? {
+                out.insert(id?);
+            }
+        }
+        Ok(out)
+    }
+
     // Traverse the old inheritance graph before symbol replacement cascades
     // delete its edges. UNION deduplicates cycles and diamonds.
     pub(crate) fn inherited_callers(&self, changed: &[i64]) -> Result<Vec<i64>> {
@@ -246,8 +297,20 @@ pub(crate) struct ChangeSet {
     matching: HashMap<i64, bool>,
     deleted: HashSet<i64>,
     stems: Vec<String>,
+    packages: HashSet<String>,
     go_dirs: HashSet<String>,
     added: bool,
+}
+
+/// Files that stand for their folder: an import names the folder, and what it finds there is
+/// often defined in another file.
+fn is_package_file(name: &str) -> bool {
+    matches!(name, "__init__.py" | "index.ts" | "index.tsx" | "index.js" | "index.jsx" | "mod.rs" | "lib.rs")
+}
+
+/// `super::x` and `crate::x` name no folder: the module file above the importing one answers.
+fn relative_rust(module: &str) -> bool {
+    matches!(module.split("::").next(), Some("super" | "crate" | "self"))
 }
 
 impl ChangeSet {
@@ -264,7 +327,9 @@ impl ChangeSet {
         let mut barrels = Vec::new();
         let mut deleted = HashSet::new();
         let mut stems = Vec::new();
+        let mut packages = HashSet::new();
         let mut go_dirs = HashSet::new();
+        let mut go_packages = HashSet::new();
         let mut added = false;
         let mut find = store
             .conn
@@ -275,28 +340,22 @@ impl ChangeSet {
             .map(|f| (&f.parsed.rel_path, false))
             .chain(removed.iter().map(|p| (p, true)))
         {
-            if let Some(id) = find
+            let id = find
                 .query_row([rel], |row| row.get::<_, i64>(0))
-                .optional()?
-            {
+                .optional()?;
+            let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+            // Coming or going, it changes imports that have no link to the file itself.
+            if is_package_file(name) && (removing || id.is_none()) {
+                packages.insert(dir.to_owned());
+            }
+            if let Some(id) = id {
                 if removing {
                     deleted.insert(id);
                 } else if matching.contains_key(&id) {
                     continue;
                 }
                 changed.push(id);
-                if matches!(
-                    rel.rsplit('/').next(),
-                    Some(
-                        "__init__.py"
-                            | "index.ts"
-                            | "index.tsx"
-                            | "index.js"
-                            | "index.jsx"
-                            | "mod.rs"
-                            | "lib.rs"
-                    )
-                ) {
+                if is_package_file(name) {
                     barrels.push(id);
                 }
             } else if !removing {
@@ -311,7 +370,10 @@ impl ChangeSet {
                 }
             }
             if rel.ends_with(".go") {
-                go_dirs.insert(rel.rsplit_once('/').map_or("", |p| p.0).to_owned());
+                go_dirs.insert(dir.to_owned());
+                if removing || id.is_none() {
+                    go_packages.insert(dir.to_owned());
+                }
             }
         }
         let mut importers: HashSet<_> = store
@@ -319,12 +381,21 @@ impl ChangeSet {
             .into_iter()
             .collect();
         importers.extend(store.inherited_callers(&changed)?);
+        // A Go import links to every file of the package folder.
+        if !go_packages.is_empty() {
+            let peers = store.go_file_ids_in_dirs(&go_packages)?;
+            if peers.is_empty() {
+                packages.extend(go_packages);
+            }
+            importers.extend(store.file_ids_importing(&peers)?);
+        }
         Ok(Some(Self {
             before: store.sync_inputs(&changed)?,
             importers,
             matching,
             deleted,
             stems,
+            packages,
             go_dirs,
             added,
         }))
@@ -365,6 +436,9 @@ impl ChangeSet {
         };
         if !self.stems.is_empty() {
             affected.extend(store.file_ids_with_imports_matching_stems(&self.stems)?);
+        }
+        if !self.packages.is_empty() {
+            affected.extend(store.file_ids_importing_packages(self.packages)?);
         }
         if !self.go_dirs.is_empty() {
             affected.extend(store.go_file_ids_in_dirs(&self.go_dirs)?);

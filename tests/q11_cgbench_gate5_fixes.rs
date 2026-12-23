@@ -1011,3 +1011,68 @@ fn java_chain_over_inherited_builder_methods_keeps_the_builder() {
     assert_eq!(calls_at(&tmp, "q/Use.java", 8), ["Lamp::Builder::setGloss@src/main/java/p/Lamp.java"]);
     assert_eq!(calls_at(&tmp, "q/Use.java", 9), ["Lamp::Builder::makeIt@src/main/java/p/Lamp.java"]);
 }
+
+fn links_of(tmp: &TempDir, from: &str) -> Vec<String> {
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let files = store.all_files().unwrap();
+    let path = |id: i64| files.iter().find(|f| f.id == id).map(|f| f.path.clone()).unwrap_or_default();
+    let mut out: Vec<String> = store
+        .all_edges()
+        .unwrap()
+        .iter()
+        .filter(|e| path(e.src_file_id) == from)
+        .map(|e| format!("{:?} {:?} {} {}", e.kind, e.line, path(e.dst_file_id), e.detail))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Deletes `file`, syncs, brings it back and syncs again: `from` must have the links of a fresh
+/// index each time.
+fn delete_and_restore(tmp: &TempDir, file: &str, from: &str) {
+    let path = tmp.path().join(file);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let named = [file.to_string()];
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let before = links_of(tmp, from);
+    std::fs::remove_file(&path).unwrap();
+    ripgraph::sync_files(tmp.path(), &named).unwrap();
+    let synced = links_of(tmp, from);
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(synced, links_of(tmp, from), "after deleting {file}");
+    assert_ne!(synced, before, "{file} has no effect on {from}");
+    std::fs::write(&path, text).unwrap();
+    ripgraph::sync_files(tmp.path(), &named).unwrap();
+    assert_eq!(links_of(tmp, from), before, "after restoring {file}");
+}
+
+#[test]
+fn sync_redoes_imports_that_name_a_folder_when_its_files_come_or_go() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    write_file(&tmp, "src/lib.rs", "pub mod flags;\n");
+    write_file(&tmp, "src/flags/mod.rs", "pub mod config;\npub struct FlagTable;\n");
+    write_file(&tmp, "src/flags/config.rs", "use super::*;\n\npub fn read(t: &FlagTable) {}\n");
+    delete_and_restore(&tmp, "src/flags/mod.rs", "src/flags/config.rs");
+
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "go.mod", "module example.com/demo\n\ngo 1.21\n");
+    write_file(&tmp, "engine.go", "package demo\n\nfunc StartEngine() {}\n");
+    write_file(&tmp, "helpers.go", "package demo\n\nfunc joinParts() {}\n");
+    write_file(&tmp, "single/single.go", "package single\n\nimport \"example.com/demo\"\n\nfunc Run() { demo.StartEngine() }\n");
+    delete_and_restore(&tmp, "helpers.go", "single/single.go");
+}
+
+#[test]
+fn sync_redoes_imports_through_a_package_file() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "lib/__init__.py", "");
+    write_file(&tmp, "lib/conf/__init__.py", "from .errors import UsageTrouble as UsageTrouble\n");
+    write_file(&tmp, "lib/conf/errors.py", "class UsageTrouble(Exception):\n    pass\n");
+    write_file(
+        &tmp,
+        "app/run.py",
+        "from lib.conf import UsageTrouble\n\ndef start():\n    raise UsageTrouble('x')\n",
+    );
+    delete_and_restore(&tmp, "lib/conf/__init__.py", "app/run.py");
+}
