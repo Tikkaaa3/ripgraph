@@ -12279,9 +12279,14 @@ fn extract_call<'a, 't>(
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
                 let ty = clean_java_csharp_type_name(ctx.text(ty_node));
                 if !ty.is_empty() {
+                    // `new Outer.Builder()`. A package before the type has a small letter.
+                    let written = strip_cpp_template_args(ctx.text(ty_node));
+                    let outer = written.rsplit('.').nth(1).map(str::trim).filter(|o| {
+                        is_ident(o) && o.starts_with(|c: char| c.is_ascii_uppercase())
+                    });
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
-                        receiver: Some("@new".to_string()),
+                        receiver: Some(outer.map_or("@new".to_string(), |o| format!("@new:{o}"))),
                         callee_name: ty,
                         line: ty_node.start_position().row + 1,
                         arg_count,

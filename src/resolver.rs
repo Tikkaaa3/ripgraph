@@ -6295,10 +6295,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 let rb_self_only =
                     src_file.language == Language::Ruby && receiver_s == Some("@rbself");
                 let receiver_s = if rb_self_only { None } else { receiver_s };
-                // Ruby `@new:Gem` (`Gem::Version.new`): a constructor call whose class sits under
-                // that namespace.
+                // Ruby `@new:Gem` (`Gem::Version.new`), C# and Java `@new:Outer` (`new Outer.Inner()`):
+                // a constructor call whose class sits under that namespace or class.
                 let (receiver_s, rb_new_ns) = match receiver_s {
-                    Some(r) if matches!(src_file.language, Language::Ruby | Language::CSharp) && r.starts_with("@new:") => {
+                    Some(r)
+                        if matches!(src_file.language, Language::Ruby | Language::CSharp | Language::Java)
+                            && r.starts_with("@new:") =>
+                    {
                         (Some("@new"), Some(&r["@new:".len()..]))
                     }
                     other => (other, None),
@@ -6547,6 +6550,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     continue;
                 }
             }
+            let mut rb_new_ns = rb_new_ns;
+            if let Some(outer) = rb_new_ns.filter(|_| src_file.language == Language::Java) {
+                let nested = format!("{outer}::{callee_name}");
+                let declared = syms_by_name.get(callee_name.as_str()).into_iter().flatten().any(|s| {
+                    s.qualified_name().strip_suffix(nested.as_str()).is_some_and(|q| q.is_empty() || q.ends_with("::"))
+                });
+                if !declared && !known_class_names.contains(outer) {
+                    results.set(CallResult::Outside);
+                    continue;
+                }
+                // `Outer` gets the class from its own base.
+                if !declared {
+                    rb_new_ns = None;
+                }
+            }
             // A Swift nested type (`Outer.Version`) is named bare only inside `Outer` or an
             // extension of it; elsewhere a bare `Version(...)` is another type.
             let swift_nested_visible = |s: &ResolverSymbol| {
@@ -6728,6 +6746,26 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             })
                         {
                             class_hits.push((*s, 0.90, "new_same_package"));
+                        }
+                    }
+                    // The same package in another source folder (`src/test/java` and `src/main/java`).
+                    if class_hits.is_empty() {
+                        let package = java_package_dir(&src_file.path);
+                        let path_of = |s: &ResolverSymbol| file_by_id.get(&s.file_id).map_or("", |f| f.path.as_str());
+                        let mut found: Vec<&ResolverSymbol> = all_hits
+                            .iter()
+                            .copied()
+                            .filter(|s| {
+                                is_ctor_target(s)
+                                    && (rb_new_ns.is_some() || s.qualified_name() == s.name())
+                                    && path_of(s).ends_with(".java")
+                                    && java_package_dir(path_of(s)) == package
+                            })
+                            .collect();
+                        let paths: Vec<&str> = found.iter().map(|s| path_of(s)).collect();
+                        prefer_caller_tree(&mut found, &src_file.path, &paths);
+                        if let [only] = found.as_slice() {
+                            class_hits.push((*only, 0.90, "new_same_package"));
                         }
                     }
                 }
@@ -9152,6 +9190,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 if matches!(src_file.language, Language::Java | Language::CSharp) {
                                     if known_class_names.contains(recv_tail)
                                         || supertypes_by_class.contains_key(recv_tail)
+                                        // In Java only a type is written like `EnumSet`.
+                                        || (src_file.language == Language::Java
+                                            && names_library_type(Language::Java, recv_tail, true))
                                     {
                                         Some(recv_tail.to_string())
                                     } else {

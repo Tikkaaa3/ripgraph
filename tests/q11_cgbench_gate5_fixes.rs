@@ -1284,3 +1284,61 @@ fn python_fixture_and_context_manager_give_what_they_yield() {
     // Near miss: a list is not what it holds.
     assert!(calls_at(&tmp, "test_patch.py", 11).len() != 1);
 }
+
+#[test]
+fn java_constructor_of_a_nested_class_goes_by_its_outer_class() {
+    let tmp = TempDir::new().unwrap();
+    let java = |path: &str, text: &str| write_file(&tmp, path, text);
+    java("src/main/java/p/Lists.java", "package p;\npublic class Lists {\n  public static class Builder {}\n}\n");
+    java("src/main/java/p/Sets.java", "package p;\npublic class Sets {\n  public static class Builder {}\n  public static class Entry {}\n}\n");
+    java("src/main/java/p/Bags.java", "package p;\npublic class Bags extends Sets {}\n");
+    java(
+        "src/main/java/p/Use.java",
+        "package p;\nclass Use {\n  void a() {\n    new Lists.Builder();\n    new AbstractMap.Entry();\n    new Bags.Entry();\n    new p.Lists();\n  }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let f = "src/main/java/p/Use.java";
+    assert_eq!(calls_at(&tmp, f, 4), ["Lists::Builder@src/main/java/p/Lists.java"]);
+    // `AbstractMap` is not in the repo, so its `Entry` is not the one of `Sets`.
+    assert!(calls_at(&tmp, f, 5).is_empty());
+    // `Bags` has the `Entry` of its base.
+    assert_eq!(calls_at(&tmp, f, 6), ["Sets::Entry@src/main/java/p/Sets.java"]);
+    assert_eq!(calls_at(&tmp, f, 7), ["Lists@src/main/java/p/Lists.java"]);
+}
+
+#[test]
+fn java_test_builds_classes_of_its_package_in_the_main_folder() {
+    let tmp = TempDir::new().unwrap();
+    let java = |path: &str, text: &str| write_file(&tmp, path, text);
+    // Two copies of one package, as in guava: a test uses the one beside it.
+    for root in ["", "android/"] {
+        java(&format!("{root}src/main/java/p/Bag.java"), "package p;\npublic class Bag {\n  static class Part {}\n}\n");
+    }
+    java("src/main/java/q/Box.java", "package q;\npublic class Box {}\n");
+    java("other/src/main/java/r/Box.java", "package r;\npublic class Box {}\n");
+    java(
+        "src/test/java/p/BagTest.java",
+        "package p;\nclass BagTest {\n  void t() {\n    new Bag();\n    new Part();\n    new Box();\n  }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let f = "src/test/java/p/BagTest.java";
+    assert_eq!(calls_at(&tmp, f, 4), ["Bag@src/main/java/p/Bag.java"]);
+    // A nested class needs its outer class, and `Box` is in other packages.
+    assert!(calls_at(&tmp, f, 5).is_empty());
+    assert!(calls_at(&tmp, f, 6).is_empty());
+}
+
+#[test]
+fn java_call_on_a_library_type_is_not_a_repo_method_of_that_name() {
+    let tmp = TempDir::new().unwrap();
+    let java = |path: &str, text: &str| write_file(&tmp, path, text);
+    java("src/main/java/p/Bag.java", "package p;\npublic class Bag {\n  static Bag gather(Object o) { return null; }\n}\n");
+    java(
+        "src/main/java/q/Use.java",
+        "package q;\nimport p.Bag;\nclass Use {\n  void a() {\n    EnumSet.gather(1);\n    Bag.gather(1);\n  }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let f = "src/main/java/q/Use.java";
+    assert!(calls_at(&tmp, f, 5).is_empty());
+    assert_eq!(calls_at(&tmp, f, 6), ["Bag::gather@src/main/java/p/Bag.java"]);
+}
