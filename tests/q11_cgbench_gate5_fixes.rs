@@ -546,3 +546,23 @@ fn go_element_of_a_slice_or_map_of_pointers_has_the_element_type() {
     assert_eq!(calls_at(&tmp, "a.go", 21), ["Target::hashIt@a.go"]);
     assert_eq!(calls_at(&tmp, "a.go", 23), ["Other::hashIt@a.go"]);
 }
+
+#[test]
+fn rust_call_result_is_not_the_variable_of_that_name() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\n");
+    write_file(
+        &tmp,
+        "src/lib.rs",
+        "pub struct Plan;\nimpl Plan {\n    pub fn contents_of(&self) -> u8 { 0 }\n}\n\npub struct Draft;\nimpl Draft {\n    pub fn contents_of(&self) -> u8 { 1 }\n}\n\npub struct Pkg {\n    p: Plan,\n}\nimpl Pkg {\n    pub fn manifest(&self) -> &Plan { &self.p }\n}\n\npub fn draft() -> Draft { Draft }\n\npub fn go(me: &Pkg) {\n    me.manifest().contents_of();\n    let manifest = draft();\n    manifest.contents_of();\n    manifest.clone().contents_of();\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let to = |line: usize| {
+        let mut v = calls_at(&tmp, "lib.rs", line);
+        v.retain(|c| c.contains("contents_of"));
+        v
+    };
+    assert_eq!(to(21), ["Plan::contents_of@src/lib.rs"]);
+    assert_eq!(to(23), ["Draft::contents_of@src/lib.rs"]);
+    assert_eq!(to(24), ["Draft::contents_of@src/lib.rs"]);
+}

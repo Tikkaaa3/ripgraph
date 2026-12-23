@@ -6014,9 +6014,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                         _ => (receiver_s, None),
                     };
-                // Java marks `x.builder().m()` receivers the same way (`builder()`).
+                // Java marks `x.builder().m()` receivers the same way (`builder()`), and Rust does when
+                // the function also has a variable of that name.
                 let recv_is_call = recv_fn_call.is_some()
-                    || (is_php || matches!(src_file.language, Language::Java | Language::CSharp | Language::Kotlin))
+                    || (is_php || matches!(src_file.language, Language::Java | Language::CSharp | Language::Kotlin | Language::Rust))
                         && receiver_s.is_some_and(|r| r.len() > 2 && r.ends_with("()"));
                 // PHP marks `(new X(...))->m()` receivers as `new X`: an instance of `X`, not `X::m()`.
                 let recv_new_obj = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("new "));
