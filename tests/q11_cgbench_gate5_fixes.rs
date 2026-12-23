@@ -1264,3 +1264,23 @@ fn rust_guard_with_a_lifetime_is_the_value_it_guards() {
     ripgraph::index_repo(tmp.path(), 0, true).unwrap();
     assert_eq!(calls_at(&tmp, "src/lib.rs", 9), ["Context::shell@src/lib.rs", "Shell::status@src/shell.rs"]);
 }
+
+#[test]
+fn python_fixture_and_context_manager_give_what_they_yield() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "pkg/patch.py",
+        "from typing import Generator, Iterator\nfrom contextlib import contextmanager\nimport pytest\n\nclass Patch:\n    def undo(self): ...\n    @classmethod\n    @contextmanager\n    def scoped(cls) -> Iterator[\"Patch\"]:\n        yield cls()\n\nclass Other:\n    def undo(self): ...\n\n@pytest.fixture\ndef patcher() -> Generator[Patch, None, None]:\n    yield Patch()\n\ndef numbers() -> list[int]:\n    return []\n",
+    );
+    write_file(
+        &tmp,
+        "tests/test_patch.py",
+        "from pkg.patch import Patch, Other\n\ndef test_a(patcher):\n    patcher.undo()\n\ndef test_b():\n    with Patch.scoped() as p:\n        p.undo()\n\ndef test_c(numbers):\n    numbers.undo()\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "test_patch.py", 4), ["Patch::undo@pkg/patch.py"]);
+    assert_eq!(calls_at(&tmp, "test_patch.py", 8), ["Patch::undo@pkg/patch.py"]);
+    // Near miss: a list is not what it holds.
+    assert!(calls_at(&tmp, "test_patch.py", 11).len() != 1);
+}

@@ -13455,6 +13455,7 @@ fn resolve_go_package_dir(
 pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
     let trimmed_sig = sig.trim();
     let is_go_sig = trimmed_sig.starts_with("func ");
+    let is_py_sig = trimmed_sig.starts_with("def ") || trimmed_sig.contains(" def ");
     let raw_ret = if let Some(after_func) = trimmed_sig.strip_prefix("func ") {
         // Go: skip optional receiver `(...)`, then skip parameter list `(...)` to reach return type
         let mut rest = after_func.trim_start();
@@ -13553,11 +13554,16 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
         let trimmed = trimmed.strip_prefix("mut ").unwrap_or(trimmed).trim();
 
         // Unwrap generic containers: Result<T, E>, Option<T>, Arc<T>, Box<T>, Rc<T>, Promise<T>, Optional<T>, Cow<'a, T>
-        if let Some(lt) = trimmed.find('<') {
+        let trimmed = if is_py_sig { trimmed.trim_matches(['"', '\'']) } else { trimmed };
+        let (open, close) = if is_py_sig { ('[', ']') } else { ('<', '>') };
+        if let Some(lt) = trimmed.find(open) {
             let outer = trimmed[..lt].trim().rsplit_cc().next().unwrap_or("");
             // `Ref<'_, T>`: other languages have a `Ref<T>` of their own.
             let has_lifetime = trimmed[lt + 1..].trim_start().starts_with('\'');
-            if (outer == "Ref" && has_lifetime) || matches!(
+            // Python: a method is never called on the generator itself, but on what a fixture or
+            // a context manager declared this way yields.
+            let yields = is_py_sig && matches!(outer, "Generator" | "Iterator" | "AsyncGenerator" | "AsyncIterator");
+            if yields || (outer == "Ref" && has_lifetime) || matches!(
                 outer,
                 "Result"
                     | "Option"
@@ -13573,7 +13579,7 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
                     | "Optional"
                     | "Cow"
             ) {
-                if let Some(gt) = trimmed.rfind('>') {
+                if let Some(gt) = trimmed.rfind(close) {
                     let inner = &trimmed[lt + 1..gt];
                     // Split top-level comma (respecting nested `<...>`)
                     let mut depth = 0usize;
