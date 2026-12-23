@@ -489,3 +489,42 @@ fn python_callees_keep_the_override_an_isinstance_check_narrows_to() {
     assert!(out.contains("SubtestReport::_to_json"), "{out}");
     assert!(out.contains("BaseReport::_to_json"), "{out}");
 }
+
+#[test]
+fn a_field_of_another_language_does_not_type_a_receiver() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/engine.rs",
+        "pub struct RustEngine {\n    pub runner: ForeignRunner,\n}\n\npub struct ForeignRunner;\n\nimpl ForeignRunner {\n    pub fn execute_plan(&self) {}\n}\n\npub fn go(e: &RustEngine) {\n    e.runner.execute_plan();\n}\n",
+    );
+    write_file(&tmp, "src/real.ts", "export class TsRunner {\n  execute_plan(): void {}\n}\n");
+    write_file(
+        &tmp,
+        "src/caller.ts",
+        "import { TsRunner } from './real';\nexport function run(x: any) {\n  x.runner.execute_plan();\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let ts = calls_at(&tmp, "caller.ts", 3);
+    assert!(!ts.iter().any(|c| c.contains("engine.rs")), "{ts:?}");
+    let rs = calls_at(&tmp, "engine.rs", 12);
+    assert_eq!(rs, ["ForeignRunner::execute_plan@src/engine.rs"]);
+}
+
+#[test]
+fn an_unlinked_java_call_makes_a_kotlin_answer_partial() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/p/KotlinSvc.kt", "package p\n\nclass KotlinSvc {\n    fun ping(): Int = 1\n}\n");
+    write_file(
+        &tmp,
+        "src/p/JavaCaller.java",
+        "package p;\n\nimport p.KotlinSvc;\n\nclass JavaCaller {\n    void go(Object x) {\n        getSvc().ping();\n    }\n    Object getSvc() { return null; }\n}\n",
+    );
+    write_file(&tmp, "src/p/other.py", "def go(h):\n    return h.svc().pong()\n");
+    write_file(&tmp, "src/p/Pong.kt", "package p\n\nclass PongSvc {\n    fun pong(): Int = 1\n}\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert!(calls_at(&tmp, "JavaCaller.java", 7).iter().all(|c| !c.contains("ping")));
+    assert_eq!(coverage(&tmp, "src/p/KotlinSvc.kt:L4"), "partial");
+    // Python can't call the Kotlin method, so its call says nothing.
+    assert_eq!(coverage(&tmp, "src/p/Pong.kt:L4"), "exact");
+}

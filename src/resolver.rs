@@ -5692,6 +5692,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
 
     // Build function/method return-type lookup from pre-extracted `fn_returns`
+    // Some file's code can't call some other's (a Rust core with TypeScript bindings).
+    let mixed_languages = files
+        .iter()
+        .find(|f| f.language != Language::Markdown)
+        .is_some_and(|a| files.iter().any(|f| f.language != Language::Markdown && !languages_compatible(a.language, f.language)));
     let mut fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     let mut fn_return_type_by_owner: HashMap<(&str, &str), &str> = HashMap::new();
     let mut fn_return_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
@@ -5885,6 +5890,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 file_id: *file_id,
                 file_imports,
                 names_are_guesses: src_file.language == Language::Php,
+                language: src_file.language,
+                mixed_files: mixed_languages.then_some(&file_by_id),
                 anc_cache: std::cell::RefCell::new(HashMap::new()),
             };
             // A Kotlin top-level function of file `id` named `name` is in scope here: same file or
@@ -9293,7 +9300,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     } else {
                                         &[]
                                     };
-                                let mut all_list: Vec<&&ResolverSymbol> = list.iter().collect();
+                                let mut all_list: Vec<&&ResolverSymbol> = list
+                                    .iter()
+                                    .filter(|s| {
+                                        file_by_id.get(&s.file_id).is_some_and(|f| {
+                                            languages_compatible(src_file.language, f.language)
+                                        })
+                                    })
+                                    .collect();
                                 narrow(&mut all_list);
                                 if !chosen.is_empty() && chosen.len() <= 3 {
                                     for dst in chosen {
@@ -12594,10 +12608,21 @@ struct RecvTypes<'m, 'a> {
     /// reads like the property `$this->table`, and chained calls (`->from()->where()`) are not
     /// marked as calls.
     names_are_guesses: bool,
+    language: Language,
+    /// The files, in a repo with languages that can't call each other.
+    mixed_files: Option<&'m HashMap<i64, &'a FileRecord>>,
     anc_cache: std::cell::RefCell<HashMap<String, Vec<&'a str>>>,
 }
 
 impl<'m, 'a> RecvTypes<'m, 'a> {
+    /// Whether a declaration in `file_id` says nothing about names here: a Rust field `runner`
+    /// is not the type of a TypeScript `x.runner`.
+    fn foreign(&self, file_id: i64) -> bool {
+        self.mixed_files
+            .and_then(|files| files.get(&file_id))
+            .is_some_and(|f| !languages_compatible(self.language, f.language))
+    }
+
     /// `owner.name` declared on `owner` (exact, then its short name) or its nearest ancestor.
     /// Owner keys are short names, which classes in different files can share (`AsList` nested
     /// in three files): the caller's class prefers the type declared in its own file, and an
@@ -12683,7 +12708,7 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
                 let imps = self.file_imports?;
                 only(defs.iter().filter(|d| d.0 == self.file_id || imps.contains(&d.0)))
             })
-            .or_else(|| only(defs.iter()))
+            .or_else(|| only(defs.iter().filter(|d| !self.foreign(d.0))))
             .map(|d| &d.2)
     }
 
@@ -12696,6 +12721,9 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
         let mut first: Option<&str> = None;
         let mut many = false;
         for (fid, ty) in cands {
+            if self.foreign(*fid) {
+                continue;
+            }
             match first {
                 None => first = Some(ty),
                 Some(f) if f != *ty => many = true,

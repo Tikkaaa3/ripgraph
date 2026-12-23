@@ -3265,22 +3265,8 @@ impl CodeGraph {
                 // Skip raw calls in incompatible languages (e.g. `.mjs` script vs `.rs` target)
                 let src_lang = self.files.get(fid).map(|f| f.language);
                 let tgt_lang = self.files.get(&target.file_id).map(|f| f.language);
-                if let (Some(sl), Some(tl)) = (src_lang, tgt_lang) {
-                    let is_js = |l: crate::model::Language| {
-                        matches!(
-                            l,
-                            crate::model::Language::TypeScript
-                                | crate::model::Language::Tsx
-                                | crate::model::Language::JavaScript
-                        )
-                    };
-                    let is_c = |l: crate::model::Language| {
-                        matches!(l, crate::model::Language::C | crate::model::Language::Cpp)
-                    };
-                    let compat = sl == tl || (is_js(sl) && is_js(tl)) || (is_c(sl) && is_c(tl));
-                    if !compat {
-                        continue;
-                    }
+                if matches!((src_lang, tgt_lang), (Some(sl), Some(tl)) if !sl.can_call(tl)) {
+                    continue;
                 }
                 // When targeting a free function (no enclosing struct/class), exclude dot-method calls
                 // like `self.clean_unused_images(cx)` or `meta.is_file()` in Rust (which cannot invoke
