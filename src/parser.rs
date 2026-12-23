@@ -11939,6 +11939,10 @@ fn extract_call<'a, 't>(
                     {
                         return format!("new {clean}");
                     }
+                    // A variable, a property or a call of that name is not `parent::`.
+                    if clean == "parent" && ctx.text(n).trim() != "parent" {
+                        return "this.parent".to_string();
+                    }
                     clean
                 })
                 .filter(|s| !s.is_empty());

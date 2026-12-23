@@ -8030,7 +8030,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let is_super_recv = recv_raw == "super"
                 || recv_raw.starts_with("super(")
                 || (src_file.language == Language::CSharp && recv_raw == "base")
-                || (src_file.language == Language::Php && recv_raw == "parent");
+                || (src_file.language == Language::Php && recv_raw == "parent" && !recv_is_call);
             if recv_raw == "self"
                 || recv_raw == "this"
                 || recv_raw == "Self"
@@ -8894,7 +8894,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     None
                 };
 
-                let inferred_type: Option<(String, TySource)> = if has_known_external_type || !resolved.is_empty() {
+                // PHP `parent::m()` names a class, never the type of a field called `$parent`.
+                let inferred_type: Option<(String, TySource)> = if has_known_external_type
+                    || is_super_recv
+                    || !resolved.is_empty()
+                {
                     None
                 } else {
                     closure_ty

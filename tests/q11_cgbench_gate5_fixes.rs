@@ -927,3 +927,26 @@ fn a_base_class_imported_from_a_library_is_not_the_repo_class_of_that_name() {
     assert_eq!(calls_at(&tmp, "LibTest.php", 7), ["LibCase@tests/LibTest.php"]);
     assert_eq!(calls_at(&tmp, "RepoTest.php", 5), ["BaseCase::prepareAll@app/Testing/BaseCase.php"]);
 }
+
+#[test]
+fn php_parent_is_a_class_and_a_variable_of_that_name_is_not() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "app/Link.php",
+        "<?php\nnamespace App;\nclass Link {\n    protected Node $parent;\n    function a() { $this->parent->attachAll(); }\n    function b(Node $parent) { $parent->attachAll(); }\n}\n",
+    );
+    write_file(&tmp, "app/Node.php", "<?php\nnamespace App;\nclass Node {\n    function attachAll() {}\n    function parent(): Link { return new Link(); }\n}\n");
+    write_file(
+        &tmp,
+        "app/Leaf.php",
+        "<?php\nnamespace App;\nuse Vendor\\Kit\\Root;\nclass Leaf extends Root {\n    function attachAll() { parent::attachAll(); }\n}\nclass Twig extends Node {\n    function b() { parent::attachAll(); }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let attach = ["Node::attachAll@app/Node.php"];
+    assert_eq!(calls_at(&tmp, "app/Link.php", 5), attach);
+    assert_eq!(calls_at(&tmp, "app/Link.php", 6), attach);
+    // The parent class is a library's: the type of some `$parent` field says nothing.
+    assert_eq!(calls_at(&tmp, "app/Leaf.php", 5), Vec::<String>::new());
+    assert_eq!(calls_at(&tmp, "app/Leaf.php", 8), attach);
+}
