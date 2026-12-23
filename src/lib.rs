@@ -1,4 +1,5 @@
 use crate::model::StrCc as _;
+pub mod call_result;
 pub mod callblob;
 pub mod cpp_prepass;
 pub mod git;

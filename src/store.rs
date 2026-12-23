@@ -1,3 +1,5 @@
+use crate::call_result::CallResult;
+use crate::callblob::RawCall;
 use crate::model::StrCc as _;
 use crate::model::{EdgeKind, FileRecord, GraphEdge, Language, ParsedFile, Symbol, SymbolKind};
 use anyhow::{Context, Result};
@@ -16,7 +18,18 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "61";
+const SCHEMA_VERSION: &str = "62";
+
+/// Decode one file's calls and their results into `out`.
+fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
+    let first = out.len();
+    crate::callblob::decode(&unpack_blob(calls)?, file_id, out)?;
+    let results = unpack_blob(results.unwrap_or(&[]))?;
+    for (i, call) in out[first..].iter_mut().enumerate() {
+        call.result = crate::call_result::at(&results, i);
+    }
+    Ok(())
+}
 
 /// Methods that run when their type is built: a call names the type instead.
 fn is_constructor_name(name: &str) -> bool {
@@ -746,6 +759,14 @@ impl<'conn> EdgeBatchWriter<'conn> {
         for r in self.buf.drain(..) {
             stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7, r.8])?;
         }
+        Ok(())
+    }
+
+    /// The results of a file's calls (see `call_result`), in place of the stored ones.
+    pub(crate) fn write_call_results(&mut self, file_id: i64, results: Vec<u8>) -> Result<()> {
+        self.tx
+            .prepare_cached("INSERT OR REPLACE INTO call_results (file_id, blob) VALUES (?1, ?2)")?
+            .execute(params![file_id, pack_blob(results)])?;
         Ok(())
     }
 
@@ -1660,6 +1681,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.py_prop_sets;
             DROP TABLE IF EXISTS main.call_names;
             DROP TABLE IF EXISTS main.file_calls;
+            DROP TABLE IF EXISTS main.call_results;
             DROP TABLE IF EXISTS main.calls_raw;
             DROP TABLE IF EXISTS main.imports;
             DROP TABLE IF EXISTS main.symbols_fts;
@@ -1836,6 +1858,11 @@ impl GraphStore {
             CREATE TABLE IF NOT EXISTS file_calls (
                 file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
                 n_calls INTEGER NOT NULL,
+                blob BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS call_results (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
                 blob BLOB NOT NULL
             );
 
@@ -3666,25 +3693,6 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Stream decoded calls for a contiguous `file_id` range from `file_calls` blobs.
-    pub fn raw_calls_for_file_id_range(
-        &self,
-        min_fid: i64,
-        max_fid: i64,
-    ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT file_id, blob FROM file_calls WHERE file_id BETWEEN ?1 AND ?2 ORDER BY file_id",
-        )?;
-        let mut rows = stmt.query(params![min_fid, max_fid])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            let fid: i64 = r.get(0)?;
-            let blob = r.get_ref(1)?.as_blob()?;
-            crate::callblob::decode(&unpack_blob(blob)?, fid, &mut out)?;
-        }
-        Ok(out)
-    }
-
     /// Stream function-scoped bindings for a contiguous `file_id` range from `file_bindings` blobs,
     /// nested as `file_id -> scope_qname -> var_name -> type_hint` for zero-alloc `&str` lookups.
     pub fn raw_fn_bindings_for_file_id_range(
@@ -5074,16 +5082,14 @@ impl GraphStore {
         Ok(())
     }
 
-    pub fn raw_calls(&self) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
+    pub fn raw_calls(&self) -> Result<Vec<RawCall>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT file_id, blob FROM file_calls ORDER BY file_id")?;
+            .prepare("SELECT c.file_id, c.blob, r.blob FROM file_calls c LEFT JOIN call_results r USING(file_id) ORDER BY c.file_id")?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            let fid: i64 = r.get(0)?;
-            let blob = r.get_ref(1)?.as_blob()?;
-            crate::callblob::decode(&unpack_blob(blob)?, fid, &mut out)?;
+            decode_calls(r.get(0)?, r.get_ref(1)?.as_blob()?, r.get_ref(2)?.as_blob_or_null()?, &mut out)?;
         }
         Ok(out)
     }
@@ -5093,20 +5099,27 @@ impl GraphStore {
     pub fn raw_calls_for_callees(
         &self,
         callee_names: &[&str],
-    ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
+    ) -> Result<Vec<RawCall>> {
         let mut out = Vec::new();
-        self.visit_raw_calls_for_callees(callee_names, |fid, caller, recv, callee, line| {
-            out.push((fid, caller.to_string(), recv.map(str::to_string), callee.to_string(), line));
+        self.visit_raw_calls_for_callees(callee_names, |file_id, caller, recv, callee, line, result| {
+            out.push(RawCall {
+                file_id,
+                caller: caller.to_string(),
+                receiver: recv.map(str::to_string),
+                callee: callee.to_string(),
+                line,
+                result,
+            });
         })?;
         Ok(out)
     }
 
     /// `raw_calls_for_callees` without materializing: lends each `(file_id, caller, receiver,
-    /// callee, line)` borrowed from the decoded blob, in ascending `file_id` order.
+    /// callee, line, result)` borrowed from the decoded blob, in ascending `file_id` order.
     pub fn visit_raw_calls_for_callees(
         &self,
         callee_names: &[&str],
-        mut visit: impl FnMut(i64, &str, Option<&str>, &str, usize),
+        mut visit: impl FnMut(i64, &str, Option<&str>, &str, usize, CallResult),
     ) -> Result<()> {
         if callee_names.is_empty() {
             return Ok(());
@@ -5134,7 +5147,7 @@ impl GraphStore {
 
         let mut blob_stmt = self
             .conn
-            .prepare_cached("SELECT blob FROM file_calls WHERE file_id = ?1")?;
+            .prepare_cached("SELECT c.blob, r.blob FROM file_calls c LEFT JOIN call_results r USING(file_id) WHERE c.file_id = ?1")?;
         let mut wanted: crate::model::FastSet<&str> = crate::model::FastSet::default();
         for fid in fids {
             let names = &by_file[&fid];
@@ -5146,8 +5159,9 @@ impl GraphStore {
             if let Some(r) = rows.next()? {
                 let blob = r.get_ref(0)?.as_blob()?;
                 if !blob.is_empty() {
-                    crate::callblob::visit_matching_callees(&unpack_blob(blob)?, &wanted, |c, r, n, l| {
-                        visit(fid, c, r, n, l)
+                    let results = unpack_blob(r.get_ref(1)?.as_blob_or_null()?.unwrap_or(&[]))?;
+                    crate::callblob::visit_matching_callees(&unpack_blob(blob)?, &wanted, |i, c, r, n, l| {
+                        visit(fid, c, r, n, l, crate::call_result::at(&results, i))
                     })?;
                 }
             }
@@ -5159,16 +5173,15 @@ impl GraphStore {
     pub fn raw_calls_for_files(
         &self,
         file_ids: &[i64],
-    ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
+    ) -> Result<Vec<RawCall>> {
         let mut out = Vec::new();
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT blob FROM file_calls WHERE file_id = ?1")?;
+            .prepare_cached("SELECT c.blob, r.blob FROM file_calls c LEFT JOIN call_results r USING(file_id) WHERE c.file_id = ?1")?;
         for &fid in file_ids {
             let mut rows = stmt.query(params![fid])?;
             if let Some(r) = rows.next()? {
-                let blob = r.get_ref(0)?.as_blob()?;
-                crate::callblob::decode(&unpack_blob(blob)?, fid, &mut out)?;
+                decode_calls(fid, r.get_ref(0)?.as_blob()?, r.get_ref(1)?.as_blob_or_null()?, &mut out)?;
             }
         }
         Ok(out)
@@ -7835,18 +7848,18 @@ impl GraphStore {
         }
 
         // Unresolved same-name diagnostics (`calls_raw` + exact resolved edges at those lines)
-        let mut raw_calls: Vec<(i64, String, Option<String>, String, usize)> = Vec::new();
+        let mut raw_calls: Vec<RawCall> = Vec::new();
         if direction != crate::model::ImpactDirection::Callees {
             raw_calls = self.raw_calls_for_callees(&[target.name.as_str()])?;
             // Swift `.init(..)` of an unnamed type may build this type (see `swift_init_target`).
             let swift_init_target = crate::graph::swift_init_target(&target, file_map.get(&target.file_id).map(|f| f.language));
             if swift_init_target && target.name != "init" {
                 let mut inits = self.raw_calls_for_callees(&["init"])?;
-                inits.retain(|(_, _, recv, _, _)| recv.as_deref() == Some("@implicit"));
+                inits.retain(|c| c.receiver.as_deref() == Some("@implicit"));
                 raw_calls.extend(inits);
             }
             if target.signature.starts_with("@nested ") {
-                raw_calls.retain(|(fid, _, _, _, _)| *fid == target.file_id);
+                raw_calls.retain(|c| c.file_id == target.file_id);
             }
             let is_py_call = target.name == "__call__"
                 && file_map
@@ -7883,11 +7896,11 @@ impl GraphStore {
                         }
                     }
                 }
-                raw_calls.retain(|(fid, _, recv, _, ln)| {
-                    if resolved_lines.contains(&(*fid, *ln)) {
+                raw_calls.retain(|c| {
+                    if resolved_lines.contains(&(c.file_id, c.line)) {
                         return false;
                     }
-                    if let Some(r) = recv.as_deref() {
+                    if let Some(r) = c.receiver.as_deref() {
                         if r == "@type"
                             || r == "@val"
                             || r == "@py_task"
@@ -7902,7 +7915,7 @@ impl GraphStore {
             }
 
             if !raw_calls.is_empty() {
-                let mut raw_fids: Vec<i64> = raw_calls.iter().map(|(fid, _, _, _, _)| *fid).collect();
+                let mut raw_fids: Vec<i64> = raw_calls.iter().map(|c| c.file_id).collect();
                 raw_fids.sort_unstable();
                 raw_fids.dedup();
                 let mut check_names: Vec<String> = vec![target.name.clone()];
@@ -7912,9 +7925,9 @@ impl GraphStore {
                 if is_py_call {
                     let mut seen_cn: HashSet<String> = HashSet::new();
                     seen_cn.insert(target.name.clone());
-                    for (_, _, _, cn, _) in &raw_calls {
-                        if seen_cn.insert(cn.clone()) {
-                            check_names.push(cn.clone());
+                    for call in &raw_calls {
+                        if seen_cn.insert(call.callee.clone()) {
+                            check_names.push(call.callee.clone());
                         }
                     }
                 }
@@ -7954,9 +7967,9 @@ impl GraphStore {
                 final_missing_fids.push(s.file_id);
             }
         }
-        for (fid, _, _, _, _) in &raw_calls {
-            if !file_map.contains_key(fid) {
-                final_missing_fids.push(*fid);
+        for call in &raw_calls {
+            if !file_map.contains_key(&call.file_id) {
+                final_missing_fids.push(call.file_id);
             }
         }
         hydrate_files(self, &mut file_map, &final_missing_fids)?;
@@ -8095,14 +8108,14 @@ impl GraphStore {
     fn package_importers(
         &self,
         target: &Symbol,
-        raw_calls: &[(i64, String, Option<String>, String, usize)],
+        raw_calls: &[RawCall],
         file_map: &HashMap<i64, FileRecord>,
     ) -> Result<std::collections::HashSet<i64>> {
         let mut out: std::collections::HashSet<i64> = std::collections::HashSet::new();
         let Some(tf) = file_map.get(&target.file_id) else {
             return Ok(out);
         };
-        let callers: std::collections::HashSet<i64> = raw_calls.iter().map(|r| r.0).collect();
+        let callers: std::collections::HashSet<i64> = raw_calls.iter().map(|c| c.file_id).collect();
         if callers.is_empty() {
             return Ok(out);
         }
@@ -8963,7 +8976,7 @@ impl GraphStore {
         let mut raw_span: HashMap<String, (i64, bool, usize, usize)> = HashMap::new();
         let mut raw_by_callee: HashMap<String, Vec<(i64, String, Option<String>, usize)>> =
             HashMap::new();
-        self.visit_raw_calls_for_callees(&all_cand_names, |fid, cq, recv, cn, ln| {
+        self.visit_raw_calls_for_callees(&all_cand_names, |fid, cq, recv, cn, ln, _| {
             if unused_names.contains(cn)
                 && recv != Some("@type")
                 && recv != Some("@val")

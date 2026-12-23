@@ -3,6 +3,7 @@ use crate::model::{
     EdgeKind, FastCollectionExt as _, FastMap as HashMap, FastSet as HashSet, FileRecord, Language,
     SymbolKind,
 };
+use crate::call_result::{CallResult, CallResults};
 use crate::store::{EdgeBatchWriter, GraphStore, ResolvedEdge, ResolverSymbol};
 use crate::symindex::{
     BarrelBinds, ImportBinds, NameSet, RawImports, StrMap, SymById, SymByFileQname, SymsByFile, SymsByFileName,
@@ -1165,6 +1166,32 @@ pub(crate) fn swift_target(path: &str) -> (&str, bool, &str) {
         }
     }
     (parent_dir(path), false, "")
+}
+
+/// Whether a type name that nothing in the repo has is a library's type. `from_receiver`: the name
+/// is the receiver's own text (`Files.copy(..)`), not a declared type.
+fn names_library_type(language: Language, name: &str, from_receiver: bool) -> bool {
+    // A type parameter: `T`, `K2`, `TModel`.
+    let mut chars = name.chars();
+    let parameter = (name.len() <= 2 && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        || (chars.next() == Some('T')
+            && chars.next().is_some_and(|c| c.is_ascii_uppercase())
+            && chars.next().is_some_and(|c| c.is_ascii_lowercase()));
+    if parameter {
+        return false;
+    }
+    match language {
+        // Template parameters, macros and `using` names are not indexed.
+        Language::C | Language::Cpp => false,
+        // An exported field or a call result (`resp.Body`): packages are lower case.
+        Language::Go => !from_receiver,
+        // A constant (`LOGGER`, `MIME_TYPES`). Some libraries of the other languages have types in
+        // capitals (`JSON`).
+        Language::Kotlin | Language::Java | Language::Rust | Language::Swift | Language::CSharp => {
+            !from_receiver || name.bytes().any(|b| b.is_ascii_lowercase())
+        }
+        _ => !from_receiver || !name.contains('_') || name.bytes().any(|b| b.is_ascii_lowercase()),
+    }
 }
 
 /// The package part of a Java source path: the directories below the last source-root segment
@@ -2940,6 +2967,26 @@ enum ResolveScope<'a> {
 #[inline]
 fn resolver_ignores(s: &ResolverSymbol) -> bool {
     s.kind.is_non_callable_member() && !s.exported && s.flags == 0 && !s.name().ends_with('=')
+}
+
+/// What one file's calls resolved to.
+struct ResolvedFile {
+    file_id: i64,
+    edges: Vec<ResolvedEdge>,
+    results: Vec<u8>,
+}
+
+/// The links of the last call, when it has any, decide its result.
+fn settle_call(results: &mut CallResults, links: &[ResolvedEdge]) {
+    if links.is_empty() || results.last() == CallResult::Capped {
+        return;
+    }
+    let guess = links.iter().any(|e| {
+        crate::graph::is_name_only_detail(&e.detail)
+            || e.detail == "imported_file_method_multi"
+            || (e.detail == "kotlin_lambda_member" && e.weight < 0.75)
+    });
+    results.set(if guess { CallResult::Guessed } else { CallResult::Linked });
 }
 
 fn dedup_resolved_edges(edges: Vec<ResolvedEdge>) -> Vec<ResolvedEdge> {
@@ -5830,6 +5877,38 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
     }
 
+    // Classes with a base that is not in the repo, and every class below them.
+    let mut library_below: HashSet<i64> = HashSet::new();
+    let mut declared_bases: HashMap<i64, HashSet<&str>> = HashMap::new();
+    for (fid, class, base) in &raw_supertypes {
+        let base = base.rsplit_cc().next().unwrap_or(base);
+        if let Some(class) = sym_by_file_qname.get(&(*fid, class.as_str())) {
+            declared_bases.entry(class.id).or_default().insert(base.rsplit('.').next().unwrap_or(base));
+        }
+    }
+    for (class, declared) in declared_bases {
+        let found: HashSet<&str> = resolved_bases_by_sym_id
+            .get(&class)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| sym_by_id.get(id))
+            .filter(|b| !b.is_kt_expect())
+            .map(|b| b.name())
+            .collect();
+        // A base found under another name was imported under an alias (`use Auth\User as
+        // Authenticatable`), which a sync does not know for every file.
+        if declared.difference(&found).count() > found.difference(&declared).count() {
+            library_below.insert(class);
+        }
+    }
+    let mut below: Vec<i64> = library_below.iter().copied().collect();
+    while let Some(class) = below.pop() {
+        for sub in resolved_subs_by_sym_id.get(&class).into_iter().flatten() {
+            if library_below.insert(*sub) {
+                below.push(*sub);
+            }
+        }
+    }
     // Build inheritance lookup for legacy fallback traversal. The lookups below borrow from
     // `raw_supertypes` and `fn_returns`, which stay alive, instead of copying ~10 strings per class.
     fn short_type_name(q: &str) -> &str {
@@ -6050,7 +6129,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     };
     let resolve_file_l2 =
         |file_id: &i64, call_blob: &[u8], bind_blob: &[u8], barrel_cache: &mut BarrelCache|
-         -> Option<Vec<ResolvedEdge>> {
+         -> Option<ResolvedFile> {
             let src_file = *file_by_id.get(file_id)?;
             let Ok(calls) = crate::callblob::calls_borrowed(call_blob) else {
                 return None;
@@ -6066,6 +6145,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // Grown as edges resolve: most calls resolve to nothing, so one slot per call would
             // hold ~100 bytes per call for every file in flight.
             let mut edges: Vec<ResolvedEdge> = Vec::new();
+            let mut results = CallResults::new();
+            let mut edges_before = 0;
             let file_imports = imported_files.get(file_id);
             // The same in path order, for the lookups that go through them: a set of file ids has
             // another order in every fresh index, and so would the matches.
@@ -6176,6 +6257,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // for the receiver types of its trailing lambdas (`apiKey("k") { validate { } }`).
             let mut kt_last_resolved: HashMap<&str, Vec<i64>> = HashMap::new();
             for (caller_qname_s, receiver_s, callee_name_s, line_val, arg_count, call_labels) in calls {
+                settle_call(&mut results, &edges[edges_before..]);
+                edges_before = edges.len();
+                results.next();
                 let caller_qname = &StrRef(caller_qname_s);
                 // Set again below when this call resolves; a call that does not resolve (or leaves
                 // by an early path) must not keep an earlier same-named call's targets.
@@ -6551,6 +6635,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     class_hits.retain(|(s, _, _)| s.qualified_name() == target);
                 }
                 if class_hits.len() != 1 {
+                    results.set(CallResult::NotVisible);
                     continue;
                 }
             }
@@ -6826,6 +6911,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     detail: Cow::Borrowed(reason),
                 });
             }
+            let declared = known_class_names.contains(callee_name.as_str());
+            results.set(if declared { CallResult::NotVisible } else { CallResult::Outside });
             continue;
         }
 
@@ -6876,6 +6963,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            results.set(CallResult::NoMember);
             continue;
         }
 
@@ -6888,10 +6976,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // `.init(path: p, line: 1)` with no named contextual type: the initializers whose
             // labels fit the call, when they all belong to one type.
             if callee_name.as_str() == "init" && hint.is_none() {
-                let Some(call) = call_labels else { continue };
+                let Some(call) = call_labels else {
+                    results.set(CallResult::NoType);
+                    continue;
+                };
                 let first = call.trim_start_matches('^').split(',').next().unwrap_or("");
                 let first = first.split(':').next().unwrap_or("");
                 if first.is_empty() || first == "_" || first == "{" {
+                    results.set(CallResult::NoType);
                     continue;
                 }
                 let mut hits: Vec<(&ResolverSymbol, f64, &'static str)> = swift_inits_by_label
@@ -6942,6 +7034,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         });
                     }
                 }
+                results.set(CallResult::NoType);
                 continue;
             }
             let mut hits: Vec<(&ResolverSymbol, f64, &'static str)> = syms_by_name
@@ -6993,6 +7086,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     detail: Cow::Borrowed(reason),
                 });
             }
+            results.set(CallResult::NoType);
             continue;
         }
 
@@ -7143,6 +7237,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            results.set(CallResult::Reference);
             continue;
         }
 
@@ -7151,6 +7246,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // Emits `EdgeKind::References` (never polluting normal function/method calls).
         if let Some(prop_recv_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@prop:")) {
             if !py_property_names.contains(callee_name.as_str()) {
+                results.set(CallResult::Reference);
                 continue;
             }
             let prop_recv = prop_recv_raw
@@ -7212,6 +7308,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .map(|s| s.starts_with("@obj") || s.starts_with("@fn:"))
                     .unwrap_or(false)
                 {
+                    results.set(CallResult::Reference);
                     continue;
                 }
                 let resolved_local_bind = match raw_local_bind {
@@ -7382,11 +7479,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            results.set(CallResult::NoType);
             continue;
         }
 
         if let Some(set_recv_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@prop_set:")) {
             if !py_setter_names.contains(callee_name.as_str()) {
+                results.set(CallResult::Reference);
                 continue;
             }
             let set_recv = set_recv_raw
@@ -7528,6 +7627,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            results.set(CallResult::NoType);
             continue;
         }
 
@@ -7886,6 +7986,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            results.set(CallResult::Reference);
             continue;
         }
 
@@ -7992,6 +8093,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            results.set(CallResult::Reference);
             continue;
         }
 
@@ -8002,6 +8104,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // name elsewhere): it still blocks the guessing fallbacks, but not a method name that is
         // unique in the repo (`cmd.assert_exit_code(2)` where some struct has `cmd: Command`).
         let mut external_type_is_guess = false;
+        // A local object literal or function, not a library type.
+        let mut local_object = false;
+        // The unknown type may be something of the repo after all (see `names_library_type`).
+        let mut external_type_unproven = false;
+        let type_from_receiver = std::cell::Cell::new(false);
         // Java same-arity overloads of the receiver's class (at most three), linked as ambiguous
         // when no other tier resolves the call.
         let mut java_overloads: Vec<&ResolverSymbol> = Vec::new();
@@ -8261,6 +8368,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     || lookup_local_bind(first_seg).is_some()
                     || lookup_local_bind(recv_tail).is_some();
                 if is_py_ext && !has_local_shadow {
+                    results.set(CallResult::Outside);
                     continue;
                 }
             }
@@ -8283,6 +8391,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     || lookup_recv_bind(first_seg).is_some()
                     || lookup_recv_bind(recv_tail).is_some();
                 if is_ts_ext && !has_local_shadow {
+                    results.set(CallResult::Outside);
                     continue;
                 }
             }
@@ -8365,6 +8474,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     || is_inline_ext_crate
                     || (!has_local_shadow && (is_ext_binding || is_rust_stdlib_mod))
                 {
+                    results.set(CallResult::Outside);
                     continue;
                 }
 
@@ -8483,6 +8593,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .map(|s| s.contains(recv_tail))
                         .unwrap_or(false)
                 {
+                    results.set(CallResult::Outside);
                     continue;
                 }
                 if let Some(pkg_fids) = go_pkg_import_bindings
@@ -8802,9 +8913,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                         if resolved.is_empty() {
                             has_known_external_type = true;
+                            local_object = true;
                         }
                     } else if obj_tag.starts_with("@fn:") {
                         has_known_external_type = true;
+                        local_object = true;
                     }
                 }
 
@@ -9054,6 +9167,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             } else {
                                 None
                             };
+                            type_from_receiver.set(named.is_some());
                             named.map(|t| (t, TySource::Hierarchy))
                         })
                 };
@@ -9721,6 +9835,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 src_file.language,
                                 Language::Rust | Language::Java | Language::Kotlin
                             );
+                        external_type_unproven = !has_known_external_type
+                            && (ty_src == TySource::Guess
+                                || !names_library_type(src_file.language, &clean_type, type_from_receiver.get()));
                         has_known_external_type = true;
                     }
                     // Java, Kotlin, PHP: the receiver's type is a library's (`Entry` of `java.util.Map`,
@@ -9740,6 +9857,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if resolved.is_empty() {
                             has_known_external_type = true;
                             external_type_is_guess = false;
+                            external_type_unproven = false;
                             dispatch_class_id = None;
                         }
                     }
@@ -9758,6 +9876,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     {
                         has_known_external_type = true;
                         external_type_is_guess = false;
+                        external_type_unproven = false;
                     }
                 }
             }
@@ -10099,6 +10218,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .unwrap_or(false)
                 && !syms_by_file_name.contains_key(&(*file_id, callee_name.as_str()))
             {
+                results.set(CallResult::Outside);
                 continue;
             }
             if src_file.language == Language::Python
@@ -10110,6 +10230,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 && !syms_by_file_name.contains_key(&(*file_id, callee_name.as_str()))
                 && lookup_local_bind(callee_name).is_none()
             {
+                results.set(CallResult::Outside);
                 continue;
             }
             // Destructured local: `(key, from_value)` for `@destr:<key>` (true) / `@param:<key>` (false).
@@ -10141,6 +10262,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     && !syms_by_file_name.contains_key(&(*file_id, callee_name.as_str()))
                     && lookup_local_bind(callee_name).is_none()
                 {
+                    results.set(CallResult::Outside);
                     continue;
                 }
                 if let Some(local_tag) = lookup_local_bind(callee_name) {
@@ -10149,15 +10271,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             if Some(dst.id) != src_sym_id {
                                 resolved.push((*dst, 0.96, "local_fn"));
                             } else {
+                                results.set(CallResult::Linked);
                                 continue;
                             }
                         } else {
+                            results.set(CallResult::LocalValue);
                             continue;
                         }
                     } else if local_tag == "@local"
                         || local_tag == crate::parser::TS_PATTERN_LOCAL_TAG
                         || local_tag.starts_with("@obj")
                     {
+                        results.set(CallResult::LocalValue);
                         continue;
                     } else if let Some(key) = local_tag.strip_prefix("@destr:") {
                         let (key, hint) = split_destr_tag(key);
@@ -10173,6 +10298,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     {
                         // Function-local value annotated `any` / `unknown` (`(handler: any) => handler()`):
                         // a parameter or variable of unknown type, never a declaration found by name.
+                        results.set(CallResult::LocalValue);
                         continue;
                     }
                 }
@@ -10318,6 +10444,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                     }
                     if resolved.is_empty() {
+                        results.set(CallResult::NotVisible);
                         continue;
                     }
                 }
@@ -10488,6 +10615,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
                 if resolved.is_empty() {
+                    results.set(CallResult::NotVisible);
                     continue;
                 }
             }
@@ -10655,6 +10783,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
 
             if rb_self_only && resolved.is_empty() {
+                results.set(CallResult::NoMember);
                 continue;
             }
 
@@ -10891,6 +11020,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             }
                         }
                         if resolved.is_empty() {
+                            results.set(CallResult::NotVisible);
                             continue;
                         }
                     }
@@ -11627,6 +11757,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // subclass overrides (`MockTransport::handle_request`, `WSGITransport::handle_request`, ...)
         // at weight 0.78 (< 0.80 cycle gate so cycles stays cycle-free while impact/dead see overrides).
         let path_of = |m: &ResolverSymbol| file_by_id.get(&m.file_id).map_or("", |f| f.path.as_str());
+        let mut overrides_left_out = false;
         if !resolved.is_empty() {
             // Java: a subclass method with other parameter types is another overload.
             let other_overload = |base: &ResolverSymbol, sub: &ResolverSymbol| {
@@ -11759,6 +11890,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     let paths: Vec<&str> = found_for_base.iter().map(|m| path_of(m)).collect();
                     prefer_caller_tree(&mut found_for_base, &src_file.path, &paths);
                 }
+                overrides_left_out |= found_for_base.len() > 10;
                 if !found_for_base.is_empty() && found_for_base.len() <= 10 {
                     for ov in found_for_base {
                         if existing_ids.insert(ov.id) {
@@ -11996,6 +12128,25 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             fids.dedup();
             kt_last_resolved.insert(callee_name_s, fids);
         }
+        if resolved.is_empty() {
+            results.set(if local_object {
+                CallResult::LocalValue
+            } else if external_type_is_guess || external_type_unproven {
+                CallResult::OutsideGuess
+            } else if let Some(class) = dispatch_class_id.filter(|_| is_self_recv_call || has_known_external_type) {
+                if library_below.contains(&class) { CallResult::LibraryMember } else { CallResult::NoMember }
+            } else if has_known_external_type {
+                CallResult::Outside
+            } else if let Some(ty) = dispatch_type.as_deref() {
+                if known_class_names.contains(ty) { CallResult::UnclearType } else { CallResult::OutsideGuess }
+            } else if receiver.is_some() || kt_infix || kt_lambdas.is_some() {
+                CallResult::NoType
+            } else {
+                CallResult::NotVisible
+            });
+        } else if overrides_left_out {
+            results.set(CallResult::Capped);
+        }
         let mut emitted_static_class_refs: HashSet<i64> = HashSet::new();
         for (dst, weight, reason) in resolved {
             let eff_reason = if Some(dst.id) == src_sym_id {
@@ -12123,6 +12274,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
                 }
+                settle_call(&mut results, &edges[edges_before..]);
                 // Guaranteed direct-owner edge for every `@nested` symbol in this file so
                 // enclosing components/functions are always reachable at hop 2 even if a
                 // reference form wasn't explicitly matched above.
@@ -12150,7 +12302,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                     }
                 }
-                Some(dedup_resolved_edges(edges))
+                Some(ResolvedFile {
+                    file_id: *file_id,
+                    edges: dedup_resolved_edges(edges),
+                    results: results.into_blob(),
+                })
             };
 
     let append_nested_only_files = |fid_slice: &[i64], batch: &mut Vec<(i64, Vec<u8>, Vec<u8>)>| {
@@ -12177,7 +12333,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let prefetch_db_path = reader.db_path.clone();
         let (raw_tx, raw_rx) =
             std::sync::mpsc::sync_channel::<Result<Vec<(i64, Vec<u8>, Vec<u8>)>>>(L2_DEPTH);
-        let (edge_tx, edge_rx) = std::sync::mpsc::sync_channel::<Result<Vec<Vec<ResolvedEdge>>>>(L2_DEPTH);
+        let (edge_tx, edge_rx) = std::sync::mpsc::sync_channel::<Result<Vec<ResolvedFile>>>(L2_DEPTH);
         let lit_slot: std::sync::Mutex<Option<Vec<(i64, String, usize)>>> =
             std::sync::Mutex::new(None);
 
@@ -12259,7 +12415,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     };
                     // Owned per file: each file's blobs are freed once it resolves, not when the
                     // whole batch is done.
-                    let chunks: Vec<Vec<ResolvedEdge>> = raw_batch
+                    let chunks: Vec<ResolvedFile> = raw_batch
                         .into_par_iter()
                         .map_init(BarrelCache::new, |barrel_cache, (fid, cblob, bblob)| {
                             resolve_fn(&fid, &cblob, &bblob, barrel_cache)
@@ -12286,10 +12442,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 } else {
                     None
                 };
-                for file_edges in layer2_chunks {
-                    if !file_edges.is_empty() {
-                        writer.write_edges(&file_edges)?;
-                    }
+                for file in layer2_chunks {
+                    writer.write_edges(&file.edges)?;
+                    writer.write_call_results(file.file_id, file.results)?;
                 }
                 if let Some(tw) = t_wr {
                     l2_write_ns += tw.elapsed().as_nanos();
@@ -12325,7 +12480,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             } else {
                 None
             };
-            let layer2_chunks: Vec<Vec<ResolvedEdge>> = if raw_batch.len() <= 4 {
+            let layer2_chunks: Vec<ResolvedFile> = if raw_batch.len() <= 4 {
                 let mut bcache = BarrelCache::new();
                 raw_batch
                     .iter()
@@ -12353,10 +12508,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             } else {
                 None
             };
-            for file_edges in layer2_chunks {
-                if !file_edges.is_empty() {
-                    writer.write_edges(&file_edges)?;
-                }
+            for file in layer2_chunks {
+                writer.write_edges(&file.edges)?;
+                writer.write_call_results(file.file_id, file.results)?;
             }
             if let Some(tw) = t_wr {
                 l2_write_ns += tw.elapsed().as_nanos();

@@ -1,4 +1,5 @@
 use crate::model::StrCc as _;
+use crate::call_result::CallResult;
 use crate::model::{FastMap, ParsedCall};
 use anyhow::{bail, Result};
 
@@ -282,11 +283,23 @@ impl<'a> Iterator for BorrowedCalls<'a> {
         next_borrowed(self.blob, &mut self.pos, self.ver, &self.strings).ok()
     }
 }
-/// Decode all calls from a call blob into `out`, preserving exact call order.
+/// One stored call, with how the resolver left it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RawCall {
+    pub file_id: i64,
+    pub caller: String,
+    pub receiver: Option<String>,
+    pub callee: String,
+    pub line: usize,
+    pub result: CallResult,
+}
+
+/// Decode all calls from a call blob into `out`, preserving exact call order. The results are
+/// stored apart from the calls: the caller of this fills them in.
 pub fn decode(
     blob: &[u8],
     file_id: i64,
-    out: &mut Vec<(i64, String, Option<String>, String, usize)>,
+    out: &mut Vec<RawCall>,
 ) -> Result<()> {
     if blob.is_empty() {
         return Ok(());
@@ -314,64 +327,25 @@ pub fn decode(
         let callee = *strings
             .get(callee_sid)
             .ok_or_else(|| anyhow::anyhow!("invalid callee_sid {} in call blob", callee_sid))?;
-        out.push((file_id, caller.to_string(), recv, callee.to_string(), line));
-    }
-    Ok(())
-}
-
-/// Decode only calls whose `callee_name == target_callee` (skipping String allocations for non-matches).
-pub fn decode_matching_callee(
-    blob: &[u8],
-    file_id: i64,
-    target_callee: &str,
-    out: &mut Vec<(i64, String, Option<String>, String, usize)>,
-) -> Result<()> {
-    if blob.is_empty() {
-        return Ok(());
-    }
-    let mut pos = 0usize;
-    let (ver, strings) = parse_string_table(blob, &mut pos)?;
-    let Some(target_sid) = strings.iter().position(|&s| s == target_callee) else {
-        return Ok(());
-    };
-    let n_calls = read_varint(blob, &mut pos)?;
-    for _ in 0..n_calls {
-        let caller_sid = read_varint(blob, &mut pos)?;
-        let recv_plus1 = read_varint(blob, &mut pos)?;
-        let callee_sid = read_varint(blob, &mut pos)?;
-        let (line, _, _) = read_line_and_arity(blob, &mut pos, ver)?;
-        if callee_sid != target_sid {
-            continue;
-        }
-        let caller = *strings
-            .get(caller_sid)
-            .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
-        let recv = if recv_plus1 == 0 {
-            None
-        } else {
-            let r = *strings.get(recv_plus1 - 1).ok_or_else(|| {
-                anyhow::anyhow!("invalid receiver_sid {} in call blob", recv_plus1 - 1)
-            })?;
-            Some(r.to_string())
-        };
-        out.push((
+        out.push(RawCall {
             file_id,
-            caller.to_string(),
-            recv,
-            target_callee.to_string(),
+            caller: caller.to_string(),
+            receiver: recv,
+            callee: callee.to_string(),
             line,
-        ));
+            result: CallResult::Unknown,
+        });
     }
     Ok(())
 }
 
-/// Q4: Lend only calls whose `callee_name` is in `wanted_callees` as `(caller, receiver,
-/// callee, line)` borrowed from the blob, parsing the string table and call records ONCE per
+/// Q4: Lend only calls whose `callee_name` is in `wanted_callees` as `(index in the file, caller,
+/// receiver, callee, line)` borrowed from the blob, parsing the string table and call records ONCE per
 /// file instead of once per `(callee_name, file_id)`.
 pub fn visit_matching_callees(
     blob: &[u8],
     wanted_callees: &crate::model::FastSet<&str>,
-    mut visit: impl FnMut(&str, Option<&str>, &str, usize),
+    mut visit: impl FnMut(usize, &str, Option<&str>, &str, usize),
 ) -> Result<()> {
     if blob.is_empty() || wanted_callees.is_empty() {
         return Ok(());
@@ -390,7 +364,7 @@ pub fn visit_matching_callees(
         return Ok(());
     }
     let n_calls = read_varint(blob, &mut pos)?;
-    for _ in 0..n_calls {
+    for index in 0..n_calls {
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
@@ -410,7 +384,7 @@ pub fn visit_matching_callees(
             })?;
             Some(r)
         };
-        visit(caller, recv, callee, line);
+        visit(index, caller, recv, callee, line);
     }
     Ok(())
 }
@@ -466,24 +440,25 @@ mod tests {
         let mut out = Vec::new();
         decode(&blob, 11, &mut out).unwrap();
         assert_eq!(out.len(), 3);
-        assert_eq!(out[0], (11, "<module>".into(), None, "init_αβγ".into(), 1));
-        assert_eq!(
-            out[1],
-            (
-                11,
-                "Service::処理".into(),
-                Some("this.client".into()),
-                "send".into(),
-                42
-            )
-        );
-        assert_eq!(out[2], (11, "Service::処理".into(), None, "send".into(), 99));
+        assert_eq!(out[0], raw(11, "<module>", None, "init_αβγ", 1));
+        assert_eq!(out[1], raw(11, "Service::処理", Some("this.client"), "send", 42));
+        assert_eq!(out[2], raw(11, "Service::処理", None, "send", 99));
 
         let mut filtered = Vec::new();
-        decode_matching_callee(&blob, 11, "send", &mut filtered).unwrap();
-        assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[0].4, 42);
-        assert_eq!(filtered[1].4, 99);
+        let wanted = ["send"].into_iter().collect();
+        visit_matching_callees(&blob, &wanted, |index, _, _, _, line| filtered.push((index, line))).unwrap();
+        assert_eq!(filtered, [(1, 42), (2, 99)]);
+    }
+
+    fn raw(file_id: i64, caller: &str, receiver: Option<&str>, callee: &str, line: usize) -> RawCall {
+        RawCall {
+            file_id,
+            caller: caller.into(),
+            receiver: receiver.map(str::to_string),
+            callee: callee.into(),
+            line,
+            result: CallResult::Unknown,
+        }
     }
 
     #[test]
@@ -508,20 +483,8 @@ mod tests {
         let mut out = Vec::new();
         decode(&blob, 5, &mut out).unwrap();
         assert_eq!(out.len(), 100_000);
-        assert_eq!(out[0], (5, "Svc::fn_0".into(), None, "callee_0".into(), 1));
-        assert_eq!(
-            out[99_999],
-            (5, "Svc::fn_49".into(), None, "callee_99".into(), 100_000)
-        );
-        assert_eq!(
-            out[99_998],
-            (
-                5,
-                "Svc::fn_48".into(),
-                Some("obj_18".into()),
-                "callee_98".into(),
-                99_999
-            )
-        );
+        assert_eq!(out[0], raw(5, "Svc::fn_0", None, "callee_0", 1));
+        assert_eq!(out[99_999], raw(5, "Svc::fn_49", None, "callee_99", 100_000));
+        assert_eq!(out[99_998], raw(5, "Svc::fn_48", Some("obj_18"), "callee_98", 99_999));
     }
 }

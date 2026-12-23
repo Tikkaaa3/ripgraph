@@ -1,3 +1,4 @@
+use crate::callblob::RawCall;
 use crate::model::StrCc as _;
 use crate::model::{
     CallerFileSummary, CallerFunctionGroup, EdgeKind, FileRecord, GraphEdge, ImpactCaller,
@@ -207,7 +208,7 @@ pub struct CodeGraph {
     pub file_out: IdMap<Vec<usize>>,
     pub file_in: IdMap<Vec<usize>>,
     /// Raw AST calls indexed by `callee_name` for deterministic `coverage="exact"|"partial"` diagnostics.
-    pub raw_calls_by_callee: HashMap<String, Vec<(i64, String, Option<String>, usize)>>,
+    pub raw_calls_by_callee: HashMap<String, Vec<RawCall>>,
     /// Files that see the `impact` target through a package or module import rather than a
     /// file import (Kotlin `import pkg.*`, the same Kotlin package or Swift module).
     pub extra_importers: HashSet<i64>,
@@ -435,45 +436,17 @@ impl CodeGraph {
 
     pub fn with_raw_calls(
         mut self,
-        raw_calls: Vec<(i64, String, Option<String>, String, usize)>,
+        raw_calls: Vec<RawCall>,
     ) -> Self {
-        let mut map: HashMap<String, Vec<(i64, String, Option<String>, usize)>> = HashMap::new();
-        for (fid, caller, recv, callee, line) in raw_calls {
+        let mut map: HashMap<String, Vec<RawCall>> = HashMap::new();
+        for mut call in raw_calls {
             // Kotlin `@kl:<callees>` marks a bare call inside DSL lambdas, Java `@anon:<T>` one inside
             // an anonymous class: still a bare call here.
-            let recv = recv.filter(|r| !r.starts_with("@kl:") && !r.starts_with("@anon:"));
-            map.entry(callee).or_default().push((fid, caller, recv, line));
+            call.receiver = call.receiver.filter(|r| !r.starts_with("@kl:") && !r.starts_with("@anon:"));
+            map.entry(call.callee.clone()).or_default().push(call);
         }
         self.raw_calls_by_callee = map;
         self
-    }
-
-    /// Incrementally populate `raw_calls_by_callee` from indexed SQLite lookups (used by `impact`
-    /// so we only fetch raw calls matching the target symbol instead of loading 1M+ rows).
-    pub fn insert_raw_calls(
-        &mut self,
-        raw_calls: Vec<(i64, String, Option<String>, String, usize)>,
-    ) {
-        if raw_calls.is_empty() {
-            return;
-        }
-        let mut seen: crate::model::FastMap<String, crate::model::FastSet<(i64, String, Option<String>, usize)>> =
-            crate::model::FastMap::default();
-        for (fid, caller, recv, callee, line) in raw_calls {
-            let recv = recv.filter(|r| !r.starts_with("@kl:") && !r.starts_with("@anon:"));
-            let entry = self.raw_calls_by_callee.entry(callee.clone()).or_default();
-            let set = seen.entry(callee).or_insert_with(|| {
-                let mut s = crate::model::FastSet::with_capacity_and_hasher(entry.len(), Default::default());
-                for existing in entry.iter() {
-                    s.insert(existing.clone());
-                }
-                s
-            });
-            let item = (fid, caller, recv, line);
-            if set.insert(item.clone()) {
-                entry.push(item);
-            }
-        }
     }
 
     /// Return file IDs that import `file_id` (plus `file_id` itself).
@@ -3081,7 +3054,7 @@ impl CodeGraph {
             None
         };
         if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
-            for (fid, caller_qname, recv, line) in raw_list {
+            for RawCall { file_id: fid, caller: caller_qname, receiver: recv, line, .. } in raw_list {
                 if target_unimportable
                     && *fid != target.file_id
                     && self.files.get(fid).is_some_and(|f| is_js_lang(f.language))
@@ -3544,7 +3517,7 @@ impl CodeGraph {
                         if !starts_var || !callee_k.to_ascii_lowercase().contains(owner_l.as_str()) {
                             continue;
                         }
-                        for (fid, _caller_qname, recv, line) in raw_list {
+                        for RawCall { file_id: fid, receiver: recv, line, .. } in raw_list {
                             if !importing_files.contains(fid) {
                                 continue;
                             }
@@ -3601,7 +3574,7 @@ impl CodeGraph {
                     .unwrap_or("");
                 if !owner_exact.is_empty() {
                     if let Some(raw_list) = self.raw_calls_by_callee.get(owner_exact) {
-                        for (fid, _caller_qname, recv, line) in raw_list {
+                        for RawCall { file_id: fid, receiver: recv, line, .. } in raw_list {
                             if !(matches!(recv.as_deref(), Some("@new") | Some("@type"))
                                 || recv.as_deref().is_some_and(|r| r.starts_with("@new:")))
                             {
@@ -3640,7 +3613,7 @@ impl CodeGraph {
             } else {
                 target.name.as_str()
             };
-            for (fid, _caller, recv, line) in self.raw_calls_by_callee.get("init").into_iter().flatten() {
+            for RawCall { file_id: fid, receiver: recv, line, .. } in self.raw_calls_by_callee.get("init").into_iter().flatten() {
                 if recv.as_deref() != Some("@implicit")
                     || (*fid != target.file_id && !self.extra_importers.contains(fid))
                     || resolved_call_names_at_line.contains(&(*fid, *line, "init"))
@@ -6485,7 +6458,7 @@ impl CodeGraph {
                 set.insert(s.file_id);
                 set
             };
-            for (fid, caller_qname, recv, line) in raw_list {
+            for RawCall { file_id: fid, caller: caller_qname, receiver: recv, line, .. } in raw_list {
                 if recv.as_deref() == Some("@type")
                     || recv.as_deref() == Some("@val")
                     || recv.as_deref() == Some("@py_task")
@@ -6855,7 +6828,7 @@ impl CodeGraph {
                         .raw_calls_by_callee
                         .get(&s.name)
                         .map(|list| {
-                            list.iter().any(|(fid, _, recv, ln)| {
+                            list.iter().any(|RawCall { file_id: fid, receiver: recv, line: ln, .. }| {
                                 recv.as_deref() != Some("@type")
                                     && recv.as_deref() != Some("@val")
                                     && !recv
