@@ -363,16 +363,14 @@ fn strip_c_comments(raw: &str) -> String {
     while i < n {
         let c = b[i];
         if let Some(q) = quote {
-            out.push(c as char);
-            if c == b'\\' && i + 1 < n {
-                out.push(b[i + 1] as char);
-                i += 2;
-                continue;
-            }
+            // Copy whole characters: a byte pushed `as char` turns `é` into `Ã©`.
+            let escape = usize::from(c == b'\\' && i + 1 < n);
+            let len = raw[i + escape..].chars().next().map_or(1, char::len_utf8) + escape;
+            out.push_str(&raw[i..i + len]);
             if c == q {
                 quote = None;
             }
-            i += 1;
+            i += len;
             continue;
         }
         if c == b'"' || c == b'\'' {
@@ -581,9 +579,12 @@ fn scan_file_for_macros_and_fns(
         if !trimmed.starts_with("//") && !trimmed.starts_with('*') && trimmed.contains('(') {
             if let Some(paren_pos) = trimmed.find('(') {
                 let before = trimmed[..paren_pos].trim_end();
+                // `rfind` gives the START of the separator, which can be several bytes long (`←`).
                 let ident_start = before
-                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .map(|p| p + 1)
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+                    .map(|(p, c)| p + c.len_utf8())
                     .unwrap_or(0);
                 let cand = &before[ident_start..];
                 if cand.len() >= 3

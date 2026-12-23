@@ -543,6 +543,10 @@ pub struct ParsedFile {
 pub enum SkipReason {
     GrammarLoad,
     ParseFailed,
+    /// Parsing or reading the file's syntax tree panicked.
+    ParseCrashed,
+    /// The parser needed far more steps than any normal file of this size (see `parse_step_limit`).
+    ParseLimit,
     TooLarge,
     UnsupportedExtension,
     ReadError,
@@ -553,6 +557,8 @@ impl SkipReason {
         match self {
             SkipReason::GrammarLoad => "grammar_load",
             SkipReason::ParseFailed => "parse_failed",
+            SkipReason::ParseCrashed => "parse_crashed",
+            SkipReason::ParseLimit => "parse_limit",
             SkipReason::TooLarge => "too_large",
             SkipReason::UnsupportedExtension => "unsupported_extension",
             SkipReason::ReadError => "read_error",

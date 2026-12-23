@@ -459,8 +459,95 @@ fn ts_blank_typeof_import_type_args(src: &str) -> Option<String> {
     out.map(|o| String::from_utf8(o).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
+/// Most tree-sitter progress reports (one per 100 parser steps) a file of `len` bytes may cause.
+/// 21,800 real files needed at most 6 steps per byte; this allows 50 per byte plus 200,000. Broken
+/// input can send error recovery far past that (a 4 KB Kotlin file: 54 million steps, minutes).
+/// Counts steps, not time, so every run and machine skips the same files.
+fn parse_step_limit(len: usize) -> usize {
+    2_000 + len / 2
+}
+
+/// Tree-sitter parse of `text` that gives up at `parse_step_limit`.
+fn parse_limited(parser: &mut Parser, text: &str) -> std::result::Result<tree_sitter::Tree, SkipReason> {
+    let limit = parse_step_limit(text.len());
+    let mut reports = 0usize;
+    let mut on_progress = |_: &tree_sitter::ParseState| {
+        reports += 1;
+        if reports > limit {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    let bytes = text.as_bytes();
+    let tree = parser.parse_with_options(
+        &mut |i, _| bytes.get(i..).unwrap_or(&[]),
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut on_progress)),
+    );
+    match tree {
+        Some(t) => Ok(t),
+        None => {
+            // A stopped parse would otherwise resume on the next file.
+            parser.reset();
+            Err(if reports > limit { SkipReason::ParseLimit } else { SkipReason::ParseFailed })
+        }
+    }
+}
+
+thread_local! {
+    static IN_FILE_PARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` for one file and return its panic message instead of unwinding, so one bad file never
+/// costs the whole index. The caller reports the skipped file, so the default panic print is off.
+fn catch_file_panic<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !IN_FILE_PARSE.with(|c| c.get()) {
+                default(info);
+            }
+        }));
+    });
+    let outer = IN_FILE_PARSE.with(|c| c.replace(true));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    IN_FILE_PARSE.with(|c| c.set(outer));
+    res.map_err(|e| {
+        e.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "panic".to_string())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_file_from_bytes_detailed(
+    repo_root: &Path,
+    language: Language,
+    ext: &str,
+    rel_path: &str,
+    bytes: Vec<u8>,
+    mtime: i64,
+    mtime_ns: i64,
+    file_size: i64,
+    cpp_ctx: Option<&crate::cpp_prepass::CppRepoContext>,
+) -> ParseOutcome {
+    catch_file_panic(|| {
+        parse_file_from_bytes_inner(
+            repo_root, language, ext, rel_path, bytes, mtime, mtime_ns, file_size, cpp_ctx,
+        )
+    })
+    .unwrap_or_else(|msg| ParseOutcome::Skipped {
+        reason: SkipReason::ParseCrashed,
+        language,
+        detail: Some(msg),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_file_from_bytes_inner(
     repo_root: &Path,
     mut language: Language,
     ext: &str,
@@ -530,7 +617,7 @@ fn parse_file_from_bytes_detailed(
         Tree(tree_sitter::Tree, &'static LangTables),
         Unsupported,
         GrammarError(String),
-        ParseNone,
+        Failed(SkipReason),
     }
 
     let pool_res = TS_PARSER_POOL.with(|pool_cell| -> PoolParse {
@@ -558,17 +645,22 @@ fn parse_file_from_bytes_detailed(
         let parsed = match language {
             Language::TypeScript | Language::Tsx => {
                 match ts_blank_typeof_import_type_args(&source) {
-                    Some(blanked) => parser.parse(&blanked, None),
-                    None => parser.parse(&source, None),
+                    Some(blanked) => parse_limited(parser, &blanked),
+                    None => parse_limited(parser, &source),
                 }
             }
             Language::C | Language::Cpp => match cpp_ctx
                 .and_then(|c| crate::cpp_prepass::blank_noop_macros(&source, c))
             {
-                Some(blanked) => parser.parse(&blanked, None),
-                None => parser.parse(&source, None),
+                Some(blanked) => parse_limited(parser, &blanked),
+                None => parse_limited(parser, &source),
             },
-            _ => parser.parse(&source, None),
+            // The Kotlin scanner skips an annotation until the next whitespace without checking
+            // for the end of the file, so `@Foo` as the last text never ends.
+            Language::Kotlin if !source.ends_with('\n') => {
+                parse_limited(parser, &format!("{source}\n"))
+            }
+            _ => parse_limited(parser, &source),
         };
         if let Some(tp) = t_parse {
             crate::PARSE_CPU_NS.fetch_add(
@@ -577,8 +669,8 @@ fn parse_file_from_bytes_detailed(
             );
         }
         match parsed {
-            Some(t) => PoolParse::Tree(t, *ids),
-            None => PoolParse::ParseNone,
+            Ok(t) => PoolParse::Tree(t, *ids),
+            Err(reason) => PoolParse::Failed(reason),
         }
     });
     let (tree, ids) = match pool_res {
@@ -597,11 +689,14 @@ fn parse_file_from_bytes_detailed(
                 detail: Some(msg),
             };
         }
-        PoolParse::ParseNone => {
+        PoolParse::Failed(reason) => {
             return ParseOutcome::Skipped {
-                reason: SkipReason::ParseFailed,
+                reason,
                 language,
-                detail: Some("tree-sitter returned None".to_string()),
+                detail: Some(match reason {
+                    SkipReason::ParseLimit => "too many parser steps".to_string(),
+                    _ => "tree-sitter returned None".to_string(),
+                }),
             };
         }
     };
@@ -13940,7 +14035,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
     let sub_tree = TS_PARSER_POOL.with(|pool_cell| {
         let mut pool = pool_cell.borrow_mut();
         match pool.get_mut(&Language::Rust) {
-            Some(Ok((parser, _))) => parser.parse(&padded, None),
+            Some(Ok((parser, _))) => parse_limited(parser, &padded).ok(),
             Some(Err(_)) => None,
             None => {
                 let Some(ts_lang) = ts_language(Language::Rust) else {
@@ -13953,7 +14048,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
                     pool.insert(Language::Rust, Err(msg));
                     return None;
                 }
-                let t = parser.parse(&padded, None);
+                let t = parse_limited(&mut parser, &padded).ok();
                 let ids = LangTables::for_language(Language::Rust, &ts_lang);
                 pool.insert(Language::Rust, Ok((parser, ids)));
                 t
