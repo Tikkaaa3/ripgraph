@@ -4774,6 +4774,31 @@ impl GraphStore {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// The Java and PHP import rows that name a base of a class in the same file (`import
+    /// java.io.Reader` over `extends Reader`), for a scoped sync.
+    pub fn raw_imports_of_bases(
+        &self,
+    ) -> Result<Vec<(i64, String, Option<String>, Option<String>, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT i.file_id, i.raw_module, i.imported_name, i.alias, i.line
+             FROM supertypes t
+             JOIN files f ON f.id = t.file_id
+             JOIN imports i ON i.file_id = t.file_id
+             WHERE f.language IN ('java', 'php')
+               AND COALESCE(i.alias, i.imported_name) = t.supertype_name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)? as usize,
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Ids of a type's `init` methods and properties (Swift), in its declaration or any extension.
     /// Several types can share a qualified name (test files each declaring `struct Foo`): a member
     /// inside another declaration of that name belongs to that one, not to `target`.

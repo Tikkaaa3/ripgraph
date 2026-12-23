@@ -5056,9 +5056,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let package = module.strip_prefix("__kt_package__:").or_else(|| module.strip_prefix("__php_ns__:"));
             packages.extend(package);
         }
+        // A sync also needs to know which bases of the unchanged files are a library's.
+        let base_imports = match scoped_set {
+            Some(_) => RawImports::from_rows(reader.raw_imports_of_bases()?),
+            None => RawImports::default(),
+        };
         let mut in_repo: HashMap<&str, bool> = HashMap::new();
         for keep_repo_names in [true, false] {
-            for (fid, module, name, alias, _) in raw_imports.iter() {
+            for (fid, module, name, alias, _) in raw_imports.iter().chain(base_imports.iter()) {
                 let Some(name) = name.filter(|n| *n != "*") else { continue };
                 let Some(lang) = file_by_id.get(&fid).map(|f| f.language) else { continue };
                 if !matches!(lang, Language::Java | Language::Kotlin | Language::Php) {
@@ -5392,6 +5397,22 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .get(&s.file_id)
                 .is_some_and(|f| f.language == Language::Ruby))
     };
+    // A type a file imports from a library. Not one the file declares itself, nor, in Kotlin, one of
+    // its own package: there the import can be an annotation of the same name (JUnit's `Timeout` in
+    // package `okio`).
+    let library_type = |file: &FileRecord, name: &str| {
+        library_names.contains(&(file.id, name))
+            && !syms_by_name.get(name).into_iter().flatten().any(|s| {
+                is_class_like(s)
+                    && (s.file_id == file.id
+                        || (file.language == Language::Kotlin
+                            && kotlin_package.get(&s.file_id) == kotlin_package.get(&file.id)))
+            })
+    };
+    // A library's base (`java.io.Reader`) must not lead to the repo class of that name.
+    let library_base = |fid: i64, base: &str| {
+        file_by_id.get(&fid).is_some_and(|f| library_type(f, base))
+    };
     let mut methods_by_class_id: HashMap<(i64, &str), Vec<&ResolverSymbol>> = HashMap::new();
     for s in &symbols {
         if s.is_type_checking() || s.is_nested_local() || s.kind.is_non_callable_member() {
@@ -5469,6 +5490,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 || src_sym.map(|s| s.is_test).unwrap_or(false);
             let file_imps = imported_files.get(file_id);
             let file_imp_binds = import_bindings.get(file_id);
+            // `extends Reader` under `import java.io.Reader`: no class of the repo.
+            if library_base(*file_id, supertype_name) {
+                continue;
+            }
 
             let mut scoped_chosen: Vec<&ResolverSymbol> = Vec::new();
             if let Some((ns_part, cls_part)) = supertype_name.rsplit_once('.') {
@@ -5817,12 +5842,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         q.rsplit_cc().next().unwrap_or(q).rsplit('.').next().unwrap_or(q)
     }
     let mut supertypes_by_class: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (_fid, sym_qname, supertype_name) in &raw_supertypes {
+    for (fid, sym_qname, supertype_name) in &raw_supertypes {
         let child_short = short_type_name(sym_qname);
         let sup_short = short_type_name(supertype_name);
         if !child_short.is_empty() && !sup_short.is_empty() && child_short != sup_short {
             let entry = supertypes_by_class.entry(child_short).or_default();
-            if !entry.contains(&sup_short) {
+            if !entry.contains(&sup_short) && !library_base(*fid, supertype_name) {
                 entry.push(sup_short);
             }
         }
@@ -5837,14 +5862,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if child_short.is_empty() || sup_short.is_empty() || child_short == sup_short {
             continue;
         }
+        let in_repo = !library_base(*fid, supertype_name);
         let defs = class_bases.entry(child_short).or_default();
         match defs.iter_mut().find(|d| d.0 == *fid && d.1 == sym_qname.as_str()) {
             Some(d) => {
-                if !d.2.contains(&sup_short) {
+                if in_repo && !d.2.contains(&sup_short) {
                     d.2.push(sup_short);
                 }
             }
-            None => defs.push((*fid, sym_qname.as_str(), vec![sup_short])),
+            None => defs.push((*fid, sym_qname.as_str(), in_repo.then_some(sup_short).into_iter().collect())),
         }
     }
 
@@ -6051,18 +6077,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     ids.sort_unstable_by_key(|id| path_rank.get(id).copied());
                     ids
                 }))
-            };
-            // A type this file imports from a library. Not one the file declares itself, nor, in Kotlin,
-            // one of its own package: there the import can be an annotation of the same name
-            // (JUnit's `Timeout` in package `okio`).
-            let library_type = |name: &str| {
-                library_names.contains(&(*file_id, name))
-                    && !syms_by_name.get(name).into_iter().flatten().any(|s| {
-                        is_class_like(s)
-                            && (s.file_id == *file_id
-                                || (src_file.language == Language::Kotlin
-                                    && kotlin_package.get(&s.file_id) == kotlin_package.get(file_id)))
-                    })
             };
             let recv_types = RecvTypes {
                 field_type_by_owner: &field_type_by_owner,
@@ -9663,7 +9677,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     if ty_src != TySource::Guess
                         && !php_qualified
                         && !with_package
-                        && library_type(&clean_type)
+                        && library_type(src_file, &clean_type)
                     {
                         resolved.retain(|(d, _, _)| d.is_kt_ext());
                         java_overloads.clear();

@@ -880,3 +880,50 @@ fn a_receiver_of_a_library_type_does_not_reach_the_repo_class_of_that_name() {
     // An extension on the library type is the repo's.
     assert_eq!(calls_at(&tmp, "UsePipe.kt", 9), ["Pipe::pourOut@src/UsePipe.kt"]);
 }
+
+#[test]
+fn a_base_class_imported_from_a_library_is_not_the_repo_class_of_that_name() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/p/Reader.java",
+        "package p;\npublic class Reader {\n  public void pullAll() {}\n  public interface Entry {\n    String fetchKey();\n  }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/q/LibReader.java",
+        "package q;\nimport java.io.Reader;\nimport java.util.Map.Entry;\nclass LibReader extends Reader {\n  void a() { super.pullAll(); }\n  void b(LibReader r) { r.pullAll(); }\n}\nabstract class LibEntry implements Entry {\n  void c() { this.fetchKey(); }\n}\n",
+    );
+    // Near miss: the same class, from the repo.
+    write_file(
+        &tmp,
+        "src/main/java/q/RepoReader.java",
+        "package q;\nimport p.Reader;\nclass RepoReader extends Reader {\n  void a() { super.pullAll(); }\n  void b(RepoReader r) { r.pullAll(); }\n}\nabstract class RepoEntry implements Reader.Entry {\n  void c() { this.fetchKey(); }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "app/Testing/BaseCase.php",
+        "<?php\nnamespace App\\Testing;\nclass BaseCase {\n    function __construct() {}\n    function prepareAll() {}\n}\n",
+    );
+    write_file(
+        &tmp,
+        "tests/LibTest.php",
+        "<?php\nnamespace Tests;\nuse Vendor\\Kit\\BaseCase;\nclass LibCase extends BaseCase {\n    function prepareAll() { parent::prepareAll(); }\n}\nfunction lib_case() { return new LibCase(); }\n",
+    );
+    write_file(
+        &tmp,
+        "tests/RepoTest.php",
+        "<?php\nnamespace Tests;\nuse App\\Testing\\BaseCase;\nclass RepoCase extends BaseCase {\n    function prepareAll() { parent::prepareAll(); }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "q/LibReader.java", 5), Vec::<String>::new());
+    assert_eq!(calls_at(&tmp, "q/LibReader.java", 6), Vec::<String>::new());
+    assert_eq!(calls_at(&tmp, "q/LibReader.java", 9), Vec::<String>::new());
+    let pull = ["Reader::pullAll@src/main/java/p/Reader.java"];
+    assert_eq!(calls_at(&tmp, "q/RepoReader.java", 4), pull);
+    assert_eq!(calls_at(&tmp, "q/RepoReader.java", 5), pull);
+    assert_eq!(calls_at(&tmp, "q/RepoReader.java", 8), ["Reader::Entry::fetchKey@src/main/java/p/Reader.java"]);
+    assert_eq!(calls_at(&tmp, "LibTest.php", 5), Vec::<String>::new());
+    assert_eq!(calls_at(&tmp, "LibTest.php", 7), ["LibCase@tests/LibTest.php"]);
+    assert_eq!(calls_at(&tmp, "RepoTest.php", 5), ["BaseCase::prepareAll@app/Testing/BaseCase.php"]);
+}
