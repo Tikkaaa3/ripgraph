@@ -55,6 +55,7 @@ pub(super) fn on_type<'a>(
     } else {
         in_types_named(cx, &clean_type, found);
     }
+    on_enum_case(cx, &clean_type, lex_cls, found);
     csharp_extension_of(cx, &clean_type, lex_cls, found);
     // Kotlin: an extension function is in scope only in its package or through an
     // import. One reached through the receiver's type from elsewhere is another
@@ -1051,6 +1052,44 @@ fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mut Found<'a>
         ) {
             found.resolved.push((dst, 0.92, "typed_recv_inherited"));
         }
+    }
+}
+
+/// Swift: `Failure.notFound(name)` makes a value of an enum. The lookups of members skip the cases,
+/// which are fields.
+fn on_enum_case<'a>(
+    cx: &Call<'_, 'a>,
+    clean_type: &str,
+    lex_cls: Option<&ResolverSymbol>,
+    found: &mut Found<'a>,
+) {
+    let &Call { file, ref callee_name, .. } = cx;
+    let &File { repo, file_id, .. } = file;
+    let &Repo { swift_enum_cases, swift_targets, .. } = repo;
+    if !found.resolved.is_empty() || !cx.names_type() {
+        return;
+    }
+    let mut cases: Vec<&ResolverSymbol> = swift_enum_cases
+        .get(callee_name.as_str())
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|s| {
+            let owner = s.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner);
+            match lex_cls {
+                Some(cls) => s.file_id == cls.file_id && owner == cls.qualified_name(),
+                None => owner.rsplit_cc().next() == Some(clean_type),
+            }
+        })
+        .collect();
+    // Of two enums of one name, the one of the caller's module.
+    let module = swift_targets.get(file_id);
+    if cases.iter().any(|s| swift_targets.get(&s.file_id) == module) {
+        cases.retain(|s| swift_targets.get(&s.file_id) == module);
+    }
+    if let [case] = cases.as_slice() {
+        found.resolved.push((*case, 0.94, "typed_recv_scoped"));
+        found.member_missing = false;
     }
 }
 

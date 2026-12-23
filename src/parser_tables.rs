@@ -355,7 +355,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::Kotlin,
             "property_declaration" | "parameter" | "class_parameter",
         ) => true,
-        (Language::Swift, "property_declaration" | "parameter") => true,
+        (Language::Swift, "property_declaration" | "parameter" | "pattern") => true,
         _ => false,
     };
     if is_local_bind {

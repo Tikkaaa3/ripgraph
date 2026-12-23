@@ -3133,7 +3133,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         {
             if let Some(nn) = node.child_by_field_id(ctx.ids.f_name) {
                 let raw = ctx.text(nn).trim();
-                let mut ext_name = clean_kotlin_swift_type_name(raw);
+                let mut ext_name = clean_swift_type_name(raw);
                 // `extension [String]` / `extension [K: V]`: the sugared library type.
                 if ext_name.is_empty() {
                     if let Some(lit) = swift_collection_literal_type(raw) {
@@ -4702,6 +4702,16 @@ fn clean_kotlin_swift_type_name(raw: &str) -> String {
     }
 }
 
+fn clean_swift_type_name(raw: &str) -> String {
+    clean_kotlin_swift_type_name(without_metatype(raw))
+}
+
+/// Swift: a value of the type `Foo.Type` is the type `Foo` itself.
+fn without_metatype(raw: &str) -> &str {
+    let raw = raw.trim_end_matches(|c: char| matches!(c, '?' | '!') || c.is_whitespace());
+    raw.strip_suffix(".Type").unwrap_or(raw)
+}
+
 fn kotlin_is_exported(node: Node, ctx: &ExtractCtx) -> bool {
     let mut cur = node.walk();
     for ch in node.named_children(&mut cur) {
@@ -5236,7 +5246,7 @@ fn extract_swift_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
                 .child_by_field_id(ctx.ids.f_inherits_from)
                 .map(|n| ctx.text(n))
                 .unwrap_or_else(|| ctx.text(ch));
-            let clean = clean_kotlin_swift_type_name(raw);
+            let clean = clean_swift_type_name(raw);
             if !clean.is_empty() && !out.contains(&clean) {
                 out.push(clean);
             }
@@ -5266,7 +5276,7 @@ fn extract_swift_symbol<'a, 't>(
             let name = node
                 .child_by_field_id(ctx.ids.f_name)
                 .map(|n| ctx.text(n).trim())?;
-            let clean_name = clean_kotlin_swift_type_name(name);
+            let clean_name = clean_swift_type_name(name);
             let sym_name = if clean_name.is_empty() {
                 name
             } else {
@@ -5487,7 +5497,7 @@ fn extract_swift_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Str
     for ch in node.named_children(&mut cur) {
         if ctx.kind_of(ch) == "type_annotation" {
             let raw_ty = ctx.text(ch).trim().trim_start_matches(':').trim();
-            ty = clean_kotlin_swift_type_name(raw_ty);
+            ty = clean_swift_type_name(raw_ty);
             if !ty.is_empty() {
                 break;
             }
@@ -5497,7 +5507,7 @@ fn extract_swift_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Str
         if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
             if ctx.kind_of(val) == "call_expression" {
                 if let Some(first) = val.named_child(0) {
-                    let cand = clean_kotlin_swift_type_name(ctx.text(first));
+                    let cand = clean_swift_type_name(ctx.text(first));
                     if cand.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                         ty = cand;
                     }
@@ -5663,7 +5673,7 @@ fn swift_implicit_member_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
     if raw == "Self" {
         return ctx.scope_stack.last().cloned();
     }
-    let ty = clean_kotlin_swift_type_name(raw);
+    let ty = clean_swift_type_name(raw);
     (is_ident(&ty) && ty.starts_with(|c: char| c.is_ascii_uppercase())).then_some(ty)
 }
 
@@ -5703,7 +5713,7 @@ fn swift_closure_param_receiver(name: &str, ctx: &ExtractCtx<'_, '_>) -> Option<
             continue;
         };
         if let Some(ty) = param.child_by_field_id(ctx.ids.f_type) {
-            let ty = clean_kotlin_swift_type_name(ctx.text(ty));
+            let ty = clean_swift_type_name(ctx.text(ty));
             return (is_ident(&ty) && ty.starts_with(|c: char| c.is_ascii_uppercase()))
                 .then(|| format!("@clt:{ty}:{name}"));
         }
@@ -5801,7 +5811,7 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
                 },
                 "super" => ("@super_ctor".to_string(), "@ctor".to_string()),
                 t => {
-                    let ty = clean_kotlin_swift_type_name(t);
+                    let ty = clean_swift_type_name(t);
                     if !is_ident(&ty) || !ty.starts_with(|c: char| c.is_ascii_uppercase()) {
                         return;
                     }
@@ -10832,7 +10842,14 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     .trim_start_lit("mut ")
                     .trim_end_matches('?')
                     .trim();
-                let mut ty = clean_type_name(rhs.split('=').next().unwrap_or(rhs));
+                let ty = rhs.split('=').next().unwrap_or(rhs);
+                // Swift `func load(for package: Package)`: the label comes before the name.
+                let (var, ty) = if ctx.language == Language::Swift {
+                    (var.split_whitespace().last().unwrap_or(var), without_metatype(ty))
+                } else {
+                    (var, ty)
+                };
+                let mut ty = clean_type_name(ty);
                 if ctx.language == Language::Python
                     && kind == "typed_default_parameter"
                     && (matches!(ty.as_str(), "Callable" | "Any" | "object" | "Optional")
@@ -11388,6 +11405,17 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         ctx.bind_local(&pname, pty);
                     }
                 }
+            }
+        }
+        // `case .exact(let rhs)`, `for rhs in list` next to a parameter `rhs`: another value. A
+        // `let path = path ?? home` mostly keeps the type.
+        (Language::Swift, "pattern") => {
+            let var = ctx.text(node).trim_start_lit("let ").trim_start_lit("var ").trim();
+            if is_ident(var)
+                && ctx.has_local_in_current_scope(var)
+                && !ctx.parent_of(node).is_some_and(|p| ctx.kind_of(p) == "property_declaration")
+            {
+                ctx.bind_local(var, "@local".to_string());
             }
         }
         // C / C++ local variables & parameters: `Type v;`, `Type v(...)`, `auto v = Type(...)`,
@@ -12511,7 +12539,7 @@ fn extract_call<'a, 't>(
         }
         (Language::Swift, "constructor_expression") => {
             if let Some(ct) = node.child_by_field_id(ctx.ids.f_constructed_type) {
-                let ty = clean_kotlin_swift_type_name(ctx.text(ct));
+                let ty = clean_swift_type_name(ctx.text(ct));
                 if !ty.is_empty() {
                     let labels = swift_call_labels(node, ctx);
                     ctx.calls.push(ParsedCall {
