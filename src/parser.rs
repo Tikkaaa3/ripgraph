@@ -4909,6 +4909,31 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
             } else {
                 clean_java_csharp_receiver(recv_raw)
             };
+            // `(buffer as Source).buffer().peek()`: the receiver is the result of `buffer()`,
+            // marked `buffer()` as in Java so the resolver never reads it as a local `buffer`,
+            // after the inner call's own receiver when it is a name (`Source.buffer()`), so the
+            // result is typed from that type's method.
+            // `Buffer().writeUtf8(..)` constructs a `Buffer`: that receiver stays the type name.
+            let recv = if ctx.kind_of(target_n) == "call_expression"
+                && is_ident(&recv)
+                && recv.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+            {
+                let inner_recv = target_n
+                    .named_child(0)
+                    .filter(|n| ctx.kind_of(*n) == "navigation_expression")
+                    .and_then(|nav| nav.named_child(0))
+                    .map(|t| {
+                        let raw = ctx.text(t).trim();
+                        if matches!(raw, "this" | "super") { raw.to_string() } else { clean_java_csharp_receiver(raw) }
+                    })
+                    .filter(|r| !r.is_empty() && r.split('.').all(is_ident));
+                match inner_recv {
+                    Some(ir) => format!("{ir}.{recv}()"),
+                    None => format!("{recv}()"),
+                }
+            } else {
+                recv
+            };
             if is_ident(callee) {
                 ctx.calls.push(ParsedCall {
                     caller_qualified_name: ctx.current_caller(),

@@ -186,3 +186,43 @@ fn kotlin_import_of_a_java_class_of_the_repo_still_links() {
     let at = calls_at(&tmp, "Use.kt", 6);
     assert!(at.iter().any(|c| c.starts_with("Helper")), "{at:?}");
 }
+
+#[test]
+fn kotlin_call_result_receiver_is_typed_from_the_inner_call() {
+    let tmp = TempDir::new().unwrap();
+    let d = "okio/src/commonMain/kotlin/okio";
+    write_file(&tmp, &format!("{d}/Source.kt"), "package okio\n\ninterface Source {\n  fun close()\n}\n");
+    write_file(
+        &tmp,
+        &format!("{d}/BufferedSource.kt"),
+        "package okio\n\ninterface BufferedSource : Source {\n  val buffer: Buffer\n  fun peek(): BufferedSource\n}\n",
+    );
+    write_file(
+        &tmp,
+        &format!("{d}/Buffer.kt"),
+        "package okio\n\nclass Buffer : BufferedSource, Source {\n  override val buffer: Buffer get() = this\n  override fun peek(): BufferedSource = this\n  override fun close() {}\n  fun buffer(): Buffer = this\n}\n",
+    );
+    write_file(&tmp, &format!("{d}/Okio.kt"), "package okio\n\nfun Source.buffer(): BufferedSource {\n  return RealSource(this)\n}\n");
+    write_file(
+        &tmp,
+        &format!("{d}/Use.kt"),
+        "package okio\n\nfun pipe(): BufferedSource {\n  val buffer = Buffer()\n  return (buffer as Source).buffer().peek()\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at5 = calls_at(&tmp, "Use.kt", 5);
+    assert!(at5.iter().any(|c| c.starts_with("BufferedSource::peek@")), "{at5:?}");
+}
+
+#[test]
+fn kotlin_property_named_like_a_call_result_stays_a_property() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/Pipe.kt",
+        "package app\n\nclass Tape {\n  fun rewind() {}\n}\n\nclass Deck {\n  fun rewind() {}\n}\n\nclass Player(val deck: Deck) {\n  fun deck(): Tape { return Tape() }\n  fun a() {\n    this.deck.rewind()\n  }\n  fun b() {\n    this.deck().rewind()\n  }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "Pipe.kt", 14), ["Deck::rewind@src/Pipe.kt"]);
+    let b: Vec<String> = calls_at(&tmp, "Pipe.kt", 17).into_iter().filter(|c| c.contains("rewind")).collect();
+    assert_eq!(b, ["Tape::rewind@src/Pipe.kt"]);
+}

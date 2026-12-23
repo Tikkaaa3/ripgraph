@@ -6115,7 +6115,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     };
                 // Java marks `x.builder().m()` receivers the same way (`builder()`).
                 let recv_is_call = recv_fn_call.is_some()
-                    || (is_php || matches!(src_file.language, Language::Java | Language::CSharp))
+                    || (is_php || matches!(src_file.language, Language::Java | Language::CSharp | Language::Kotlin))
                         && receiver_s.is_some_and(|r| r.len() > 2 && r.ends_with("()"));
                 // PHP marks `(new X(...))->m()` receivers as `new X`: an instance of `X`, not `X::m()`.
                 let recv_new_obj = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("new "));
@@ -8683,6 +8683,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             }
                         })
                         .or_else(|| resolve_field_ty(first))
+                        // Kotlin `this.deck().rewind()`: a member of the caller's class.
+                        .or_else(|| {
+                            caller_owner_ref
+                                .filter(|_| first == "this" && src_file.language == Language::Kotlin)
+                                .map(|o| (o.to_string(), TySource::Hierarchy))
+                        })
                         .or_else(|| {
                             if known_class_names.contains(first) {
                                 Some((first.to_string(), TySource::Hierarchy))
@@ -8705,7 +8711,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         let call_seg = seg
                             .strip_suffix("()")
                             .or_else(|| (recv_is_call && segs.peek().is_none()).then_some(seg))
-                            .filter(|_| matches!(src_file.language, Language::CSharp | Language::Java));
+                            .filter(|_| matches!(src_file.language, Language::CSharp | Language::Java | Language::Kotlin));
                         if let Some(m) = call_seg {
                             let own = (!fn_return_owner_conflicts.contains(&(ct_short, m)))
                                 .then(|| fn_return_type_by_owner.get(&(ct_short, m)))
