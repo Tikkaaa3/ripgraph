@@ -1246,3 +1246,21 @@ fn rust_call_result_named_like_a_std_module_is_no_module() {
     assert!(calls_at(&tmp, "src/lib.rs", 10).is_empty());
     assert!(calls_at(&tmp, "src/lib.rs", 12).is_empty());
 }
+
+#[test]
+fn rust_guard_with_a_lifetime_is_the_value_it_guards() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n");
+    write_file(
+        &tmp,
+        "src/shell.rs",
+        "pub struct Shell;\nimpl Shell {\n    pub fn status(&mut self) {}\n}\npub struct Process;\nimpl Process {\n    pub fn status(&self) {}\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/lib.rs",
+        "pub mod shell;\nuse shell::{Process, Shell};\nuse std::sync::{Mutex, MutexGuard};\npub struct Context { shell: Mutex<Shell> }\nimpl Context {\n    pub fn shell(&self) -> MutexGuard<'_, Shell> { self.shell.lock().unwrap() }\n}\npub fn go(c: &Context, _p: &Process) {\n    c.shell().status();\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "src/lib.rs", 9), ["Context::shell@src/lib.rs", "Shell::status@src/shell.rs"]);
+}

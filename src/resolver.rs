@@ -13555,7 +13555,9 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
         // Unwrap generic containers: Result<T, E>, Option<T>, Arc<T>, Box<T>, Rc<T>, Promise<T>, Optional<T>, Cow<'a, T>
         if let Some(lt) = trimmed.find('<') {
             let outer = trimmed[..lt].trim().rsplit_cc().next().unwrap_or("");
-            if matches!(
+            // `Ref<'_, T>`: other languages have a `Ref<T>` of their own.
+            let has_lifetime = trimmed[lt + 1..].trim_start().starts_with('\'');
+            if (outer == "Ref" && has_lifetime) || matches!(
                 outer,
                 "Result"
                     | "Option"
@@ -13565,6 +13567,8 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
                     | "Pin"
                     | "MutexGuard"
                     | "RwLockReadGuard"
+                    | "RwLockWriteGuard"
+                    | "RefMut"
                     | "Promise"
                     | "Optional"
                     | "Cow"
@@ -13585,7 +13589,7 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
                             _ => {}
                         }
                     }
-                    cur = if outer == "Cow" {
+                    cur = if has_lifetime {
                         comma_pos
                             .map(|p| inner[p + 1..].trim())
                             .unwrap_or(inner.trim())
