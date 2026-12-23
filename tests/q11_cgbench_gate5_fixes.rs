@@ -1458,3 +1458,60 @@ fn kotlin_actual_lists_the_callers_of_its_expect() {
     // A call beside another `actual` is that one's.
     assert!(!out.contains("CacheJs.kt:5"), "{out}");
 }
+
+#[test]
+fn super_in_an_anonymous_class_is_the_base_of_that_class() {
+    let cases = [
+        (
+            "p/A.java",
+            [6, 8],
+            "package p;\nclass Base { void boot() {} }\nclass Model { void boot() {} }\nclass A extends Base {\n  Model make() { return new Model() {\n    void boot() { super.boot(); }\n  }; }\n  void boot() { super.boot(); }\n}\n",
+        ),
+        (
+            "A.kt",
+            [13, 15],
+            "package p\n\nopen class Base {\n  open fun boot() {}\n}\n\nopen class Model {\n  open fun boot() {}\n}\n\nclass A : Base() {\n  fun make() = object : Model() {\n    override fun boot() { super.boot() }\n  }\n  override fun boot() { super.boot() }\n}\n",
+        ),
+        (
+            "A.php",
+            [6, 8],
+            "<?php\nclass Base { function boot() {} }\nclass Model { function boot() {} }\nclass A extends Base {\n  function make() { return new class extends Model {\n    function boot() { parent::boot(); }\n  }; }\n  function boot() { parent::boot(); }\n}\n",
+        ),
+        (
+            "a.ts",
+            [6, 8],
+            "\nclass Base { boot() {} }\nclass Model { boot() {} }\nclass A extends Base {\n  make() { return register(class extends Model {\n    boot() { super.boot(); }\n  }); }\n  boot() { super.boot(); }\n}\n",
+        ),
+    ];
+    for (file, [anonymous, named], code) in cases {
+        let tmp = TempDir::new().unwrap();
+        write_file(&tmp, file, code);
+        ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+        assert_eq!(calls_at(&tmp, file, anonymous), [format!("Model::boot@{file}")], "{file}, anonymous");
+        assert_eq!(calls_at(&tmp, file, named), [format!("Base::boot@{file}")], "{file}, named");
+    }
+}
+
+#[test]
+fn super_in_an_anonymous_class_of_a_library_type_has_no_link() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "p/A.java",
+        "package p;\nimport lib.Task;\nclass Base { void halt() {} }\nclass A extends Base {\n  Task make() { return new Task() {\n    void halt() { super.halt(); }\n  }; }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "p/A.java", 6), Vec::<String>::new());
+}
+
+#[test]
+fn ruby_super_with_a_dot_is_a_call_on_its_result() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "a.rb",
+        "class Base\n  def options\n    {}\n  end\n\n  def merge(other)\n    other\n  end\nend\n\nclass A < Base\n  def options\n    super.merge(a: 1)\n  end\nend\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert!(!calls_at(&tmp, "a.rb", 13).contains(&"Base::merge@a.rb".to_string()));
+}

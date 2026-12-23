@@ -6342,10 +6342,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     other => (other, None),
                 };
+                // `super@Base`: `super` in an anonymous class that extends `Base`.
+                let anon_super = receiver_s.and_then(|r| r.strip_prefix("super@"));
                 // Swift closure parameters (`{ result in result.check(..) }`): `@clt:<Type>:<name>`
                 // or `@cl:<callee>:<i>:<name>`, typed by the closure `callee` takes.
                 let (receiver_s, closure_ty): (Option<&str>, Option<(String, TySource)>) =
-                    match receiver_s.filter(|_| src_file.language == Language::Swift) {
+                    match receiver_s.filter(|_| src_file.language == Language::Swift || anon_super.is_some()) {
+                        Some(_) if anon_super.is_some() => {
+                            let base = anon_super.filter(|ty| !ty.is_empty());
+                            (Some("@super"), base.map(|ty| (ty.to_string(), TySource::Hierarchy)))
+                        }
                         Some(r) if r.starts_with("@clt:") => {
                             let (ty, name) = r["@clt:".len()..].split_once(':').unwrap_or(("", r));
                             (Some(name), (!ty.is_empty()).then(|| (ty.to_string(), TySource::Hierarchy)))
@@ -8245,8 +8251,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
 
             // 2a: `self.method()`, `this.method()`, `cls.method()`, `super().method()`, C# `base.method()`,
-            // PHP `parent::method()` / `static::method()`
-            let is_super_recv = recv_raw == "super"
+            // PHP `parent::method()` / `static::method()`. In Ruby `super` is a call itself, and
+            // `super.merge(x)` is one on its result.
+            let is_super_recv = (recv_raw == "super" && src_file.language != Language::Ruby)
                 || recv_raw.starts_with("super(")
                 || (src_file.language == Language::CSharp && recv_raw == "base")
                 || (src_file.language == Language::Php && recv_raw == "parent" && !recv_is_call);
@@ -8421,6 +8428,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+
+            // Only the base has the method, never something of that name elsewhere.
+            has_known_external_type |= anon_super == Some("");
 
             // 2a-ter: Python unresolved / external module guard (`from unknown_pkg import schema; schema.int_schema()`):
             // when the receiver before the dot is an imported module/symbol whose target file could not be resolved
@@ -11872,6 +11882,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 // A Java static method (`ImmutableMultiset.copyOf`) is hidden by a subclass's
                 // same-signature one, never overridden.
                 if dst.kind != SymbolKind::Method
+                    || anon_super.is_some()
                     || (dst.is_static() && src_file.language == Language::Java)
                     || !matches!(
                         *reason,

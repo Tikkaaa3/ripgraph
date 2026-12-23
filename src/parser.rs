@@ -2695,7 +2695,15 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
 
     // 4. Capture calls & cross-language type/struct/enum/component/action references
     if (kf & KF_CALL) != 0 {
+        let before = ctx.calls.len();
         extract_call(node, kind, ctx, &mut cursor);
+        for i in before..ctx.calls.len() {
+            if matches!(ctx.calls[i].receiver.as_deref(), Some("super" | "parent")) {
+                if let Some(base) = anonymous_class_base(node, ctx) {
+                    ctx.calls[i].receiver = Some(format!("super@{base}"));
+                }
+            }
+        }
     }
     if (kf & (KF_TYPE_REF | KF_LANG_EXTRA)) != 0 {
     match ctx.language {
@@ -6966,6 +6974,44 @@ fn java_outer_class(raw: &str) -> Option<String> {
     let plain = strip_cpp_template_args(raw);
     let outer = plain.rsplit('.').nth(1)?.split_whitespace().next_back()?;
     (is_ident(outer) && outer.starts_with(|c: char| c.is_ascii_uppercase())).then(|| outer.to_string())
+}
+
+/// The base of the anonymous class around `node`, which is what `super` means there: its methods
+/// have the class outside it as their owner. Empty when the code does not show one base; `None`
+/// when the class around `node` has a name.
+fn anonymous_class_base(node: Node, ctx: &ExtractCtx) -> Option<String> {
+    let only = |mut bases: Vec<String>| if bases.len() == 1 { bases.remove(0) } else { String::new() };
+    let mut inner = node;
+    while let Some(outer) = inner.parent() {
+        match (ctx.language, ctx.kind_of(outer)) {
+            (Language::Java, "object_creation_expression") if ctx.kind_of(inner) == "class_body" => {
+                return Some(outer.child_by_field_id(ctx.ids.f_type).map_or(String::new(), |t| java_type_name(ctx.text(t))));
+            }
+            (Language::Kotlin, "object_literal") => return Some(only(extract_kotlin_supertypes(outer, ctx))),
+            (Language::Php, "anonymous_class" | "object_creation_expression")
+                if ctx.kind_of(inner) == "declaration_list" =>
+            {
+                let mut cur = outer.walk();
+                let base = outer.named_children(&mut cur).find(|c| ctx.kind_of(*c) == "base_clause");
+                return Some(base.and_then(|b| b.named_child(0)).map_or(String::new(), |b| clean_php_type_name(ctx.text(b))));
+            }
+            (Language::TypeScript | Language::Tsx | Language::JavaScript, "class") => {
+                // `const Row = class extends Base {..}` has a name.
+                let named = outer.child_by_field_id(ctx.ids.f_name).is_some()
+                    || outer.parent().is_some_and(|p| matches!(ctx.kind_of(p), "variable_declarator" | "assignment_expression"));
+                return (!named).then(|| js_parent_class(node, ctx).unwrap_or_default());
+            }
+            (
+                _,
+                "class_declaration" | "abstract_class_declaration" | "interface_declaration" | "enum_declaration"
+                | "record_declaration" | "enum_entry" | "enum_constant" | "object_declaration" | "companion_object"
+                | "trait_declaration",
+            ) => return None,
+            _ => {}
+        }
+        inner = outer;
+    }
+    None
 }
 
 /// A declared Java type, with the class it is nested in: `ImmutableList::Builder`, `Path`.
