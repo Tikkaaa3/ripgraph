@@ -7,15 +7,19 @@ mod construct;
 mod guesses;
 mod members;
 mod overrides;
+mod paths;
 mod receiver;
 mod references;
+mod typed;
 use bare::*;
 use construct::*;
 use guesses::*;
 use members::*;
 use overrides::*;
+use paths::*;
 use receiver::*;
 use references::*;
+use typed::*;
 
 /// What the resolver knows about the whole repo before it looks at the calls of a file.
 pub(super) struct Repo<'a> {

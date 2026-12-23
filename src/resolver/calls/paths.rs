@@ -1,0 +1,533 @@
+//! Receivers that name a module, a package or an imported object: `pkg.f()`, `crate::a::f()`.
+
+use super::*;
+
+/// Rust: `std::fs::write()`, `crate::images::cleanup()`.
+/// The result when the search ends here: `None` leaves the call to the next rules.
+pub(super) fn on_rust_path<'a>(
+    cx: &Call<'_, 'a>,
+    receiver: &Receiver,
+    found: &mut Found<'a>,
+    barrel_cache: &mut BarrelCache,
+) -> Option<CallResult> {
+    let &Receiver { recv_raw, recv_tail, is_super_recv, .. } = receiver;
+    let &Call { file, ref callee_name, fn_local_binds, .. } = cx;
+    let &File { repo, src_file, file_id, file_imp_binds, mod_local_binds, .. } = file;
+    let &Repo {
+        file_by_id, sym_by_id, syms_by_file_name, path_to_id, stem_to_ids, all_path_segments,
+        barrel_star, barrel_named, tsconfig, rust_crates, rust_external_bindings, py_roots,
+        declared, php_classes,
+        ..
+    } = repo;
+    // 2a-bis: Rust external / stdlib module guard (`std::fs::remove_file`, `fs::remove_file`,
+    // `core::mem::take`, `alloc::...`, or any external `use` recorded in `rust_external_bindings`)
+    // + inline `::`-qualified local module calls (`crate::images::cleanup()`, `other_crate::mod::fn()`).
+    if found.resolved.is_empty() && !is_super_recv && src_file.language == Language::Rust {
+        let clean_mod_recv = recv_raw
+            .trim()
+            .trim_start_lit("::")
+            .trim_end_lit("::");
+        let first_seg = clean_mod_recv.split("::").next().unwrap_or("");
+        // A module is written with `::` (`env::`); a plain lower-case name (`env`) is a value.
+        let is_value = !recv_raw.contains("::") && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
+        let is_rust_stdlib_root = matches!(first_seg, "std" | "core" | "alloc");
+        let is_rust_stdlib_mod = matches!(
+            recv_tail,
+            "fs" | "io"
+                | "env"
+                | "mem"
+                | "ptr"
+                | "cmp"
+                | "fmt"
+                | "str"
+                | "slice"
+                | "sync"
+                | "thread"
+                | "time"
+                | "path"
+                | "net"
+                | "process"
+                | "ffi"
+                | "os"
+                | "pin"
+                | "task"
+                | "future"
+                | "iter"
+                | "ops"
+                | "convert"
+                | "marker"
+                | "cell"
+                | "rc"
+                | "collections"
+                | "hash"
+                | "num"
+                | "char"
+                | "f32"
+                | "f64"
+        );
+        let has_local_shadow = file_imp_binds
+            .and_then(|m| m.get(recv_tail))
+            .is_some()
+            || fn_local_binds
+                .and_then(|m| m.get(recv_tail))
+                .is_some()
+            || mod_local_binds
+                .and_then(|m| m.get(recv_tail))
+                .is_some();
+        let is_ext_binding = rust_external_bindings
+            .get(file_id)
+            .map(|s| s.contains(recv_tail) || s.contains(first_seg))
+            .unwrap_or(false);
+        // Multi-segment lowercase external crate path written inline without `use`
+        // (e.g. `serde_json::Map::new()`, `tokio::task::spawn(...)`): `first_seg` is lowercase,
+        // NOT `crate`/`self`/`super`, NOT a workspace crate, and NOT a local/imported module.
+        let first_is_lower = first_seg
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false);
+        let is_inline_ext_crate = clean_mod_recv.contains("::")
+            && first_is_lower
+            && !matches!(first_seg, "crate" | "self" | "super")
+            && !rust_crates.contains_key(first_seg)
+            && !file_imp_binds
+                .and_then(|m| m.get(first_seg))
+                .is_some()
+            && resolve_rust_exact_submodule(src_file, first_seg, &path_to_id, &rust_crates)
+                .is_none();
+        if (is_rust_stdlib_root && !is_value)
+            || is_inline_ext_crate
+            || (!has_local_shadow && !is_value && (is_ext_binding || is_rust_stdlib_mod))
+        {
+            return Some(CallResult::Outside);
+        }
+
+        // Inline `::`-qualified local Rust module call (`crate::images::cleanup()`,
+        // `my_crate::cleanup()`, OR sibling/child module `state::zooms_from_json()`)
+        let is_rust_scoped_mod_call = recv_raw.contains("::") || rust_crates.contains_key(first_seg);
+        if is_rust_scoped_mod_call {
+            // Prefer explicit `use` / `mod` binding first when single-segment (`state::foo()`),
+            // otherwise resolve the scoped module path directly!
+            let inline_dst_fid = if !clean_mod_recv.contains("::") {
+                file_imp_binds
+                    .and_then(|m| m.get(clean_mod_recv))
+                    .map(|(fid, _)| fid)
+                    .or_else(|| {
+                        resolve_rust_exact_submodule(
+                            src_file,
+                            clean_mod_recv,
+                            &path_to_id,
+                            &rust_crates,
+                        )
+                    })
+            } else {
+                resolve_module_to_file(
+                    src_file,
+                    clean_mod_recv,
+                    &path_to_id,
+                    &stem_to_ids,
+                    &file_by_id,
+                    &tsconfig,
+                    &rust_crates,
+                    &py_roots,
+                    &all_path_segments,
+                    &php_classes,
+                    &declared,
+                )
+            };
+            if let Some(dst_fid) = inline_dst_fid {
+                let tail_is_type = recv_tail
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false);
+                let type_suffix = format!("{}::{}", recv_tail, callee_name);
+                let type_suffix_colon = format!("::{}", type_suffix);
+                if tail_is_type {
+                    // Type-qualified call (`crate::saved::SavedFilter::from_json(...)`):
+                    // match ONLY `Type::method` (`SymbolKind::Method`), never bare free `fn`!
+                    if let Some(list) =
+                        syms_by_file_name.get(&(dst_fid, callee_name.as_str()))
+                    {
+                        for dst in list {
+                            if dst.qualified_name() == type_suffix
+                                || dst.qualified_name().ends_with(&type_suffix_colon)
+                            {
+                                found.resolved.push((*dst, 0.98, "rust_inline_mod_call"));
+                            }
+                        }
+                    }
+                } else {
+                    // Module-qualified call (`saved::from_json(...)`, `crate::images::cleanup(...)`):
+                    // match ONLY module-level free functions / non-methods, NEVER `Type::method`!
+                    if let Some((real_fid, real_sid)) = resolve_through_barrels(
+                        dst_fid,
+                        callee_name,
+                        &syms_by_file_name,
+                        &barrel_star,
+                        &barrel_named,
+                        barrel_cache,
+                    ) {
+                        if let Some(list) =
+                            syms_by_file_name.get(&(real_fid, callee_name.as_str()))
+                        {
+                            for dst in list {
+                                if dst.id == real_sid && dst.kind != SymbolKind::Method {
+                                    found.resolved.push((*dst, 0.98, "rust_inline_mod_call"));
+                                }
+                            }
+                        }
+                        if found.resolved.is_empty() {
+                            if let Some(dst) = sym_by_id
+                                .get(&real_sid)
+                                .copied()
+                                .filter(|s| s.kind != SymbolKind::Method)
+                            {
+                                found.resolved.push((dst, 0.98, "rust_inline_mod_call"));
+                            }
+                        }
+                    }
+                    if found.resolved.is_empty() {
+                        if let Some(list) =
+                            syms_by_file_name.get(&(dst_fid, callee_name.as_str()))
+                        {
+                            for dst in list {
+                                if dst.kind != SymbolKind::Method {
+                                    found.resolved.push((*dst, 0.97, "rust_inline_mod_call"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Go: `router.New()` on an imported package.
+/// The result when the search ends here: `None` leaves the call to the next rules.
+pub(super) fn on_go_package<'a>(
+    cx: &Call<'_, 'a>,
+    receiver: &Receiver,
+    found: &mut Found<'a>,
+) -> Option<CallResult> {
+    let &Receiver { recv_tail, is_super_recv, .. } = receiver;
+    let &Call { file, ref callee_name, fn_local_binds, .. } = cx;
+    let &File { repo, src_file, file_id, .. } = file;
+    let &Repo { syms_by_file_name, go_pkg_import_bindings, go_external_pkg_bindings, .. } = repo;
+    // 2b: Receiver is an imported module/namespace alias (`store.all_files()`, `transaction.atomic()`),
+    // OR an imported Go package (`head.Open()`, `router.New()`), OR an imported class/singleton
+    if found.resolved.is_empty() && !is_super_recv && src_file.language == Language::Go {
+        // Skip calls on Go stdlib / third-party imported packages (`errors.Is`, `filepath.Join`, `time.Duration`)
+        // when there is no shadowing local variable with the same name.
+        let shadowed_local = fn_local_binds
+            .and_then(|m| m.get(recv_tail))
+            .is_some();
+        if !shadowed_local
+            && go_external_pkg_bindings
+                .get(file_id)
+                .map(|s| s.contains(recv_tail))
+                .unwrap_or(false)
+        {
+            return Some(CallResult::Outside);
+        }
+        if let Some(pkg_fids) = go_pkg_import_bindings
+            .get(file_id)
+            .and_then(|m| m.get(recv_tail))
+        {
+            for &dst_fid in pkg_fids {
+                if let Some(list) = syms_by_file_name.get(&(dst_fid, callee_name.as_str())) {
+                    for dst in list {
+                        if dst.exported {
+                            found.resolved.push((*dst, 0.96, "go_imported_pkg_call"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A receiver that is an imported module, class or object.
+pub(super) fn on_imported_name<'a>(
+    cx: &Call<'_, 'a>,
+    receiver: &Receiver,
+    found: &mut Found<'a>,
+    barrel_cache: &mut BarrelCache,
+) {
+    let &Receiver { recv_tail, is_super_recv, .. } = receiver;
+    let &Call { file, ref callee_name, .. } = cx;
+    let &File { repo, src_file, file_imp_binds, .. } = file;
+    let &Repo {
+        file_by_id, sym_by_id, syms_by_file_name, escaping_by_file_name, syms_by_type_method,
+        supertypes_by_class, class_bases, import_bindings, module_bindings, member_bindings,
+        barrel_star, barrel_named, defining_scope, defining_imports,
+        ..
+    } = repo;
+    // Java, Kotlin: a statically imported method or constant is no class. In
+    // `transpose.edges()` next to `import static p.Graphs.transpose;`, or in
+    // `transpose(g).edges()`, the type comes from the variable or from what the call returns.
+    let member_import =
+        src_file.language.is_jvm() && !jvm_class_like(recv_tail);
+    if found.resolved.is_empty() && !is_super_recv && !member_import {
+        if let Some(binds) = file_imp_binds {
+            if let Some((dst_fid, orig_name)) = binds.get(recv_tail) {
+                if let Some(orig) = orig_name {
+                    // Imported type/class alias -> `Type::callee_name` inside dst_fid
+                    if let Some(list) =
+                        syms_by_type_method.get(&(orig, callee_name.as_str()))
+                    {
+                        for dst in list.iter().filter(|s| s.file_id == dst_fid) {
+                            found.resolved.push((*dst, 0.98, "imported_type_method"));
+                        }
+                    }
+                    // Inherited method on an imported subclass (`ModelProviderID(x).to_string()` ->
+                    // `GenericProviderID::to_string`) via resolved base class IDs / supertypes!
+                    if found.resolved.is_empty() {
+                        let imp_cls = syms_by_file_name
+                            .get(&(dst_fid, orig))
+                            .and_then(|l| l.iter().copied().find(|s| repo.is_class_like(s)))
+                            .or_else(|| {
+                                resolve_through_barrels(
+                                    dst_fid,
+                                    orig,
+                                    &syms_by_file_name,
+                                    &barrel_star,
+                                    &barrel_named,
+                                    barrel_cache,
+                                )
+                                .and_then(|(_, rsid)| sym_by_id.get(&rsid).copied())
+                                .filter(|s| repo.is_class_like(s))
+                            });
+                        if let Some(cls) = imp_cls {
+                            for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
+                                found.resolved.push((dst, 0.94, "imported_type_inherited_method"));
+                            }
+                            if found.resolved.is_empty() {
+                                for dst in resolve_in_ancestors(
+                                    orig,
+                                    callee_name,
+                                    cls.file_id,
+                                    defining_imports(&cls.file_id),
+                                    &supertypes_by_class,
+                                    &class_bases,
+                                    &syms_by_type_method,
+                                    &file_by_id,
+                                ) {
+                                    found.resolved.push((
+                                        dst,
+                                        0.92,
+                                        "imported_type_inherited_method",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    // Imported compound-component / static member alias
+                    // (`Menu.Item = MenuItem` or `Object.assign(DropdownMenu, { Item: DropdownMenuItem })`)
+                    if found.resolved.is_empty() {
+                        if let Some(member_target) = member_bindings
+                            .get(&dst_fid)
+                            .and_then(|fm| fm.get(orig))
+                            .and_then(|m| m.get(callee_name.as_str()))
+                        {
+                            if let Some(list) = syms_by_file_name
+                                .get(&(dst_fid, member_target))
+                            {
+                                for dst in list {
+                                    if !matches!(
+                                        dst.kind,
+                                        SymbolKind::Method
+                                            | SymbolKind::Interface
+                                            | SymbolKind::TypeAlias
+                                    ) {
+                                        found.resolved.push((*dst, 0.98, "compound_member_call"));
+                                    }
+                                }
+                            }
+                            if found.resolved.is_empty() {
+                                if let Some((imp_fid, imp_orig)) = import_bindings
+                                    .get(&dst_fid)
+                                    .or_else(|| defining_scope(&dst_fid).map(|out| &out.imp_binds))
+                                    .and_then(|m| m.get(member_target))
+                                {
+                                    let tname = imp_orig.as_deref().unwrap_or(member_target);
+                                    if let Some(list) = syms_by_file_name
+                                        .get(&(imp_fid, tname))
+                                    {
+                                        for dst in list {
+                                            if !matches!(
+                                                dst.kind,
+                                                SymbolKind::Method
+                                                    | SymbolKind::Interface
+                                                    | SymbolKind::TypeAlias
+                                            ) {
+                                                found.resolved.push((
+                                                    *dst,
+                                                    0.98,
+                                                    "compound_member_call",
+                                                ));
+                                            }
+                                        }
+                                    } else if let Some((_rfid, rsid)) =
+                                        resolve_through_barrels(
+                                            imp_fid,
+                                            tname,
+                                            &syms_by_file_name,
+                                            &barrel_star,
+                                            &barrel_named,
+                                            barrel_cache,
+                                        )
+                                    {
+                                        if let Some(dst) = sym_by_id.get(&rsid) {
+                                            found.resolved.push((
+                                                *dst,
+                                                0.98,
+                                                "compound_member_call",
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Imported module-level singleton (`from django.apps import apps` -> `apps = Apps(...)`)
+                    if found.resolved.is_empty() {
+                        if let Some(singleton_ty) = module_bindings
+                            .get(&dst_fid)
+                            .and_then(|m| m.get(orig))
+                        {
+                            if let Some(list) = syms_by_type_method
+                                .get(&(singleton_ty, callee_name.as_str()))
+                            {
+                                let in_dst: Vec<&&ResolverSymbol> =
+                                    list.iter().filter(|s| s.file_id == dst_fid).collect();
+                                if !in_dst.is_empty() {
+                                    for dst in in_dst {
+                                        found.resolved.push((*dst, 0.97, "imported_singleton_method"));
+                                    }
+                                } else if list.len() <= 3 {
+                                    for dst in list {
+                                        found.resolved.push((*dst, 0.92, "imported_singleton_method"));
+                                    }
+                                }
+                            }
+                            if found.resolved.is_empty() {
+                                for dst in resolve_in_ancestors(
+                                    singleton_ty,
+                                    callee_name,
+                                    dst_fid,
+                                    defining_imports(&dst_fid),
+                                    &supertypes_by_class,
+                                    &class_bases,
+                                    &syms_by_type_method,
+                                    &file_by_id,
+                                ) {
+                                    found.resolved.push((dst, 0.92, "imported_singleton_inherited"));
+                                }
+                            }
+                        }
+                    }
+                }
+                // A Java file is no namespace: what class `C` and its supertypes lack is not
+                // a method of another class in `C`'s file.
+                if found.resolved.is_empty() && src_file.language != Language::Java {
+                    let is_rust_mod_ns = src_file.language == Language::Rust
+                        && recv_tail
+                            .chars()
+                            .next()
+                            .map(|c| c.is_ascii_lowercase() || c == '_')
+                            .unwrap_or(false);
+                    if let Some(list) =
+                        syms_by_file_name.get(&(dst_fid, callee_name.as_str()))
+                    {
+                        for dst in list {
+                            if is_rust_mod_ns && dst.kind == SymbolKind::Method {
+                                continue;
+                            }
+                            found.resolved.push((*dst, 0.96, "imported_ns_call"));
+                        }
+                    } else if let Some((_real_fid, real_sid)) = resolve_through_barrels(
+                        dst_fid,
+                        callee_name,
+                        &syms_by_file_name,
+                        &barrel_star,
+                        &barrel_named,
+                        barrel_cache,
+                    ) {
+                        if let Some(dst) = sym_by_id.get(&real_sid) {
+                            if !(is_rust_mod_ns && dst.kind == SymbolKind::Method) {
+                                found.resolved.push((*dst, 0.96, "imported_ns_barrel"));
+                            }
+                        }
+                    }
+                    if found.resolved.is_empty() {
+                        if let Some(list) =
+                            escaping_by_file_name.get(&(dst_fid, callee_name.as_str()))
+                        {
+                            for dst in list {
+                                found.resolved.push((*dst, 0.92, "imported_ns_call"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// JavaScript: `Menu.Item` after `Menu.Item = MenuItem`.
+pub(super) fn on_static_member<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a>) {
+    let &Receiver { recv_tail, is_super_recv, .. } = receiver;
+    let &Call { file, ref callee_name, .. } = cx;
+    let &File { repo, src_file, file_id, file_imp_binds, .. } = file;
+    let &Repo { syms_by_file_name, member_bindings, .. } = repo;
+    // 2b-bis: Same-file compound-component / static member alias (`Menu.Item = MenuItem; <Menu.Item />`)
+    if found.resolved.is_empty()
+        && !is_super_recv
+        && !found.is_self_recv_call
+        && src_file.language.is_js()
+    {
+        if let Some(member_target) = member_bindings
+            .get(file_id)
+            .and_then(|fm| fm.get(recv_tail))
+            .and_then(|m| m.get(callee_name.as_str()))
+        {
+            if let Some(list) =
+                syms_by_file_name.get(&(*file_id, member_target))
+            {
+                for dst in list {
+                    if !matches!(
+                        dst.kind,
+                        SymbolKind::Method | SymbolKind::Interface | SymbolKind::TypeAlias
+                    ) {
+                        found.resolved.push((*dst, 0.96, "compound_member_call"));
+                    }
+                }
+            }
+            if found.resolved.is_empty() {
+                if let Some((imp_fid, imp_orig)) =
+                    file_imp_binds.and_then(|m| m.get(member_target))
+                {
+                    let tname = imp_orig.as_deref().unwrap_or(member_target);
+                    if let Some(list) =
+                        syms_by_file_name.get(&(imp_fid, tname))
+                    {
+                        for dst in list {
+                            if !matches!(
+                                dst.kind,
+                                SymbolKind::Method
+                                    | SymbolKind::Interface
+                                    | SymbolKind::TypeAlias
+                            ) {
+                                found.resolved.push((*dst, 0.96, "compound_member_call"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
