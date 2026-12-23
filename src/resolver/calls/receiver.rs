@@ -1501,11 +1501,14 @@ pub(super) fn on_receiver<'a>(
                         found.resolved.push((*only, 0.92, "typed_recv_inherited"));
                     }
                 }
-                // Since `clean_type` resolved to a concrete local/imported class `cls` that
-                // does NOT have `callee_name`, block Priority 2d/5 from guessing an unrelated method!
-                // A guessed type may be the wrong class, so it never blocks them.
+                // The class has the member but the rules above could not pick it, or a library base
+                // may have it: the search ends here. A class without the member is only half known
+                // (another variable of that name has the type, or the parser does not see the
+                // member), so the rules by name still run and their links are guesses.
                 if found.resolved.is_empty() && ty_src != TySource::Guess {
-                    found.has_known_external_type = true;
+                    found.member_missing = true;
+                    found.has_known_external_type |= repo.library_below.contains(&cls.id)
+                        || repo.has_member(cls.id, callee_name.as_str(), src_file.language);
                 }
             } else {
                 if let Some(list) =

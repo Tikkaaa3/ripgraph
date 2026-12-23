@@ -148,7 +148,7 @@ struct ResolvedFile {
 
 /// The links of the last call, when it has any, decide its result.
 fn settle_call(results: &mut CallResults, links: &[ResolvedEdge]) {
-    if links.is_empty() || results.last() == CallResult::Capped {
+    if links.is_empty() || matches!(results.last(), CallResult::Capped | CallResult::Guessed) {
         return;
     }
     let guess = links.iter().any(|e| {

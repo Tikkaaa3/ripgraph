@@ -33,6 +33,8 @@ pub(super) struct Found<'a> {
     pub(super) dispatch_class_id: Option<i64>,
     /// The receiver's type is declared: it does not come from a name alone.
     pub(super) type_is_declared: bool,
+    /// The class of the receiver is in the repo, and no rule found the member in it.
+    pub(super) member_missing: bool,
     /// The class of a `super.save()`.
     pub(super) super_of: Option<i64>,
     /// More overrides than are linked.
@@ -75,6 +77,8 @@ pub(super) fn link_call<'c>(
         results.set(why_no_link(cx, &found));
     } else if found.overrides_left_out {
         results.set(CallResult::Capped);
+    } else if found.member_missing {
+        results.set(CallResult::Guessed);
     }
     write_links(cx, &found, edges);
 }
@@ -97,7 +101,7 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
         } else {
             CallResult::NoMember
         }
-    } else if let Some(class) = found.dispatch_class_id.filter(|_| found.is_self_recv_call || found.has_known_external_type || found.type_is_declared) {
+    } else if let Some(class) = found.dispatch_class_id.filter(|_| found.is_self_recv_call || found.has_known_external_type || found.member_missing || found.type_is_declared) {
         if repo.may_have_member(class, callee_name.as_str(), src_file.language) {
             CallResult::MemberUnclear
         } else if library_below.contains(&class) {

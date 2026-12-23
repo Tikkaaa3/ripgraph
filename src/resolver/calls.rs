@@ -213,15 +213,23 @@ impl<'a> Repo<'a> {
                 && s.is_test_nested())
     }
 
-    // Whether a class or one of its bases has a member `name` that the resolver did not pick: one of
-    // several overloads, a function in a field, or an abstract member, which Rust and Go do not index.
+    /// Whether a class or one of its bases has a member `name`, a function in a field included.
+    fn has_member(&self, class: i64, name: &str, lang: Language) -> bool {
+        self.finds_member(class, name, lang, false)
+    }
+
+    /// As `has_member`, or it may have an abstract one, which Rust and Go do not index.
     fn may_have_member(&self, class: i64, name: &str, lang: Language) -> bool {
+        self.finds_member(class, name, lang, true)
+    }
+
+    fn finds_member(&self, class: i64, name: &str, lang: Language, or_abstract: bool) -> bool {
         let mut seen = vec![class];
         let mut at = 0;
         while let Some(&id) = seen.get(at) {
             at += 1;
             let Some(sym) = self.sym_by_id.get(&id) else { continue };
-            let is_abstract = matches!(sym.kind, SymbolKind::Interface | SymbolKind::Trait);
+            let is_abstract = or_abstract && matches!(sym.kind, SymbolKind::Interface | SymbolKind::Trait);
             if self.methods_by_class_id.contains_key(&(id, name))
                 || (is_abstract && (lang == Language::Go || (lang == Language::Rust && id == class)))
                 || (lang != Language::Java
