@@ -12560,6 +12560,7 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
         children.push(ch);
     }
 
+    bind_rust_macro_closure_params(&children, ctx);
     let mut i = 0;
     while i < children.len() {
         let ch = children[i];
@@ -12656,6 +12657,45 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
             emit_rust_type_ref(ident, ch.start_position().row + 1, ctx);
         }
         i += 1;
+    }
+}
+
+/// A closure in macro tokens (`rgtest!(name, |dir: Dir, mut cmd: TestCommand| { .. })`): its
+/// typed parameters bind like locals, so `cmd.args(..)` in the body is typed `TestCommand`.
+fn bind_rust_macro_closure_params(children: &[Node], ctx: &mut ExtractCtx) {
+    let mut i = 0;
+    while i < children.len() {
+        let opens = ctx.text(children[i]).trim() == "|"
+            && (i == 0 || matches!(ctx.text(children[i - 1]).trim(), "," | "move" | "("));
+        if !opens {
+            i += 1;
+            continue;
+        }
+        let Some(close) = (i + 1..children.len()).find(|&j| ctx.text(children[j]).trim() == "|") else {
+            return;
+        };
+        let toks: Vec<&str> = children[i + 1..close].iter().map(|n| ctx.text(*n).trim()).collect();
+        for param in toks.split(|t| *t == ",") {
+            let param: Vec<&str> = param.iter().copied().filter(|t| !matches!(*t, "mut" | "&")).collect();
+            if let [var, ":", ty @ ..] = param.as_slice() {
+                // `Type` or `path::Type`, no generics or tuples.
+                let ty_ok = !ty.is_empty() && ty.iter().all(|t| *t == "::" || is_ident(t));
+                let last = ty.last().copied().unwrap_or("");
+                if ty_ok && is_ident(var) && last.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    // Each `rgtest!(..)` of a file repeats `cmd: TestCommand`: store it once.
+                    let scope = ctx.current_caller();
+                    let same = ctx
+                        .local_binding_index
+                        .get(&scope)
+                        .and_then(|m| m.get(*var))
+                        .is_some_and(|&i| ctx.local_bindings[i].2 == last);
+                    if !same {
+                        ctx.bind_local(var, last.to_string());
+                    }
+                }
+            }
+        }
+        i = close + 1;
     }
 }
 

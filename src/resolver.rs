@@ -2537,8 +2537,26 @@ fn resolve_module_to_file(
                 None
             };
 
+            // An integration test, bench or example is its own crate: `crate::util` in
+            // `tests/binary.rs` (root `tests/tests.rs` declaring `mod util;`) is `tests/util.rs`.
+            let own_crate_dir = ["tests", "benches", "examples"].iter().find_map(|d| {
+                if src_file.path.starts_with(&format!("{d}/")) {
+                    Some(d.to_string())
+                } else {
+                    src_file.path.find(&format!("/{d}/")).map(|i| src_file.path[..i + 1 + d.len()].to_string())
+                }
+            })
+            // `src/tests/..` is a module of the crate in `src`.
+            .filter(|d| !d.split('/').any(|s| s == "src"));
             match segments[0] {
                 "crate" => {
+                    if let Some(id) = own_crate_dir
+                        .as_deref()
+                        .filter(|_| segments.len() > 1)
+                        .and_then(|d| try_segments(d, &segments[1..]))
+                    {
+                        return Some(id);
+                    }
                     if segments.len() > 1 {
                         return try_segments(&crate_src, &segments[1..])
                             .or_else(|| try_match_file(&format!("{}/lib", crate_src), path_to_id))
@@ -9197,6 +9215,64 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 for dst in impl_hits {
                                     resolved.push((dst, 0.86, "interface_impl_method"));
                                 }
+                            }
+                        }
+                        // Rust: a method the type does not declare itself is a default method of a
+                        // trait, and the language only allows the call when that trait is in scope:
+                        // imported by name, or declared in this file or a glob-imported one.
+                        if resolved.is_empty() && src_file.language == Language::Rust {
+                            let is_trait_method = |m: &ResolverSymbol| {
+                                m.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| {
+                                    sym_by_file_qname
+                                        .get(&(m.file_id, owner))
+                                        .is_some_and(|o| o.kind == SymbolKind::Trait)
+                                }) && arg_count.map_or(true, |k| m.matches_arity(k))
+                            };
+                            let mut in_scope: Vec<&ResolverSymbol> = Vec::new();
+                            for fid in std::iter::once(file_id)
+                                .chain(star_imported_files.get(file_id).into_iter().flatten())
+                            {
+                                for m in syms_by_file_name
+                                    .get(&(*fid, callee_name.as_str()))
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    if is_trait_method(m) {
+                                        in_scope.push(*m);
+                                    }
+                                }
+                            }
+                            for (dst_fid, trait_name) in
+                                file_imp_binds.into_iter().flat_map(|m| m.targets())
+                            {
+                                let Some(list) =
+                                    syms_by_type_method.get(&(trait_name, callee_name.as_str()))
+                                else {
+                                    continue;
+                                };
+                                if !list.iter().any(|m| is_trait_method(m)) {
+                                    continue;
+                                }
+                                let Some((trait_fid, _)) = resolve_through_barrels(
+                                    dst_fid,
+                                    trait_name,
+                                    &syms_by_file_name,
+                                    &barrel_star,
+                                    &barrel_named,
+                                    barrel_cache,
+                                ) else {
+                                    continue;
+                                };
+                                in_scope.extend(
+                                    list.iter()
+                                        .copied()
+                                        .filter(|m| m.file_id == trait_fid && is_trait_method(m)),
+                                );
+                            }
+                            in_scope.sort_by_key(|m| m.id);
+                            in_scope.dedup_by_key(|m| m.id);
+                            if let [only] = in_scope.as_slice() {
+                                resolved.push((*only, 0.92, "typed_recv_inherited"));
                             }
                         }
                         // Since `clean_type` resolved to a concrete local/imported class `cls` that

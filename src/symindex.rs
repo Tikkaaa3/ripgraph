@@ -342,6 +342,14 @@ impl ImportBinds {
         self.get(key).is_some()
     }
 
+    /// Each binding as (bound file, name in that file).
+    pub(crate) fn targets(&self) -> impl Iterator<Item = (i64, &str)> + '_ {
+        self.entries.iter().map(|e| {
+            let name = if e.orig.1 != u32::MAX { e.orig } else { e.key };
+            (e.fid, self.str_at(name))
+        })
+    }
+
     fn iter(&self) -> impl Iterator<Item = (&str, Option<&str>)> + '_ {
         self.entries
             .iter()

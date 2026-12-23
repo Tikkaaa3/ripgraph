@@ -248,3 +248,63 @@ fn rust_field_behind_a_reference_with_a_lifetime() {
     let at10 = calls_at(&tmp, "src/view.rs", 10);
     assert_eq!(at10, ["Seeker::advance_by@src/seeker.rs"]);
 }
+
+#[test]
+fn rust_macro_closure_params_and_test_crate_paths() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n");
+    write_file(&tmp, "src/lib.rs", "pub fn lib_fn() {}\n");
+    write_file(&tmp, "tests/tests.rs", "#[macro_use]\nmod macros;\nmod util;\nmod binary;\n");
+    write_file(
+        &tmp,
+        "tests/macros.rs",
+        "macro_rules! rgtest {\n    ($name:ident, $fun:expr) => {\n        #[test]\n        fn $name() {\n            let (dir, cmd) = crate::util::setup();\n            $fun(dir, cmd);\n        }\n    };\n}\n",
+    );
+    write_file(
+        &tmp,
+        "tests/util.rs",
+        "pub struct Dir {}\npub struct TestCommand {\n    cmd: std::process::Command,\n}\nimpl TestCommand {\n    pub fn args(&mut self, a: &[&str]) -> &mut TestCommand {\n        self.cmd.args(a);\n        self\n    }\n}\npub fn setup() -> (Dir, TestCommand) {\n    todo!()\n}\n",
+    );
+    write_file(
+        &tmp,
+        "tests/binary.rs",
+        "use crate::util::{Dir, TestCommand};\n\nrgtest!(mmap_match, |dir: Dir, mut cmd: TestCommand| {\n    cmd.args(&[\"--mmap\"]);\n});\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at4 = calls_at(&tmp, "tests/binary.rs", 4);
+    assert!(at4.iter().any(|c| c == "TestCommand::args@tests/util.rs"), "{at4:?}");
+    assert_eq!(coverage(&tmp, "tests/util.rs:TestCommand::args"), "exact");
+}
+
+#[test]
+fn rust_default_method_of_a_trait_in_scope() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n");
+    write_file(
+        &tmp,
+        "src/lib.rs",
+        "pub trait Finder {\n    fn find_at(&self, at: usize) -> usize;\n    fn find_first(&self) -> usize {\n        self.find_at(0)\n    }\n}\n",
+    );
+    write_file(&tmp, "tests/tests.rs", "mod util;\nmod scoped;\nmod unscoped;\n");
+    write_file(
+        &tmp,
+        "tests/util.rs",
+        "use m::Finder;\npub struct Needle {}\nimpl Finder for Needle {\n    fn find_at(&self, at: usize) -> usize {\n        at\n    }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "tests/scoped.rs",
+        "use m::Finder;\nuse crate::util::Needle;\n\nfn run(needle: Needle) {\n    needle.find_first();\n}\n",
+    );
+    // Without the trait in scope the call can't be the trait's.
+    write_file(
+        &tmp,
+        "tests/unscoped.rs",
+        "use crate::util::Needle;\n\nfn run(needle: Needle) {\n    needle.find_first();\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let scoped = calls_at(&tmp, "tests/scoped.rs", 5);
+    assert!(scoped.iter().any(|c| c == "Finder::find_first@src/lib.rs"), "{scoped:?}");
+    let unscoped = calls_at(&tmp, "tests/unscoped.rs", 4);
+    assert!(unscoped.is_empty(), "{unscoped:?}");
+}
