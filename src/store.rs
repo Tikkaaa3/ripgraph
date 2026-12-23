@@ -16,7 +16,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "60";
+const SCHEMA_VERSION: &str = "61";
 
 /// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
 pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {
@@ -390,6 +390,8 @@ pub struct ResolverSymbol {
     pub flags: u16,
     pub arity_min: u8,
     pub arity_max: u8,
+    /// The language lets no other file use it (`interface::closed_to_other_files`).
+    pub file_private: bool,
 }
 
 /// A symbol's qualified name and short name in one allocation. The short name is a suffix of the
@@ -3447,6 +3449,7 @@ impl GraphStore {
         let mut syms = Vec::new();
         let mut headings = Vec::new();
         let mut fn_returns = Vec::new();
+        let mut partial_classes: std::collections::HashSet<(i64, String)> = Default::default();
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
@@ -3493,7 +3496,11 @@ impl GraphStore {
                 fn_returns.push(FnReturn::new(file_id, &name, &qualified_name, &rty));
             }
 
+            if interface::is_partial_class(lang, kind, &sig) {
+                partial_classes.insert((file_id, qualified_name.clone()));
+            }
             syms.push(ResolverSymbol {
+                file_private: interface::closed_to_other_files(lang, &sig),
                 id,
                 file_id,
                 names: SymNames::new(&name, &qualified_name),
@@ -3506,6 +3513,12 @@ impl GraphStore {
                 arity_min,
                 arity_max,
             });
+        }
+        if !partial_classes.is_empty() {
+            for s in syms.iter_mut().filter(|s| s.file_private) {
+                let owner = s.qualified_name().rsplit_once_cc().map_or("", |(o, _)| o);
+                s.file_private = !partial_classes.contains(&(s.file_id, owner.to_string()));
+            }
         }
         Ok((syms, headings, fn_returns))
     }

@@ -17,6 +17,8 @@ const FORMAT_VERSION: u8 = 4;
 
 /// In a symbol's `bools` byte: its whole Java header follows, because the stored signature is cut.
 const HAS_JAVA_HEADER: u8 = 1 << 2;
+/// In a symbol's `bools` byte: see `ResolverSymbol::file_private`.
+const FILE_PRIVATE: u8 = 1 << 3;
 
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
@@ -184,6 +186,12 @@ pub(crate) fn encode_with_fingerprints(
         swift_params.insert(*line, params);
     }
     let mut enc_sups: Vec<(usize, usize)> = Vec::new();
+    let partial_classes: Vec<&str> = pf
+        .symbols
+        .iter()
+        .filter(|s| interface::is_partial_class(pf.language, s.kind, &s.signature))
+        .map(|s| s.qualified_name.as_str())
+        .collect();
     for ((s, (flags, rty)), header) in pf.symbols.iter().zip(sym_precomp.iter()).zip(&headers) {
         let name_sid = intern_str(s.name.as_str(), &mut strings, &mut str_idx);
         let qname_sid = intern_str(s.qualified_name.as_str(), &mut strings, &mut str_idx);
@@ -220,7 +228,14 @@ pub(crate) fn encode_with_fingerprints(
         let header_sid = if java_header { intern_str(header, &mut strings, &mut str_idx) } else { 0 };
         let bools = (s.exported as u8)
             | ((s.is_test as u8) << 1)
-            | if java_header { HAS_JAVA_HEADER } else { 0 };
+            | if java_header { HAS_JAVA_HEADER } else { 0 }
+            | if interface::closed_to_other_files(pf.language, &s.signature)
+                && !s.qualified_name.rsplit_once_cc().is_some_and(|(owner, _)| partial_classes.contains(&owner))
+            {
+                FILE_PRIVATE
+            } else {
+                0
+            };
         enc_syms.push((
             name_sid,
             qname_sid,
@@ -498,6 +513,7 @@ pub(crate) fn decode(
             fn_returns.push(super::FnReturn::new(file_id, name, qname, rty));
         }
         symbols.push(ResolverSymbol {
+            file_private: bools & FILE_PRIVATE != 0,
             id: sym_id,
             file_id,
             names: super::SymNames::new(name, qname),

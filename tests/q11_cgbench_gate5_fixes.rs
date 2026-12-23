@@ -683,3 +683,45 @@ fn cpp_default_arguments_of_a_member_defined_outside_its_class() {
         assert!(!at.contains(&9), "{line}: {at:?}");
     }
 }
+
+#[test]
+fn a_private_member_is_never_called_from_another_file() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/p/Golden.java",
+        "package p;\n\npublic class Golden {\n    private void checkSame(Object a, Object b) {}\n    void run() {\n        checkSame(1, 2);\n    }\n    public static boolean sameKind(Object a, Object b) { return true; }\n    private static boolean sameKind(String a, Object b) { return true; }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/p/Other.java",
+        "package p;\n\nimport static org.junit.Assert.checkSame;\n\nclass Other {\n    void go(String s) {\n        checkSame(1, 2);\n        Golden.sameKind(s, s);\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "Golden.java", 6), ["Golden::checkSame@src/p/Golden.java"]);
+    assert_eq!(calls_at(&tmp, "Other.java", 7), [] as [&str; 0]);
+    // The private overload fits the String better, but only the public one can be called here.
+    let at8 = calls_at(&tmp, "Other.java", 8);
+    assert!(at8.contains(&"Golden::sameKind@src/p/Golden.java".to_string()), "{at8:?}");
+    let private = impact(&tmp, "src/p/Golden.java:L9", ImpactDirection::Callers);
+    assert!(!private.contains("Other.java"), "{private}");
+}
+
+#[test]
+fn a_private_modifier_that_leaves_the_declaration_open() {
+    let tmp = TempDir::new().unwrap();
+    // C#: the files of a partial class share their private members.
+    write_file(&tmp, "A.cs", "namespace N;\npublic partial class Chaos\n{\n    private void RestartNow() { }\n}\n");
+    write_file(&tmp, "B.cs", "namespace N;\npublic partial class Chaos\n{\n    public void Go() { RestartNow(); }\n}\n");
+    // Kotlin: the primary constructor is private, the class and its other constructor are not.
+    write_file(
+        &tmp,
+        "a.kt",
+        "package p\n\nclass MediaKind private constructor(val a: String, val b: Int) {\n    constructor(a: String) : this(a, 1)\n}\n",
+    );
+    write_file(&tmp, "b.kt", "package p\n\nfun make() {\n    MediaKind(\"x\")\n}\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "B.cs", 4), ["Chaos::RestartNow@A.cs"]);
+    let kt = calls_at(&tmp, "b.kt", 4);
+    assert!(kt.iter().any(|c| c.starts_with("MediaKind")), "{kt:?}");
+}

@@ -3870,6 +3870,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // there they stand in for escaping closures returned from an imported fixture factory.)
     let hidden_from_global = |src: &FileRecord, s: &ResolverSymbol| -> bool {
         invisible_to_ts_caller(src, s)
+            || (s.file_private && s.file_id != src.id)
             || (matches!(
                 src.language,
                 Language::TypeScript | Language::Tsx | Language::JavaScript
@@ -6035,6 +6036,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .map(StrRef);
                 let callee_name = &StrRef(callee_name_s);
                 let line = &line_val;
+                // No file can use another file's private member, however the receiver was typed.
+                let closed_here = |dst: &ResolverSymbol| dst.file_private && dst.file_id != *file_id;
                 let src_sym = {
                     let direct = sym_by_file_qname.get(&(*file_id, caller_qname.as_str())).copied();
                     match direct {
@@ -6268,6 +6271,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             | Language::Swift
                     ) && s.kind == SymbolKind::Function))
                     && swift_nested_visible(s)
+                    && !closed_here(s)
             };
             let ctor_method_name: Option<&str> = match src_file.language {
                 Language::Php => Some("__construct"),
@@ -6557,7 +6561,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
 
             for (dst, weight, reason) in ctor_hits {
-                if Some(dst.id) == src_sym_id {
+                if Some(dst.id) == src_sym_id || closed_here(dst) {
                     continue;
                 }
                 edges.push(ResolvedEdge {
@@ -6617,7 +6621,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 methods_by_class_id.get(&(base_id, ctor_key))
                             {
                                 let mut picked: Vec<(&ResolverSymbol, f64, &'static str)> =
-                                    ctors.iter().map(|s| (*s, 0.94, "super_ctor")).collect();
+                                    ctors.iter().filter(|s| !closed_here(s)).map(|s| (*s, 0.94, "super_ctor")).collect();
                                 if let (Language::Swift, Some(call)) = (src_file.language, call_labels) {
                                     swift_pick_overloads(&mut picked, call, &swift_sigs, &swift_targets);
                                 }
@@ -6667,6 +6671,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .copied()
                     .filter(|s| {
                         Some(s.id) != src_sym_id
+                            && !closed_here(s)
                             && (src_is_test
                                 || !(s.is_test || file_by_id.get(&s.file_id).is_some_and(|f| f.is_test)))
                     })
@@ -8987,14 +8992,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 .iter()
                                 .copied()
                                 .filter(|dst| {
-                                    if matches!(
-                                        src_file.language,
-                                        Language::Java | Language::CSharp | Language::Cpp
-                                    ) {
-                                        arg_count.map_or(true, |k| dst.matches_arity(k))
-                                    } else {
-                                        true
-                                    }
+                                    !closed_here(dst)
+                                        && (!matches!(
+                                            src_file.language,
+                                            Language::Java | Language::CSharp | Language::Cpp
+                                        ) || arg_count.map_or(true, |k| dst.matches_arity(k)))
                                 })
                                 .collect();
                             // Java same-arity overloads (`IOUtils.consume(in)` for `consume(InputStream)`
@@ -9659,6 +9661,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     if !dst.exported && !same_crate {
                                         continue;
                                     }
+                                }
+                                if dst.file_private && dst.file_id != *file_id {
+                                    continue;
                                 }
                                 imp_hits.push(*dst);
                             }
@@ -10977,6 +10982,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     s.kind == SymbolKind::Function
                         && !s.is_kt_ext()
                         && Some(s.id) != src_sym_id
+                        && !closed_here(s)
                         && arg_count.is_none_or(|k| s.matches_arity(k))
                         && kotlin_fn_visible(s.file_id, callee_name.as_str())
                         && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
@@ -11266,6 +11272,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
 
+        // However the receiver was typed.
+        resolved.retain(|(dst, _, _)| !closed_here(dst));
+
         // Polymorphic dispatch: when a call resolves to a base-class method (e.g.
         // `transport.handle_request(...)` -> `BaseTransport::handle_request`), also link to
         // subclass overrides (`MockTransport::handle_request`, `WSGITransport::handle_request`, ...)
@@ -11479,6 +11488,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         && !s.qualified_name().contains("::")
                         && !s.is_kt_ext()
                         && Some(s.id) != src_sym_id
+                        && !closed_here(s)
                         && arg_count.is_none_or(|k| s.matches_arity(k))
                         && kotlin_fn_visible(s.file_id, s.name())
                         && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
@@ -11494,6 +11504,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 resolved.clear();
             }
         }
+
+        // The overrides and `actual` declarations added above can be private too.
+        resolved.retain(|(dst, _, _)| !closed_here(dst));
 
         if matches!(
             src_file.language,

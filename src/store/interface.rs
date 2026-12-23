@@ -42,6 +42,47 @@ fn kotlin_ext_sig(sig: &str) -> bool {
     false
 }
 
+/// Whether the language closes a declaration to every other file: `private` in Java, Kotlin,
+/// TypeScript and C# (except in a partial class, see `is_partial_class`), and `private` or
+/// `fileprivate` in Swift. Other languages have no such modifier, or let some other file through
+/// (a PHP trait, a Rust submodule, a Ruby subclass).
+pub(super) fn closed_to_other_files(lang: Language, sig: &str) -> bool {
+    if !matches!(
+        lang,
+        Language::Java | Language::Kotlin | Language::CSharp | Language::TypeScript | Language::Tsx | Language::Swift
+    ) {
+        return false;
+    }
+    // Modifiers stand before the declaring word: `class Url private constructor(..)` is open.
+    // Swift `private(set) var` closes the setter only.
+    let mut rest = sig;
+    loop {
+        rest = rest.trim_start();
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '(' | '<' | '{')).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        if let Some(set) = rest.strip_prefix("(set)") {
+            rest = set;
+            continue;
+        }
+        match word {
+            "private" => return true,
+            "fileprivate" if lang == Language::Swift => return true,
+            "" | "class" | "interface" | "enum" | "struct" | "record" | "object" | "fun" | "func" | "val" | "var"
+            | "let" | "init" | "constructor" | "extension" | "protocol" => return false,
+            _ if rest.starts_with(['(', '<', '{']) => return false,
+            _ => {}
+        }
+    }
+}
+
+/// A C# `partial` class: its files share their private members.
+pub(super) fn is_partial_class(lang: Language, kind: SymbolKind, sig: &str) -> bool {
+    lang == Language::CSharp
+        && matches!(kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface)
+        && sig.split_whitespace().any(|w| w == "partial")
+}
+
 /// The declared return type of a C# method (`private PluginsController CreateController()` ->
 /// `PluginsController`): the word before its name. Generic and built-in value types
 /// (`Task<T>`, `void`, `int`) type no receiver a repo method could be called on.
@@ -407,4 +448,25 @@ pub(super) fn remap(tx: &Connection, old: i64, new: i64) -> Result<()> {
     tx.prepare_cached("DELETE FROM symbols WHERE id=?1")?
         .execute([old])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod closed_tests {
+    use super::*;
+
+    #[test]
+    fn private_before_the_declaring_word_closes_it() {
+        let closed = |l, s| closed_to_other_files(l, s);
+        assert!(closed(Language::Java, "private static <T> void f(T t)"));
+        assert!(closed(Language::Kotlin, "override private fun f()"));
+        assert!(closed(Language::Kotlin, "private constructor(a: Int)"));
+        assert!(closed(Language::Swift, "@nested fileprivate func f()"));
+        assert!(closed(Language::Swift, "private(set) fileprivate var x: Int"));
+        assert!(!closed(Language::Swift, "public private(set) var x: Int"));
+        assert!(!closed(Language::Swift, "private(set) var x: Int"));
+        assert!(!closed(Language::Kotlin, "class A private constructor(a: Int)"));
+        assert!(!closed(Language::Java, "void privateThing(int x)"));
+        assert!(!closed(Language::TypeScript, "constructor(private x: Foo)"));
+        assert!(!closed(Language::Php, "private function f()"));
+    }
 }
