@@ -2,11 +2,19 @@
 
 use super::*;
 
+mod bare;
 mod construct;
+mod guesses;
 mod members;
+mod overrides;
+mod receiver;
 mod references;
+use bare::*;
 use construct::*;
+use guesses::*;
 use members::*;
+use overrides::*;
+use receiver::*;
 use references::*;
 
 /// What the resolver knows about the whole repo before it looks at the calls of a file.
@@ -164,6 +172,10 @@ impl<'a> Repo<'a> {
             }
         }
         found
+    }
+
+    pub(super) fn path_of(&self, m: &ResolverSymbol) -> &'a str {
+        self.file_by_id.get(&m.file_id).map_or("", |f| f.path.as_str())
     }
 
     // ES-module visibility gate for the name-guessing tiers (1c `imported_file`, Priority-5 global):
@@ -387,6 +399,14 @@ impl<'c, 'a> File<'c, 'a> {
             .flatten()
             .filter(|fid| fid != file_id)
     }
+
+    /// The result for a call on a name imported from a module that was not found.
+    pub(super) fn outside(&self, names: &[&str]) -> CallResult {
+        let &File { repo, file_id, .. } = self;
+        let &Repo { unsure_bindings, .. } = repo;
+        let unsure = unsure_bindings.get(file_id).is_some_and(|s| names.iter().any(|name| s.contains(name)));
+        if unsure { CallResult::OutsideGuess } else { CallResult::Outside }
+    }
 }
 
 /// A call that is linked, with what the parser says about its receiver.
@@ -589,6 +609,42 @@ impl<'c, 'a> Call<'c, 'a> {
             anon_super,
             closure_ty,
         }
+    }
+
+    /// The Java overload the argument types prove, when the call shows them.
+    pub(super) fn java_pick(&self, cands: &[&ResolverSymbol]) -> Option<usize> {
+        let &Call { file, call_labels, .. } = self;
+        let &Repo { supertypes_by_class, known_class_names, java_overload_params, .. } = file.repo;
+        let hints = call_labels.as_deref()?.strip_prefix("@jargs:")?;
+        let hints: Vec<&str> = hints.split(',').collect();
+        let types = crate::java_overload::JavaTypes {
+            supertypes: &|c| supertypes_by_class.get(c),
+            is_repo_class: &|c| known_class_names.contains(c),
+        };
+        let params: Vec<_> = cands.iter().map(|m| java_overload_params.get(&m.id)).collect();
+        types.pick(&params, &hints)
+    }
+
+    /// The receiver names a type: `Type.m()`, `T::m()`.
+    pub(super) fn names_type(&self) -> bool {
+        self.recv_new_obj.is_none() && self.receiver
+        .as_deref()
+        .map(|r| {
+            let tail = r
+                .trim()
+                .trim_end_lit("::")
+                .rsplit_cc()
+                .next()
+                .unwrap_or("")
+                .rsplit('.')
+                .next()
+                .unwrap_or("");
+            tail.chars()
+                .next()
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
     }
 
     /// No file can use another file's private member, however the receiver was typed.
