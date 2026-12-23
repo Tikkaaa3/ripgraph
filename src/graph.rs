@@ -205,6 +205,8 @@ pub struct CodeGraph {
     pub extra_importers: HashSet<i64>,
     /// Owner-type facts for the `impact` target, set by the lazy subgraph loader.
     pub owner_facts: Option<OwnerFacts>,
+    /// Files the index skipped that call something named like the `impact` target.
+    pub skipped_callers: Vec<String>,
 }
 
 /// Facts about an `impact` target's owner type used to judge same-name raw calls.
@@ -338,11 +340,17 @@ impl CodeGraph {
             raw_calls_by_callee: HashMap::new(),
             extra_importers: HashSet::new(),
             owner_facts: None,
+            skipped_callers: Vec::new(),
         }
     }
 
     pub fn with_extra_importers(mut self, files: HashSet<i64>) -> Self {
         self.extra_importers = files;
+        self
+    }
+
+    pub fn with_skipped_callers(mut self, paths: Vec<String>) -> Self {
+        self.skipped_callers = paths;
         self
     }
 
@@ -3669,15 +3677,28 @@ impl CodeGraph {
             .files
             .get(&target.file_id)
             .is_some_and(|f| is_operator_function(&target, f.language));
-        let coverage = if unresolved_same_name.is_empty() && name_only_callers == 0 && !operator_target {
-            "exact".to_string()
+        // A skipped file that calls this name may hold callers nobody can list. A nested function or
+        // one its module does not export can't be called from there.
+        let skipped_callers = if target_is_nested || target_unimportable {
+            &[][..]
         } else {
-            "partial".to_string()
+            &self.skipped_callers[..]
         };
         let coverage_note = if operator_target {
             "operator uses are not indexed".to_string()
+        } else if let Some(first) = skipped_callers.first() {
+            let more = match skipped_callers.len() - 1 {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            format!("possible calls in a file the index skipped: {first}{more}")
         } else {
             String::new()
+        };
+        let coverage = if unresolved_same_name.is_empty() && name_only_callers == 0 && coverage_note.is_empty() {
+            "exact".to_string()
+        } else {
+            "partial".to_string()
         };
 
         // 2. Hop-2 callers (reverse callers of non-hub Hop-1 symbols)

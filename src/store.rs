@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod bindblob;
+mod skipped;
 mod sync;
 pub(crate) use sync::ChangeSet;
 pub(crate) mod interface;
@@ -15,7 +16,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "56";
+const SCHEMA_VERSION: &str = "58";
 
 /// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
 pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {
@@ -1632,6 +1633,8 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.symbol_caller_stats;
             DROP TABLE IF EXISTS main.resolver_inputs;
             DROP TABLE IF EXISTS main.dir_stats;
+            DROP TABLE IF EXISTS main.skipped_names;
+            DROP TABLE IF EXISTS main.skipped_files;
             DROP TABLE IF EXISTS main.edges;
             DROP TABLE IF EXISTS main.edge_details;
             DROP TABLE IF EXISTS main.edge_kind_counts;
@@ -1931,6 +1934,21 @@ impl GraphStore {
             CREATE TABLE IF NOT EXISTS dir_stats (
                 dir_rel TEXT PRIMARY KEY,
                 mtime_ns INTEGER NOT NULL
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS skipped_files (
+                id INTEGER PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                language TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS skipped_names (
+                name INTEGER NOT NULL,
+                file INTEGER NOT NULL,
+                PRIMARY KEY (name, file)
             ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS cmd_cache (
@@ -7887,10 +7905,22 @@ impl GraphStore {
         } else {
             self.owner_facts(&target, file_map.get(&target.file_id).map(|f| f.language))?
         };
+        let skipped_callers = match file_map.get(&target.file_id) {
+            Some(f) if direction != crate::model::ImpactDirection::Callees => {
+                // A constructor is called by its type's name.
+                let owner = target.qualified_name.rsplit_cc().nth(1).filter(|_| {
+                    matches!(target.name.as_str(), "__init__" | "constructor" | "init" | "initialize" | "__construct")
+                });
+                let names: Vec<&str> = std::iter::once(target.name.as_str()).chain(owner).collect();
+                self.skipped_files_calling(&names, f.language)?
+            }
+            _ => Vec::new(),
+        };
         let files: Vec<FileRecord> = file_map.into_values().collect();
         let symbols: Vec<Symbol> = sym_map.into_values().collect();
         Ok(crate::graph::CodeGraph::build(files, symbols, all_edges)
             .with_raw_calls(raw_calls)
+            .with_skipped_callers(skipped_callers)
             .with_extra_importers(extra_importers)
             .with_owner_facts(owner_facts))
     }

@@ -3,6 +3,7 @@
 use ripgraph::model::SkipReason;
 use ripgraph::parser::{parse_file_with_bytes_detailed, ParseOutcome};
 use std::path::Path;
+use std::process::Command;
 
 fn parse(name: &str, text: &str) -> ParseOutcome {
     parse_file_with_bytes_detailed(Path::new("."), Path::new(name), name, text.as_bytes().to_vec(), 1, 1)
@@ -95,13 +96,111 @@ fn c_text_after_a_multi_byte_separator_is_still_read() {
 }
 
 /// Error recovery on this text takes millions of parser steps (seconds; minutes in a longer file).
+const ENDLESS_KT: &str = "  private val mStream: native_box = globalPool.alloc<native_box> {\n    opaque = null\n      openChannel2(\u{a0}\n        frameWidth = if (simple) -15 else 15, // Negative for the simple.\n        strategy = C_ORDINARY_PROFILE,\n      ) == C_OK,\n      globalPool.free(mStream)\n    }\n  }\n\n  @OptIn(RiskyInteger::class)\n  actual fun getItemsSeen(): Long {\n    check(!queueConsumer.closed) { \"closed\" }\n    return mStream.count_in.toLong()\n  }\n\n  actual fun end() {\n    queueConsumer.close()\n  }\n}\n";
+
 #[test]
 fn a_file_the_parser_cannot_finish_is_skipped_with_a_reason() {
-    let src = "  private val mStream: native_box = globalPool.alloc<native_box> {\n    opaque = null\n      openChannel2(\u{a0}\n        frameWidth = if (simple) -15 else 15, // Negative for the simple.\n        strategy = C_ORDINARY_PROFILE,\n      ) == C_OK,\n      globalPool.free(mStream)\n    }\n  }\n\n  @OptIn(RiskyInteger::class)\n  actual fun getItemsSeen(): Long {\n    check(!queueConsumer.closed) { \"closed\" }\n    return mStream.count_in.toLong()\n  }\n\n  actual fun end() {\n    queueConsumer.close()\n  }\n}\n";
-    match parse("a.kt", src) {
+    match parse("a.kt", ENDLESS_KT) {
         ParseOutcome::Skipped { reason, .. } => assert_eq!(reason, SkipReason::ParseLimit),
         ParseOutcome::Parsed(_) => panic!("expected this text to reach the parser limit"),
     }
     // The parser is usable again afterwards.
     assert!(matches!(parse("b.kt", "fun ok() {}\n"), ParseOutcome::Parsed(_)));
+}
+
+fn run(root: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_ripgraph"))
+        .args(args)
+        .env("RIPGRAPH_STORAGE", "local")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `coverage` and `coverage_note` of `impact <spec>`.
+fn coverage(root: &Path, spec: &str) -> (String, String) {
+    let out = run(root, &["impact", spec, "--format", "json", "--classifier", "none"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let r = if v["report"].is_object() { &v["report"] } else { &v };
+    let text = |k: &str| r[k].as_str().unwrap_or("").to_string();
+    (text("coverage"), text("coverage_note"))
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn rows(root: &Path, sql: &str) -> i64 {
+    let c = rusqlite::Connection::open(root.join(".ripgraph/index.db")).unwrap();
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// `caller()` calls `target()`; `pad` bytes of comments make the file too large to parse.
+fn caller(name: &str, pad: usize) -> String {
+    let mut s = format!("import {{ {name} }} from './target';\nexport function caller() {{ return {name}(); }}\n");
+    while s.len() < pad {
+        s.push_str("// padding padding padding padding padding\n");
+    }
+    s
+}
+
+#[test]
+fn a_call_in_a_skipped_file_makes_the_answer_partial() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    git(root, &["init", "-q"]);
+    write(".gitignore", ".ripgraph\n");
+    write("target.ts", "export function target() { return 1; }\nexport function other() { return 2; }\nfunction hidden() { return 3; }\n");
+    write("big.ts", &(caller("target", 1_600_000) + "hidden();\n"));
+    // Another language can't call the target.
+    write("main.py", "def user():\n    return other()\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "a"]);
+    run(root, &["index"]);
+
+    let (cov, note) = coverage(root, "target.ts:target");
+    assert_eq!(cov, "partial");
+    assert!(note.contains("big.ts"), "{note}");
+    assert_eq!(coverage(root, "target.ts:other").0, "exact");
+    // Not exported: the skipped file can't call it.
+    assert_eq!(coverage(root, "target.ts:hidden").0, "exact");
+
+    // The next query sees the edit: now small enough to read, and it calls `other`.
+    write("big.ts", &caller("other", 0));
+    assert_eq!(coverage(root, "target.ts:target").0, "exact");
+    let out = run(root, &["impact", "target.ts:other"]);
+    assert!(out.contains("caller"), "{out}");
+    assert_eq!(rows(root, "SELECT count(*) FROM skipped_files"), 0);
+    assert_eq!(rows(root, "SELECT count(*) FROM skipped_names"), 0);
+}
+
+#[test]
+fn a_file_that_becomes_unreadable_leaves_no_stale_links() {
+    for args in [vec!["sync", "caller.kt"], vec!["index"]] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+        write("Target.kt", "package a\nfun computeTotal(): Int = 1\n");
+        write("caller.kt", "package a\nfun caller(): Int = computeTotal()\n");
+        run(root, &["index"]);
+        assert_eq!(rows(root, "SELECT count(*) FROM files"), 2);
+        assert_eq!(rows(root, "SELECT count(*) FROM edges WHERE kind = 0"), 1);
+
+        write("caller.kt", &format!("{ENDLESS_KT}fun caller(): Int = computeTotal()\n"));
+        run(root, &args);
+        assert_eq!(rows(root, "SELECT count(*) FROM files"), 1, "{args:?}");
+        assert_eq!(rows(root, "SELECT count(*) FROM edges WHERE kind = 0"), 0, "{args:?}");
+        let (cov, note) = coverage(root, "Target.kt:computeTotal");
+        assert_eq!(cov, "partial", "{args:?}");
+        assert!(note.contains("caller.kt"), "{note}");
+    }
 }

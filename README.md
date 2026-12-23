@@ -113,6 +113,7 @@ Note the `coverage` attribute: `ripgraph` is explicit about static certainty:
   A non-exported function of an ES module can't be called from another file, so same-name call sites in other files never make it `partial`.
 - `partial`: at least one of these holds:
   - `<unresolved_same_name>` lists dynamically typed call sites that could not be proven statically.
+  - A file the index skipped (over 1.5 MB, or the parser could not read it) calls something with the target's name. The `coverage_note` attribute names that file.
   - Some direct callers are linked **by name only** (a unique or low-confidence global name match in another file, with no import behind it). `name_only_callers="N"` counts them (a JSON field, and a line in Markdown output), and each one is marked `match="name"` (`[match=name]` in `<all_caller_files>`).
 - `semantic-verified`: Laya confirmed that every unresolved same-name site is noise **and** there are no name-only callers. Laya never upgrades past name-only links.
 

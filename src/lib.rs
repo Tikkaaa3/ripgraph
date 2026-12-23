@@ -18,6 +18,7 @@ pub(crate) mod parser_tables;
 pub mod reranker;
 pub mod resolver;
 pub mod setup;
+mod skipped;
 pub mod store;
 pub(crate) mod swift_args;
 pub(crate) mod symindex;
@@ -549,7 +550,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
     let mut dir_counts = vec![0usize; dir_stats.len()];
     let mut fname_buf = String::with_capacity(file_cap.saturating_mul(20));
     let mut raw_entries: Vec<(u32, u32, u32, i64, i64)> = Vec::with_capacity(file_cap);
-    let stream_ok = store.for_each_file_stat(|rel, old_m, old_sz| {
+    let mut expect = |rel: &str, old_m: i64, old_sz: i64| {
         if old_m <= 0 {
             return false;
         }
@@ -566,9 +567,14 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
         dir_counts[idx as usize] += 1;
         raw_entries.push((idx, start, end, old_m, old_sz));
         true
-    });
+    };
+    // A skipped file is watched too: an edit can make it readable.
+    let stream_ok = store.for_each_file_stat(&mut expect).unwrap_or(false)
+        && store
+            .skipped_file_stats()
+            .is_ok_and(|s| s.iter().all(|(rel, (m, sz))| expect(rel, *m, *sz)));
     drop(dir_idx);
-    if !matches!(stream_ok, Ok(true)) || raw_entries.is_empty() {
+    if !stream_ok || raw_entries.is_empty() {
         return StatCacheCheck::Fallback;
     }
 
@@ -972,6 +978,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let existing = if force { HashMap::new() } else { store.index_file_stats()? };
     let skipped = std::sync::Mutex::new(Vec::new());
     let skipped_summary_acc = std::sync::Mutex::new(crate::model::SkippedSummary::default());
+    let skipped_before = store.skipped_file_stats()?;
+    let skipped_files = std::sync::Mutex::new(Vec::new());
     store.set_meta("index_inputs", "")?;
 
     let (repo_files, repo_configs, repo_dirs, (unsup_count, unsup_samples)) =
@@ -1086,6 +1094,20 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                     .lock()
                     .unwrap()
                     .record(reason, language, Some(&rel));
+                // A recorded file that can't be read right now keeps its record.
+                let unreadable = !skipped::is_recorded(reason) && skipped_before.contains_key(&rel);
+                if skipped::is_recorded(reason) || unreadable {
+                    let unchanged = unreadable || skipped_before.get(&rel) == Some(&(m, size));
+                    let file = skipped::SkippedFile {
+                        path: rel.clone(),
+                        language,
+                        reason,
+                        size,
+                        mtime_ns: m,
+                        names: (!unchanged).then(|| skipped::called_names(&abs, language)),
+                    };
+                    skipped_files.lock().unwrap().push(file);
+                }
                 skipped.lock().unwrap().push((rel, m, size));
                 None
             }
@@ -1098,15 +1120,22 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         } else {
             Vec::new()
         };
+        // A file indexed before and skipped now: its old symbols and links are stale.
+        let newly_skipped = || -> Vec<String> {
+            let files = skipped_files.lock().unwrap();
+            files.iter().map(|f| &f.path).filter(|p| existing.contains_key(*p)).cloned().collect()
+        };
         let changes = if small {
-            store::ChangeSet::capture(&store, &batch, &removed_paths)?
+            let gone: Vec<_> = removed_paths.iter().cloned().chain(newly_skipped()).collect();
+            store::ChangeSet::capture(&store, &batch, &gone)?
         } else {
             None
         };
-        let files_removed = match &keep_paths {
+        let mut files_removed = match &keep_paths {
             Some(keep) => store.remove_missing_files(keep)?,
             None => 0,
         };
+        files_removed += store.remove_files_by_paths(&newly_skipped())?;
         let (files_parsed, precomputed_cochanges) = if !batch.is_empty() {
             (store.write_changes(&batch, &mut timer)?, None)
         } else if !to_parse.is_empty() {
@@ -1150,6 +1179,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             (0, None)
         };
         let mut ingest_indexes_built = !defer_indexes;
+        // The streaming writer learns only now which files it skipped.
+        files_removed += store.remove_files_by_paths(&newly_skipped())?;
 
         let cfg_fp = &cfg_scan.fingerprint;
         let need_edges = force || files_parsed > 0 || files_removed > 0
@@ -1213,6 +1244,12 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             return Err(e);
         }
     };
+
+    let skipped_files = skipped_files.into_inner().unwrap();
+    let still: HashSet<&str> = skipped_files.iter().map(|f| f.path.as_str()).collect();
+    let readable_again: Vec<String> =
+        skipped_before.keys().filter(|p| !still.contains(p.as_str())).cloned().collect();
+    store.update_skipped_files(skipped_files, &readable_again)?;
 
     let mut final_skipped = skipped_summary_acc.into_inner().unwrap();
     final_skipped.add_unsupported(unsup_count, &unsup_samples);
@@ -1669,7 +1706,21 @@ fn sync_files_with_timer(
                 sync_cpp_ctx.as_ref(),
             ))
         };
-        (rel, missing, outcome)
+        let skipped_file = match &outcome {
+            Some(parser::ParseOutcome::Skipped { reason, language, .. }) if skipped::is_recorded(*reason) => {
+                let (mtime_ns, size) = path_mtime_ns_and_size(&abs).unwrap_or_default();
+                Some(skipped::SkippedFile {
+                    path: rel.clone(),
+                    language: *language,
+                    reason: *reason,
+                    size,
+                    mtime_ns,
+                    names: Some(skipped::called_names(&abs, *language)),
+                })
+            }
+            _ => None,
+        };
+        (rel, missing, outcome, skipped_file)
     };
     let parsed_items: Vec<_> = if paths.len() > 1 {
         paths.par_iter().map(parse).collect()
@@ -1677,11 +1728,26 @@ fn sync_files_with_timer(
         paths.iter().map(parse).collect()
     };
     let existing = store.existing_file_hashes_for_paths(
-        parsed_items.iter().map(|(rel, _, _)| rel.as_str()),
+        parsed_items.iter().map(|(rel, ..)| rel.as_str()),
     )?;
     let mut sync_skipped = crate::model::SkippedSummary::default();
     let mut had_transient_skip = false;
-    for (rel, missing, outcome) in parsed_items {
+    let skipped_before = store.skipped_file_stats()?;
+    let mut skipped_files = Vec::new();
+    let mut readable_again = Vec::new();
+    for (rel, missing, outcome, skipped_file) in parsed_items {
+        match skipped_file {
+            Some(f) => {
+                // Its old symbols and links are stale.
+                if existing.contains_key(&rel) {
+                    deleted_rels.push(rel.clone());
+                }
+                skipped_files.push(f);
+            }
+            None if matches!(&outcome, Some(parser::ParseOutcome::Skipped { .. })) => {}
+            None if skipped_before.contains_key(&rel) => readable_again.push(rel.clone()),
+            None => {}
+        }
         if git::is_config_file_path(&rel) {
             any_path_is_cfg = true;
         }
@@ -1726,6 +1792,7 @@ fn sync_files_with_timer(
         }
     }
     sync_skipped.finalize();
+    store.update_skipped_files(skipped_files, &readable_again)?;
 
     let files_parsed = parsed_vec.len();
     let prepared: Vec<_> = parsed_vec.into_iter().map(store::prepare_parsed_file).collect();
@@ -2635,7 +2702,10 @@ pub fn run_multi_impact_with_options(
                 if !verdicts.is_empty() {
                     // Laya only vets unresolved call sites; name-only resolved callers keep
                     // coverage `partial`.
-                    if verdicts.iter().all(|v| !v.likely_match) && report.name_only_callers == 0 {
+                    if verdicts.iter().all(|v| !v.likely_match)
+                        && report.name_only_callers == 0
+                        && report.coverage_note.is_empty()
+                    {
                         report.coverage = "semantic-verified".to_string();
                     }
                     report.unresolved_verdicts = verdicts;
@@ -2807,7 +2877,10 @@ pub fn run_impact_stream<W: std::io::Write>(
                 if !verdicts.is_empty() {
                     // Laya only vets unresolved call sites; name-only resolved callers keep
                     // coverage `partial`.
-                    if verdicts.iter().all(|v| !v.likely_match) && report.name_only_callers == 0 {
+                    if verdicts.iter().all(|v| !v.likely_match)
+                        && report.name_only_callers == 0
+                        && report.coverage_note.is_empty()
+                    {
                         report.coverage = "semantic-verified".to_string();
                     }
                     report.unresolved_verdicts = verdicts;

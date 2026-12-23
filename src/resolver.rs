@@ -377,13 +377,7 @@ const IGNORED_FALLBACK_CALLS: &[&str] = &[
 /// Whether two source files can directly invoke each other's symbols via call resolution.
 /// Prevents JS/TS `.mjs` scripts from falsely linking to Rust `.rs` symbols via `unique_global`.
 fn languages_compatible(a: Language, b: Language) -> bool {
-    if a == b {
-        return true;
-    }
-    let is_js = |l: Language| matches!(l, Language::TypeScript | Language::Tsx | Language::JavaScript);
-    let is_c = |l: Language| matches!(l, Language::C | Language::Cpp);
-    let is_jvm = |l: Language| matches!(l, Language::Java | Language::Kotlin);
-    (is_js(a) && is_js(b)) || (is_c(a) && is_c(b)) || (is_jvm(a) && is_jvm(b))
+    a.can_call(b)
 }
 
 /// Extract the top-level crate root prefix (`crates/<name>/`) for a Rust file path when present.

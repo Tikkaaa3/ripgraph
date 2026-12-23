@@ -130,6 +130,18 @@ impl Language {
         }
     }
 
+    /// Whether code in `self` can call code in `other` by name: the same language or one family
+    /// (TS/JS, C/C++, Java/Kotlin).
+    pub fn can_call(self, other: Language) -> bool {
+        let is_js = |l| matches!(l, Language::TypeScript | Language::Tsx | Language::JavaScript);
+        let is_c = |l| matches!(l, Language::C | Language::Cpp);
+        let is_jvm = |l| matches!(l, Language::Java | Language::Kotlin);
+        self == other
+            || (is_js(self) && is_js(other))
+            || (is_c(self) && is_c(other))
+            || (is_jvm(self) && is_jvm(other))
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Language::Rust => "rust",
@@ -822,7 +834,8 @@ pub struct UnresolvedVerdict {
 pub struct ImpactReport {
     pub target: Symbol,
     pub coverage: String,
-    /// Why coverage is `partial` when no listed site explains it (an operator target).
+    /// Why coverage is `partial` when no listed site explains it (an operator target, or calls in
+    /// a file the index skipped).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub coverage_note: String,
     /// Distinct hop-1 callers (caller symbol, or file for module-level code) linked only by name.
