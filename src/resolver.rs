@@ -3273,9 +3273,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     if all_target_fids.len() > 256 {
         // R-a: 3-stage pipeline: prefetch thread (own WAL connection) -> Rayon workers -> SQLite writer.
         // Files per prefetched batch, and batches buffered between stages. Each stage holds one
-        // batch while one waits in its channel; 512 files and depth 1 measured the same layer-2
-        // time as 1,024 and 2 with a lower peak.
-        const L2_CHUNK: usize = 512;
+        // batch while one waits in its channel, so the batch size sets the peak memory of a large
+        // repo: 256 files take as long as 512 and need 6 MB less in guava; 128 are slower.
+        const L2_CHUNK: usize = 256;
         const L2_DEPTH: usize = 1;
         let prefetch_db_path = reader.db_path.clone();
         let (raw_tx, raw_rx) =

@@ -858,9 +858,13 @@ pub(super) fn resolve_file<'a>(
             }
         }
     }
+    let mut edges = dedup_resolved_edges(edges);
+    // The links of several batches of files wait for the writer: without the spare room that the
+    // list grew into and that the duplicates leave.
+    edges.shrink_to_fit();
     Some(ResolvedFile {
         file_id: *file_id,
-        edges: dedup_resolved_edges(edges),
+        edges,
         results: results.into_blob(),
     })
 }
