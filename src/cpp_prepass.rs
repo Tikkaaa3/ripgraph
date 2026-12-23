@@ -20,6 +20,9 @@ pub struct CppRepoContext {
     pub fingerprint: String,
 }
 
+/// A larger file is generated code: its macros are not looked at.
+pub const MAX_MACRO_FILE: u64 = 1_500_000;
+
 #[inline]
 pub fn is_c_or_cpp_ext(ext: &str) -> bool {
     matches!(
@@ -616,18 +619,18 @@ pub fn scan_cpp_repo_context(repo_files: &[(PathBuf, String, i64, i64)]) -> CppR
         match ext.as_str() {
             "c" => {
                 c_count += 1;
-                if *size <= 1_500_000 {
+                if *size as u64 <= MAX_MACRO_FILE {
                     c_cpp_paths.push(abs);
                 }
             }
             "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => {
                 cpp_count += 1;
-                if *size <= 1_500_000 {
+                if *size as u64 <= MAX_MACRO_FILE {
                     c_cpp_paths.push(abs);
                 }
             }
             "h" => {
-                if *size <= 1_500_000 {
+                if *size as u64 <= MAX_MACRO_FILE {
                     c_cpp_paths.push(abs);
                 }
             }

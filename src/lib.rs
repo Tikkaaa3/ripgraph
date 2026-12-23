@@ -1623,8 +1623,10 @@ fn sync_files_with_timer(
         let mut cpp_count = 0usize;
         let mut c_paths: Vec<PathBuf> = Vec::new();
         if let Ok(existing_files) = store.all_files() {
-            for f in &existing_files {
-                let ext = Path::new(&f.path)
+            // The same files a full index reads, or the comparison below would always fail.
+            let unread = store.skipped_file_stats()?;
+            for path in existing_files.iter().map(|f| &f.path).chain(unread.keys()) {
+                let ext = Path::new(path)
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
@@ -1635,8 +1637,8 @@ fn sync_files_with_timer(
                     } else if ext != "h" {
                         cpp_count += 1;
                     }
-                    let abs = repo_root.join(&f.path);
-                    if abs.is_file() {
+                    let abs = repo_root.join(path);
+                    if abs.metadata().is_ok_and(|m| m.is_file() && m.len() <= cpp_prepass::MAX_MACRO_FILE) {
                         c_paths.push(abs);
                     }
                 }
@@ -1671,6 +1673,14 @@ fn sync_files_with_timer(
     } else {
         None
     };
+    // A header that came, went or changed can define macros other files are read with
+    // (`GTEST_API_`): then every C and C++ file is read again, as in an index run.
+    if let Some(ctx) = &sync_cpp_ctx {
+        if store.get_meta("c_macro_fp")?.is_some_and(|fp| fp != ctx.fingerprint) {
+            drop(store);
+            return index_repo(repo_root, 300, false);
+        }
+    }
 
     let parse = |raw: &String| {
         let candidate = Path::new(raw);

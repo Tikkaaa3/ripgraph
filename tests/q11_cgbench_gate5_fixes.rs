@@ -1076,3 +1076,34 @@ fn sync_redoes_imports_through_a_package_file() {
     );
     delete_and_restore(&tmp, "lib/conf/__init__.py", "app/run.py");
 }
+
+#[test]
+fn sync_reads_c_files_again_when_a_header_with_their_macros_comes_or_goes() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/export.h", "#define WIDGET_API __declspec(dllexport)\n");
+    write_file(
+        &tmp,
+        "src/widget.cpp",
+        "#include \"export.h\"\nclass WIDGET_API Widget {\n public:\n  int size() { return 2; }\n};\nWIDGET_API int openWidget(int a) {\n  return a;\n}\n",
+    );
+    let header = tmp.path().join("src/export.h");
+    let text = std::fs::read_to_string(&header).unwrap();
+    let symbols = || {
+        let store = GraphStore::open(tmp.path()).unwrap();
+        let mut out: Vec<_> =
+            store.all_symbols().unwrap().into_iter().map(|s| (s.qualified_name, s.start_line, s.signature)).collect();
+        out.sort();
+        out
+    };
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let before = symbols();
+    std::fs::remove_file(&header).unwrap();
+    ripgraph::sync_files(tmp.path(), &["src/export.h".to_string()]).unwrap();
+    let synced = symbols();
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(synced, symbols());
+    std::fs::write(&header, text).unwrap();
+    ripgraph::sync_files(tmp.path(), &["src/export.h".to_string()]).unwrap();
+    assert_eq!(symbols(), before);
+    assert_ne!(synced, before, "the macro has no effect");
+}
