@@ -1643,7 +1643,7 @@ struct ExtractCtx<'a, 't> {
     /// (`new T() { .. }`), or "" for an enum constant body. Bare calls inside the body resolve on
     /// it first.
     java_anon_types: Vec<(String, usize, usize)>,
-    /// Java: the variables in scope at this point of the walk, as (name, argument type hint, end
+    /// Java: the variables and fields in scope at this point of the walk, as (name, argument type hint, end
     /// byte of the scope). No hint means the declaration does not show the type.
     java_locals: Vec<(&'a str, Option<String>, usize)>,
     in_interface_depth: usize,
@@ -10924,6 +10924,23 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Fields give argument hints everywhere in their class, before their declaration too.
+        (Language::Java, "class_body" | "interface_body" | "enum_body_declarations") => {
+            let mut cur = node.walk();
+            for field in node.named_children(&mut cur) {
+                if !matches!(ctx.kind_of(field), "field_declaration" | "constant_declaration") {
+                    continue;
+                }
+                let Some(ty) = field.child_by_field_id(ctx.ids.f_type) else { continue };
+                let mut c2 = field.walk();
+                for d in field.children_by_field_name("declarator", &mut c2) {
+                    if let Some(nn) = d.child_by_field_id(ctx.ids.f_name) {
+                        let dims = java_declared_dims(d, ctx);
+                        ctx.note_java_local(ctx.text(nn).trim(), ctx.text(ty), dims, node, Some(node));
                     }
                 }
             }

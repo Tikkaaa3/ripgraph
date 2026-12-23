@@ -338,8 +338,7 @@ fn java_overload_hints_follow_the_scope_of_each_variable() {
         out
     };
     assert_eq!(at(6), [4], "FileInputStream parameter");
-    // The field `src`, not the other overload's parameter: its type is not a hint.
-    assert_eq!(at(9), [4, 5, 6]);
+    assert_eq!(at(9), [5], "the field `src`, not the other method's parameter");
     assert_eq!(at(12), [7], "String[][]");
     assert_eq!(at(14), [8], "String[] element of a String[][]");
     assert_eq!(at(17), [5], "try resource");

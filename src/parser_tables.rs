@@ -323,6 +323,9 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 | "formal_parameter"
                 | "spread_parameter"
                 | "resource"
+                | "class_body"
+                | "interface_body"
+                | "enum_body_declarations"
                 | "enhanced_for_statement"
                 | "catch_formal_parameter",
         ) => true,
