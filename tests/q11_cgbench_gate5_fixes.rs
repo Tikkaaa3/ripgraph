@@ -345,3 +345,26 @@ fn java_overload_hints_follow_the_scope_of_each_variable() {
     assert_eq!(at(17), [5], "try resource");
     assert_eq!(at(19), [6], "String r[]");
 }
+
+#[test]
+fn java_static_method_is_hidden_not_overridden() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/p/Bag.java",
+        "package p;\npublic class Bag {\n    public static Bag pack(String a) {\n        return null;\n    }\n    public void shake(String a) {}\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/SortedBag.java",
+        "package p;\npublic class SortedBag extends Bag {\n    public static SortedBag pack(String a) {\n        return null;\n    }\n    public void shake(String a) {}\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/Use.java",
+        "package p;\npublic class Use {\n    void run(Bag b) {\n        Bag.pack(\"x\");\n        b.shake(\"x\");\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "Use.java", 4), ["Bag::pack@src/main/java/p/Bag.java"]);
+    assert_eq!(calls_at(&tmp, "Use.java", 5).len(), 2, "an instance method may run the override");
+}

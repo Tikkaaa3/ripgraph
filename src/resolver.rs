@@ -11230,7 +11230,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let mut poly_overrides: Vec<&ResolverSymbol> = Vec::new();
             let mut existing_ids: HashSet<i64> = resolved.iter().map(|(s, _, _)| s.id).collect();
             for (dst, _w, reason) in &resolved {
+                // A Java static method (`ImmutableMultiset.copyOf`) is hidden by a subclass's
+                // same-signature one, never overridden.
                 if dst.kind != SymbolKind::Method
+                    || (dst.is_static() && src_file.language == Language::Java)
                     || !matches!(
                         *reason,
                         "typed_recv_scoped"

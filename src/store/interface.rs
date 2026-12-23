@@ -148,6 +148,11 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     if matches!(kind, SymbolKind::Function | SymbolKind::Method) && kotlin_ext_sig(sig) {
         flags |= SYM_FLAG_KT_EXT;
     }
+    if kind == SymbolKind::Method
+        && sig.split('(').next().is_some_and(|head| head.split_whitespace().any(|w| w == "static"))
+    {
+        flags |= SYM_FLAG_STATIC;
+    }
     if matches!(kind, SymbolKind::Function | SymbolKind::Method) {
         if crate::resolver::rust_sig_has_self_param(sig) {
             flags |= SYM_FLAG_RUST_SELF_PARAM;

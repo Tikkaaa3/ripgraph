@@ -16,7 +16,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "58";
+const SCHEMA_VERSION: &str = "59";
 
 /// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
 pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {
@@ -373,6 +373,8 @@ pub const SYM_FLAG_KT_ACTUAL: u16 = 1 << 12;
 pub const SYM_FLAG_SWIFT_PARAMS: u16 = 1 << 13;
 /// Kotlin extension function (`fun Route.get(...)`).
 pub const SYM_FLAG_KT_EXT: u16 = 1 << 14;
+/// A method declared `static` (`public static <E> ImmutableSet<E> of()`).
+pub const SYM_FLAG_STATIC: u16 = 1 << 15;
 
 /// Lightweight symbol representation for `resolver.rs` (omits `doc`, duplicated `file_path`,
 /// and full `signature` strings — cuts resolver symbol memory by ~70%).
@@ -540,6 +542,10 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_kt_ext(&self) -> bool {
         (self.flags & SYM_FLAG_KT_EXT) != 0
+    }
+    #[inline]
+    pub fn is_static(&self) -> bool {
+        (self.flags & SYM_FLAG_STATIC) != 0
     }
     #[inline]
     pub fn matches_arity(&self, argc: u8) -> bool {
