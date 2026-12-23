@@ -715,6 +715,7 @@ fn parse_file_from_bytes_inner(
         ts_decorated_class_depth: 0,
         in_anon_class_depth: 0,
         java_anon_types: Vec::new(),
+        java_locals: Vec::new(),
         in_interface_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),
@@ -1642,6 +1643,9 @@ struct ExtractCtx<'a, 't> {
     /// (`new T() { .. }`), or "" for an enum constant body. Bare calls inside the body resolve on
     /// it first.
     java_anon_types: Vec<(String, usize, usize)>,
+    /// Java: the variables in scope at this point of the walk, as (name, argument type hint, end
+    /// byte of the scope). No hint means the declaration does not show the type.
+    java_locals: Vec<(&'a str, Option<String>, usize)>,
     in_interface_depth: usize,
     symbols: Vec<ParsedSymbol>,
     imports: Vec<ParsedImport>,
@@ -1788,6 +1792,22 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             let scope = self.current_caller();
             self.push_local_binding(scope, var.to_string(), ty);
         }
+    }
+
+    /// Java: `var`, declared by `decl` with type text `ty`, is in scope until `scope` ends.
+    fn note_java_local(&mut self, var: &'a str, ty: &str, extra_dims: usize, decl: Node, scope: Option<Node>) {
+        let start = decl.start_byte();
+        while self.java_locals.last().is_some_and(|l| l.2 <= start) {
+            self.java_locals.pop();
+        }
+        if let Some(scope) = scope {
+            let hint = crate::java_overload::hint_of_type(ty, extra_dims);
+            self.java_locals.push((var, hint, scope.end_byte()));
+        }
+    }
+
+    fn java_local_hint(&self, var: &str, at: usize) -> Option<&str> {
+        self.java_locals.iter().rev().find(|l| l.2 > at && l.0 == var)?.1.as_deref()
     }
 
     fn has_local_in_current_scope(&self, var: &str) -> bool {
@@ -6982,8 +7002,9 @@ fn csharp_chain_into<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize
     }
 }
 
-/// The types of a Java call's arguments where the syntax shows them (`"a"` String, `1` int,
-/// `new X(..)` X, `new byte[]{..}` byte[], `(T) x` T, `X.getInstance(..)` X), `?` elsewhere, as
+/// The types of a Java call's arguments where the syntax shows them (`"a"` String, `1` int, a
+/// variable's declared type, `new X(..)` X, `new byte[]{..}` byte[], `(T) x` T,
+/// `X.getInstance(..)` X), `?` elsewhere, as
 /// `@jargs:String,?,X`; `None` when no argument shows its type. Same-arity overloads are told
 /// apart by them.
 fn java_arg_type_hints<'a, 't>(call: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<Box<str>> {
@@ -7009,6 +7030,7 @@ fn java_arg_type_hints<'a, 't>(call: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opti
             }
             "character_literal" => Some("char".into()),
             "true" | "false" => Some("boolean".into()),
+            "identifier" => ctx.java_local_hint(ctx.text(a).trim(), a.start_byte()).map(str::to_string),
             "object_creation_expression" => {
                 let mut c2 = a.walk();
                 let anon = a.named_children(&mut c2).any(|c| ctx.kind_of(c) == "class_body");
@@ -7017,16 +7039,19 @@ fn java_arg_type_hints<'a, 't>(call: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opti
                     .filter(|t| !anon && !t.is_empty())
                     .map(|t| t.rsplit('.').next().unwrap_or(&t).to_string())
             }
-            "array_creation_expression" => a
-                .child_by_field_id(ctx.ids.f_type)
-                .map(|t| ctx.text(t).trim().to_string())
-                .filter(|t| is_ident(t))
-                .map(|t| format!("{t}[]")),
+            // `new byte[n][]`, `new int[][]{..}`.
+            "array_creation_expression" => a.child_by_field_id(ctx.ids.f_type).and_then(|t| {
+                let mut c2 = a.walk();
+                let dims: usize = a
+                    .named_children(&mut c2)
+                    .filter(|d| matches!(ctx.kind_of(*d), "dimensions" | "dimensions_expr"))
+                    .map(|d| if ctx.kind_of(d) == "dimensions" { ctx.text(d).matches('[').count() } else { 1 })
+                    .sum();
+                crate::java_overload::hint_of_type(ctx.text(t), dims)
+            }),
             "cast_expression" => a
                 .child_by_field_id(ctx.ids.f_type)
-                .map(|t| clean_java_csharp_type_name(ctx.text(t)))
-                .filter(|t| !t.is_empty())
-                .map(|t| t.rsplit('.').next().unwrap_or(&t).to_string()),
+                .and_then(|t| crate::java_overload::hint_of_type(ctx.text(t), 0)),
             // `MessageDigest.getInstance(..)`, `Charset.forName(..)`: a static factory of its class.
             "method_invocation" => {
                 let obj = a.child_by_field_id(ctx.ids.f_object);
@@ -10191,6 +10216,11 @@ fn is_ts_destructuring_pattern(n: Node) -> bool {
     matches!(n.kind(), "object_pattern" | "array_pattern")
 }
 
+/// The `[]` pairs written after a Java variable's name (`String xs[]`).
+fn java_declared_dims<'a, 't>(decl: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> usize {
+    decl.child_by_field_name("dimensions").map_or(0, |d| ctx.text(d).matches('[').count())
+}
+
 fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     match (ctx.language, kind) {
         // TS generic type parameter bounds: `<TInjector extends Injector = Injector>` -> bind `TInjector -> Injector`
@@ -10886,6 +10916,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                                 } else {
                                     String::new()
                                 };
+                                let shown = if raw_ty == "var" { eff.as_str() } else { raw_ty };
+                                let dims = java_declared_dims(ch, ctx);
+                                ctx.note_java_local(var, shown, dims, node, ctx.parent_of(node));
                                 if !eff.is_empty() {
                                     ctx.bind_local(var, eff);
                                 }
@@ -10895,6 +10928,16 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
+        // `try (InputStream in = ..)`: argument hints only.
+        (Language::Java, "resource") => {
+            if let (Some(tn), Some(nn)) = (
+                node.child_by_field_id(ctx.ids.f_type),
+                node.child_by_field_id(ctx.ids.f_name),
+            ) {
+                let scope = ctx.parent_of(node).and_then(|p| ctx.parent_of(p));
+                ctx.note_java_local(ctx.text(nn).trim(), ctx.text(tn), 0, node, scope);
+            }
+        }
         (Language::Java, "formal_parameter" | "enhanced_for_statement") => {
             if let (Some(tn), Some(nn)) = (
                 node.child_by_field_id(ctx.ids.f_type),
@@ -10902,27 +10945,37 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             ) {
                 let ty = clean_java_csharp_type_name(ctx.text(tn));
                 let var = ctx.text(nn).trim();
+                let scope = if ctx.kind_of(node) == "formal_parameter" {
+                    ctx.parent_of(node).and_then(|p| ctx.parent_of(p))
+                } else {
+                    Some(node)
+                };
+                ctx.note_java_local(var, ctx.text(tn), java_declared_dims(node, ctx), node, scope);
                 if !ty.is_empty() && is_ident(var) {
                     ctx.bind_local(var, ty);
                 }
             }
         }
         (Language::Java, "spread_parameter") => {
+            let mut raw_ty = "";
             let mut ty = String::new();
-            let mut var = String::new();
+            let mut var = "";
             let mut cur = node.walk();
             for ch in node.named_children(&mut cur) {
                 let ck = ctx.kind_of(ch);
                 if ck == "variable_declarator" {
                     if let Some(nn) = ch.child_by_field_id(ctx.ids.f_name) {
-                        var = ctx.text(nn).trim().to_string();
+                        var = ctx.text(nn).trim();
                     }
-                } else if ty.is_empty() && ck != "modifiers" {
-                    ty = clean_java_csharp_type_name(ctx.text(ch));
+                } else if raw_ty.is_empty() && ck != "modifiers" {
+                    raw_ty = ctx.text(ch);
+                    ty = clean_java_csharp_type_name(raw_ty);
                 }
             }
-            if !ty.is_empty() && is_ident(&var) {
-                ctx.bind_local(&var, ty);
+            let scope = ctx.parent_of(node).and_then(|p| ctx.parent_of(p));
+            ctx.note_java_local(var, raw_ty, 1, node, scope);
+            if !ty.is_empty() && is_ident(var) {
+                ctx.bind_local(var, ty);
             }
         }
         (Language::Java, "catch_formal_parameter") => {
@@ -10932,6 +10985,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 for ch in node.named_children(&mut cur) {
                     if ctx.kind_of(ch) == "catch_type" {
                         if let Some(first_ty) = ch.named_child(0) {
+                            // `catch (A | B e)`: `e` is neither one for sure.
+                            let shown = if ch.named_child_count() == 1 { ctx.text(first_ty) } else { "" };
+                            ctx.note_java_local(var, shown, 0, node, ctx.parent_of(node));
                             let ty = clean_java_csharp_type_name(ctx.text(first_ty));
                             if !ty.is_empty() && is_ident(var) {
                                 ctx.bind_local(var, ty);
@@ -14177,6 +14233,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ts_decorated_class_depth: 0,
         in_anon_class_depth: 0,
         java_anon_types: Vec::new(),
+        java_locals: Vec::new(),
         in_interface_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),

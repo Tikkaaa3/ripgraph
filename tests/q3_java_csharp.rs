@@ -418,6 +418,7 @@ public class FileUtils {
     public static void checksum(java.io.InputStream in) {
         IOUtils.consume(in);
         IOUtils.copy(in, in);
+        IOUtils.consume(open());
     }
 
     public static void run(java.util.List<Object> list) {
@@ -453,11 +454,13 @@ public class Harness {
         out.sort();
         out
     };
-    // Two same-arity overloads of a same-package class: both, marked ambiguous.
-    assert_eq!(at(5), ["IOUtils::consume@4", "IOUtils::consume@5"]);
+    // The parameter's declared type (`InputStream in`) picks one of two same-arity overloads.
+    assert_eq!(at(5), ["IOUtils::consume@4"]);
+    // An argument whose type is not shown: both, marked ambiguous.
+    assert_eq!(at(7), ["IOUtils::consume@4", "IOUtils::consume@5"]);
     // Four never fan out.
     assert!(at(6).is_empty(), "{:?}", at(6));
     // `cmd` is typed only by a same-named field elsewhere (`ProcessBuilder`, not in the repo):
     // that guess still allows a method name unique in the repo.
-    assert_eq!(at(10), ["Harness::assertExitCode@5"]);
+    assert_eq!(at(11), ["Harness::assertExitCode@5"]);
 }

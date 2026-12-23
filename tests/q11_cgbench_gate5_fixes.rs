@@ -308,3 +308,40 @@ fn rust_default_method_of_a_trait_in_scope() {
     let unscoped = calls_at(&tmp, "tests/unscoped.rs", 4);
     assert!(unscoped.is_empty(), "{unscoped:?}");
 }
+
+#[test]
+fn java_overload_hints_follow_the_scope_of_each_variable() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/p/Sink.java",
+        "package p;\nimport java.io.*;\npublic class Sink {\n    static void feed(InputStream in) {}\n    static void feed(Reader in) {}\n    static void feed(String[] in) {}\n    static void hold(String[][] in) {}\n    static void hold(String[] in) {}\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/Use.java",
+        "package p;\nimport java.io.*;\npublic class Use {\n    Reader src;\n    void a(FileInputStream src) {\n        Sink.feed(src);\n    }\n    void a() {\n        Sink.feed(src);\n    }\n    void b(String[][] rows) throws IOException {\n        Sink.hold(rows);\n        for (String[] row : rows) {\n            Sink.hold(row);\n        }\n        try (StringReader r = new StringReader(\"\")) {\n            Sink.feed(r);\n        }\n        { String r[] = {}; Sink.feed(r); }\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let edges = store.all_edges().unwrap();
+    let at = |line: usize| {
+        let mut out: Vec<usize> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.line == Some(line))
+            .filter_map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id))
+            .filter(|s| s.file_path.ends_with("Sink.java"))
+            .map(|s| s.start_line)
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(at(6), [4], "FileInputStream parameter");
+    // The field `src`, not the other overload's parameter: its type is not a hint.
+    assert_eq!(at(9), [4, 5, 6]);
+    assert_eq!(at(12), [7], "String[][]");
+    assert_eq!(at(14), [8], "String[] element of a String[][]");
+    assert_eq!(at(17), [5], "try resource");
+    assert_eq!(at(19), [6], "String r[]");
+}

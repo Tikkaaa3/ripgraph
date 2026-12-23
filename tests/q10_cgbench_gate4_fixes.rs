@@ -137,16 +137,21 @@ fn java_overload_picked_by_argument_types() {
     write_file(
         &tmp,
         "src/main/java/p/Use.java",
-        "package p;\nimport java.security.MessageDigest;\npublic class Use {\n    void a(Digest d, String name) throws Exception {\n        d.setMessageDigest(MessageDigest.getInstance(\"SHA-512\"));\n        d.setMessageDigest(\"SHA-512\");\n        d.setMessageDigest(name);\n    }\n}\n",
+        "package p;\nimport java.security.MessageDigest;\npublic class Use {\n    void a(Digest d, String name) throws Exception {\n        d.setMessageDigest(MessageDigest.getInstance(\"SHA-512\"));\n        d.setMessageDigest(\"SHA-512\");\n        d.setMessageDigest(name);\n        d.setMessageDigest(pick());\n    }\n}\n",
     );
     ripgraph::index_repo(tmp.path(), 0, true).unwrap();
     let by_object = calls_at(&tmp, "Use.java", 5);
     assert_eq!(by_object.iter().filter(|c| c.starts_with("Digest::setMessageDigest@")).count(), 1, "{by_object:?}");
     let by_string = calls_at(&tmp, "Use.java", 6);
     assert_eq!(by_string.iter().filter(|c| c.starts_with("Digest::setMessageDigest@")).count(), 1, "{by_string:?}");
+    // A parameter shows its declared type (`String name`).
+    let by_param = calls_at(&tmp, "Use.java", 7);
+    assert_eq!(by_param.iter().filter(|c| c.starts_with("Digest::setMessageDigest@")).count(), 1, "{by_param:?}");
     // The argument's type is not shown: both overloads stay, marked ambiguous.
-    let unknown = calls_at(&tmp, "Use.java", 7);
+    let unknown = calls_at(&tmp, "Use.java", 8);
     assert_eq!(unknown.iter().filter(|c| c.starts_with("Digest::setMessageDigest@")).count(), 2, "{unknown:?}");
+    let by_name = impact(&tmp, "Digest.java:L7", ImpactDirection::Callers);
+    assert!(by_name.contains("\"line\": 7"), "{by_name}");
     let first = impact(&tmp, "Digest.java:L4", ImpactDirection::Callers);
     assert!(first.contains("\"line\": 5"), "{first}");
     assert!(!first.contains("\"line\": 6,"), "{first}");

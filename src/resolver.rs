@@ -1209,130 +1209,6 @@ pub(crate) fn java_package_dir(rel_path: &str) -> &str {
     &dir[start..]
 }
 
-/// The simple parameter types of a Java method signature (`public B set(final String s, int.. n)`
-/// gives `["String", "int[]"]`), `None` when it cannot be read.
-fn java_param_types(sig: &str) -> Option<Vec<String>> {
-    let open = sig.find('(')?;
-    let mut depth = 0i32;
-    let mut close = None;
-    for (i, c) in sig[open..].char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(open + i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let inner = &sig[open + 1..close?];
-    let mut params: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut angle = 0i32;
-    for c in inner.chars() {
-        match c {
-            '<' => {
-                angle += 1;
-            }
-            '>' => {
-                angle -= 1;
-            }
-            ',' if angle == 0 => {
-                params.push(std::mem::take(&mut cur));
-            }
-            _ if angle == 0 => cur.push(c),
-            _ => {}
-        }
-    }
-    if !cur.trim().is_empty() {
-        params.push(cur);
-    }
-    params
-        .iter()
-        .map(|p| {
-            let words: Vec<&str> = p
-                .split_whitespace()
-                .filter(|w| !w.starts_with('@') && *w != "final")
-                .collect();
-            if words.len() < 2 {
-                return None;
-            }
-            let ty = words[..words.len() - 1].join("");
-            let (ty, varargs) = match ty.strip_suffix("...") {
-                Some(t) => (t.to_string(), true),
-                None => (ty, false),
-            };
-            let base = ty.rsplit('.').next().unwrap_or(&ty).to_string();
-            Some(if varargs { format!("{base}[]") } else { base })
-        })
-        .collect()
-}
-
-/// The one overload whose parameter types fit the call's argument hints (`?` unknown): none
-/// contradicts a shown type, and it matches the most shown types exactly.
-fn java_pick_overload(
-    cands: &[&ResolverSymbol],
-    hints: &[&str],
-    params: &HashMap<i64, Vec<String>>,
-) -> Option<usize> {
-    const ATOMIC: &[&str] = &[
-        "String", "int", "long", "short", "byte", "char", "boolean", "float", "double", "byte[]",
-        "char[]", "int[]", "long[]",
-    ];
-    let widens = |from: &str, to: &str| -> bool {
-        matches!(
-            (from, to),
-            ("int", "long" | "float" | "double" | "Integer" | "Number" | "Object")
-                | ("long", "float" | "double" | "Long" | "Number" | "Object")
-                | ("char", "int" | "long" | "Character" | "Object")
-                | ("float", "double" | "Float" | "Number" | "Object")
-                | ("double", "Double" | "Number" | "Object")
-                | ("boolean", "Boolean" | "Object")
-                | ("String", "CharSequence" | "Object" | "Comparable" | "Serializable")
-        )
-    };
-    let mut scored: Vec<(usize, usize)> = Vec::new();
-    for (i, c) in cands.iter().enumerate() {
-        let Some(ps) = params.get(&c.id) else {
-            return None;
-        };
-        if ps.len() != hints.len() {
-            continue;
-        }
-        let mut exact = 0usize;
-        let mut ok = true;
-        for (h, p) in hints.iter().zip(ps) {
-            if *h == "?" {
-                continue;
-            }
-            if h == p {
-                exact += 1;
-                continue;
-            }
-            let h_atomic = ATOMIC.contains(h);
-            let p_atomic = ATOMIC.contains(&p.as_str());
-            // A shown type that cannot convert to the parameter: a literal or array to another
-            // atomic type, a literal to a class (other than its box or `Object`), or an object to
-            // a primitive, `String` or array.
-            // A type parameter (`T`, `E2`) takes anything.
-            let p_generic = p.len() <= 2 && p.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-            if !p_generic && ((h_atomic && !widens(h, p)) || (!h_atomic && p_atomic)) {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            scored.push((i, exact));
-        }
-    }
-    let best = scored.iter().map(|s| s.1).max()?;
-    let top: Vec<usize> = scored.iter().filter(|s| s.1 == best).map(|s| s.0).collect();
-    (top.len() == 1 && (best > 0 || scored.len() == 1)).then(|| top[0])
-}
-
 /// Java: the nested class a supertype name means when the usual lookups find none.
 /// `Outer.Inner` names `Outer::Inner`; a simple name is a member type of an enclosing class or
 /// of one of that class's supertypes, innermost enclosing class first, nearest supertype first.
@@ -5162,7 +5038,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     });
     // Java overloads of one name in one class: their parameter types, so a call whose
     // arguments show their types (`ParsedCall::labels` `@jargs:..`) links the overload they fit.
-    let java_overload_params: HashMap<i64, Vec<String>> = {
+    let java_overload_params: HashMap<i64, crate::java_overload::JavaParams> = {
         let mut groups: HashMap<(i64, &str), Vec<i64>> = HashMap::default();
         for s in &symbols {
             if s.kind == SymbolKind::Method
@@ -5178,7 +5054,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             reader
                 .signatures_for_ids(&ids)?
                 .into_iter()
-                .filter_map(|(id, sig)| Some((id, java_param_types(&sig)?)))
+                .filter_map(|(id, sig)| Some((id, crate::java_overload::param_types(&sig)?)))
                 .collect()
         }
     };
@@ -9553,7 +9429,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 // The overload the argument types fit, when the call shows them.
                 if let Some(hints) = call_labels.as_deref().and_then(|l| l.strip_prefix("@jargs:")) {
                     let hints: Vec<&str> = hints.split(',').collect();
-                    if let Some(i) = java_pick_overload(&java_overloads, &hints, &java_overload_params) {
+                    let types = crate::java_overload::JavaTypes {
+                        supertypes: &|c| supertypes_by_class.get(c),
+                        is_repo_class: &|c| known_class_names.contains(c),
+                    };
+                    let params: Vec<_> =
+                        java_overloads.iter().map(|m| java_overload_params.get(&m.id)).collect();
+                    if let Some(i) = types.pick(&params, &hints) {
                         resolved.push((java_overloads[i], 0.94, "typed_recv_scoped"));
                         java_overloads.clear();
                     }

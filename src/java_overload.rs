@@ -1,0 +1,490 @@
+//! Picks the Java overload a call means from the types its arguments show.
+//!
+//! The parser records each argument as a hint: a simple type name with its array dimensions
+//! (`String[]`, `long`), or `?` when the call does not show one. An overload is picked only when
+//! it is the one the arguments leave possible, or when it is applicable and at least as specific
+//! as every other possible one, as the language chooses. Otherwise there is no pick.
+
+/// A method's parameter types: simple names with array dimensions, type variables with a bound
+/// replaced by it. The last one of a varargs method is its array type.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct JavaParams {
+    types: Vec<String>,
+    varargs: bool,
+}
+
+/// How an argument fits a parameter, worst to best.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+enum Fit {
+    No,
+    /// Not known to fit, not known to fail: an unknown argument or an unrelated-looking class.
+    Maybe,
+    /// Applicable only after boxing or unboxing, which Java tries second.
+    Boxed,
+    Applicable,
+    Exact,
+}
+
+/// A type parameter name (`T`, `E2`).
+pub(crate) fn is_type_var(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 2 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// `ty` without type arguments, annotations and package: `java.util.Map<K, V>[]` is `Map[]`.
+/// `None` when it names no type (`var`) or a type variable, which says nothing about an overload.
+pub(crate) fn hint_of_type(ty: &str, extra_dims: usize) -> Option<String> {
+    let mut plain = String::with_capacity(ty.len());
+    let mut angle = 0i32;
+    for word in ty.split_whitespace().filter(|w| !w.starts_with('@')) {
+        for c in word.chars() {
+            match c {
+                '<' => angle += 1,
+                '>' => angle -= 1,
+                _ if angle == 0 => plain.push(c),
+                _ => {}
+            }
+        }
+    }
+    let (elem, dims) = split_dims(&plain);
+    let elem = elem.rsplit('.').next().unwrap_or(elem);
+    let named = !elem.is_empty()
+        && elem != "var"
+        && !is_type_var(elem)
+        && elem.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    named.then(|| format!("{elem}{}", "[]".repeat(dims + extra_dims)))
+}
+
+fn split_dims(ty: &str) -> (&str, usize) {
+    match ty.find('[') {
+        Some(i) => (&ty[..i], ty[i..].matches('[').count()),
+        None => (ty, 0),
+    }
+}
+
+/// The parameter types in a method signature (`public B set(final String s, int.. n)`), `None`
+/// when it cannot be read.
+pub(crate) fn param_types(sig: &str) -> Option<JavaParams> {
+    let open = sig.find('(')?;
+    let mut depth = 0i32;
+    let close = sig[open..].char_indices().find_map(|(i, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        (c == ')' && depth == 0).then_some(open + i)
+    })?;
+    let bounds = type_var_bounds(&sig[..open]);
+    let mut types = Vec::new();
+    let mut varargs = false;
+    for p in split_top_level(&sig[open + 1..close]) {
+        let words: Vec<&str> =
+            p.split_whitespace().filter(|w| !w.starts_with('@') && *w != "final").collect();
+        let (name, ty) = words.split_last()?;
+        if ty.is_empty() {
+            return None;
+        }
+        // `String xs[]`: dimensions after the name.
+        let name_dims = name.matches('[').count();
+        let ty = ty.join("");
+        varargs = ty.ends_with("...");
+        let (elem, dims) = split_dims(ty.trim_end_matches('.'));
+        let elem = elem.rsplit('.').next().unwrap_or(elem);
+        let elem = bounds.iter().find(|(v, _)| v == elem).map_or(elem, |(_, b)| b.as_str());
+        types.push(format!("{elem}{}", "[]".repeat(dims + name_dims + usize::from(varargs))));
+    }
+    Some(JavaParams { types, varargs })
+}
+
+/// The parts of a parameter or type-parameter list, with type arguments removed.
+fn split_top_level(list: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut angle = 0i32;
+    for c in list.chars() {
+        match c {
+            '<' => angle += 1,
+            '>' => angle -= 1,
+            ',' if angle == 0 => out.push(std::mem::take(&mut cur)),
+            _ if angle == 0 => cur.push(c),
+            _ => {}
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// `<E extends Comparable<? super E>, F>` in a method's head gives `[("E", "Comparable")]`.
+fn type_var_bounds(head: &str) -> Vec<(String, String)> {
+    let start = if head.starts_with('<') { Some(0) } else { head.find(" <").map(|i| i + 1) };
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    let mut depth = 0i32;
+    let Some(end) = head[start..].char_indices().find_map(|(i, c)| {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(start + i)
+    }) else {
+        return Vec::new();
+    };
+    split_top_level(&head[start + 1..end])
+        .iter()
+        .filter_map(|e| {
+            let (var, bound) = e.split_once(" extends ")?;
+            let bound = bound.split('&').next()?.trim();
+            let bound = bound.rsplit('.').next()?;
+            (!bound.is_empty()).then(|| (var.trim().to_string(), bound.to_string()))
+        })
+        .collect()
+}
+
+const PRIMITIVES: &[&str] = &["byte", "short", "char", "int", "long", "float", "double", "boolean"];
+
+fn is_primitive(t: &str) -> bool {
+    PRIMITIVES.contains(&t)
+}
+
+/// Widening primitive conversions (`int` to `long`).
+fn widens(from: &str, to: &str) -> bool {
+    match from {
+        "byte" => matches!(to, "short" | "int" | "long" | "float" | "double"),
+        "short" | "char" => matches!(to, "int" | "long" | "float" | "double"),
+        "int" => matches!(to, "long" | "float" | "double"),
+        "long" => matches!(to, "float" | "double"),
+        "float" => to == "double",
+        _ => false,
+    }
+}
+
+fn unboxed(t: &str) -> Option<&'static str> {
+    Some(match t {
+        "Byte" => "byte",
+        "Short" => "short",
+        "Character" => "char",
+        "Integer" => "int",
+        "Long" => "long",
+        "Float" => "float",
+        "Double" => "double",
+        "Boolean" => "boolean",
+        _ => return None,
+    })
+}
+
+/// Direct supertypes of common JDK classes, among the types listed here. A pair of listed types
+/// with no path between them is not a subtype pair.
+const JDK_SUPERTYPES: &[(&str, &[&str])] = &[
+    ("ArrayDeque", &["Deque"]),
+    ("ArrayList", &["List"]),
+    ("BufferedInputStream", &["FilterInputStream"]),
+    ("BufferedOutputStream", &["FilterOutputStream"]),
+    ("BufferedReader", &["Reader"]),
+    ("BufferedWriter", &["Writer"]),
+    ("ByteArrayInputStream", &["InputStream"]),
+    ("ByteArrayOutputStream", &["OutputStream"]),
+    ("CharArrayReader", &["Reader"]),
+    ("CharArrayWriter", &["Writer"]),
+    ("Collection", &["Iterable"]),
+    ("DataInputStream", &["FilterInputStream"]),
+    ("DataOutputStream", &["FilterOutputStream"]),
+    ("Deque", &["Queue"]),
+    ("FileInputStream", &["InputStream"]),
+    ("FileOutputStream", &["OutputStream"]),
+    ("FileReader", &["InputStreamReader"]),
+    ("FileWriter", &["OutputStreamWriter"]),
+    ("FilterInputStream", &["InputStream"]),
+    ("FilterOutputStream", &["OutputStream"]),
+    ("FilterReader", &["Reader"]),
+    ("FilterWriter", &["Writer"]),
+    ("GZIPInputStream", &["FilterInputStream"]),
+    ("GZIPOutputStream", &["FilterOutputStream"]),
+    ("HashMap", &["Map"]),
+    ("HashSet", &["Set"]),
+    ("InputStream", &[]),
+    ("InputStreamReader", &["Reader"]),
+    ("Iterable", &[]),
+    ("Iterator", &[]),
+    ("LinkedHashMap", &["HashMap"]),
+    ("LinkedHashSet", &["HashSet"]),
+    ("LinkedList", &["List", "Deque"]),
+    ("List", &["Collection"]),
+    ("ListIterator", &["Iterator"]),
+    ("Map", &[]),
+    ("ObjectInputStream", &["InputStream"]),
+    ("ObjectOutputStream", &["OutputStream"]),
+    ("OutputStream", &[]),
+    ("OutputStreamWriter", &["Writer"]),
+    ("PrintStream", &["FilterOutputStream"]),
+    ("PrintWriter", &["Writer"]),
+    ("PushbackInputStream", &["FilterInputStream"]),
+    ("PushbackReader", &["FilterReader"]),
+    ("Queue", &["Collection"]),
+    ("Reader", &[]),
+    ("Set", &["Collection"]),
+    ("SortedMap", &["Map"]),
+    ("SortedSet", &["Set"]),
+    ("StringReader", &["Reader"]),
+    ("StringWriter", &["Writer"]),
+    ("TreeMap", &["SortedMap"]),
+    ("TreeSet", &["SortedSet"]),
+    ("Writer", &[]),
+];
+
+fn jdk_supertypes(t: &str) -> Option<&'static [&'static str]> {
+    JDK_SUPERTYPES.binary_search_by(|e| e.0.cmp(t)).ok().map(|i| JDK_SUPERTYPES[i].1)
+}
+
+/// The class relations a pick may use.
+pub(crate) struct JavaTypes<'a> {
+    /// Declared supertypes of a repo class by simple name.
+    pub(crate) supertypes: &'a dyn Fn(&str) -> Option<&'a Vec<&'a str>>,
+    pub(crate) is_repo_class: &'a dyn Fn(&str) -> bool,
+}
+
+impl JavaTypes<'_> {
+    /// Whether class `sub` is a `sup`; `None` when the declarations at hand do not tell.
+    fn is_subtype(&self, sub: &str, sup: &str) -> Option<bool> {
+        let mut seen = vec![sub];
+        let mut next = 0;
+        let mut complete = true;
+        while let Some(&cur) = seen.get(next) {
+            next += 1;
+            let repo = (self.supertypes)(cur);
+            let jdk = jdk_supertypes(cur);
+            complete &= repo.is_some() || jdk.is_some() || (self.is_repo_class)(cur);
+            for &s in repo.into_iter().flatten().chain(jdk.into_iter().flatten()) {
+                if s == sup {
+                    return Some(true);
+                }
+                if !seen.contains(&s) {
+                    seen.push(s);
+                }
+            }
+            if seen.len() > 64 {
+                return None;
+            }
+        }
+        (complete && (jdk_supertypes(sup).is_some() || (self.is_repo_class)(sup))).then_some(false)
+    }
+
+    /// How a shown argument type fits a parameter type.
+    fn fit(&self, arg: &str, param: &str) -> Fit {
+        if arg == "?" {
+            return Fit::Maybe;
+        }
+        if arg == param {
+            return Fit::Exact;
+        }
+        let (a, a_dims) = split_dims(arg);
+        let (p, p_dims) = split_dims(param);
+        let any_class = p == "Object" || is_type_var(p);
+        if a_dims < p_dims {
+            return Fit::No;
+        }
+        if a_dims > p_dims {
+            // An array is an `Object`, and `String[][]` an `Object[]`.
+            let fits = any_class || (p_dims == 0 && matches!(p, "Cloneable" | "Serializable"));
+            return if fits { Fit::Applicable } else { Fit::No };
+        }
+        let array = a_dims > 0;
+        match (is_primitive(a), is_primitive(p)) {
+            (true, true) if !array && widens(a, p) => return Fit::Applicable,
+            (true, true) => return Fit::No,
+            (true, false) | (false, true) if array => return Fit::No,
+            (true, false) => {
+                let boxes = any_class
+                    || unboxed(p) == Some(a)
+                    || matches!(p, "Comparable" | "Serializable")
+                    || p == "Number" && !matches!(a, "char" | "boolean");
+                return if boxes { Fit::Boxed } else { Fit::No };
+            }
+            (false, true) => {
+                return match unboxed(a) {
+                    Some(u) if u == p || widens(u, p) => Fit::Boxed,
+                    // `Object o` passed to an `int` does not compile, nor does any other class.
+                    _ => Fit::No,
+                };
+            }
+            (false, false) => {}
+        }
+        if any_class {
+            return Fit::Applicable;
+        }
+        if a == "String" || unboxed(a).is_some() {
+            let fits = matches!(p, "Comparable" | "Serializable")
+                || a == "String" && p == "CharSequence"
+                || p == "Number" && !matches!(a, "String" | "Character" | "Boolean");
+            return if fits { Fit::Applicable } else { Fit::No };
+        }
+        // `String` and the boxes are final: no other class is one.
+        if p == "String" || unboxed(p).is_some() {
+            return Fit::No;
+        }
+        match self.is_subtype(a, p) {
+            Some(true) => Fit::Applicable,
+            Some(false) => Fit::No,
+            None => Fit::Maybe,
+        }
+    }
+
+    /// Whether every argument of parameter type `a` also fits parameter type `b`.
+    fn as_specific(&self, a: &str, b: &str) -> bool {
+        a == b || matches!(self.fit(a, b), Fit::Applicable | Fit::Exact) || {
+            // A type variable's own arrays: `T[]` fits `Object[]`.
+            let ((ea, da), (eb, db)) = (split_dims(a), split_dims(b));
+            is_type_var(ea) && da == db && (eb == "Object" || is_type_var(eb))
+        }
+    }
+
+    /// The index of the overload in `cands` that `hints` (`?` unknown) prove.
+    pub(crate) fn pick(&self, cands: &[Option<&JavaParams>], hints: &[&str]) -> Option<usize> {
+        struct Cand<'p> {
+            index: usize,
+            params: Vec<&'p str>,
+            fits: Vec<Fit>,
+            expanded: bool,
+        }
+        let mut left: Vec<Cand> = Vec::new();
+        for (index, params) in cands.iter().enumerate() {
+            let params = (*params)?;
+            let fits_of = |ps: &[&str]| -> Option<Vec<Fit>> {
+                let fits: Vec<Fit> = hints.iter().zip(ps).map(|(h, p)| self.fit(h, p)).collect();
+                (ps.len() == hints.len() && !fits.contains(&Fit::No)).then_some(fits)
+            };
+            let direct: Vec<&str> = params.types.iter().map(String::as_str).collect();
+            if let Some(fits) = fits_of(&direct) {
+                left.push(Cand { index, params: direct, fits, expanded: false });
+                continue;
+            }
+            // `f(String... xs)` called with separate values.
+            let Some((last, fixed)) = params.types.split_last().filter(|_| params.varargs) else {
+                continue;
+            };
+            if hints.len() < fixed.len() {
+                continue;
+            }
+            let elem = last.strip_suffix("[]").unwrap_or(last);
+            let mut spread: Vec<&str> = fixed.iter().map(String::as_str).collect();
+            spread.resize(hints.len(), elem);
+            if let Some(fits) = fits_of(&spread) {
+                left.push(Cand { index, params: spread, fits, expanded: true });
+            }
+        }
+        // Java looks for an applicable method without boxing first, then with it, then with a
+        // spread varargs list, and stops at the first step that has one.
+        let all_at_least = |c: &Cand, f: Fit| !c.expanded && c.fits.iter().all(|x| *x >= f);
+        if left.iter().any(|c| all_at_least(c, Fit::Applicable)) {
+            left.retain(|c| !c.expanded && !c.fits.contains(&Fit::Boxed));
+        } else if left.iter().any(|c| all_at_least(c, Fit::Boxed)) {
+            left.retain(|c| !c.expanded);
+        }
+        if let [only] = left.as_slice() {
+            return Some(only.index);
+        }
+        let mut proven = left.iter().filter(|c| {
+            (0..hints.len()).all(|i| {
+                let same = left.iter().all(|o| o.params[i] == c.params[i]);
+                same || c.fits[i] == Fit::Exact
+                    || c.fits[i] >= Fit::Boxed
+                        && left.iter().all(|o| self.as_specific(c.params[i], o.params[i]))
+            })
+        });
+        match (proven.next(), proven.next()) {
+            (Some(c), None) => Some(c.index),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const REPO: &[&str] = &["Widget", "SmallWidget", "NotWidget", "Gadget"];
+
+    fn pick(sigs: &[&str], hints: &str) -> Option<usize> {
+        let supertypes: HashMap<&str, Vec<&str>> =
+            HashMap::from([("SmallWidget", vec!["Widget"]), ("LibThing", vec!["LibBase"])]);
+        let types = JavaTypes { supertypes: &|c| supertypes.get(c), is_repo_class: &|c| REPO.contains(&c) };
+        let params: Vec<JavaParams> = sigs.iter().map(|s| param_types(s).unwrap()).collect();
+        let cands: Vec<Option<&JavaParams>> = params.iter().map(Some).collect();
+        types.pick(&cands, &hints.split(',').collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn jdk_table_is_sorted_and_closed() {
+        assert!(JDK_SUPERTYPES.windows(2).all(|w| w[0].0 < w[1].0));
+        for (_, sups) in JDK_SUPERTYPES {
+            assert!(sups.iter().all(|s| jdk_supertypes(s).is_some()), "{sups:?}");
+        }
+    }
+
+    #[test]
+    fn reads_signatures() {
+        let p = |s: &str| param_types(s).unwrap();
+        assert_eq!(p("void f(final Map<String, List<A>> m, int... n)").types, ["Map", "int[]"]);
+        assert!(p("void f(int... n)").varargs);
+        assert_eq!(p("void f(String a[], java.util.List<T>[][] b)").types, ["String[]", "List[][]"]);
+        assert_eq!(p("<E extends Comparable<? super E>> void f(E[] e, F f)").types, ["Comparable[]", "F"]);
+        assert_eq!(p("void f()").types, Vec::<String>::new());
+    }
+
+    #[test]
+    fn hints_keep_dimensions_and_drop_type_variables() {
+        assert_eq!(hint_of_type("java.util.Map<K, V[]>[]", 1).as_deref(), Some("Map[][]"));
+        assert_eq!(hint_of_type("@Nullable String", 0).as_deref(), Some("String"));
+        assert_eq!(hint_of_type("T[]", 0), None);
+        assert_eq!(hint_of_type("var", 0), None);
+    }
+
+    #[test]
+    fn a_name_ending_is_no_subtype() {
+        let sigs = ["void f(Widget w)", "void f(Object o)"];
+        assert_eq!(pick(&sigs, "NotWidget"), Some(1));
+        assert_eq!(pick(&sigs, "SmallWidget"), Some(0));
+        // A library class may or may not be a `Widget`.
+        assert_eq!(pick(&sigs, "BlueWidget"), None);
+    }
+
+    #[test]
+    fn array_dimensions_must_agree() {
+        let sigs = ["void f(String[] a)", "void f(String[][] a)", "void f(String a)"];
+        assert_eq!(pick(&sigs, "String[][]"), Some(1));
+        assert_eq!(pick(&sigs, "String[]"), Some(0));
+        assert_eq!(pick(&["void f(Object[] a)", "void f(String[] a)"], "String[][]"), Some(0));
+        assert_eq!(pick(&["void f(Object[] a)", "void f(long[] a)"], "int[]"), None);
+    }
+
+    #[test]
+    fn the_most_specific_applicable_overload_wins() {
+        let sorted = ["<E extends Comparable<E>> S f(E[] e)", "<Z> S f(Z[] e)", "S f(Iterable<E> e)"];
+        assert_eq!(pick(&sorted, "String[]"), Some(0));
+        assert_eq!(pick(&["f(Collection c)", "f(Iterable i)", "f(Iterator i)"], "ArrayList"), Some(0));
+        assert_eq!(pick(&["f(InputStream a, Writer b)", "f(Reader a, Writer b)"], "StringReader,?"), Some(1));
+        // Neither is more specific than the other.
+        assert_eq!(pick(&["f(Widget a, Object b)", "f(Object a, Widget b)"], "Widget,Widget"), None);
+    }
+
+    #[test]
+    fn an_unknown_argument_proves_nothing_by_itself() {
+        let sigs = ["f(String a, InputStream b)", "f(Object a, Reader b)"];
+        assert_eq!(pick(&sigs, "String,?"), None);
+        assert_eq!(pick(&["f(String a, Reader b)", "f(Object a, Reader b)"], "String,?"), Some(0));
+        assert_eq!(pick(&sigs, "?,?"), None);
+    }
+
+    #[test]
+    fn boxing_and_varargs_come_after_plain_calls() {
+        assert_eq!(pick(&["f(Object o)", "f(long n)"], "int"), Some(1));
+        assert_eq!(pick(&["f(Integer n)", "f(String s)"], "int"), Some(0));
+        assert_eq!(pick(&["f(long n)", "f(String s)"], "Integer"), Some(0));
+        assert_eq!(pick(&["f(String... s)", "f(Object o)"], "String"), Some(1));
+        assert_eq!(pick(&["f(String... s)", "f(int a, int b)"], "String,String"), Some(0));
+    }
+}

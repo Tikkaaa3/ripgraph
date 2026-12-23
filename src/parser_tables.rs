@@ -322,6 +322,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             "local_variable_declaration"
                 | "formal_parameter"
                 | "spread_parameter"
+                | "resource"
                 | "enhanced_for_statement"
                 | "catch_formal_parameter",
         ) => true,
