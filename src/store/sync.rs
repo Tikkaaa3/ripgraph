@@ -248,7 +248,12 @@ impl GraphStore {
             }
             let hint_changed = |hint: &str| match hint.strip_prefix("@ret:").or_else(|| hint.strip_prefix("@field:")) {
                 Some(name) => types.contains(name),
-                None => names_any(hint, &classes),
+                None => {
+                    names_any(hint, &classes)
+                        || hint
+                            .strip_prefix("@chain:")
+                            .is_some_and(|c| c.split([':', '.']).any(|name| types.contains(name)))
+                }
             };
             let mut stmt = self.conn.prepare("SELECT file_id, type_hint FROM bindings")?;
             let mut rows = stmt.query([])?;

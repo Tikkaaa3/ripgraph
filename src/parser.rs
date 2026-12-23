@@ -10887,6 +10887,11 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         }
                         return;
                     }
+                    // `let ctx = ContextBuilder::new().env("A").build();` is what `build` returns.
+                    if let Some(chain) = rust_call_chain(val, ctx) {
+                        ctx.bind_local(var, format!("@chain:{chain}"));
+                        return;
+                    }
                     let vtxt = ctx.text(val).trim();
                     // Unwrap smart-pointer / wrapper constructors (`Arc::new(Writer::open(...))`, `Box::new(...)`)
                     let mut expr = vtxt;
@@ -14500,6 +14505,74 @@ fn strip_trailing_call_args(mut s: &str) -> &str {
 
 /// Whether the receiver of the Rust call `callee` (`me.manifest().contents`) is the result of a
 /// method call, looking through `?`, `.unwrap()` and the like as `clean_receiver` does.
+/// `Type::start.next.last` for `a::Type::start(..).next(..)?.last(..)`, without the steps that keep
+/// the type (`unwrap()`). `None` when no such step is left, or the chain starts another way.
+fn rust_call_chain(value: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut steps: Vec<&str> = Vec::new();
+    let mut cur = value;
+    loop {
+        match ctx.kind_of(cur) {
+            "try_expression" | "await_expression" | "parenthesized_expression" | "reference_expression" => {
+                cur = cur.named_child(cur.named_child_count().checked_sub(1)? as u32)?;
+            }
+            "call_expression" => {
+                let function = cur.child_by_field_id(ctx.ids.f_function)?;
+                let function = match ctx.kind_of(function) {
+                    "generic_function" => function.child_by_field_id(ctx.ids.f_function)?,
+                    _ => function,
+                };
+                match ctx.kind_of(function) {
+                    "field_expression" => {
+                        let step = ctx.text(function.child_by_field_id(ctx.ids.f_field)?).trim();
+                        if !rust_step_keeps_type(step) {
+                            steps.push(step);
+                        }
+                        cur = function.child_by_field_id(ctx.ids.f_value)?;
+                    }
+                    "scoped_identifier" => {
+                        let start = ctx.text(function.child_by_field_id(ctx.ids.f_name)?).trim();
+                        let ty = clean_type_name(ctx.text(function.child_by_field_id(ctx.ids.f_path)?));
+                        if steps.is_empty() || !ty.starts_with(|c: char| c.is_ascii_uppercase()) || !is_ident(&ty) {
+                            return None;
+                        }
+                        let mut chain = format!("{ty}::{start}");
+                        for step in steps.iter().rev() {
+                            chain.push('.');
+                            chain.push_str(step);
+                        }
+                        return Some(chain);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Methods of `Result`, `Option`, a guard or any value that give the same type, as far as a call on
+/// it goes.
+fn rust_step_keeps_type(name: &str) -> bool {
+    matches!(
+        name,
+        "unwrap"
+            | "expect"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "unwrap_or_default"
+            | "map_err"
+            | "context"
+            | "with_context"
+            | "ok"
+            | "clone"
+            | "as_ref"
+            | "as_mut"
+            | "borrow"
+            | "borrow_mut"
+            | "lock"
+    )
+}
+
 fn is_rust_method_call_result(callee: &str) -> bool {
     let Some((lhs, _)) = callee.rsplit_once('.') else {
         return false;

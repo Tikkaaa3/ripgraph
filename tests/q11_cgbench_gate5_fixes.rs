@@ -1382,3 +1382,30 @@ fn sync_relinks_a_java_class_below_a_nested_base_that_comes_back() {
     delete_and_restore(&tmp, "src/main/java/p/Lists.java", f);
     assert_eq!(calls_at(&tmp, f, 5), ["Lists::Builder::add@src/main/java/p/Lists.java"]);
 }
+
+#[test]
+fn rust_local_from_a_call_chain_has_the_type_of_the_last_call() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n");
+    let library = "pub struct Context;\nimpl Context {\n    pub fn cwd(&self) {}\n    pub fn name(&self) -> Elapsed { todo!() }\n}\n\
+pub struct Builder;\nimpl Builder {\n    pub fn new() -> Self { Builder }\n    pub fn env(&mut self, k: &str) -> &mut Self { self }\n    pub fn cwd(&mut self) -> &mut Self { self }\n    pub fn build(&self) -> Result<Context, String> { Ok(Context) }\n}\n";
+    write_file(&tmp, "src/context.rs", library);
+    write_file(
+        &tmp,
+        "src/lib.rs",
+        "pub mod context;\nuse context::Builder;\npub fn go() -> Result<(), String> {\n    let ctx = Builder::new().env(\"A\").build()?;\n    ctx.cwd();\n    let mut raw = Builder::new().env(\"A\").clone();\n    raw.cwd();\n    let name = Builder::new().build().unwrap().name();\n    name.cwd();\n    let other = Builder::new().build().unwrap().unknown();\n    other.cwd();\n    Ok(())\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at = |line: usize| calls_at(&tmp, "src/lib.rs", line);
+    assert_eq!(at(5), ["Context::cwd@src/context.rs"]);
+    assert_eq!(at(7), ["Builder::cwd@src/context.rs"]);
+    // Near misses: a type of a library, and a value of an unknown type.
+    assert!(at(9).is_empty());
+    assert!(at(11).len() != 1);
+
+    // `build` gives something else: the caller is linked anew, though its file did not change.
+    let changed = library.replace("Result<Context, String> { Ok(Context) }", "Builder { Builder }");
+    write_file(&tmp, "src/context.rs", &changed);
+    ripgraph::sync_files(tmp.path(), &["src/context.rs".to_string()]).unwrap();
+    assert_eq!(at(5), ["Builder::cwd@src/context.rs"]);
+}

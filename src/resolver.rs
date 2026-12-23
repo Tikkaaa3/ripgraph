@@ -8963,7 +8963,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 let raw_local_bind = if recv_is_call { None } else { lookup_recv_bind(recv_tail) };
                 let rust_untyped_local = src_file.language == Language::Rust
                     && !recv_raw.contains('.')
-                    && raw_local_bind.as_deref() == Some("@local");
+                    && raw_local_bind.as_deref().is_some_and(|b| b == "@local" || b.starts_with("@chain:"));
                 recv_member_root = raw_local_bind
                     .as_deref()
                     .and_then(|s| s.strip_prefix("@member:"))
@@ -9002,6 +9002,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                     Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
                     Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
+                    Some(s) if s.starts_with("@chain:") => {
+                        recv_types.chain(&s["@chain:".len()..]).map(|t| (t.to_string(), TySource::Hierarchy))
+                    }
                     other => other.map(|s| (s.to_string(), TySource::Hierarchy)),
                 };
 
@@ -13371,6 +13374,19 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
             })
             .map(|t| (t, TySource::Hierarchy))
             .or_else(|| self.by_name(cands))
+    }
+
+    /// The type at the end of `Type::start.next.last`: what `last` returns on what `next` returns.
+    fn chain(&self, chain: &'a str) -> Option<&'a str> {
+        let returned = |owner: &str, name: &str| {
+            let cands = self.fn_return_types_by_name.get(name);
+            self.in_hierarchy(self.fn_return_type_by_owner, self.fn_return_owner_conflicts, cands, owner, name)
+        };
+        let (start, steps) = chain.split_once('.')?;
+        let (class, start) = start.split_once("::")?;
+        // A function whose return type is not known builds its own type.
+        let first = returned(class, start).unwrap_or(class);
+        steps.split('.').try_fold(first, |ty, step| returned(ty, step))
     }
 
     fn ret(&self, owner: Option<&str>, name: &str) -> Option<(&'a str, TySource)> {
