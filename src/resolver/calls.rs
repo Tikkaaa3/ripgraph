@@ -182,10 +182,7 @@ impl<'a> Repo<'a> {
     // class of ANOTHER file that is an ES module. Script files, `.d.ts`, CommonJS, ambient
     // (`declare`) symbols and other languages are never gated.
     fn invisible_to_ts_caller(&self, src: &FileRecord, s: &ResolverSymbol) -> bool {
-        matches!(
-            src.language,
-            Language::TypeScript | Language::Tsx | Language::JavaScript
-        ) && s.file_id != src.id
+        src.language.is_js() && s.file_id != src.id
             && !s.exported
             && !s.is_export_default()
             && !s.is_nested_local()
@@ -205,10 +202,7 @@ impl<'a> Repo<'a> {
     fn hidden_from_global(&self, src: &FileRecord, s: &ResolverSymbol) -> bool {
         self.invisible_to_ts_caller(src, s)
             || (s.file_private && s.file_id != src.id)
-            || (matches!(
-                src.language,
-                Language::TypeScript | Language::Tsx | Language::JavaScript
-            ) && s.file_id != src.id
+            || (src.language.is_js() && s.file_id != src.id
                 && s.is_test_nested())
     }
 

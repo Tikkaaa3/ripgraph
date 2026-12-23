@@ -133,13 +133,25 @@ impl Language {
     /// Whether code in `self` can call code in `other` by name: the same language or one family
     /// (TS/JS, C/C++, Java/Kotlin).
     pub fn can_call(self, other: Language) -> bool {
-        let is_js = |l| matches!(l, Language::TypeScript | Language::Tsx | Language::JavaScript);
-        let is_c = |l| matches!(l, Language::C | Language::Cpp);
-        let is_jvm = |l| matches!(l, Language::Java | Language::Kotlin);
         self == other
-            || (is_js(self) && is_js(other))
-            || (is_c(self) && is_c(other))
-            || (is_jvm(self) && is_jvm(other))
+            || (self.is_js() && other.is_js())
+            || (self.is_c() && other.is_c())
+            || (self.is_jvm() && other.is_jvm())
+    }
+
+    #[inline]
+    pub fn is_js(self) -> bool {
+        matches!(self, Language::TypeScript | Language::Tsx | Language::JavaScript)
+    }
+
+    #[inline]
+    pub fn is_c(self) -> bool {
+        matches!(self, Language::C | Language::Cpp)
+    }
+
+    #[inline]
+    pub fn is_jvm(self) -> bool {
+        matches!(self, Language::Java | Language::Kotlin)
     }
 
     pub fn as_str(&self) -> &'static str {

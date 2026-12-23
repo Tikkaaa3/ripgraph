@@ -131,16 +131,7 @@ pub(super) fn on_receiver<'a>(
             }
             if found.resolved.is_empty() {
                 // Split-file `impl MyType` / reopened class / extension blocks in languages that support them
-                if matches!(
-                    src_file.language,
-                    Language::Rust
-                        | Language::Go
-                        | Language::CSharp
-                        | Language::Cpp
-                        | Language::Ruby
-                        | Language::Kotlin
-                        | Language::Swift
-                ) {
+                if type_spans_files(src_file.language) {
                     if let Some(list) = syms_by_type_method
                         .get(&(owner_short, callee_name.as_str()))
                     {
@@ -278,10 +269,7 @@ pub(super) fn on_receiver<'a>(
     if found.resolved.is_empty()
         && !is_super_recv
         && !found.is_self_recv_call
-        && matches!(
-            src_file.language,
-            Language::TypeScript | Language::Tsx | Language::JavaScript
-        )
+        && src_file.language.is_js()
     {
         let first_seg = recv_raw.trim().split('.').next().unwrap_or("");
         let is_ts_ext = ts_external_bindings
@@ -517,7 +505,7 @@ pub(super) fn on_receiver<'a>(
     // `transpose.edges()` next to `import static p.Graphs.transpose;`, or in
     // `transpose(g).edges()`, the type comes from the variable or from what the call returns.
     let member_import =
-        matches!(src_file.language, Language::Java | Language::Kotlin) && !jvm_class_like(recv_tail);
+        src_file.language.is_jvm() && !jvm_class_like(recv_tail);
     if found.resolved.is_empty() && !is_super_recv && !member_import {
         if let Some(binds) = file_imp_binds {
             if let Some((dst_fid, orig_name)) = binds.get(recv_tail) {
@@ -728,10 +716,7 @@ pub(super) fn on_receiver<'a>(
     if found.resolved.is_empty()
         && !is_super_recv
         && !found.is_self_recv_call
-        && matches!(
-            src_file.language,
-            Language::TypeScript | Language::Tsx | Language::JavaScript
-        )
+        && src_file.language.is_js()
     {
         if let Some(member_target) = member_bindings
             .get(file_id)
@@ -907,7 +892,7 @@ pub(super) fn on_receiver<'a>(
                     };
                     // An inherited method (`LockableFileWriter.builder().setFile(f)`, from
                     // `AbstractOriginSupplier`). One that returns its receiver keeps the class.
-                    if own.is_none() && matches!(src_file.language, Language::Java | Language::Kotlin) {
+                    if own.is_none() && src_file.language.is_jvm() {
                         let class = chain_cls
                             .filter(|c| c.name() == ct_short)
                             .or_else(|| cx.file.only_class_named(ct_short));
@@ -1290,10 +1275,7 @@ pub(super) fn on_receiver<'a>(
                         .copied()
                         .filter(|dst| {
                             !cx.closed_here(dst)
-                                && (!matches!(
-                                    src_file.language,
-                                    Language::Java | Language::CSharp | Language::Cpp
-                                ) || arg_count.map_or(true, |k| dst.matches_arity(k)))
+                                && (!picks_by_arg_count(src_file.language) || arg_count.map_or(true, |k| dst.matches_arity(k)))
                         })
                         .collect();
                     // Java same-arity overloads (`IOUtils.consume(in)` for `consume(InputStream)`
@@ -1319,16 +1301,7 @@ pub(super) fn on_receiver<'a>(
                 }
                 // Allow split-file `impl Type` / Go package / C++ header+source / C# partial / Ruby / Kotlin / Swift extension methods
                 if found.resolved.is_empty()
-                    && matches!(
-                        src_file.language,
-                        Language::Rust
-                            | Language::Go
-                            | Language::CSharp
-                            | Language::Cpp
-                            | Language::Ruby
-                            | Language::Kotlin
-                            | Language::Swift
-                    )
+                    && type_spans_files(src_file.language)
                 {
                     if let Some(list) =
                         syms_by_type_method.get(&(clean_type.as_str(), callee_name.as_str()))
@@ -1796,10 +1769,7 @@ pub(super) fn on_receiver<'a>(
             // (`import { Worker } from 'node:worker_threads'; new Worker(..).on(..)`), even if the
             // repo has its own symbols of that name.
             if found.resolved.is_empty()
-                && matches!(
-                    src_file.language,
-                    Language::TypeScript | Language::Tsx | Language::JavaScript
-                )
+                && src_file.language.is_js()
                 && ts_external_bindings
                     .get(file_id)
                     .is_some_and(|s| s.contains(clean_type.as_str()))

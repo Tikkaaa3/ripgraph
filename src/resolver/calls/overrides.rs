@@ -260,10 +260,7 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     // The overrides and `actual` declarations added above can be private too.
     found.resolved.retain(|(dst, _, _)| !cx.closed_here(dst));
 
-    if matches!(
-        src_file.language,
-        Language::Java | Language::CSharp | Language::Cpp
-    ) {
+    if picks_by_arg_count(src_file.language) {
         if let Some(argc) = arg_count {
             found.resolved.retain(|(dst, _, reason)| {
                 if matches!(*reason, "csharp_ext_method" | "csharp_ext_untyped") {

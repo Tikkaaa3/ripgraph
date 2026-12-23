@@ -1473,7 +1473,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             None => true,
             // Even unchanged headers contribute to a scoped caller's include chain.
             Some(set) => set.contains(&fid) || file_by_id.get(&fid)
-                .is_some_and(|f| matches!(f.language, Language::C | Language::Cpp)),
+                .is_some_and(|f| f.language.is_c()),
         };
         if needed {
             imports_by_file.entry(fid).or_default().push(idx);
@@ -1722,10 +1722,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 f_py_ext.insert(k);
                             }
                         }
-                    } else if matches!(
-                        src_file.language,
-                        Language::TypeScript | Language::Tsx | Language::JavaScript
-                    ) && !is_reexport
+                    } else if src_file.language.is_js() && !is_reexport
                     {
                         let local_sym = alias.map(str::to_string).or_else(|| {
                             imported_name
@@ -1795,10 +1792,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             };
                         }
                         if reexp_dst_fid != dst_file_id
-                            && matches!(
-                                src_file.language,
-                                Language::TypeScript | Language::Tsx | Language::JavaScript
-                            )
+                            && src_file.language.is_js()
                         {
                             f_edges.push(ResolvedEdge {
                                 src_file_id: *file_id,
@@ -1872,10 +1866,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                         (real_fid, Some(real_sid))
                     } else if iname == "default"
-                        && matches!(
-                            src_file.language,
-                            Language::TypeScript | Language::Tsx | Language::JavaScript
-                        )
+                        && src_file.language.is_js()
                     {
                         let def_sym = default_exports
                             .get(&dst_file_id)
@@ -1926,10 +1917,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         raw_module.to_string()
                     };
                     if resolved_dst_fid != dst_file_id
-                        && matches!(
-                            src_file.language,
-                            Language::TypeScript | Language::Tsx | Language::JavaScript
-                        )
+                        && src_file.language.is_js()
                     {
                         f_edges.push(ResolvedEdge {
                             src_file_id: *file_id,
@@ -2388,7 +2376,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     {
         let cpp_fids: Vec<i64> = files
             .iter()
-            .filter(|f| matches!(f.language, Language::C | Language::Cpp))
+            .filter(|f| f.language.is_c())
             .map(|f| f.id)
             .collect();
         if !cpp_fids.is_empty() {
@@ -3036,7 +3024,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .unwrap_or(false)
                 {
                     rty = clean_owner;
-                    if file_by_id.get(file_id).is_some_and(|f| matches!(f.language, Language::Java | Language::Kotlin)) {
+                    if file_by_id.get(file_id).is_some_and(|f| f.language.is_jvm()) {
                         returns_receiver.insert((clean_owner, name));
                     }
                 } else {

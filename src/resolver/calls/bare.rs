@@ -64,10 +64,7 @@ pub(super) fn without_receiver<'a>(
     }
     // 0b: In TS/TSX/JS, skip bare calls to external package imports or local parameters/variables
     // (e.g. `new Promise((resolve) => { resolve(1); })`, `<ExternalDialog />`)
-    if matches!(
-        src_file.language,
-        Language::TypeScript | Language::Tsx | Language::JavaScript
-    ) {
+    if src_file.language.is_js() {
         if ts_external_bindings
             .get(file_id)
             .map(|s| s.contains(callee_name.as_str()))
@@ -178,10 +175,7 @@ pub(super) fn without_receiver<'a>(
                         {
                             continue;
                         }
-                        if matches!(
-                            src_file.language,
-                            Language::TypeScript | Language::Tsx | Language::JavaScript
-                        ) && matches!(dst.kind, SymbolKind::Interface | SymbolKind::TypeAlias)
+                        if src_file.language.is_js() && matches!(dst.kind, SymbolKind::Interface | SymbolKind::TypeAlias)
                         {
                             continue;
                         }
@@ -602,19 +596,13 @@ pub(super) fn without_receiver<'a>(
             // to a same-named symbol in another file.
             let mut self_hit: Option<&ResolverSymbol> = None;
             for dst in list {
-                if matches!(
-                    src_file.language,
-                    Language::Java | Language::CSharp | Language::Cpp
-                ) && !arg_count.map_or(true, |k| dst.matches_arity(k))
+                if picks_by_arg_count(src_file.language) && !arg_count.map_or(true, |k| dst.matches_arity(k))
                 {
                     continue;
                 }
                 if Some(dst.id) == src_sym_id {
                     if src_sym.is_some_and(|s| s.kind != SymbolKind::Method)
-                        || matches!(
-                            src_file.language,
-                            Language::Java | Language::CSharp | Language::Cpp
-                        )
+                        || picks_by_arg_count(src_file.language)
                     {
                         self_hit = Some(*dst);
                     }
@@ -631,10 +619,7 @@ pub(super) fn without_receiver<'a>(
                 {
                     continue;
                 }
-                if matches!(
-                    src_file.language,
-                    Language::TypeScript | Language::Tsx | Language::JavaScript
-                ) && matches!(dst.kind, SymbolKind::Interface | SymbolKind::TypeAlias)
+                if src_file.language.is_js() && matches!(dst.kind, SymbolKind::Interface | SymbolKind::TypeAlias)
                 {
                     continue;
                 }
@@ -780,10 +765,7 @@ pub(super) fn without_receiver<'a>(
                         {
                             continue;
                         }
-                        if matches!(
-                            src_file.language,
-                            Language::TypeScript | Language::Tsx | Language::JavaScript
-                        ) && matches!(
+                        if src_file.language.is_js() && matches!(
                             dst.kind,
                             SymbolKind::Interface | SymbolKind::TypeAlias
                         ) {
@@ -834,10 +816,7 @@ pub(super) fn without_receiver<'a>(
 
     // 1d: Cross-stack Tauri IPC bridge (`invoke("submit_item")` in TS/JS -> `src-tauri/.../lib.rs:submit_item`)
     if found.resolved.is_empty()
-        && matches!(
-            src_file.language,
-            Language::TypeScript | Language::Tsx | Language::JavaScript
-        )
+        && src_file.language.is_js()
     {
         if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
             let tauri_hits: Vec<&ResolverSymbol> = all_hits

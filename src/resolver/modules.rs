@@ -354,7 +354,7 @@ pub(super) fn jvm_class_like(name: &str) -> bool {
 /// Java and Kotlin: whether an import names a member of a class (`a.b.C.sort`, `a.b.C.MAX_SIZE`)
 /// and not a class. It makes that one name visible: neither `C` nor its nested classes.
 pub(super) fn names_jvm_member(language: Language, raw: &str) -> bool {
-    matches!(language, Language::Java | Language::Kotlin)
+    language.is_jvm()
         && raw
             .rsplit_once('.')
             .is_some_and(|(path, last)| last != "*" && !jvm_class_like(last) && path.split('.').any(jvm_class_like))
@@ -856,7 +856,7 @@ pub(super) fn resolve_module_to_file(
                     let Some(df) = file_by_id.get(&id) else {
                         continue;
                     };
-                    if !matches!(df.language, Language::C | Language::Cpp) {
+                    if !df.language.is_c() {
                         continue;
                     }
                     if df.path == inc || df.path.ends_with(&suffix) {

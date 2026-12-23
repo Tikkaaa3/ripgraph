@@ -119,6 +119,26 @@ pub(super) fn common_names(language: Language) -> HashSet<&'static str> {
     COMMON_NAMES.iter().chain(own.iter().copied().flatten()).copied().collect()
 }
 
+/// Whether methods of one name in one class are told apart by the number of arguments.
+pub(super) fn picks_by_arg_count(language: Language) -> bool {
+    matches!(language, Language::CSharp | Language::Cpp | Language::Java)
+}
+
+/// Whether the members of one type can be in several files: `impl` blocks, extensions, partial and
+/// reopened classes, a header with its source file.
+pub(super) fn type_spans_files(language: Language) -> bool {
+    matches!(
+        language,
+        Language::CSharp
+            | Language::Cpp
+            | Language::Go
+            | Language::Kotlin
+            | Language::Ruby
+            | Language::Rust
+            | Language::Swift
+    )
+}
+
 /// Whether two source files can directly invoke each other's symbols via call resolution.
 /// Prevents JS/TS `.mjs` scripts from falsely linking to Rust `.rs` symbols via `unique_global`.
 pub(super) fn languages_compatible(a: Language, b: Language) -> bool {

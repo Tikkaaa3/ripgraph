@@ -135,10 +135,7 @@ pub(super) fn link_new(
     // Tests and closures reuse a class name in sibling scopes (`test('a', () => {
     // class Mock {}; new Mock() })`). The one declared earlier inside the calling
     // scope wins.
-    if matches!(
-        src_file.language,
-        Language::JavaScript | Language::TypeScript | Language::Tsx
-    ) && class_hits.len() > 1
+    if src_file.language.is_js() && class_hits.len() > 1
     {
         if let Some(caller) = src_sym {
             // Whole lines only: minified bundles put every scope on one line.
@@ -296,10 +293,7 @@ pub(super) fn link_new(
                         // callback, or exported to tests that import it) is not a
                         // global of this module.
                         && !(s.file_id != src_file.id
-                            && matches!(
-                                src_file.language,
-                                Language::TypeScript | Language::Tsx | Language::JavaScript
-                            )
+                            && src_file.language.is_js()
                             && (file_by_id.get(&s.file_id).is_some_and(|f| f.is_test)
                                 || s.qualified_name().split("::").any(|seg| {
                                     seg.starts_with("describe:")

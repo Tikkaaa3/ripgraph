@@ -132,10 +132,7 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 code_hits
             };
             let nested_comp = if receiver.is_none()
-                && matches!(
-                    src_file.language,
-                    Language::TypeScript | Language::Tsx | Language::JavaScript
-                )
+                && src_file.language.is_js()
             {
                 nested_name_counts
                     .get(callee_name.as_str())
