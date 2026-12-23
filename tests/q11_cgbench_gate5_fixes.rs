@@ -1445,3 +1445,16 @@ fn kotlin_enum_entry_is_a_value_of_its_enum() {
     assert_eq!(at(5), ["Default::label@src/Kind.kt"]);
     assert_eq!(at(6), ["Mode::label@src/Kind.kt"]);
 }
+
+#[test]
+fn kotlin_actual_lists_the_callers_of_its_expect() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "common/src/Cache.kt", "package p\n\ninternal expect fun platformCache(size: Int): Any\n\nfun create(): Any {\n    return platformCache(3)\n}\n");
+    write_file(&tmp, "jvm/src/CacheJvm.kt", "package p\n\ninternal actual fun platformCache(size: Int): Any = size\n");
+    write_file(&tmp, "js/src/CacheJs.kt", "package p\n\ninternal actual fun platformCache(size: Int): Any = size\n\nfun direct() = platformCache(1)\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let out = impact(&tmp, "jvm/src/CacheJvm.kt:3", ImpactDirection::Both);
+    assert!(out.contains("common/src/Cache.kt"), "{out}");
+    // A call beside another `actual` is that one's.
+    assert!(!out.contains("CacheJs.kt:5"), "{out}");
+}

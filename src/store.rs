@@ -7782,6 +7782,19 @@ impl GraphStore {
             fwd_frontier = next_fwd;
         }
 
+        // The callers of a Kotlin `expect` count for its `actual`.
+        if file_map.get(&target.file_id).is_some_and(|f| f.language == Language::Kotlin) {
+            let inherits = EdgeKind::Inherits.as_code().to_string();
+            let declared = self.edges_by_id_col("src_symbol_id", &[target.id], Some(&inherits))?;
+            let expects: Vec<i64> =
+                declared.iter().filter(|e| e.detail == "kt_actual").filter_map(|e| e.dst_symbol_id).collect();
+            if !expects.is_empty() {
+                let callers = self.edges_by_id_col("dst_symbol_id", &expects, Some(up_kinds))?;
+                push_unique_edges(&mut all_edges, &mut seen_edges, declared);
+                push_unique_edges(&mut all_edges, &mut seen_edges, callers);
+            }
+        }
+
         // Outgoing file `Imports` from `target.file_id` + related signature types (`find_related_types`)
         push_unique_edges(
             &mut all_edges,
@@ -8154,7 +8167,7 @@ impl GraphStore {
             // An extension method is called by its simple name wherever its namespace is in
             // scope, often through a project-wide `global using` that is not indexed: every C#
             // file calling that name counts.
-            Language::CSharp if target.signature.contains("(this ") => {
+            Language::CSharp if interface::is_csharp_extension(&target.signature) => {
                 for fid in callers {
                     if file_map.get(&fid).is_none_or(|f| f.language == Language::CSharp) {
                         out.insert(fid);

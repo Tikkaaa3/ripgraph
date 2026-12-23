@@ -42,6 +42,11 @@ fn kotlin_ext_sig(sig: &str) -> bool {
     false
 }
 
+/// `static R Method(this T x, ..)` in C#.
+pub(crate) fn is_csharp_extension(sig: &str) -> bool {
+    sig.split_once('(').is_some_and(|(_, params)| params.trim_start().starts_with("this "))
+}
+
 /// Whether the language closes a declaration to every other file: `private` in Java, Kotlin,
 /// TypeScript and C# (except in a partial class, see `is_partial_class`), and `private` or
 /// `fileprivate` in Swift. Other languages have no such modifier, or let some other file through

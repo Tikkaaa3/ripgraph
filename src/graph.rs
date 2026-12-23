@@ -3034,7 +3034,7 @@ impl CodeGraph {
             && !target.signature.contains("export default");
         let target_is_nested = target.signature.starts_with("@nested ");
         let target_cs_ext = target.kind == SymbolKind::Method
-            && target.signature.contains("(this ")
+            && crate::store::interface::is_csharp_extension(&target.signature)
             && self.files.get(&target.file_id).is_some_and(|f| f.language == crate::model::Language::CSharp);
         // The owner type: its transitive inheritors (a `self` call there can reach the target),
         // its own members (an enum entry or constant receiver is a value of the owner), and
