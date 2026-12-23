@@ -6017,6 +6017,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let l2_resolve_ns = std::sync::atomic::AtomicU64::new(0);
     let mut l2_write_ns = 0u128;
 
+    let path_rank: crate::graph::IdMap<u32> = {
+        let mut by_path: Vec<(&str, i64)> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
+        by_path.sort_unstable();
+        by_path.iter().zip(0..).map(|(&(_, id), rank)| (id, rank)).collect()
+    };
     let resolve_file_l2 =
         |file_id: &i64, call_blob: &[u8], bind_blob: &[u8], barrel_cache: &mut BarrelCache|
          -> Option<Vec<ResolvedEdge>> {
@@ -6036,6 +6041,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // hold ~100 bytes per call for every file in flight.
             let mut edges: Vec<ResolvedEdge> = Vec::new();
             let file_imports = imported_files.get(file_id);
+            // The same in path order, for the lookups that go through them: a set of file ids has
+            // another order in every fresh index, and so would the matches.
+            let ordered_imports: std::cell::OnceCell<Vec<i64>> = std::cell::OnceCell::new();
+            let imports_by_path = || -> Option<&Vec<i64>> {
+                let set = file_imports?;
+                Some(ordered_imports.get_or_init(|| {
+                    let mut ids: Vec<i64> = set.iter().copied().collect();
+                    ids.sort_unstable_by_key(|id| path_rank.get(id).copied());
+                    ids
+                }))
+            };
             let recv_types = RecvTypes {
                 field_type_by_owner: &field_type_by_owner,
                 field_owner_conflicts: &field_owner_conflicts,
@@ -6523,7 +6539,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // class (bound in 1b), and another imported file's same-named class is either
             // imported under an alias or not imported at all.
             if class_hits.is_empty() && src_file.language != Language::Php && !library_class {
-                if let Some(imps) = file_imports {
+                if let Some(imps) = imports_by_path() {
                     for dst_fid in imps {
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
                         {
@@ -6969,7 +6985,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             // 3. Imported file type definition (handles `use crate::foo::*;`). Not PHP, whose
             // `use` names one type (bound in 1); see the `@new` rule.
             if type_hits.is_empty() && src_file.language != Language::Php {
-                if let Some(imps) = file_imports {
+                if let Some(imps) = imports_by_path() {
                     let mut hits: Vec<&ResolverSymbol> = Vec::new();
                     for dst_fid in imps {
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str())) {
@@ -7213,7 +7229,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
                 if prop_hits.is_empty() && !prop_known_external && !is_plain_attr {
-                    if let Some(imps) = file_imports {
+                    if let Some(imps) = imports_by_path() {
                         let mut imp_props: Vec<&ResolverSymbol> = Vec::new();
                         for dst_fid in imps {
                             let lang_ok = file_by_id
@@ -9785,7 +9801,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 && !has_known_external_type
                 && !is_generic_ctor_or_stdlib
             {
-                if let Some(imps) = file_imports {
+                if let Some(imps) = imports_by_path() {
                     let mut imp_hits: Vec<&ResolverSymbol> = Vec::new();
                     for dst_fid in imps {
                         let dst_ok = file_by_id
@@ -10188,7 +10204,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if same.len() == 1 {
                             resolved.push((same[0], 0.88, "same_file"));
                         }
-                    } else if let Some(imps) = file_imports {
+                    } else if let Some(imps) = imports_by_path() {
                         let mut hits: Vec<&ResolverSymbol> = Vec::new();
                         for dst_fid in imps {
                             hits.extend(closures_in(*dst_fid));
@@ -10300,7 +10316,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     } else if !ignored_calls.contains(key)
                         && !ignored_calls.contains(key.to_ascii_lowercase().as_str())
                     {
-                        if let Some(imps) = file_imports {
+                        if let Some(imps) = imports_by_path() {
                             // Escaping closures of imported files first (`{ formatTime: f } = useTimestamp()`
                             // must reach `useTimestamp::formatTime`, not an exported `formatTime` of another
                             // imported file), then exported symbols by key (`{ fetchUser } = api`).
@@ -10708,7 +10724,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 && !ignored_calls.contains(callee_name.as_str())
                 && !ignored_calls.contains(callee_name.to_ascii_lowercase().as_str())
             {
-                if let Some(imps) = file_imports {
+                if let Some(imps) = imports_by_path() {
                     let mut imp_hits: Vec<&ResolverSymbol> = Vec::new();
                     for dst_fid in imps {
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
