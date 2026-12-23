@@ -9065,7 +9065,11 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 node.child_by_field_id(ctx.ids.f_type),
             ) {
                 let fname = ctx.text(n).trim();
-                let fty = clean_type_name(ctx.text(t));
+                let raw = ctx.text(t);
+                let fty = match without_ref_lifetimes(raw) {
+                    Some(plain) => clean_type_name(&plain),
+                    None => clean_type_name(raw),
+                };
                 if is_ident(fname) && !fty.is_empty() {
                     ctx.field_types.push((owner, fname.to_string(), fty));
                 }
@@ -14297,6 +14301,17 @@ fn clean_receiver(raw: &str) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or("")
         .to_string()
+}
+
+/// `&'a mut Searcher` without its lifetimes: `&mut Searcher`. `None` when there is none.
+fn without_ref_lifetimes(ty: &str) -> Option<String> {
+    let mut rest = ty;
+    let mut out = String::new();
+    while let Some(i) = rest.find("&'") {
+        out.push_str(&rest[..i + 1]);
+        rest = rest[i + 2..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
+    }
+    (!out.is_empty()).then(|| out + rest)
 }
 
 fn clean_type_name(raw: &str) -> String {

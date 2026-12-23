@@ -226,3 +226,25 @@ fn kotlin_property_named_like_a_call_result_stays_a_property() {
     let b: Vec<String> = calls_at(&tmp, "Pipe.kt", 17).into_iter().filter(|c| c.contains("rewind")).collect();
     assert_eq!(b, ["Tape::rewind@src/Pipe.kt"]);
 }
+
+#[test]
+fn rust_field_behind_a_reference_with_a_lifetime() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n");
+    write_file(&tmp, "src/lib.rs", "pub mod seeker;\npub mod view;\n");
+    write_file(
+        &tmp,
+        "src/seeker.rs",
+        "pub struct Ending {}\nimpl Ending {\n    pub fn as_code(&self) -> u8 {\n        0\n    }\n}\npub struct Seeker {}\nimpl Seeker {\n    pub fn ending_of(&self) -> Ending {\n        Ending {}\n    }\n    pub fn advance_by(&mut self) {}\n}\npub struct Failure {\n    pub seeker: Ending,\n    pub cursor: Ending,\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/view.rs",
+        "use crate::seeker::{Failure, Seeker};\n\npub struct View<'a> {\n    seeker: &'a Seeker,\n    cursor: &'a mut Seeker,\n}\nimpl<'a> View<'a> {\n    fn show(&mut self, _f: Failure) {\n        self.seeker.ending_of();\n        self.cursor.advance_by();\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at9 = calls_at(&tmp, "src/view.rs", 9);
+    assert_eq!(at9, ["Seeker::ending_of@src/seeker.rs"]);
+    let at10 = calls_at(&tmp, "src/view.rs", 10);
+    assert_eq!(at10, ["Seeker::advance_by@src/seeker.rs"]);
+}
