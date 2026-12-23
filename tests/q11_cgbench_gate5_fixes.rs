@@ -133,3 +133,56 @@ fn ruby_alias_belongs_to_its_own_class() {
     assert_eq!(calls_at(&tmp, "lib/range.rb", 6), ["Range2::column@lib/range.rb"]);
     assert_eq!(calls_at(&tmp, "lib/range.rb", 16), ["Offense::last_column@lib/range.rb"]);
 }
+
+#[test]
+fn kotlin_class_imported_from_another_library_shadows_the_repo_class() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "okio/src/commonMain/kotlin/okio/CommonPlatform.kt",
+        "package okio\n\nexpect open class IOException(message: String?) : Exception\n",
+    );
+    write_file(
+        &tmp,
+        "okio/src/jvmMain/kotlin/okio/internal/Resources.kt",
+        "package okio.internal\n\nimport java.io.IOException\n\nfun fail() {\n  throw IOException(\"read-only\")\n}\n",
+    );
+    write_file(
+        &tmp,
+        "okio/src/commonMain/kotlin/okio/Use.kt",
+        "package okio\n\nfun failCommon() {\n  throw IOException(\"x\")\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let jvm = calls_at(&tmp, "Resources.kt", 6);
+    assert!(!jvm.iter().any(|c| c.starts_with("IOException")), "{jvm:?}");
+    let common = calls_at(&tmp, "Use.kt", 4);
+    assert!(common.iter().any(|c| c.starts_with("IOException")), "{common:?}");
+}
+
+#[test]
+fn kotlin_import_under_another_name_does_not_hide_the_repo_class() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/Errors.kt", "package app\n\nopen class IOException(message: String?) : Exception()\n");
+    write_file(
+        &tmp,
+        "src/Use.kt",
+        "package app\n\nimport java.io.IOException as JavaIOException\n\nfun fail() {\n  throw IOException(\"x\")\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at = calls_at(&tmp, "Use.kt", 6);
+    assert!(at.iter().any(|c| c.starts_with("IOException")), "{at:?}");
+}
+
+#[test]
+fn kotlin_import_of_a_java_class_of_the_repo_still_links() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/main/java/com/j/Helper.java", "package com.j;\npublic class Helper {\n  public Helper(int a) {}\n}\n");
+    write_file(
+        &tmp,
+        "src/main/kotlin/app/Use.kt",
+        "package app\n\nimport com.j.Helper\n\nfun make() {\n  Helper(1)\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at = calls_at(&tmp, "Use.kt", 6);
+    assert!(at.iter().any(|c| c.starts_with("Helper")), "{at:?}");
+}

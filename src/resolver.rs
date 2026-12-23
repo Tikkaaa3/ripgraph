@@ -5065,7 +5065,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Kotlin: the packages a file imports with `pkg.*`, and the names it imports one by one.
     let mut kotlin_star_pkgs: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut kotlin_named_imports: HashMap<(i64, usize), Vec<Box<str>>> = HashMap::new();
-    for (fid, module, name, _, _) in raw_imports.iter() {
+    let mut kotlin_external_classes: HashSet<(i64, &str)> = HashSet::new();
+    for (fid, module, name, alias, _) in raw_imports.iter() {
         // `import a.b.*` is module `a.b`; `import a.b.f` is module `a.b.f`, name `f`.
         let Some(name) = name else { continue };
         let pkg_path: &str = match module.strip_suffix(&*name).and_then(|m| m.strip_suffix('.')) {
@@ -5082,6 +5083,22 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
         let Some(&pkg) = package_ids.get(pkg_path) else {
+            // `import java.io.IOException`: a class of another library, which shadows the repo's
+            // same-named classes in this file (okio's `expect class IOException`). Kept only for
+            // names a repo class carries. `import java.io.IOException as JIOException` takes only
+            // the new name.
+            let local = alias.as_deref().unwrap_or(name);
+            if name != "*"
+                && local.starts_with(|c: char| c.is_ascii_uppercase())
+                && file_by_id.get(&fid).is_some_and(|f| f.language == Language::Kotlin)
+            {
+                // The name borrowed from the symbol: the raw imports are freed below.
+                if let Some(s) = syms_by_name.get(local).and_then(|v| {
+                    v.iter().find(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct))
+                }) {
+                    kotlin_external_classes.insert((fid, s.name()));
+                }
+            }
             continue;
         };
         if !file_by_id.get(&fid).is_some_and(|f| f.language == Language::Kotlin) {
@@ -6438,10 +6455,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            // Kotlin `import java.io.IOException`: the call constructs that class, not a repo one.
+            let kt_external_class = src_file.language == Language::Kotlin
+                && kotlin_external_classes.contains(&(*file_id, callee_name.as_str()));
             // 2. Imported files (and Java same-package siblings). Not PHP: a `use` names one
             // class (bound in 1b), and another imported file's same-named class is either
             // imported under an alias or not imported at all.
-            if class_hits.is_empty() && src_file.language != Language::Php {
+            if class_hits.is_empty() && src_file.language != Language::Php && !kt_external_class {
                 if let Some(imps) = file_imports {
                     for dst_fid in imps {
                         if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
@@ -6487,7 +6507,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
             // 3. Unique repo-wide compatible type
-            if class_hits.is_empty() {
+            if class_hits.is_empty() && !kt_external_class {
                 if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
                     let compat: Vec<&ResolverSymbol> = all_hits
                         .iter()
