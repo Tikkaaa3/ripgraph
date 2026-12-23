@@ -9217,7 +9217,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             )
             | (
                 Language::Kotlin,
-                "property_declaration" | "class_parameter"
+                "property_declaration" | "class_parameter" | "enum_entry"
             )
             | (Language::Swift, "property_declaration")
             | (Language::Python, "assignment")
@@ -9594,6 +9594,14 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 if !fty.is_empty() && is_ident(fname) {
                     ctx.field_types.push((owner, fname.to_string(), fty));
                 }
+            }
+        }
+        // An enum entry (`Base.newTimeout()`) is a value of its enum.
+        (Language::Kotlin, "enum_entry") => {
+            let mut cur = node.walk();
+            let name = node.named_children(&mut cur).find(|ch| ctx.kind_of(*ch) == "identifier");
+            if let Some(name) = name.map(|n| ctx.text(n).trim()).filter(|n| is_ident(n)) {
+                ctx.field_types.push((owner, name.to_string(), "@entry".to_string()));
             }
         }
         // Kotlin class properties & primary constructor `val`/`var` properties

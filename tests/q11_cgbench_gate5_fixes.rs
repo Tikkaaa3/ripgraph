@@ -1427,3 +1427,21 @@ fn csharp_call_after_a_question_mark_is_a_call() {
     // A field is not called.
     assert!(at(8).is_empty());
 }
+
+#[test]
+fn kotlin_enum_entry_is_a_value_of_its_enum() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/Kind.kt",
+        "package p\n\nenum class Kind {\n    Base,\n    Other;\n\n    fun label() = 1\n    fun twice() = Base.label()\n}\n\nobject Default {\n    fun label() = 2\n}\n\nenum class Mode {\n    Default;\n    fun label() = 3\n}\n",
+    );
+    write_file(&tmp, "src/Use.kt", "package p\n\nfun go() {\n    Kind.Base.label()\n    Default.label()\n    Mode.Default.label()\n}\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "src/Kind.kt", 8), ["Kind::label@src/Kind.kt"]);
+    let at = |line: usize| calls_at(&tmp, "src/Use.kt", line);
+    assert_eq!(at(4), ["Kind::label@src/Kind.kt"]);
+    // `Default` alone is the object, not the entry of `Mode`.
+    assert_eq!(at(5), ["Default::label@src/Kind.kt"]);
+    assert_eq!(at(6), ["Mode::label@src/Kind.kt"]);
+}

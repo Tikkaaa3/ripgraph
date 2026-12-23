@@ -391,7 +391,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             )
             | (
                 Language::Kotlin,
-                "property_declaration" | "class_parameter"
+                "property_declaration" | "class_parameter" | "enum_entry"
             )
             | (Language::Swift, "property_declaration")
             | (Language::Python, "assignment")

@@ -3952,6 +3952,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             continue;
         }
         let key = (owner.as_str(), fname.as_str());
+        // An enum entry is known only through its enum: elsewhere `Default.run()` is more likely
+        // an object of that name.
+        if fty == "@entry" {
+            field_type_by_owner.entry(key).or_insert(owner.as_str());
+            continue;
+        }
         let should_insert = match field_type_by_owner.get(&key) {
             Some(prev) => {
                 if *prev != fty.as_str() {
