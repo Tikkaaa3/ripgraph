@@ -181,18 +181,37 @@ fn unboxed(t: &str) -> Option<&'static str> {
 const JDK_SUPERTYPES: &[(&str, &[&str])] = &[
     ("ArrayDeque", &["Deque"]),
     ("ArrayList", &["List"]),
+    ("AtomicInteger", &["Number"]),
+    ("AtomicLong", &["Number"]),
+    ("BigDecimal", &["Number"]),
+    ("BigInteger", &["Number"]),
     ("BufferedInputStream", &["FilterInputStream"]),
     ("BufferedOutputStream", &["FilterOutputStream"]),
     ("BufferedReader", &["Reader"]),
     ("BufferedWriter", &["Writer"]),
     ("ByteArrayInputStream", &["InputStream"]),
     ("ByteArrayOutputStream", &["OutputStream"]),
+    ("ByteBuffer", &[]),
+    ("Calendar", &[]),
     ("CharArrayReader", &["Reader"]),
     ("CharArrayWriter", &["Writer"]),
+    ("CharBuffer", &["CharSequence"]),
+    ("CharSequence", &[]),
+    ("Charset", &[]),
+    ("Class", &[]),
     ("Collection", &["Iterable"]),
+    ("ConcurrentHashMap", &["ConcurrentMap"]),
+    ("ConcurrentMap", &["Map"]),
     ("DataInputStream", &["FilterInputStream"]),
     ("DataOutputStream", &["FilterOutputStream"]),
+    ("Date", &[]),
     ("Deque", &["Queue"]),
+    ("Duration", &[]),
+    ("EnumMap", &["Map"]),
+    ("EnumSet", &["Set"]),
+    ("Error", &["Throwable"]),
+    ("Exception", &["Throwable"]),
+    ("File", &[]),
     ("FileInputStream", &["InputStream"]),
     ("FileOutputStream", &["OutputStream"]),
     ("FileReader", &["InputStreamReader"]),
@@ -201,12 +220,16 @@ const JDK_SUPERTYPES: &[(&str, &[&str])] = &[
     ("FilterOutputStream", &["OutputStream"]),
     ("FilterReader", &["Reader"]),
     ("FilterWriter", &["Writer"]),
+    ("Future", &[]),
     ("GZIPInputStream", &["FilterInputStream"]),
     ("GZIPOutputStream", &["FilterOutputStream"]),
+    ("GregorianCalendar", &["Calendar"]),
     ("HashMap", &["Map"]),
     ("HashSet", &["Set"]),
+    ("IOException", &["Exception"]),
     ("InputStream", &[]),
     ("InputStreamReader", &["Reader"]),
+    ("Instant", &[]),
     ("Iterable", &[]),
     ("Iterator", &[]),
     ("LinkedHashMap", &["HashMap"]),
@@ -214,26 +237,52 @@ const JDK_SUPERTYPES: &[(&str, &[&str])] = &[
     ("LinkedList", &["List", "Deque"]),
     ("List", &["Collection"]),
     ("ListIterator", &["Iterator"]),
+    ("Locale", &[]),
     ("Map", &[]),
+    ("NavigableMap", &["SortedMap"]),
+    ("NavigableSet", &["SortedSet"]),
+    ("Number", &[]),
     ("ObjectInputStream", &["InputStream"]),
     ("ObjectOutputStream", &["OutputStream"]),
+    ("Optional", &[]),
     ("OutputStream", &[]),
     ("OutputStreamWriter", &["Writer"]),
+    ("Path", &["Iterable"]),
+    ("Pattern", &[]),
     ("PrintStream", &["FilterOutputStream"]),
     ("PrintWriter", &["Writer"]),
+    ("PriorityQueue", &["Queue"]),
     ("PushbackInputStream", &["FilterInputStream"]),
     ("PushbackReader", &["FilterReader"]),
     ("Queue", &["Collection"]),
+    ("Random", &[]),
     ("Reader", &[]),
+    ("RuntimeException", &["Exception"]),
     ("Set", &["Collection"]),
     ("SortedMap", &["Map"]),
     ("SortedSet", &["Set"]),
+    ("Stream", &[]),
+    ("StringBuffer", &["CharSequence"]),
+    ("StringBuilder", &["CharSequence"]),
     ("StringReader", &["Reader"]),
     ("StringWriter", &["Writer"]),
-    ("TreeMap", &["SortedMap"]),
-    ("TreeSet", &["SortedSet"]),
+    ("Thread", &[]),
+    ("Throwable", &[]),
+    ("TimeUnit", &[]),
+    ("TimeZone", &[]),
+    ("TreeMap", &["NavigableMap"]),
+    ("TreeSet", &["NavigableSet"]),
+    ("URI", &[]),
+    ("URL", &[]),
+    ("UUID", &[]),
+    ("Vector", &["List"]),
     ("Writer", &[]),
 ];
+
+/// JDK interfaces that extend no type of [`JDK_SUPERTYPES`]. Which listed classes implement them
+/// is not recorded, so they end a chain but never rule one out.
+const JDK_INTERFACES: &[&str] =
+    &["AutoCloseable", "Callable", "Cloneable", "Closeable", "Comparable", "Comparator", "Flushable", "Object", "Runnable", "Serializable"];
 
 fn jdk_supertypes(t: &str) -> Option<&'static [&'static str]> {
     JDK_SUPERTYPES.binary_search_by(|e| e.0.cmp(t)).ok().map(|i| JDK_SUPERTYPES[i].1)
@@ -256,7 +305,8 @@ impl JavaTypes<'_> {
             next += 1;
             let repo = (self.supertypes)(cur);
             let jdk = jdk_supertypes(cur);
-            complete &= repo.is_some() || jdk.is_some() || (self.is_repo_class)(cur);
+            complete &=
+                repo.is_some() || jdk.is_some() || JDK_INTERFACES.contains(&cur) || (self.is_repo_class)(cur);
             for &s in repo.into_iter().flatten().chain(jdk.into_iter().flatten()) {
                 if s == sup {
                     return Some(true);
@@ -410,7 +460,7 @@ mod tests {
 
     fn pick(sigs: &[&str], hints: &str) -> Option<usize> {
         let supertypes: HashMap<&str, Vec<&str>> =
-            HashMap::from([("SmallWidget", vec!["Widget"]), ("LibThing", vec!["LibBase"])]);
+            HashMap::from([("SmallWidget", vec!["Widget"]), ("Reader", vec!["Closeable"])]);
         let types = JavaTypes { supertypes: &|c| supertypes.get(c), is_repo_class: &|c| REPO.contains(&c) };
         let params: Vec<JavaParams> = sigs.iter().map(|s| param_types(s).unwrap()).collect();
         let cands: Vec<Option<&JavaParams>> = params.iter().map(Some).collect();
@@ -467,6 +517,9 @@ mod tests {
         assert_eq!(pick(&sorted, "String[]"), Some(0));
         assert_eq!(pick(&["f(Collection c)", "f(Iterable i)", "f(Iterator i)"], "ArrayList"), Some(0));
         assert_eq!(pick(&["f(InputStream a, Writer b)", "f(Reader a, Writer b)"], "StringReader,?"), Some(1));
+        // A repo class that shares a JDK name (`Reader`) adds its own supertypes.
+        assert_eq!(pick(&["f(InputStream a)", "f(Reader a)", "f(Stream<?> a)"], "StringReader"), Some(1));
+        assert_eq!(pick(&["f(Closeable a)", "f(Object a)"], "Path"), None);
         // Neither is more specific than the other.
         assert_eq!(pick(&["f(Widget a, Object b)", "f(Object a, Widget b)"], "Widget,Widget"), None);
     }

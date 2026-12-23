@@ -646,17 +646,21 @@ fn java_same_package_overloads_do_not_fan_out_while_unique_method_resolves() {
         close_edges, 1,
         "unique same-package Java method closeQuietly must still resolve"
     );
-    let copy_edges: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM edges e JOIN symbols ds ON ds.id = e.dst_symbol_id
+    // The literals prove `copy(int, int)`: that one overload, never all four.
+    let copy_lines: Vec<i64> = conn
+        .prepare(
+            "SELECT ds.start_line FROM edges e JOIN symbols ds ON ds.id = e.dst_symbol_id
              WHERE e.kind = 0 AND ds.name = 'copy'",
-            [],
-            |r| r.get(0),
         )
-        .unwrap();
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
     assert_eq!(
-        copy_edges, 0,
-        "overloaded same-package Java method copy must not fan out to all 4 overloads"
+        copy_lines,
+        vec![5],
+        "overloaded same-package Java method copy must link only the overload its arguments prove"
     );
 }
 

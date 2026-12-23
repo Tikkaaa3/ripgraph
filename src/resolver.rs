@@ -7757,6 +7757,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // Java same-arity overloads of the receiver's class (at most three), linked as ambiguous
         // when no other tier resolves the call.
         let mut java_overloads: Vec<&ResolverSymbol> = Vec::new();
+        let mut java_own_overloads = false;
+        // The Java overload the argument types prove, when the call shows them.
+        let java_pick = |cands: &[&ResolverSymbol]| -> Option<usize> {
+            let hints = call_labels.as_deref()?.strip_prefix("@jargs:")?;
+            let hints: Vec<&str> = hints.split(',').collect();
+            let types = crate::java_overload::JavaTypes {
+                supertypes: &|c| supertypes_by_class.get(c),
+                is_repo_class: &|c| known_class_names.contains(c),
+            };
+            let params: Vec<_> = cands.iter().map(|m| java_overload_params.get(&m.id)).collect();
+            types.pick(&params, &hints)
+        };
         // Receiver is `@member:<T>` (`const env = server.environments.ssr`, `server: T`): a property
         // value of a `T`. Typed and field-inference tiers still apply (`const c = runner.hmrClient` ->
         // `HMRClient`); the untyped guess from imported files is dropped when it would pick a method of
@@ -8913,26 +8925,37 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                     }
 
+                    // Java: a top-level class of the caller's package needs no import. The same
+                    // directory first, then the package in another source root
+                    // (`guava-tests/test/p` for `guava/src/p`). A nested class of another file is
+                    // not in scope by its simple name.
                     if lex_cls.is_none() && src_file.language == Language::Java {
+                        let path_of = |s: &ResolverSymbol| {
+                            file_by_id
+                                .get(&s.file_id)
+                                .filter(|f| f.language == Language::Java)
+                                .map_or("", |f| f.path.as_str())
+                        };
+                        let top: Vec<&ResolverSymbol> = syms_by_name
+                            .get(clean_type.as_str())
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|s| {
+                                is_class_like(s) && s.qualified_name() == s.name() && !path_of(s).is_empty()
+                            })
+                            .collect();
                         let sd = parent_dir(&src_file.path);
-                        if let Some(all_hits) = syms_by_name.get(clean_type.as_str()) {
-                            let pkg_cls: Vec<&ResolverSymbol> = all_hits
-                                .iter()
-                                .copied()
-                                .filter(|s| {
-                                    // A nested class of another file is not in scope by its
-                                    // simple name.
-                                    is_class_like(s)
-                                        && s.qualified_name() == s.name()
-                                        && file_by_id.get(&s.file_id).is_some_and(|f| {
-                                            f.language == Language::Java
-                                                && parent_dir(&f.path) == sd
-                                        })
-                                })
-                                .collect();
-                            if pkg_cls.len() == 1 {
-                                lex_cls = Some(pkg_cls[0]);
-                            }
+                        let mut pkg_cls: Vec<&ResolverSymbol> =
+                            top.iter().copied().filter(|s| parent_dir(path_of(s)) == sd).collect();
+                        if pkg_cls.is_empty() {
+                            let sp = java_package_dir(&src_file.path);
+                            pkg_cls = top.into_iter().filter(|s| java_package_dir(path_of(s)) == sp).collect();
+                            let paths: Vec<&str> = pkg_cls.iter().map(|s| path_of(s)).collect();
+                            prefer_caller_tree(&mut pkg_cls, &src_file.path, &paths);
+                        }
+                        if let [cls] = pkg_cls.as_slice() {
+                            lex_cls = Some(*cls);
                         }
                     }
 
@@ -8956,13 +8979,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 })
                                 .collect();
                             // Java same-arity overloads (`IOUtils.consume(in)` for `consume(InputStream)`
-                            // and `consume(Reader)`): up to three are all linked and marked ambiguous, so
-                            // coverage reads partial; more (`IOUtils.copy(a, b)`, 4 of arity 2) never fan out.
-                            // Inherited and interface-implementation tiers below go first.
+                            // and `consume(Reader)`): the one the arguments prove. Otherwise up to
+                            // three are all linked and marked ambiguous, so coverage reads partial;
+                            // more never fan out. The class's own overloads come before a
+                            // superclass's; an interface's implementations go first.
                             if src_file.language == Language::Java && matched.len() > 1 {
                                 has_known_external_type = true;
-                                if matched.len() <= 3 {
-                                    java_overloads = matched;
+                                if let Some(i) = java_pick(&matched) {
+                                    resolved.push((matched[i], 0.94, "typed_recv_scoped"));
+                                } else {
+                                    java_own_overloads = true;
+                                    if matched.len() <= 3 {
+                                        java_overloads = matched;
+                                    }
                                 }
                             } else {
                                 for dst in matched {
@@ -9035,7 +9064,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             }
                         }
                         // Walk ONLY this exact class's resolved base `sym_id`s (never another file's `Model`!)
-                        if resolved.is_empty() {
+                        if resolved.is_empty() && !java_own_overloads {
                             for dst in resolve_method_in_base_ids(cls.id, callee_name) {
                                 resolved.push((dst, 0.92, "typed_recv_inherited"));
                             }
@@ -9043,7 +9072,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         // For TypeScript/JS interfaces (`private readonly routesResolver: Resolver`),
                         // interfaces don't have concrete `method_definition` bodies: dispatch to
                         // implementing classes (`RoutesResolver implements Resolver`) via `resolved_subs_by_sym_id`!
-                        if resolved.is_empty() && cls.kind == SymbolKind::Interface {
+                        // Not for a Java static method (`IOIterator.adapt(it)`): no implementation
+                        // inherits it.
+                        let java_static = !java_overloads.is_empty() && java_overloads.iter().all(|m| m.is_static());
+                        if resolved.is_empty() && cls.kind == SymbolKind::Interface && !java_static {
                             let mut visited_ids: HashSet<i64> = HashSet::new();
                             let mut id_q: std::collections::VecDeque<(i64, usize)> =
                                 std::collections::VecDeque::new();
@@ -9426,20 +9458,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
             if resolved.is_empty() && !java_overloads.is_empty() {
-                // The overload the argument types fit, when the call shows them.
-                if let Some(hints) = call_labels.as_deref().and_then(|l| l.strip_prefix("@jargs:")) {
-                    let hints: Vec<&str> = hints.split(',').collect();
-                    let types = crate::java_overload::JavaTypes {
-                        supertypes: &|c| supertypes_by_class.get(c),
-                        is_repo_class: &|c| known_class_names.contains(c),
-                    };
-                    let params: Vec<_> =
-                        java_overloads.iter().map(|m| java_overload_params.get(&m.id)).collect();
-                    if let Some(i) = types.pick(&params, &hints) {
-                        resolved.push((java_overloads[i], 0.94, "typed_recv_scoped"));
-                        java_overloads.clear();
-                    }
-                }
                 for dst in java_overloads.drain(..) {
                     resolved.push((dst, 0.80, "overload_ambiguous"));
                 }

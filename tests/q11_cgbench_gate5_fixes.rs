@@ -368,3 +368,81 @@ fn java_static_method_is_hidden_not_overridden() {
     assert_eq!(calls_at(&tmp, "Use.java", 4), ["Bag::pack@src/main/java/p/Bag.java"]);
     assert_eq!(calls_at(&tmp, "Use.java", 5).len(), 2, "an instance method may run the override");
 }
+
+#[test]
+fn java_static_overloads_in_another_source_root() {
+    let tmp = TempDir::new().unwrap();
+    // The class and its superclass, copied into an `android/` tree as guava does.
+    for d in ["guava/src", "android/guava/src"] {
+        write_file(
+            &tmp,
+            &format!("{d}/p/Base.java"),
+            "package p;\npublic abstract class Base<E> {\n    public static <E> Base<E> copyOf(Iterable<? extends E> elements) {\n        return null;\n    }\n    public static <E> Base<E> copyOf(E[] elements) {\n        return null;\n    }\n}\n",
+        );
+        write_file(
+            &tmp,
+            &format!("{d}/p/Sorted.java"),
+            "package p;\nimport java.util.Iterator;\npublic abstract class Sorted<E> extends Base<E> {\n    public static <E extends Comparable<? super E>> Sorted<E> copyOf(E[] elements) {\n        return null;\n    }\n    public static <E> Sorted<E> copyOf(Iterable<? extends E> elements) {\n        return null;\n    }\n    public static <E> Sorted<E> copyOf(Iterator<? extends E> elements) {\n        return null;\n    }\n    public static <Z> Sorted<Z> copyOf(Z[] elements) {\n        return null;\n    }\n}\n",
+        );
+    }
+    write_file(
+        &tmp,
+        "guava-tests/test/p/SortedTest.java",
+        "package p;\npublic class SortedTest {\n    Sorted<String> create(String[] elements) {\n        return Sorted.copyOf(elements);\n    }\n    void array() {\n        String[] array = {\"a\"};\n        Sorted.copyOf(array);\n        String items[] = {\"a\"};\n        Sorted.copyOf(items);\n    }\n    void base(String[] elements) {\n        Base.copyOf(elements);\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    // A shown `String[]` picks `copyOf(Comparable[])` of the main tree's class, ahead of the
+    // superclass's overloads.
+    for line in [4, 8, 10] {
+        let at = calls_at(&tmp, "SortedTest.java", line);
+        assert_eq!(at, vec!["Sorted::copyOf@guava/src/p/Sorted.java".to_string()], "{line}");
+    }
+    // A static method is hidden by a subclass's, never overridden: no fan-out to `Sorted`.
+    let at13 = calls_at(&tmp, "SortedTest.java", 13);
+    assert_eq!(at13, vec!["Base::copyOf@guava/src/p/Base.java".to_string()], "{at13:?}");
+    // The superclass of each copy is the copy in its own tree.
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let path_of = |id: Option<i64>| {
+        id.and_then(|id| symbols.iter().find(|s| s.id == id)).map(|s| s.file_path.clone()).unwrap_or_default()
+    };
+    let inherits: Vec<(String, String)> = store
+        .all_edges()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Inherits)
+        .map(|e| (path_of(e.src_symbol_id), path_of(e.dst_symbol_id)))
+        .collect();
+    assert_eq!(inherits.len(), 2, "{inherits:?}");
+    for (src, dst) in &inherits {
+        assert_eq!(src.starts_with("android/"), dst.starts_with("android/"), "{inherits:?}");
+    }
+}
+
+#[test]
+fn java_overloads_of_the_class_come_before_the_superclass() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/p/Cell.java",
+        "package p;\npublic abstract class Cell {\n    public void store(Object v) {}\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/IntCell.java",
+        "package p;\npublic class IntCell extends Cell {\n    public void store(int v) {}\n    public void store(Number v) {}\n    public static int join(int a) { return a; }\n    public static long join(long a) { return a; }\n    public static String join(String a) { return a; }\n    public static byte[] join(byte[] a) { return a; }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/test/java/p/CellTest.java",
+        "package p;\npublic class CellTest {\n    void run(IntCell c, byte[] raw) {\n        c.store(1);\n        IntCell.join(raw);\n        IntCell.join(unknown());\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "CellTest.java", 4), ["IntCell::store@src/main/java/p/IntCell.java"]);
+    let by_int = impact(&tmp, "src/main/java/p/IntCell.java:L3", ImpactDirection::Callers);
+    assert!(by_int.contains("CellTest.java"), "{by_int}");
+    // One of four, by the array type; none of them when the argument shows nothing.
+    let by_bytes = impact(&tmp, "src/main/java/p/IntCell.java:L8", ImpactDirection::Callers);
+    assert!(by_bytes.contains("CellTest.java"), "{by_bytes}");
+    assert!(calls_at(&tmp, "CellTest.java", 6).iter().all(|c| !c.starts_with("IntCell::join")));
+}

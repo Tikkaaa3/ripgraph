@@ -458,8 +458,8 @@ public class Harness {
     assert_eq!(at(5), ["IOUtils::consume@4"]);
     // An argument whose type is not shown: both, marked ambiguous.
     assert_eq!(at(7), ["IOUtils::consume@4", "IOUtils::consume@5"]);
-    // Four never fan out.
-    assert!(at(6).is_empty(), "{:?}", at(6));
+    // Four never fan out; an `InputStream` fits only `copy(Object, Object)`.
+    assert_eq!(at(6), ["IOUtils::copy@6"]);
     // `cmd` is typed only by a same-named field elsewhere (`ProcessBuilder`, not in the repo):
     // that guess still allows a method name unique in the repo.
     assert_eq!(at(11), ["Harness::assertExitCode@5"]);
