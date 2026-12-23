@@ -7062,6 +7062,21 @@ fn csharp_chain_receiver<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: u
     csharp_chain_into(n, ctx, depth, &mut out).then_some(out)
 }
 
+/// The receiver and the name of `a.B` or `a?.B`.
+fn csharp_member<'t>(n: Node<'t>, ctx: &ExtractCtx) -> Option<(Node<'t>, Node<'t>)> {
+    match ctx.kind_of(n) {
+        "member_access_expression" => {
+            Some((n.child_by_field_id(ctx.ids.f_expression)?, n.child_by_field_id(ctx.ids.f_name)?))
+        }
+        "conditional_access_expression" => {
+            let binding = n.named_child(n.named_child_count().checked_sub(1)? as u32)?;
+            let name = binding.child_by_field_id(ctx.ids.f_name)?;
+            (ctx.kind_of(binding) == "member_binding_expression").then_some((n.named_child(0)?, name))
+        }
+        _ => None,
+    }
+}
+
 fn csharp_chain_into<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize, out: &mut String) -> bool {
     if depth > 12 {
         return false;
@@ -7079,12 +7094,11 @@ fn csharp_chain_into<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize
             out.push_str(&t);
             true
         }
-        "member_access_expression" => {
-            let Some(e) = n.child_by_field_id(ctx.ids.f_expression) else { return false };
+        "member_access_expression" | "conditional_access_expression" => {
+            let Some((e, nm)) = csharp_member(n, ctx) else { return false };
             if !csharp_chain_into(e, ctx, depth + 1, out) {
                 return false;
             }
-            let Some(nm) = n.child_by_field_id(ctx.ids.f_name) else { return false };
             let name = strip_cpp_template_args(ctx.text(nm).trim());
             if !is_ident(&name) {
                 return false;
@@ -11969,10 +11983,9 @@ fn extract_call<'a, 't>(
         }
         (Language::CSharp, "invocation_expression") => {
             if let Some(fn_n) = node.child_by_field_id(ctx.ids.f_function) {
-                let fk = ctx.kind_of(fn_n);
-                let (recv, callee, call_line) = if fk == "member_access_expression" {
-                    let expr_n = fn_n.child_by_field_id(ctx.ids.f_expression);
-                    let name_n = fn_n.child_by_field_id(ctx.ids.f_name);
+                let member = csharp_member(fn_n, ctx);
+                let (recv, callee, call_line) = if let Some((expr_n, name_n)) = member {
+                    let (expr_n, name_n) = (Some(expr_n), Some(name_n));
                     // `CreateController().GetPluginImage()`: the receiver is the result of a bare
                     // call, marked `CreateController()` so the resolver types it from that
                     // method's return type.
@@ -11996,7 +12009,7 @@ fn extract_call<'a, 't>(
                         (None, None) => expr_n
                             .and_then(|n| {
                                 let generic = match ctx.kind_of(n) {
-                                    "generic_name" => true,
+                                    "generic_name" | "conditional_access_expression" => true,
                                     "member_access_expression" => n
                                         .child_by_field_id(ctx.ids.f_name)
                                         .is_some_and(|nm| ctx.kind_of(nm) == "generic_name"),
@@ -12026,10 +12039,7 @@ fn extract_call<'a, 't>(
                 // generic name is read: the whole callee text of a long chain is not.
                 let generic_name = match ctx.kind_of(fn_n) {
                     "generic_name" => Some(fn_n),
-                    "member_access_expression" => {
-                        fn_n.child_by_field_id(ctx.ids.f_name).filter(|n| ctx.kind_of(*n) == "generic_name")
-                    }
-                    _ => None,
+                    _ => member.map(|(_, name)| name).filter(|n| ctx.kind_of(*n) == "generic_name"),
                 };
                 if let Some(g) = generic_name {
                     let gt = ctx.text(g);

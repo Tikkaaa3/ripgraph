@@ -1409,3 +1409,21 @@ pub struct Builder;\nimpl Builder {\n    pub fn new() -> Self { Builder }\n    p
     ripgraph::sync_files(tmp.path(), &["src/context.rs".to_string()]).unwrap();
     assert_eq!(at(5), ["Builder::cwd@src/context.rs"]);
 }
+
+#[test]
+fn csharp_call_after_a_question_mark_is_a_call() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/Node.cs", "namespace N;\npublic class Node {\n  public Node? Next;\n  public Leaf Get() => null;\n  public void Go() {}\n}\npublic class Leaf {\n  public void Go() {}\n}\n");
+    write_file(
+        &tmp,
+        "src/Use.cs",
+        "namespace N;\npublic class Use {\n  private readonly Node? _node;\n  void A() {\n    _node?.Go();\n    _node?.Next?.Go();\n    _node?.Get().Go();\n    var x = _node?.Next;\n  }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at = |line: usize| calls_at(&tmp, "src/Use.cs", line);
+    assert_eq!(at(5), ["Node::Go@src/Node.cs"]);
+    assert_eq!(at(6), ["Node::Go@src/Node.cs"]);
+    assert_eq!(at(7), ["Leaf::Go@src/Node.cs", "Node::Get@src/Node.cs"]);
+    // A field is not called.
+    assert!(at(8).is_empty());
+}
