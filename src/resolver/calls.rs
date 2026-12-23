@@ -34,7 +34,7 @@ pub(super) struct Repo<'a> {
     pub(super) all_path_segments: &'a HashSet<&'a str>,
     pub(super) known_class_names: &'a HashSet<&'a str>,
     pub(super) nested_name_counts: &'a HashMap<&'a str, usize>,
-    pub(super) common_ignored: &'a HashSet<&'static str>,
+    pub(super) ignored_names: &'a HashMap<Language, HashSet<&'static str>>,
     // Classes
     pub(super) supertypes_by_class: &'a HashMap<&'a str, Vec<&'a str>>,
     pub(super) subclasses_by_base: &'a HashMap<&'a str, Vec<&'a str>>,
@@ -80,7 +80,6 @@ pub(super) struct Repo<'a> {
     pub(super) py_setter_names: &'a HashSet<&'a str>,
     pub(super) py_plain_attr_names: &'a HashSet<String>,
     // Java, Kotlin
-    pub(super) java_ignored: &'a HashSet<&'static str>,
     pub(super) java_overload_params: &'a HashMap<i64, crate::java_overload::JavaParams>,
     pub(super) kotlin_package: &'a HashMap<i64, usize>,
     pub(super) kotlin_star_pkgs: &'a HashMap<i64, Vec<usize>>,
@@ -746,10 +745,10 @@ pub(super) fn resolve_file<'a>(
     barrel_cache: &mut BarrelCache,
 ) -> Option<ResolvedFile> {
     let &Repo {
-        file_by_id, sym_by_file_qname, nested_by_file, common_ignored, class_bases,
+        file_by_id, sym_by_file_qname, nested_by_file, ignored_names, class_bases,
         field_type_by_owner, field_owner_conflicts, field_types_by_name, fn_return_type_by_owner,
         fn_return_owner_conflicts, fn_return_types_by_name, imported_files, import_bindings,
-        module_bindings, java_ignored, mixed_languages,
+        module_bindings, mixed_languages,
         ..
     } = repo;
     let src_file = *file_by_id.get(file_id)?;
@@ -785,11 +784,7 @@ pub(super) fn resolve_file<'a>(
         mixed_files: mixed_languages.then_some(file_by_id),
         anc_cache: std::cell::RefCell::new(HashMap::new()),
     };
-    let ignored_calls = if src_file.language == Language::Java {
-        &java_ignored
-    } else {
-        &common_ignored
-    };
+    let ignored_calls = ignored_names.get(&src_file.language)?;
     let file = File {
         repo,
         file_id,

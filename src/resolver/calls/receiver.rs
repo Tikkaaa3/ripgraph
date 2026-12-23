@@ -1874,45 +1874,21 @@ pub(super) fn on_receiver<'a>(
     //   - explicit UpperCamelCase type receivers (`Box::new`, `Vec::new`, `Map::new`):
     //     if 2b/2c didn't find `Type::method`, it is an external type (stdlib/third-party),
     //     NEVER an unrelated `Workspace::new` or `DocumentEditor::new`!
-    //   - generic constructor/stdlib/trait names (`new`, `default`, `from`, `into`, `clone`, etc.)
+    //   - names that many types share (`common_names`: `new`, `clone`, ...)
     //   - Rust dot-calls (`cx.new(...)`) targeting associated functions without a `self` receiver!
     let recv_tail_is_type = recv_tail
         .chars()
         .next()
         .map(|c| c.is_ascii_uppercase())
         .unwrap_or(false);
-    let is_generic_ctor_or_stdlib = matches!(
-        callee_name.as_str(),
-        "new"
-            | "default"
-            | "from"
-            | "into"
-            | "try_from"
-            | "try_into"
-            | "clone"
-            | "fmt"
-            | "drop"
-            | "eq"
-            | "ne"
-            | "cmp"
-            | "partial_cmp"
-            | "hash"
-            | "deref"
-            | "deref_mut"
-            | "as_ref"
-            | "as_mut"
-            | "borrow"
-            | "borrow_mut"
-            | "next"
-            | "poll"
-    ) || ignored_calls.contains(callee_name.as_str());
+    let is_common_name = ignored_calls.contains(callee_name.as_str());
     let is_rust_dot_call = src_file.language == Language::Rust && !recv_raw.contains("::");
     if found.resolved.is_empty()
         && !is_super_recv
         && !found.is_self_recv_call
         && !recv_tail_is_type
         && !found.has_known_external_type
-        && (!is_generic_ctor_or_stdlib
+        && (!is_common_name
             || (src_file.language == Language::JavaScript && callee_name.as_str() == "clone"))
     {
         if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
@@ -1951,7 +1927,7 @@ pub(super) fn on_receiver<'a>(
         && !found.is_self_recv_call
         && !recv_tail_is_type
         && !found.has_known_external_type
-        && !is_generic_ctor_or_stdlib
+        && !is_common_name
     {
         if let Some(imps) = cx.file.imports_by_path() {
             let mut imp_hits: Vec<&ResolverSymbol> = Vec::new();

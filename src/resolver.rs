@@ -802,9 +802,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
     }
     py_roots.sort_by(|a, b| b.len().cmp(&a.len()));
-    let common_ignored: HashSet<&str> = IGNORED_FALLBACK_CALLS.iter().copied().collect();
-    let mut java_ignored = common_ignored.clone();
-    java_ignored.extend(JAVA_FALLBACK_CALLS.iter().copied());
+    let mut ignored_names: HashMap<Language, HashSet<&str>> = HashMap::new();
+    for f in &files {
+        ignored_names.entry(f.language).or_insert_with(|| common_names(f.language));
+    }
     timer.mark("resolver_configs", &[]);
 
     // R-c: build file maps and heavy symbol maps in parallel (one sequential pass per map
@@ -3201,7 +3202,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         all_path_segments: &all_path_segments,
         known_class_names: &known_class_names,
         nested_name_counts: &nested_name_counts,
-        common_ignored: &common_ignored,
+        ignored_names: &ignored_names,
         supertypes_by_class: &supertypes_by_class,
         subclasses_by_base: &subclasses_by_base,
         class_bases: &class_bases,
@@ -3238,7 +3239,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         py_setter_ids: &py_setter_ids,
         py_setter_names: &py_setter_names,
         py_plain_attr_names: &py_plain_attr_names,
-        java_ignored: &java_ignored,
         java_overload_params: &java_overload_params,
         kotlin_package: &kotlin_package,
         kotlin_star_pkgs: &kotlin_star_pkgs,
