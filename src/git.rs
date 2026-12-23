@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(crate) const SKIP_DIRS: &[&str] = &[
+const SKIP_DIRS: &[&str] = &[
     ".git",
     ".ripgraph",
     "node_modules",
@@ -37,6 +37,50 @@ pub(crate) fn is_resolver_config_filename(fname: &str) -> bool {
             | "Cargo.toml"
             | "go.mod"
     ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
+}
+
+/// Below one of these folders, `build`, `target` and `coverage` are packages like any other
+/// (`src/main/java/org/apache/commons/io/build`); beside a project's own files they are its output.
+const SOURCE_ROOTS: &[&str] = &["src", "test", "tests", "internal", "pkg", "cmd", "java", "kotlin"];
+
+/// Does the index leave out folder `name` in `parent` (relative to the repo, `/` between folders)?
+pub(crate) fn skips_dir(parent: &str, name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+        && !(matches!(name, "build" | "target" | "coverage")
+            && parent.split('/').any(|dir| SOURCE_ROOTS.contains(&dir)))
+}
+
+/// Is this file (relative to the repo, `/` between folders) in a folder the index leaves out?
+fn in_skipped_dir(rel: &str) -> bool {
+    rel.match_indices('/').any(|(end, _)| {
+        let (parent, name) = rel[..end].rsplit_once('/').unwrap_or(("", &rel[..end]));
+        skips_dir(parent, name)
+    })
+}
+
+/// `skips_dir` for an entry of a walk over `repo_root`.
+pub(crate) fn walk_skips(repo_root: &Path, entry: &ignore::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_dir()) {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if !SKIP_DIRS.contains(&name.as_ref()) {
+        return false;
+    }
+    let parent = entry.path().parent().and_then(|p| p.strip_prefix(repo_root).ok());
+    skips_dir(&parent.map_or(String::new(), |p| p.to_string_lossy().replace('\\', "/")), &name)
+}
+
+#[test]
+fn build_folders_below_a_source_root_are_source() {
+    assert!(in_skipped_dir("build/gen/A.java"));
+    assert!(in_skipped_dir("app/build/generated/A.java"));
+    assert!(in_skipped_dir("web/src/vendor/a.js"));
+    assert!(in_skipped_dir("src/app/node_modules/x/src/a.js"));
+    assert!(!in_skipped_dir("src/main/java/org/x/build/A.java"));
+    assert!(!in_skipped_dir("internal/build/a.go"));
+    assert!(!in_skipped_dir("src/build.rs"));
+    assert!(!in_skipped_dir("build"));
 }
 
 // Each worker must retain its smallest paths, regardless of parallel traversal order.
@@ -119,19 +163,14 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
     }
 
     let threads = rayon::current_num_threads().clamp(1, 12);
+    let root = repo_root.to_path_buf();
     let walker = WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .threads(threads)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                return !SKIP_DIRS.iter().any(|s| *s == name.as_ref());
-            }
-            true
-        })
+        .filter_entry(move |entry| !walk_skips(&root, entry))
         .build_parallel();
 
     walker.run(|| {
@@ -525,7 +564,7 @@ pub fn changed_files_between_commits(
         let norm = line.trim().trim_matches('"').replace('\\', "/");
         if norm.is_empty()
             || norm.starts_with(".ripgraph/")
-            || norm.split('/').any(|seg| SKIP_DIRS.contains(&seg))
+            || in_skipped_dir(&norm)
         {
             continue;
         }
@@ -562,7 +601,7 @@ fn parse_porcelain_status(stdout: &str) -> (Vec<String>, bool) {
             let norm = raw.replace('\\', "/");
             if norm.is_empty()
                 || norm.starts_with(".ripgraph/")
-                || norm.split('/').any(|seg| SKIP_DIRS.contains(&seg))
+                || in_skipped_dir(&norm)
             {
                 continue;
             }

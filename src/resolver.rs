@@ -548,26 +548,6 @@ fn strip_json_comments(input: &str) -> String {
     out
 }
 
-const CONFIG_SKIP_DIRS: &[&str] = &[
-    ".git",
-    ".ripgraph",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".nuxt",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    "vendor",
-    "coverage",
-    ".turbo",
-    ".cache",
-];
-
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
@@ -649,18 +629,13 @@ pub fn config_scan_from_persisted(
 
 fn walk_repo_config_files(repo_root: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
+    let root = repo_root.to_path_buf();
     let walker = WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                return !CONFIG_SKIP_DIRS.iter().any(|s| *s == name.as_ref());
-            }
-            true
-        })
+        .filter_entry(move |entry| !crate::git::walk_skips(&root, entry))
         .build();
 
     for entry in walker.flatten() {

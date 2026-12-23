@@ -950,3 +950,38 @@ fn php_parent_is_a_class_and_a_variable_of_that_name_is_not() {
     assert_eq!(calls_at(&tmp, "app/Leaf.php", 5), Vec::<String>::new());
     assert_eq!(calls_at(&tmp, "app/Leaf.php", 8), attach);
 }
+
+#[test]
+fn a_build_package_below_a_source_root_is_indexed_and_synced() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/p/build/Maker.java",
+        "package p.build;\npublic class Maker {\n  public void makeItAll() {}\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/Use.java",
+        "package p;\nimport p.build.Maker;\nclass Use {\n  void a(Maker m) { m.makeItAll(); }\n}\n",
+    );
+    // Near miss: the output folder of a project.
+    write_file(&tmp, "app/build/generated/Gen.java", "package gen;\npublic class Gen {\n  void a(p.build.Maker m) { m.makeItAll(); }\n}\n");
+    let output_indexed = || {
+        let files = GraphStore::open(tmp.path()).unwrap().all_files().unwrap();
+        files.iter().any(|f| f.path.starts_with("app/build"))
+    };
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let make = ["Maker::makeItAll@src/main/java/p/build/Maker.java"];
+    assert_eq!(calls_at(&tmp, "p/Use.java", 4), make);
+    assert!(!output_indexed());
+    // A file that appears there later is seen by a sync that is not told its name.
+    write_file(
+        &tmp,
+        "src/main/java/p/build/Extra.java",
+        "package p.build;\nclass Extra {\n  void a(Maker m) { m.makeItAll(); }\n}\n",
+    );
+    write_file(&tmp, "app/build/generated/Gen2.java", "package gen;\nclass Gen2 {\n  void a(p.build.Maker m) { m.makeItAll(); }\n}\n");
+    ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(calls_at(&tmp, "build/Extra.java", 3), make);
+    assert!(!output_indexed());
+}

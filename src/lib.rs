@@ -422,15 +422,15 @@ fn entry_fingerprint(entry: &fs::DirEntry, name: &str) -> u64 {
     hash
 }
 
-fn dir_entries_hash(abs_dir: &Path) -> Option<i64> {
-    let rd = fs::read_dir(abs_dir).ok()?;
+fn dir_entries_hash(repo_root: &Path, dir: &str) -> Option<i64> {
+    let rd = fs::read_dir(repo_root.join(dir)).ok()?;
     let mut xor_acc: u64 = 0;
     let mut count: u64 = 0;
     for entry_res in rd.flatten() {
         let Ok(name) = entry_res.file_name().into_string() else {
             continue;
         };
-        if git::SKIP_DIRS.contains(&name.as_str()) {
+        if git::skips_dir(dir, &name) {
             continue;
         }
         xor_acc ^= entry_fingerprint(&entry_res, &name);
@@ -468,7 +468,7 @@ fn refresh_clean_cache(store: &mut GraphStore, root: &Path) -> Result<()> {
         return Ok(());
     }
     let hashes: Option<Vec<_>> = dirs.into_par_iter().map(|(rel, _)| {
-        dir_entries_hash(&root.join(&rel)).map(|hash| (rel, hash))
+        dir_entries_hash(root, &rel).map(|hash| (rel, hash))
     }).collect();
     if let Some(hashes) = hashes {
         store.replace_dir_stats(&hashes)?;
@@ -489,12 +489,7 @@ fn refresh_dir_stats_for_paths(store: &mut GraphStore, repo_root: &Path, rel_pat
     }
     let mut updates: Vec<(String, i64)> = Vec::new();
     for d in dirs {
-        let abs = if d.is_empty() {
-            repo_root.to_path_buf()
-        } else {
-            repo_root.join(&d)
-        };
-        if let Some(h) = dir_entries_hash(&abs) {
+        if let Some(h) = dir_entries_hash(repo_root, &d) {
             updates.push((d, h));
         }
     }
@@ -645,7 +640,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                 let Ok(name) = entry_res.file_name().into_string() else {
                     continue;
                 };
-                if git::SKIP_DIRS.contains(&name.as_str()) {
+                if git::skips_dir(dir_rel, &name) {
                     continue;
                 }
                 xor_acc ^= entry_fingerprint(&entry_res, &name);
@@ -1284,14 +1279,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                     .map(|_| s.spawn(|| git::dirty_working_tree_status(repo_root)));
                 let hashes: Vec<(String, i64)> = repo_dirs
                     .par_iter()
-                    .filter_map(|(rel, _)| {
-                        let abs = if rel.is_empty() {
-                            repo_root.to_path_buf()
-                        } else {
-                            repo_root.join(rel)
-                        };
-                        dir_entries_hash(&abs).map(|h| (rel.clone(), h))
-                    })
+                    .filter_map(|(rel, _)| dir_entries_hash(repo_root, rel).map(|h| (rel.clone(), h)))
                     .collect();
                 let dirty = dirty_h.and_then(|h| h.join().ok()).flatten();
                 (dirty, hashes)
