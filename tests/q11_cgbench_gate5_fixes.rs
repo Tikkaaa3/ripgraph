@@ -1107,3 +1107,70 @@ fn sync_reads_c_files_again_when_a_header_with_their_macros_comes_or_goes() {
     assert_eq!(symbols(), before);
     assert_ne!(synced, before, "the macro has no effect");
 }
+
+fn git(tmp: &TempDir, args: &[&str]) {
+    let run = std::process::Command::new("git")
+        .arg("-C")
+        .arg(tmp.path())
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+fn indexed(tmp: &TempDir) -> Vec<String> {
+    let mut paths: Vec<String> =
+        GraphStore::open(tmp.path()).unwrap().all_files().unwrap().into_iter().map(|f| f.path).collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn sync_sees_a_deleted_file_that_git_brings_back() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/a.py", "def first():\n    pass\n");
+    write_file(&tmp, "src/b.py", "def second():\n    pass\n");
+    write_file(&tmp, "src/kit.h", "#define KIT_API extern\nKIT_API int kit_open(void);\n");
+    write_file(&tmp, "src/kit.c", "#include \"kit.h\"\nint kit_open(void) { return 1; }\n");
+    git(&tmp, &["init", "-q"]);
+    git(&tmp, &["add", "."]);
+    git(&tmp, &["commit", "-q", "-m", "x"]);
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let all = indexed(&tmp);
+    // A header can change how other C files are read, which takes another way through sync.
+    for file in ["src/a.py", "src/kit.h"] {
+        std::fs::remove_file(tmp.path().join(file)).unwrap();
+        ripgraph::sync_files(tmp.path(), &[]).unwrap();
+        assert!(!indexed(&tmp).contains(&file.to_string()), "{file} still indexed");
+        git(&tmp, &["checkout", "--", file]);
+        ripgraph::sync_files(tmp.path(), &[]).unwrap();
+        assert_eq!(indexed(&tmp), all, "after restoring {file}");
+    }
+}
+
+#[test]
+fn sync_sees_a_config_file_that_git_brings_back() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "web/tsconfig.json", "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@kit/*\":[\"lib/*\"]}}}\n");
+    write_file(&tmp, "web/lib/shapes.ts", "export function drawShape() {}\n");
+    write_file(&tmp, "web/app/main.ts", "import { drawShape } from '@kit/shapes';\n\nexport function run() {\n  drawShape();\n}\n");
+    git(&tmp, &["init", "-q"]);
+    git(&tmp, &["add", "."]);
+    git(&tmp, &["commit", "-q", "-m", "x"]);
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let before = links_of(&tmp, "web/app/main.ts");
+    let config = tmp.path().join("web/tsconfig.json");
+    for change in ["", "{}\n"] {
+        if change.is_empty() {
+            std::fs::remove_file(&config).unwrap();
+        } else {
+            std::fs::write(&config, change).unwrap();
+        }
+        ripgraph::sync_files(tmp.path(), &[]).unwrap();
+        assert_ne!(links_of(&tmp, "web/app/main.ts"), before);
+        git(&tmp, &["checkout", "--", "web/tsconfig.json"]);
+        ripgraph::sync_files(tmp.path(), &[]).unwrap();
+        assert_eq!(links_of(&tmp, "web/app/main.ts"), before);
+    }
+}

@@ -440,6 +440,14 @@ fn dir_entries_hash(repo_root: &Path, dir: &str) -> Option<i64> {
     Some((combined as i64) | 1) // guarantee non-zero sentinel
 }
 
+fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
 fn save_config_file_stats(store: &GraphStore, cfg_files: &[(PathBuf, String)]) {
     let mut stats: Vec<(String, i64, i64)> = Vec::with_capacity(cfg_files.len());
     for (abs, rel) in cfg_files {
@@ -503,7 +511,15 @@ enum StatCacheCheck {
         targets: Vec<String>,
         refreshed_dirs: Vec<(String, i64)>,
     },
+    /// A config file came, went or was written; git may still call it clean (a restored file).
+    ConfigTouched,
     Fallback,
+}
+
+fn config_differs(store: &GraphStore, repo_root: &Path) -> bool {
+    resolver::invalidate_config_scan(repo_root);
+    let current = resolver::config_fingerprint(repo_root);
+    store.get_meta("config_fingerprint").ok().flatten().as_deref() != Some(current.as_str())
 }
 
 /// Parallel `rayon` stat-cache check for Phase 5.3 auto-sync (used when HEAD is unchanged):
@@ -530,9 +546,11 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
         }
         match path_mtime_ns_and_size(&repo_root.join(rel)) {
             Some((cur_m, cur_sz)) if cur_m == *old_m && cur_sz == *old_sz => {}
-            _ => return StatCacheCheck::Fallback,
+            _ => return StatCacheCheck::ConfigTouched,
         }
     }
+    let known_configs: HashSet<&str> = cfg_stats.iter().map(|c| c.0.as_str()).collect();
+    let new_config = std::sync::atomic::AtomicBool::new(false);
 
     let file_cap = store.file_count().unwrap_or(0);
     if file_cap == 0 {
@@ -617,11 +635,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                     if let Some(ef) = exp_files {
                         for &(start, end, _, _) in ef {
                             let fname = &fname_buf[start as usize..end as usize];
-                            df.push(if dir_rel.is_empty() {
-                                fname.to_string()
-                            } else {
-                                format!("{}/{}", dir_rel, fname)
-                            });
+                            df.push(join_rel(dir_rel, fname));
                         }
                     }
                     return Some((df, Some((dir_rel.clone(), None))));
@@ -630,6 +644,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
 
             let mut xor_acc: u64 = 0;
             let mut count: u64 = 0;
+            let mut has_new_config = false;
             let mut matched_mask: u64 = 0;
             let mut matched_vec: Vec<bool> = match exp_files {
                 Some(ef) if ef.len() > 64 => vec![false; ef.len()],
@@ -645,6 +660,8 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                 }
                 xor_acc ^= entry_fingerprint(&entry_res, &name);
                 count += 1;
+                has_new_config |= git::is_config_file_path(&name)
+                    && !known_configs.contains(join_rel(dir_rel, &name).as_str());
                 if let Some(ef) = exp_files {
                     let found = if ef.len() <= 8 {
                         ef.iter()
@@ -680,6 +697,9 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
 
             let cur_dir_hash = ((xor_acc ^ count.wrapping_mul(0x9e3779b97f4a7c15)) as i64) | 1;
             let dir_diff = if cur_dir_hash != *old_dir_hash {
+                if has_new_config {
+                    new_config.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 Some((dir_rel.clone(), Some(cur_dir_hash)))
             } else {
                 None
@@ -706,11 +726,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                         };
                         if !ok {
                             let fname = &fname_buf[start as usize..end as usize];
-                            d_files.push(if dir_rel.is_empty() {
-                                fname.to_string()
-                            } else {
-                                format!("{}/{}", dir_rel, fname)
-                            });
+                            d_files.push(join_rel(dir_rel, fname));
                         }
                     }
                 }
@@ -735,6 +751,9 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
 
     if dirty_files.is_empty() && dirty_dirs_res.is_empty() {
         return StatCacheCheck::Clean;
+    }
+    if new_config.into_inner() {
+        return StatCacheCheck::ConfigTouched;
     }
 
     let mut refreshed_dirs: Vec<(String, i64)> = Vec::new();
@@ -761,6 +780,13 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
             return StatCacheCheck::Fallback;
         }
         dirty_files.extend(dir_dirty);
+        // A deleted file that git brought back is clean for git, but not in the index.
+        dirty_files.extend(load_prev_dirty_files(store).into_iter().filter(|rel| {
+            changed_dir_rels
+                .iter()
+                .any(|d| rel.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/')))
+                && repo_root.join(rel).is_file()
+        }));
     }
 
     dirty_files.sort();
@@ -1494,18 +1520,26 @@ fn sync_files_with_timer(
                                     targets,
                                     refreshed_dirs,
                                 } => {
-                                    let _ = store.upsert_dir_stats(&refreshed_dirs);
                                     timer.mark("stat_cache", &[("dirty", targets.len() as u128)]);
                                     drop(store);
-                                    return sync_files_with_timer(
+                                    let stats = sync_files_with_timer(
                                         repo_root,
                                         &targets,
                                         true,
                                         SyncDirtyMode::StatCacheVerified,
                                         timer,
-                                    );
+                                    )?;
+                                    // Only now: a folder saved as seen hides its files.
+                                    if !refreshed_dirs.is_empty() {
+                                        GraphStore::open(repo_root)?.upsert_dir_stats(&refreshed_dirs)?;
+                                    }
+                                    return Ok(stats);
                                 }
-                                StatCacheCheck::Fallback => {}
+                                StatCacheCheck::ConfigTouched if config_differs(&store, repo_root) => {
+                                    drop(store);
+                                    return index_repo(repo_root, 300, false);
+                                }
+                                StatCacheCheck::ConfigTouched | StatCacheCheck::Fallback => {}
                             }
                             if let Some((dirty, any_config_dirty)) =
                                 git::dirty_working_tree_status(repo_root)
@@ -2004,7 +2038,6 @@ fn ensure_synced_with(
                             targets,
                             refreshed_dirs,
                         } => {
-                            let _ = store.upsert_dir_stats(&refreshed_dirs);
                             drop(store);
                             let mut timer = StageTimer::new();
                             reset_parse_timings();
@@ -2015,9 +2048,16 @@ fn ensure_synced_with(
                                 SyncDirtyMode::StatCacheVerified,
                                 &mut timer,
                             )?;
+                            let mut store = open(repo_root)?;
+                            let _ = store.upsert_dir_stats(&refreshed_dirs);
+                            return Ok(store);
+                        }
+                        StatCacheCheck::ConfigTouched if config_differs(&store, repo_root) => {
+                            drop(store);
+                            let _ = index_repo(repo_root, 400, false)?;
                             return open(repo_root);
                         }
-                        StatCacheCheck::Fallback => {}
+                        StatCacheCheck::ConfigTouched | StatCacheCheck::Fallback => {}
                     }
                     if let Some((dirty, any_config_dirty)) =
                         git::dirty_working_tree_status(repo_root)
