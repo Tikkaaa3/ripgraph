@@ -518,6 +518,21 @@ pub struct ParsedSymbol {
     pub exported: bool,
     pub is_test: bool,
     pub supertypes: Vec<String>,
+    /// For a function or method whose `signature` was cut before the end of its parameters or
+    /// return type: the length of that cut text, and the whole header it was cut from. A marker
+    /// (`@nested `) may since have been put before the cut text.
+    pub long_header: Option<Box<(usize, String)>>,
+}
+
+impl ParsedSymbol {
+    /// The signature with its header uncut: what argument counts and types are read from.
+    pub fn header(&self) -> std::borrow::Cow<'_, str> {
+        let Some((cut_len, full)) = self.long_header.as_deref() else {
+            return std::borrow::Cow::Borrowed(&self.signature);
+        };
+        let marker = self.signature.len().checked_sub(*cut_len).and_then(|n| self.signature.get(..n));
+        std::borrow::Cow::Owned(format!("{}{full}", marker.unwrap_or("")))
+    }
 }
 
 #[derive(Debug, Clone)]

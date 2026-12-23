@@ -566,3 +566,120 @@ fn rust_call_result_is_not_the_variable_of_that_name() {
     assert_eq!(to(23), ["Draft::contents_of@src/lib.rs"]);
     assert_eq!(to(24), ["Draft::contents_of@src/lib.rs"]);
 }
+
+/// A parameter list longer than a stored signature: the types and names are long, the count is `n`.
+fn long_params(n: usize, ty: &str) -> String {
+    (0..n).map(|i| format!("{ty} aRatherLongParameterNameToFillTheHeader{i}")).collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn java_overload_with_a_long_header_keeps_its_argument_count() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/p/Builder.java",
+        &format!(
+            "package p;\n\npublic class Builder {{\n    public void configureAll({}) {{}}\n\n    public void configureAll(String one) {{}}\n\n    public void configureAll({}) {{}}\n}}\n",
+            long_params(5, "String"),
+            long_params(5, "Integer"),
+        ),
+    );
+    write_file(
+        &tmp,
+        "src/p/Caller.java",
+        "package p;\n\nclass Caller {\n    void go(Builder b, String s, Integer i) {\n        b.configureAll(s);\n        b.configureAll(i, i, i, i, i);\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let callers = |line: usize| impact(&tmp, &format!("src/p/Builder.java:L{line}"), ImpactDirection::Callers);
+    let lists = |line: usize, site: &str| {
+        let v: serde_json::Value = serde_json::from_str(&callers(line)).unwrap();
+        v["report"]["all_hop1_files"].to_string().contains(site)
+    };
+    // One argument: only the overload of line 6. Five Integers: only the one of line 8.
+    assert!(lists(6, "[5]"), "{}", callers(6));
+    assert!(lists(8, "[6]"), "{}", callers(8));
+    assert!(!lists(4, "Caller.java"), "{}", callers(4));
+}
+
+#[test]
+fn a_long_header_keeps_its_return_type() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "a.kt",
+        &format!(
+            "package p\n\nclass Engine {{\n    fun igniteNow() {{}}\n}}\n\nclass Pump {{\n    fun igniteNow() {{}}\n}}\n\nclass Shop {{\n    fun makeEngine({}): Engine {{\n        return Engine()\n    }}\n\n    fun go() {{\n        makeEngine().igniteNow()\n    }}\n}}\n",
+            (0..5).map(|i| format!("aRatherLongParameterNameToFillTheHeader{i}: () -> Unit = {{ }}")).collect::<Vec<_>>().join(", "),
+        ),
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at17 = calls_at(&tmp, "a.kt", 17);
+    assert!(at17.contains(&"Engine::igniteNow@a.kt".to_string()), "{at17:?}");
+    assert!(!at17.iter().any(|c| c.starts_with("Pump")), "{at17:?}");
+}
+
+#[test]
+fn sync_sees_java_overloads_that_swap_their_parameters() {
+    let tmp = TempDir::new().unwrap();
+    let builder = |a: &str, b: &str| {
+        format!("package p;\n\npublic class Builder {{\n    public void configureAll({a} v) {{}}\n    public void configureAll({b} v) {{}}\n}}\n")
+    };
+    write_file(&tmp, "src/p/Builder.java", &builder("Integer", "String"));
+    write_file(
+        &tmp,
+        "src/p/Caller.java",
+        "package p;\n\nclass Caller {\n    void go(Builder b, String s) {\n        b.configureAll(s);\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let line = || {
+        let store = GraphStore::open(tmp.path()).unwrap();
+        let symbols = store.all_symbols().unwrap();
+        let files = store.all_files().unwrap();
+        let fid = files.iter().find(|f| f.path.ends_with("Caller.java")).unwrap().id;
+        let mut lines: Vec<usize> = store
+            .all_edges()
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.src_file_id == fid)
+            .filter_map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id))
+            .map(|s| s.start_line)
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(line(), [5]);
+    write_file(&tmp, "src/p/Builder.java", &builder("String", "Integer"));
+    ripgraph::index_repo(tmp.path(), 0, false).unwrap();
+    assert_eq!(line(), [4]);
+}
+
+#[test]
+fn cpp_default_arguments_of_a_member_defined_outside_its_class() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "p.cc",
+        "struct Printer {\n  void OutputKeyOf(int a, int b, bool comma = true);\n  void OutputKeyOf(int a);\n  void Run();\n};\n\nvoid Printer::OutputKeyOf(int a, int b, bool comma) {}\n\nvoid Printer::OutputKeyOf(int a) {}\n\nvoid Printer::Run() {\n  OutputKeyOf(1, 2);\n  OutputKeyOf(1, 2, false);\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    let symbols = store.all_symbols().unwrap();
+    let to = |line: usize| {
+        let mut v: Vec<usize> = store
+            .all_edges()
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.line == Some(line))
+            .filter_map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id))
+            .map(|s| s.start_line)
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    for line in [12, 13] {
+        let at = to(line);
+        assert!(at.contains(&7), "{line}: {at:?}");
+        // One argument at most: never the target of these calls.
+        assert!(!at.contains(&9), "{line}: {at:?}");
+    }
+}

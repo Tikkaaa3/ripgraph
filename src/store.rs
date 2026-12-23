@@ -16,7 +16,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "59";
+const SCHEMA_VERSION: &str = "60";
 
 /// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
 pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {

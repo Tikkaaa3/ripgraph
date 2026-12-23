@@ -13,7 +13,10 @@ use super::*;
 use crate::model::{FastMap, SymbolKind};
 use anyhow::{bail, Result};
 
-const FORMAT_VERSION: u8 = 3;
+const FORMAT_VERSION: u8 = 4;
+
+/// In a symbol's `bools` byte: its whole Java header follows, because the stored signature is cut.
+const HAS_JAVA_HEADER: u8 = 1 << 2;
 
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
@@ -102,6 +105,8 @@ pub(crate) struct DecodedResolverFile {
     pub py_prop_sets: Vec<(String, String)>,
     /// Swift functions and inits: `(symbol id, parameter list)`.
     pub swift_sigs: Vec<(i64, crate::swift_args::SwiftSig)>,
+    /// Java methods whose stored signature is cut: `(symbol id, whole header)`.
+    pub java_headers: Vec<(i64, String)>,
 }
 
 /// Encode S2 resolver blob AND derive the 64-byte S0 `Fingerprints` directly from its
@@ -128,16 +133,18 @@ pub(crate) fn encode_with_fingerprints(
 
     // Precompute signature flags and optional return types once on the parse worker.
     let mut sym_precomp: Vec<(u16, Option<String>)> = Vec::with_capacity(pf.symbols.len());
+    let headers: Vec<std::borrow::Cow<'_, str>> = pf.symbols.iter().map(|s| s.header()).collect();
     for (i, s) in pf.symbols.iter().enumerate() {
-        let (mut flags, rty) = interface::signature_inputs(s.kind, &s.signature);
+        let header = headers[i].as_ref();
+        let (mut flags, rty) = interface::signature_inputs(s.kind, header);
         let rty = if rty.is_none() && pf.language == Language::Php && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
-            interface::php_return_type(&s.signature, &s.doc)
+            interface::php_return_type(header, &s.doc)
         } else if rty.is_none() && pf.language == Language::CSharp && s.kind == SymbolKind::Method {
-            interface::csharp_return_type(&s.signature, &s.name)
+            interface::csharp_return_type(header, &s.name)
         } else if rty.is_none() && pf.language == Language::Java && s.kind == SymbolKind::Method {
-            interface::java_return_type(&s.signature, &s.name)
+            interface::java_return_type(header, &s.name)
         } else if rty.is_none() && pf.language == Language::Kotlin && s.kind == SymbolKind::Variable && !s.qualified_name.contains("::") {
-            interface::kotlin_val_type(&s.signature, &s.name)
+            interface::kotlin_val_type(header, &s.name)
         } else { rty };
         if nested.contains(&(i as i64)) {
             flags |= SYM_FLAG_TEST_NESTED;
@@ -169,7 +176,7 @@ pub(crate) fn encode_with_fingerprints(
         pf.language,
         Language::Java | Language::CSharp | Language::Cpp | Language::C | Language::Kotlin
     );
-    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>, usize)> =
+    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>, usize, usize)> =
         Vec::with_capacity(pf.symbols.len());
     // Swift parameter lists by declaration line; a list goes to the first callable there.
     let mut swift_params: FastMap<usize, &str> = FastMap::default();
@@ -177,7 +184,7 @@ pub(crate) fn encode_with_fingerprints(
         swift_params.insert(*line, params);
     }
     let mut enc_sups: Vec<(usize, usize)> = Vec::new();
-    for (s, (flags, rty)) in pf.symbols.iter().zip(sym_precomp.iter()) {
+    for ((s, (flags, rty)), header) in pf.symbols.iter().zip(sym_precomp.iter()).zip(&headers) {
         let name_sid = intern_str(s.name.as_str(), &mut strings, &mut str_idx);
         let qname_sid = intern_str(s.qualified_name.as_str(), &mut strings, &mut str_idx);
         let ret_plus1 = match rty.as_deref() {
@@ -185,7 +192,7 @@ pub(crate) fn encode_with_fingerprints(
             None => 0,
         };
         let arity = if track_arity {
-            super::interface::parse_param_arity(s.kind, &s.signature)
+            super::interface::parse_param_arity(s.kind, header)
         } else {
             None
         };
@@ -209,7 +216,11 @@ pub(crate) fn encode_with_fingerprints(
             }
             None => 0,
         };
-        let bools = (s.exported as u8) | ((s.is_test as u8) << 1);
+        let java_header = pf.language == Language::Java && s.long_header.is_some();
+        let header_sid = if java_header { intern_str(header, &mut strings, &mut str_idx) } else { 0 };
+        let bools = (s.exported as u8)
+            | ((s.is_test as u8) << 1)
+            | if java_header { HAS_JAVA_HEADER } else { 0 };
         enc_syms.push((
             name_sid,
             qname_sid,
@@ -219,6 +230,7 @@ pub(crate) fn encode_with_fingerprints(
             ret_plus1,
             arity,
             params_sid,
+            header_sid,
         ));
         for sup in &s.supertypes {
             let sup_sid = intern_str(sup.as_str(), &mut strings, &mut str_idx);
@@ -284,7 +296,7 @@ pub(crate) fn encode_with_fingerprints(
         iface.extend_from_slice(s.as_bytes());
     }
     write_varint(enc_syms.len(), &mut iface);
-    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1, arity, params_sid) in enc_syms {
+    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1, arity, params_sid, header_sid) in enc_syms {
         write_varint(name_sid, &mut iface);
         write_varint(qname_sid, &mut iface);
         iface.push(kind_code);
@@ -297,6 +309,9 @@ pub(crate) fn encode_with_fingerprints(
         }
         if flags & super::SYM_FLAG_SWIFT_PARAMS != 0 {
             write_varint(params_sid, &mut iface);
+        }
+        if bools & HAS_JAVA_HEADER != 0 {
+            write_varint(header_sid, &mut iface);
         }
     }
     write_varint(enc_binds.len(), &mut iface);
@@ -350,6 +365,15 @@ pub(crate) fn encode_with_fingerprints(
     for (val, _) in &pf.literals {
         public_h.update(&(val.len() as u64).to_le_bytes());
         public_h.update(val.as_bytes());
+    }
+    // Java overloads are told apart by parameter types, read from the stored signatures.
+    if pf.language == Language::Java {
+        for (s, header) in pf.symbols.iter().zip(&headers) {
+            if s.kind == SymbolKind::Method {
+                public_h.update(&(header.len() as u64).to_le_bytes());
+                public_h.update(header.as_bytes());
+            }
+        }
     }
 
     let mut local_h = blake3::Hasher::new();
@@ -433,6 +457,7 @@ pub(crate) fn decode(
     let n_syms = read_varint(iface, &mut ipos)?;
     let mut symbols = Vec::with_capacity(n_syms);
     let mut swift_sigs = Vec::new();
+    let mut java_headers = Vec::new();
     let mut headings = Vec::new();
     let mut fn_returns = Vec::new();
     for idx in 0..n_syms {
@@ -456,6 +481,10 @@ pub(crate) fn decode(
             }
         }
         let flags = flags & !super::SYM_FLAG_SWIFT_PARAMS;
+        if bools & HAS_JAVA_HEADER != 0 {
+            let header = str_at(&strings, read_varint(iface, &mut ipos)?)?;
+            java_headers.push((first_sym_id + idx as i64, header.to_string()));
+        }
 
         let start_line = read_varint(local, &mut lpos)?;
         let end_line = read_varint(local, &mut lpos)?;
@@ -544,6 +573,7 @@ pub(crate) fn decode(
     Ok(DecodedResolverFile {
         symbols,
         swift_sigs,
+        java_headers,
         headings,
         fn_returns,
         default_export,
@@ -578,6 +608,7 @@ mod tests {
             swift_params: Vec::new(),
             symbols: vec![
                 ParsedSymbol {
+                    long_header: None,
                     name: "Foo".into(),
                     qualified_name: "Foo".into(),
                     kind: SymbolKind::Class,
@@ -591,6 +622,7 @@ mod tests {
                     supertypes: vec!["Base".into()],
                 },
                 ParsedSymbol {
+                    long_header: None,
                     name: "make".into(),
                     qualified_name: "Foo::make".into(),
                     kind: SymbolKind::Method,

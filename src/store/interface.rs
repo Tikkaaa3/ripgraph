@@ -204,6 +204,10 @@ pub(crate) fn parse_param_arity(kind: SymbolKind, sig: &str) -> Option<(u8, u8)>
         }
     }
     let close = close?;
+    // A C++ member defined outside its class (`void Printer::Key(int a, bool b)`): default
+    // arguments stand in the declaration only, so the smallest count is not known here.
+    let head = &sig[..open];
+    let out_of_class = head.rsplit(|c: char| c.is_whitespace() || matches!(c, '*' | '&')).next().is_some_and(|n| n.contains("::"));
     let inner = sig[open + 1..close].trim();
     if inner.is_empty() || inner == "void" {
         return Some((0, 0));
@@ -273,6 +277,9 @@ pub(crate) fn parse_param_arity(kind: SymbolKind, sig: &str) -> Option<(u8, u8)>
     process_param(&inner[start..]);
     if has_varargs {
         max_p = u8::MAX;
+    }
+    if out_of_class {
+        min_p = 0;
     }
     Some((min_p, max_p))
 }

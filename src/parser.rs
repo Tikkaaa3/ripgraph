@@ -1051,6 +1051,7 @@ fn parse_markdown(
             .map(|sl| sl.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
             .unwrap_or_default();
         symbols.push(ParsedSymbol {
+            long_header: None,
             name: title.clone(),
             qualified_name: title.clone(),
             kind: SymbolKind::Heading,
@@ -1208,6 +1209,7 @@ fn parse_powershell(
                     .unwrap_or_default();
                 defined_names.push(clean_name.to_string());
                 symbols.push(ParsedSymbol {
+                    long_header: None,
                     name: clean_name.to_string(),
                     qualified_name: clean_name.to_string(),
                     kind: SymbolKind::Function,
@@ -1270,6 +1272,7 @@ fn parse_powershell(
         symbols.insert(
             0,
             ParsedSymbol {
+                long_header: None,
                 name: file_stem.to_string(),
                 qualified_name: file_stem.to_string(),
                 kind: SymbolKind::Module,
@@ -1352,6 +1355,7 @@ fn parse_shell(
                 .unwrap_or_default();
             defined_names.push(name.to_string());
             symbols.push(ParsedSymbol {
+                long_header: None,
                 name: name.to_string(),
                 qualified_name: name.to_string(),
                 kind: SymbolKind::Function,
@@ -1417,6 +1421,7 @@ fn parse_shell(
         symbols.insert(
             0,
             ParsedSymbol {
+                long_header: None,
                 name: file_stem.to_string(),
                 qualified_name: file_stem.to_string(),
                 kind: SymbolKind::Module,
@@ -1546,6 +1551,7 @@ fn parse_sql(
                             .map(|sl| sl.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
                             .unwrap_or_default();
                         symbols.push(ParsedSymbol {
+                            long_header: None,
                             name: clean_name.to_string(),
                             qualified_name: qualified,
                             kind: sym_kind,
@@ -1599,6 +1605,7 @@ fn parse_sql(
         symbols.insert(
             0,
             ParsedSymbol {
+                long_header: None,
                 name: file_stem.to_string(),
                 qualified_name: file_stem.to_string(),
                 kind: SymbolKind::Module,
@@ -1990,6 +1997,85 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
         collapse_and_truncate(&cleaned[..cut], usize::MAX, 180)
     }
+
+    /// The whole header of `node` when `signature` lost the end of its parameters or its return
+    /// type to the length limit, or to a `{` inside the parameters. Python keeps its return type
+    /// in the cut signature, and its calls are not matched by argument count.
+    fn long_header(&self, node: Node, kind: SymbolKind, signature: &str) -> Option<Box<(usize, String)>> {
+        if !matches!(kind, SymbolKind::Function | SymbolKind::Method)
+            || self.language == Language::Python
+            || !header_is_cut(signature)
+        {
+            return None;
+        }
+        let raw = self.text(node);
+        let raw = match self.field(node, self.ids.f_body) {
+            Some(body) if body.start_byte() > node.start_byte() => {
+                raw.get(..body.start_byte() - node.start_byte()).unwrap_or(raw)
+            }
+            _ => raw,
+        };
+        let header = whole_header(&strip_leading_annotations_and_comments(raw))?;
+        Some(Box::new((signature.len(), header)))
+    }
+}
+
+/// Whether a signature ends inside its parameters, or was cut in the return type after them.
+fn header_is_cut(signature: &str) -> bool {
+    let depth = signature.bytes().fold(0i32, |d, b| match b {
+        b'(' => d + 1,
+        b')' => d - 1,
+        _ => d,
+    });
+    depth > 0 || (signature.ends_with('…') && !signature.rsplit(')').next().unwrap_or("").contains('='))
+}
+
+/// `raw` up to its body, with comments dropped and white space collapsed. None when it is longer
+/// than any real header.
+fn whole_header(raw: &str) -> Option<String> {
+    const MAX: usize = 4096;
+    let mut out = String::new();
+    let mut depth = 0i32;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if out.len() > MAX {
+            return None;
+        }
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                while chars.next().is_some_and(|c| c != '\n') {}
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                let mut last = ' ';
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                out.push(' ');
+            }
+            '"' => {
+                out.push(c);
+                while let Some(c) = chars.next() {
+                    out.push(c);
+                    match c {
+                        '\\' => out.extend(chars.next()),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '{' if depth <= 0 => break,
+            _ => {
+                depth += matches!(c, '(' | '[' | '{') as i32 - matches!(c, ')' | ']' | '}') as i32;
+                out.push(c);
+            }
+        }
+    }
+    (depth <= 0).then(|| out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// Strip leading comments (`//...`, `/*...*/`) and leading Java/TS/C#/Rust annotations/attributes
@@ -7910,13 +7996,15 @@ fn make_sym<'a, 't>(
 ) -> ParsedSymbol {
     let sym_is_test = ctx.file_is_test || ctx.in_test_depth > 0 || has_rust_test_attr(node, ctx);
     let body_snippet = extract_body_snippet(node, kind, start_line, end_line, sym_is_test, ctx);
+    let signature = ctx.extract_signature(node);
     ParsedSymbol {
         name: name.to_string(),
         qualified_name: ctx.qualify(name),
         kind,
         start_line,
         end_line,
-        signature: ctx.extract_signature(node),
+        long_header: ctx.long_header(node, kind, &signature),
+        signature,
         doc: ctx.doc_above(start_line),
         body_snippet,
         exported,
@@ -7936,13 +8024,15 @@ fn make_sym_nested<'a, 't>(
     ctx: &ExtractCtx<'a, 't>,
 ) -> ParsedSymbol {
     let sym_is_test = ctx.file_is_test || ctx.in_test_depth > 0;
+    let signature = ctx.extract_signature(node);
     ParsedSymbol {
         name: name.to_string(),
         qualified_name: String::new(),
         kind,
         start_line,
         end_line,
-        signature: ctx.extract_signature(node),
+        long_header: ctx.long_header(node, kind, &signature),
+        signature,
         doc: ctx.doc_above(start_line),
         body_snippet: String::new(),
         exported: false,
@@ -14144,6 +14234,7 @@ fn extract_rust_actions_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
             {
                 let ln = ch.start_position().row + 1;
                 ctx.symbols.push(ParsedSymbol {
+                    long_header: None,
                     name: ident.to_string(),
                     qualified_name: ctx.qualify(ident),
                     kind: SymbolKind::Struct,

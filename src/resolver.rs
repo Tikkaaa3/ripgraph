@@ -3315,6 +3315,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     };
     // Swift parameter lists from the S2 blobs; the legacy loader reads stored signatures.
     let mut swift_sigs_s2: Option<Vec<(i64, crate::swift_args::SwiftSig)>> = None;
+    let mut java_headers: HashMap<i64, String> = HashMap::default();
     let (
         files,
         symbols,
@@ -3389,6 +3390,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 ));
                 symbols.extend(std::mem::take(&mut d.symbols).into_iter().filter(|s| !resolver_ignores(s)));
                 swift_sigs.extend(std::mem::take(&mut d.swift_sigs));
+                java_headers.extend(std::mem::take(&mut d.java_headers));
                 headings.append(&mut d.headings);
                 fn_returns.append(&mut d.fn_returns);
                 if let Some(def) = d.default_export {
@@ -5022,7 +5024,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             reader
                 .signatures_for_ids(&ids)?
                 .into_iter()
-                .filter_map(|(id, sig)| Some((id, crate::java_overload::param_types(&sig)?)))
+                .filter_map(|(id, sig)| {
+                    let sig = java_headers.get(&id).unwrap_or(&sig);
+                    Some((id, crate::java_overload::param_types(sig)?))
+                })
                 .collect()
         }
     };
