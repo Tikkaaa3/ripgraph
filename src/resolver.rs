@@ -1322,9 +1322,10 @@ fn java_class_kind(k: SymbolKind) -> bool {
     )
 }
 
-/// Among candidates that are copies of one file in two source trees (`guava/src/x/A.java`,
+/// Among candidates that are copies of one file in several source trees (`guava/src/x/A.java`,
 /// `android/guava/src/x/A.java`), keep the copy that shares the most leading directories with
-/// the caller; keep all when the caller is equally close to each.
+/// the caller. When the caller is equally close to each (`guava-tests/..`), a Java class is the
+/// main tree's, the one with the shortest path; in other languages both stay.
 fn prefer_caller_tree<T>(cands: &mut Vec<T>, caller_path: &str, paths: &[&str]) {
     if cands.len() < 2 || paths.len() != cands.len() {
         return;
@@ -1333,69 +1334,36 @@ fn prefer_caller_tree<T>(cands: &mut Vec<T>, caller_path: &str, paths: &[&str]) 
     let under = |a: &str, b: &str| {
         a.len() > b.len() && a.ends_with(b) && a.as_bytes()[a.len() - b.len() - 1] == b'/'
     };
-    let twin = |a: &str, b: &str| under(a, b) || under(b, a);
-    let has_twin = |i: usize| paths.iter().enumerate().any(|(j, p)| j != i && twin(paths[i], p));
-    if !(0..paths.len()).any(has_twin) {
-        java_copies_keep_main(cands, caller_path, paths);
-        return;
-    }
+    // Java: the file name, directory and package of each path.
+    let java: Vec<Option<(&str, &str, &str)>> = paths
+        .iter()
+        .map(|p| {
+            p.ends_with(".java").then(|| {
+                let (dir, base) = p.rsplit_once('/').unwrap_or(("", p));
+                (base, dir, java_package_dir(p))
+            })
+        })
+        .collect();
+    let copies = |i: usize, j: usize| match (java[i], java[j]) {
+        (Some((base, dir, pkg)), Some((base2, dir2, pkg2))) => {
+            // `guava-gwt/src-super/x/super/x/A.java` has no source root: its directory only ends
+            // with the package.
+            let in_pkg = |dir: &str, pkg: &str| !pkg.is_empty() && (dir == pkg || under(dir, pkg));
+            base == base2 && paths[i] != paths[j] && (in_pkg(dir, pkg2) || in_pkg(dir2, pkg))
+        }
+        _ => under(paths[i], paths[j]) || under(paths[j], paths[i]),
+    };
     let depth: Vec<usize> = paths
         .iter()
         .map(|p| crate::graph::shared_dir_prefix_depth(caller_path, p))
         .collect();
-    // Drop a candidate whose twin is strictly closer to the caller.
-    let keep: Vec<bool> = (0..paths.len())
-        .map(|i| {
-            !(0..paths.len()).any(|j| j != i && twin(paths[i], paths[j]) && depth[j] > depth[i])
-        })
-        .collect();
-    let kept_paths: Vec<&str> = paths.iter().zip(&keep).filter(|(_, k)| **k).map(|(p, _)| *p).collect();
+    let better = |j: usize, i: usize| {
+        depth[j] > depth[i] || (depth[j] == depth[i] && java[i].is_some() && paths[j].len() < paths[i].len())
+    };
+    let keep: Vec<bool> =
+        (0..paths.len()).map(|i| !(0..paths.len()).any(|j| better(j, i) && copies(i, j))).collect();
     let mut k = keep.iter();
     cands.retain(|_| *k.next().unwrap_or(&true));
-    java_copies_keep_main(cands, caller_path, &kept_paths);
-}
-
-/// Copies of one Java class in several source trees that none of them shares with the caller
-/// (`guava/src/..`, `android/guava/src/..` and `guava-gwt/src-super/../super/..` for a caller in
-/// `guava-tests/`): keep the main tree's copy, the one with the shortest path.
-fn java_copies_keep_main<T>(cands: &mut Vec<T>, caller_path: &str, paths: &[&str]) {
-    if cands.len() < 2 || paths.len() != cands.len() || !paths.iter().all(|p| p.ends_with(".java")) {
-        return;
-    }
-    let Some(main) = (0..paths.len()).min_by_key(|&i| (paths[i].len(), paths[i])) else {
-        return;
-    };
-    let main_path = paths[main];
-    let (main_dir, base) = main_path.rsplit_once('/').unwrap_or(("", main_path));
-    let pkg = java_package_dir(main_path);
-    let copy_of_main = |p: &str| {
-        let (dir, b) = p.rsplit_once('/').unwrap_or(("", p));
-        b == base && (dir == main_dir || (!pkg.is_empty() && (dir == pkg || dir.ends_with(&format!("/{pkg}")))))
-    };
-    if !paths.iter().all(|p| copy_of_main(p)) {
-        return;
-    }
-    // A caller inside one of the trees keeps that tree's copy; otherwise the main tree's.
-    let depth: Vec<usize> = paths.iter().map(|p| crate::graph::shared_dir_prefix_depth(caller_path, p)).collect();
-    let max_d = depth.iter().copied().max().unwrap_or(0);
-    let main = if depth.iter().any(|&d| d != max_d) {
-        let closest: Vec<usize> = (0..paths.len()).filter(|&i| depth[i] == max_d).collect();
-        if closest.len() != 1 {
-            return;
-        }
-        closest[0]
-    } else {
-        if paths.iter().filter(|p| p.len() == main_path.len()).count() > 1 {
-            return;
-        }
-        main
-    };
-    let mut i = 0usize;
-    cands.retain(|_| {
-        let keep = i == main;
-        i += 1;
-        keep
-    });
 }
 
 /// The platform family of a Kotlin multiplatform source set named in `path` (`ktor-io/jvm/src`,
@@ -5505,6 +5473,30 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             &file_by_id,
                         );
                     }
+                    // A top-level class of the caller's package needs no import (`ContiguousSet
+                    // extends ImmutableSortedSet`): the same directory first, then the package in
+                    // another source root. When the class is copied (`android/guava/src/p`,
+                    // `guava-gwt/src-super/..`), the copy in the caller's own tree.
+                    if scoped_chosen.is_empty() && supertype_name == short_sup {
+                        let src_path = file_by_id.get(file_id).map_or("", |f| f.path.as_str());
+                        let top: Vec<&ResolverSymbol> =
+                            java_cands.iter().copied().filter(|c| c.qualified_name() == c.name()).collect();
+                        let path_of = |c: &ResolverSymbol| file_by_id.get(&c.file_id).map_or("", |f| f.path.as_str());
+                        let same_dir: Vec<&ResolverSymbol> =
+                            top.iter().copied().filter(|c| parent_dir(path_of(c)) == parent_dir(src_path)).collect();
+                        if same_dir.len() == 1 {
+                            scoped_chosen = same_dir;
+                        } else if same_dir.is_empty() {
+                            let sp = java_package_dir(src_path);
+                            let mut pkg: Vec<&ResolverSymbol> =
+                                top.iter().copied().filter(|c| java_package_dir(path_of(c)) == sp).collect();
+                            let paths: Vec<&str> = pkg.iter().map(|c| path_of(c)).collect();
+                            prefer_caller_tree(&mut pkg, src_path, &paths);
+                            if pkg.len() == 1 {
+                                scoped_chosen = pkg;
+                            }
+                        }
+                    }
                 }
             }
             // PHP resolves an unqualified class name in the current namespace first (`class
@@ -5531,7 +5523,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let (chosen, inh_weight) = if !scoped_chosen.is_empty() {
                 (scoped_chosen, 0.94)
             } else if let Some(targets) = syms_by_name.get(short_sup) {
-                let compat_targets: Vec<&ResolverSymbol> = targets
+                let mut compat_targets: Vec<&ResolverSymbol> = targets
                     .iter()
                     .copied()
                     .filter(|s| {
@@ -5546,6 +5538,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             }
                     })
                     .collect();
+                // Java: of two copies of one source tree, the superclass in the caller's own.
+                if let Some(sf) = src_file_opt.filter(|f| f.language == Language::Java) {
+                    let paths: Vec<&str> = compat_targets
+                        .iter()
+                        .map(|s| file_by_id.get(&s.file_id).map_or("", |f| f.path.as_str()))
+                        .collect();
+                    prefer_caller_tree(&mut compat_targets, &sf.path, &paths);
+                }
                 let preferred: Vec<&ResolverSymbol> = compat_targets
                     .iter()
                     .copied()
@@ -11226,6 +11226,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // `transport.handle_request(...)` -> `BaseTransport::handle_request`), also link to
         // subclass overrides (`MockTransport::handle_request`, `WSGITransport::handle_request`, ...)
         // at weight 0.78 (< 0.80 cycle gate so cycles stays cycle-free while impact/dead see overrides).
+        let path_of = |m: &ResolverSymbol| file_by_id.get(&m.file_id).map_or("", |f| f.path.as_str());
         if !resolved.is_empty() {
             let mut poly_overrides: Vec<&ResolverSymbol> = Vec::new();
             let mut existing_ids: HashSet<i64> = resolved.iter().map(|(s, _, _)| s.id).collect();
@@ -11346,6 +11347,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                     }
                 }
+                if src_file.language == Language::Java {
+                    let paths: Vec<&str> = found_for_base.iter().map(|m| path_of(m)).collect();
+                    prefer_caller_tree(&mut found_for_base, &src_file.path, &paths);
+                }
                 if !found_for_base.is_empty() && found_for_base.len() <= 10 {
                     for ov in found_for_base {
                         if existing_ids.insert(ov.id) {
@@ -11357,6 +11362,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             for ov in poly_overrides {
                 resolved.push((ov, 0.78, "polymorphic_override"));
             }
+        }
+        // Java: a call reaches one copy of a class, the one in the caller's tree.
+        if src_file.language == Language::Java && resolved.len() > 1 {
+            let paths: Vec<&str> = resolved.iter().map(|(m, _, _)| path_of(m)).collect();
+            prefer_caller_tree(&mut resolved, &src_file.path, &paths);
         }
 
         // Kotlin multiplatform: a declaration in a source set of another platform family is not
