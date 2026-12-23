@@ -21,7 +21,7 @@ pub enum CallResult {
     OutsideGuess = 5,
     /// The class of the receiver is known and has no such member. It has a base outside the repo.
     LibraryMember = 6,
-    /// The class of the receiver and all its bases are known, and none has such a member.
+    /// The class of the receiver is declared, all its bases are known, and none has such a member.
     NoMember = 7,
     /// Calls a local variable or a parameter.
     LocalValue = 8,
@@ -33,6 +33,9 @@ pub enum CallResult {
     NotVisible = 11,
     /// A reference the parser stores beside the calls (a type, a value, a property).
     Reference = 12,
+    /// The class of the receiver is known and may have such a member, but not which one: overloads,
+    /// a function in a field, an abstract member.
+    MemberUnclear = 13,
 }
 
 impl CallResult {
@@ -40,7 +43,7 @@ impl CallResult {
         use CallResult::*;
         [
             Unknown, Linked, Guessed, Capped, Outside, OutsideGuess, LibraryMember, NoMember, LocalValue,
-            NoType, UnclearType, NotVisible, Reference,
+            NoType, UnclearType, NotVisible, Reference, MemberUnclear,
         ]
         .get(code as usize)
         .copied()
@@ -89,15 +92,15 @@ pub fn at(blob: &[u8], index: usize) -> CallResult {
 fn stored_results_come_back() {
     let mut results = CallResults::new();
     results.set(CallResult::Outside);
-    for code in 0..14 {
+    for code in 0..15 {
         results.next();
         results.set(CallResult::from_code(code));
     }
     let blob = results.into_blob();
-    for code in 0..13 {
+    for code in 0..14 {
         assert_eq!(at(&blob, code) as usize, code);
     }
-    assert_eq!(at(&blob, 13), CallResult::Unknown);
+    assert_eq!(at(&blob, 14), CallResult::Unknown);
     assert_eq!(at(&blob, 99), CallResult::Unknown);
     assert_eq!(at(&[], 0), CallResult::Unknown);
 }

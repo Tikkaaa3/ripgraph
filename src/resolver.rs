@@ -4415,6 +4415,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut rust_external_bindings: HashMap<i64, NameSet> = HashMap::new();
     let mut py_external_bindings: HashMap<i64, NameSet> = HashMap::new();
     let mut ts_external_bindings: HashMap<i64, NameSet> = HashMap::new();
+    // Names imported from a module that was not found although the repo has a folder or file of that
+    // name (a package whose source root nothing declares): they may well be the repo's.
+    let mut unsure_bindings: HashMap<i64, NameSet> = HashMap::new();
 
     // Every Go file implicitly sees all non-test sibling `.go` files in the same package directory
     {
@@ -4484,7 +4487,41 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         rust_ext: NameSet,
         py_ext: NameSet,
         ts_ext: NameSet,
+        unsure: NameSet,
     }
+
+    // Python: only what an import can start with, which is not a module inside a package.
+    let packages: HashSet<&str> = files.iter().filter_map(|f| f.path.strip_suffix("/__init__.py")).collect();
+    let mut folder_names: HashSet<&str> = HashSet::new();
+    for f in &files {
+        match f.language {
+            Language::TypeScript | Language::Tsx | Language::JavaScript => folder_names.extend(parent_dir(&f.path).split('/')),
+            Language::Python => {
+                let mut path = f.path.strip_suffix(".py").unwrap_or(&f.path);
+                while !path.is_empty() {
+                    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                    if !packages.contains(dir) {
+                        folder_names.insert(name);
+                    }
+                    path = dir;
+                }
+            }
+            _ => {}
+        }
+    }
+    let may_be_in_repo = |lang: Language, module: &str| -> bool {
+        if module.starts_with(['.', '~', '#']) || module.starts_with("@/") {
+            return true;
+        }
+        let package = if lang == Language::Python {
+            module.split('.').next()
+        } else if module.starts_with('@') {
+            module.split('/').nth(1)
+        } else {
+            module.split('/').next()
+        };
+        package.is_some_and(|name| folder_names.contains(name))
+    };
 
     let resolve_file_imports =
         |file_id: &i64, idxs: &[usize], raw_imports: &RawImports,
@@ -4505,6 +4542,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let mut f_rust_ext: HashSet<String> = HashSet::new();
             let mut f_py_ext: HashSet<String> = HashSet::new();
             let mut f_ts_ext: HashSet<String> = HashSet::new();
+            let mut f_unsure: HashSet<String> = HashSet::new();
 
             for &idx in idxs {
                 let (_, raw_module_orig, imported_name, alias, line) = raw_imports.get(idx);
@@ -4685,6 +4723,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             });
                         if let Some(k) = local_sym {
                             if k != "*" && !k.is_empty() {
+                                if may_be_in_repo(src_file.language, raw_module) {
+                                    f_unsure.insert(k.clone());
+                                }
                                 f_py_ext.insert(k);
                             }
                         }
@@ -4700,6 +4741,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         });
                         if let Some(k) = local_sym {
                             if k != "*" && !k.is_empty() {
+                                if may_be_in_repo(src_file.language, raw_module) {
+                                    f_unsure.insert(k.clone());
+                                }
                                 f_ts_ext.insert(k);
                             }
                         }
@@ -5002,6 +5046,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 rust_ext: NameSet::from_set(f_rust_ext),
                 py_ext: NameSet::from_set(f_py_ext),
                 ts_ext: NameSet::from_set(f_ts_ext),
+                unsure: NameSet::from_set(f_unsure),
             })
         };
     // Resolve and merge Layer 1 in file chunks (in file-id order, as one pass would) so only one
@@ -5064,6 +5109,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
             if !out.ts_ext.is_empty() {
                 ts_external_bindings.insert(out.fid, out.ts_ext);
+            }
+            if !out.unsure.is_empty() {
+                unsure_bindings.insert(out.fid, out.unsure);
             }
         }
     }
@@ -5945,6 +5993,33 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
     }
+    // Whether a class or one of its bases has a member `name` that the resolver did not pick: one of
+    // several overloads, a function in a field, or an abstract member, which Rust and Go do not index.
+    let may_have_member = |class: i64, name: &str, lang: Language| -> bool {
+        let mut seen = vec![class];
+        let mut at = 0;
+        while let Some(&id) = seen.get(at) {
+            at += 1;
+            let Some(sym) = sym_by_id.get(&id) else { continue };
+            let is_abstract = matches!(sym.kind, SymbolKind::Interface | SymbolKind::Trait);
+            if methods_by_class_id.contains_key(&(id, name))
+                || (is_abstract && (lang == Language::Go || (lang == Language::Rust && id == class)))
+                || (lang != Language::Java
+                    && (field_type_by_owner.contains_key(&(sym.name(), name))
+                        || sym_by_file_qname
+                            .get(&(sym.file_id, format!("{}::{name}", sym.qualified_name()).as_str()))
+                            .is_some()))
+            {
+                return true;
+            }
+            for &base in resolved_bases_by_sym_id.get(&id).into_iter().flatten() {
+                if !seen.contains(&base) {
+                    seen.push(base);
+                }
+            }
+        }
+        false
+    };
     // Build inheritance lookup for legacy fallback traversal. The lookups below borrow from
     // `raw_supertypes` and `fn_returns`, which stay alive, instead of copying ~10 strings per class.
     fn short_type_name(q: &str) -> &str {
@@ -8213,6 +8288,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // so inherited method lookup and polymorphic override dispatch stay strictly scoped to `T`!
         let mut dispatch_type: Option<String> = None;
         let mut dispatch_class_id: Option<i64> = None;
+        // The receiver's type is declared: it does not come from a name alone.
+        let mut type_is_declared = false;
+        // The result for a call on a name imported from a module that was not found.
+        let outside = |names: &[&str]| {
+            let unsure = unsure_bindings.get(file_id).is_some_and(|s| names.iter().any(|name| s.contains(name)));
+            if unsure { CallResult::OutsideGuess } else { CallResult::Outside }
+        };
+        // The class of a `super.save()`.
+        let mut super_of: Option<i64> = None;
 
         if kt_infix {
             // Resolved only by the Kotlin extension tier.
@@ -8264,6 +8348,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 || (src_file.language == Language::Php && recv_raw == "static")
             {
                 is_self_recv_call = true;
+                // Kotlin's `this` may be the receiver of a lambda.
+                type_is_declared = src_file.language != Language::Kotlin;
                 let enclosing_owner = owner_caller
                     .rsplit_once_cc()
                     .or_else(|| owner_caller.rsplit_once('.'))
@@ -8411,6 +8497,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         for dst in resolve_method_in_base_ids(cls.id, callee_name) {
                             resolved.push((dst, 0.95, "super_method"));
                         }
+                        super_of = Some(cls.id);
                     }
                     if resolved.is_empty() {
                         for dst in resolve_in_ancestors(
@@ -8452,7 +8539,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     || lookup_local_bind(first_seg).is_some()
                     || lookup_local_bind(recv_tail).is_some();
                 if is_py_ext && !has_local_shadow {
-                    results.set(CallResult::Outside);
+                    results.set(outside(&[first_seg, recv_tail]));
                     continue;
                 }
             }
@@ -8475,7 +8562,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     || lookup_recv_bind(first_seg).is_some()
                     || lookup_recv_bind(recv_tail).is_some();
                 if is_ts_ext && !has_local_shadow {
-                    results.set(CallResult::Outside);
+                    results.set(outside(&[first_seg, recv_tail]));
                     continue;
                 }
             }
@@ -9306,6 +9393,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 if let Some((type_name, ty_src)) = inferred_type {
                     let java_outer =
                         type_name.rsplit_once_cc().map(|(o, _)| o).filter(|_| src_file.language == Language::Java);
+                    type_is_declared = ty_src == TySource::Hierarchy;
                     let php_qualified = src_file.language == Language::Php && type_name.contains('\\');
                     let ty = if php_qualified {
                         type_name.rsplit('\\').next().unwrap_or(&type_name)
@@ -9987,7 +10075,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     {
                         has_known_external_type = true;
                         external_type_is_guess = false;
-                        external_type_unproven = false;
+                        external_type_unproven = outside(&[clean_type.as_str()]) != CallResult::Outside;
                     }
                 }
             }
@@ -10341,7 +10429,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 && !syms_by_file_name.contains_key(&(*file_id, callee_name.as_str()))
                 && lookup_local_bind(callee_name).is_none()
             {
-                results.set(CallResult::Outside);
+                results.set(outside(&[callee_name.as_str()]));
                 continue;
             }
             // Destructured local: `(key, from_value)` for `@destr:<key>` (true) / `@param:<key>` (false).
@@ -10373,7 +10461,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     && !syms_by_file_name.contains_key(&(*file_id, callee_name.as_str()))
                     && lookup_local_bind(callee_name).is_none()
                 {
-                    results.set(CallResult::Outside);
+                    results.set(outside(&[callee_name.as_str()]));
                     continue;
                 }
                 if let Some(local_tag) = lookup_local_bind(callee_name) {
@@ -12245,8 +12333,25 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 CallResult::LocalValue
             } else if external_type_is_guess || external_type_unproven {
                 CallResult::OutsideGuess
-            } else if let Some(class) = dispatch_class_id.filter(|_| is_self_recv_call || has_known_external_type) {
-                if library_below.contains(&class) { CallResult::LibraryMember } else { CallResult::NoMember }
+            } else if let Some(class) = super_of {
+                let bases = resolved_bases_by_sym_id.get(&class).into_iter().flatten();
+                if bases.into_iter().any(|&base| may_have_member(base, callee_name.as_str(), src_file.language)) {
+                    CallResult::MemberUnclear
+                } else if library_below.contains(&class) {
+                    CallResult::LibraryMember
+                } else {
+                    CallResult::NoMember
+                }
+            } else if let Some(class) = dispatch_class_id.filter(|_| is_self_recv_call || has_known_external_type || type_is_declared) {
+                if may_have_member(class, callee_name.as_str(), src_file.language) {
+                    CallResult::MemberUnclear
+                } else if library_below.contains(&class) {
+                    CallResult::LibraryMember
+                } else if type_is_declared {
+                    CallResult::NoMember
+                } else {
+                    CallResult::UnclearType
+                }
             } else if has_known_external_type {
                 CallResult::Outside
             } else if let Some(ty) = dispatch_type.as_deref() {

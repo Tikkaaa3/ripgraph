@@ -111,3 +111,52 @@ fn sync_gives_the_same_results_as_a_new_index() {
     ripgraph::index_repo(tmp.path(), 0, true).unwrap();
     assert_eq!(results(&tmp, "a.go"), synced);
 }
+
+#[test]
+fn super_knows_whether_the_base_is_a_library_class() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "p/Base.java", "package p;\nclass Base {\n  void many(int x) {}\n  void many(String x) {}\n  void many(long x) {}\n  void many(char x) {}\n}\n");
+    write_file(
+        &tmp,
+        "p/Use.java",
+        "package p;\nclass Use extends lib.Panel {\n  void wipe() { super.wipe(); }\n}\nclass Own extends Base {\n  void wipe() { super.wipe(); }\n  void go(Base b, Object x) { b.many(make(x)); }\n}\n",
+    );
+    write_file(&tmp, "p/Other.java", "package p;\nclass Other {\n  void wipe() {}\n}\nclass Third {\n  void wipe() {}\n}\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(result(&tmp, "p/Use.java", 3, "wipe"), LibraryMember);
+    assert_eq!(result(&tmp, "p/Use.java", 6, "wipe"), NoMember);
+    // Four overloads, and nothing tells which.
+    assert_eq!(result(&tmp, "p/Use.java", 7, "many"), MemberUnclear);
+}
+
+#[test]
+fn a_type_known_only_by_name_proves_nothing_about_its_members() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "src/shape.rs", "pub enum Shape {\n    Round(u8),\n}\npub struct Flat;\n\npub fn go() {\n    Shape::wipe();\n    Flat::wipe();\n}\n");
+    write_file(&tmp, "src/lib.rs", "mod shape;\nmod other;\n");
+    write_file(&tmp, "src/other.rs", "pub struct A;\nimpl A {\n    pub fn wipe() {}\n}\npub struct B;\nimpl B {\n    pub fn wipe() {}\n}\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    // The code names the type itself.
+    assert_eq!(result(&tmp, "src/shape.rs", 7, "wipe"), NoMember);
+    assert_eq!(result(&tmp, "src/shape.rs", 8, "wipe"), NoMember);
+}
+
+#[test]
+fn an_import_that_was_not_found_is_outside_only_when_the_repo_has_no_such_folder() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "core/python/mycore/__init__.py", "x = 1\n");
+    write_file(&tmp, "core/python/mycore/schema.py", "def build():\n    return 1\n");
+    write_file(&tmp, "web/kit/index.ts", "export function start() {}\n");
+    write_file(&tmp, "app/use.py", "from mycore import schema\nfrom missing import other\n\ndef go():\n    schema.build()\n    other.build()\n");
+    write_file(
+        &tmp,
+        "web/app/use.ts",
+        "import { start } from '@acme/kit';\nimport { stop } from '@acme/other';\nimport { near } from './gone';\n\nexport function go() {\n  start();\n  stop();\n  near();\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(result(&tmp, "app/use.py", 5, "build"), OutsideGuess);
+    assert_eq!(result(&tmp, "app/use.py", 6, "build"), Outside);
+    assert_eq!(result(&tmp, "web/app/use.ts", 6, "start"), OutsideGuess);
+    assert_eq!(result(&tmp, "web/app/use.ts", 7, "stop"), Outside);
+    assert_eq!(result(&tmp, "web/app/use.ts", 8, "near"), OutsideGuess);
+}
