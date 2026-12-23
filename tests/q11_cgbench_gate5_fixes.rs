@@ -446,3 +446,28 @@ fn java_overloads_of_the_class_come_before_the_superclass() {
     assert!(by_bytes.contains("CellTest.java"), "{by_bytes}");
     assert!(calls_at(&tmp, "CellTest.java", 6).iter().all(|c| !c.starts_with("IntCell::join")));
 }
+
+#[test]
+fn java_override_has_the_parameter_types_of_the_method_called() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/p/Matcher.java",
+        "package p;\npublic abstract class Matcher {\n    public abstract boolean fits(CharSequence a);\n    public abstract boolean fits(int[] a);\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/ExactMatcher.java",
+        "package p;\npublic class ExactMatcher extends Matcher {\n    public boolean fits(CharSequence a) {\n        return true;\n    }\n    public boolean fits(int[] a) {\n        return false;\n    }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/Use.java",
+        "package p;\npublic class Use {\n    boolean run(Matcher m, String s) {\n        return m.fits(s);\n    }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at4 = calls_at(&tmp, "Use.java", 4);
+    assert_eq!(at4.len(), 2, "{at4:?}");
+    let other = impact(&tmp, "src/main/java/p/ExactMatcher.java:L6", ImpactDirection::Callers);
+    assert!(!other.contains("Use.java"), "{other}");
+}

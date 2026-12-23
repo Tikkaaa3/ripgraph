@@ -13,6 +13,18 @@ pub(crate) struct JavaParams {
     varargs: bool,
 }
 
+impl JavaParams {
+    /// Whether a method with these parameters and one with `other`'s can be the same method in a
+    /// class and its subclass: equal types, where a type variable may stand for any class.
+    pub(crate) fn may_override(&self, other: &JavaParams) -> bool {
+        self.types.len() == other.types.len()
+            && self.types.iter().zip(&other.types).all(|(a, b)| {
+                let ((ea, da), (eb, db)) = (split_dims(a), split_dims(b));
+                a == b || da == db && (is_type_var(ea) || is_type_var(eb))
+            })
+    }
+}
+
 /// How an argument fits a parameter, worst to best.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 enum Fit {
@@ -483,6 +495,15 @@ mod tests {
         assert_eq!(p("void f(String a[], java.util.List<T>[][] b)").types, ["String[]", "List[][]"]);
         assert_eq!(p("<E extends Comparable<? super E>> void f(E[] e, F f)").types, ["Comparable[]", "F"]);
         assert_eq!(p("void f()").types, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_override_has_the_same_parameter_types() {
+        let p = |s: &str| param_types(s).unwrap();
+        assert!(p("f(T a, int b)").may_override(&p("f(String a, int b)")));
+        assert!(!p("f(String a)").may_override(&p("f(CharSequence a)")));
+        assert!(!p("f(T[] a)").may_override(&p("f(Iterable<T> a)")));
+        assert!(!p("f(T a)").may_override(&p("f(T a, T b)")));
     }
 
     #[test]

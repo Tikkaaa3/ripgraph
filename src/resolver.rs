@@ -11246,6 +11246,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         // at weight 0.78 (< 0.80 cycle gate so cycles stays cycle-free while impact/dead see overrides).
         let path_of = |m: &ResolverSymbol| file_by_id.get(&m.file_id).map_or("", |f| f.path.as_str());
         if !resolved.is_empty() {
+            // Java: a subclass method with other parameter types is another overload.
+            let other_overload = |base: &ResolverSymbol, sub: &ResolverSymbol| {
+                let params = |m: &ResolverSymbol| java_overload_params.get(&m.id);
+                src_file.language == Language::Java
+                    && matches!((params(base), params(sub)), (Some(b), Some(s)) if !b.may_override(s))
+            };
             let mut poly_overrides: Vec<&ResolverSymbol> = Vec::new();
             let mut existing_ids: HashSet<i64> = resolved.iter().map(|(s, _, _)| s.id).collect();
             for (dst, _w, reason) in &resolved {
@@ -11301,6 +11307,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     for ov in ov_list {
                                         if existing_ids.contains(&ov.id)
                                             || Some(ov.id) == src_sym_id
+                                            || other_overload(dst, ov)
                                         {
                                             continue;
                                         }
@@ -11345,6 +11352,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                     for ov in ov_list {
                                         if existing_ids.contains(&ov.id)
                                             || Some(ov.id) == src_sym_id
+                                            || other_overload(dst, ov)
                                         {
                                             continue;
                                         }
