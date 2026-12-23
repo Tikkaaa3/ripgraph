@@ -40,13 +40,6 @@ fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
         && src.qualified_name.as_bytes()[ancestor.qualified_name.len()..].starts_with(b"::")
 }
 
-/// A single identifier (`caddycmd`, `os`): no member access, call, index or type assertion.
-fn is_plain_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.starts_with(|c: char| c.is_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
-}
-
 impl CodeGraph {
     /// Python narrows a receiver at run time (`isinstance(report, SubtestReport)`), so an
     /// override linked at a call site is as likely a callee as the declared type's method.
@@ -209,29 +202,13 @@ pub struct CodeGraph {
     pub file_in: IdMap<Vec<usize>>,
     /// Raw AST calls indexed by `callee_name` for deterministic `coverage="exact"|"partial"` diagnostics.
     pub raw_calls_by_callee: HashMap<String, Vec<RawCall>>,
-    /// Files that see the `impact` target through a package or module import rather than a
-    /// file import (Kotlin `import pkg.*`, the same Kotlin package or Swift module).
-    pub extra_importers: HashSet<i64>,
-    /// Owner-type facts for the `impact` target, set by the lazy subgraph loader.
-    pub owner_facts: Option<OwnerFacts>,
+    /// Swift: the files that see the `impact` target through its module.
+    pub module_files: HashSet<i64>,
+    /// See `OpenCalls::any_receiver`; set by the lazy subgraph loader.
+    pub any_receiver: Option<bool>,
     /// Files the index skipped that call something named like the `impact` target.
     pub skipped_callers: Vec<String>,
 }
-
-/// Facts about an `impact` target's owner type used to judge same-name raw calls.
-#[derive(Debug, Default, Clone)]
-pub struct OwnerFacts {
-    /// Lower-case names of the owner's transitive subtypes.
-    pub inheritors: HashSet<String>,
-    /// Names of the owner's value members (enum entries, constants, fields, properties).
-    pub member_names: HashSet<String>,
-    /// Any conforming type may be a call's receiver: a Swift protocol, or an extension of a
-    /// type the repo does not declare.
-    pub any_conformer: bool,
-}
-
-/// Depth of the subtype walk in `OwnerFacts::inheritors`.
-pub const OWNER_INHERITOR_DEPTH: usize = 8;
 
 /// Symbol kinds that declare a type (an owner whose subtypes and members matter).
 pub fn is_owner_type_kind(k: SymbolKind) -> bool {
@@ -239,49 +216,6 @@ pub fn is_owner_type_kind(k: SymbolKind) -> bool {
         k,
         SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Enum
     )
-}
-
-/// `OwnerFacts` from the owner's declarations and members in the target's file, the owner's
-/// subtype names, and whether the repo declares a type named like the owner anywhere.
-pub fn owner_facts_from<'a>(
-    target: &Symbol,
-    lang: Option<crate::model::Language>,
-    target_file_syms: impl Iterator<Item = &'a Symbol>,
-    inheritors: HashSet<String>,
-    owner_type_declared: impl FnOnce(&str) -> bool,
-) -> OwnerFacts {
-    let Some(oq) = target.qualified_name.rsplit_once_cc().map(|(o, _)| o) else {
-        return OwnerFacts::default();
-    };
-    let mut owner_kinds: Vec<SymbolKind> = Vec::new();
-    let mut member_names: HashSet<String> = HashSet::new();
-    for s in target_file_syms {
-        if s.qualified_name == oq && is_owner_type_kind(s.kind) {
-            owner_kinds.push(s.kind);
-        } else if matches!(
-            s.kind,
-            SymbolKind::Field | SymbolKind::Property | SymbolKind::Constant | SymbolKind::Variable
-        ) && s.qualified_name.rsplit_once_cc().is_some_and(|(o, _)| o == oq)
-        {
-            member_names.insert(s.name.clone());
-        }
-    }
-    let any_conformer = lang == Some(crate::model::Language::Swift)
-        && (owner_kinds.contains(&SymbolKind::Interface)
-            || (owner_kinds.is_empty() && !owner_type_declared(oq.rsplit_cc().next().unwrap_or(oq))));
-    OwnerFacts {
-        inheritors,
-        member_names,
-        any_conformer,
-    }
-}
-
-/// A Swift type, or a Swift initializer: an `.init(..)` whose type the code does not name may
-/// build it, so `impact` counts unresolved ones in the files that see the type.
-pub fn swift_init_target(target: &Symbol, lang: Option<crate::model::Language>) -> bool {
-    lang == Some(crate::model::Language::Swift)
-        && (matches!(target.kind, SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum)
-            || (target.kind == SymbolKind::Method && target.name == "init"))
 }
 
 pub fn canonical_ident(s: &str) -> String {
@@ -347,14 +281,14 @@ impl CodeGraph {
             file_out,
             file_in,
             raw_calls_by_callee: HashMap::new(),
-            extra_importers: HashSet::new(),
-            owner_facts: None,
+            module_files: HashSet::new(),
+            any_receiver: None,
             skipped_callers: Vec::new(),
         }
     }
 
-    pub fn with_extra_importers(mut self, files: HashSet<i64>) -> Self {
-        self.extra_importers = files;
+    pub fn with_module_files(mut self, files: HashSet<i64>) -> Self {
+        self.module_files = files;
         self
     }
 
@@ -363,51 +297,15 @@ impl CodeGraph {
         self
     }
 
-    pub fn with_owner_facts(mut self, facts: Option<OwnerFacts>) -> Self {
-        self.owner_facts = facts;
+    pub fn with_any_receiver(mut self, any_receiver: bool) -> Self {
+        self.any_receiver = Some(any_receiver);
         self
     }
 
-    /// `OwnerFacts` from the symbols and edges in memory (a fully loaded graph).
-    fn owner_facts_in_memory(&self, target: &Symbol) -> OwnerFacts {
-        let Some(oq) = target.qualified_name.rsplit_once_cc().map(|(o, _)| o) else {
-            return OwnerFacts::default();
-        };
-        let file_syms: Vec<&Symbol> = self
-            .symbols_by_file
-            .get(&target.file_id)
-            .map(|v| v.iter().filter_map(|id| self.symbols.get(id)).collect())
-            .unwrap_or_default();
-        let mut frontier: Vec<i64> = file_syms
-            .iter()
-            .filter(|s| s.qualified_name == oq && is_owner_type_kind(s.kind))
-            .map(|s| s.id)
-            .collect();
-        let mut seen: HashSet<i64> = frontier.iter().copied().collect();
-        let mut inheritors: HashSet<String> = HashSet::new();
-        for _ in 0..OWNER_INHERITOR_DEPTH {
-            let mut next = Vec::new();
-            for id in &frontier {
-                for &ei in self.sym_in.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    let e = &self.edges[ei];
-                    if e.kind != EdgeKind::Inherits {
-                        continue;
-                    }
-                    if let Some(sid) = e.src_symbol_id.filter(|sid| seen.insert(*sid)) {
-                        if let Some(s) = self.symbols.get(&sid) {
-                            inheritors.insert(s.name.to_ascii_lowercase());
-                        }
-                        next.push(sid);
-                    }
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
-        }
-        let lang = self.files.get(&target.file_id).map(|f| f.language);
-        owner_facts_from(target, lang, file_syms.into_iter(), inheritors, |short| {
+    /// `OpenCalls::any_receiver` from the symbols in memory (a fully loaded graph).
+    fn any_receiver_in_memory(&self, target: &Symbol, lang: crate::model::Language) -> bool {
+        let ids = self.symbols_by_file.get(&target.file_id).into_iter().flatten();
+        crate::open_calls::any_receiver(target, lang, ids.filter_map(|id| self.symbols.get(id)), |short| {
             self.symbols
                 .values()
                 .any(|s| s.name == short && (is_owner_type_kind(s.kind) || s.kind == SymbolKind::TypeAlias))
@@ -2941,688 +2839,28 @@ impl CodeGraph {
                 .then_with(|| a.file_path.cmp(&b.file_path))
         });
 
-        // Deterministic completeness diagnostic: check `raw_calls_by_callee` for any calls matching
-        // `target.name` whose `(file_id, line)` was NOT statically resolved to any symbol.
-        // When `target` is a class/struct method (`Class::method`), scope unresolved hits to files that
-        // import `target.file_id`, equal `target.file_id`, or use a receiver mentioning the owning type
-        // so generic method names like `create`/`get`/`run` don't flood `<unresolved_same_name>` with 80+ noise sites!
-        // A guess (a name-only tier, one of several imported methods, one of several lambda
-        // members) to ANOTHER same-named symbol does not prove the site is not the target's.
-        let mut resolved_call_names_at_line: HashSet<(i64, usize, &str)> = HashSet::new();
-        // Those guesses by site, checked below against the site's receiver: a guess that is the
-        // more specific match still rules the site out.
-        let mut guessed_other_at_line: HashMap<(i64, usize, &str), Vec<i64>> = HashMap::new();
-        for e in &self.edges {
-            if e.kind == EdgeKind::Calls || e.kind == EdgeKind::References {
-                let guess = is_name_only_detail(&e.detail)
-                    || e.detail == "imported_file_method_multi"
-                    || (e.detail == "kotlin_lambda_member" && e.weight < 0.75);
-                if guess && e.dst_symbol_id != Some(target.id) {
-                    if let (Some(ln), Some(dst_id)) = (e.line, e.dst_symbol_id) {
-                        if let Some(dst_sym) = self.symbols.get(&dst_id) {
-                            guessed_other_at_line
-                                .entry((e.src_file_id, ln, dst_sym.name.as_str()))
-                                .or_default()
-                                .push(dst_id);
-                        }
-                    }
-                    continue;
-                }
-                if let (Some(ln), Some(dst_id)) = (e.line, e.dst_symbol_id) {
-                    if let Some(dst_sym) = self.symbols.get(&dst_id) {
-                        resolved_call_names_at_line.insert((
-                            e.src_file_id,
-                            ln,
-                            dst_sym.name.as_str(),
-                        ));
-                    }
-                }
-            }
-        }
-        let owner_type_lower: Option<String> = target
-            .qualified_name
-            .rsplit_once_cc()
-            .map(|(owner, _)| owner.rsplit_cc().next().unwrap_or(owner).to_ascii_lowercase())
-            .filter(|o| o.len() >= 3);
-        let importing_files: HashSet<i64> = if owner_type_lower.is_some() {
-            let mut s: HashSet<i64> = self
-                .file_in
-                .get(&target.file_id)
-                .map(|idxs| {
-                    idxs.iter()
-                        .filter_map(|&i| {
-                            let e = &self.edges[i];
-                            if e.kind == EdgeKind::Imports {
-                                Some(e.src_file_id)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            s.insert(target.file_id);
-            s.extend(self.extra_importers.iter().copied());
-            s
-        } else {
-            HashSet::new()
-        };
-
+        // The calls that no link explains but that may still reach the target.
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
-        // A non-exported top-level TS/JS function / constant / class of a (non-test) ES module cannot be
-        // reached from another TS/JS file at all, so same-name calls there are never its callers (they are
-        // locals, other modules' functions, or framework globals). Same rule as the resolver's visibility gate.
-        let is_js_lang = |l: crate::model::Language| {
-            matches!(
-                l,
-                crate::model::Language::TypeScript
-                    | crate::model::Language::Tsx
-                    | crate::model::Language::JavaScript
-            )
-        };
-        let target_unimportable = self.files.get(&target.file_id).is_some_and(|f| {
-            is_js_lang(f.language) && f.is_module && !f.is_test
-        }) && !target.exported
-            && matches!(
-                target.kind,
-                SymbolKind::Function | SymbolKind::Constant | SymbolKind::Class
-            )
-            && !target.qualified_name.contains("::")
-            && !target.signature.starts_with("@nested ")
-            && !target.signature.starts_with("@escaping ")
-            && !target.signature.starts_with("declare ")
-            && !target.signature.contains("export default");
-        let target_is_nested = target.signature.starts_with("@nested ");
-        let target_cs_ext = target.kind == SymbolKind::Method
-            && crate::store::interface::is_csharp_extension(&target.signature)
-            && self.files.get(&target.file_id).is_some_and(|f| f.language == crate::model::Language::CSharp);
-        // The owner type: its transitive inheritors (a `self` call there can reach the target),
-        // its own members (an enum entry or constant receiver is a value of the owner), and
-        // whether any conforming type may be the receiver (a Swift protocol, or an extension of a
-        // type the repo does not declare). A lazily loaded subgraph gets them from the store.
-        let facts_computed;
-        let facts: &OwnerFacts = match &self.owner_facts {
-            Some(f) => f,
-            None => {
-                facts_computed = self.owner_facts_in_memory(&target);
-                &facts_computed
-            }
-        };
-        let target_nested_owner = if target_is_nested {
-            target.qualified_name.rsplit_once_cc().map(|(o, _)| o)
-        } else {
-            None
-        };
-        if let Some(raw_list) = self.raw_calls_by_callee.get(&target.name) {
-            for RawCall { file_id: fid, caller: caller_qname, receiver: recv, line, .. } in raw_list {
-                if target_unimportable
-                    && *fid != target.file_id
-                    && self.files.get(fid).is_some_and(|f| is_js_lang(f.language))
-                {
-                    continue;
-                }
-                // A bare recursive call inside another file's same-named function calls that function
-                // (the resolver omits self-edges), never this target.
-                if recv.is_none()
-                    && *fid != target.file_id
-                    && caller_qname.rsplit_cc().next() == Some(target.name.as_str())
-                {
-                    continue;
-                }
-                if target_is_nested {
-                    if *fid != target.file_id {
-                        continue;
-                    }
-                    if let Some(owner_q) = target_nested_owner {
-                        let in_owner_subtree = caller_qname == owner_q
-                            || (caller_qname.len() > owner_q.len() + 2
-                                && caller_qname.starts_with(owner_q)
-                                && caller_qname.as_bytes()[owner_q.len()..].starts_with(b"::"));
-                        if !in_owner_subtree {
-                            continue;
-                        }
-                    }
-                }
-                if recv.as_deref() == Some("@type")
-                    || recv.as_deref() == Some("@val")
-                    || recv.as_deref() == Some("@py_task")
-                    || recv
-                        .as_deref()
-                        .map(|r| r.starts_with("@val:") || r.starts_with("@py_task:"))
-                        .unwrap_or(false)
-                {
-                    continue;
-                }
-                let is_py_prop_raw = recv
-                    .as_deref()
-                    .map(|r| r.starts_with("@prop:"))
-                    .unwrap_or(false);
-                let is_py_prop_set_raw = recv
-                    .as_deref()
-                    .map(|r| r.starts_with("@prop_set:"))
-                    .unwrap_or(false);
-                let target_is_py_prop = target.signature.starts_with("@property ");
-                let target_is_py_setter = target.signature.starts_with("@setter ");
-                if is_py_prop_raw && !target_is_py_prop {
-                    continue;
-                }
-                if is_py_prop_set_raw && !target_is_py_setter {
-                    continue;
-                }
-                // Skip obvious Rust stdlib module calls (`std::fs::remove_file`, `fs::remove_file`, `io::...`)
-                // so stdlib functions never pollute `<unresolved_same_name>` for local functions with the same name.
-                if let Some(r) = recv.as_deref() {
-                    let clean_r = r.trim().trim_start_lit("::").trim_end_lit("::");
-                    let first_seg = clean_r.split("::").next().unwrap_or("");
-                    let tail_seg = clean_r.rsplit_cc().next().unwrap_or(clean_r);
-                    let is_rust_file = self
-                        .files
-                        .get(fid)
-                        .map(|f| f.language == crate::model::Language::Rust)
-                        .unwrap_or(false);
-                    if is_rust_file
-                        && (matches!(first_seg, "std" | "core" | "alloc")
-                            || matches!(
-                                tail_seg,
-                                "fs" | "io"
-                                    | "env"
-                                    | "mem"
-                                    | "ptr"
-                                    | "cmp"
-                                    | "fmt"
-                                    | "str"
-                                    | "slice"
-                                    | "sync"
-                                    | "thread"
-                                    | "time"
-                                    | "path"
-                                    | "net"
-                                    | "process"
-                                    | "ffi"
-                                    | "os"
-                            ))
-                    {
-                        continue;
-                    }
-                }
-                if resolved_call_names_at_line.contains(&(*fid, *line, target.name.as_str())) {
-                    continue;
-                }
-                // A guess to another same-named symbol rules the site out when it is the more
-                // specific match: the receiver names the guessed symbol's owner type and not the
-                // target's (`val.(ConfigLoader).LoadConfig()`), or the guessed symbol is in the
-                // calling file or a file it imports while the target is in another file.
-                if let Some(dsts) = guessed_other_at_line.get(&(*fid, *line, target.name.as_str())) {
-                    let rl = recv.as_deref().unwrap_or("").to_ascii_lowercase();
-                    let target_owner_l = target
-                        .qualified_name
-                        .rsplit_once_cc()
-                        .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o).to_ascii_lowercase())
-                        .unwrap_or_default();
-                    let names_target_owner = target_owner_l.len() >= 3 && rl.contains(&target_owner_l);
-                    let caller_imports = |dst_file: i64| {
-                        self.file_out.get(fid).is_some_and(|v| {
-                            v.iter().any(|&i| {
-                                let e = &self.edges[i];
-                                e.kind == EdgeKind::Imports && e.dst_file_id == dst_file
-                            })
-                        })
-                    };
-                    let more_specific = *fid != target.file_id
-                        && !names_target_owner
-                        && dsts.iter().filter_map(|d| self.symbols.get(d)).any(|d| {
-                            let d_owner_l = d
-                                .qualified_name
-                                .rsplit_once_cc()
-                                .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o).to_ascii_lowercase())
-                                .unwrap_or_default();
-                            (d_owner_l.len() >= 3 && rl.contains(&d_owner_l))
-                                || d.file_id == *fid
-                                || (caller_imports(d.file_id) && !caller_imports(target.file_id))
-                        });
-                    if more_specific {
-                        continue;
-                    }
-                }
-                // Inside the target's own body, a bare or `self`-like call that no edge resolved is
-                // treated as recursion the resolver left unlinked (or a call to the parent's method);
-                // a call on another receiver (a call result, a local) may be a real unlinked site.
-                if *fid == target.file_id && *line >= target.start_line && *line <= target.end_line {
-                    let self_like = match recv.as_deref().map(str::trim) {
-                        None | Some("") => true,
-                        Some(r) => {
-                            matches!(
-                                r,
-                                "self" | "this" | "$this" | "Self" | "static" | "cls" | "super"
-                                    | "parent" | "base" | "@implicit"
-                            ) || r.starts_with("this@")
-                                || r.starts_with("super@")
-                        }
-                    };
-                    if self_like {
-                        continue;
-                    }
-                    // Another receiver in the target's own body is usually delegation to another
-                    // type's same-named method (`os.Open(name)` in `OsFS.Open`, `self.seq.is_exact()`
-                    // in `is_exact`). It may be the target only when the receiver names the owner
-                    // type, or is a parameter the signature declares with the owner type
-                    // (`other.compareTo(..)` in `compareTo(Foo other)`).
-                    let r = recv.as_deref().map(str::trim).unwrap_or("");
-                    let owner_short = target
-                        .qualified_name
-                        .rsplit_once_cc()
-                        .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o))
-                        .unwrap_or("");
-                    let rl = r.to_ascii_lowercase();
-                    let names_owner = !owner_short.is_empty() && rl.contains(&owner_short.to_ascii_lowercase());
-                    let root = r
-                        .trim_start_matches(['&', '*', '$', '('])
-                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .next()
-                        .unwrap_or("");
-                    let param_of_owner_type = !root.is_empty()
-                        && !owner_short.is_empty()
-                        && target.signature.split_once('(').is_some_and(|(_, params)| {
-                            params.split([',', '(', ')']).any(|p| {
-                                let words: Vec<&str> = p
-                                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                                    .filter(|w| !w.is_empty())
-                                    .collect();
-                                words.contains(&root) && words.contains(&owner_short)
-                            })
-                        });
-                    if !names_owner && !param_of_owner_type {
-                        continue;
-                    }
-                }
-                // Skip raw calls in incompatible languages (e.g. `.mjs` script vs `.rs` target)
-                let src_lang = self.files.get(fid).map(|f| f.language);
-                let tgt_lang = self.files.get(&target.file_id).map(|f| f.language);
-                if matches!((src_lang, tgt_lang), (Some(sl), Some(tl)) if !sl.can_call(tl)) {
-                    continue;
-                }
-                // When targeting a free function (no enclosing struct/class), exclude dot-method calls
-                // like `self.clean_unused_images(cx)` or `meta.is_file()` in Rust (which cannot invoke
-                // a bare free function) and `self.`/`this.`/`super.` method calls in any language.
-                if owner_type_lower.is_none() && target.kind == SymbolKind::Function {
-                    if recv.is_none()
-                        && src_lang == Some(crate::model::Language::Python)
-                        && matches!(
-                            target.name.as_str(),
-                            "print"
-                                | "format"
-                                | "open"
-                                | "set"
-                                | "list"
-                                | "dict"
-                                | "type"
-                                | "id"
-                                | "dir"
-                                | "min"
-                                | "max"
-                                | "sum"
-                                | "all"
-                                | "any"
-                                | "next"
-                                | "iter"
-                                | "len"
-                                | "str"
-                                | "int"
-                                | "repr"
-                                | "hash"
-                                | "input"
-                                | "range"
-                                | "zip"
-                                | "map"
-                                | "filter"
-                        )
-                    {
-                        continue;
-                    }
-                    if let Some(r) = recv.as_deref() {
-                        let rt = r.trim();
-                        if matches!(rt, "self" | "this" | "Self" | "cls" | "super")
-                            || rt.starts_with("self.")
-                            || rt.starts_with("this.")
-                            || rt.starts_with("super(")
-                        {
-                            continue;
-                        }
-                        if src_lang == Some(crate::model::Language::Rust)
-                            && !rt.contains("::")
-                            && rt
-                                .chars()
-                                .next()
-                                .map(|c| c.is_ascii_lowercase() || c == '_')
-                                .unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        // Go reaches a free function through a package name only
-                        // (`caddycmd.LoadConfig`): a call on a value (`x.y.F()`, `f().F()`) is a
-                        // method call.
-                        // Go package names are lower case, so `ConfigLoader` (from
-                        // `val.(ConfigLoader)`) is a type.
-                        if src_lang == Some(crate::model::Language::Go)
-                            && (!is_plain_ident(rt) || rt.starts_with(|c: char| c.is_uppercase()))
-                        {
-                            continue;
-                        }
-                    }
-                }
-                if let Some(ref owner_l) = owner_type_lower {
-                    // A bare call (`print("hi")`, `format(...)`) with NO receiver cannot invoke
-                    // a class/struct method (`Console::print`) in Python/Rust/TS/JS/Go, where
-                    // `self.`/`this.` is mandatory; in Java/C#/C++/Ruby/PHP, bare calls inside the
-                    // same class or subclass CAN invoke a method, so keep them when in-scope.
-                    let bare_method_possible = matches!(
-                        src_lang,
-                        Some(
-                            crate::model::Language::Java
-                                | crate::model::Language::CSharp
-                                | crate::model::Language::Cpp
-                                | crate::model::Language::Ruby
-                                | crate::model::Language::Php
-                                | crate::model::Language::Kotlin
-                                | crate::model::Language::Swift
-                        )
-                    );
-                    if recv.is_none() && target.kind == SymbolKind::Method && !bare_method_possible {
-                        continue;
-                    }
-                    // When target is a scoped `Type::method` (e.g. `SearcherBuilder::new`, `Store::clean_unused_images`),
-                    // skip `self.`/`this.` calls from a DIFFERENT unrelated enclosing `impl OtherType`
-                    // (keep `super`/`parent` and calls from classes that inherit from `owner_l`).
-                    if let Some(r) = recv.as_deref() {
-                        let rt = r
-                            .strip_prefix("@prop:")
-                            .or_else(|| r.strip_prefix("@prop_set:"))
-                            .unwrap_or(r)
-                            .trim();
-                        if matches!(rt, "self" | "this" | "$this" | "Self" | "cls") {
-                            if let Some((caller_owner, _)) = caller_qname
-                                .rsplit_once_cc()
-                                .or_else(|| caller_qname.rsplit_once('.'))
-                            {
-                                let co_short = caller_owner
-                                    .rsplit_cc()
-                                    .next()
-                                    .unwrap_or(caller_owner)
-                                    .rsplit('.')
-                                    .next()
-                                    .unwrap_or(caller_owner)
-                                    .to_ascii_lowercase();
-                                let is_related_owner = co_short.is_empty()
-                                    || co_short == *owner_l
-                                    || facts.inheritors.contains(&co_short)
-                                    || self.sym_in.get(&target.id).is_some_and(|ins| {
-                                        ins.iter().any(|&ei| {
-                                            let e = &self.edges[ei];
-                                            e.kind == EdgeKind::Inherits
-                                                && e.src_symbol_id
-                                                    .and_then(|sid| self.symbols.get(&sid))
-                                                    .is_some_and(|s| {
-                                                        s.name.eq_ignore_ascii_case(&co_short)
-                                                    })
-                                        })
-                                    });
-                                if !is_related_owner {
-                                    continue;
-                                }
-                            }
-                        }
-                        // In Rust, a lowercase dot-method call (`cx.new(...)`) can NEVER invoke an
-                        // associated function that takes no `self` receiver (`Workspace::new(cx: &mut Context<Self>)`).
-                        if src_lang == Some(crate::model::Language::Rust)
-                            && !rt.contains("::")
-                            && rt
-                                .chars()
-                                .next()
-                                .map(|c| c.is_ascii_lowercase() || c == '_')
-                                .unwrap_or(false)
-                        {
-                            let after_fn = target
-                                .signature
-                                .find("fn ")
-                                .map(|i| &target.signature[i + 3..])
-                                .unwrap_or(&target.signature);
-                            let has_self = after_fn
-                                .find('(')
-                                .map(|open| {
-                                    let fp = after_fn[open + 1..]
-                                        .split([',', ')'])
-                                        .next()
-                                        .unwrap_or("")
-                                        .trim();
-                                    let mut s = fp.trim_start_matches('&').trim_start();
-                                    if s.starts_with('\'') {
-                                        s = s
-                                            .split_once(char::is_whitespace)
-                                            .map(|(_, r)| r.trim_start())
-                                            .unwrap_or("");
-                                    }
-                                    if let Some(am) = s.strip_prefix("mut") {
-                                        if am
-                                            .chars()
-                                            .next()
-                                            .map(|c| c.is_ascii_whitespace())
-                                            .unwrap_or(false)
-                                        {
-                                            s = am.trim_start();
-                                        }
-                                    }
-                                    s.strip_prefix("self")
-                                        .map(|a| {
-                                            a.chars()
-                                                .next()
-                                                .map(|c| c.is_ascii_whitespace() || c == ':')
-                                                .unwrap_or(true)
-                                        })
-                                        .unwrap_or(false)
-                                })
-                                .unwrap_or(false);
-                            if !has_self {
-                                continue;
-                            }
-                        }
-                        let r_tail = r
-                            .rsplit_cc()
-                            .next()
-                            .unwrap_or(r)
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(r)
-                            .trim();
-                        if r_tail.len() >= 2
-                            && r_tail
-                                .chars()
-                                .next()
-                                .map(|c| c.is_ascii_uppercase())
-                                .unwrap_or(false)
-                            && r_tail != "Self"
-                            && r_tail.to_ascii_lowercase() != *owner_l
-                            // A call result (`Lookup().HasKey()`) is no type name, and a C#
-                            // extension method is called on values of other types
-                            // (`item.Owner.HasKey()`), PascalCase properties included.
-                            && !r_tail.ends_with(')')
-                            && !target_cs_ext
-                            && !facts.any_conformer
-                            && !facts.member_names.contains(r_tail)
-                        {
-                            continue;
-                        }
-                    }
-                    let recv_matches = recv
-                        .as_deref()
-                        .map(|r| {
-                            let rl = r.to_ascii_lowercase();
-                            let last = rl
-                                .rsplit(['.', ':', '>'])
-                                .next()
-                                .unwrap_or(rl.as_str())
-                                .trim_start_matches('$');
-                            rl.contains(owner_l.as_str())
-                                || (rl.len() >= 5 && owner_l.contains(rl.as_str()))
-                                || (last.len() >= 5 && owner_l.contains(last))
-                        })
-                        .unwrap_or(false);
-                    // Java classes of one package see each other without an import: a call on a
-                    // call result there (`delegate.getComparator().asComparator()`) may be the
-                    // target's. Plain variable receivers are left to the receiver checks, so
-                    // library calls (`list.size()`) in a large package never count.
-                    let java_same_pkg_call_result = recv.as_deref().is_some_and(|r| r.trim_end().ends_with(')'))
-                        // A static method is never called on a value.
-                        && !target.signature.split('(').next().unwrap_or("").split_whitespace().any(|w| w == "static")
-                        && match (self.files.get(fid), self.files.get(&target.file_id)) {
-                            (Some(cf), Some(tf)) => {
-                                cf.language == crate::model::Language::Java
-                                    && tf.language == crate::model::Language::Java
-                                    && crate::resolver::java_package_dir(&cf.path)
-                                        == crate::resolver::java_package_dir(&tf.path)
-                            }
-                            _ => false,
-                        };
-                    if !importing_files.contains(fid) && !recv_matches && !java_same_pkg_call_result {
-                        continue;
-                    }
-                }
-                if let Some(f) = self.files.get(fid) {
-                    unres_by_file.entry(f.path.clone()).or_default().push(*line);
+        let target_file = self.files.get(&target.file_id);
+        let open_calls = target_file.map(|file| {
+            let any_receiver = self.any_receiver.unwrap_or_else(|| self.any_receiver_in_memory(&target, file.language));
+            crate::open_calls::OpenCalls::new(&target, file, any_receiver, &self.module_files)
+        });
+        if let Some(open) = &open_calls {
+            let named = open.callee_names();
+            let calls = named.iter().filter_map(|name| self.raw_calls_by_callee.get(*name)).flatten();
+            for call in calls {
+                if let Some(from) = self.files.get(&call.file_id).filter(|from| open.may_reach(call, from)) {
+                    unres_by_file.entry(from.path.clone()).or_default().push(call.line);
                 }
             }
-        }
-        // For Python `__call__` targets (e.g. `Highlighter::__call__`), ambiguous callable-alias
-        // invocations like `highlighter(text)` or `self._highlighter(text)` have callee name
-        // `highlighter` rather than `__call__`. Surface unresolved calls whose lowercase/underscore
-        // callee name mentions the owning class name in files that import the target module so
-        // `coverage` honestly reports `partial` instead of silently saying `exact`!
-        if target.name == "__call__" {
-            if let Some(ref owner_l) = owner_type_lower {
-                if owner_l.len() >= 4
-                    && self
-                        .files
-                        .get(&target.file_id)
-                        .map(|f| f.language == crate::model::Language::Python)
-                        .unwrap_or(false)
-                {
-                    for (callee_k, raw_list) in &self.raw_calls_by_callee {
-                        if callee_k == "__call__" {
-                            continue;
-                        }
-                        let starts_var = callee_k
-                            .chars()
-                            .next()
-                            .map(|c| c.is_ascii_lowercase() || c == '_')
-                            .unwrap_or(false);
-                        if !starts_var || !callee_k.to_ascii_lowercase().contains(owner_l.as_str()) {
-                            continue;
-                        }
-                        for RawCall { file_id: fid, receiver: recv, line, .. } in raw_list {
-                            if !importing_files.contains(fid) {
-                                continue;
-                            }
-                            if recv
-                                .as_deref()
-                                .map(|r| {
-                                    r == "@type"
-                                        || r.starts_with("@prop:")
-                                        || r.starts_with("@prop_set:")
-                                })
-                                .unwrap_or(false)
-                            {
-                                continue;
-                            }
-                            if resolved_call_names_at_line.contains(&(*fid, *line, "__call__"))
-                                || resolved_call_names_at_line.contains(&(
-                                    *fid,
-                                    *line,
-                                    callee_k.as_str(),
-                                ))
-                            {
-                                continue;
-                            }
-                            if *fid == target.file_id
-                                && *line >= target.start_line
-                                && *line <= target.end_line
-                            {
-                                continue;
-                            }
-                            if let Some(f) = self.files.get(fid) {
-                                if f.language == crate::model::Language::Python {
-                                    unres_by_file.entry(f.path.clone()).or_default().push(*line);
-                                }
-                            }
-                        }
+            // Python runs `__call__` under the name of the variable (`self._highlighter(text)`).
+            if open.is_python_call() {
+                let importing: HashSet<i64> = self.importing_file_ids_for(target.file_id).into_iter().collect();
+                for call in self.raw_calls_by_callee.values().flatten().filter(|c| importing.contains(&c.file_id)) {
+                    if let Some(from) = self.files.get(&call.file_id).filter(|from| open.may_call_object(call, from)) {
+                        unres_by_file.entry(from.path.clone()).or_default().push(call.line);
                     }
-                }
-            }
-        }
-        // For constructor targets (`Class::Class`, `Class::__construct`, `Class::initialize`,
-        // `Class::__init__`), also surface unresolved `new Class(...)` (`@new` / `@type`) sites
-        // in files that import or share the target's language so coverage stays honest.
-        if let Some(ref owner_l) = owner_type_lower {
-            let is_ctor_target = target.name.eq_ignore_ascii_case(owner_l)
-                || matches!(
-                    target.name.as_str(),
-                    "__construct" | "initialize" | "__init__" | "constructor"
-                );
-            if is_ctor_target {
-                let owner_exact = target
-                    .qualified_name
-                    .rsplit_once_cc()
-                    .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o))
-                    .unwrap_or("");
-                if !owner_exact.is_empty() {
-                    if let Some(raw_list) = self.raw_calls_by_callee.get(owner_exact) {
-                        for RawCall { file_id: fid, receiver: recv, line, .. } in raw_list {
-                            if !(matches!(recv.as_deref(), Some("@new") | Some("@type"))
-                                || recv.as_deref().is_some_and(|r| r.starts_with("@new:")))
-                            {
-                                continue;
-                            }
-                            if resolved_call_names_at_line.contains(&(*fid, *line, target.name.as_str()))
-                                || resolved_call_names_at_line.contains(&(*fid, *line, owner_exact))
-                            {
-                                continue;
-                            }
-                            if *fid == target.file_id
-                                && *line >= target.start_line
-                                && *line <= target.end_line
-                            {
-                                continue;
-                            }
-                            if !importing_files.contains(fid) {
-                                continue;
-                            }
-                            if let Some(f) = self.files.get(fid) {
-                                unres_by_file.entry(f.path.clone()).or_default().push(*line);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Swift `.init(..)` whose type the code does not name, in files that see the type.
-        if swift_init_target(&target, self.files.get(&target.file_id).map(|f| f.language)) {
-            let type_name = if target.name == "init" {
-                target
-                    .qualified_name
-                    .rsplit_once_cc()
-                    .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o))
-                    .unwrap_or("")
-            } else {
-                target.name.as_str()
-            };
-            for RawCall { file_id: fid, receiver: recv, line, .. } in self.raw_calls_by_callee.get("init").into_iter().flatten() {
-                if recv.as_deref() != Some("@implicit")
-                    || (*fid != target.file_id && !self.extra_importers.contains(fid))
-                    || resolved_call_names_at_line.contains(&(*fid, *line, "init"))
-                    || resolved_call_names_at_line.contains(&(*fid, *line, type_name))
-                {
-                    continue;
-                }
-                if let Some(f) = self.files.get(fid) {
-                    unres_by_file.entry(f.path.clone()).or_default().push(*line);
                 }
             }
         }
@@ -3644,9 +2882,9 @@ impl CodeGraph {
             .files
             .get(&target.file_id)
             .is_some_and(|f| is_operator_function(&target, f.language));
-        // A skipped file that calls this name may hold callers nobody can list. A nested function or
-        // one its module does not export can't be called from there.
-        let skipped_callers = if target_is_nested || target_unimportable {
+        // A skipped file that calls this name may hold callers nobody can list, unless only the
+        // target's own file can call it.
+        let skipped_callers = if open_calls.as_ref().is_some_and(|open| open.own_file_only()) {
             &[][..]
         } else {
             &self.skipped_callers[..]

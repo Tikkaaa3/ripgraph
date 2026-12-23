@@ -518,9 +518,10 @@ fn an_unlinked_java_call_makes_a_kotlin_answer_partial() {
     write_file(
         &tmp,
         "src/p/JavaCaller.java",
-        "package p;\n\nimport p.KotlinSvc;\n\nclass JavaCaller {\n    void go(Object x) {\n        getSvc().ping();\n    }\n    Object getSvc() { return null; }\n}\n",
+        "package p;\n\n\n\nclass JavaCaller {\n    void go(java.util.List<KotlinSvc> x) {\n        x.get(0).ping();\n    }\n}\n",
     );
     write_file(&tmp, "src/p/other.py", "def go(h):\n    return h.svc().pong()\n");
+    write_file(&tmp, "src/p/Other.kt", "package p\n\nclass Other {\n    fun ping(): Int = 2\n}\n");
     write_file(&tmp, "src/p/Pong.kt", "package p\n\nclass PongSvc {\n    fun pong(): Int = 1\n}\n");
     ripgraph::index_repo(tmp.path(), 0, true).unwrap();
     assert!(calls_at(&tmp, "JavaCaller.java", 7).iter().all(|c| !c.contains("ping")));
@@ -1507,11 +1508,9 @@ fn super_in_an_anonymous_class_of_a_library_type_has_no_link() {
 #[test]
 fn ruby_super_with_a_dot_is_a_call_on_its_result() {
     let tmp = TempDir::new().unwrap();
-    write_file(
-        &tmp,
-        "a.rb",
-        "class Base\n  def options\n    {}\n  end\n\n  def merge(other)\n    other\n  end\nend\n\nclass A < Base\n  def options\n    super.merge(a: 1)\n  end\nend\n",
-    );
+    write_file(&tmp, "lib/base.rb", "class Base\n  def options\n    {}\n  end\n\n  def merge(other)\n    other\n  end\nend\n");
+    write_file(&tmp, "lib/other.rb", "class Other\n  def merge(other)\n    other\n  end\nend\n");
+    write_file(&tmp, "lib/a.rb", "class A < Base\n  def options\n    super.merge(a: 1)\n  end\nend\n");
     ripgraph::index_repo(tmp.path(), 0, true).unwrap();
-    assert!(!calls_at(&tmp, "a.rb", 13).contains(&"Base::merge@a.rb".to_string()));
+    assert_eq!(calls_at(&tmp, "lib/a.rb", 3), Vec::<String>::new());
 }

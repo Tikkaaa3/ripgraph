@@ -11,6 +11,7 @@ pub mod memprof;
 #[global_allocator]
 static MEMPROF: memprof::Counting = memprof::Counting;
 pub mod model;
+mod open_calls;
 pub mod packer;
 #[cfg(windows)]
 mod loopback;

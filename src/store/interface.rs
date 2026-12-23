@@ -4,7 +4,7 @@ use super::*;
 use std::collections::HashSet;
 
 /// A Kotlin extension function's signature: `fun <T> Receiver<T>.name(...)`.
-fn kotlin_ext_sig(sig: &str) -> bool {
+pub(crate) fn is_kotlin_extension(sig: &str) -> bool {
     let Some(at) = sig.find("fun ").filter(|&i| i == 0 || sig.as_bytes()[i - 1] == b' ') else {
         return false;
     };
@@ -51,7 +51,7 @@ pub(crate) fn is_csharp_extension(sig: &str) -> bool {
 /// TypeScript and C# (except in a partial class, see `is_partial_class`), and `private` or
 /// `fileprivate` in Swift. Other languages have no such modifier, or let some other file through
 /// (a PHP trait, a Rust submodule, a Ruby subclass).
-pub(super) fn closed_to_other_files(lang: Language, sig: &str) -> bool {
+pub(crate) fn closed_to_other_files(lang: Language, sig: &str) -> bool {
     if !matches!(
         lang,
         Language::Java | Language::Kotlin | Language::CSharp | Language::TypeScript | Language::Tsx | Language::Swift
@@ -219,7 +219,7 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     if sig.starts_with("actual ") || sig.contains(" actual ") {
         flags |= SYM_FLAG_KT_ACTUAL;
     }
-    if matches!(kind, SymbolKind::Function | SymbolKind::Method) && kotlin_ext_sig(sig) {
+    if matches!(kind, SymbolKind::Function | SymbolKind::Method) && is_kotlin_extension(sig) {
         flags |= SYM_FLAG_KT_EXT;
     }
     if kind == SymbolKind::Method

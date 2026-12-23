@@ -291,6 +291,8 @@ pub struct RawCall {
     pub receiver: Option<String>,
     pub callee: String,
     pub line: usize,
+    /// Number of arguments, where the parser counts them.
+    pub args: Option<u8>,
     pub result: CallResult,
 }
 
@@ -312,7 +314,7 @@ pub fn decode(
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let (line, _, _) = read_line_and_arity(blob, &mut pos, ver)?;
+        let (line, args, _) = read_line_and_arity(blob, &mut pos, ver)?;
         let caller = *strings
             .get(caller_sid)
             .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
@@ -333,19 +335,20 @@ pub fn decode(
             receiver: recv,
             callee: callee.to_string(),
             line,
+            args,
             result: CallResult::Unknown,
         });
     }
     Ok(())
 }
 
-/// Q4: Lend only calls whose `callee_name` is in `wanted_callees` as `(index in the file, caller,
-/// receiver, callee, line)` borrowed from the blob, parsing the string table and call records ONCE per
+/// Q4: Lend only calls whose `callee_name` is in `wanted_callees`, each with its index in the file,
+/// borrowed from the blob, parsing the string table and call records ONCE per
 /// file instead of once per `(callee_name, file_id)`.
 pub fn visit_matching_callees(
     blob: &[u8],
     wanted_callees: &crate::model::FastSet<&str>,
-    mut visit: impl FnMut(usize, &str, Option<&str>, &str, usize),
+    mut visit: impl FnMut(usize, BorrowedCall),
 ) -> Result<()> {
     if blob.is_empty() || wanted_callees.is_empty() {
         return Ok(());
@@ -368,7 +371,7 @@ pub fn visit_matching_callees(
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let (line, _, _) = read_line_and_arity(blob, &mut pos, ver)?;
+        let (line, args, labels) = read_line_and_arity(blob, &mut pos, ver)?;
         if !wanted_sids.get(callee_sid).copied().unwrap_or(false) {
             continue;
         }
@@ -384,7 +387,7 @@ pub fn visit_matching_callees(
             })?;
             Some(r)
         };
-        visit(index, caller, recv, callee, line);
+        visit(index, (caller, recv, callee, line, args, labels.and_then(|l| strings.get(l).copied())));
     }
     Ok(())
 }
@@ -441,12 +444,12 @@ mod tests {
         decode(&blob, 11, &mut out).unwrap();
         assert_eq!(out.len(), 3);
         assert_eq!(out[0], raw(11, "<module>", None, "init_αβγ", 1));
-        assert_eq!(out[1], raw(11, "Service::処理", Some("this.client"), "send", 42));
-        assert_eq!(out[2], raw(11, "Service::処理", None, "send", 99));
+        assert_eq!(out[1], RawCall { args: Some(2), ..raw(11, "Service::処理", Some("this.client"), "send", 42) });
+        assert_eq!(out[2], RawCall { args: Some(0), ..raw(11, "Service::処理", None, "send", 99) });
 
         let mut filtered = Vec::new();
         let wanted = ["send"].into_iter().collect();
-        visit_matching_callees(&blob, &wanted, |index, _, _, _, line| filtered.push((index, line))).unwrap();
+        visit_matching_callees(&blob, &wanted, |index, call| filtered.push((index, call.3))).unwrap();
         assert_eq!(filtered, [(1, 42), (2, 99)]);
     }
 
@@ -457,6 +460,7 @@ mod tests {
             receiver: receiver.map(str::to_string),
             callee: callee.into(),
             line,
+            args: None,
             result: CallResult::Unknown,
         }
     }

@@ -7280,7 +7280,8 @@ where = py_cfg
     );
 
     // Unresolved Python import `from missing_pkg import ghost_mod; ghost_mod.ghost_only_fn()`
-    // MUST NOT falsely link to `flat/fschema.py:ghost_only_fn` and must stay unresolved (`partial`)!
+    // MUST NOT link to `flat/fschema.py:ghost_only_fn`. The repo has no `missing_pkg`, so the call
+    // cannot reach that function and leaves the answer `exact`.
     let imp_ghost = ripgraph::run_impact(
         tmp.path(),
         "flat/fschema.py:ghost_only_fn",
@@ -7295,9 +7296,9 @@ where = py_cfg
     .unwrap();
     assert!(
         imp_ghost.contains("prod_hop1=\"0\"")
-            && imp_ghost.contains("coverage=\"partial\"")
-            && imp_ghost.contains("app/use_schemas.py"),
-        "Expected unresolved external module call `ghost_mod.ghost_only_fn()` to stay unresolved instead of hijacking `flat/fschema.py:ghost_only_fn`:\n{}",
+            && imp_ghost.contains("coverage=\"exact\"")
+            && !imp_ghost.contains("app/use_schemas.py"),
+        "Expected the external module call `ghost_mod.ghost_only_fn()` not to reach `flat/fschema.py:ghost_only_fn`:\n{}",
         imp_ghost
     );
 

@@ -32,7 +32,7 @@ fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Ve
 }
 
 /// Methods that run when their type is built: a call names the type instead.
-fn is_constructor_name(name: &str) -> bool {
+pub(crate) fn is_constructor_name(name: &str) -> bool {
     matches!(name, "__init__" | "constructor" | "init" | "initialize" | "__construct")
 }
 
@@ -5100,25 +5100,26 @@ impl GraphStore {
         callee_names: &[&str],
     ) -> Result<Vec<RawCall>> {
         let mut out = Vec::new();
-        self.visit_raw_calls_for_callees(callee_names, |file_id, caller, recv, callee, line, result| {
+        self.visit_raw_calls_for_callees(callee_names, |file_id, (caller, recv, callee, line, args, _), result| {
             out.push(RawCall {
                 file_id,
                 caller: caller.to_string(),
                 receiver: recv.map(str::to_string),
                 callee: callee.to_string(),
                 line,
+                args,
                 result,
             });
         })?;
         Ok(out)
     }
 
-    /// `raw_calls_for_callees` without materializing: lends each `(file_id, caller, receiver,
-    /// callee, line, result)` borrowed from the decoded blob, in ascending `file_id` order.
+    /// `raw_calls_for_callees` without materializing: lends each call with its file and result,
+    /// borrowed from the decoded blob, in ascending `file_id` order.
     pub fn visit_raw_calls_for_callees(
         &self,
         callee_names: &[&str],
-        mut visit: impl FnMut(i64, &str, Option<&str>, &str, usize, CallResult),
+        mut visit: impl FnMut(i64, crate::callblob::BorrowedCall, CallResult),
     ) -> Result<()> {
         if callee_names.is_empty() {
             return Ok(());
@@ -5159,8 +5160,8 @@ impl GraphStore {
                 let blob = r.get_ref(0)?.as_blob()?;
                 if !blob.is_empty() {
                     let results = unpack_blob(r.get_ref(1)?.as_blob_or_null()?.unwrap_or(&[]))?;
-                    crate::callblob::visit_matching_callees(&unpack_blob(blob)?, &wanted, |i, c, r, n, l| {
-                        visit(fid, c, r, n, l, crate::call_result::at(&results, i))
+                    crate::callblob::visit_matching_callees(&unpack_blob(blob)?, &wanted, |i, call| {
+                        visit(fid, call, crate::call_result::at(&results, i))
                     })?;
                 }
             }
@@ -6960,15 +6961,6 @@ impl GraphStore {
         Ok(out)
     }
 
-    fn resolved_edges_for_raw_calls(
-        &self,
-        src_fids: &[i64],
-        callee_names: &[&str],
-        already_loaded_dst_sids: &std::collections::HashSet<i64>,
-    ) -> Result<Vec<GraphEdge>> {
-        self.resolved_raw_calls_with(src_fids, callee_names, already_loaded_dst_sids, Some)
-    }
-
     /// `resolved_edges_for_raw_calls`, keeping only what `map` returns for each edge (so a
     /// caller needing a few fields never holds every full edge).
     fn resolved_raw_calls_with<T>(
@@ -7859,98 +7851,22 @@ impl GraphStore {
             }
         }
 
-        // Unresolved same-name diagnostics (`calls_raw` + exact resolved edges at those lines)
+        // The calls of the target's names that no link explains.
         let mut raw_calls: Vec<RawCall> = Vec::new();
-        if direction != crate::model::ImpactDirection::Callees {
-            raw_calls = self.raw_calls_for_callees(&[target.name.as_str()])?;
-            // Swift `.init(..)` of an unnamed type may build this type (see `swift_init_target`).
-            let swift_init_target = crate::graph::swift_init_target(&target, file_map.get(&target.file_id).map(|f| f.language));
-            if swift_init_target && target.name != "init" {
-                let mut inits = self.raw_calls_for_callees(&["init"])?;
-                inits.retain(|c| c.receiver.as_deref() == Some("@implicit"));
-                raw_calls.extend(inits);
-            }
+        let target_lang = file_map.get(&target.file_id).map(|f| f.language);
+        if let Some(lang) = target_lang.filter(|_| direction != crate::model::ImpactDirection::Callees) {
+            raw_calls = self.raw_calls_for_callees(&crate::open_calls::callee_names(&target, lang))?;
             if target.signature.starts_with("@nested ") {
                 raw_calls.retain(|c| c.file_id == target.file_id);
             }
-            let is_py_call = target.name == "__call__"
-                && file_map
-                    .get(&target.file_id)
-                    .map(|f| f.language == Language::Python)
-                    .unwrap_or(false);
-            if is_py_call {
-                let mut imp_fids: HashSet<i64> = HashSet::new();
-                imp_fids.insert(target.file_id);
-                for e in &all_edges {
-                    if e.dst_file_id == target.file_id && e.kind == EdgeKind::Imports {
-                        imp_fids.insert(e.src_file_id);
-                    }
-                }
-                let imp_vec: Vec<i64> = imp_fids.into_iter().collect();
-                raw_calls.extend(self.raw_calls_for_files(&imp_vec)?);
+            if crate::open_calls::is_python_call(&target, lang) {
+                let importing = all_edges.iter().filter(|e| e.dst_file_id == target.file_id && e.kind == EdgeKind::Imports);
+                let mut files: Vec<i64> = importing.map(|e| e.src_file_id).chain([target.file_id]).collect();
+                files.sort_unstable();
+                files.dedup();
+                raw_calls.extend(self.raw_calls_for_files(&files)?);
             }
-
-            // Pre-filter `raw_calls` that are ALREADY resolved to `target.name` in `all_edges`
-            // (and non-call `@type`/`@val`/`@py_task` markers). On well-resolved hubs like `Button`
-            // or `naive_utc_now`, this reduces 1,400+ rows to 0 and skips `resolved_edges_for_raw_calls`!
-            if !raw_calls.is_empty() && !is_py_call {
-                let mut resolved_lines: HashSet<(i64, usize)> = HashSet::new();
-                for e in &all_edges {
-                    if matches!(e.kind, EdgeKind::Calls | EdgeKind::References) {
-                        if let (Some(ln), Some(dsid)) = (e.line, e.dst_symbol_id) {
-                            if sym_map
-                                .get(&dsid)
-                                .map(|s| s.name == target.name)
-                                .unwrap_or(false)
-                            {
-                                resolved_lines.insert((e.src_file_id, ln));
-                            }
-                        }
-                    }
-                }
-                raw_calls.retain(|c| {
-                    if resolved_lines.contains(&(c.file_id, c.line)) {
-                        return false;
-                    }
-                    if let Some(r) = c.receiver.as_deref() {
-                        if r == "@type"
-                            || r == "@val"
-                            || r == "@py_task"
-                            || r.starts_with("@val:")
-                            || r.starts_with("@py_task:")
-                        {
-                            return false;
-                        }
-                    }
-                    true
-                });
-            }
-
-            if !raw_calls.is_empty() {
-                let mut raw_fids: Vec<i64> = raw_calls.iter().map(|c| c.file_id).collect();
-                raw_fids.sort_unstable();
-                raw_fids.dedup();
-                let mut check_names: Vec<String> = vec![target.name.clone()];
-                if swift_init_target && target.name != "init" {
-                    check_names.push("init".to_string());
-                }
-                if is_py_call {
-                    let mut seen_cn: HashSet<String> = HashSet::new();
-                    seen_cn.insert(target.name.clone());
-                    for call in &raw_calls {
-                        if seen_cn.insert(call.callee.clone()) {
-                            check_names.push(call.callee.clone());
-                        }
-                    }
-                }
-                let name_refs: Vec<&str> = check_names.iter().map(|s| s.as_str()).collect();
-                let res_edges = self.resolved_edges_for_raw_calls(
-                    &raw_fids,
-                    &name_refs,
-                    &already_loaded_dst_sids,
-                )?;
-                push_unique_edges(&mut all_edges, &mut seen_edges, res_edges);
-            }
+            raw_calls.retain(|c| !matches!(c.result, CallResult::Linked | CallResult::Reference));
         }
 
         // Final hydration of all referenced file IDs and symbol IDs (including `raw_calls` files!)
@@ -7993,11 +7909,13 @@ impl GraphStore {
             }
         }
 
-        let extra_importers = self.package_importers(&target, &raw_calls, &file_map)?;
-        let owner_facts = if raw_calls.is_empty() {
-            None
-        } else {
-            self.owner_facts(&target, file_map.get(&target.file_id).map(|f| f.language))?
+        let module_files = match target_lang {
+            Some(Language::Swift) => self.swift_module_files(&target, &raw_calls, &file_map)?,
+            _ => Default::default(),
+        };
+        let any_receiver = match target_lang {
+            Some(lang) if !raw_calls.is_empty() => self.any_receiver(&target, lang)?,
+            _ => false,
         };
         let skipped_callers = match file_map.get(&target.file_id) {
             Some(f) if direction != crate::model::ImpactDirection::Callees => {
@@ -8014,248 +7932,48 @@ impl GraphStore {
         Ok(crate::graph::CodeGraph::build(files, symbols, all_edges)
             .with_raw_calls(raw_calls)
             .with_skipped_callers(skipped_callers)
-            .with_extra_importers(extra_importers)
-            .with_owner_facts(owner_facts))
+            .with_module_files(module_files)
+            .with_any_receiver(any_receiver))
     }
 
-    /// The repository root of a per-repo index (`<root>/.ripgraph/index.db`); `None` for a
-    /// global index.
-    fn repo_root(&self) -> Option<PathBuf> {
-        let dir = self.db_path.parent()?;
-        (dir.file_name()? == ".ripgraph").then(|| dir.parent().map(Path::to_path_buf)).flatten()
-    }
-
-    /// Namespaces of the C# files declaring the transitive subtypes of a method target's owner
-    /// (at most 64 subtypes).
-    fn cs_subtype_namespaces(&self, target: &Symbol) -> Result<Vec<String>> {
-        let Some(oq) = target.qualified_name.rsplit_once_cc().map(|(o, _)| o) else {
-            return Ok(Vec::new());
-        };
-        let mut frontier: Vec<i64> = self
-            .symbols_for_file_ids(&[target.file_id])?
-            .iter()
-            .filter(|s| s.qualified_name == oq && crate::graph::is_owner_type_kind(s.kind))
-            .map(|s| s.id)
-            .collect();
-        let mut seen: std::collections::HashSet<i64> = frontier.iter().copied().collect();
-        let mut sub_files: Vec<i64> = Vec::new();
-        let inherits_sql = EdgeKind::Inherits.as_code().to_string();
-        for _ in 0..crate::graph::OWNER_INHERITOR_DEPTH {
-            if frontier.is_empty() || seen.len() > 64 {
-                break;
-            }
-            let edges = self.edges_by_id_col("dst_symbol_id", &frontier, Some(&inherits_sql))?;
-            frontier = Vec::new();
-            for e in edges {
-                if let Some(sid) = e.src_symbol_id.filter(|sid| seen.insert(*sid)) {
-                    frontier.push(sid);
-                    if e.src_file_id != target.file_id && !sub_files.contains(&e.src_file_id) {
-                        sub_files.push(e.src_file_id);
-                    }
-                }
-            }
-        }
-        let mut out: Vec<String> = Vec::new();
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT raw_module FROM imports WHERE file_id = ?1 AND raw_module LIKE '__cs_namespace__:%' LIMIT 1",
-        )?;
-        for fid in sub_files {
-            if let Some(m) = stmt.query_row([fid], |r| r.get::<_, String>(0)).optional()? {
-                let ns = m["__cs_namespace__:".len()..].to_string();
-                if !out.contains(&ns) {
-                    out.push(ns);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// `OwnerFacts` for an `impact` target with an owner type, read from the store: the owner's
-    /// declarations and members in the target's file, its transitive subtypes, and whether the
-    /// repo declares a type of the owner's name.
-    fn owner_facts(
-        &self,
-        target: &Symbol,
-        lang: Option<Language>,
-    ) -> Result<Option<crate::graph::OwnerFacts>> {
-        let Some(oq) = target.qualified_name.rsplit_once_cc().map(|(o, _)| o) else {
-            return Ok(None);
-        };
+    /// See `OpenCalls::any_receiver`.
+    fn any_receiver(&self, target: &Symbol, lang: Language) -> Result<bool> {
         let file_syms = self.symbols_for_file_ids(&[target.file_id])?;
-        let mut frontier: Vec<i64> = file_syms
-            .iter()
-            .filter(|s| s.qualified_name == oq && crate::graph::is_owner_type_kind(s.kind))
-            .map(|s| s.id)
-            .collect();
-        let mut seen: std::collections::HashSet<i64> = frontier.iter().copied().collect();
-        let mut inheritors: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let inherits_sql = EdgeKind::Inherits.as_code().to_string();
-        for _ in 0..crate::graph::OWNER_INHERITOR_DEPTH {
-            if frontier.is_empty() {
-                break;
-            }
-            let mut next: Vec<i64> = self
-                .edges_by_id_col("dst_symbol_id", &frontier, Some(&inherits_sql))?
-                .into_iter()
-                .filter_map(|e| e.src_symbol_id)
-                .filter(|sid| seen.insert(*sid))
-                .collect();
-            next.sort_unstable();
-            for s in self.symbols_by_ids_slim(&next, None)? {
-                inheritors.insert(s.name.to_ascii_lowercase());
-            }
-            frontier = next;
-        }
-        let facts = crate::graph::owner_facts_from(target, lang, file_syms.iter(), inheritors, |short| {
+        Ok(crate::open_calls::any_receiver(target, lang, file_syms.iter(), |short| {
             self.symbols_by_names_for_types(&[short.to_string()])
                 .map(|v| v.iter().any(|s| s.name == short))
                 .unwrap_or(true)
-        });
-        Ok(Some(facts))
+        }))
     }
 
-    /// The files of `raw_calls` that see `target` through a package or module rather than a file
-    /// import: Kotlin files of its package or importing it (`import pkg.*`, `import pkg.name`),
-    /// Swift files of its module or importing that module.
-    fn package_importers(
+    /// The files of `raw_calls` that see `target` through its Swift module: those of the module
+    /// and those that import it.
+    fn swift_module_files(
         &self,
         target: &Symbol,
         raw_calls: &[RawCall],
         file_map: &HashMap<i64, FileRecord>,
     ) -> Result<std::collections::HashSet<i64>> {
-        let mut out: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        let Some(tf) = file_map.get(&target.file_id) else {
+        let mut out = std::collections::HashSet::new();
+        let Some(target_file) = file_map.get(&target.file_id) else {
             return Ok(out);
         };
-        let callers: std::collections::HashSet<i64> = raw_calls.iter().map(|c| c.file_id).collect();
-        if callers.is_empty() {
+        let (root, _, module) = crate::resolver::swift_target(&target_file.path);
+        if module.is_empty() {
             return Ok(out);
         }
-        match tf.language {
-            Language::Kotlin => {
-                let pkg: Option<String> = self
-                    .conn
-                    .query_row(
-                        "SELECT raw_module FROM imports WHERE file_id = ?1 AND raw_module LIKE '__kt_package__:%' LIMIT 1",
-                        [target.file_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .map(|m| m["__kt_package__:".len()..].to_string());
-                let Some(pkg) = pkg else { return Ok(out) };
-                let owner = target
-                    .qualified_name
-                    .rsplit_once_cc()
-                    .map(|(o, _)| o.rsplit_cc().next().unwrap_or(o).to_string())
-                    .unwrap_or_default();
-                let mut stmt = self.conn.prepare(
-                    "SELECT file_id FROM imports WHERE raw_module = ?1 \
-                     OR (raw_module = ?2 AND imported_name = '*') \
-                     OR (imported_name IN (?3, ?4) AND raw_module = ?2 || '.' || imported_name)",
-                )?;
-                let rows = stmt.query_map(
-                    rusqlite::params![format!("__kt_package__:{pkg}"), pkg, target.name, owner],
-                    |r| r.get::<_, i64>(0),
-                )?;
-                for r in rows {
-                    let fid = r?;
-                    if callers.contains(&fid) {
-                        out.insert(fid);
-                    }
+        let callers: std::collections::HashSet<i64> = raw_calls.iter().map(|c| c.file_id).collect();
+        for fid in &callers {
+            if let Some(f) = file_map.get(fid) {
+                let (r, _, m) = crate::resolver::swift_target(&f.path);
+                if r == root && m == module {
+                    out.insert(*fid);
                 }
             }
-            // An extension method is called by its simple name wherever its namespace is in
-            // scope, often through a project-wide `global using` that is not indexed: every C#
-            // file calling that name counts.
-            Language::CSharp if interface::is_csharp_extension(&target.signature) => {
-                for fid in callers {
-                    if file_map.get(&fid).is_none_or(|f| f.language == Language::CSharp) {
-                        out.insert(fid);
-                    }
-                }
-            }
-            Language::CSharp => {
-                let ns: Option<String> = self
-                    .conn
-                    .query_row(
-                        "SELECT raw_module FROM imports WHERE file_id = ?1 AND raw_module LIKE '__cs_namespace__:%' LIMIT 1",
-                        [target.file_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .map(|m| m["__cs_namespace__:".len()..].to_string());
-                let Some(ns) = ns else { return Ok(out) };
-                // The target's namespace, and for a method those of the owner's subtypes: a
-                // call on a subtype (`AudioBook.GetUserDataKeys()`) reaches an inherited method.
-                let mut namespaces: Vec<String> = vec![ns];
-                for sub_ns in self.cs_subtype_namespaces(target)? {
-                    if !namespaces.contains(&sub_ns) {
-                        namespaces.push(sub_ns);
-                    }
-                }
-                // The same namespace or one nested in it, or `using` it.
-                let mut stmt = self.conn.prepare(
-                    "SELECT file_id FROM imports WHERE raw_module = ?1 OR raw_module = ?2 \
-                     OR substr(raw_module, 1, length(?3)) = ?3",
-                )?;
-                for ns in &namespaces {
-                    let rows = stmt.query_map(
-                        rusqlite::params![format!("__cs_namespace__:{ns}"), ns, format!("__cs_namespace__:{ns}.")],
-                        |r| r.get::<_, i64>(0),
-                    )?;
-                    for r in rows {
-                        let fid = r?;
-                        if callers.contains(&fid) {
-                            out.insert(fid);
-                        }
-                    }
-                }
-                // Project-wide usings: MSBuild `<Using Include="Ns" />` items apply to every C#
-                // file below the project or `Directory.Build.*` file that declares them.
-                if let Some(root) = self.repo_root() {
-                    let mut dir_usings: HashMap<PathBuf, Vec<String>> = HashMap::new();
-                    for fid in &callers {
-                        if out.contains(fid) {
-                            continue;
-                        }
-                        let Some(f) = file_map.get(fid).filter(|f| f.language == Language::CSharp) else {
-                            continue;
-                        };
-                        let mut dir = root.join(&f.path);
-                        let mut sees = false;
-                        while dir.pop() && dir.starts_with(&root) && !sees {
-                            let usings = dir_usings.entry(dir.clone()).or_insert_with(|| msbuild_usings(&dir));
-                            sees = usings.iter().any(|u| namespaces.contains(u));
-                        }
-                        if sees {
-                            out.insert(*fid);
-                        }
-                    }
-                }
-            }
-            Language::Swift => {
-                let (root, _, module) = crate::resolver::swift_target(&tf.path);
-                if module.is_empty() {
-                    return Ok(out);
-                }
-                for fid in &callers {
-                    if let Some(f) = file_map.get(fid) {
-                        let (r, _, m) = crate::resolver::swift_target(&f.path);
-                        if r == root && m == module {
-                            out.insert(*fid);
-                        }
-                    }
-                }
-                let mut stmt = self.conn.prepare("SELECT file_id FROM imports WHERE raw_module = ?1")?;
-                let rows = stmt.query_map([module], |r| r.get::<_, i64>(0))?;
-                for r in rows {
-                    let fid = r?;
-                    if callers.contains(&fid) {
-                        out.insert(fid);
-                    }
-                }
-            }
-            _ => {}
+        }
+        let mut stmt = self.conn.prepare("SELECT file_id FROM imports WHERE raw_module = ?1")?;
+        for fid in stmt.query_map([module], |r| r.get::<_, i64>(0))? {
+            out.extend(Some(fid?).filter(|fid| callers.contains(fid)));
         }
         Ok(out)
     }
@@ -8988,7 +8706,7 @@ impl GraphStore {
         let mut raw_span: HashMap<String, (i64, bool, usize, usize)> = HashMap::new();
         let mut raw_by_callee: HashMap<String, Vec<(i64, String, Option<String>, usize)>> =
             HashMap::new();
-        self.visit_raw_calls_for_callees(&all_cand_names, |fid, cq, recv, cn, ln, _| {
+        self.visit_raw_calls_for_callees(&all_cand_names, |fid, (cq, recv, cn, ln, ..), _| {
             if unused_names.contains(cn)
                 && recv != Some("@type")
                 && recv != Some("@val")
@@ -9641,31 +9359,6 @@ fn prepare_file_content_tokens(raw: &str) -> String {
             }
         } else {
             push_expanded_word(trimmed, &mut out);
-        }
-    }
-    out
-}
-
-/// The namespaces of the non-static MSBuild `<Using Include="Ns" />` items declared in `dir`'s
-/// `Directory.Build.props`, `Directory.Build.targets` and `*.csproj` files.
-fn msbuild_usings(dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let Ok(rd) = fs::read_dir(dir) else { return out };
-    for ent in rd.flatten() {
-        let name = ent.file_name();
-        let name = name.to_string_lossy();
-        if !(name == "Directory.Build.props" || name == "Directory.Build.targets" || name.ends_with(".csproj")) {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(ent.path()) else { continue };
-        for item in text.split("<Using ").skip(1) {
-            let item = item.split('>').next().unwrap_or("");
-            if item.contains("Static=\"true\"") || item.contains("Alias=") {
-                continue;
-            }
-            if let Some(v) = item.split("Include=\"").nth(1).and_then(|r| r.split('"').next()) {
-                out.push(v.trim().to_string());
-            }
         }
     }
     out
