@@ -6960,6 +6960,23 @@ fn clean_java_csharp_type_name(raw: &str) -> String {
     }
 }
 
+/// The class a nested Java type is written with: `ImmutableList` in `ImmutableList.Builder<E>`. The
+/// last part of a package has a small letter.
+fn java_outer_class(raw: &str) -> Option<String> {
+    let plain = strip_cpp_template_args(raw);
+    let outer = plain.rsplit('.').nth(1)?.split_whitespace().next_back()?;
+    (is_ident(outer) && outer.starts_with(|c: char| c.is_ascii_uppercase())).then(|| outer.to_string())
+}
+
+/// A declared Java type, with the class it is nested in: `ImmutableList::Builder`, `Path`.
+fn java_type_name(raw: &str) -> String {
+    let name = clean_java_csharp_type_name(raw);
+    match java_outer_class(raw) {
+        Some(outer) if !name.is_empty() => format!("{outer}::{name}"),
+        _ => name,
+    }
+}
+
 /// Remember `foo` as a mock of `IFoo` when `node` creates a `Mock<IFoo>` assigned to `foo`
 /// (`var foo = new Mock<IFoo>()`, `_foo = new Mock<IFoo>()`, `Mock<IFoo> foo = new()`).
 fn csharp_record_mock<'a, 't>(node: Node<'t>, ty_text: &str, ctx: &mut ExtractCtx<'a, 't>) {
@@ -7326,7 +7343,7 @@ fn extract_java_csharp_exported(node: Node, ctx: &ExtractCtx) -> bool {
 fn extract_java_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_ty = |raw: &str| {
-        let clean = clean_java_csharp_type_name(raw);
+        let clean = java_type_name(raw).replace("::", ".");
         if !clean.is_empty() && !out.contains(&clean) {
             out.push(clean);
         }
@@ -7394,7 +7411,10 @@ fn infer_java_csharp_rhs_type(node: Node, ctx: &ExtractCtx) -> Option<String> {
     match ctx.kind_of(cur) {
         "object_creation_expression" => cur
             .child_by_field_id(ctx.ids.f_type)
-            .map(|tn| clean_java_csharp_type_name(ctx.text(tn)))
+            .map(|tn| {
+                let raw = ctx.text(tn);
+                if ctx.language == Language::Java { java_type_name(raw) } else { clean_java_csharp_type_name(raw) }
+            })
             .filter(|s| !s.is_empty()),
         "method_invocation" => {
             let obj = cur.child_by_field_id(ctx.ids.f_object)?;
@@ -9366,7 +9386,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
         // Java fields, constants, enum constants, and record components
         (Language::Java, "field_declaration" | "constant_declaration") => {
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
-                let fty = clean_java_csharp_type_name(ctx.text(ty_node));
+                let fty = java_type_name(ctx.text(ty_node));
                 if !fty.is_empty() {
                     let mut cur = node.walk();
                     for ch in node.named_children(&mut cur) {
@@ -9403,7 +9423,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                             ch.child_by_field_id(ctx.ids.f_type),
                             ch.child_by_field_id(ctx.ids.f_name),
                         ) {
-                            let fty = clean_java_csharp_type_name(ctx.text(tn));
+                            let fty = java_type_name(ctx.text(tn));
                             let fname = ctx.text(nn).trim();
                             if !fty.is_empty() && is_ident(fname) {
                                 ctx.field_types.push((rname.clone(), fname.to_string(), fty));
@@ -11013,7 +11033,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         (Language::Java, "local_variable_declaration") => {
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
                 let raw_ty = ctx.text(ty_node).trim();
-                let explicit_ty = clean_java_csharp_type_name(raw_ty);
+                let explicit_ty = java_type_name(raw_ty);
                 let mut cur = node.walk();
                 for ch in node.named_children(&mut cur) {
                     if ctx.kind_of(ch) == "variable_declarator" {
@@ -11073,7 +11093,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 node.child_by_field_id(ctx.ids.f_type),
                 node.child_by_field_id(ctx.ids.f_name),
             ) {
-                let ty = clean_java_csharp_type_name(ctx.text(tn));
+                let ty = java_type_name(ctx.text(tn));
                 let var = ctx.text(nn).trim();
                 let scope = if ctx.kind_of(node) == "formal_parameter" {
                     ctx.parent_of(node).and_then(|p| ctx.parent_of(p))
@@ -11099,7 +11119,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     }
                 } else if raw_ty.is_empty() && ck != "modifiers" {
                     raw_ty = ctx.text(ch);
-                    ty = clean_java_csharp_type_name(raw_ty);
+                    ty = java_type_name(raw_ty);
                 }
             }
             let scope = ctx.parent_of(node).and_then(|p| ctx.parent_of(p));
@@ -11118,7 +11138,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                             // `catch (A | B e)`: `e` is neither one for sure.
                             let shown = if ch.named_child_count() == 1 { ctx.text(first_ty) } else { "" };
                             ctx.note_java_local(var, shown, 0, node, ctx.parent_of(node));
-                            let ty = clean_java_csharp_type_name(ctx.text(first_ty));
+                            let ty = java_type_name(ctx.text(first_ty));
                             if !ty.is_empty() && is_ident(var) {
                                 ctx.bind_local(var, ty);
                             }
@@ -12279,11 +12299,8 @@ fn extract_call<'a, 't>(
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
                 let ty = clean_java_csharp_type_name(ctx.text(ty_node));
                 if !ty.is_empty() {
-                    // `new Outer.Builder()`. A package before the type has a small letter.
-                    let written = strip_cpp_template_args(ctx.text(ty_node));
-                    let outer = written.rsplit('.').nth(1).map(str::trim).filter(|o| {
-                        is_ident(o) && o.starts_with(|c: char| c.is_ascii_uppercase())
-                    });
+                    // `new Outer.Builder()`
+                    let outer = java_outer_class(ctx.text(ty_node));
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: Some(outer.map_or("@new".to_string(), |o| format!("@new:{o}"))),

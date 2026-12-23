@@ -1211,14 +1211,53 @@ pub(crate) fn java_package_dir(rel_path: &str) -> &str {
     &dir[start..]
 }
 
-/// Java: the nested class a supertype name means when the usual lookups find none.
-/// `Outer.Inner` names `Outer::Inner`; a simple name is a member type of an enclosing class or
-/// of one of that class's supertypes, innermost enclosing class first, nearest supertype first.
+/// The class a type name with an outer class means in a Java file (`ImmutableList.Builder`): the one
+/// the file declares or imports, else the one of its package. Of two copies of a source tree, the
+/// copy in the file's own.
+fn java_nested_class<'a>(
+    outer: &str,
+    inner: &str,
+    file: &FileRecord,
+    imports: Option<&HashSet<i64>>,
+    syms_by_name: &SymsByName<'a>,
+    file_by_id: &HashMap<i64, &FileRecord>,
+) -> Option<&'a ResolverSymbol> {
+    let nested = format!("{outer}::{inner}");
+    let path_of = |s: &ResolverSymbol| file_by_id.get(&s.file_id).map_or("", |f| f.path.as_str());
+    let mut found: Vec<&ResolverSymbol> = syms_by_name
+        .get(inner)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|s| {
+            java_class_kind(s.kind)
+                && s.qualified_name().strip_suffix(nested.as_str()).is_some_and(|q| q.is_empty() || q.ends_with("::"))
+                && path_of(s).ends_with(".java")
+        })
+        .collect();
+    let package = java_package_dir(&file.path);
+    for near in [
+        &(|s: &ResolverSymbol| s.file_id == file.id) as &dyn Fn(&ResolverSymbol) -> bool,
+        &|s| imports.is_some_and(|i| i.contains(&s.file_id)),
+        &|s| java_package_dir(path_of(s)) == package,
+    ] {
+        if found.iter().any(|s| near(s)) {
+            found.retain(|s| near(s));
+            break;
+        }
+    }
+    let paths: Vec<&str> = found.iter().map(|s| path_of(s)).collect();
+    prefer_caller_tree(&mut found, &file.path, &paths);
+    if let [only] = found.as_slice() { Some(*only) } else { None }
+}
+
+/// Java: the nested class a supertype name means when the usual lookups find none. A simple name is
+/// a member type of an enclosing class or of one of that class's supertypes, innermost enclosing
+/// class first, nearest supertype first.
 #[allow(clippy::too_many_arguments)]
 fn java_nested_supertype<'a>(
     file_id: i64,
     sym_qname: &str,
-    supertype_name: &str,
     short_sup: &str,
     java_cands: &[&'a ResolverSymbol],
     java_supers_by_class: &HashMap<(i64, &str), Vec<&str>>,
@@ -1239,21 +1278,6 @@ fn java_nested_supertype<'a>(
             Vec::new()
         }
     };
-    let base = supertype_name.split('<').next().unwrap_or(supertype_name).trim();
-    if base.contains('.') {
-        let want = base.replace('.', "::");
-        let hits: Vec<&'a ResolverSymbol> = java_cands
-            .iter()
-            .copied()
-            .filter(|c| {
-                let q = c.qualified_name();
-                q == want
-                    || q.ends_with(&format!("::{want}"))
-                    || (q.contains("::") && want.ends_with(&format!("::{q}")))
-            })
-            .collect();
-        return pick(hits);
-    }
     // The class symbol a supertype name of class `(fid, q)` refers to, when it is unambiguous.
     let class_of = |fid: i64, name: &str| -> Option<&'a ResolverSymbol> {
         let short = name.split('<').next().unwrap_or(name).trim();
@@ -5518,7 +5542,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
 
             let mut scoped_chosen: Vec<&ResolverSymbol> = Vec::new();
-            if let Some((ns_part, cls_part)) = supertype_name.rsplit_once('.') {
+            let java_file = src_file_opt.filter(|f| f.language == Language::Java);
+            if let (Some(file), Some((outer, inner))) = (java_file, supertype_name.rsplit_once('.')) {
+                // `Outer.Inner` of a library has no class here.
+                if !known_class_names.contains(outer) || library_type(file, outer) {
+                    continue;
+                }
+                scoped_chosen.extend(java_nested_class(outer, inner, file, file_imps, &syms_by_name, &file_by_id));
+            } else if let Some((ns_part, cls_part)) = supertype_name.rsplit_once('.') {
                 let ns_tail = ns_part.rsplit('.').next().unwrap_or(ns_part);
                 if let Some((dst_fid, _)) = file_imp_binds.and_then(|m| m.get(ns_tail)) {
                     if let Some((_rfid, rsid)) = resolve_through_barrels(
@@ -5669,7 +5700,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         scoped_chosen = java_nested_supertype(
                             *file_id,
                             sym_qname,
-                            supertype_name,
                             short_sup,
                             &java_cands,
                             &java_supers_by_class,
@@ -9145,6 +9175,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 // (`StringBuilderWriter.builder`) when repo methods carry the name.
                                 .filter(|(t, s)| {
                                     let short = t.split('<').next().unwrap_or(t).trim();
+                                    let short = short.rsplit_cc().next().unwrap_or(short);
                                     let short = short.rsplit('.').next().unwrap_or(short);
                                     !(recv_is_call
                                         && src_file.language == Language::Java
@@ -9241,7 +9272,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 } else {
                     inferred_type
                 };
+                // Java `Map.Entry<K, V> e`: a class of a library, whatever classes of that name the
+                // repo has.
+                let inferred_type = inferred_type.filter(|(t, src)| {
+                    let outer = t.rsplit_once_cc().map(|(outer, _)| outer).filter(|_| src_file.language == Language::Java);
+                    let library = outer.is_some_and(|o| !known_class_names.contains(o) || library_type(src_file, o));
+                    if library {
+                        has_known_external_type = true;
+                        external_type_is_guess = *src == TySource::Guess;
+                        external_type_unproven = external_type_is_guess;
+                    }
+                    !library
+                });
                 if let Some((type_name, ty_src)) = inferred_type {
+                    let java_outer =
+                        type_name.rsplit_once_cc().map(|(o, _)| o).filter(|_| src_file.language == Language::Java);
                     let php_qualified = src_file.language == Language::Php && type_name.contains('\\');
                     let ty = if php_qualified {
                         type_name.rsplit('\\').next().unwrap_or(&type_name)
@@ -9291,6 +9336,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if let (Some(class), None) = (classes.next(), classes.next()) {
                             lex_cls = Some(class);
                         }
+                    }
+                    if let Some(outer) = java_outer.filter(|_| lex_cls.is_none()) {
+                        lex_cls = java_nested_class(outer, &clean_type, src_file, file_imports, &syms_by_name, &file_by_id);
                     }
                     if lex_cls.is_none() && caller_qname != "<module>" {
                         let fn_cls_qname = format!("{}::{}", caller_qname, clean_type);
@@ -9893,6 +9941,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     if ty_src != TySource::Guess
                         && !php_qualified
                         && !with_package
+                        && java_outer.is_none()
                         && library_type(src_file, &clean_type)
                     {
                         resolved.retain(|(d, _, _)| d.is_kt_ext());

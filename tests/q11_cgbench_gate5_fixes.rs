@@ -1342,3 +1342,43 @@ fn java_call_on_a_library_type_is_not_a_repo_method_of_that_name() {
     assert!(calls_at(&tmp, f, 5).is_empty());
     assert_eq!(calls_at(&tmp, f, 6), ["Bag::gather@src/main/java/p/Bag.java"]);
 }
+
+#[test]
+fn java_type_written_with_its_outer_class_is_that_nested_class() {
+    let tmp = TempDir::new().unwrap();
+    let java = |name: &str, text: &str| write_file(&tmp, &format!("src/main/java/p/{name}.java"), text);
+    java("Lists", "package p;\npublic class Lists {\n  public static class Builder<E> {\n    public void add(E e) {}\n  }\n}\n");
+    java("Pairs", "package p;\npublic class Pairs {\n  public static class Entry {\n    public Object getKey() { return null; }\n  }\n}\n");
+    java(
+        "Sorted",
+        "package p;\npublic class Sorted {\n  public static class Builder<E> extends Lists.Builder<E> {\n    void go(E e) { super.add(e); }\n  }\n}\n",
+    );
+    java(
+        "Use",
+        "package p;\nimport java.util.Map;\nclass Use {\n  static class Builder { void add(Object o) {} }\n  private final Lists.Builder<String> all = null;\n  void a(Lists.Builder<String> given, Map.Entry<String, String> entry, Pairs.Entry pair, Builder own) {\n    given.add(\"\");\n    all.add(\"\");\n    own.add(\"\");\n    entry.getKey();\n    pair.getKey();\n  }\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let at = |file: &str, line: usize| calls_at(&tmp, &format!("src/main/java/p/{file}.java"), line);
+    let add = "Lists::Builder::add@src/main/java/p/Lists.java";
+    assert_eq!(at("Use", 7), [add]);
+    assert_eq!(at("Use", 8), [add]);
+    assert_eq!(at("Use", 9), ["Use::Builder::add@src/main/java/p/Use.java"]);
+    // `Map` is a library's, so its `Entry` is not the one of `Pairs`.
+    assert!(at("Use", 10).is_empty());
+    assert_eq!(at("Use", 11), ["Pairs::Entry::getKey@src/main/java/p/Pairs.java"]);
+    assert_eq!(at("Sorted", 4), [add]);
+}
+
+#[test]
+fn sync_relinks_a_java_class_below_a_nested_base_that_comes_back() {
+    let tmp = TempDir::new().unwrap();
+    let java = |name: &str, text: &str| write_file(&tmp, &format!("src/main/java/{name}.java"), text);
+    java("p/Lists", "package p;\npublic class Lists {\n  public static class Builder {\n    public void add(Object e) {}\n  }\n}\n");
+    java("p/Sorted", "package p;\npublic class Sorted {\n  public static class Tool extends Lists.Builder {}\n}\n");
+    java("q/Use", "package q;\nimport p.Sorted;\nclass Use {\n  void a(Sorted.Tool t) {\n    t.add(1);\n  }\n}\n");
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let f = "src/main/java/q/Use.java";
+    assert_eq!(calls_at(&tmp, f, 5), ["Lists::Builder::add@src/main/java/p/Lists.java"]);
+    delete_and_restore(&tmp, "src/main/java/p/Lists.java", f);
+    assert_eq!(calls_at(&tmp, f, 5), ["Lists::Builder::add@src/main/java/p/Lists.java"]);
+}

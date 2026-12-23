@@ -3917,17 +3917,15 @@ impl GraphStore {
             for r in rows {
                 out.insert(r?);
             }
-            let sup_sql = format!(
-                "SELECT DISTINCT file_id FROM supertypes WHERE supertype_name IN ({})",
-                ph
-            );
-            let mut sstmt = self.conn.prepare(&sup_sql)?;
-            let srows = sstmt.query_map(
-                rusqlite::params_from_iter(chunk.iter().map(|s| s.as_str())),
-                |r| r.get::<_, i64>(0),
-            )?;
-            for r in srows {
-                out.insert(r?);
+        }
+        // A base may be written with its module or outer class (`models.Model`).
+        let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut stmt = self.conn.prepare("SELECT file_id, supertype_name FROM supertypes")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let base = row.get_ref(1)?.as_str()?;
+            if base.split(|c: char| matches!(c, ':' | '.' | '\\')).any(|part| names.contains(part)) {
+                out.insert(row.get(0)?);
             }
         }
         Ok(out.into_iter().collect())
@@ -4818,7 +4816,8 @@ impl GraphStore {
              JOIN files f ON f.id = t.file_id
              JOIN imports i ON i.file_id = t.file_id
              WHERE f.language IN ('java', 'php')
-               AND COALESCE(i.alias, i.imported_name) = t.supertype_name",
+               AND (COALESCE(i.alias, i.imported_name) = t.supertype_name
+                 OR t.supertype_name LIKE i.imported_name || '.%')",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
