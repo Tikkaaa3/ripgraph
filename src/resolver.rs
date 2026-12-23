@@ -6052,6 +6052,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     ids
                 }))
             };
+            // A type this file imports from a library. Not one the file declares itself, nor, in Kotlin,
+            // one of its own package: there the import can be an annotation of the same name
+            // (JUnit's `Timeout` in package `okio`).
+            let library_type = |name: &str| {
+                library_names.contains(&(*file_id, name))
+                    && !syms_by_name.get(name).into_iter().flatten().any(|s| {
+                        is_class_like(s)
+                            && (s.file_id == *file_id
+                                || (src_file.language == Language::Kotlin
+                                    && kotlin_package.get(&s.file_id) == kotlin_package.get(file_id)))
+                    })
+            };
             let recv_types = RecvTypes {
                 field_type_by_owner: &field_type_by_owner,
                 field_owner_conflicts: &field_owner_conflicts,
@@ -9640,6 +9652,26 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 Language::Rust | Language::Java | Language::Kotlin
                             );
                         has_known_external_type = true;
+                    }
+                    // Java, Kotlin, PHP: the receiver's type is a library's (`Entry` of `java.util.Map`,
+                    // not the repo's `Multiset.Entry`), so no repo class of that name has the method.
+                    // Kotlin extension functions still reach it. A receiver written with its package
+                    // (`com.google.common.base.Optional.of(..)`) does not go through the import.
+                    let with_package = recv.strip_suffix(clean_type.as_str()).is_some_and(|p| {
+                        p.ends_with('.') && p.starts_with(|c: char| c.is_ascii_lowercase())
+                    });
+                    if ty_src != TySource::Guess
+                        && !php_qualified
+                        && !with_package
+                        && library_type(&clean_type)
+                    {
+                        resolved.retain(|(d, _, _)| d.is_kt_ext());
+                        java_overloads.clear();
+                        if resolved.is_empty() {
+                            has_known_external_type = true;
+                            external_type_is_guess = false;
+                            dispatch_class_id = None;
+                        }
                     }
                     // TS/JS: the receiver's type is imported from an external package
                     // (`import { Worker } from 'node:worker_threads'; new Worker(..).on(..)`), even if the

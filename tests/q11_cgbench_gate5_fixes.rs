@@ -838,3 +838,45 @@ fn a_name_imported_from_a_library_is_not_the_repo_one() {
     assert_eq!(calls_at(&tmp, "Mail/A.php", 5), Vec::<String>::new());
     assert_eq!(calls_at(&tmp, "Mail/B.php", 4), ["Letter@app/Mail/Letter.php"]);
 }
+
+#[test]
+fn a_receiver_of_a_library_type_does_not_reach_the_repo_class_of_that_name() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        &tmp,
+        "src/main/java/p/Bag.java",
+        "package p;\npublic interface Bag {\n  interface Entry {\n    String fetchKey();\n  }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/p/Maybe.java",
+        "package p;\npublic class Maybe {\n  public static Maybe ofNothing() { return null; }\n}\n",
+    );
+    write_file(
+        &tmp,
+        "src/main/java/q/UseLib.java",
+        "package q;\nimport java.util.Map.Entry;\nimport java.util.Maybe;\nclass UseLib {\n  void a(Entry entry) { entry.fetchKey(); }\n  void b() { Maybe.ofNothing(); }\n  void c() { p.Maybe.ofNothing(); }\n}\n",
+    );
+    // Near miss: the same names, from the repo.
+    write_file(
+        &tmp,
+        "src/main/java/q/UseRepo.java",
+        "package q;\nimport p.Bag.Entry;\nimport p.Maybe;\nclass UseRepo {\n  void a(Entry entry) { entry.fetchKey(); }\n  void b() { Maybe.ofNothing(); }\n}\n",
+    );
+    write_file(&tmp, "src/Pipe.kt", "package r\n\nclass Pipe {\n    fun drainAll() {}\n}\n");
+    write_file(
+        &tmp,
+        "src/UsePipe.kt",
+        "package s\n\nimport kotlinx.io.Pipe\n\nfun Pipe.pourOut() {}\n\nfun a(pipe: Pipe) {\n    pipe.drainAll()\n    pipe.pourOut()\n}\n",
+    );
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    assert_eq!(calls_at(&tmp, "q/UseLib.java", 5), Vec::<String>::new());
+    assert_eq!(calls_at(&tmp, "q/UseLib.java", 6), Vec::<String>::new());
+    // Written with its package, the class is the repo's, whatever the file imports.
+    assert_eq!(calls_at(&tmp, "q/UseLib.java", 7), ["Maybe::ofNothing@src/main/java/p/Maybe.java"]);
+    assert_eq!(calls_at(&tmp, "q/UseRepo.java", 5), ["Bag::Entry::fetchKey@src/main/java/p/Bag.java"]);
+    assert_eq!(calls_at(&tmp, "q/UseRepo.java", 6), ["Maybe::ofNothing@src/main/java/p/Maybe.java"]);
+    assert_eq!(calls_at(&tmp, "UsePipe.kt", 8), Vec::<String>::new());
+    // An extension on the library type is the repo's.
+    assert_eq!(calls_at(&tmp, "UsePipe.kt", 9), ["Pipe::pourOut@src/UsePipe.kt"]);
+}
