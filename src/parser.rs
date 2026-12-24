@@ -396,7 +396,27 @@ fn blank_unread_syntax(language: Language, src: &str) -> Option<String> {
         for (at, _) in src.match_indices("\\\r\n") {
             out.get_or_insert_with(|| b.to_vec())[at..at + 2].copy_from_slice(b" \\");
         }
+        // `done(.success(()))`
+        for (at, _) in src.match_indices("(())") {
+            if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
+                out.get_or_insert_with(|| b.to_vec())[at + 1..at + 3].fill(b' ');
+            }
+        }
+        for (at, word) in src.match_indices("nonisolated(unsafe)") {
+            out.get_or_insert_with(|| b.to_vec())[at..at + word.len()].fill(b' ');
+        }
+        // `for module in try plan.modules {`
+        for (at, _) in src.match_indices(" in try ") {
+            let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
+            if src[line..at].trim_start().starts_with("for ") {
+                out.get_or_insert_with(|| b.to_vec())[at + 4..at + 7].fill(b' ');
+            }
+        }
     } else {
+        // `class Text` / `internal actual constructor(..) : Base() {`, on a line of its own.
+        for (at, _) in src.match_indices("actual constructor(") {
+            out.get_or_insert_with(|| b.to_vec())[at..at + "actual".len()].fill(b' ');
+        }
         // `val load = suspend { .. }`
         for (at, word) in src.match_indices("suspend") {
             let before = src[..at].trim_end();
@@ -557,11 +577,17 @@ fn parse_step_limit(len: usize) -> usize {
 }
 
 /// Tree-sitter parse of `text` that gives up at `parse_step_limit`.
-fn parse_limited(parser: &mut Parser, text: &str) -> std::result::Result<tree_sitter::Tree, SkipReason> {
-    parse_within(parser, text, parse_step_limit(text.len()))
+fn parse_limited(parser: &mut Parser, text: &(impl AsRef<[u8]> + ?Sized)) -> std::result::Result<tree_sitter::Tree, SkipReason> {
+    let text = text.as_ref();
+    parse_within(parser, text, None, parse_step_limit(text.len()))
 }
 
-fn parse_within(parser: &mut Parser, text: &str, limit: usize) -> std::result::Result<tree_sitter::Tree, SkipReason> {
+fn parse_within(
+    parser: &mut Parser,
+    bytes: &[u8],
+    old: Option<&tree_sitter::Tree>,
+    limit: usize,
+) -> std::result::Result<tree_sitter::Tree, SkipReason> {
     let mut reports = 0usize;
     let mut on_progress = |_: &tree_sitter::ParseState| {
         reports += 1;
@@ -571,10 +597,9 @@ fn parse_within(parser: &mut Parser, text: &str, limit: usize) -> std::result::R
             std::ops::ControlFlow::Continue(())
         }
     };
-    let bytes = text.as_bytes();
     let tree = parser.parse_with_options(
         &mut |i, _| bytes.get(i..).unwrap_or(&[]),
-        None,
+        old,
         Some(tree_sitter::ParseOptions::new().progress_callback(&mut on_progress)),
     );
     match tree {
@@ -588,12 +613,13 @@ fn parse_within(parser: &mut Parser, text: &str, limit: usize) -> std::result::R
 }
 
 /// Parses only these parts of the text (all of it if there are none). Every byte keeps its place.
-/// `lines`: where each line starts.
+/// `lines`: where each line starts. `old`: the tree of the text before a change, with its edits.
 fn parse_parts(
     parser: &mut Parser,
-    text: &str,
+    text: &[u8],
     lines: &[usize],
     parts: &[std::ops::Range<usize>],
+    old: Option<&tree_sitter::Tree>,
 ) -> Option<tree_sitter::Tree> {
     let point = |at: usize| {
         let line = lines.partition_point(|start| *start <= at) - 1;
@@ -609,7 +635,7 @@ fn parse_parts(
         })
         .collect();
     parser.set_included_ranges(&ranges).ok()?;
-    let tree = parse_limited(parser, text);
+    let tree = parse_within(parser, text, old, parse_step_limit(text.len()));
     parser.set_included_ranges(&[]).ok()?;
     tree.ok()
 }
@@ -619,7 +645,7 @@ fn a_parse_past_its_limit_stops_and_leaves_the_parser_usable() {
     let text = "fn f(x: i32) -> i32 { g(x) }\n".repeat(200);
     let mut parser = Parser::new();
     parser.set_language(&ts_language(Language::Rust).unwrap()).unwrap();
-    assert_eq!(parse_within(&mut parser, &text, 3).err(), Some(SkipReason::ParseLimit));
+    assert_eq!(parse_within(&mut parser, text.as_bytes(), None, 3).err(), Some(SkipReason::ParseLimit));
     let tree = parse_limited(&mut parser, &text).unwrap();
     assert!(!tree.root_node().has_error());
     assert_eq!(tree.root_node().named_child_count(), 200);
@@ -811,20 +837,25 @@ fn parse_file_from_bytes_inner(
                 if language == Language::Kotlin && !text.ends_with('\n') {
                     text.to_mut().push('\n');
                 }
-                let mut tree = parse_limited(parser, &text);
-                if tree.as_ref().is_ok_and(|t| t.root_node().has_error()) {
-                    has_parse_error = true;
-                    let starts: Vec<usize> =
-                        std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
-                    let apart = crate::broken_files::read_apart(language == Language::Swift, &text, &mut |text, parts| {
-                        parse_parts(parser, text, &starts, parts)
-                    });
-                    if let Some((rest, found)) = apart {
-                        tree = Ok(rest);
-                        broken = found;
+                let tree = parse_limited(parser, &*text);
+                match tree {
+                    Ok(tree) if tree.root_node().has_error() => {
+                        has_parse_error = true;
+                        let starts: Vec<usize> =
+                            std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+                        let apart = crate::broken_files::read_apart(language == Language::Swift, &text, tree, &mut |text, parts, old| {
+                            parse_parts(parser, text, &starts, parts, old)
+                        });
+                        match apart {
+                            Some((rest, found)) => {
+                                broken = found;
+                                Ok(rest)
+                            }
+                            None => parse_limited(parser, &*text),
+                        }
                     }
+                    tree => tree,
                 }
-                tree
             }
             Language::C | Language::Cpp => match cpp_ctx
                 .and_then(|c| crate::cpp_prepass::blank_noop_macros(&source, c))

@@ -98,6 +98,10 @@ fn syntax_that_the_grammar_cannot_read_costs_no_symbol() {
         read("d.kt", "fun show(x: Any, f: context(Scope) () -> Unit) {\n  when (x) {\n    is Text if ok(x) -> one()\n    else if big(x) -> two()\n    else -> three()\n  }\n  if (x is Text) four()\n}\n"),
         ok("show", "ok:3 one:3 big:4 two:4 three:5 four:7")
     );
+    assert_eq!(
+        read("e.kt", "class K\nactual constructor(val a: Int) : Base() {\n  fun m() { go() }\n}\n"),
+        ok("K K::m", "Base:2 go:3")
+    );
     // Calls and types that only look like it.
     assert_eq!(
         read("c.kt", "class K {\n  suspend fun load(f: suspend () -> Unit) {\n    context(scope)\n    val a = 1\n    f()\n  }\n}\n"),
@@ -107,6 +111,10 @@ fn syntax_that_the_grammar_cannot_read_costs_no_symbol() {
     let unix = read("a.swift", swift);
     assert_eq!(unix, ok("Text Text::a Text::n Next", "go:6"));
     assert_eq!(read("a.swift", &swift.replace('\n', "\r\n")), unix);
+    assert_eq!(
+        read("b.swift", "func run(done: @escaping (Out) -> Void) throws {\n  nonisolated(unsafe) var n = 0\n  for m in try all() { use(m) }\n  done(.success(()))\n}\n"),
+        ok("run", "all:3 use:3 done:4 success:4")
+    );
 }
 
 #[test]
@@ -133,7 +141,7 @@ fn a_syntax_error_costs_only_its_statement() {
     );
     // The head of a class: it keeps its name and members, and what follows is not one.
     assert_eq!(
-        read("b.kt", "class B\nactual constructor(val a: Int) : Base() {\n    fun b() { one() }\n}\n\nfun top() { two() }\n"),
+        read("b.kt", "class B\n? constructor(val a: Int) : Base() {\n    fun b() { one() }\n}\n\nfun top() { two() }\n"),
         ok("B B::b top", "B::b>one top>two")
     );
     let swift = "public final class Op: Base {\n    #if os(Linux)\n    let a = 1\n    #endif\n    init(x: Int) { one() }\n    func broken() {\n        two(\"\\(x + \"}\")\")\n        let r = = b\n        three()\n    }\n    enum Kind { case a; func k() { four() } }\n    class func make() -> Op { five() }\n}\n\nfunc free() { six() }\n";

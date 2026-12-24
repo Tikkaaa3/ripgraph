@@ -53,11 +53,12 @@ impl Broken {
     }
 }
 
-type Parse<'p> = &'p mut dyn FnMut(&str, &[Range<usize>]) -> Option<Tree>;
+/// Parses a text, or only these parts of it, or what is new in it since a tree was made.
+type Parse<'p> = &'p mut dyn FnMut(&[u8], &[Range<usize>], Option<&Tree>) -> Option<Tree>;
 
-/// The tree of a file with an error, without the statements that have one, and these. `parse`
-/// reads only the given parts of a text. `None`: no declaration has an error of its own.
-pub(crate) fn read_apart(swift: bool, text: &str, parse: Parse) -> Option<(Tree, Vec<Broken>)> {
+/// The tree of a file without the statements that have an error, and these. `tree` has the errors.
+/// `None`: the text cannot be split.
+pub(crate) fn read_apart(swift: bool, text: &str, mut tree: Tree, parse: Parse) -> Option<(Tree, Vec<Broken>)> {
     let mut scan = Scan::new(swift, text.as_bytes(), 0);
     scan.body(&mut Vec::new())?;
     let Scan { types, found, .. } = scan;
@@ -70,15 +71,21 @@ pub(crate) fn read_apart(swift: bool, text: &str, parse: Parse) -> Option<(Tree,
         budget: text.len().saturating_mul(24),
     };
     for Declaration { at, types: around } in found {
+        if is_read(&tree, &at) {
+            continue;
+        }
         let before = around.iter().map(|&t| &types[t]).flat_map(|t| [t.name.clone(), t.open..t.open + 1]).collect();
         let after = around.iter().rev().map(|&t| types[t].close..types[t].close + 1).collect();
         let around = Around { before, after };
-        let tree = file.parse(&around, &at)?;
-        if tree.root_node().has_error() {
-            file.split(at, tree, &around, 0)?;
+        let alone = file.parse(&around, &at)?;
+        if alone.root_node().has_error() {
+            file.split(at, alone, &around, 0)?;
         }
     }
-    let mut tree = file.parse_rest()?;
+    if !file.broken.is_empty() {
+        let left_out: Vec<Range<usize>> = file.broken.iter().map(|b| b.at.clone()).collect();
+        tree = file.parse_rest(tree, &left_out)?;
+    }
     if tree.root_node().has_error() {
         // A type whose head cannot be read keeps its name and its members.
         let mut bodies = std::collections::HashSet::new();
@@ -89,18 +96,41 @@ pub(crate) fn read_apart(swift: bool, text: &str, parse: Parse) -> Option<(Tree,
             }
             open.extend(node.named_children(&mut node.walk()));
         }
-        let mut any = false;
-        for t in types.iter().filter(|t| !bodies.contains(&t.open)) {
-            blank(&mut file.rest[t.name.end..t.open]);
-            any = true;
-        }
-        if any {
-            tree = file.parse_rest()?;
-        } else if file.broken.is_empty() {
-            return None;
+        let heads: Vec<Range<usize>> =
+            types.iter().filter(|t| !bodies.contains(&t.open)).map(|t| t.name.end..t.open).collect();
+        if !heads.is_empty() {
+            heads.iter().for_each(|head| blank(&mut file.rest[head.clone()]));
+            tree = file.parse_rest(tree, &heads)?;
         }
     }
     Some((tree, file.broken))
+}
+
+/// The tree has nodes without an error for all of this part, and not one text that goes over it.
+fn is_read(tree: &Tree, at: &Range<usize>) -> bool {
+    let Some(around) = tree.root_node().descendant_for_byte_range(at.start, at.end) else { return false };
+    let mut cursor = around.walk();
+    if cursor.goto_first_child_for_byte(at.start).is_none() {
+        return false;
+    }
+    let mut any = false;
+    loop {
+        let node = cursor.node();
+        if node.start_byte() >= at.end {
+            return any;
+        }
+        if node.has_error() || node.start_byte() < at.start || node.end_byte() > at.end {
+            return false;
+        }
+        // In a part with an error only a whole declaration is sure: its words can be nodes too.
+        if around.is_error() && !node.is_extra() && (any || !node.kind().ends_with("_declaration")) {
+            return false;
+        }
+        any |= node.is_named() && !node.is_extra();
+        if !cursor.goto_next_sibling() {
+            return any;
+        }
+    }
 }
 
 /// What is parsed with a part of the file: the heads of the types and blocks it is in, and their
@@ -125,11 +155,26 @@ impl File<'_> {
     fn parse(&mut self, around: &Around, at: &Range<usize>) -> Option<Tree> {
         let parts = [&around.before[..], std::slice::from_ref(at), &around.after[..]].concat();
         self.budget = self.budget.saturating_sub(parts.iter().map(Range::len).sum());
-        (self.parse)(std::str::from_utf8(&self.rest).ok()?, &parts)
+        (self.parse)(&self.rest, &parts, None)
     }
 
-    fn parse_rest(&mut self) -> Option<Tree> {
-        (self.parse)(std::str::from_utf8(&self.rest).ok()?, &[])
+    /// The tree of the file, from the one it had before these parts were left out.
+    fn parse_rest(&mut self, mut tree: Tree, left_out: &[Range<usize>]) -> Option<Tree> {
+        for part in left_out {
+            let point = |at: usize| {
+                let lines = self.text[..at].iter().filter(|b| **b == b'\n').count();
+                tree_sitter::Point::new(lines, self.text[..at].iter().rev().take_while(|b| **b != b'\n').count())
+            };
+            tree.edit(&tree_sitter::InputEdit {
+                start_byte: part.start,
+                old_end_byte: part.end,
+                new_end_byte: part.end,
+                start_position: point(part.start),
+                old_end_position: point(part.end),
+                new_end_position: point(part.end),
+            });
+        }
+        (self.parse)(&self.rest, &[], Some(&tree))
     }
 
     /// Takes what has the error out of `at`, which `tree` could not read: the statement in its
