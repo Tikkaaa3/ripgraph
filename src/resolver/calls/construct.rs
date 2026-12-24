@@ -373,7 +373,7 @@ pub(super) fn link_new(
                         s.kind == SymbolKind::Method
                             && swift_targets.contains_key(&s.file_id)
                             && (swift_targets.get(&s.file_id) == swift_targets.get(&cls.file_id)
-                                || cx.file.extension_visible(s.file_id))
+                                || cx.file.extension_visible(s))
                             && s.qualified_name().rsplit_once_cc()
                                 .is_some_and(|(owner, _)| owner == cls.qualified_name())
                     }).collect();

@@ -190,7 +190,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                         let same_lang: Vec<&&ResolverSymbol> = list
                             .iter()
                             .filter(|s| {
-                                cx.file.extension_visible(s.file_id)
+                                cx.file.extension_visible(s)
                                     && Some(s.id) != src_sym_id
                                     && file_by_id
                                         .get(&s.file_id)

@@ -669,8 +669,10 @@ pub(super) fn without_receiver<'a>(
                             .iter()
                             .copied()
                             .filter(|s| {
-                                cx.file.extension_visible(s.file_id)
+                                cx.file.extension_visible(s)
                                     && Some(s.id) != src_sym_id
+                                    && (src_file.language == Language::Swift
+                                        || arg_count.is_none_or(|k| s.matches_arity(k)))
                                     && file_by_id.get(&s.file_id).is_some_and(|f| {
                                         languages_compatible(src_file.language, f.language)
                                     })
@@ -1357,7 +1359,7 @@ pub(super) fn kotlin_extensions<'a>(
         let visible: Vec<&ResolverSymbol> = hits
             .iter()
             .copied()
-            .filter(|s| cx.file.extension_visible(s.file_id) || cx.file.kotlin_fn_visible(s.file_id, callee_name.as_str()))
+            .filter(|s| cx.file.extension_visible(s))
             .collect();
         // An extension from another package is callable only through an import.
         let mut hits = visible;

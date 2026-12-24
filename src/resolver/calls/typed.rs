@@ -10,7 +10,7 @@ pub(super) fn on_type<'a>(
     barrel_cache: &mut BarrelCache,
 ) {
     let &Receiver { recv, .. } = receiver;
-    let &Call { file, ref callee_name, fn_local_binds, .. } = cx;
+    let &Call { file, fn_local_binds, .. } = cx;
     let &File { repo, src_file, file_id, file_imp_binds, mod_local_binds, .. } = file;
     let &Repo { syms_by_name, supertypes_by_class, library_types, ts_external_bindings, .. } = repo;
     let Some((mut type_name, ty_src, chain_cls)) = receiver_type(cx, receiver, found, barrel_cache) else {
@@ -87,8 +87,7 @@ pub(super) fn on_type<'a>(
     if src_file.language == Language::Kotlin && !found.resolved.is_empty() {
         found.resolved.retain(|(d, _, _)| {
             !d.is_kt_ext()
-                || cx.file.extension_visible(d.file_id)
-                || cx.file.kotlin_fn_visible(d.file_id, callee_name.as_str())
+                || cx.file.extension_visible(d)
         });
         if found.resolved.is_empty() {
             found.has_known_external_type = false;
@@ -811,7 +810,7 @@ fn in_other_files<'a>(
                         .get(&s.file_id)
                         .map(|f| f.path.as_str())
                         .unwrap_or("");
-                    cx.file.extension_visible(s.file_id)
+                    cx.file.extension_visible(s)
                         && arg_count.map_or(true, |k| s.matches_arity(k))
                         && (s.file_id == cls.file_id
                             || (src_file.language == Language::Rust
@@ -992,6 +991,7 @@ fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mut Found<'a>
     if let Some(list) =
         syms_by_type_method.get(&(clean_type, callee_name.as_str()))
     {
+        let list: Vec<&ResolverSymbol> = list.iter().copied().filter(|s| !cx.closed_here(s)).collect();
         // Prefer methods in imported files or same file; for Java same-package
         // siblings (no explicit import), link only when the method name is
         // unambiguous (not overloaded) so calls like `IOUtils.copy(...)` are

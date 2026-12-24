@@ -446,15 +446,23 @@ impl<'c, 'a> File<'c, 'a> {
             })
     }
 
-    pub(super) fn extension_visible(&self, id: i64) -> bool {
+    /// The member can be used here. A private one of another file is not even a candidate: it
+    /// would only keep the member that is meant from being the only one.
+    pub(super) fn extension_visible(&self, member: &ResolverSymbol) -> bool {
         let &File { repo, src_file, file_id, file_imports, .. } = self;
         let &Repo { kotlin_package, swift_targets, .. } = repo;
-        id == *file_id || file_imports.is_some_and(|set| set.contains(&id))
-            || match src_file.language {
-                Language::Swift => swift_targets.get(file_id) == swift_targets.get(&id),
-                Language::Kotlin => kotlin_package.get(file_id) == kotlin_package.get(&id),
-                _ => true,
-            }
+        let id = member.file_id;
+        id == *file_id
+            || !member.file_private
+                && (file_imports.is_some_and(|set| set.contains(&id))
+                    || match src_file.language {
+                        Language::Swift => swift_targets.get(file_id) == swift_targets.get(&id),
+                        Language::Kotlin => {
+                            kotlin_package.get(file_id) == kotlin_package.get(&id)
+                                || self.kotlin_fn_visible(id, member.name())
+                        }
+                        _ => true,
+                    })
     }
 
     /// PHP: the file declaring class `name` in this file's namespace, unless a `use`
