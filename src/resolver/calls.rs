@@ -448,6 +448,8 @@ pub(super) struct Call<'c, 'a> {
     fn_local_binds: Option<&'c HashMap<&'c str, &'c str>>,
     rb_new_ns: Option<&'c str>,
     recv_is_call: bool,
+    /// Rust: the call whose result is the receiver.
+    made_receiver: Option<crate::callblob::BorrowedCall<'c>>,
     /// C++ `outputs[i].Amount()`.
     recv_is_element: bool,
     /// C++ `fmt::format()`: the receiver is a namespace or a type.
@@ -628,6 +630,7 @@ impl<'c, 'a> Call<'c, 'a> {
             fn_local_binds,
             rb_new_ns,
             recv_is_call,
+            made_receiver: None,
             recv_is_element,
             recv_is_scope,
             recv_new_obj,
@@ -639,6 +642,28 @@ impl<'c, 'a> Call<'c, 'a> {
             anon_super,
             closure_ty,
         }
+    }
+
+    /// The type of a receiver that is a call result: what the method that this call links to
+    /// returns. A type by the name of the method alone may be that of another class.
+    fn type_of_result(&self, barrel_cache: &mut BarrelCache) -> Option<&'a str> {
+        let &File { repo, .. } = self.file;
+        let inner = Call::new(self.file, self.made_receiver?);
+        let mut found = Found::default();
+        match inner.receiver {
+            Some(recv) => on_receiver(&inner, recv, &mut found, barrel_cache),
+            None => without_receiver(&inner, &mut found, barrel_cache),
+        };
+        let mut returned = found.resolved.iter().map(|(dst, _, _)| {
+            let (owner, name) = dst.qualified_name().rsplit_once_cc()?;
+            let key = (owner.rsplit_cc().next().unwrap_or(owner), name);
+            if repo.fn_return_owner_conflicts.contains(&key) {
+                return None;
+            }
+            repo.fn_return_type_by_owner.get(&key).copied()
+        });
+        let first = returned.next()??;
+        returned.all(|ty| ty == Some(first)).then_some(first)
     }
 
     /// The Java overload the argument types prove, when the call shows them.
@@ -826,11 +851,18 @@ pub(super) fn resolve_file<'a>(
     // Kotlin: the declaring files of what each callee name last resolved to in this file,
     // for the receiver types of its trailing lambdas (`apiKey("k") { validate { } }`).
     let mut kt_last_resolved: HashMap<&str, Vec<i64>> = HashMap::new();
-    for raw in calls {
+    let mut calls = calls.into_iter().peekable();
+    while let Some(raw) = calls.next() {
         settle_call(&mut results, &edges[edges_before..]);
         edges_before = edges.len();
         results.next();
-        let call = Call::new(&file, raw);
+        let mut call = Call::new(&file, raw);
+        if src_file.language == Language::Rust && call.recv_is_call {
+            // The parser records `a.b().c()` as `c` and then `b`.
+            call.made_receiver = calls.peek().copied().filter(|(caller, _, callee, line, ..)| {
+                *caller == raw.0 && raw.1.and_then(|r| r.strip_suffix("()")) == Some(callee) && *line <= raw.3
+            });
+        }
         // Set again below when this call resolves; a call that does not resolve (or leaves
         // by an early path) must not keep an earlier same-named call's targets.
         if src_file.language == Language::Kotlin {

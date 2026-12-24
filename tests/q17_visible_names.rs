@@ -214,3 +214,17 @@ fn a_repo_that_imports_itself_by_name_finds_its_sources() {
     assert_eq!(call("tree/gone"), (vec![], CallResult::OutsideGuess));
     assert_eq!(call("forest"), (vec![], CallResult::Outside));
 }
+
+#[test]
+fn a_rust_call_result_has_the_type_that_its_method_returns() {
+    let types = "pub struct Term;\nimpl Term { pub fn as_bytes(&self) -> u8 { 1 } }\npub struct Slot;\nimpl Slot { pub fn as_bytes(&self) -> u8 { 2 } }\npub struct Searcher;\nimpl Searcher { pub fn term(&self) -> Term { Term } }\npub struct Matcher;\nimpl Matcher { pub fn term(&self) -> Slot { Slot } }\n";
+    let call = |param: &str| {
+        let text = format!("use crate::types::*;\npub fn go({param}) {{ s.term().as_bytes(); }}\n");
+        let files = [("Cargo.toml", "[package]\nname = \"a\"\n"), ("src/lib.rs", "pub mod types;\npub mod run;\n"), ("src/types.rs", types), ("src/run.rs", text.as_str())];
+        link(&files, "src/run.rs", "as_bytes").0
+    };
+    assert_eq!(call("s: &Searcher"), ["src/types.rs:Term::as_bytes"]);
+    assert_eq!(call("s: &Matcher"), ["src/types.rs:Slot::as_bytes"]);
+    // A receiver from outside the repo gives no type.
+    assert_eq!(call("s: &std::fs::File"), Vec::<String>::new());
+}

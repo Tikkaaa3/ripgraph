@@ -13,7 +13,7 @@ pub(super) fn on_type<'a>(
     let &Call { file, ref callee_name, fn_local_binds, .. } = cx;
     let &File { repo, src_file, file_id, file_imp_binds, mod_local_binds, .. } = file;
     let &Repo { syms_by_name, supertypes_by_class, library_types, ts_external_bindings, .. } = repo;
-    let Some((mut type_name, ty_src, chain_cls)) = receiver_type(cx, receiver, found) else {
+    let Some((mut type_name, ty_src, chain_cls)) = receiver_type(cx, receiver, found, barrel_cache) else {
         return;
     };
     if src_file.language == Language::Cpp {
@@ -160,6 +160,7 @@ fn receiver_type<'a>(
     cx: &Call<'_, 'a>,
     receiver: &Receiver,
     found: &mut Found<'a>,
+    barrel_cache: &mut BarrelCache,
 ) -> Option<(String, TySource, Option<&'a ResolverSymbol>)> {
     let &Receiver { recv_raw, recv_tail, is_super_recv, go_elem_recv, .. } = receiver;
     let &Call { file, ref callee_name, ref closure_ty, owner_caller, recv_is_call, recv_fn_call, .. } = cx;
@@ -411,6 +412,9 @@ fn receiver_type<'a>(
                     && recv_raw.contains('.')
                     && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
                 let tail_owner = if java_instance_chain { None } else { caller_owner_ref };
+                if let Some(ty) = cx.type_of_result(barrel_cache) {
+                    return Some((ty.to_string(), TySource::Hierarchy));
+                }
                 recv_types
                     .receiver(
                         tail_owner,
