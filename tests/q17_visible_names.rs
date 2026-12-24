@@ -610,3 +610,41 @@ fn the_calls_of_both_branches_of_an_if_are_seen() {
     let heads = "static int\n#ifdef FAST\nrun(int a, int b)\n#else\nrun(int a)\n#endif\n{\n    return a;\n}\nint last(void) { return 3; }\n";
     assert_eq!(names(&[("run.c", heads)]), ["last", "run"]);
 }
+
+#[test]
+fn a_name_of_a_library_is_not_the_one_of_another_file() {
+    let files = [
+        ("ab.h", "class A { public: void Go(); };\nclass B { public: void Go(); };\n"),
+        ("ab.cpp", "#include \"ab.h\"\nvoid A::Go() {}\nvoid B::Go() {}\n"),
+        ("own.cpp", "#include \"ab.h\"\nusing Conn = A;\nvoid go(Conn& c) { c.Go(); }\n"),
+        ("lib.cpp", "#include <lib.h>\nusing Conn = lib::Conn;\nvoid go(Conn& c) { c.Go(); }\n"),
+    ];
+    assert_eq!(link(&files, "own.cpp", "Go").0, ["ab.cpp:A::Go"]);
+    assert_eq!(link(&files, "lib.cpp", "Go").0, Vec::<String>::new());
+    // The name comes from a header here.
+    let named = [files[0], files[1], ("pool.h", "#include \"ab.h\"\nclass Pool { public: using Conn = A; };\n"), ("go.cpp", "#include \"pool.h\"\nusing Conn = Pool::Conn;\nvoid go(Conn& c) { c.Go(); }\n")];
+    assert_eq!(link(&named, "go.cpp", "Go").0, ["ab.cpp:A::Go"]);
+}
+
+#[test]
+fn a_function_that_the_repo_adds_to_std_is_linked() {
+    let row = ("row.h", "struct Row { int a; };\nnamespace std {\ninline void swap(Row& a, Row& b) {}\n}\n");
+    let go = |call: &str| link(&[row, ("go.cpp", &format!("#include \"row.h\"\nvoid go(Row& a, Row& b) {{ {call}; }}\n"))], "go.cpp", "swap").0;
+    assert_eq!(go("std::swap(a, b)"), ["row.h:std::swap"]);
+    // Another number of arguments, and a file that does not see it.
+    assert!(go("std::swap(a)").is_empty());
+    assert!(link(&[row, ("go.cpp", "void go(int a, int b) { std::swap(a, b); }\n")], "go.cpp", "swap").0.is_empty());
+}
+
+#[test]
+fn a_base_with_a_namespace_is_only_that_class() {
+    let base = |space: &str| format!("namespace {space} {{\nclass Base {{\npublic:\n    void Stop() {{}}\n}};\n}}\n");
+    let (one, two) = (base("one"), base("two"));
+    let go = |class: &str| link(&[("one.h", one.as_str()), ("two.h", two.as_str()), ("go.cpp", &format!("#include \"one.h\"\n#include \"two.h\"\n{class}"))], "go.cpp", "Stop").0;
+    assert_eq!(go("class Row : public one::Base { void go() { Stop(); } };\n"), ["one.h:one::Base::Stop"]);
+    assert_eq!(go("class Row : public ::two::Base { void go() { Stop(); } };\n"), ["two.h:two::Base::Stop"]);
+    // The namespace around the class comes first.
+    assert_eq!(go("namespace two {\nclass Row : public Base { void go() { Stop(); } };\n}\n"), ["two.h:two::Base::Stop"]);
+    // A class of the file in another namespace is not it.
+    assert_eq!(go("namespace own {\nclass Base { public: void Stop() {} };\n}\nclass Row : public one::Base { void go() { Stop(); } };\n"), ["one.h:one::Base::Stop"]);
+}

@@ -387,21 +387,26 @@ impl<'a> CppNames<'a> {
     }
 
     /// What `name` stands for in a file: what the file itself says, else its headers, else any file.
-    /// `Some(None)` when they do not agree.
+    /// `Some(None)` when they do not agree. `using Conn = lib::Conn;` says only that the name is not
+    /// from a file that this one does not see.
     pub(in crate::resolver) fn seen_from(&self, file: i64, headers: Option<&HashSet<i64>>, name: &str) -> Option<Option<&'a str>> {
         let all = self.0.get(name)?;
         let agreed = |is_near: &dyn Fn(i64) -> bool| {
-            let mut types = all.iter().filter(|(of, _)| is_near(*of)).map(|(_, ty)| *ty);
-            let first = types.next()?;
+            let near = || all.iter().filter(|(of, _)| is_near(*of)).map(|(_, ty)| *ty);
+            let mut types = near().filter(|ty| *ty != name);
+            let Some(first) = types.next() else { return near().next().map(Some) };
             let class = first.split('<').next().unwrap_or(first);
             // `Row<int>` and `Row<char>` are both a `Row`.
             Some(types.try_fold(first, |ty, other| {
                 (ty == other).then_some(ty).or_else(|| (other.split('<').next() == Some(class)).then_some(class))
             }))
         };
-        agreed(&|of| of == file)
-            .or_else(|| agreed(&|of| headers.is_some_and(|seen| seen.contains(&of))))
-            .or_else(|| agreed(&|_| true))
+        let own = agreed(&|of| of == file);
+        if own.is_some_and(|ty| ty != Some(name)) {
+            return own;
+        }
+        let in_header = agreed(&|of| headers.is_some_and(|seen| seen.contains(&of)));
+        in_header.or(own).or_else(|| agreed(&|_| true))
     }
 }
 
@@ -476,7 +481,14 @@ pub(super) fn on_cpp_namespace<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found
     let alias = cx.file.cpp_name_for(tail).filter(|_| !is_namespace);
     let scope = alias.unwrap_or(written);
     if scope == "std" || scope.starts_with("std::") {
-        return Some(Some(CallResult::Outside));
+        // `namespace std { void swap(Row& a, Row& b); }`: a repo may add to the library.
+        let mut added: Vec<&ResolverSymbol> = seen.into_iter().filter(|s| s.qualified_name().rsplit_once_cc() == Some((scope, callee))).collect();
+        cx.cpp_overloads(&mut added);
+        if added.is_empty() || added.len() > MOST_OVERLOADS {
+            return Some(Some(CallResult::Outside));
+        }
+        found.resolved.extend(added.into_iter().map(|s| (s, 0.55, "unique_global")));
+        return Some(None);
     }
     let last = scope.split('<').next().unwrap_or(scope).rsplit_cc().next().unwrap_or(scope);
     if known_class_names.contains(last) || !last.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {

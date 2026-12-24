@@ -2638,7 +2638,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
             let file_imps = headers.as_ref().map(|(_, set)| set).or_else(|| imported_files.get(file_id));
             // `class CScript : public CScriptBase` after `using CScriptBase = prevector<28, uint8_t>;`
-            for _ in 0..if src_file_opt.is_some_and(|f| f.language == Language::Cpp) { 4 } else { 0 } {
+            let is_cpp = src_file_opt.is_some_and(|f| f.language == Language::Cpp);
+            for _ in 0..if is_cpp { 4 } else { 0 } {
                 let stands_for = cpp_names.seen_from(*file_id, file_imps, short_sup).flatten();
                 let stands_for = stands_for.filter(|_| !known_class_names.contains(short_sup));
                 let Some(class) = stands_for.and_then(|ty| ty.split('<').next()?.rsplit_cc().next()) else { break };
@@ -2650,6 +2651,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 continue;
             }
 
+            // `class Row : public a::Base` next to a `b::Base`. A macro may open the outer namespace, so
+            // the name of the class may lack it.
+            let written = supertype_name.trim_start_lit("::");
+            let is_in_other_namespace = |s: &ResolverSymbol| {
+                let name = s.qualified_name();
+                let is_end_of = |end: &str, name: &str| name.strip_suffix(end).is_some_and(|outer| outer.is_empty() || outer.ends_with("::"));
+                is_cpp && short_sup.len() < written.len() && written.ends_with(short_sup) && !is_end_of(written, name) && !is_end_of(name, written)
+            };
             let mut scoped_chosen: Vec<&ResolverSymbol> = Vec::new();
             let java_file = src_file_opt.filter(|f| f.language == Language::Java);
             if let (Some(file), Some((outer, inner))) = (java_file, supertype_name.rsplit_once('.')) {
@@ -2690,7 +2699,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         let same_file_classes: Vec<&ResolverSymbol> = list
                             .iter()
                             .copied()
-                            .filter(|s| Some(s.id) != src_sym_id && is_class_like(s))
+                            .filter(|s| Some(s.id) != src_sym_id && is_class_like(s) && !is_in_other_namespace(s))
                             .collect();
                         let top_level: Vec<&ResolverSymbol> = same_file_classes
                             .iter()
@@ -2889,7 +2898,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .collect();
                     prefer_caller_tree(&mut compat_targets, &sf.path, &paths);
                 }
-                let preferred: Vec<&ResolverSymbol> = compat_targets
+                let mut preferred: Vec<&ResolverSymbol> = compat_targets
                     .iter()
                     .copied()
                     .filter(|s| {
@@ -2897,6 +2906,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             || file_imps.map(|m| m.contains(&s.file_id)).unwrap_or(false)
                     })
                     .collect();
+                if is_cpp && preferred.len() > 1 {
+                    if preferred.iter().any(|s| !is_in_other_namespace(s)) {
+                        preferred.retain(|s| !is_in_other_namespace(s));
+                    }
+                    let name = if written.ends_with(short_sup) { written } else { short_sup };
+                    keep_nearest_namespace(&mut preferred, name, sym_qname);
+                }
                 if !preferred.is_empty() {
                     (preferred, 0.90)
                 } else if compat_targets.len() <= 2 {

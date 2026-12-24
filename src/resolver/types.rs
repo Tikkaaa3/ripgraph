@@ -93,6 +93,22 @@ pub(super) fn java_nested_class<'a>(
     if let [only] = found.as_slice() { Some(*only) } else { None }
 }
 
+/// C++: of the classes with the name of a base, those that the name written there means: the
+/// namespaces around `class` are searched first, from the inside out.
+pub(super) fn keep_nearest_namespace(bases: &mut Vec<&ResolverSymbol>, written: &str, class: &str) {
+    let mut around = class;
+    while !around.is_empty() {
+        around = around.rsplit_once_cc().map_or("", |(outer, _)| outer);
+        let is_meant = |s: &&ResolverSymbol| {
+            let outer = s.qualified_name().strip_suffix(written);
+            outer.is_some_and(|outer| if around.is_empty() { outer.is_empty() } else { outer.strip_suffix("::") == Some(around) })
+        };
+        if bases.iter().any(is_meant) {
+            return bases.retain(is_meant);
+        }
+    }
+}
+
 /// Java: the nested class a supertype name means when the usual lookups find none. A simple name is
 /// a member type of an enclosing class or of one of that class's supertypes, innermost enclosing
 /// class first, nearest supertype first.

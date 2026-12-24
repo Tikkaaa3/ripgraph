@@ -8044,15 +8044,11 @@ fn extract_cpp_base_classes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
                         | "template_type"
                         | "dependent_type"
                 ) {
-                    let clean = strip_cpp_template_args(ctx.text(bch));
-                    let leaf = clean
-                        .rsplit_cc()
-                        .next()
-                        .unwrap_or(&clean)
-                        .trim()
-                        .to_string();
-                    if !leaf.is_empty() && !is_cpp_keyword(&leaf) && !out.contains(&leaf) {
-                        out.push(leaf);
+                    // `a::Base` keeps its namespace.
+                    let name = collapse_whitespace(strip_cpp_template_args(ctx.text(bch)).trim());
+                    let leaf = name.rsplit_cc().next().unwrap_or(&name).trim();
+                    if !leaf.is_empty() && !is_cpp_keyword(leaf) && !out.contains(&name) {
+                        out.push(name);
                     }
                 }
             }
@@ -11662,6 +11658,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         // what the name stands for is the entry `=` of its type.
         (Language::Cpp, "alias_declaration" | "type_definition") => {
             let Some(ty) = node.child_by_field_id(ctx.ids.f_type) else { return };
+            // `using Conn = lib::Conn;`: another file may give the name to another class.
+            let is_elsewhere = ctx.text(ty).contains("::");
             let ty = ctx.cpp_type(ctx.text(ty), node);
             // `typedef struct { int a; } Pair;` has no other name.
             if ty.is_empty() || ty.contains('{') {
@@ -11673,7 +11671,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             for name in node.children_by_field_id(names, &mut cursor) {
                 // `typedef Row Line, *LineRef;`
                 let name = ctx.text(name).trim_start_matches(['*', ' ']).trim_end();
-                if is_ident(name) && ty != name {
+                if is_ident(name) && (is_elsewhere || ty != name) {
                     ctx.field_types.push((name.to_string(), "=".to_string(), ty.clone()));
                 }
             }
