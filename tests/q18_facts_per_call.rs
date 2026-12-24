@@ -735,3 +735,22 @@ fn common_kotlin_code_does_not_see_what_only_one_platform_has() {
     assert_eq!(link(&files, files[0].0, "put"), [format!("{common}:Store::put"), format!("{jvm}:JvmStore::put")]);
     assert_eq!(link(&files, files[3].0, "start"), [format!("{common}:Store::start"), format!("{jvm}:Store::start")]);
 }
+
+/// `actual fun` does not repeat the default values of its `expect fun`: both take as few arguments.
+#[test]
+fn an_actual_kotlin_function_has_the_defaults_of_its_expect() {
+    let files = [
+        (
+            "m/common/src/p/Expect.kt",
+            "package p\nexpect class Box {\n  fun fill(a: Int = 1)\n}\nexpect fun Box.load(a: Int, b: Int = 1)\n",
+        ),
+        (
+            "m/jvm/src/p/Actual.kt",
+            "package p\nactual class Box {\n  actual fun fill(a: Int) {}\n}\nactual fun Box.load(a: Int, b: Int) {}\n",
+        ),
+        ("m/common/src/p/Use.kt", "package p\nfun use(box: Box) {\n  box.load(1)\n  box.fill()\n}\n"),
+    ];
+    let both = |name: &str| [format!("m/common/src/p/Expect.kt:{name}"), format!("m/jvm/src/p/Actual.kt:{name}")];
+    assert_eq!(link(&files, files[2].0, "load"), both("Box::load"));
+    assert_eq!(link(&files, files[2].0, "fill"), both("Box::fill"));
+}

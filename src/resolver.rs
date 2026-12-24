@@ -802,6 +802,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             s.arity_min = fewest.unwrap_or(u8::MAX).min(s.arity_min);
         }
     }
+    kotlin_defaults_of_expect(&mut symbols);
     let symbols = symbols;
     // Frozen into one sorted array and string buffer per map: they live through every layer.
     // Each file's maps freeze independently, so the files are spread over the thread pool.

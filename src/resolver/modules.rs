@@ -178,6 +178,33 @@ pub(super) fn kotlin_platforms_compatible(caller: &str, s: &ResolverSymbol, decl
     }
 }
 
+/// Kotlin: only the `expect` declaration says which parameters have a default. An `actual` one with
+/// as many parameters takes as few arguments.
+pub(super) fn kotlin_defaults_of_expect(symbols: &mut [ResolverSymbol]) {
+    if !symbols.iter().any(|s| s.is_kt_expect()) {
+        return;
+    }
+    // The members of an `expect` class do not say `expect` themselves.
+    let classes: HashSet<(i64, &str)> =
+        symbols.iter().filter(|s| s.is_kt_expect()).map(|s| (s.file_id, s.qualified_name())).collect();
+    let is_expected = |s: &ResolverSymbol| {
+        let owner = s.qualified_name().rsplit_once_cc().map(|(owner, _)| owner);
+        s.is_kt_expect() || owner.is_some_and(|owner| classes.contains(&(s.file_id, owner)))
+    };
+    let mut fewest: HashMap<(&str, u8), u8> = HashMap::default();
+    for s in symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && is_expected(s)) {
+        let min = fewest.entry((s.qualified_name(), s.arity_max)).or_insert(s.arity_min);
+        *min = s.arity_min.min(*min);
+    }
+    let of_expect = |s: &ResolverSymbol| fewest.get(&(s.qualified_name(), s.arity_max)).copied();
+    let actual = symbols.iter().enumerate().filter(|(_, s)| s.is_kt_actual());
+    let lower: Vec<(usize, u8)> =
+        actual.filter_map(|(i, s)| of_expect(s).filter(|min| *min < s.arity_min).map(|min| (i, min))).collect();
+    for (i, min) in lower {
+        symbols[i].arity_min = min;
+    }
+}
+
 pub(super) fn parent_dir(rel_path: &str) -> &str {
     match rel_path.rfind('/') {
         Some(idx) => &rel_path[..idx],
