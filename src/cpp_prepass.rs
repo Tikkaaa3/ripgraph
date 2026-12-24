@@ -1110,6 +1110,8 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
     let mut class_head: Option<&str> = None;
     // `void run(struct List *list) {` is no head of a class.
     let mut in_parens = 0usize;
+    // The `)` of a macro line that was made a statement.
+    let mut statement_end = usize::MAX;
     let n = b.len();
     let mut out: Option<Vec<u8>> = None;
     let parens = std::cell::OnceCell::new();
@@ -1244,25 +1246,25 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
                 continue;
             };
             let buf = out.get_or_insert_with(|| b.to_vec());
-            // `DEBUG_PRINT(compute(1))` without a `;` in a function: the calls in it are made there.
+            // `DEBUG_PRINT("%d", compute(1))` without a `;`: the calls in it are made there. It becomes
+            // `_= "%d", compute(1);`, which cannot be read as a declaration.
             let open = n - next.len();
-            let in_function = !noop && matches!(class_bodies.last(), Some(None)) && end > open + 1;
-            let (start, end) = if in_function && b[open + 1..end - 1].contains(&b'(') {
-                buf[end - 1] = b';';
-                buf[start..=open].fill(b' ');
-                (i, i)
-            } else {
-                (start, end)
-            };
-            for byte in &mut buf[start..end] {
+            let in_class = matches!(class_bodies.last(), Some(Some(_)));
+            let has_calls = alone && !noop && !in_class && end > open + 1 && b[open + 1..end - 1].contains(&b'(');
+            for byte in &mut buf[start..if has_calls { open } else { end }] {
                 if !matches!(*byte, b'\n' | b'\r') {
                     *byte = b' ';
                 }
             }
-            i = if start == end { open + 1 } else { end };
+            if has_calls {
+                (buf[start], buf[open], buf[end - 1]) = (b'_', b'=', b';');
+                statement_end = end - 1;
+            }
+            i = if has_calls { open + 1 } else { end };
             continue;
         }
 
+        let c = if i == statement_end { b';' } else { c };
         match c {
             b'{' => {
                 class_bodies.push(class_head.take());

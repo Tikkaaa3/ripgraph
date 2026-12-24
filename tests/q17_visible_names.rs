@@ -559,7 +559,11 @@ fn a_macro_line_does_not_take_the_next_function() {
     // The macro is the type here, and an old function has its parameters behind the `)`.
     assert_eq!(names(&[("b.c", "GLOBAL(void)\nfinish(int a)\n{\n    use(a);\n}\n")]), ["finish"]);
     assert_eq!(names(&[("c.c", "EXPORT_TABLE(a)\nint run(count)\nint count;\n{\n    use(count);\n}\n")]), ["run"]);
-    // In a function, the calls between its parentheses are made.
+    // The calls between its parentheses are made, in a function or before one.
+    let table = "int row(int a) { return a; }\nREAD_TABLE(name, row(m[2])->a,\n    size_t)\nREAD_TABLE(other, get(1),\n    int)\nstatic const node *\nget(int a) { return a; }\n";
+    assert_eq!(names(&[("d.c", table)]), ["get", "row"]);
+    assert_eq!(link(&[("d.c", table)], "d.c", "row").0, ["d.c:row"]);
+    assert_eq!(link(&[("d.c", table)], "d.c", "get").0, ["d.c:get"]);
     let text = "int compute(int a) { return a; }\nvoid go(void) {\n  DEBUG_PRINT(\"%d\", compute(1))\n  struct foo x;\n  x.a = 1;\n}\n";
     assert_eq!(link(&[("a.c", text)], "a.c", "compute").0, ["a.c:compute"]);
 }
