@@ -50,7 +50,12 @@ fn a_field_of_the_same_name_does_not_type_a_local() {
 #[test]
 fn a_go_interface_leaves_the_call_to_its_types() {
     let go = "package m\n\ntype runner interface {\n\tsetForcedError(err error)\n}\n\ntype worker struct{}\n\nfunc (w *worker) setForcedError(err error) {}\n\nfunc start(r runner) {\n\tr.setForcedError(nil)\n}\n";
-    assert_eq!(links(&[("m.go", go), ("go.mod", "module ex.com/m\n")], "setForcedError"), (vec!["worker::setForcedError".into()], Guessed));
+    let module = ("go.mod", "module ex.com/m\n");
+    // No other type of the repo has the method.
+    assert_eq!(links(&[("m.go", go), module], "setForcedError"), (vec!["worker::setForcedError".into()], Linked));
+    // The value can be one of a type that this file does not see.
+    let other = ("other/o.go", "package other\n\ntype Fake struct{}\n\nfunc (f *Fake) setForcedError(err error) {}\n");
+    assert_eq!(links(&[("m.go", go), module, other], "setForcedError"), (vec!["worker::setForcedError".into()], Guessed));
 }
 
 #[test]

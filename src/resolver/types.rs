@@ -666,6 +666,11 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
             .unwrap_or(unwrapped_tuple)
             .trim();
         let ret_ty = first_ret.split_whitespace().last().unwrap_or(first_ret);
+        // `[]*Block` and `map[string]*Block`: a value of these is used by its elements.
+        let named = crate::parser::go_variable_type(ret_ty);
+        if !named.is_empty() {
+            return Some(named);
+        }
         ret_ty
             .trim_start_matches('*')
             .trim_start_lit("[]")

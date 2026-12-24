@@ -1363,3 +1363,261 @@ fn a_js_default_value_is_a_guess() {
     let from = ("use.js", "import { One } from './lib.js';\nexport function run(it = new One(), other) {\n  it.go();\n}\n");
     assert_eq!(links(&[lib, from], from.0, "go"), [(vec!["lib.js:One::go".to_string()], CallResult::Guessed)]);
 }
+
+/// Java: the type of a local holds in its block. `try (One it = ..)` says nothing of a field `it`.
+#[test]
+fn a_java_local_holds_only_in_its_block() {
+    let one = ("One.java", "class One implements AutoCloseable {\n  void go() {}\n  public void close() {}\n}\n");
+    let two = ("Two.java", "class Two {\n  void go() {}\n}\n");
+    let from = ("Use.java", "class Use {
+  private Two reader;
+  void a(Object o, java.util.List<Two> all) {
+    try (One reader = new One()) {
+      reader.go();
+    }
+    reader.go();
+    if (o instanceof One it) {
+      it.go();
+    }
+    for (Two it : all) {
+      it.go();
+    }
+    all.forEach(it -> {
+      it.go();
+    });
+  }
+  void b(One x) {
+    x.go();
+  }
+  void b(Two x) {
+    x.go();
+  }
+}
+");
+    let found = links(&[one, two, from], from.0, "go");
+    let to = |name: &str| (vec![format!("{name}.java:{name}::go")], CallResult::Linked);
+    assert_eq!(found[..4], [to("One"), to("Two"), to("One"), to("Two")]);
+    assert_ne!(found[4].1, CallResult::Linked, "nothing says what the lambda gets");
+    assert_eq!(found[5..], [to("One"), to("Two")]);
+}
+
+/// Kotlin: two locals of one name, two overloads, and a lambda parameter that hides a typed one.
+#[test]
+fn a_kotlin_local_holds_only_in_its_block() {
+    let lib = ("Lib.kt", "class One { fun go() {} }\nclass Two { fun go() {} }\n");
+    let from = ("Use.kt", "class Use {
+  fun a(on: Boolean) {
+    if (on) {
+      val x = One()
+      x.go()
+    } else {
+      val x = Two()
+      x.go()
+    }
+  }
+  fun b(x: One) {
+    x.go()
+  }
+  fun b(x: Two) {
+    x.go()
+  }
+  fun c(x: One, all: List<Any>) {
+    all.forEach { x ->
+      x.go()
+    }
+    x.go()
+  }
+}
+");
+    let found = links(&[lib, from], from.0, "go");
+    let to = |name: &str| (vec![format!("Lib.kt:{name}::go")], CallResult::Linked);
+    assert_eq!(found[..4], [to("One"), to("Two"), to("One"), to("Two")]);
+    assert_ne!(found[4].1, CallResult::Linked);
+    assert_eq!(found[5], to("One"));
+}
+
+/// Rust: a new `let` of a name counts from its line, `if let Some(x) = x` keeps the type, and a
+/// closure parameter without a type is not the local around it.
+#[test]
+fn a_rust_local_holds_only_in_its_block() {
+    let lib = ("lib.rs", "pub struct One;\nimpl One {\n    pub fn go(&self) {}\n    pub fn two(&self) -> Two {\n        Two\n    }\n}\npub struct Two;\nimpl Two {\n    pub fn go(&self) {}\n}\n");
+    let from = ("use.rs", "use crate::{One, Two};
+pub fn a(on: bool) {
+    if on {
+        let x = One::new();
+        x.go();
+    } else {
+        let x = Two::new();
+        x.go();
+    }
+}
+pub fn b(x: One, all: Vec<u8>) {
+    x.go();
+    let x = x.two();
+    x.go();
+}
+pub fn c(x: Option<One>, y: One, all: Vec<u8>) {
+    if let Some(x) = x {
+        x.go();
+    }
+    all.iter().map(|y| {
+        y.go();
+    });
+    y.go();
+}
+");
+    let found = links(&[lib, from], from.0, "go");
+    let to = |name: &str| (vec![format!("lib.rs:{name}::go")], CallResult::Linked);
+    assert_eq!(found[..5], [to("One"), to("Two"), to("One"), to("Two"), to("One")]);
+    assert_ne!(found[5].1, CallResult::Linked);
+    assert_eq!(found[6], to("One"));
+}
+
+/// Swift: the same, with `let x = x ?? other`, that keeps the type.
+#[test]
+fn a_swift_local_holds_only_in_its_block() {
+    let lib = ("Lib.swift", "class One {\n  func go() {}\n}\nclass Two {\n  func go() {}\n}\n");
+    let from = ("Use.swift", "class Use {
+  func a(on: Bool) {
+    if on {
+      let x = One()
+      x.go()
+    } else {
+      let x = Two()
+      x.go()
+    }
+  }
+  func b(x: One) {
+    x.go()
+  }
+  func b(x: Two) {
+    x.go()
+  }
+  func c(x: One?, other: One, all: [Any]) {
+    let x = x ?? other
+    x.go()
+    all.forEach { other in
+      other.go()
+    }
+    other.go()
+  }
+}
+");
+    let found = links(&[lib, from], from.0, "go");
+    let to = |name: &str| (vec![format!("Lib.swift:{name}::go")], CallResult::Linked);
+    assert_eq!(found[..5], [to("One"), to("Two"), to("One"), to("Two"), to("One")]);
+    assert_ne!(found[5].1, CallResult::Linked);
+    assert_eq!(found[6], to("One"));
+}
+
+/// Go: the loop variable of a test table, a type switch, every name of a `var`, and values that
+/// come through fields, elements and calls.
+#[test]
+fn a_go_value_has_the_type_of_its_steps() {
+    let lib = ("m/lib.go", "package m
+
+type One struct{}
+
+func (o *One) Go() {}
+
+type Two struct{}
+
+func (t *Two) Go() {}
+
+type Base struct{ h *One }
+
+type Case struct {
+	Base
+	list map[string][]*Two
+}
+
+func (c *Case) Next() (cases []*Case, err error) { return nil, nil }
+");
+    let from = ("m/use.go", "package m
+
+func table() {
+	tests := []struct {
+		name string
+		x    *One
+	}{{\"a\", nil}}
+	for _, tt := range tests {
+		tt.x.Go()
+	}
+	others := []struct {
+		x *Two
+	}{{nil}}
+	for _, tt := range others {
+		tt.x.Go()
+	}
+}
+
+func steps(v any, c *Case) {
+	var a, b Case
+	b.h.Go()
+	a.list[\"k\"][0].Go()
+	all, _ := c.Next()
+	for _, one := range all {
+		one.h.Go()
+	}
+	switch x := v.(type) {
+	case *One:
+		x.Go()
+	case *Two:
+		x.Go()
+	}
+	for _, x := range unknown() {
+		x.Go()
+	}
+}
+");
+    let found = links(&[("go.mod", "module ex\n"), lib, from], from.0, "Go");
+    let to = |name: &str| (vec![format!("m/lib.go:{name}::Go")], CallResult::Linked);
+    let want = ["One", "Two", "One", "Two", "One", "One", "Two"].map(to);
+    assert_eq!(found[..7], want);
+    assert_ne!(found[7].1, CallResult::Linked);
+}
+
+/// Go: structs of one name with a field of one name. The one of the own package counts.
+#[test]
+fn a_go_field_is_that_of_the_struct_in_the_package() {
+    let hist = ("hist/h.go", "package hist
+
+type One struct{}
+
+func (o *One) Go() {}
+
+type Two struct{}
+
+func (t *Two) Go() {}
+");
+    let a = ("a/a.go", "package a
+
+import \"ex/hist\"
+
+type Sample struct{ H *hist.One }
+
+type withTime struct {
+	Sample
+	T int64
+}
+
+func run(s Sample, w withTime) {
+	s.H.Go()
+	w.H.Go()
+}
+");
+    let b = ("b/b.go", "package b
+
+import \"ex/hist\"
+
+type Sample struct{ H *hist.Two }
+
+func run(s Sample) {
+	s.H.Go()
+}
+");
+    let files = [("go.mod", "module ex\n"), hist, a, b];
+    let to = |name: &str| (vec![format!("hist/h.go:{name}::Go")], CallResult::Linked);
+    assert_eq!(links(&files, a.0, "Go"), [to("One"), to("One")]);
+    assert_eq!(links(&files, b.0, "Go"), [to("Two")]);
+}

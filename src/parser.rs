@@ -932,6 +932,8 @@ fn parse_file_from_bytes_inner(
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
         binding_lines: FastMap::default(),
+        same_type_lines: Vec::new(),
+        untyped_locals: Vec::new(),
         cpp_plain_globals: Default::default(),
         in_interface_depth: 0,
         symbols: Vec::new(),
@@ -1932,8 +1934,12 @@ struct ExtractCtx<'a, 't> {
     java_locals: Vec<(&'a str, Option<String>, usize)>,
     /// C++: the parameters of the templates around, each with the byte its template ends at.
     cpp_template_params: Vec<(&'a str, usize)>,
-    /// C++, C#: the first and the last line on which a binding holds, by its number.
+    /// The first and the last line on which a binding holds, by its number.
     binding_lines: FastMap<usize, (usize, usize)>,
+    /// The lines of the other variables that have the name and the type of a binding.
+    same_type_lines: Vec<(usize, (usize, usize))>,
+    /// The locals without a known type: the hash of the name, the node of the function, the lines.
+    untyped_locals: Vec<(u64, usize, (usize, usize))>,
     /// C++: the variables and functions of the file that have the type `int`.
     cpp_plain_globals: FastSet<String>,
     in_interface_depth: usize,
@@ -1949,7 +1955,8 @@ struct ExtractCtx<'a, 't> {
     active_fn_stack: Vec<String>,
     /// The nodes of the functions in `active_fn_stack`, each with its first and last line.
     fn_nodes: Vec<(usize, (usize, usize))>,
-    /// JS: the hashes of the names in `active_fn_stack` so far, and those that came twice (`it('works')`).
+    /// The hashes of the names in `active_fn_stack` so far, and those that came twice: an overload,
+    /// `it('works')`.
     seen_fns: FastSet<u64>,
     repeated_fns: FastSet<String>,
     /// JS `let x;`: the name, the lines it holds on, and what `js_block_lines` says of them.
@@ -2098,16 +2105,11 @@ impl<'a, 't> ExtractCtx<'a, 't> {
 
     /// The walk comes into the function `qname`.
     fn enter_fn(&mut self, qname: String, node: Node<'t>) {
-        if self.language.is_js() {
-            let name = std::hash::BuildHasher::hash_one(&crate::model::FastBuildHasher::default(), &qname);
-            if !self.seen_fns.insert(name) && self.repeated_fns.insert(qname.clone()) {
-                // What the first function of that name declares holds on its own lines.
-                for &at in self.local_binding_index.get(&qname).into_iter().flat_map(|names| names.values()) {
-                    let known = &mut self.local_bindings[at].2;
-                    if let Some((from, to)) = self.binding_lines.get(&at).filter(|_| !known.starts_with(NEXT_BINDING)) {
-                        *known = format!("{NEXT_BINDING}{from}-{to}:{known}");
-                    }
-                }
+        if self.language.types_on_lines() && !self.seen_fns.insert(name_hash(&qname)) && self.repeated_fns.insert(qname.clone()) {
+            // What the first function of that name declares holds on its own lines.
+            let bound: Vec<usize> = self.local_binding_index.get(&qname).into_iter().flat_map(|names| names.values().copied()).collect();
+            for at in bound {
+                self.split_binding(at);
             }
         }
         self.active_fn_stack.push(qname);
@@ -2161,7 +2163,6 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
         let own_lines = self.fn_nodes.last().map(|(_, lines)| *lines);
         let lines = lines.or(own_lines.filter(|_| self.repeated_fns.contains(&scope)));
-        let on_lines = |(from, to): (usize, usize), ty: &str| format!("{NEXT_BINDING}{from}-{to}:{ty}");
         let Some(at) = self.local_binding_index.get(&scope).and_then(|names| names.get(var)).copied() else {
             let ty = match (lines, own_lines) {
                 (Some(lines), _) => on_lines(lines, &ty),
@@ -2193,8 +2194,120 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
     }
 
+    /// The binding `at` holds only on the lines of the variables that it stands for.
+    fn split_binding(&mut self, at: usize) {
+        let known = &self.local_bindings[at].2;
+        let Some(first) = self.binding_lines.get(&at).filter(|_| !known.starts_with(NEXT_BINDING)) else { return };
+        let others = self.same_type_lines.iter().filter(|(binding, _)| *binding == at).map(|(_, lines)| lines);
+        self.local_bindings[at].2 = [first].into_iter().chain(others).map(|lines| on_lines(*lines, known)).collect();
+    }
+
+    /// The lines on which a local holds that the node of the walk declares.
+    fn local_lines(&self, var: &str) -> (usize, usize) {
+        let Some(&(decl, ..)) = self.ancestors.last() else { return WHOLE_FUNCTION };
+        let block = self.ancestors.iter().rev().find(|(node, ..)| holds_locals(self.language, self.kind_of(*node)));
+        let to = block.map_or(WHOLE_FUNCTION.1, |(node, ..)| node.end_position().row + 1);
+        let from = decl.start_position().row + 1;
+        // `let v = v.value()`: the value has the `v` from before.
+        let is_condition = self.language == Language::Swift && matches!(self.kind_of(decl), "if_statement" | "while_statement" | "guard_statement");
+        let value = match (self.language, self.kind_of(decl)) {
+            (Language::Rust, "let_declaration" | "let_condition" | "for_expression") | (Language::Swift, "property_declaration")
+                | (Language::Go, "var_spec") => decl.child_by_field_id(self.ids.f_value),
+            (Language::Go, "short_var_declaration" | "range_clause") => decl.child_by_field_id(self.ids.f_right),
+            (Language::Kotlin, "property_declaration") => decl.named_child(decl.named_child_count().saturating_sub(1) as u32),
+            (Language::Kotlin, "for_statement") => decl.named_child(1),
+            _ if is_condition => {
+                let mut cursor = decl.walk();
+                decl.named_children(&mut cursor).take_while(|part| self.kind_of(*part) != "statements").last()
+            }
+            _ => None,
+        };
+        let Some(value) = value else { return (from, to) };
+        let text = if is_condition { &self.source[decl.start_byte()..value.end_byte()] } else { self.text(value) };
+        let is_name = |c: char| c.is_alphanumeric() || c == '_';
+        let uses = text.match_indices(var).filter(|(at, _)| {
+            !text[..*at].ends_with(is_name) && !text[at + var.len()..].starts_with(is_name)
+        });
+        let after = value.end_position().row + 2;
+        if uses.take(2).count() > is_condition as usize && after <= to { (after, to) } else { (from, to) }
+    }
+
+    /// Go, Java, Kotlin, Rust, Swift: the node of the walk declares the local `var`. `ty` is empty when its type
+    /// is not known. The first type of a name holds in the whole function, until another variable of
+    /// the name has another one. See `type_on_line`.
+    fn bind_in_block(&mut self, scope: String, var: &str, ty: &str) {
+        let lines = self.local_lines(var);
+        let function = self.fn_nodes.last().map_or(0, |(node, _)| *node);
+        let bound = |scope: &str| self.local_binding_index.get(scope).and_then(|names| names.get(var)).copied();
+        if let Some(at) = bound(&scope) {
+            let ty = if ty.is_empty() { self.untyped() } else { ty };
+            let known = &self.local_bindings[at].2;
+            if known == ty {
+                self.same_type_lines.push((at, lines));
+                return;
+            }
+            self.split_binding(at);
+            self.local_bindings[at].2.push_str(&on_lines(lines, ty));
+        } else if !ty.is_empty() {
+            let name = name_hash(var);
+            let untyped = self.untyped_locals.iter().filter(|(other, of, _)| *other == name && *of == function);
+            let mut types: String = untyped.map(|(.., lines)| on_lines(*lines, self.untyped())).collect();
+            // `try (Reader reader = ..)`: elsewhere the name is mostly something else.
+            let is_short = self.ancestors.last().is_some_and(|(node, ..)| {
+                matches!(
+                    self.kind_of(*node),
+                    "resource" | "instanceof_expression" | "range_clause" | "type_case" | "let_condition" | "match_pattern"
+                        | "lambda_parameters" | "lambda_parameter" | "for_statement" | "catch_block"
+                )
+            });
+            if types.is_empty() && !is_short && !self.repeated_fns.contains(&scope) {
+                self.binding_lines.insert(self.local_bindings.len(), lines);
+                types.push_str(ty);
+            } else {
+                types.push_str(&on_lines(lines, ty));
+            }
+            self.push_local_binding(scope, var.to_string(), types);
+        } else if bound("<module>").is_some() {
+            // It hides a variable of the file.
+            self.push_local_binding(scope, var.to_string(), on_lines(lines, self.untyped()));
+        } else {
+            self.untyped_locals.push((name_hash(var), function, lines));
+        }
+    }
+
+    /// The type of a local that the parser knows nothing about.
+    fn untyped(&self) -> &'static str {
+        if self.language == Language::Swift { "@local" } else { UNTYPED_LOCAL }
+    }
+
+    /// Rust: the variables in a pattern, of which no type is known.
+    fn bind_rust_pattern(&mut self, pattern: Node<'t>) {
+        match self.kind_of(pattern) {
+            "identifier" | "shorthand_field_identifier" => {
+                let var = self.text(pattern);
+                if var.starts_with(|c: char| c.is_ascii_lowercase()) {
+                    self.bind_local(var, String::new());
+                }
+            }
+            "parameter" | "scoped_identifier" | "scoped_type_identifier" | "token_tree" | "field_identifier" => {}
+            _ => {
+                let mut cursor = pattern.walk();
+                for part in pattern.named_children(&mut cursor) {
+                    let is_part = |field: &str| pattern.child_by_field_name(field).is_some_and(|other| other.id() == part.id());
+                    if !is_part("type") && !is_part("condition") {
+                        self.bind_rust_pattern(part);
+                    }
+                }
+            }
+        }
+    }
+
     fn bind_local(&mut self, var: &str, ty: String) {
-        if is_ident(var) && !ty.is_empty() {
+        if self.language.binds_in_blocks() && !self.active_fn_stack.is_empty() {
+            if is_ident(var) && var != "_" {
+                self.bind_in_block(self.current_caller(), var, &ty);
+            }
+        } else if is_ident(var) && !ty.is_empty() {
             if self.language.is_js() {
                 return self.bind_js_local(var, ty, self.js_block_lines());
             }
@@ -2203,10 +2316,10 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
     }
 
-    /// One type counts per name: a declared one before the path to a value.
-    fn bind_swift_local(&mut self, name: &str, ty: String) {
-        let is_path = ty.strip_prefix(SWIFT_PATH);
-        if is_path != Some(name) && !(is_path.is_some() && self.has_local_in_current_scope(name)) {
+    /// `let path = path ?? home` keeps the type.
+    fn bind_swift_local(&mut self, name: &str, ty: String, value: Option<Node<'t>>) {
+        let keeps_type = ty.strip_prefix(SWIFT_PATH) == Some(name) || ty.is_empty() && value.is_some_and(|value| is_value_of(self.text(value), name));
+        if !keeps_type {
             self.bind_local(name, ty);
         }
     }
@@ -2257,8 +2370,10 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             if !ty.is_empty() && is_ident(var) {
                 self.binding_lines.insert(self.local_bindings.len(), lines);
                 // The next `TEST(..)` of the file has the same name.
-                let is_shared = scope == CPP_LOOSE_BLOCK || is_c_macro_name(scope.rsplit_cc().next().unwrap_or(""));
-                let ty = if is_shared { format!("{NEXT_BINDING}{}-{}:{ty}", lines.0, lines.1) } else { ty.to_string() };
+                let is_shared = scope == CPP_LOOSE_BLOCK
+                    || self.repeated_fns.contains(&scope)
+                    || is_c_macro_name(scope.rsplit_cc().next().unwrap_or(""));
+                let ty = if is_shared { on_lines(lines, ty) } else { ty.to_string() };
                 self.push_local_binding(scope, var.to_string(), ty);
             }
             return;
@@ -2412,7 +2527,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     /// The type at `at`, if it holds where the walk is.
     fn type_at_walk(&self, at: usize) -> Option<String> {
         let ty = &self.local_bindings[at].2;
-        if !self.language.is_js() {
+        if !self.language.types_on_lines() {
             return Some(ty.clone());
         }
         let line = self.ancestors.last().map_or(0, |(node, ..)| node.start_position().row + 1);
@@ -2432,18 +2547,6 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             true => known.contains(&format!("{NEXT_BINDING}{from}-{to}:")),
             false => lines.is_none(),
         }
-    }
-
-    fn has_local_in_current_scope(&self, var: &str) -> bool {
-        let cur = self
-            .active_fn_stack
-            .last()
-            .map(|s| s.as_str())
-            .unwrap_or("<module>");
-        self.local_binding_index
-            .get(cur)
-            .map(|m| m.contains_key(var))
-            .unwrap_or(false)
     }
 
     fn lookup_local_type(&self, var: &str) -> Option<String> {
@@ -5742,6 +5845,22 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
         Some((name, ty))
     } else {
         None
+    }
+}
+
+/// `(a, b)`, `a: Foo, b ->`, `for (a in list)`
+fn bind_kotlin_names<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
+    let mut cursor = node.walk();
+    for part in node.named_children(&mut cursor) {
+        match ctx.kind_of(part) {
+            "variable_declaration" => {
+                if let Some((name, ty)) = extract_kotlin_param_name_and_type(part, ctx) {
+                    ctx.bind_local(&name, ty);
+                }
+            }
+            "multi_variable_declaration" => bind_kotlin_names(part, ctx),
+            _ => {}
+        }
     }
 }
 
@@ -10254,7 +10373,7 @@ fn is_go_builtin_type(t: &str) -> bool {
 
 /// The type of a Go variable for its calls: of a slice, array or map the element's, because such a
 /// type has no methods of its own (`targets []*Target`, `byName map[string]*Target`).
-fn go_variable_type(raw: &str) -> String {
+pub(crate) fn go_variable_type(raw: &str) -> String {
     let after_map_key = |s: &str| {
         let mut depth = 0i32;
         s.char_indices().find_map(|(i, c)| {
@@ -10350,40 +10469,153 @@ fn extract_go_embedded_types(struct_node: Node, ctx: &ExtractCtx) -> Vec<String>
     out
 }
 
-fn extract_go_rhs_hint(val: Node, ctx: &ExtractCtx) -> Option<String> {
-    let mut cur = val;
-    if ctx.kind_of(cur) == "unary_expression" {
-        if let Some(op) = cur.child_by_field_id(ctx.ids.f_operand) {
-            cur = op;
+/// The type of a Go variable or field, like `go_variable_type`. A struct without a name gets one.
+fn go_type(ty: Node, ctx: &ExtractCtx) -> String {
+    let mut cur = ty;
+    loop {
+        let named = go_variable_type(ctx.text(cur));
+        if !named.is_empty() {
+            return named;
+        }
+        let inner = match ctx.kind_of(cur) {
+            "struct_type" => return go_struct_name(cur, ctx),
+            "slice_type" | "array_type" | "implicit_length_array_type" => cur.child_by_field_name("element"),
+            "map_type" | "channel_type" => cur.child_by_field_id(ctx.ids.f_value),
+            "pointer_type" | "parenthesized_type" => cur.named_child(0),
+            _ => None,
+        };
+        let Some(inner) = inner else { return String::new() };
+        cur = inner;
+    }
+}
+
+/// `Case` for `type Case struct { .. }`. A `struct { .. }` without a name has one from its text.
+fn go_struct_name(node: Node, ctx: &ExtractCtx) -> String {
+    let outer = node.parent().filter(|outer| ctx.kind_of(*outer) == "type_spec");
+    match outer.and_then(|outer| outer.child_by_field_id(ctx.ids.f_name)) {
+        Some(name) => ctx.text(name).to_string(),
+        None => {
+            let hash = name_hash(ctx.text(node));
+            format!("struct_{:08x}", (hash ^ (hash >> 32)) as u32)
         }
     }
-    if ctx.kind_of(cur) == "composite_literal" {
-        if let Some(tn) = cur.child_by_field_id(ctx.ids.f_type) {
-            let ty = go_variable_type(ctx.text(tn));
-            if !ty.is_empty() {
-                return Some(ty);
+}
+
+/// `a.b` and `a[].b` for `a.b` and `a[i].b`: a field of a value, step by step.
+fn go_path(value: &str) -> Option<String> {
+    let mut path = String::new();
+    let mut depth = 0;
+    for c in value.chars() {
+        match c {
+            '[' => {
+                depth += 1;
+                if depth == 1 {
+                    path.push('[');
+                }
+            }
+            ']' if depth == 1 => {
+                depth = 0;
+                path.push(']');
+            }
+            ']' => depth -= 1,
+            _ if depth == 0 => path.push(c),
+            _ => {}
+        }
+    }
+    let is_step = |step: &str| is_ident(step.strip_suffix("[]").unwrap_or(step));
+    (path.contains('.') && path.split('.').all(is_step)).then_some(path)
+}
+
+/// `value` with one more step: a field, a call `Get()` or an element `[]`.
+fn go_step(value: String, step: &str) -> Option<String> {
+    let start = if let Some(steps) = value.strip_prefix(GO_VALUE) {
+        steps.to_string()
+    } else if let Some(function) = value.strip_prefix("@ret:") {
+        format!("{function}()")
+    } else if let Some(name) = value.strip_prefix("@field:") {
+        format!("?{name}")
+    } else if value.starts_with('@') {
+        return None;
+    } else {
+        value
+    };
+    (start.len() < 120).then(|| format!("{GO_VALUE}{start}.{step}"))
+}
+
+/// The type of a value, or the steps to it (`GO_VALUE`). That of a list is the type of its elements.
+fn go_value(value: Node, ctx: &ExtractCtx) -> Option<String> {
+    let some = |ty: String| (!ty.is_empty()).then_some(ty);
+    let known = |name: &str| {
+        let of_file = || ctx.local_binding_index.get("<module>")?.get(name).map(|&at| ctx.local_bindings[at].2.clone());
+        ctx.lookup_local_type(name).or_else(of_file).filter(|ty| says_type(ty))
+    };
+    match ctx.kind_of(value) {
+        "identifier" => {
+            let name = ctx.text(value);
+            (!matches!(name, "nil" | "true" | "false")).then(|| known(name).unwrap_or_else(|| format!("@field:{name}")))
+        }
+        "unary_expression" | "slice_expression" => go_value(value.child_by_field_id(ctx.ids.f_operand)?, ctx),
+        "parenthesized_expression" => go_value(value.named_child(0)?, ctx),
+        "composite_literal" | "type_assertion_expression" | "type_conversion_expression" => {
+            let ty = value.child_by_field_id(ctx.ids.f_type)?;
+            if ctx.kind_of(value) == "type_conversion_expression" && ctx.kind_of(ty) == "generic_type" {
+                // `load[Config](path)` is mostly a call.
+                let function = ctx.text(ty.child_by_field_id(ctx.ids.f_type)?);
+                let given = ty.child_by_field_name("type_arguments").filter(|_| function == "errors.AsType");
+                return match given.and_then(|types| types.named_child(0)) {
+                    Some(given) => some(go_variable_type(ctx.text(given))),
+                    None => Some(format!("@ret:{}", function.rsplit('.').next().unwrap_or(function))),
+                };
+            }
+            some(go_type(ty, ctx))
+        }
+        "index_expression" => go_step(go_value(value.child_by_field_id(ctx.ids.f_operand)?, ctx)?, "[]"),
+        "selector_expression" => {
+            let of = value.child_by_field_id(ctx.ids.f_operand)?;
+            let name = ctx.text(value.child_by_field_id(ctx.ids.f_field)?);
+            // `http.DefaultClient`
+            if ctx.kind_of(of) == "identifier" && known(ctx.text(of)).is_none() {
+                return Some(format!("@field:{name}"));
+            }
+            go_step(go_value(of, ctx)?, name)
+        }
+        "call_expression" => {
+            let mut function = value.child_by_field_id(ctx.ids.f_function)?;
+            if ctx.kind_of(function) == "index_expression" {
+                function = function.child_by_field_id(ctx.ids.f_operand)?;
+            }
+            let first = value.child_by_field_id(ctx.ids.f_arguments).and_then(|arguments| arguments.named_child(0));
+            match ctx.kind_of(function) {
+                "identifier" => match ctx.text(function) {
+                    "new" | "make" => some(go_type(first?, ctx)),
+                    "append" => go_value(first?, ctx),
+                    name => Some(format!("@ret:{name}")),
+                },
+                "selector_expression" => {
+                    let of = function.child_by_field_id(ctx.ids.f_operand)?;
+                    let name = ctx.text(function.child_by_field_id(ctx.ids.f_field)?);
+                    if ctx.kind_of(of) == "identifier" && known(ctx.text(of)).is_none() {
+                        return Some(format!("@ret:{name}"));
+                    }
+                    go_step(go_value(of, ctx)?, &format!("{name}()"))
+                }
+                // `(*Config)(pointer)`
+                "parenthesized_expression" => {
+                    let ty = function.named_child(0).filter(|ty| ctx.kind_of(*ty) == "unary_expression")?;
+                    some(go_variable_type(ctx.text(ty)))
+                }
+                _ => None,
             }
         }
-        return None;
+        _ => None,
     }
-    let vtxt = ctx.text(val).trim();
-    let has_call = vtxt.contains('(');
-    let cleaned = clean_receiver(vtxt);
-    let tail = cleaned.rsplit('.').next().unwrap_or(&cleaned).trim();
-    if is_ident(tail) {
-        if has_call {
-            return Some(format!("@ret:{}", tail));
-        }
-        return Some(format!("@field:{}", tail));
-    }
-    None
 }
 
 fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     if ctx.language == Language::CSharp && node.child_by_field_id(ctx.ids.f_body).is_some() {
         record_csharp_base_types(node, ctx);
     }
-    if ctx.scope_stack.is_empty() && kind != "record_declaration" {
+    if ctx.scope_stack.is_empty() && kind != "record_declaration" && ctx.language != Language::Go {
         return;
     }
     let relevant = matches!(
@@ -10422,7 +10654,10 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
     if !relevant {
         return;
     }
-    let owner = ctx.scope_stack.last().cloned().unwrap_or_default();
+    let mut owner = ctx.scope_stack.last().cloned().unwrap_or_default();
+    if ctx.language == Language::Go {
+        owner = ctx.ancestors.iter().rev().find(|(outer, ..)| ctx.kind_of(*outer) == "struct_type").map_or(owner, |(outer, ..)| go_struct_name(*outer, ctx));
+    }
     if owner.is_empty() && kind != "record_declaration" {
         return;
     }
@@ -10447,7 +10682,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
         // Go struct field: `store *Store` or `a, b *Handler`
         (Language::Go, "field_declaration") => {
             if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
-                let fty = clean_go_type_name(ctx.text(t));
+                let fty = go_type(t, ctx);
                 if !fty.is_empty() {
                     if let Some(fid) = std::num::NonZeroU16::new(ctx.ids.f_name) {
                         let mut cursor = node.walk();
@@ -11480,11 +11715,75 @@ pub(crate) const CPP_LOOSE_BLOCK: &str = "<block>";
 /// JS: the name is a function of the file here, no variable (`bind_js_symbol`).
 pub(crate) const JS_SYMBOL: &str = "@sym";
 
+/// A local of which only the name is known. It hides the others of that name.
+pub(crate) const UNTYPED_LOCAL: &str = "@any";
+
+/// Go: in front of the steps to the type of a value: `Config.Groups.[].Get()`. The start can also be a
+/// function, `load()`, or a name of which nothing is known, `?groups`.
+pub(crate) const GO_VALUE: &str = "@go:";
+
+/// Whether the resolver learns more from it than that it hides another local.
+pub(crate) fn says_type(bound: &str) -> bool {
+    !matches!(bound, JS_SYMBOL | UNTYPED_LOCAL)
+}
+
 /// JS: in front of the type that the default value of a parameter has.
 pub(crate) const JS_LIKELY: &str = "@like:";
 
 /// The lines of a type that holds in the whole function.
 const WHOLE_FUNCTION: (usize, usize) = (1, u32::MAX as usize);
+
+/// One of the types that `type_on_line` picks from.
+fn on_lines((from, to): (usize, usize), ty: &str) -> String {
+    format!("{NEXT_BINDING}{from}-{to}:{ty}")
+}
+
+fn name_hash(name: &str) -> u64 {
+    std::hash::BuildHasher::hash_one(&crate::model::FastBuildHasher::default(), name)
+}
+
+/// A local that is declared in a node of this kind holds until its end.
+fn holds_locals(language: Language, kind: &str) -> bool {
+    match language {
+        Language::Go => matches!(
+            kind,
+            "block" | "func_literal" | "function_declaration" | "method_declaration" | "for_statement" | "if_statement"
+                | "expression_switch_statement" | "type_switch_statement" | "expression_case" | "type_case" | "default_case"
+                | "communication_case"
+        ),
+        Language::Java => matches!(
+            kind,
+            "block" | "constructor_body" | "class_body" | "lambda_expression" | "method_declaration" | "constructor_declaration"
+                | "compact_constructor_declaration" | "enhanced_for_statement" | "for_statement" | "catch_clause"
+                | "switch_block_statement_group" | "switch_rule" | "try_with_resources_statement"
+        ),
+        Language::Kotlin => matches!(
+            kind,
+            "block" | "lambda_literal" | "anonymous_function" | "function_declaration" | "secondary_constructor" | "for_statement"
+                | "when_entry" | "catch_block" | "class_body" | "class_declaration" | "getter" | "setter"
+        ),
+        Language::Rust => matches!(
+            kind,
+            "block" | "closure_expression" | "match_arm" | "for_expression" | "while_expression" | "if_expression"
+                | "function_item" | "macro_invocation"
+        ),
+        Language::Swift => matches!(
+            kind,
+            "statements" | "lambda_literal" | "function_declaration" | "init_declaration" | "subscript_declaration" | "if_statement"
+                | "while_statement" | "for_statement" | "switch_entry" | "catch_block" | "computed_setter"
+        ),
+        _ => false,
+    }
+}
+
+/// `path ?? home`, `try path!`: a value of `name` itself, not of a member.
+fn is_value_of(value: &str, name: &str) -> bool {
+    let value = value.trim_start_lit("try").trim_start_matches(['?', '!', ' ', '(']);
+    value.strip_prefix(name).is_some_and(|rest| {
+        let rest = rest.trim_start_matches('!').trim_start();
+        rest.is_empty() || rest.starts_with(')') || rest.starts_with("??") || rest.starts_with("?:") || rest.starts_with("as")
+    })
+}
 
 /// The type of a local variable where `line` is, from all its types in the function. No type
 /// outside the blocks that declare it.
@@ -12112,7 +12411,11 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 } else {
                     (var, ty)
                 };
-                let mut ty = if ctx.language == Language::Swift { swift_type_name(ty) } else { clean_type_name(ty) };
+                let mut ty = match ctx.language {
+                    Language::Swift => swift_type_name(ty),
+                    Language::Rust => rust_local_type(ty, ctx),
+                    _ => clean_type_name(ty),
+                };
                 if ctx.language == Language::Python
                     && kind == "typed_default_parameter"
                     && (matches!(ty.as_str(), "Callable" | "Any" | "object" | "Optional")
@@ -12126,9 +12429,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         }
                     }
                 }
-                if is_ident(var) && !ty.is_empty() {
-                    ctx.bind_local(var, ty);
-                }
+                ctx.bind_local(var, ty);
             }
         }
         // Python `with Client(...) as client:` / `async with httpx.AsyncClient(...) as client:`
@@ -12180,27 +12481,45 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // Rust `let svc: AuthService = ...`, `let svc = crate::AuthService::new()`,
         // `let Ok(svc) = Arc::new(AuthService::open(&p))`, `let svc = AuthService { ... }`
-        (Language::Rust, "let_declaration") => {
+        (Language::Rust, "for_expression") => {
+            if let Some(pattern) = node.child_by_field_id(ctx.ids.f_pattern) {
+                ctx.bind_rust_pattern(pattern);
+            }
+        }
+        (Language::Rust, "closure_parameters") => ctx.bind_rust_pattern(node),
+        // `match x { Some(x) => .. }`
+        (Language::Rust, "match_pattern") => {
+            let Some(pattern) = node.named_child(0) else { return };
+            let matched = ctx.ancestors.iter().rev().find(|(outer, ..)| ctx.kind_of(*outer) == "match_expression");
+            let value = matched.and_then(|(outer, ..)| outer.child_by_field_id(ctx.ids.f_value));
+            let of = value.and_then(|value| rust_same_value(value, ctx));
+            if of.is_none_or(|of| rust_unwrapped(ctx.text(pattern)) != of) {
+                ctx.bind_rust_pattern(pattern);
+            }
+        }
+        (Language::Rust, "let_declaration" | "let_condition") => {
             if let Some(pat) = node.child_by_field_id(ctx.ids.f_pattern) {
-                let raw_pat = ctx.text(pat).trim();
-                let unwrapped_pat = raw_pat
-                    .strip_prefix("Ok(")
-                    .or_else(|| raw_pat.strip_prefix("Some("))
-                    .and_then(|s| s.strip_suffix(')'))
-                    .unwrap_or(raw_pat)
-                    .trim();
-                let var = unwrapped_pat.trim_start_lit("mut ").trim();
+                let var = rust_unwrapped(ctx.text(pat));
                 if !is_ident(var) {
+                    ctx.bind_rust_pattern(pat);
                     return;
                 }
                 if let Some(ty) = node.child_by_field_id(ctx.ids.f_type) {
-                    let t = clean_type_name(ctx.text(ty));
+                    let t = rust_local_type(ctx.text(ty), ctx);
                     if !t.is_empty() {
                         ctx.bind_local(var, t);
                         return;
                     }
                 }
                 if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
+                    // `let writer = writer.clone();`, `let bar = self.progress.borrow_mut();`
+                    if let Some(of) = rust_same_value(val, ctx) {
+                        let ty = if is_ident(of) { ctx.lookup_local_type(of) } else { Some(format!("@field:{}", of.rsplit('.').next().unwrap_or(of))) };
+                        if let Some(ty) = ty {
+                            ctx.bind_local(var, ty);
+                            return;
+                        }
+                    }
                     // A `match`, `if`, block, loop or closure value has the type of its arms or
                     // body, not of the first path in its text (`match self.ignore {
                     // RootIgnore::Unloaded(ref i) => i.clone(), .. }` is not a `RootIgnore`).
@@ -12318,8 +12637,10 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         } else {
                             ctx.bind_local(var, format!("@field:{}", tail));
                         }
+                        return;
                     }
                 }
+                ctx.bind_local(var, String::new());
             }
         }
         // Go function/method parameters (`r *http.Request, store *Store`)
@@ -12328,40 +12649,48 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 return;
             }
             if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
-                let fty = go_variable_type(ctx.text(t));
-                if !fty.is_empty() {
-                    if let Some(fid) = std::num::NonZeroU16::new(ctx.ids.f_name) {
-                        let mut cursor = node.walk();
-                        for ch in node.children_by_field_id(fid, &mut cursor) {
-                            let var = ctx.text(ch).trim();
-                            if is_ident(var) {
-                                ctx.bind_local(var, fty.clone());
-                            }
-                        }
+                let fty = go_type(t, ctx);
+                if let Some(fid) = std::num::NonZeroU16::new(ctx.ids.f_name) {
+                    let mut cursor = node.walk();
+                    for ch in node.children_by_field_id(fid, &mut cursor) {
+                        ctx.bind_local(ctx.text(ch).trim(), fty.clone());
                     }
                 }
             }
         }
         // Go `var srv *Server` or `var srv = NewServer()`
         (Language::Go, "var_spec") => {
-            if let Some(n) = node.child_by_field_id(ctx.ids.f_name) {
-                let var = ctx.text(n).trim();
-                if !is_ident(var) || var == "_" {
-                    return;
-                }
-                if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
-                    let fty = go_variable_type(ctx.text(t));
-                    if !fty.is_empty() {
-                        ctx.bind_local(var, fty);
-                        return;
-                    }
-                }
-                if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
-                    if let Some(hint) = extract_go_rhs_hint(val, ctx) {
-                        ctx.bind_local(var, hint);
-                    }
-                }
+            let declared = node.child_by_field_id(ctx.ids.f_type).map(|ty| go_type(ty, ctx)).filter(|ty| !ty.is_empty());
+            let mut cursor = node.walk();
+            let names: Vec<Node> = node.children_by_field_name("name", &mut cursor).filter(|name| ctx.kind_of(*name) == "identifier").collect();
+            for (at, name) in names.into_iter().enumerate() {
+                let value = || go_value(node.child_by_field_id(ctx.ids.f_value)?.named_child(at as u32)?, ctx);
+                let ty = declared.clone().or_else(value).unwrap_or_default();
+                ctx.bind_local(ctx.text(name).trim(), ty);
             }
+        }
+        // `for i, x := range list`
+        (Language::Go, "range_clause") => {
+            let Some(names) = node.child_by_field_id(ctx.ids.f_left) else { return };
+            if !node.child(1).is_some_and(|sign| ctx.text(sign) == ":=") {
+                return;
+            }
+            let element = node.child_by_field_id(ctx.ids.f_right).and_then(|list| go_step(go_value(list, ctx)?, "[]"));
+            let mut cursor = names.walk();
+            for (at, name) in names.named_children(&mut cursor).enumerate() {
+                let ty = element.as_ref().filter(|_| at == 1).cloned();
+                ctx.bind_local(ctx.text(name).trim(), ty.unwrap_or_default());
+            }
+        }
+        // `switch x := x.(type) { case *Foo: .. }`
+        (Language::Go, "type_switch_statement" | "type_case") => {
+            let switch = if kind == "type_case" { ctx.parent_of(node) } else { Some(node) };
+            let Some(name) = switch.and_then(|switch| switch.child_by_field_id(ctx.ids.f_alias)) else { return };
+            let mut cursor = node.walk();
+            let types = std::num::NonZeroU16::new(ctx.ids.f_type).filter(|_| kind == "type_case");
+            let types: Vec<Node> = types.map_or(Vec::new(), |field| node.children_by_field_id(field, &mut cursor).collect());
+            let ty = if let [ty] = types.as_slice() { go_type(*ty, ctx) } else { String::new() };
+            ctx.bind_local(ctx.text(name).trim(), ty);
         }
         // Go short var declaration: `srv := NewServer()`, `cfg := &Config{}`, `db, err := Open()`
         (Language::Go, "short_var_declaration") => {
@@ -12369,16 +12698,12 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 node.child_by_field_id(ctx.ids.f_left),
                 node.child_by_field_id(ctx.ids.f_right),
             ) {
-                let first_var = lhs
-                    .named_child(0)
-                    .map(|n| ctx.text(n).trim())
-                    .unwrap_or("");
-                if !is_ident(first_var) || first_var == "_" {
-                    return;
-                }
-                let first_rhs = rhs.named_child(0).unwrap_or(rhs);
-                if let Some(hint) = extract_go_rhs_hint(first_rhs, ctx) {
-                    ctx.bind_local(first_var, hint);
+                let mut cursor = lhs.walk();
+                for (at, name) in lhs.named_children(&mut cursor).enumerate() {
+                    // `a, b := f()`: the type of a function is that of its first result.
+                    let value = rhs.named_child(at as u32);
+                    let ty = value.and_then(|value| go_value(value, ctx));
+                    ctx.bind_local(ctx.text(name).trim(), ty.unwrap_or_default());
                 }
             }
         }
@@ -12405,9 +12730,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                                 let shown = if raw_ty == "var" { eff.as_str() } else { raw_ty };
                                 let dims = java_declared_dims(ch, ctx);
                                 ctx.note_java_local(var, shown, dims, node, ctx.parent_of(node));
-                                if !eff.is_empty() {
-                                    ctx.bind_local(var, eff);
-                                }
+                                ctx.bind_local(var, eff);
                             }
                         }
                     }
@@ -12431,7 +12754,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
-        // `try (InputStream in = ..)`: argument hints only.
+        // `try (InputStream in = ..)`
         (Language::Java, "resource") => {
             if let (Some(tn), Some(nn)) = (
                 node.child_by_field_id(ctx.ids.f_type),
@@ -12439,6 +12762,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             ) {
                 let scope = ctx.parent_of(node).and_then(|p| ctx.parent_of(p));
                 ctx.note_java_local(ctx.text(nn).trim(), ctx.text(tn), 0, node, scope);
+                ctx.bind_local(ctx.text(nn).trim(), java_type_name(ctx.text(tn)));
             }
         }
         (Language::Java, "formal_parameter" | "enhanced_for_statement") => {
@@ -12454,9 +12778,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     Some(node)
                 };
                 ctx.note_java_local(var, ctx.text(tn), java_declared_dims(node, ctx), node, scope);
-                if !ty.is_empty() && is_ident(var) {
-                    ctx.bind_local(var, ty);
-                }
+                ctx.bind_local(var, ty);
             }
         }
         (Language::Java, "spread_parameter") => {
@@ -12477,8 +12799,22 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             }
             let scope = ctx.parent_of(node).and_then(|p| ctx.parent_of(p));
             ctx.note_java_local(var, raw_ty, 1, node, scope);
-            if !ty.is_empty() && is_ident(var) {
-                ctx.bind_local(var, ty);
+            ctx.bind_local(var, ty);
+        }
+        // `x -> ..`, `(a, b) -> ..`, `other instanceof Range range`
+        (Language::Java, "lambda_expression") => {
+            let Some(names) = node.child_by_field_id(ctx.ids.f_parameters) else { return };
+            let mut cursor = names.walk();
+            let names = [names].into_iter().chain(names.named_children(&mut cursor)).collect::<Vec<_>>();
+            for name in names {
+                if ctx.kind_of(name) == "identifier" {
+                    ctx.bind_local(ctx.text(name).trim(), String::new());
+                }
+            }
+        }
+        (Language::Java, "instanceof_expression") => {
+            if let (Some(ty), Some(name)) = (node.child_by_field_id(ctx.ids.f_right), node.child_by_field_id(ctx.ids.f_name)) {
+                ctx.bind_local(ctx.text(name).trim(), java_type_name(ctx.text(ty)));
             }
         }
         (Language::Java, "catch_formal_parameter") => {
@@ -12491,10 +12827,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                             // `catch (A | B e)`: `e` is neither one for sure.
                             let shown = if ch.named_child_count() == 1 { ctx.text(first_ty) } else { "" };
                             ctx.note_java_local(var, shown, 0, node, ctx.parent_of(node));
-                            let ty = java_type_name(ctx.text(first_ty));
-                            if !ty.is_empty() && is_ident(var) {
-                                ctx.bind_local(var, ty);
-                            }
+                            ctx.bind_local(var, java_type_name(ctx.text(first_ty)));
                         }
                         break;
                     }
@@ -12640,17 +12973,25 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         (Language::Kotlin, "property_declaration") => {
             if !ctx.active_fn_stack.is_empty() {
                 if let Some((pname, pty)) = extract_kotlin_prop_name_and_type(node, ctx) {
-                    if !pty.is_empty() {
+                    // `val path = path ?: return` keeps the type.
+                    let value = node.named_child(node.named_child_count().saturating_sub(1) as u32);
+                    if !pty.is_empty() || !value.is_some_and(|value| is_value_of(ctx.text(value), &pname)) {
                         ctx.bind_local(&pname, pty);
                     }
+                } else {
+                    bind_kotlin_names(node, ctx);
                 }
+            }
+        }
+        (Language::Kotlin, "lambda_parameters" | "for_statement") if !ctx.active_fn_stack.is_empty() => bind_kotlin_names(node, ctx),
+        (Language::Kotlin, "catch_block") if !ctx.active_fn_stack.is_empty() => {
+            if let Some((name, ty)) = extract_kotlin_param_name_and_type(node, ctx) {
+                ctx.bind_local(&name, ty);
             }
         }
         (Language::Kotlin, "class_parameter") => {
             if let Some((pname, pty)) = extract_kotlin_param_name_and_type(node, ctx) {
-                if !pty.is_empty() {
-                    ctx.bind_local(&pname, pty);
-                }
+                ctx.bind_in_block(ctx.current_caller(), &pname, &pty);
             }
         }
         // Swift local variables (`let x: Type`, `let x = Type(...)`)
@@ -12659,8 +13000,19 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             // file, used by its test methods). Stored properties are fields.
             if !ctx.active_fn_stack.is_empty() || ctx.scope_stack.is_empty() {
                 if let Some((pname, pty)) = extract_swift_prop_name_and_type(node, ctx) {
-                    ctx.bind_swift_local(&pname, pty);
+                    ctx.bind_swift_local(&pname, pty, node.child_by_field_id(ctx.ids.f_value));
                 }
+            }
+        }
+        // `{ (user: User, at) in .. }`
+        (Language::Swift, "lambda_parameter") => {
+            let mut cursor = node.walk();
+            let mut parts = node.named_children(&mut cursor);
+            let name = parts.by_ref().filter(|part| ctx.kind_of(*part) == "simple_identifier").last();
+            let mut cursor = node.walk();
+            let ty = node.named_children(&mut cursor).find(|part| ctx.kind_of(*part) != "simple_identifier");
+            if let Some(name) = name {
+                ctx.bind_local(ctx.text(name).trim(), ty.map_or(String::new(), |ty| swift_type_name(ctx.text(ty))));
             }
         }
         // `if let x = try? self.make(), let y: T = z`
@@ -12684,7 +13036,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     _ if !ctx.source[name.end_byte()..value.start_byte()].contains('=') => continue,
                     _ => swift_value_type(*value, ctx).unwrap_or_default(),
                 };
-                ctx.bind_swift_local(ctx.text(*name).trim(), ty);
+                ctx.bind_swift_local(ctx.text(*name).trim(), ty, Some(*value));
             }
         }
         // `typealias Reply = HTTPClient.Response`
@@ -12699,15 +13051,11 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 ctx.field_types.push((owner + name, "=".to_string(), ty));
             }
         }
-        // `case .exact(let rhs)`, `for rhs in list` next to a parameter `rhs`: another value. A
-        // `let path = path ?? home` mostly keeps the type.
+        // `case .exact(let rhs)`, `for rhs in list` next to a parameter `rhs`: another value.
         (Language::Swift, "pattern") => {
             let var = ctx.text(node).trim_start_lit("let ").trim_start_lit("var ").trim();
-            if is_ident(var)
-                && ctx.has_local_in_current_scope(var)
-                && !ctx.parent_of(node).is_some_and(|p| ctx.kind_of(p) == "property_declaration")
-            {
-                ctx.bind_local(var, "@local".to_string());
+            if !ctx.parent_of(node).is_some_and(|p| ctx.kind_of(p) == "property_declaration") {
+                ctx.bind_local(var, String::new());
             }
         }
         (Language::Cpp, "template_declaration") => {
@@ -14327,21 +14675,20 @@ fn extract_call<'a, 't>(
             .map(|ty| ty.rsplit('.').next().unwrap_or(ty))
             .filter(|ty| is_ident(ty));
         // Go `tt.policy.M()`: the field `policy` of `tt`, which is no package of that name.
-        let go_path = |path: &str| ctx.language == Language::Go && path.contains('.') && path.split('.').all(is_ident);
+        let go_path = if ctx.language == Language::Go { go_path(lhs_t) } else { None };
+        let is_path = go_path.is_some();
         let recv = match go_asserted {
             Some(ty) => ty.to_string(),
-            None if go_path(lhs_t) => lhs_t.to_string(),
-            None => clean_receiver(lhs),
+            None => go_path.unwrap_or_else(|| clean_receiver(lhs)),
         };
-        let recv = if go_asserted.is_some() || go_path(lhs_t) {
+        let recv = if go_asserted.is_some() || is_path {
             recv
         } else if ctx.language == Language::Go
             && lhs_t.ends_with(']')
             && is_ident(&recv)
             && lhs_t.strip_suffix(']').and_then(|h| h.rsplit_once('[')).is_some_and(|(b, _)| b.trim().ends_with(recv.as_str()))
         {
-            let list = lhs_t.rsplit_once('[').map_or("", |(list, _)| list.trim());
-            if go_path(list) { format!("{list}[]") } else { format!("{recv}[]") }
+            format!("{recv}[]")
         } else {
             recv
         };
@@ -14762,11 +15109,8 @@ fn bind_rust_macro_closure_params(children: &[Node], ctx: &mut ExtractCtx) {
                 if ty_ok && is_ident(var) && last.starts_with(|c: char| c.is_ascii_uppercase()) {
                     // Each `rgtest!(..)` of a file repeats `cmd: TestCommand`: store it once.
                     let scope = ctx.current_caller();
-                    let same = ctx
-                        .local_binding_index
-                        .get(&scope)
-                        .and_then(|m| m.get(*var))
-                        .is_some_and(|&i| ctx.local_bindings[i].2 == last);
+                    let bound = ctx.local_binding_index.get(&scope).and_then(|names| names.get(*var));
+                    let same = bound.is_some_and(|&at| ctx.type_at_walk(at).is_some_and(|ty| ty == last));
                     if !same {
                         ctx.bind_local(var, last.to_string());
                     }
@@ -16263,6 +16607,8 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
         binding_lines: FastMap::default(),
+        same_type_lines: Vec::new(),
+        untyped_locals: Vec::new(),
         cpp_plain_globals: Default::default(),
         in_interface_depth: 0,
         symbols: Vec::new(),
@@ -16419,6 +16765,43 @@ fn rust_call_chain(value: Node, ctx: &ExtractCtx) -> Option<String> {
             }
             _ => return None,
         }
+    }
+}
+
+/// `x` for `Some(x)`, `Ok(mut x)` and `x`.
+fn rust_unwrapped(pattern: &str) -> &str {
+    let pattern = pattern.trim();
+    let inner = pattern.strip_prefix("Ok(").or_else(|| pattern.strip_prefix("Some(")).and_then(|inner| inner.strip_suffix(')'));
+    inner.unwrap_or(pattern).trim().trim_start_lit("ref ").trim_start_lit("mut ").trim()
+}
+
+/// The name of a type that a Rust variable is declared with. `Self` is the type of the `impl`.
+fn rust_local_type(raw: &str, ctx: &ExtractCtx) -> String {
+    let plain = without_ref_lifetimes(raw);
+    let ty = clean_type_name(plain.as_deref().unwrap_or(raw));
+    if ty == "Self" { ctx.scope_stack.last().cloned().unwrap_or(ty) } else { ty }
+}
+
+/// The local or field whose type the value has: `x` for `&x`, `x.clone()` and `x.as_ref().unwrap()`,
+/// `self.x` for `self.x.borrow()`.
+fn rust_same_value<'a, 't>(value: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<&'a str> {
+    let mut cur = value;
+    loop {
+        cur = match ctx.kind_of(cur) {
+            "identifier" | "field_expression" => return Some(ctx.text(cur)).filter(|of| of.split('.').all(is_ident)),
+            "try_expression" | "await_expression" | "parenthesized_expression" | "reference_expression" | "unary_expression" => {
+                cur.named_child(cur.named_child_count().checked_sub(1)? as u32)?
+            }
+            "call_expression" => {
+                let function = cur.child_by_field_id(ctx.ids.f_function).filter(|function| ctx.kind_of(*function) == "field_expression")?;
+                let step = ctx.text(function.child_by_field_id(ctx.ids.f_field)?);
+                if !rust_step_keeps_type(step) && !matches!(step, "to_owned" | "cloned" | "take" | "as_deref" | "as_deref_mut") {
+                    return None;
+                }
+                function.child_by_field_id(ctx.ids.f_value)?
+            }
+            _ => return None,
+        };
     }
 }
 

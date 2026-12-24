@@ -1175,6 +1175,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .push((*fid, fty));
     }
 
+    // Go: a field that structs of one name have with different types, by the file of the struct.
+    let mut go_fields: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
+    if files.iter().any(|f| f.language == Language::Go) {
+        for (fid, owner, fname, fty) in &raw_field_types {
+            let key = (owner.as_str(), fname.as_str());
+            if field_owner_conflicts.contains(&key) && file_by_id.get(fid).is_some_and(|f| f.language == Language::Go) {
+                go_fields.entry(key).or_default().push((*fid, fty));
+            }
+        }
+    }
+
     timer.mark("resolver_maps", &[]);
 
     // Join deferred ingest index build (W7, started at main tx commit before FTS flush)
@@ -3614,6 +3625,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         field_type_by_owner: &field_type_by_owner,
         field_owner_conflicts: &field_owner_conflicts,
         field_types_by_name: &field_types_by_name,
+        go_fields: &go_fields,
         fn_return_type_by_owner: &fn_return_type_by_owner,
         fn_return_owner_conflicts: &fn_return_owner_conflicts,
         fn_return_types_by_name: &fn_return_types_by_name,

@@ -312,13 +312,19 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::Python,
             "default_parameter" | "typed_default_parameter" | "as_pattern" | "assignment",
         ) => true,
-        (Language::Rust, "let_declaration") => true,
+        (
+            Language::Rust,
+            "let_declaration" | "let_condition" | "for_expression" | "match_pattern" | "closure_parameters",
+        ) => true,
         (
             Language::Go,
             "parameter_declaration"
                 | "variadic_parameter_declaration"
                 | "var_spec"
-                | "short_var_declaration",
+                | "short_var_declaration"
+                | "range_clause"
+                | "type_switch_statement"
+                | "type_case",
         ) => true,
         (
             Language::Java,
@@ -330,7 +336,9 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 | "interface_body"
                 | "enum_body_declarations"
                 | "enhanced_for_statement"
-                | "catch_formal_parameter",
+                | "catch_formal_parameter"
+                | "lambda_expression"
+                | "instanceof_expression",
         ) => true,
         (
             Language::CSharp,
@@ -357,9 +365,9 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         ) => true,
         (
             Language::Kotlin,
-            "property_declaration" | "parameter" | "class_parameter",
+            "property_declaration" | "parameter" | "class_parameter" | "lambda_parameters" | "for_statement" | "catch_block",
         ) => true,
-        (Language::Swift, "property_declaration" | "parameter" | "pattern" | "typealias_declaration" | "if_statement" | "guard_statement" | "while_statement") => true,
+        (Language::Swift, "property_declaration" | "parameter" | "pattern" | "typealias_declaration" | "if_statement" | "guard_statement" | "while_statement" | "lambda_parameter") => true,
         _ => false,
     };
     if is_local_bind {

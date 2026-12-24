@@ -102,7 +102,7 @@ pub(super) fn link_call<'c>(
         results.set(why_no_link(cx, &found));
     } else if found.overrides_left_out {
         results.set(CallResult::Capped);
-    } else if found.member_missing
+    } else if found.member_missing && !(is_go_interface(cx, &found) && !another_class_has(cx, &found))
         || language == Language::Cpp && (is_by(&found, "same_file_method") || is_by(&found, "imported_file_method"))
         || (found.type_by_name || language.is_js() && is_by(&found, "imported_file_method")) && another_class_has_it(cx, &found)
     {
@@ -111,17 +111,32 @@ pub(super) fn link_call<'c>(
     write_links(cx, &found, edges);
 }
 
-/// Whether a class that is no relative of the linked ones has such a method too: with a receiver
-/// typed by its name alone, or by nothing, the call may be one of that method.
+/// Go: whether the receiver is an interface, or a struct with one in it. Their methods are not indexed,
+/// so it says nothing that this one was not found there.
+fn is_go_interface(cx: &Call, found: &Found) -> bool {
+    let &File { repo, src_file, .. } = cx.file;
+    let name = cx.callee_name.as_str();
+    let may_have = |class| repo.may_have_member(class, name, Language::Go) && !repo.has_member(class, name, Language::Go);
+    src_file.language == Language::Go && found.dispatch_class_id.is_some_and(may_have)
+}
+
+/// Whether the call may be one of another class's method: the receiver is typed by its name alone, or by
+/// nothing.
 fn another_class_has_it(cx: &Call, found: &Found) -> bool {
-    let &Call { file, ref callee_name, .. } = cx;
-    let &File { repo, src_file, .. } = file;
+    let callee_name = &cx.callee_name;
     // Objects are made with `new`: `$instance->__construct()` is rare and says nothing of other classes.
     if crate::store::is_constructor_name(callee_name)
         || !(is_by(found, "imported_file_method") || found.resolved.iter().any(|(_, _, why)| why.starts_with("typed_recv")))
     {
         return false;
     }
+    another_class_has(cx, found)
+}
+
+/// Whether a class that is no relative of the linked ones has such a method too.
+fn another_class_has(cx: &Call, found: &Found) -> bool {
+    let &Call { file, ref callee_name, .. } = cx;
+    let &File { repo, src_file, .. } = file;
     let class_of = |m: &ResolverSymbol| {
         let (owner, _) = m.qualified_name().rsplit_once_cc()?;
         repo.class_at(m.file_id, owner, m.start_line as usize).map(|c| c.id)

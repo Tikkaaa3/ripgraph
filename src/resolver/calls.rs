@@ -6,6 +6,7 @@ mod bare;
 mod construct;
 mod cpp;
 mod csharp;
+mod go;
 pub(super) use csharp::csharp_either;
 use csharp::{csharp_known_args, csharp_sure};
 mod guesses;
@@ -62,6 +63,7 @@ pub(super) struct Repo<'a> {
     // Types of fields and results
     pub(super) field_type_by_owner: &'a HashMap<(&'a str, &'a str), &'a str>,
     pub(super) field_owner_conflicts: &'a HashSet<(&'a str, &'a str)>,
+    pub(super) go_fields: &'a HashMap<(&'a str, &'a str), Vec<(i64, &'a str)>>,
     pub(super) field_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) fn_return_type_by_owner: &'a HashMap<(&'a str, &'a str), &'a str>,
     pub(super) fn_return_owner_conflicts: &'a HashSet<(&'a str, &'a str)>,
@@ -1038,11 +1040,11 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     pub(super) fn lookup_local_bind(&self, var: &str) -> Option<&'c str> {
-        self.nearest_local(var).filter(|ty| *ty != crate::parser::JS_SYMBOL)
+        self.nearest_local(var).filter(|ty| crate::parser::says_type(ty))
     }
 
     fn nearest_local(&self, var: &str) -> Option<&'c str> {
-        self.nearest_fn_local(var).or_else(|| self.file.mod_local_binds.and_then(|m| m.get(var)))
+        self.nearest_fn_local(var).or_else(|| self.file.mod_local_binds.and_then(|m| m.get(var)).and_then(|v| self.type_here(v)))
     }
 
     /// A local of the calling function, of one around it or of a loose block.
@@ -1064,7 +1066,7 @@ impl<'c, 'a> Call<'c, 'a> {
 
     /// `lookup_local_bind` without the variables of the whole file.
     pub(super) fn lookup_fn_local(&self, var: &str) -> Option<&'c str> {
-        self.nearest_fn_local(var).filter(|ty| *ty != crate::parser::JS_SYMBOL)
+        self.nearest_fn_local(var).filter(|ty| crate::parser::says_type(ty))
     }
 
     /// JS: a variable of a closure or block that is in no indexed function, `describe('..', () => { .. })`.
@@ -1073,10 +1075,18 @@ impl<'c, 'a> Call<'c, 'a> {
         self.type_on(line, scopes.get(crate::parser::CPP_LOOSE_BLOCK)?.get(var)?)
     }
 
-    /// JS: the type that another block of the function gives to a variable of this name.
-    pub(super) fn js_type_elsewhere(&self, var: &str) -> Option<&'c str> {
-        let scopes = self.file.file_fn_scopes.filter(|_| self.file.src_file.language.is_js())?;
-        let of = |scope: &str| scopes.get(scope)?.get(var).and_then(|types| crate::parser::type_in_other_block(types));
+    /// The type that another block of the function gives to a variable of this name, when nothing is
+    /// known of the one here.
+    pub(super) fn type_elsewhere(&self, var: &str) -> Option<&'c str> {
+        let language = self.file.src_file.language;
+        let untyped = if language == Language::Swift { "@local" } else { crate::parser::UNTYPED_LOCAL };
+        if !language.is_js() && self.nearest_recv_local(self.line, var) != Some(untyped) {
+            return None;
+        }
+        let scopes = self.file.file_fn_scopes?;
+        // Swift: `var name = name[...]` is no `String` any more.
+        let fits = |ty: &&str| language != Language::Swift || self.file.repo.known_class_names.contains(ty.rsplit('.').next().unwrap_or(ty));
+        let of = |scope: &str| scopes.get(scope)?.get(var).and_then(|types| crate::parser::type_in_other_block(types)).filter(fits);
         let mut scope = self.caller_qname.as_str();
         loop {
             if let Some(ty) = of(scope) {
@@ -1090,7 +1100,7 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     /// The type of a local variable on the line of the call.
-    fn type_here(&self, types: &'c str) -> Option<&'c str> {
+    pub(super) fn type_here(&self, types: &'c str) -> Option<&'c str> {
         self.type_on(self.line, types)
     }
 
@@ -1114,7 +1124,7 @@ impl<'c, 'a> Call<'c, 'a> {
 
     /// `lookup_recv_bind` as if the call were on `line`.
     fn recv_bind_on(&self, line: usize, var: &str) -> Option<&'c str> {
-        self.nearest_recv_local(line, var).filter(|ty| *ty != crate::parser::JS_SYMBOL)
+        self.nearest_recv_local(line, var).filter(|ty| crate::parser::says_type(ty))
     }
 
     fn nearest_recv_local(&self, line: usize, var: &str) -> Option<&'c str> {
@@ -1151,6 +1161,7 @@ impl<'c, 'a> Call<'c, 'a> {
         }
         mod_local_binds
             .and_then(|m| m.get(var))
+            .and_then(|v| self.type_on(line, v))
             .filter(|&v| keep(v))
             .filter(|_| {
                 // C++: a member of the class hides a variable of the file.

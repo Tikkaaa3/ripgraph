@@ -147,7 +147,13 @@ impl Language {
     /// Whether the type of a local is stored with the lines that it holds on.
     #[inline]
     pub fn types_on_lines(self) -> bool {
-        self.is_js() || matches!(self, Language::Cpp | Language::CSharp)
+        self.is_js() || self.binds_in_blocks() || matches!(self, Language::Cpp | Language::CSharp)
+    }
+
+    /// The parser binds its locals with `bind_in_block`.
+    #[inline]
+    pub fn binds_in_blocks(self) -> bool {
+        matches!(self, Language::Go | Language::Java | Language::Kotlin | Language::Rust | Language::Swift)
     }
 
     #[inline]

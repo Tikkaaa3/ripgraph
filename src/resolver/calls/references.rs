@@ -240,7 +240,7 @@ pub(super) fn link_property_read(
         let resolved_local_bind = match raw_local_bind {
             Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
             Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
-            Some(s) if s == "@local" || s.starts_with("@fn:") => None,
+            Some(s) if s == "@local" || s.starts_with("@fn:") || s.starts_with(crate::parser::GO_VALUE) => None,
             other => other.map(str::to_string),
         };
         let inferred_type = resolved_local_bind

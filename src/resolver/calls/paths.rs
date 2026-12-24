@@ -73,7 +73,7 @@ pub(super) fn on_rust_path<'a>(
             .is_some()
             || fn_local_binds
                 .and_then(|m| m.get(recv_tail))
-                .is_some()
+                .is_some_and(|types| cx.type_here(types).is_some())
             || mod_local_binds
                 .and_then(|m| m.get(recv_tail))
                 .is_some();
@@ -233,7 +233,7 @@ pub(super) fn on_go_package<'a>(
     if found.resolved.is_empty() && !is_super_recv && src_file.language == Language::Go {
         // Skip calls on Go stdlib / third-party imported packages (`errors.Is`, `filepath.Join`, `time.Duration`)
         // when there is no shadowing local variable with the same name.
-        let local_type = fn_local_binds.and_then(|m| m.get(package));
+        let local_type = fn_local_binds.and_then(|m| m.get(package)).and_then(|types| cx.type_here(types));
         let shadowed_local = local_type.is_some();
         // `labels := labels.New()`: the package before that line.
         let is_method_of_local = local_type.is_some_and(|ty| {

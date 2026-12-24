@@ -72,7 +72,8 @@ pub(super) fn on_type<'a>(
     let has_aliases = !matches!(src_file.language, Language::Cpp | Language::CSharp);
     if let Some(aliased) = fn_local_binds
         .filter(|_| has_aliases)
-        .and_then(|m| m.get(clean_type.as_str()).copied())
+        .and_then(|m| m.get(clean_type.as_str()))
+        .and_then(|types| cx.type_here(types))
         .or_else(|| mod_local_binds.filter(|_| has_aliases).and_then(|m| m.get(&clean_type)))
     {
         if !aliased.starts_with('@') && aliased != clean_type.as_str() {
@@ -207,8 +208,7 @@ fn receiver_type<'a>(
     let &Repo {
         file_by_id, sym_by_file_qname, syms_by_name, syms_by_type_method, known_class_names,
         supertypes_by_class, library_types, field_type_by_owner, fn_return_type_by_owner,
-        fn_return_owner_conflicts, free_fn_return_types_by_name, csharp_ext_methods, go_pkg_import_bindings,
-        module_bindings, field_owner_conflicts, field_types_by_name,
+        fn_return_owner_conflicts, free_fn_return_types_by_name, csharp_ext_methods,
         ..
     } = repo;
     let caller_owner = owner_caller
@@ -236,7 +236,7 @@ fn receiver_type<'a>(
             _ => false,
         });
     let is_unknown = !recv_raw.contains('.') && !recv_is_call && raw_local_bind.is_none_or(|b| b == "@local");
-    let type_elsewhere = if is_unknown { cx.js_type_elsewhere(recv_tail) } else { None };
+    let type_elsewhere = || cx.type_elsewhere(recv_tail).filter(|_| is_unknown).map(|ty| (ty.to_string(), TySource::Guess));
     found.recv_member_root = raw_local_bind
         .as_deref()
         .and_then(|s| s.strip_prefix("@member:"))
@@ -285,6 +285,7 @@ fn receiver_type<'a>(
         Some(s) if s.starts_with("@chain:") => {
             recv_types.chain(&s["@chain:".len()..]).map(|t| (t.to_string(), TySource::Hierarchy))
         }
+        Some(s) if s.starts_with(crate::parser::GO_VALUE) => cx.go_bound_type(s, caller_owner_ref, callee_name.as_str()),
         Some(s) if src_file.language == Language::Cpp => {
             cx.cpp_bound_type(s, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
         }
@@ -426,46 +427,6 @@ fn receiver_type<'a>(
         None
     };
 
-    // Go `tt.policy.M()`: from the type of `tt`, or of the variable of a package, field by field.
-    let go_field_type = || {
-        if !is_go_field {
-            return None;
-        }
-        let mut names = recv_raw.0.split('.').peekable();
-        let first = names.next()?;
-        let mut ty = match cx.lookup_recv_bind(first).filter(|ty| !ty.starts_with('@')) {
-            Some(ty) => ty.to_string(),
-            None => {
-                let files = go_pkg_import_bindings.get(file_id)?.get(first)?;
-                let var = names.next()?;
-                files.iter().find_map(|file| module_bindings.get(file)?.get(var)).filter(|ty| !ty.starts_with('@'))?.to_string()
-            }
-        };
-        for name in names {
-            let class = ty.trim_start_matches('*').rsplit('.').next().unwrap_or("");
-            // A field without a name has that of its type (`tt.Base`).
-            let embedded = || supertypes_by_class.get(class)?.iter().find(|above| above.rsplit('.').next() == Some(name)).map(|above| above.to_string());
-            let field = if field_owner_conflicts.contains(&(class, name)) {
-                // Several structs of that name: the one of this package, or of an imported one.
-                let structs = || syms_by_name.get(class).into_iter().flatten().filter(|s| s.kind == SymbolKind::Struct);
-                let folder = |file: &i64| file_by_id.get(file).map(|f| parent_dir(&f.path));
-                let here = |s: &&&ResolverSymbol| folder(&s.file_id) == Some(parent_dir(&src_file.path));
-                let seen = |s: &&&ResolverSymbol| file.file_imports.is_some_and(|imports| imports.contains(&s.file_id));
-                let of = if structs().any(|s| here(&s)) { structs().filter(here).collect::<Vec<_>>() } else { structs().filter(seen).collect() };
-                let types = field_types_by_name.get(name).into_iter().flatten().filter(|(file, _)| of.iter().any(|s| s.file_id == *file));
-                let mut types: Vec<&str> = types.map(|(_, ty)| *ty).collect();
-                types.dedup();
-                let &[ty] = types.as_slice() else { return None };
-                Some(ty.to_string())
-            } else {
-                let field = recv_types.field(Some(class), name).filter(|(_, src)| *src == TySource::Hierarchy);
-                field.map(|(ty, _)| ty.to_string())
-            };
-            ty = field.or_else(embedded)?;
-        }
-        Some((ty, TySource::Hierarchy))
-    };
-
     let swift_type = || {
         let is_value = is_swift_path || !recv_raw.starts_with(|c: char| c.is_ascii_uppercase());
         if src_file.language != Language::Swift || !is_value || raw_local_bind.is_some() {
@@ -487,7 +448,8 @@ fn receiver_type<'a>(
             .or_else(swift_type)
             .or_else(|| cx.csharp_receiver_type(&recv_raw, barrel_cache))
             .or(java_csharp_chain_type)
-            .or_else(go_field_type)
+            // Go `tt.policy.M()`
+            .or_else(|| is_go_field.then(|| cx.go_path_type(&recv_raw, caller_owner_ref)).flatten())
             .or_else(|| {
                 if src_file.language != Language::Cpp || cx.recv_is_scope || !recv_raw.contains('.') {
                     return None;
@@ -495,7 +457,7 @@ fn receiver_type<'a>(
                 cx.cpp_type_of(&recv_raw, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
             })
             .or(resolved_local_bind)
-            .or_else(|| type_elsewhere.map(|ty| (ty.to_string(), TySource::Guess)))
+            .or_else(|| if src_file.language.is_js() { type_elsewhere() } else { None })
             .or_else(|| {
                 // `gArgs.GetArg()`, `Params().GetConsensus()`: a prototype has the type its
                 // function returns.
@@ -583,6 +545,7 @@ fn receiver_type<'a>(
                         (format!("{t}{open}"), s)
                     })
             })
+            .or_else(|| if src_file.language.is_js() { None } else { type_elsewhere() })
             // A generic parameter (`M multimap()`, `T value`) names no type: resolve
             // the call as if the receiver were untyped. Not in Go, which binds
             // `t *testing.T` as `T`.
@@ -642,28 +605,12 @@ fn receiver_type<'a>(
             })
     };
 
-    // Go element receiver: the element type of a named slice, array or map type
-    // (`type RouteList []Route`). A type with no element entry is already the
-    // element's: a `[]Segment` field or local is bound as `Segment`. So is a
-    // `[]labels.Labels` one (`type Labels []Label`): when the element is a repo struct
-    // that can't have the method (it embeds nothing) and the bound type has it, the
-    // binding already named the element. An interface or library element may have it.
     let inferred_type = if go_elem_recv {
-        inferred_type.map(|(t, src)| {
-            let short = t.trim_start_matches('*');
+        inferred_type.map(|(ty, src)| {
+            let short = ty.trim_start_matches('*');
             let short = short.rsplit('.').next().unwrap_or(short);
-            let has = |ty: &str| syms_by_type_method.get(&(ty, callee_name.as_str())).is_some();
-            let plain_struct = |ty: &str| {
-                !supertypes_by_class.contains_key(ty)
-                    && syms_by_name.get(ty).is_some_and(|v| {
-                        let mut types = v.iter().filter(|s| repo.is_class_like(s) || s.kind == SymbolKind::Interface).peekable();
-                        types.peek().is_some() && types.all(|s| s.kind == SymbolKind::Struct)
-                    })
-            };
-            match field_type_by_owner.get(&(short, "[]")) {
-                Some(e) if has(e) || !has(short) || !plain_struct(e) => ((*e).to_string(), src),
-                _ => (t, src),
-            }
+            let element = cx.go_element(short, callee_name.as_str());
+            (if element == short { ty } else { element.to_string() }, src)
         })
     } else {
         inferred_type
