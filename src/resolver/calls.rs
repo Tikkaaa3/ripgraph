@@ -73,6 +73,7 @@ pub(super) struct Repo<'a> {
     pub(super) go_pkg_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
     // Rust
     pub(super) rust_ws: &'a RustWorkspaceGraph,
+    pub(super) go_test_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
     pub(super) rust_crates: &'a HashMap<String, String>,
     pub(super) rust_external_bindings: &'a HashMap<i64, NameSet>,
     // Python

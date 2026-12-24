@@ -20,6 +20,7 @@ pub(super) fn without_receiver<'a>(
         escaping_by_file_name, nested_by_file, syms_by_type_method, methods_by_class_id,
         supertypes_by_class, class_bases, resolved_bases_by_sym_id, field_type_by_owner,
         star_imported_files, barrel_star, barrel_named, ts_external_bindings, go_pkg_files_by_dir,
+        go_test_files_by_dir,
         rust_external_bindings, py_external_bindings, ruby_alias_names, ruby_attrs, swift_targets,
         swift_sigs,
         ..
@@ -696,16 +697,15 @@ pub(super) fn without_receiver<'a>(
             .rsplit_once('/')
             .map(|(d, _)| d)
             .unwrap_or("");
-        if let Some(siblings) = go_pkg_files_by_dir.get(src_dir) {
-            for &sib_fid in siblings {
-                if sib_fid == *file_id {
-                    continue;
-                }
-                if let Some(list) = syms_by_file_name.get(&(sib_fid, callee_name.as_str())) {
-                    for dst in list {
-                        if Some(dst.id) != src_sym_id {
-                            found.resolved.push((*dst, 0.92, "go_same_package"));
-                        }
+        let tests = go_test_files_by_dir.get(src_dir).filter(|_| src_file.is_test);
+        for &sib_fid in go_pkg_files_by_dir.get(src_dir).into_iter().chain(tests).flatten() {
+            if sib_fid == *file_id {
+                continue;
+            }
+            if let Some(list) = syms_by_file_name.get(&(sib_fid, callee_name.as_str())) {
+                for dst in list {
+                    if Some(dst.id) != src_sym_id {
+                        found.resolved.push((*dst, 0.92, "go_same_package"));
                     }
                 }
             }

@@ -56,3 +56,14 @@ fn a_macro_on_its_own_line_is_not_a_function() {
     let mouse = "#ifdef HAVE_MOUSE\nstatic void CRT_setMouse(bool enabled) {\n    use(enabled);\n}\n#else\n#define CRT_setMouse(enabled)\n#endif\n";
     assert_eq!(names(&[("crt.c", mouse)]), ["CRT_setMouse"]);
 }
+
+#[test]
+fn a_go_test_file_sees_the_other_test_files_of_its_folder() {
+    let helper = "package a\n\nfunc newMock(t *testing.T) *Mock { return &Mock{} }\n";
+    let test = "package a\n\nfunc TestIt(t *testing.T) { newMock(t) }\n";
+    let code = "package a\n\nfunc run() { newMock(nil) }\n";
+    let files = [("a/mock_test.go", helper), ("b/mock_test.go", helper), ("c/mock_test.go", helper), ("a/a_test.go", test), ("a/a.go", code)];
+    assert_eq!(link(&files, "a/a_test.go", "newMock"), (vec!["a/mock_test.go:newMock".into()], CallResult::Linked));
+    // Code that is not a test never sees them.
+    assert_eq!(link(&files, "a/a.go", "newMock").0, Vec::<String>::new());
+}

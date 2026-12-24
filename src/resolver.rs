@@ -812,7 +812,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // so first-wins / last-wins semantics remain identical to the single-threaded loop).
     let (
         (
-            (file_by_id, path_to_id, stem_to_ids, go_pkg_files_by_dir, all_path_segments),
+            (file_by_id, path_to_id, stem_to_ids, go_pkg_files_by_dir, go_test_files_by_dir, all_path_segments),
             (
                 sym_by_id,
                 syms_by_file,
@@ -851,15 +851,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             all_path_segments.insert(stem);
                             stem_to_ids.entry(stem).or_default().push(f.id);
                         }
-                        if f.language == Language::Go && !f.is_test {
+                        if f.language == Language::Go {
                             let dir = f
                                 .path
                                 .rsplit_once('/')
                                 .map(|(d, _)| d)
                                 .unwrap_or("");
-                            go_pkg_files_by_dir.entry(dir).or_default().push(f.id);
+                            let by_dir =
+                                if f.is_test { &mut go_test_files_by_dir } else { &mut go_pkg_files_by_dir };
+                            by_dir.entry(dir).or_default().push(f.id);
                         }
                     }
+                    let mut go_test_files_by_dir: HashMap<&str, Vec<i64>> = HashMap::new();
                     (
                         file_by_id,
                         path_to_id,
@@ -892,6 +895,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             && s.name()
                                 .chars()
                                 .next()
+                        go_test_files_by_dir,
                                 .is_some_and(|c| c.is_ascii_uppercase()))
                         {
                             known_class_names.insert(s.name());
@@ -1426,7 +1430,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // name (a package whose source root nothing declares): they may well be the repo's.
     let mut unsure_bindings: HashMap<i64, NameSet> = HashMap::new();
 
-    // Every Go file implicitly sees all non-test sibling `.go` files in the same package directory
+    // Every Go file implicitly sees all non-test sibling `.go` files in the same package directory,
+    // and a test file the other test files there.
     {
         let mut go_test_edges: Vec<ResolvedEdge> = Vec::new();
         for f in &files {
@@ -1467,6 +1472,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
 
     // Group `raw_imports` by `file_id` and run Layer 1 resolution in parallel across files!
+                if let Some(tests) = go_test_files_by_dir.get(dir).filter(|_| f.is_test) {
+                    let others = tests.iter().copied().filter(|&id| id != f.id);
+                    imported_files.entry(f.id).or_default().extend(others);
+                }
     let mut imports_by_file: HashMap<i64, Vec<usize>> = HashMap::new();
     for (idx, (fid, _, _, _, _)) in raw_imports.iter().enumerate() {
         let needed = match &scoped_set {
@@ -3210,6 +3219,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         import_bindings: &import_bindings,
         module_bindings: &module_bindings,
         member_bindings: &member_bindings,
+        go_test_files_by_dir: &go_test_files_by_dir,
         unsure_bindings: &unsure_bindings,
         barrel_star: &barrel_star,
         barrel_named: &barrel_named,
