@@ -216,13 +216,14 @@ pub(crate) fn encode_with_fingerprints(
             Some(r) => intern_str(r, &mut strings, &mut str_idx) + 1,
             None => 0,
         };
+        let made = super::interface::kotlin_constructor(pf.language, s.kind, header);
         let arity = if track_arity {
-            super::interface::parse_param_arity(pf.language, s.kind, header)
+            super::interface::parse_param_arity(pf.language, s.kind, header).or(made.map(|(min, max, _)| (min, max)))
         } else {
             None
         };
         let mut eff_flags = if arity.is_some() {
-            *flags | super::SYM_FLAG_HAS_ARITY
+            *flags | super::SYM_FLAG_HAS_ARITY | made.map_or(0, |(.., hidden)| hidden)
         } else {
             *flags
         };

@@ -83,6 +83,12 @@ pub(super) fn link_call<'c>(
         cx.kotlin_extensions_next_to(&mut found);
     }
     narrow(cx, &mut found);
+    // `Frame.Pong(text)`
+    if language == Language::Kotlin {
+        let made = found.resolved.iter().filter(|(s, ..)| s.kind == SymbolKind::Class && s.name() == cx.callee_name.as_str());
+        let made: Vec<_> = made.flat_map(|(s, _, rule)| cx.kotlin_constructor_links(s, rule)).collect();
+        found.resolved.extend(made);
+    }
     if language == Language::Kotlin && !found.resolved.is_empty() {
         let mut fids: Vec<i64> = found.resolved.iter().map(|(d, _, _)| d.file_id).collect();
         fids.dedup();
@@ -210,6 +216,7 @@ pub(super) fn write_links(cx: &Call, found: &Found, edges: &mut Vec<ResolvedEdge
         // so the bench and agents read a `Type` edge as a wrong caller.
         if cx.names_type()
             && dst.kind == SymbolKind::Method
+            && !dst.is_kt_constructor()
             && reason != "polymorphic_override"
             && src_file.language != Language::Swift
         {

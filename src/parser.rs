@@ -2373,7 +2373,9 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     /// type to the length limit, or to a `{` inside the parameters. Python keeps its return type
     /// in the cut signature, and its calls are not matched by argument count.
     fn long_header(&self, node: Node, kind: SymbolKind, signature: &str) -> Option<Box<(usize, String)>> {
-        if !matches!(kind, SymbolKind::Function | SymbolKind::Method)
+        let has_params = matches!(kind, SymbolKind::Function | SymbolKind::Method)
+            || self.language == Language::Kotlin && kind == SymbolKind::Class;
+        if !has_params
             || self.language == Language::Python
             || !header_is_cut(signature)
         {

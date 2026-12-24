@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "82";
+const SCHEMA_VERSION: &str = "83";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -380,6 +380,8 @@ pub const SYM_FLAG_EXPORT_DEFAULT: u16 = 1 << 3;
 pub const SYM_FLAG_PUB_VIS: u16 = 1 << 4;
 /// Kotlin's use of that bit: a function that says `override`.
 pub const SYM_FLAG_KT_OVERRIDE: u16 = SYM_FLAG_PUB_VIS;
+/// And of a Kotlin class: the constructor in its header is private.
+pub const SYM_FLAG_KT_PRIVATE_CONSTRUCTOR: u16 = SYM_FLAG_PUB_VIS;
 pub const SYM_FLAG_RUST_SELF_PARAM: u16 = 1 << 5;
 /// Kotlin's use of that bit: an extension of a builtin type (`fun String.toPath()`), whose owner is
 /// the class it is declared in, if any.
@@ -589,10 +591,21 @@ impl ResolverSymbol {
     }
     #[inline]
     pub fn matches_arity(&self, argc: u8) -> bool {
-        if (self.flags & SYM_FLAG_HAS_ARITY) == 0 {
-            return true;
-        }
-        argc >= self.arity_min && argc <= self.arity_max
+        (self.flags & SYM_FLAG_HAS_ARITY) == 0 || self.kind == SymbolKind::Class || self.takes(argc)
+    }
+    /// The same, where a Kotlin class stands for the constructor in its header.
+    #[inline]
+    pub fn takes(&self, argc: u8) -> bool {
+        (self.flags & SYM_FLAG_HAS_ARITY) == 0 || argc >= self.arity_min && argc <= self.arity_max
+    }
+    /// `constructor(..)` in a class. Only of a Kotlin symbol.
+    pub fn is_kt_constructor(&self) -> bool {
+        let class = self.qualified_name().rsplit_once_cc().map_or("", |(class, _)| class);
+        self.kind == SymbolKind::Method && !self.is_kt_ext() && class.rsplit_cc().next() == Some(self.name())
+    }
+    /// Whether two declarations of one name can be versions of each other for two platforms.
+    pub fn same_params(&self, other: &Self) -> bool {
+        self.kind == other.kind && (self.kind == SymbolKind::Class || self.arity_max == other.arity_max)
     }
 }
 
@@ -3547,6 +3560,9 @@ impl GraphStore {
             ) {
                 if let Some((amin, amax)) = interface::parse_param_arity(lang, kind, &sig) {
                     flags |= SYM_FLAG_HAS_ARITY;
+                    (amin, amax)
+                } else if let Some((amin, amax, hidden)) = interface::kotlin_constructor(lang, kind, &sig) {
+                    flags |= SYM_FLAG_HAS_ARITY | hidden;
                     (amin, amax)
                 } else {
                     (0, u8::MAX)

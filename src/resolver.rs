@@ -151,7 +151,8 @@ fn settle_call(results: &mut CallResults, links: &[ResolvedEdge]) {
     if links.is_empty() || matches!(results.last(), CallResult::Capped | CallResult::Guessed) {
         return;
     }
-    let guess = links.iter().any(|e| {
+    // `one_of_constructors`: the class is certain, and its callers are asked for more often.
+    let guess = links.iter().filter(|e| e.detail != "one_of_constructors").any(|e| {
         crate::graph::is_name_only_detail(&e.detail)
             || e.detail == "imported_file_method_multi"
             || (e.detail == "kotlin_lambda_member" && e.weight < 0.75)
@@ -3251,8 +3252,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     if dst.id != s.id
                         && dst.is_kt_expect()
                         && kotlin_package.get(&s.file_id) == kotlin_package.get(&dst.file_id)
-                        && dst.kind == s.kind
-                        && dst.arity_max == s.arity_max
+                        && dst.same_params(s)
                         && dst.qualified_name() == s.qualified_name()
                     {
                         let b_entry = resolved_bases_by_sym_id.entry(s.id).or_default();

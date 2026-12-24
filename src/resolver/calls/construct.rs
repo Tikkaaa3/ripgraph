@@ -135,7 +135,15 @@ pub(super) fn link_new(
     let mut ctor_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
 
     if src_file.language == Language::Kotlin {
-        let hits = cx.kotlin_in_scope();
+        let mut hits = cx.kotlin_in_scope();
+        // `constructor(a: Int) : this(a, 1)` means another constructor of the class.
+        let owner = src_sym.and_then(|s| s.qualified_name().rsplit_once_cc()).map(|(owner, _)| owner);
+        if src_sym.is_some_and(|s| s.kind == SymbolKind::Method && s.name() == callee_name.as_str()) {
+            let own = |s: &ResolverSymbol| s.kind == SymbolKind::Class && Some(s.qualified_name()) == owner;
+            if hits.iter().any(|s| own(s)) {
+                hits.retain(|s| own(s));
+            }
+        }
         if !few(&hits) {
             results.set(CallResult::Capped);
             return;
@@ -381,6 +389,10 @@ pub(super) fn link_new(
                 continue;
             }
             if !matches!(cls.kind, SymbolKind::Class | SymbolKind::Struct) {
+                continue;
+            }
+            if src_file.language == Language::Kotlin {
+                ctor_hits.extend(cx.kotlin_constructor_links(cls, reason));
                 continue;
             }
             let mut found_for_cls = false;

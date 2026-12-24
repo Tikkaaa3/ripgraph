@@ -335,6 +335,42 @@ pub(crate) fn parse_param_arity(lang: Language, kind: SymbolKind, sig: &str) -> 
         Language::Kotlin => kotlin_function(sig).map_or(sig, |(_, from_name)| from_name),
         _ => sig,
     };
+    count_params(sig)
+}
+
+/// The same of the constructor in the header of a Kotlin class, and `SYM_FLAG_KT_PRIVATE_CONSTRUCTOR`
+/// when it is private. A class without one takes no arguments.
+pub(super) fn kotlin_constructor(lang: Language, kind: SymbolKind, sig: &str) -> Option<(u8, u8, u16)> {
+    if lang != Language::Kotlin || kind != SymbolKind::Class {
+        return None;
+    }
+    let at = sig.match_indices("class ").map(|(i, _)| i).find(|&i| i == 0 || sig.as_bytes()[i - 1] == b' ')?;
+    let name = sig[at + 6..].trim_start();
+    let after = name.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '`'));
+    let mut depth = 0i32;
+    let types = after.find(|c| {
+        depth += (c == '<') as i32 - (c == '>') as i32;
+        depth == 0 && !matches!(c, '>' | ' ')
+    });
+    let rest = types.map_or("", |i| &after[i..]);
+    // `class Url internal constructor(..) : Base(..)`, `class Url(..)`, `class Url : Base(..)`.
+    let header = match rest.find("constructor(").or_else(|| rest.find("constructor (")) {
+        Some(i) if !rest[..i].contains([':', '{']) || rest.starts_with('@') => Some((&rest[..i], &rest[i..])),
+        _ => rest.starts_with('(').then_some(("", rest)),
+    };
+    match header {
+        Some((before, params)) => {
+            let (min, max) = count_params(params)?;
+            let private = before.split_whitespace().any(|word| word == "private");
+            Some((min, max, if private { SYM_FLAG_KT_PRIVATE_CONSTRUCTOR } else { 0 }))
+        }
+        None if sig.ends_with('…') && !rest.starts_with(':') => None,
+        None => Some((0, 0, 0)),
+    }
+}
+
+/// The parameters in the first brackets.
+fn count_params(sig: &str) -> Option<(u8, u8)> {
     // `sep: Char = ','`: what a text or a character holds separates nothing.
     let sig = &*without_literals(sig);
     let bytes = sig.as_bytes();

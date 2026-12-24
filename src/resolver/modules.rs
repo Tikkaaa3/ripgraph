@@ -220,7 +220,8 @@ pub(super) fn kotlin_members_of_expect(symbols: &mut [ResolverSymbol]) {
 /// as many parameters takes as few arguments.
 pub(super) fn kotlin_defaults_of_expect(symbols: &mut [ResolverSymbol]) {
     let mut fewest: HashMap<(&str, u8), u8> = HashMap::default();
-    for s in symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && s.is_kt_expect()) {
+    let has_params = |s: &ResolverSymbol| matches!(s.kind, SymbolKind::Function | SymbolKind::Method | SymbolKind::Class);
+    for s in symbols.iter().filter(|s| s.is_kt_expect() && has_params(s)) {
         let min = fewest.entry((s.qualified_name(), s.arity_max)).or_insert(s.arity_min);
         *min = s.arity_min.min(*min);
     }

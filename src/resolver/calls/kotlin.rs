@@ -7,13 +7,54 @@ impl<'a> Call<'_, 'a> {
     /// around the call, imported by name, in the package of the file, imported with `.*`. None when
     /// nothing there fits the arguments, or when the file has the name from a library.
     pub(super) fn kotlin_in_scope(&self) -> Vec<&'a ResolverSymbol> {
+        let made = |s: &ResolverSymbol| {
+            let (in_header, others) = self.kotlin_constructors(s);
+            in_header || !others.is_empty()
+        };
+        let mut hits = self.kotlin_fitting(made);
+        let is_actual = |s: &ResolverSymbol| s.kind == SymbolKind::Class && s.is_kt_actual();
+        // `Listener(1)` can also be the `operator fun invoke` of its companion. An `expect class` does
+        // not say which constructors the `actual` one has.
+        if hits.is_empty() || hits.iter().any(|s| is_actual(s)) {
+            let mut all = self.kotlin_fitting(|_| true);
+            all.retain(|s| hits.is_empty() || hits.iter().any(|h| h.id == s.id || is_actual(h) && h.same_params(s) && s.is_kt_expect()));
+            hits = all;
+        }
+        hits
+    }
+
+    /// The constructors of a class that take the arguments: whether the one in its header does, and
+    /// those with a `constructor(..)` of their own.
+    pub(super) fn kotlin_constructors(&self, class: &ResolverSymbol) -> (bool, Vec<&'a ResolverSymbol>) {
+        let repo = self.file.repo;
+        let &Repo { methods_by_class_id, .. } = repo;
+        let is_kotlin = repo.file_by_id.get(&class.file_id).is_some_and(|f| f.language == Language::Kotlin);
+        let is_hidden = class.flags & crate::store::SYM_FLAG_KT_PRIVATE_CONSTRUCTOR != 0 && class.file_id != *self.file.file_id;
+        let others = methods_by_class_id.get(&(class.id, class.name())).into_iter().flatten().copied();
+        if !is_kotlin && others.clone().next().is_some() {
+            return (false, others.filter(|s| self.arg_count.is_none_or(|k| s.takes(k))).collect());
+        }
+        let others = others.filter(|s| self.takes(s) && !self.closed_here(s) && Some(s.id) != self.src_sym_id).collect();
+        (!is_hidden && self.arg_count.is_none_or(|k| class.takes(k)), others)
+    }
+
+    /// The links to those of the constructors that are symbols: certain when no other one fits.
+    pub(super) fn kotlin_constructor_links(&self, class: &ResolverSymbol, rule: &'static str) -> Vec<(&'a ResolverSymbol, f64, &'static str)> {
+        let (in_header, others) = self.kotlin_constructors(class);
+        let is_sure = !in_header && at_most(1, &others);
+        let (weight, rule) = if is_sure { (0.92, rule) } else { (0.6, "one_of_constructors") };
+        others.into_iter().map(|s| (s, weight, rule)).collect()
+    }
+
+    fn kotlin_fitting(&self, class_fits: impl Fn(&ResolverSymbol) -> bool) -> Vec<&'a ResolverSymbol> {
         let &Call { file, ref callee_name, arg_count, owner_caller, .. } = self;
         let &File { repo, file_id, .. } = file;
         let &Repo { syms_by_file_name, .. } = repo;
         let name = callee_name.as_str();
         let can_be = |s: &ResolverSymbol| match s.kind {
             // `Listener { .. }` makes one of a `fun interface Listener`.
-            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface => true,
+            SymbolKind::Interface => true,
+            SymbolKind::Class | SymbolKind::Struct => class_fits(s),
             SymbolKind::Function => !s.is_kt_ext() && arg_count.is_none_or(|k| s.matches_arity(k)),
             _ => false,
         };
@@ -26,7 +67,7 @@ impl<'a> Call<'_, 'a> {
             scope = scope.rsplit_once_cc().map_or("", |(around, _)| around);
         }
         if hits.is_empty() {
-            hits = self.kotlin_nearest(name, can_be);
+            hits = self.kotlin_nearest(name, &can_be);
         }
         if hits.iter().any(|s| s.kind != SymbolKind::Interface) {
             hits.retain(|s| s.kind != SymbolKind::Interface);
@@ -129,8 +170,7 @@ impl<'a> Call<'_, 'a> {
         let is_near = |s: &ResolverSymbol| kotlin_module(repo.path_of(s)) == module;
         let near: Vec<&ResolverSymbol> = hits.iter().copied().filter(|s| is_near(s)).collect();
         if !near.is_empty() {
-            let same = |a: &ResolverSymbol, b: &ResolverSymbol| a.kind == b.kind && a.arity_max == b.arity_max;
-            hits.retain(|s| is_near(s) || !near.iter().any(|n| same(n, s)));
+            hits.retain(|s| is_near(s) || !near.iter().any(|n| n.same_params(s)));
         }
     }
 

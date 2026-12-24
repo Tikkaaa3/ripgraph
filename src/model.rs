@@ -717,6 +717,7 @@ pub fn intern_edge_detail(s: &str) -> Cow<'static, str> {
         "low_conf_global" => Cow::Borrowed("low_conf_global"),
         "php_function" => Cow::Borrowed("php_function"),
         "overload_ambiguous" => Cow::Borrowed("overload_ambiguous"),
+        "one_of_constructors" => Cow::Borrowed("one_of_constructors"),
         "implicit_member" => Cow::Borrowed("implicit_member"),
         "static_class_ref" => Cow::Borrowed("static_class_ref"),
         "celery_task_call" => Cow::Borrowed("celery_task_call"),

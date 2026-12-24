@@ -941,3 +941,36 @@ fn a_kotlin_extension_of_another_platform_is_not_seen() {
     assert_eq!(links(&files, files[2].0, "pull")[0].0, [""; 0]);
     assert_eq!(link(&files, files[3].0, "pull"), ["src/jsMain/kotlin/p/Reader.js.kt:Reader::pull"]);
 }
+
+/// Kotlin: the constructor in the header of a class, those in its body, and functions named like it.
+#[test]
+fn a_kotlin_constructor_has_to_take_the_arguments() {
+    let files = [
+        ("p/Frame.kt", "package p\nsealed class Frame {\n  class Pong(data: ByteArray) : Frame() {\n    constructor(text: String) : this(text.toByteArray())\n  }\n  class Close(reason: Int, data: ByteArray) : Frame() {\n    constructor(text: String) : this(1, text.toByteArray())\n  }\n}\n"),
+        ("p/Url.kt", "package p\nclass Url internal constructor(\n  val host: String,\n  private val map: Map<String, String> = mapOf(\"a\" to \"b\"), // \")\"\n  val port: Int,\n) : Comparable<Url> {\n}\nclass Hidden private constructor(val a: Int)\nclass Bag {\n  companion object {\n    operator fun invoke(a: Int): Bag = Bag()\n  }\n}\n"),
+        ("p/Make.kt", "package p\nfun Url(text: String): Url = Url(text, mapOf(), 1)\nfun Hidden(a: Int): Hidden = TODO()\n"),
+        ("q/Use.kt", "package q\nimport p.*\nfun go(s: String) {\n  Frame.Pong(s)\n  Frame.Close(s)\n  Frame.Close(1, s)\n  Url(s)\n  Url(s, s, 1)\n  Hidden(1)\n  Bag(1)\n}\n"),
+    ];
+    let all = |callee: &str| links(&files, "q/Use.kt", callee);
+    let to = |names: &[&str]| (names.iter().map(|n| format!("p/{n}")).collect::<Vec<_>>(), CallResult::Linked);
+    // Which of the two constructors is not known. That it makes a `Pong` is.
+    assert_eq!(all("Pong"), [to(&["Frame.kt:Frame::Pong", "Frame.kt:Frame::Pong::Pong"])]);
+    assert_eq!(all("Close"), [to(&["Frame.kt:Frame::Close", "Frame.kt:Frame::Close::Close"]), to(&["Frame.kt:Frame::Close"])]);
+    assert_eq!(all("Url"), [to(&["Make.kt:Url"]), to(&["Url.kt:Url"])]);
+    assert_eq!(all("Hidden"), [to(&["Make.kt:Hidden"])]);
+    // The `invoke` of the companion: a call of the class at least.
+    assert_eq!(all("Bag"), [to(&["Url.kt:Bag"])]);
+    // `this(..)` is another constructor of the class, not a function of that name.
+    assert_eq!(links(&files, "p/Frame.kt", "Pong"), [to(&["Frame.kt:Frame::Pong"])]);
+}
+
+/// An `expect class` does not say which constructors the `actual` one has.
+#[test]
+fn a_constructor_of_an_actual_class_is_one_of_the_expect_class() {
+    let files = [
+        ("src/commonMain/kotlin/p/Sink.kt", "package p\nexpect class Sink\n"),
+        ("src/jvmMain/kotlin/p/Sink.kt", "package p\nactual class Sink(name: String) {\n  constructor() : this(\"a\")\n}\n"),
+        ("src/jvmMain/kotlin/p/Use.kt", "package p\nfun make() = Sink(\"b\")\n"),
+    ];
+    assert_eq!(link(&files, files[2].0, "Sink"), [files[0].0, files[1].0].map(|file| format!("{file}:Sink")));
+}
