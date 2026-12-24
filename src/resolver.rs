@@ -3124,7 +3124,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
                 if let Some(sf) = src_file_opt.filter(|f| f.language == Language::Kotlin) {
                     let same_platform = |s: &&ResolverSymbol| {
-                        file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&sf.path, &f.path))
+                        file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&sf.path, s, &f.path))
                     };
                     if compat_targets.iter().any(same_platform) {
                         compat_targets.retain(same_platform);

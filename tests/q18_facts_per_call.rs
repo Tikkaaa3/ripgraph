@@ -708,3 +708,30 @@ fn a_kotlin_file_sees_the_versions_of_its_own_platforms() {
     assert_eq!(seen("js"), ["js", "nonJvm", "web"]);
     assert_eq!(seen("jvm"), ["jvm", "jvmAndPosix"]);
 }
+
+/// A name that common code uses is not the one that only the JVM has, unless that one is the `actual`
+/// of an `expect`. A member is another case: it can override one that common code knows.
+#[test]
+fn common_kotlin_code_does_not_see_what_only_one_platform_has() {
+    let files = [
+        (
+            "m/common/src/p/Use.kt",
+            "package p\nfun use(store: Store) {\n  store.start(1)\n  make(2)\n  store.put(3)\n}\n",
+        ),
+        (
+            "m/common/src/p/Common.kt",
+            "package p\ninterface Store {\n  fun put(a: Int)\n}\nexpect fun make(a: Int): Int\nfun Store.start(a: Int): Int = a\n",
+        ),
+        (
+            "m/jvm/src/p/Jvm.kt",
+            "package p\nactual fun make(a: Int): Int = a\nfun Store.start(a: Any): Int = 0\n\
+             class JvmStore : Store {\n  override fun put(a: Int) {}\n}\n",
+        ),
+        ("m/jvm/src/p/UseJvm.kt", "package p\nfun useJvm(store: Store) {\n  store.start(1)\n}\n"),
+    ];
+    let (common, jvm) = ("m/common/src/p/Common.kt", "m/jvm/src/p/Jvm.kt");
+    assert_eq!(link(&files, files[0].0, "start"), [format!("{common}:Store::start")]);
+    assert_eq!(link(&files, files[0].0, "make"), [format!("{common}:make"), format!("{jvm}:make")]);
+    assert_eq!(link(&files, files[0].0, "put"), [format!("{common}:Store::put"), format!("{jvm}:JvmStore::put")]);
+    assert_eq!(link(&files, files[3].0, "start"), [format!("{common}:Store::start"), format!("{jvm}:Store::start")]);
+}

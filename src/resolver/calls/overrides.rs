@@ -195,7 +195,7 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         let visible = |d: &ResolverSymbol| {
             file_by_id
                 .get(&d.file_id)
-                .is_none_or(|f| f.language != Language::Kotlin || kotlin_platforms_compatible(&src_file.path, &f.path))
+                .is_none_or(|f| f.language != Language::Kotlin || kotlin_platforms_compatible(&src_file.path, d, &f.path))
         };
         if found.resolved.iter().any(|(d, _, _)| visible(d)) {
             found.resolved.retain(|(d, _, _)| visible(d));

@@ -116,8 +116,6 @@ fn kotlin_platforms_of_set(set: &str) -> Option<u8> {
     let starts = |names: &[&str]| names.iter().any(|name| set.starts_with(name));
     Some(match set {
         "common" => u8::MAX,
-        // Compose means the JVM by it, others Linux, macOS and Windows.
-        "desktop" => 1 | 16 | 32 | 64,
         "js" => 2,
         "wasmJs" => 4,
         "wasmWasi" => 8,
@@ -135,6 +133,7 @@ fn kotlin_platforms_of_set(set: &str) -> Option<u8> {
             _ if starts(&["linux"]) => 16,
             _ if starts(&["darwin", "apple", "ios", "macos", "tvos", "watchos"]) => 32,
             _ if starts(&["mingw", "windows"]) => 64,
+            // `desktop` too: Compose means the JVM by it, others Linux, macOS and Windows.
             _ => return None,
         },
     })
@@ -145,8 +144,8 @@ fn lower_first(name: &str) -> String {
     chars.next().map_or(String::new(), |first| first.to_lowercase().chain(chars).collect())
 }
 
-/// The platforms that a Kotlin file is built for (`kotlin_platforms_of_set`).
-fn kotlin_platforms(path: &str) -> u8 {
+/// The platforms that a Kotlin file is built for (`kotlin_platforms_of_set`), when its path says so.
+fn kotlin_platforms(path: &str) -> Option<u8> {
     let segs: Vec<&str> = path.split('/').collect();
     for (i, seg) in segs.iter().enumerate() {
         // `<set>/src`, `<set>/test` (ktor layout) or `src/<set>Main` (Gradle default).
@@ -159,15 +158,24 @@ fn kotlin_platforms(path: &str) -> u8 {
         };
         // A module directory before `src` (`okio/src/jvmMain`) names no set: keep looking.
         if let Some(platforms) = set.and_then(kotlin_platforms_of_set) {
-            return platforms;
+            return Some(platforms);
         }
     }
-    u8::MAX
+    None
 }
 
-/// A Kotlin file at `caller` can see a declaration at `decl`: some platform has both.
-pub(super) fn kotlin_platforms_compatible(caller: &str, decl: &str) -> bool {
-    kotlin_platforms(caller) & kotlin_platforms(decl) != 0
+/// A Kotlin file at `caller` can reach the declaration `s` at `decl`: every platform of the caller has
+/// it. One is enough for an `actual` declaration, reached through its `expect` one, and for a member,
+/// which may override one that the caller knows.
+pub(super) fn kotlin_platforms_compatible(caller: &str, s: &ResolverSymbol, decl: &str) -> bool {
+    let (Some(caller), Some(decl)) = (kotlin_platforms(caller), kotlin_platforms(decl)) else {
+        return true;
+    };
+    if s.is_kt_actual() || s.kind == SymbolKind::Method && !s.is_kt_ext() {
+        caller & decl != 0
+    } else {
+        caller & !decl == 0
+    }
 }
 
 pub(super) fn parent_dir(rel_path: &str) -> &str {

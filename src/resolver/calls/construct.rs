@@ -246,7 +246,7 @@ pub(super) fn link_new(
         class_hits.retain(|(s, _, _)| {
             file_by_id
                 .get(&s.file_id)
-                .is_none_or(|f| kotlin_platforms_compatible(&src_file.path, &f.path))
+                .is_none_or(|f| kotlin_platforms_compatible(&src_file.path, s, &f.path))
         });
     }
     if class_hits.is_empty() && src_file.language == Language::Java && !library_class {
@@ -313,7 +313,7 @@ pub(super) fn link_new(
                         && file_by_id.get(&s.file_id).is_some_and(|df| {
                             languages_compatible(src_file.language, df.language)
                                 && (src_file.language != Language::Kotlin
-                                    || kotlin_platforms_compatible(&src_file.path, &df.path))
+                                    || kotlin_platforms_compatible(&src_file.path, s, &df.path))
                         })
                 })
                 .collect();
