@@ -1080,6 +1080,14 @@ fn starts_statement(text: &[u8]) -> bool {
     )
 }
 
+/// Whether the text is a function with its type: `int is_tree(..)`. One word may be the name behind
+/// the type `GLOBAL(int)`, and `int a;` the parameter of an old function.
+fn starts_function(text: &[u8]) -> bool {
+    let head = text.split(|c| matches!(c, b'(' | b';' | b'{' | b'}' | b'=' | b'#' | b'"')).next().unwrap_or(&[]);
+    let words = head.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).filter(|word| !word.is_empty()).count();
+    text.get(head.len()) == Some(&b'(') && words > 1 && text[0].is_ascii_alphabetic()
+}
+
 /// Whether the text is a new member or the end of the class, not the rest of a function.
 fn starts_member(text: &[u8]) -> bool {
     let word = text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).next().unwrap_or(&[]);
@@ -1109,6 +1117,25 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
         let ends: &Vec<(u32, u32)> = parens.get_or_init(|| paren_ends(b));
         let at = ends.binary_search_by_key(&(open as u32), |&(from, _)| from).ok()?;
         Some(ends[at].1 as usize)
+    };
+    // Whether a function follows at `at`, after more lines like `EXPORT_TABLE(a)`. Such lines come in
+    // long rows, so the end of the last row is kept with its answer.
+    let row = std::cell::Cell::new((0, false));
+    let before_function = |at: usize| {
+        if at < row.get().0 {
+            return row.get().1;
+        }
+        let mut next = &b[at..];
+        loop {
+            let name = next.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).next().unwrap_or(&[]);
+            let open = n - next_code(&next[name.len()..]).len();
+            let is_macro = name.len() > 3 && b.get(open) == Some(&b'(') && std::str::from_utf8(name).is_ok_and(is_macro_name);
+            let Some(end) = is_macro.then(|| paren_end(open)).flatten() else { break };
+            next = next_code(&b[end..]);
+        }
+        let is_function = starts_function(next);
+        row.set((n - next.len(), is_function));
+        is_function
     };
     let mut i = 0usize;
     let mut at_line_start = true;
@@ -1199,7 +1226,10 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
                     let after = next_code(&b[*end..]);
                     // `DATA(int a) MY_ATTR {}` in `DATA` is a constructor.
                     let in_class = class_bodies.last().copied().flatten().is_some_and(|class| class != ident);
-                    noop || of_class && starts_class(after) || alone && (starts_statement(after) || in_class && starts_member(after))
+                    let is_apart = starts_statement(after)
+                        || in_class && starts_member(after)
+                        || class_bodies.is_empty() && before_function(n - after.len());
+                    noop || of_class && starts_class(after) || alone && is_apart
                 })
             } else {
                 (whole || ctx.noop_object_macros.contains(ident)).then_some(i)
@@ -1214,12 +1244,22 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
                 continue;
             };
             let buf = out.get_or_insert_with(|| b.to_vec());
+            // `DEBUG_PRINT(compute(1))` without a `;` in a function: the calls in it are made there.
+            let open = n - next.len();
+            let in_function = !noop && matches!(class_bodies.last(), Some(None)) && end > open + 1;
+            let (start, end) = if in_function && b[open + 1..end - 1].contains(&b'(') {
+                buf[end - 1] = b';';
+                buf[start..=open].fill(b' ');
+                (i, i)
+            } else {
+                (start, end)
+            };
             for byte in &mut buf[start..end] {
                 if !matches!(*byte, b'\n' | b'\r') {
                     *byte = b' ';
                 }
             }
-            i = end;
+            i = if start == end { open + 1 } else { end };
             continue;
         }
 

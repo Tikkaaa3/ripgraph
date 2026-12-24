@@ -553,6 +553,18 @@ fn a_macro_the_parser_cannot_know_leaves_its_class_whole() {
 }
 
 #[test]
+fn a_macro_line_does_not_take_the_next_function() {
+    let code = "EXPORT_TABLE(a)\n#ifdef X\nEXPORT_TABLE(b)\n#endif\nint is_obj(int a) { return a; }\nEXPORT_TABLE(c)\nstatic const char *name(void) { return 0; }\n";
+    assert_eq!(names(&[("a.c", code)]), ["is_obj", "name"]);
+    // The macro is the type here, and an old function has its parameters behind the `)`.
+    assert_eq!(names(&[("b.c", "GLOBAL(void)\nfinish(int a)\n{\n    use(a);\n}\n")]), ["finish"]);
+    assert_eq!(names(&[("c.c", "EXPORT_TABLE(a)\nint run(count)\nint count;\n{\n    use(count);\n}\n")]), ["run"]);
+    // In a function, the calls between its parentheses are made.
+    let text = "int compute(int a) { return a; }\nvoid go(void) {\n  DEBUG_PRINT(\"%d\", compute(1))\n  struct foo x;\n  x.a = 1;\n}\n";
+    assert_eq!(link(&[("a.c", text)], "a.c", "compute").0, ["a.c:compute"]);
+}
+
+#[test]
 fn an_if_around_a_part_of_a_statement_keeps_the_file_whole() {
     let file = |middle: &str| names(&[("run.c", &format!("int first(int a) {{\n{middle}\n    return a;\n}}\nint second(void) {{ return 2; }}\n"))]);
     let both = ["first", "second"];
