@@ -7,6 +7,7 @@
 //!    never cause tree-sitter parse errors.
 
 use crate::model::{FastMap, FastSet, Language};
+use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -590,10 +591,19 @@ fn scan_file_for_macros_and_fns(
                     .map(|(p, c)| p + c.len_utf8())
                     .unwrap_or(0);
                 let cand = &before[ident_start..];
+                // A definition has its return type before the name. A line that starts with the
+                // name, or has it after `)` or `const`, goes on from the line above:
+                // `    EXCLUSIVE_LOCKS_REQUIRED(cs_main)`.
+                let head = before[..ident_start].trim_end();
+                let goes_on = head.is_empty()
+                    || head.ends_with(')')
+                    || ["const", "noexcept", "override", "final"]
+                        .iter()
+                        .any(|word| head.rsplit(|c: char| !c.is_alphanumeric()).next() == Some(word));
                 if cand.len() >= 3
+                    && !goes_on
                     && cand.bytes().any(|c| c.is_ascii_uppercase())
                     && !is_cpp_keyword_name(cand)
-                    && ident_start > 0
                     && !trimmed[paren_pos..].trim_end().ends_with(';')
                 {
                     real_fns.insert(cand.to_string());
@@ -644,13 +654,25 @@ pub fn scan_cpp_repo_context(repo_files: &[(PathBuf, String, i64, i64)]) -> CppR
 }
 
 pub fn scan_cpp_paths(paths: &[&PathBuf], repo_prefers_cpp: bool) -> CppRepoContext {
-    let mut defs: FastMap<String, Vec<MacroDef>> = FastMap::default();
-    let mut real_fns: FastSet<String> = FastSet::default();
-    for abs in paths {
-        if let Ok(src) = fs::read_to_string(abs) {
-            scan_file_for_macros_and_fns(&src, &mut defs, &mut real_fns);
-        }
-    }
+    // Every file is read before the first one is parsed, so on one core this is all the others wait
+    // for. The order in which the parts are put together makes no difference below.
+    type Found = (FastMap<String, Vec<MacroDef>>, FastSet<String>);
+    let (defs, real_fns) = paths
+        .par_iter()
+        .fold(Found::default, |mut found, abs| {
+            if let Ok(src) = fs::read_to_string(abs) {
+                scan_file_for_macros_and_fns(&src, &mut found.0, &mut found.1);
+            }
+            found
+        })
+        .reduce(Found::default, |a, b| {
+            let (mut all, part) = if a.0.len() >= b.0.len() { (a, b) } else { (b, a) };
+            for (name, variants) in part.0 {
+                all.0.entry(name).or_default().extend(variants);
+            }
+            all.1.extend(part.1);
+            all
+        });
 
     let mut noop_obj: FastSet<String> = FastSet::default();
     let mut noop_fn: FastSet<String> = FastSet::default();
