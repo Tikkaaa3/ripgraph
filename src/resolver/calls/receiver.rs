@@ -602,6 +602,18 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
     }
 }
 
+/// A C# library type that others can extend, as far as its name says: `IServiceCollection`, `Stream`.
+/// Not `string` or `ReadOnlySpan`.
+fn is_open_library_type(ty: &str) -> bool {
+    ty.starts_with(|c: char| c.is_ascii_uppercase())
+        && !matches!(
+            ty,
+            "Array" | "ReadOnlySpan" | "Span" | "ReadOnlyMemory" | "Memory" | "DateTime" | "DateTimeOffset" | "DateOnly"
+                | "TimeOnly" | "TimeSpan" | "Guid" | "CancellationToken" | "KeyValuePair" | "Nullable" | "Type" | "Uri"
+                | "String" | "StringBuilder" | "Int32" | "Int64" | "Boolean" | "Double" | "Decimal" | "Version"
+        )
+}
+
 /// C#: an extension method, chosen by its parameters.
 fn csharp_extension<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a>) {
     let &Receiver { recv, is_super_recv, .. } = receiver;
@@ -664,18 +676,30 @@ fn csharp_extension<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Foun
         }
         if let Some(exts) = csharp_ext_by_name.get(callee_name.as_str()) {
             let mut hits: Vec<&ResolverSymbol> = Vec::new();
-            for &(ext_fid, ext_owner, ext_ty) in exts {
+            // `services.AddCache()` of an `IServiceCollection`, where `services` is a `ServiceCollection`:
+            // what a type from outside the repo extends is not known.
+            let mut of_other_type: Vec<&ResolverSymbol> = Vec::new();
+            let mut fits_type = cs_recv_ty_hint.is_some();
+            for &(ext_fid, ext_owner, ext_ty, type_args) in exts {
                 // A typed receiver takes extensions of its type, `object` or a type
                 // parameter; a repo type (often guessed from a property name) also takes
                 // extensions of a non-repo type, which its typed tier never tried.
+                let mut is_other = false;
                 if let Some(t) = cs_recv_ty_hint {
                     let generic = ext_ty.len() <= 2 && ext_ty.starts_with('T')
                         || ext_ty.len() > 1 && ext_ty.starts_with('T') && ext_ty[1..].starts_with(|c: char| c.is_ascii_uppercase());
                     let foreign = known_class_names.contains(t) && !known_class_names.contains(ext_ty);
                     let inherited = cs_hint_types.contains(&ext_ty);
-                    if !(ext_ty.eq_ignore_ascii_case(t) || ext_ty == "object" || generic || foreign || inherited) {
+                    is_other = !known_class_names.contains(t) && !known_class_names.contains(ext_ty) && is_open_library_type(ext_ty);
+                    if !(is_other || ext_ty.eq_ignore_ascii_case(t) || ext_ty == "object" || generic || foreign || inherited) {
                         continue;
                     }
+                    if ext_ty == t && found.type_args.is_some_and(|known| known != type_args) {
+                        continue;
+                    }
+                    let fits = generic || inherited || ext_ty.eq_ignore_ascii_case(t) || ext_ty == "object";
+                    is_other &= !fits;
+                    fits_type &= fits || is_other;
                 }
                 let Some(list) = syms_by_file_name.get(&(ext_fid, callee_name.as_str())) else {
                     continue;
@@ -685,23 +709,31 @@ fn csharp_extension<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Foun
                         || dst.qualified_name().rsplit_once_cc().is_some_and(|(o, _)| {
                             o == ext_owner || o.rsplit_cc().next() == Some(ext_owner)
                         });
+                    let list = if is_other { &mut of_other_type } else { &mut hits };
                     if owner_ok
                         && cx.extension_takes(dst)
-                        && !hits.iter().any(|h| h.id == dst.id)
+                        && !list.iter().any(|h| h.id == dst.id)
                     {
-                        hits.push(*dst);
+                        list.push(*dst);
                     }
                 }
+            }
+            let rule = if hits.is_empty() && !of_other_type.is_empty() { "csharp_ext_other_type" } else { "csharp_ext_untyped" };
+            if hits.is_empty() {
+                hits = of_other_type;
             }
             if hits.len() > 1 && !src_is_test {
                 hits.retain(|d| !d.is_test && !file_by_id.get(&d.file_id).is_some_and(|f| f.is_test));
             }
+            found.member_missing &= !fits_type || hits.is_empty();
             if hits.len() == 1 {
-                found.resolved.push((hits[0], 0.75, "csharp_ext_untyped"));
+                found.resolved.push((hits[0], 0.75, rule));
             } else if hits.len() <= 3 {
                 for dst in hits {
-                    found.resolved.push((dst, 0.65, "csharp_ext_untyped"));
+                    found.resolved.push((dst, 0.65, rule));
                 }
+            } else {
+                found.overrides_left_out = true;
             }
         }
     }

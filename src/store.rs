@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "86";
+const SCHEMA_VERSION: &str = "87";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -3530,6 +3530,7 @@ impl GraphStore {
         Vec<ResolverSymbol>,
         Vec<(i64, i64, usize, String, String)>,
         Vec<FnReturn>,
+        Vec<(i64, String)>,
     )> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.start_line, s.end_line,
@@ -3540,6 +3541,7 @@ impl GraphStore {
         let mut syms = Vec::new();
         let mut headings = Vec::new();
         let mut fn_returns = Vec::new();
+        let mut csharp_returns = Vec::new();
         let mut partial_classes: std::collections::HashSet<(i64, String)> = Default::default();
         let mut self_params: std::collections::HashMap<(i64, String), String> = Default::default();
         let mut rows = stmt.query([])?;
@@ -3591,7 +3593,12 @@ impl GraphStore {
                 (0, u8::MAX)
             };
             if let Some(rty) = return_type {
-                fn_returns.push(FnReturn::new(file_id, &name, &qualified_name, &rty));
+                if lang != Language::CSharp || interface::is_plain_type(&rty) {
+                    fn_returns.push(FnReturn::new(file_id, &name, &qualified_name, &rty));
+                }
+                if lang == Language::CSharp {
+                    csharp_returns.push((id, rty));
+                }
             }
 
             if matches!(lang, Language::Java | Language::Kotlin)
@@ -3637,7 +3644,7 @@ impl GraphStore {
                 }
             }
         }
-        Ok((syms, headings, fn_returns))
+        Ok((syms, headings, fn_returns, csharp_returns))
     }
 
     /// Load `doc` prose only for Markdown `heading` symbol IDs using batched primary-key

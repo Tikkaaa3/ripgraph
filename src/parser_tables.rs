@@ -337,6 +337,9 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             "variable_declaration"
                 | "parameter"
                 | "foreach_statement"
+                | "declaration_pattern"
+                | "recursive_pattern"
+                | "declaration_expression"
                 | "catch_declaration",
         ) => true,
         (

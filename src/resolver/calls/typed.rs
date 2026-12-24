@@ -68,14 +68,12 @@ pub(super) fn on_type<'a>(
         .to_string();
     // Follow 1-hop Python generic type aliases: `Concrete = InnerModel[int]; c = Concrete(); c.model_dump()`
     // Not in C++: `fmt::format_int format_int(42);` is a variable.
+    // Nor in C#, where `Policy Policy` is one too.
+    let has_aliases = !matches!(src_file.language, Language::Cpp | Language::CSharp);
     if let Some(aliased) = fn_local_binds
-        .filter(|_| src_file.language != Language::Cpp)
+        .filter(|_| has_aliases)
         .and_then(|m| m.get(clean_type.as_str()).copied())
-        .or_else(|| {
-            mod_local_binds
-                .filter(|_| src_file.language != Language::Cpp)
-                .and_then(|m| m.get(&clean_type))
-        })
+        .or_else(|| mod_local_binds.filter(|_| has_aliases).and_then(|m| m.get(&clean_type)))
     {
         if !aliased.starts_with('@') && aliased != clean_type.as_str() {
             clean_type = aliased.to_string();
@@ -88,6 +86,12 @@ pub(super) fn on_type<'a>(
         let named = cx.csharp_class_named(&clean_type, cx.type_args.1);
         let named = named.filter(|class| repo.has_member(class.id, cx.callee_name.as_str(), Language::CSharp));
         lex_cls = named.or(lex_cls);
+    } else if src_file.language == Language::CSharp {
+        found.type_args = csharp_known_args(&type_name);
+        found.csharp_type = Some(type_name.clone());
+        if let Some(count) = found.type_args.filter(|count| lex_cls.is_none_or(|class| class.type_param_count() != *count)) {
+            lex_cls = cx.csharp_class_named(&clean_type, count).or(lex_cls);
+        }
     }
     let is_library_call = is_swift_library_call(cx, &clean_type);
     if let Some(cls) = lex_cls {
@@ -228,7 +232,7 @@ fn receiver_type<'a>(
     let untyped_local = !recv_raw.contains('.')
         && raw_local_bind.as_deref().is_some_and(|b| match src_file.language {
             Language::Rust => b == "@local" || b.starts_with("@chain:"),
-            Language::Cpp | Language::Swift => b.starts_with('@'),
+            Language::Cpp | Language::Swift | Language::CSharp => b.starts_with('@'),
             _ => false,
         });
     found.recv_member_root = raw_local_bind
@@ -278,6 +282,9 @@ fn receiver_type<'a>(
         }
         Some(s) if src_file.language == Language::Cpp => {
             cx.cpp_bound_type(s, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
+        }
+        Some(s) if src_file.language == Language::CSharp => {
+            cx.csharp_bound_type(s, barrel_cache).map(csharp_sure)
         }
         other => other.map(|s| (s.to_string(), TySource::Hierarchy)),
     };
@@ -346,7 +353,7 @@ fn receiver_type<'a>(
                     .flatten();
                 let ext = || {
                     let hits = csharp_ext_methods.get(&(ct_short, m))?;
-                    let mut tys = hits.iter().filter_map(|(_, owner)| {
+                    let mut tys = hits.iter().filter_map(|(_, owner, _)| {
                         let owner_short = owner.rsplit_cc().next().unwrap_or(owner);
                         fn_return_type_by_owner.get(&(owner_short, m))
                     });
@@ -368,7 +375,9 @@ fn receiver_type<'a>(
                     }
                 }
                 let owner_short = ct_short.to_string();
-                cur_ty = own.or_else(ext).map(|s| ((*s).to_string(), src));
+                // C#: another `Retry()` may give a `RetryPolicy<T>`.
+                let open = if src_file.language == Language::CSharp { "<" } else { "" };
+                cur_ty = own.or_else(ext).map(|s| (format!("{s}{open}"), src));
                 // A fluent step (`Builder setX(..)` on `Tailer::Builder`) keeps its class.
                 let prev_cls = chain_cls.take();
                 if let (Some(c), Some((t, _))) = (prev_cls, &cur_ty) {
@@ -471,6 +480,7 @@ fn receiver_type<'a>(
         closure_ty
             .clone()
             .or_else(swift_type)
+            .or_else(|| cx.csharp_receiver_type(&recv_raw, barrel_cache))
             .or(java_csharp_chain_type)
             .or_else(go_field_type)
             .or_else(|| {
@@ -534,7 +544,8 @@ fn receiver_type<'a>(
                     && recv_raw.contains('.')
                     && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
                 let tail_owner = if java_instance_chain { None } else { caller_owner_ref };
-                if let Some(ty) = cx.made_receiver.and_then(|made| cx.type_of_call(made, barrel_cache)) {
+                let made = cx.made_receiver.filter(|_| src_file.language != Language::CSharp);
+                if let Some(ty) = made.and_then(|made| cx.type_of_call(made, barrel_cache)) {
                     return Some((ty, TySource::Hierarchy));
                 }
                 recv_types
@@ -561,7 +572,10 @@ fn receiver_type<'a>(
                                 l.iter().any(|m| m.kind == SymbolKind::Method)
                             }))
                     })
-                    .map(|(t, s)| (t.to_string(), s))
+                    .map(|(t, s)| {
+                        let open = if recv_is_call && src_file.language == Language::CSharp { "<" } else { "" };
+                        (format!("{t}{open}"), s)
+                    })
             })
             // A generic parameter (`M multimap()`, `T value`) names no type: resolve
             // the call as if the receiver were untyped. Not in Go, which binds
@@ -1487,7 +1501,8 @@ fn csharp_extension_of<'a>(
         && src_file.language == Language::CSharp
         && !csharp_ext_methods.is_empty()
     {
-        let mut ext_targets: Vec<&str> = vec![clean_type];
+        // With how many type arguments, where that is known.
+        let mut ext_targets: Vec<(&str, Option<u8>)> = vec![(clean_type, found.type_args)];
         if let Some(cls) = lex_cls {
             let mut seen_ids: HashSet<i64> = HashSet::new();
             let mut q: std::collections::VecDeque<(i64, usize)> =
@@ -1502,8 +1517,9 @@ fn csharp_extension_of<'a>(
                     for &bid in bases {
                         if seen_ids.insert(bid) {
                             if let Some(bs) = sym_by_id.get(&bid) {
-                                if !ext_targets.contains(&bs.name()) {
-                                    ext_targets.push(bs.name());
+                                let base = (bs.name(), Some(bs.type_param_count()));
+                                if !ext_targets.contains(&base) {
+                                    ext_targets.push(base);
                                 }
                             }
                             q.push_back((bid, d + 1));
@@ -1514,16 +1530,19 @@ fn csharp_extension_of<'a>(
         }
         if let Some(sups) = supertypes_by_class.get(clean_type) {
             for sup in sups {
-                if !ext_targets.contains(sup) {
-                    ext_targets.push(*sup);
+                if !ext_targets.iter().any(|(known, _)| known == sup) {
+                    ext_targets.push((*sup, None));
                 }
             }
         }
-        for target_ty in ext_targets {
+        for (target_ty, known_args) in ext_targets {
             if let Some(hits) =
                 csharp_ext_methods.get(&(target_ty, callee_name.as_str()))
             {
-                for &(ext_fid, ext_owner) in hits {
+                for &(ext_fid, ext_owner, type_args) in hits {
+                    if known_args.is_some_and(|known| known != type_args) {
+                        continue;
+                    }
                     if let Some(list) =
                         syms_by_file_name.get(&(ext_fid, callee_name.as_str()))
                     {
@@ -1542,6 +1561,7 @@ fn csharp_extension_of<'a>(
                             {
                                 found.resolved.push((*dst, 0.90, "csharp_ext_method"));
                                 found.has_known_external_type = false;
+                                found.member_missing = false;
                             }
                         }
                     }

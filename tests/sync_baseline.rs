@@ -508,3 +508,31 @@ fn sync_follows_a_base_that_changes_above_the_class() {
     write(root, "Video.cs", "namespace P;\npublic class Video : Item {}\n");
     assert_eq!(members(synced_calls(root, &["Video.cs"])), both);
 }
+
+/// C#: a method returns another type, or a name stands for another one. The files that use the
+/// value do not name that type.
+#[test]
+fn sync_follows_the_type_a_csharp_call_returns() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let make = |ty: &str| format!("namespace P;\npublic class Make {{\n  public static Task<{ty}> Load() => null;\n  public {ty} Last {{ get; }}\n}}\n");
+    let ext = |ty: &str| format!("using Kind = P.{ty};\nnamespace P;\npublic static class Ext {{\n  public static Kind Pick(this Make m) => null;\n}}\n");
+    write(root, "One.cs", "namespace P;\npublic class One {\n  public void Run() {}\n}\n");
+    write(root, "Two.cs", "namespace P;\npublic class Two {\n  public void Run() {}\n}\n");
+    write(root, "Make.cs", &make("One"));
+    write(root, "Ext.cs", &ext("One"));
+    write(root, "A.cs", "namespace P;\npublic class A {\n  async Task Go() {\n    var x = await Make.Load();\n    x.Run();\n  }\n}\n");
+    write(root, "B.cs", "namespace P;\npublic class B {\n  void Go(Make m) { m.Last.Run(); }\n}\n");
+    write(root, "C.cs", "namespace P;\npublic class C {\n  void Go(Make m) { m.Pick().Run(); }\n}\n");
+    index_repo(root, 0, true).unwrap();
+    let runs = |calls: Vec<(String, String, String)>| {
+        let mut runs: Vec<_> = calls.into_iter().filter(|(_, _, to)| to.ends_with("::Run")).map(|(from, _, to)| format!("{from} {to}")).collect();
+        runs.sort();
+        runs
+    };
+    assert_eq!(runs(edges(root, "calls")), ["A.cs One::Run", "B.cs One::Run", "C.cs One::Run"]);
+    write(root, "Make.cs", &make("Two"));
+    assert_eq!(runs(synced_calls(root, &["Make.cs"])), ["A.cs Two::Run", "B.cs Two::Run", "C.cs One::Run"]);
+    write(root, "Ext.cs", &ext("Two"));
+    assert_eq!(runs(synced_calls(root, &["Ext.cs"])), ["A.cs Two::Run", "B.cs Two::Run", "C.cs Two::Run"]);
+}

@@ -113,6 +113,8 @@ pub(crate) struct DecodedResolverFile {
     pub swift_sigs: Vec<(i64, crate::swift_args::SwiftSig)>,
     /// Java methods whose stored signature is cut: `(symbol id, whole header)`.
     pub java_headers: Vec<(i64, String)>,
+    /// What each C# method gives (`interface::csharp_return_type`): `(symbol id, type)`.
+    pub csharp_returns: Vec<(i64, String)>,
 }
 
 /// Encode S2 resolver blob AND derive the 64-byte S0 `Fingerprints` directly from its
@@ -148,7 +150,10 @@ pub(crate) fn encode_with_fingerprints(
         let rty = if rty.is_none() && pf.language == Language::Php && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
             interface::php_return_type(header, &s.doc)
         } else if rty.is_none() && pf.language == Language::CSharp && s.kind == SymbolKind::Method {
-            interface::csharp_return_type(header, &s.name)
+            interface::csharp_return_type(header, &s.name).map(|ty| {
+                let alias = pf.field_types.iter().find(|(alias, field, _)| field == "=" && *alias == ty);
+                alias.map_or(ty, |(_, _, of)| of.clone())
+            })
         } else if rty.is_none() && pf.language == Language::Java && s.kind == SymbolKind::Method {
             interface::java_return_type(header, &s.name)
         } else if rty.is_none() && pf.language == Language::Kotlin && s.kind == SymbolKind::Variable && !s.qualified_name.contains("::") {
@@ -503,7 +508,10 @@ pub(crate) fn members_of_type(blob: &[u8], wanted: impl Fn(&str) -> bool) -> Res
         return Ok(Vec::new());
     }
     let file = decode(0, 0, blob, ImportRows::None)?;
-    let returns = file.fn_returns.iter().filter(|f| wanted(f.return_type())).map(|f| f.name().to_owned());
+    // C#: `Task<Foo>` is not among the others.
+    let symbols = &file.symbols;
+    let long = file.csharp_returns.iter().filter(|(_, ty)| wanted(ty)).filter_map(|(id, _)| Some(symbols.get(*id as usize)?.name().to_owned()));
+    let returns = file.fn_returns.iter().filter(|f| wanted(f.return_type())).map(|f| f.name().to_owned()).chain(long);
     let fields = file.field_types.into_iter().filter(|f| f.2 != "=" && wanted(&f.3)).map(|f| f.2);
     Ok(returns.chain(fields).collect())
 }
@@ -529,10 +537,12 @@ pub(crate) fn decode(
         sections(unpacked.as_ref()).with_context(|| format!("file_id {file_id}"))?;
     let mut lpos = 0usize;
 
+    let is_csharp = iface.first() == Some(&Language::CSharp.as_code());
     let n_syms = read_varint(iface, &mut ipos)?;
     let mut symbols = Vec::with_capacity(n_syms);
     let mut swift_sigs = Vec::new();
     let mut java_headers = Vec::new();
+    let mut csharp_returns = Vec::new();
     let mut headings = Vec::new();
     let mut fn_returns = Vec::new();
     for idx in 0..n_syms {
@@ -571,7 +581,12 @@ pub(crate) fn decode(
         }
         if ret_plus1 != 0 {
             let rty = str_at(&strings, ret_plus1 - 1)?;
-            fn_returns.push(super::FnReturn::new(file_id, name, qname, rty));
+            if !is_csharp || interface::is_plain_type(rty) {
+                fn_returns.push(super::FnReturn::new(file_id, name, qname, rty));
+            }
+            if is_csharp {
+                csharp_returns.push((sym_id, rty.to_string()));
+            }
         }
         symbols.push(ResolverSymbol {
             file_private: bools & FILE_PRIVATE != 0,
@@ -653,6 +668,7 @@ pub(crate) fn decode(
         symbols,
         swift_sigs,
         java_headers,
+        csharp_returns,
         headings,
         fn_returns,
         default_export,

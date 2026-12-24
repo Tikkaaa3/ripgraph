@@ -36,11 +36,15 @@ pub(super) struct Found<'a> {
     /// The receiver has the type of a property or method of that name, which may be that of
     /// another class.
     pub(super) type_by_name: bool,
+    /// C#: the whole type of the receiver, `Policy<int>`, and how many type arguments it has, when
+    /// that is known.
+    pub(super) csharp_type: Option<String>,
+    pub(super) type_args: Option<u8>,
     /// The class of the receiver is in the repo, and no rule found the member in it.
     pub(super) member_missing: bool,
     /// The class of a `super.save()`.
     pub(super) super_of: Option<i64>,
-    /// More overrides than are linked.
+    /// More overrides, or C# extension methods that fit, than are linked.
     pub(super) overrides_left_out: bool,
 }
 
@@ -147,7 +151,9 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
     let &Call { file, ref callee_name, receiver, kt_infix, kt_lambdas, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo { known_class_names, resolved_bases_by_sym_id, library_below, .. } = repo;
-    if found.local_object {
+    if found.overrides_left_out {
+        CallResult::Capped
+    } else if found.local_object {
         CallResult::LocalValue
     } else if found.external_type_is_guess || found.external_type_unproven {
         CallResult::OutsideGuess

@@ -13,6 +13,7 @@ pub fn is_name_only_detail(detail: &str) -> bool {
     matches!(
         detail,
         "unique_global" | "low_conf_global" | "py_property_unique_global" | "overload_ambiguous" | "one_of_constructors"
+            | "csharp_ext_other_type"
     )
 }
 

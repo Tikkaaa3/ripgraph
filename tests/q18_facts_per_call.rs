@@ -1175,3 +1175,108 @@ fn a_part_of_a_partial_class_has_the_callers_of_the_class() {
     assert_eq!(used("p/Policy.T.cs"), Vec::<usize>::new());
     assert_eq!(used("q/Policy.cs"), Vec::<usize>::new());
 }
+
+/// C#: a value has the type that its call returns, with its types: `Policy.HandleResult(1)` is a
+/// `Builder<int>`, and what makes a `Policy<int>` is another method than what makes a `Policy`.
+#[test]
+fn a_csharp_value_has_the_type_its_call_returns() {
+    let lib = ("p/Lib.cs", "namespace P;
+public class Policy {
+  public static Builder Handle<T>() => null;
+  public static Builder<T> HandleResult<T>(T x) => null;
+  public static Task<Policy> Load() => null;
+  public static T Resolve<T>() => default;
+  public void Run() {}
+}
+public class Builder { public Builder Or<T>() => this; }
+public class Item {
+  public Item Next;
+  public List<Item> Kids { get; }
+  public Dictionary<string, Item> ByName { get; }
+  public void Run() {}
+}
+public static class Syntax { public static Policy Retry(this Builder b) => null; }
+");
+    let lib_t = ("p/LibT.cs", "namespace P;
+public class Policy<R> { public R Run() => default; }
+public class Builder<R> { public Builder<R> Or<T>() => this; }
+public static class SyntaxT {
+  public static Policy<R> Retry<R>(this Builder<R> b) => null;
+  public static B Named<B>(this B b, int n) where B : class => b;
+}
+");
+    let run = |body: &str| {
+        let text = format!("using Short = P.Policy<int>;\nnamespace P;\npublic class Use {{\n  Item[] _all; Dictionary<string, Item> _map;\n  async Task Go<TItem>(List<Item> list, object o, Builder b, Builder<int> bt, TItem s) where TItem : Item {{\n    {body}\n  }}\n}}\n");
+        let mut found = links(&[lib, lib_t, ("p/Use.cs", text.as_str())], "p/Use.cs", "Run");
+        assert_eq!(found.len(), 1, "{body}");
+        found.remove(0)
+    };
+    for (to, bodies) in [
+        ("p/Lib.cs:Policy::Run", &[
+            "Policy.Handle<E>().Retry().Run();",
+            "Policy.Handle<E>().Or<F>().Retry().Run();",
+            "Policy.Handle<E>().Named(1).Retry().Run();",
+            "var h = Policy.Handle<E>(); var p = h.Retry(); p.Run();",
+            "b.Retry().Run();",
+            "var p = await Policy.Load(); p.Run();",
+            "(await Policy.Load().ConfigureAwait(false)).Run();",
+        ][..]),
+        ("p/LibT.cs:Policy::Run", &[
+            "Policy.HandleResult(1).Retry().Run();",
+            "Policy.HandleResult<int>(1).Or<F>().Retry().Run();",
+            "var h = Policy.HandleResult(1).Named(1); var p = h.Retry(); p.Run();",
+            "bt.Retry().Run();",
+            "Short p = null; p.Run();",
+        ][..]),
+        ("p/Lib.cs:Item::Run", &[
+            "foreach (var x in list) { x.Run(); }",
+            "foreach (var x in _all) x.Next.Run();",
+            "foreach (var pair in _map) pair.Value.Run();",
+            "list[0].Kids[1].Run();",
+            "var i = _map[\"a\"].ByName[\"b\"]; i.Run();",
+            "if (o is Item i) i.Run();",
+            "_map.TryGetValue(\"a\", out var i); i.Run();",
+            "(o as Item).Run();",
+            "((Item)o).Next!.Run();",
+            "s.Run();",
+        ][..]),
+    ] {
+        for body in bodies {
+            assert_eq!(run(body), (vec![to.to_string()], CallResult::Linked), "{body}");
+        }
+    }
+    // Nothing shows the type of these.
+    for body in ["var x = Far.Away(); x.Run();", "foreach (var x in Far.Away()) x.Run();", "o.Far().Run();"] {
+        assert_ne!(run(body).1, CallResult::Linked, "{body}");
+    }
+}
+
+/// C#: a variable of an overload has the type of that overload, and an `untyped` one is no field of
+/// that name in another class.
+#[test]
+fn a_csharp_variable_has_the_type_of_its_own_method() {
+    let lib = ("p/Lib.cs", "namespace P;\npublic class One { public void Run() {} }\npublic class Two { public void Run() {} }\npublic class Has { public One item; }\n");
+    let from = ("p/Use.cs", "namespace P;\npublic class Use {\n  void Go(One item) { item.Run(); }\n  void Go(Two item) { item.Run(); }\n  void Go(int a) { var item = Far.Away(); item.Run(); }\n  void Go(object a) {\n    { var item = new One(); item.Run(); }\n    { var item = new Two(); item.Run(); }\n  }\n}\n");
+    let found = links(&[lib, from], from.0, "Run");
+    let one = || (vec!["p/Lib.cs:One::Run".to_string()], CallResult::Linked);
+    let two = || (vec!["p/Lib.cs:Two::Run".to_string()], CallResult::Linked);
+    assert_eq!(found.len(), 5);
+    assert_eq!([&found[0], &found[1], &found[3], &found[4]], [&one(), &two(), &one(), &two()]);
+    assert_ne!(found[2].1, CallResult::Linked);
+}
+
+/// C#: an extension belongs to the values of its type. A call of that name on a value of another
+/// type is one of a library or a guess.
+#[test]
+fn a_csharp_extension_is_for_the_values_of_its_type() {
+    let ext = ("p/Ext.cs", "namespace P;\npublic class Item {}\npublic class Other {}\npublic static class Ext {\n  public static void Fill(this Item item) {}\n  public static bool Has(this IEnumerable<string> all, string one) => true;\n}\n");
+    let calls = |body: &str, callee: &str| {
+        let text = format!("namespace P;\npublic class Use {{\n  void Go(Item item, Other other, HashSet<int> set) {{\n    {body}\n  }}\n}}\n");
+        links(&[ext, ("p/Use.cs", text.as_str())], "p/Use.cs", callee)
+    };
+    assert_eq!(calls("item.Fill();", "Fill"), [(vec!["p/Ext.cs:Ext::Fill".to_string()], CallResult::Linked)]);
+    assert!(calls("other.Fill();", "Fill")[0].0.is_empty());
+    // A set can be an `IEnumerable`: only the names say so.
+    let has = calls("set.Has(\"a\");", "Has");
+    assert_eq!(has, [(vec!["p/Ext.cs:Ext::Has".to_string()], CallResult::Guessed)]);
+}

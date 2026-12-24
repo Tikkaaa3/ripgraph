@@ -232,7 +232,7 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     if picks_by_arg_count(src_file.language) {
         if let Some(argc) = arg_count {
             found.resolved.retain(|(dst, _, reason)| {
-                if matches!(*reason, "csharp_ext_method" | "csharp_ext_untyped") {
+                if reason.starts_with("csharp_ext_") {
                     cx.extension_takes(dst)
                 } else {
                     dst.matches_arity(argc) && cx.takes_types(dst)
@@ -242,9 +242,10 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // `WaitAndRetryAsync`: 17 fit two arguments) and differ in parameter types the
             // resolver does not know: any pick is a guess, and impact lists the site as
             // unresolved instead.
-            let is_ext = |r: &str| matches!(r, "csharp_ext_method" | "csharp_ext_untyped");
+            let is_ext = |r: &str| r.starts_with("csharp_ext_");
             if src_file.language == Language::CSharp && found.resolved.iter().filter(|(_, _, r)| is_ext(r)).count() > 3 {
                 found.resolved.retain(|(_, _, r)| !is_ext(r));
+                found.overrides_left_out = true;
             }
         }
     }

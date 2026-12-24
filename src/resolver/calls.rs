@@ -5,6 +5,9 @@ use super::*;
 mod bare;
 mod construct;
 mod cpp;
+mod csharp;
+pub(super) use csharp::csharp_either;
+use csharp::{csharp_known_args, csharp_sure};
 mod guesses;
 mod kotlin;
 mod members;
@@ -106,8 +109,12 @@ pub(super) struct Repo<'a> {
     // C#, PHP
     pub(super) declared: &'a DeclaredPackages,
     pub(super) php_functions: &'a PhpFunctions,
-    pub(super) csharp_ext_methods: &'a HashMap<(&'a str, &'a str), Vec<(i64, &'a str)>>,
-    pub(super) csharp_ext_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str, &'a str)>>,
+    /// The files and classes of extension methods, with how many type arguments the type has that
+    /// they extend.
+    pub(super) csharp_ext_methods: &'a HashMap<(&'a str, &'a str), Vec<(i64, &'a str, u8)>>,
+    pub(super) csharp_ext_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str, &'a str, u8)>>,
+    /// What a method gives, with its type arguments.
+    pub(super) csharp_returns: &'a HashMap<i64, String>,
     pub(super) php_classes: &'a HashMap<String, Option<i64>>,
     // Ruby
     pub(super) ruby_alias_names: &'a HashSet<&'a str>,
@@ -654,6 +661,8 @@ pub(super) struct Call<'c, 'a> {
     made_receiver: Option<usize>,
     /// Swift: the path to the receiver when there is a call in it.
     swift_value: Option<&'c str>,
+    /// C#: a receiver without a name, `(await a.Load()).Run()`.
+    csharp_value: Option<&'c str>,
     /// JS and TS `a.b.m()`: the receiver `b` is a property of another object than `this`.
     recv_of_another: bool,
     /// C++ `outputs[i].Amount()`: how many `[i]` there are.
@@ -691,6 +700,8 @@ impl<'c, 'a> Call<'c, 'a> {
         // Swift `self.provider.container().run()`: the last name for the rules by name.
         let swift_value = receiver_s.filter(|r| src_file.language == Language::Swift && r.contains("()"));
         let receiver_s = swift_value.and_then(|path| path.rsplit('.').next()).map(|last| last.trim_end_lit("()")).or(receiver_s);
+        let csharp_value = receiver_s.filter(|_| src_file.language == Language::CSharp).and_then(|r| r.strip_prefix(crate::parser::CSHARP_VALUE));
+        let receiver_s = if csharp_value.is_some() { Some(crate::parser::LOST_RECEIVER) } else { receiver_s };
         // Kotlin `a shr b`: an infix call whose receiver type the parser does not know.
         // Only the Kotlin extension tier below resolves it.
         let kt_infix =
@@ -833,7 +844,11 @@ impl<'c, 'a> Call<'c, 'a> {
         // The parser records `a.b().c()` as `c` and then `b`.
         let made_receiver = file.calls.as_ref().filter(|_| recv_is_call).and_then(|calls| {
             let (caller, _, callee, made_on, ..) = calls.get(number + 1)?;
-            (caller == caller_qname_s && raw.1?.strip_suffix("()") == Some(callee) && made_on <= line_val).then_some(number + 1)
+            let mut made_by = raw.1?.strip_suffix("()")?;
+            if src_file.language == Language::CSharp {
+                made_by = made_by.rsplit('.').next().unwrap_or(made_by);
+            }
+            (caller == caller_qname_s && made_by == callee && made_on <= line_val).then_some(number + 1)
         });
         // The parser records `a.b.m()` as `m` on `b` and then the property `b` of `a`.
         let recv_of_another = src_file.language.is_js()
@@ -861,6 +876,7 @@ impl<'c, 'a> Call<'c, 'a> {
             recv_is_call,
             made_receiver,
             swift_value,
+            csharp_value,
             recv_elements,
             recv_is_scope,
             recv_new_obj,
@@ -908,6 +924,9 @@ impl<'c, 'a> Call<'c, 'a> {
             Some(recv) => on_receiver(self, recv, &mut found, barrel_cache),
             None => without_receiver(self, &mut found, barrel_cache),
         };
+        if src_file.language == Language::CSharp {
+            return self.csharp_result(&found);
+        }
         if src_file.language == Language::Cpp {
             if found.resolved.is_empty() {
                 return self.cpp_library_result();
@@ -1041,7 +1060,7 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     fn type_on(&self, line: usize, types: &'c str) -> Option<&'c str> {
-        if self.file.src_file.language != Language::Cpp {
+        if !matches!(self.file.src_file.language, Language::Cpp | Language::CSharp) {
             return Some(types);
         }
         crate::parser::type_on_line(types, line)
@@ -1181,7 +1200,8 @@ pub(super) fn resolve_file<'a>(
         header_globals: Default::default(),
         cpp_names: Default::default(),
         conditional_defs: Default::default(),
-        calls: (matches!(src_file.language, Language::Rust | Language::Cpp) || src_file.language.is_js()).then(|| calls.by_number()),
+        calls: (matches!(src_file.language, Language::Rust | Language::Cpp | Language::CSharp) || src_file.language.is_js())
+            .then(|| calls.by_number()),
         calls_by_line: Default::default(),
         call_types: Default::default(),
         waiting: Default::default(),
@@ -1270,6 +1290,6 @@ pub(super) fn resolve_file<'a>(
 
 /// The two numbers of `parser::CSHARP_TYPE_ARGS`.
 fn named_types(labels: &str) -> (u8, u8) {
-    let numbers = labels.strip_prefix(crate::parser::CSHARP_TYPE_ARGS).and_then(|n| n.split_once(','));
+    let numbers = labels.strip_prefix(crate::parser::CSHARP_TYPE_ARGS).and_then(|n| n.split(':').next()?.split_once(','));
     numbers.map_or((0, 0), |(method, class)| (method.parse().unwrap_or(0), class.parse().unwrap_or(0)))
 }

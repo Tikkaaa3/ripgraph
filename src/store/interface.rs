@@ -192,9 +192,6 @@ fn after_csharp_tuple(sig: &str) -> &str {
     rest
 }
 
-/// The declared return type of a C# method (`private PluginsController CreateController()` ->
-/// `PluginsController`): the word before its name. Generic and built-in value types
-/// (`Task<T>`, `void`, `int`) type no receiver a repo method could be called on.
 /// The declared type of a Kotlin top-level property (`val ByteArrayPool: ObjectPool<ByteArray> = ..`).
 pub(super) fn kotlin_val_type(sig: &str, name: &str) -> Option<String> {
     let at = [format!("val {name}:"), format!("var {name}:")]
@@ -207,17 +204,50 @@ pub(super) fn kotlin_val_type(sig: &str, name: &str) -> Option<String> {
         .then(|| ty.to_string())
 }
 
+/// The type that a C# method gives, with its type arguments: `Task<PluginInfo>` for
+/// `public async Task<PluginInfo> Load()`. A type parameter of the method is `@` and its number, `Task<@0>`
+/// for `Task<T> Get<T>()`, and `@this` when the method extends it: `static T Add<T>(this T builder)`.
+/// None for built-in types.
 pub(super) fn csharp_return_type(sig: &str, name: &str) -> Option<String> {
     let sig = sig.strip_prefix("@nested ").unwrap_or(sig);
     let pos = sig.match_indices(name).map(|(i, _)| i).find(|&i| {
         sig[..i].ends_with(' ') && sig[i + name.len()..].starts_with(['(', '<'])
     })?;
-    let ret = sig[..pos].split_whitespace().last()?.trim_end_matches('?');
-    let ret = ret.rsplit('.').next().unwrap_or(ret);
-    let ok = !ret.is_empty()
-        && ret.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        && ret.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    ok.then(|| ret.to_string())
+    let head = sig[..pos].trim_end();
+    let mut depth = 0;
+    let start = head.char_indices().rev().find(|(_, c)| {
+        match c {
+            '>' | ')' | ']' => depth += 1,
+            '<' | '(' | '[' => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && *c == ' '
+    });
+    let ty = crate::parser::csharp_type_name(&head[start.map_or(0, |(at, _)| at + 1)..]);
+    if !ty.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let after = &sig[pos + name.len()..];
+    let Some((params, after)) = after.strip_prefix('<').and_then(|after| after.split_once('>')) else { return Some(ty) };
+    let params: Vec<&str> = params.split(',').map(str::trim).collect();
+    let mut first = after.trim_start_matches(['(', ' ', '\r', '\n', '\t']).split_whitespace();
+    if params.contains(&ty.as_str()) && first.next() == Some("this") && first.next() == Some(ty.as_str()) {
+        return Some("@this".to_string());
+    }
+    let mut out = String::with_capacity(ty.len());
+    for part in ty.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        let word = part.trim_end_matches(|c: char| !(c.is_alphanumeric() || c == '_'));
+        match params.iter().position(|param| *param == word) {
+            Some(at) => out.push_str(&format!("@{at}{}", &part[word.len()..])),
+            None => out.push_str(part),
+        }
+    }
+    Some(out)
+}
+
+/// A type without type arguments that is no type parameter.
+pub(super) fn is_plain_type(ty: &str) -> bool {
+    !ty.contains(['<', '@'])
 }
 
 /// The type that a Swift function gives, with the one that it stands in (`HTTPClient::Response`).

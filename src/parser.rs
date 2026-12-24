@@ -931,7 +931,7 @@ fn parse_file_from_bytes_inner(
         loaded_imports: Vec::new(),
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
-        cpp_binding_lines: FastMap::default(),
+        binding_lines: FastMap::default(),
         cpp_plain_globals: Default::default(),
         in_interface_depth: 0,
         symbols: Vec::new(),
@@ -1910,8 +1910,8 @@ struct ExtractCtx<'a, 't> {
     java_locals: Vec<(&'a str, Option<String>, usize)>,
     /// C++: the parameters of the templates around, each with the byte its template ends at.
     cpp_template_params: Vec<(&'a str, usize)>,
-    /// C++: the first and the last line on which a binding holds, by its number.
-    cpp_binding_lines: FastMap<usize, (usize, usize)>,
+    /// C++, C#: the first and the last line on which a binding holds, by its number.
+    binding_lines: FastMap<usize, (usize, usize)>,
     /// C++: the variables and functions of the file that have the type `int`.
     cpp_plain_globals: FastSet<String>,
     in_interface_depth: usize,
@@ -2082,20 +2082,34 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
     }
 
-    /// C++: `bind_local` for a variable that `decl` declares. With a second type for the name
+    /// C++, C#: `bind_local` for a variable that `decl` declares. With a second type for the name
     /// (another loop, an overload, the next `TEST(..)` of the file) each one holds on the lines of
     /// its block, and they stand behind each other. See `type_on_line`.
-    fn bind_cpp_local(&mut self, var: &str, ty: &str, decl: Node<'t>) {
+    fn bind_on_lines(&mut self, var: &str, ty: &str, decl: Node<'t>) {
         let mut scope = self.current_caller();
         let mut in_block = false;
         let mut block = decl;
         while let Some(outer) = self.parent_of(block) {
             block = outer;
-            if matches!(
-                self.kind_of(block),
-                "compound_statement" | "function_definition" | "lambda_expression" | "for_range_loop" | "for_statement"
-                    | "if_statement" | "while_statement" | "switch_statement" | "catch_clause"
-            ) {
+            let kind = self.kind_of(block);
+            // C#: a variable in the condition of an `if` holds after it too.
+            let is_block = if self.language == Language::CSharp {
+                matches!(
+                    kind,
+                    "block" | "method_declaration" | "constructor_declaration" | "local_function_statement"
+                        | "lambda_expression" | "anonymous_method_expression" | "foreach_statement" | "for_statement"
+                        | "using_statement" | "catch_clause" | "switch_section" | "switch_expression_arm"
+                        | "operator_declaration" | "conversion_operator_declaration" | "indexer_declaration"
+                        | "accessor_declaration" | "property_declaration"
+                )
+            } else {
+                matches!(
+                    kind,
+                    "compound_statement" | "function_definition" | "lambda_expression" | "for_range_loop" | "for_statement"
+                        | "if_statement" | "while_statement" | "switch_statement" | "catch_clause"
+                )
+            };
+            if is_block {
                 in_block = true;
                 break;
             }
@@ -2112,7 +2126,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         let Some(at) = bound else {
             // A variable of type `int` counts only where it hides another one.
             if !ty.is_empty() && is_ident(var) {
-                self.cpp_binding_lines.insert(self.local_bindings.len(), lines);
+                self.binding_lines.insert(self.local_bindings.len(), lines);
                 // The next `TEST(..)` of the file has the same name.
                 let is_shared = scope == CPP_LOOSE_BLOCK || is_c_macro_name(scope.rsplit_cc().next().unwrap_or(""));
                 let ty = if is_shared { format!("{NEXT_BINDING}{}-{}:{ty}", lines.0, lines.1) } else { ty.to_string() };
@@ -2123,13 +2137,71 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         let known = &mut self.local_bindings[at].2;
         let ty = if ty.is_empty() { "@local" } else { ty };
         if !known.starts_with(NEXT_BINDING) {
-            let Some(&(from, to)) = self.cpp_binding_lines.get(&at) else { return };
+            let Some(&(from, to)) = self.binding_lines.get(&at) else { return };
             if known == ty && from <= lines.0 && lines.1 <= to {
                 return;
             }
             *known = format!("{NEXT_BINDING}{from}-{to}:{known}");
         }
         known.push_str(&format!("{NEXT_BINDING}{}-{}:{ty}", lines.0, lines.1));
+    }
+
+    /// `csharp_type_name`, for the type that a `using Group = Emby.SyncPlay.Group;` of the file stands for.
+    fn csharp_type(&self, raw: &str) -> String {
+        let ty = csharp_type_name(raw);
+        if self.cs_type_aliases.is_empty() || ty.is_empty() {
+            return ty;
+        }
+        // In `List<Group>` too.
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut out = String::with_capacity(ty.len());
+        for part in ty.split_inclusive(|c: char| !is_word(c)) {
+            let word = part.trim_end_matches(|c: char| !is_word(c));
+            let of = self.cs_type_aliases.get(word).map(|of| csharp_type_name(of)).filter(|of| !of.is_empty());
+            out.push_str(of.as_deref().unwrap_or(word));
+            out.push_str(&part[word.len()..]);
+        }
+        out
+    }
+
+    /// `ResiliencePipelineBuilderBase` for the `TBuilder` of a method or class with
+    /// `where TBuilder : ResiliencePipelineBuilderBase` around `node`.
+    fn csharp_type_at(&self, raw: &str, node: Node<'t>) -> String {
+        let ty = self.csharp_type(raw);
+        if !is_csharp_type_param(&ty) {
+            return ty;
+        }
+        let mut at = node;
+        while let Some(outer) = self.parent_of(at) {
+            at = outer;
+            if !matches!(
+                self.kind_of(at),
+                "method_declaration" | "local_function_statement" | "class_declaration" | "struct_declaration"
+                    | "record_declaration" | "interface_declaration"
+            ) {
+                continue;
+            }
+            let mut cur = at.walk();
+            for clause in at.named_children(&mut cur).filter(|c| self.kind_of(*c) == "type_parameter_constraints_clause") {
+                let text = self.text(clause).trim();
+                let Some((name, bound)) = text.trim_start_lit("where").split_once(':') else { continue };
+                if name.trim() == ty {
+                    // `class`, `new()` and `IDisposable` say nothing of its other members.
+                    let bound = csharp_type_name(bound.split(", ").next().unwrap_or(bound));
+                    return if bound.starts_with(|c: char| c.is_ascii_uppercase()) { bound } else { ty };
+                }
+            }
+        }
+        ty
+    }
+
+    /// The type of a C# variable that `decl` declares, or what it depends on (`csharp_value`).
+    fn bind_csharp_local(&mut self, var: &str, ty: &str, decl: Node<'t>) {
+        if !self.active_fn_stack.is_empty() {
+            self.bind_on_lines(var, ty, decl);
+        } else if !ty.starts_with('@') {
+            self.bind_local(var, ty.to_string());
+        }
     }
 
     /// A variable or function outside every function. `@local` when the file gives the name to two of
@@ -2886,8 +2958,12 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             // `using Scenario = Polly.Specs.Helpers.PolicyExtensionsAsync.ExceptionAndOrCancellationScenario;`
             if let Some((alias, target)) = module.split_once('=') {
                 let (alias, target) = (alias.trim(), target.trim());
-                if is_ident(alias) && !target.contains('<') {
+                if is_ident(alias) {
                     ctx.cs_type_aliases.insert(alias.to_string(), target.to_string());
+                    let of = csharp_type_name(target);
+                    if !of.is_empty() && of != alias {
+                        ctx.field_types.push((alias.to_string(), "=".to_string(), of));
+                    }
                 }
             }
             if !module.is_empty() {
@@ -7808,7 +7884,7 @@ fn csharp_chain_receiver<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: u
 }
 
 /// How many types the brackets at the end of a text name: 2 for `Map<int, List<string>>`.
-fn type_arg_count(text: &str) -> u8 {
+pub(crate) fn type_arg_count(text: &str) -> u8 {
     let text = text.trim_end().trim_end_matches('?');
     if !text.ends_with('>') {
         return 0;
@@ -7827,7 +7903,8 @@ fn type_arg_count(text: &str) -> u8 {
 }
 
 /// `ParsedCall::labels` of a C# call that names types: how many for the method, and how many for the
-/// class that it is called on or makes. `Policy<int>.Handle<E>()` is `@targs:1,1`.
+/// class that it is called on or makes. `Policy<int>.Handle<E>()` is `@targs:1,1`. Then the one type that
+/// is named in the call before it: `services.GetService<Foo>().Run()` is `@targs:0,0:Foo`.
 fn csharp_type_args(method: &str, class: &str) -> Option<Box<str>> {
     let (method, class) = (type_arg_count(method), type_arg_count(class));
     (method > 0 || class > 0).then(|| format!("{CSHARP_TYPE_ARGS}{method},{class}").into())
@@ -7856,6 +7933,12 @@ fn csharp_chain_into<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize
         "identifier" => {
             out.push_str(ctx.text(n).trim());
             true
+        }
+        // `new Builder().Add(..).Build()`
+        "object_creation_expression" if depth > 0 => {
+            let ty = n.child_by_field_id(ctx.ids.f_type).map_or(String::new(), |ty| clean_java_csharp_type_name(ctx.text(ty)));
+            out.push_str(&ty);
+            !ty.is_empty()
         }
         "generic_name" => {
             let t = strip_cpp_template_args(ctx.text(n).trim());
@@ -8230,19 +8313,121 @@ fn extract_csharp_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
     out
 }
 
-fn infer_java_csharp_rhs_type(node: Node, ctx: &ExtractCtx) -> Option<String> {
-    let mut cur = node;
-    if ctx.kind_of(cur) == "equals_value_clause" {
-        cur = cur.named_child(0)?;
+/// `T`, `TResult`: named like a type parameter.
+pub(crate) fn is_csharp_type_param(ty: &str) -> bool {
+    let rest = ty.strip_prefix('T');
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_uppercase())) && !ty.contains('<')
+}
+
+/// The name of a C# type with its type arguments: `Policy<TResult>`. `Foo[]` is `Array<Foo>`.
+pub(crate) fn csharp_type_name(raw: &str) -> String {
+    let text = raw.trim().trim_end_matches('?');
+    if let Some(list) = text.strip_suffix(']').and_then(|text| text.rfind('[').map(|at| &text[..at])) {
+        let element: String = list.split_whitespace().collect();
+        return format!("Array<{element}>");
     }
+    let mut name = clean_java_csharp_type_name(text);
+    if name.is_empty() || !text.ends_with('>') {
+        return name;
+    }
+    let mut depth = 0;
+    let open = text.char_indices().rev().find(|(_, c)| {
+        depth += match c {
+            '>' => 1,
+            '<' => -1,
+            _ => 0,
+        };
+        depth == 0
+    });
+    name.extend(text[open.map_or(text.len(), |(at, _)| at)..].chars().filter(|c| !c.is_whitespace()));
+    name
+}
+
+/// The type of a C# variable that starts as `value`, or what it depends on where the file does not
+/// say: `@made:12:Create<Foo>` is what the call of `Create` on line 12 gives, `@of:12:options.Retry`
+/// the value there, `@await:` what waiting for it gives, `@each:` an element of it, `@at:` what
+/// `[..]` gives and `@get:Name:` its property. `@local` is not known.
+fn csharp_value<'a, 't>(mut value: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> String {
+    let unknown = || "@local".to_string();
+    // `(a.b())`, `a!`
+    while let Some(inner) = value.named_child(0).filter(|_| {
+        matches!(ctx.kind_of(value), "parenthesized_expression" | "postfix_unary_expression" | "with_expression")
+    }) {
+        value = inner;
+    }
+    let on = |mark: &str, inner: Option<Node<'t>>| {
+        let inner = inner.map_or_else(unknown, |inner| csharp_value(inner, ctx));
+        if inner == "@local" { inner } else { format!("{mark}{inner}") }
+    };
+    let row = value.start_position().row + 1;
+    match ctx.kind_of(value) {
+        "object_creation_expression" | "cast_expression" | "default_expression" | "array_creation_expression" => {
+            let ty = value.child_by_field_id(ctx.ids.f_type).map_or(String::new(), |ty| ctx.csharp_type(ctx.text(ty)));
+            if ty.is_empty() { unknown() } else { ty }
+        }
+        "as_expression" => {
+            let ty = value.child_by_field_id(ctx.ids.f_right).map_or(String::new(), |ty| ctx.csharp_type(ctx.text(ty)));
+            if ty.is_empty() { unknown() } else { ty }
+        }
+        "await_expression" => {
+            // `await a.b().ConfigureAwait(false)`
+            let made = value.named_child(0);
+            let waited = made.and_then(|n| n.child_by_field_id(ctx.ids.f_function)).and_then(|n| csharp_member(n, ctx));
+            let waited = waited.filter(|(_, name)| ctx.text(*name) == "ConfigureAwait").map(|(on, _)| on);
+            on("@await:", waited.or(made))
+        }
+        "invocation_expression" => {
+            let Some(function) = value.child_by_field_id(ctx.ids.f_function) else { return unknown() };
+            let is_bare = matches!(ctx.kind_of(function), "identifier" | "generic_name");
+            let name = csharp_member(function, ctx).map(|(_, name)| name).or(is_bare.then_some(function));
+            let Some(name) = name else { return unknown() };
+            let mut text: String = ctx.text(name).split_whitespace().collect();
+            if type_arg_count(&text) == 1 {
+                let (method, arg) = text.split_once('<').unwrap_or((&text, ""));
+                text = format!("{method}<{}>", ctx.csharp_type(arg.trim_end_matches('>')));
+            }
+            let is_name = is_ident(text.split('<').next().unwrap_or(""));
+            if is_name { format!("@made:{}:{text}", name.start_position().row + 1) } else { unknown() }
+        }
+        "element_access_expression" => on("@at:", value.child_by_field_id(ctx.ids.f_expression)),
+        "binary_expression" if value.child(1).is_some_and(|op| ctx.text(op) == "??") => on("", value.child_by_field_id(ctx.ids.f_left)),
+        "conditional_expression" => {
+            let branch = |name: &str| value.child_by_field_name(name).filter(|n| ctx.kind_of(*n) != "null_literal");
+            match (branch("consequence"), branch("alternative")) {
+                (Some(a), Some(b)) => Some(csharp_value(a, ctx)).filter(|a| *a == csharp_value(b, ctx)).unwrap_or_else(unknown),
+                (a, b) => on("", a.or(b)),
+            }
+        }
+        "identifier" => format!("@of:{row}:{}", ctx.text(value).trim()),
+        "this" | "this_expression" => format!("@of:{row}:this"),
+        "member_access_expression" | "conditional_access_expression" => {
+            let path: String = ctx.text(value).chars().filter(|c| !c.is_whitespace() && !matches!(c, '?' | '!')).collect();
+            if path.split('.').all(is_ident) {
+                return format!("@of:{row}:{path}");
+            }
+            let Some((of, name)) = csharp_member(value, ctx) else { return unknown() };
+            on(&format!("@get:{}:", ctx.text(name).trim()), Some(of))
+        }
+        _ => unknown(),
+    }
+}
+
+/// `csharp_value` of the variable in `map.TryGetValue(key, out var foo)`: what `map[key]` gives.
+fn csharp_out_value<'a, 't>(declared: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> String {
+    let call = ctx.parent_of(declared).and_then(|argument| ctx.parent_of(argument)).and_then(|list| ctx.parent_of(list));
+    let function = call.and_then(|call| call.child_by_field_id(ctx.ids.f_function));
+    let of = function.and_then(|function| csharp_member(function, ctx)).filter(|(_, name)| {
+        matches!(ctx.text(*name), "TryGetValue" | "TryRemove" | "TryDequeue" | "TryPeek" | "TryPop" | "TryTake")
+    });
+    let of = of.map(|(of, _)| csharp_value(of, ctx)).filter(|of| of != "@local");
+    of.map_or_else(|| "@local".to_string(), |of| format!("@at:{of}"))
+}
+
+fn infer_java_rhs_type(cur: Node, ctx: &ExtractCtx) -> Option<String> {
     match ctx.kind_of(cur) {
-        "object_creation_expression" => cur
-            .child_by_field_id(ctx.ids.f_type)
-            .map(|tn| {
-                let raw = ctx.text(tn);
-                if ctx.language == Language::Java { java_type_name(raw) } else { clean_java_csharp_type_name(raw) }
-            })
-            .filter(|s| !s.is_empty()),
+        "object_creation_expression" => {
+            cur.child_by_field_id(ctx.ids.f_type).map(|ty| java_type_name(ctx.text(ty))).filter(|s| !s.is_empty())
+        }
         "method_invocation" => {
             let obj = cur.child_by_field_id(ctx.ids.f_object)?;
             let mn = cur
@@ -8265,31 +8450,6 @@ fn infer_java_csharp_rhs_type(node: Node, ctx: &ExtractCtx) -> Option<String> {
             } else {
                 None
             }
-        }
-        "invocation_expression" => {
-            let fn_n = cur.child_by_field_id(ctx.ids.f_function)?;
-            if ctx.kind_of(fn_n) == "member_access_expression" {
-                let obj = fn_n.child_by_field_id(ctx.ids.f_expression)?;
-                let mn = fn_n
-                    .child_by_field_id(ctx.ids.f_name)
-                    .map(|n| ctx.text(n).trim())
-                    .unwrap_or("");
-                let ty = clean_java_csharp_type_name(ctx.text(obj));
-                let is_factory = matches!(
-                    mn,
-                    "Create" | "From" | "Parse" | "Open" | "New" | "Default" | "GetInstance" | "Build"
-                );
-                if is_factory
-                    && ty
-                        .chars()
-                        .next()
-                        .map(|c| c.is_ascii_uppercase())
-                        .unwrap_or(false)
-                {
-                    return Some(ty);
-                }
-            }
-            None
         }
         _ => None,
     }
@@ -10332,7 +10492,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             for ch in node.named_children(&mut cur) {
                 if ctx.kind_of(ch) == "variable_declaration" {
                     if let Some(ty_node) = ch.child_by_field_id(ctx.ids.f_type) {
-                        let fty = clean_java_csharp_type_name(ctx.text(ty_node));
+                        let fty = ctx.csharp_type(ctx.text(ty_node));
                         if !fty.is_empty() {
                             let mut vcur = ch.walk();
                             for vch in ch.named_children(&mut vcur) {
@@ -10359,7 +10519,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 node.child_by_field_id(ctx.ids.f_type),
                 node.child_by_field_id(ctx.ids.f_name),
             ) {
-                let fty = clean_java_csharp_type_name(ctx.text(ty_node));
+                let fty = ctx.csharp_type(ctx.text(ty_node));
                 let fname = ctx.text(nn).trim();
                 if !fty.is_empty() && is_ident(fname) {
                     ctx.field_types.push((owner, fname.to_string(), fty));
@@ -10379,7 +10539,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                                     pch.child_by_field_id(ctx.ids.f_type),
                                     pch.child_by_field_id(ctx.ids.f_name),
                                 ) {
-                                    let fty = clean_java_csharp_type_name(ctx.text(tn));
+                                    let fty = ctx.csharp_type(ctx.text(tn));
                                     let fname = ctx.text(nn).trim();
                                     if !fty.is_empty() && is_ident(fname) {
                                         ctx.field_types.push((
@@ -10415,7 +10575,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                                     .any(|mc| ctx.kind_of(mc) == "modifier" && ctx.text(mc).trim() == "this");
                                 if has_this {
                                     if let Some(tn) = first_param.child_by_field_id(ctx.ids.f_type) {
-                                        let mut target_ty = clean_java_csharp_type_name(ctx.text(tn));
+                                        let mut target_ty = ctx.csharp_type(ctx.text(tn));
                                         // Built-in types too (`this string str`).
                                         let raw_ty = ctx.text(tn).trim().trim_end_matches('?');
                                         if target_ty.is_empty() && is_ident(raw_ty) && raw_ty != "var" {
@@ -11109,6 +11269,9 @@ const NEXT_BINDING: char = '\x1f';
 /// The owner of the bases of a C# class with type parameters (`record_csharp_base_types`).
 pub(crate) const CSHARP_BASE: &str = "@base:";
 
+/// In front of a C# receiver that is a value without a name (`csharp_value`).
+pub(crate) const CSHARP_VALUE: &str = "@value:";
+
 /// `ParsedCall::labels` of a C# call that names types (`csharp_type_args`).
 pub(crate) const CSHARP_TYPE_ARGS: &str = "@targs:";
 
@@ -11699,11 +11862,15 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 node.child_by_field_id(ctx.ids.f_type),
                 node.child_by_field_id(ctx.ids.f_name),
             ) {
-                let ty = clean_java_csharp_type_name(ctx.text(tn));
-                let var = ctx.text(nn).trim();
-                if !ty.is_empty() && is_ident(var) {
-                    ctx.bind_local(var, ty);
-                }
+                ctx.bind_csharp_local(ctx.text(nn).trim(), &ctx.csharp_type_at(ctx.text(tn), node), node);
+            }
+        }
+        // `x is Foo foo`, `case Foo foo:`, `TryGet(key, out Foo foo)`
+        (Language::CSharp, "declaration_pattern" | "recursive_pattern" | "declaration_expression") => {
+            if let Some(name) = node.child_by_field_id(ctx.ids.f_name).filter(|name| ctx.kind_of(*name) == "identifier") {
+                let ty = node.child_by_field_id(ctx.ids.f_type).map_or("var", |ty| ctx.text(ty).trim());
+                let ty = if ty == "var" { csharp_out_value(node, ctx) } else { ctx.csharp_type(ty) };
+                ctx.bind_csharp_local(ctx.text(name).trim(), &ty, node);
             }
         }
         // Rust / Python / Go typed parameters (`svc: AuthService`, `req: HttpRequest = None`)
@@ -12010,7 +12177,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                                     explicit_ty.clone()
                                 } else if raw_ty == "var" {
                                     ch.child_by_field_id(ctx.ids.f_value)
-                                        .and_then(|v| infer_java_csharp_rhs_type(v, ctx))
+                                        .and_then(|v| infer_java_rhs_type(v, ctx))
                                         .unwrap_or_default()
                                 } else {
                                     String::new()
@@ -12124,32 +12291,17 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             }
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
                 let raw_ty = ctx.text(ty_node).trim();
-                let explicit_ty = clean_java_csharp_type_name(raw_ty);
                 let mut cur = node.walk();
                 for ch in node.named_children(&mut cur) {
-                    if ctx.kind_of(ch) == "variable_declarator" {
-                        if let Some(vn) = ch.child_by_field_id(ctx.ids.f_name) {
-                            let var = ctx.text(vn).trim();
-                            if is_ident(var) {
-                                let eff = if !explicit_ty.is_empty() {
-                                    explicit_ty.clone()
-                                } else if raw_ty == "var" {
-                                    let mut vcur = ch.walk();
-                                    let inferred = ch
-                                        .named_children(&mut vcur)
-                                        .find(|c| ctx.kind_of(*c) != "identifier")
-                                        .and_then(|rhs| infer_java_csharp_rhs_type(rhs, ctx))
-                                        .unwrap_or_default();
-                                    inferred
-                                } else {
-                                    String::new()
-                                };
-                                if !eff.is_empty() {
-                                    ctx.bind_local(var, eff);
-                                }
-                            }
-                        }
-                    }
+                    let Some(name) = ch.child_by_field_id(ctx.ids.f_name).filter(|_| ctx.kind_of(ch) == "variable_declarator") else {
+                        continue;
+                    };
+                    let ty = if raw_ty == "var" {
+                        ch.named_child(1).map_or_else(|| "@local".to_string(), |value| csharp_value(value, ctx))
+                    } else {
+                        ctx.csharp_type_at(raw_ty, node)
+                    };
+                    ctx.bind_csharp_local(ctx.text(name).trim(), &ty, node);
                 }
             }
         }
@@ -12158,11 +12310,12 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 node.child_by_field_id(ctx.ids.f_type),
                 node.child_by_field_id(ctx.ids.f_left),
             ) {
-                let ty = clean_java_csharp_type_name(ctx.text(tn));
-                let var = ctx.text(ln).trim();
-                if !ty.is_empty() && is_ident(var) {
-                    ctx.bind_local(var, ty);
+                let mut ty = ctx.csharp_type(ctx.text(tn));
+                if ctx.text(tn).trim() == "var" {
+                    let list = node.child_by_field_id(ctx.ids.f_right).map_or_else(|| "@local".to_string(), |list| csharp_value(list, ctx));
+                    ty = if list == "@local" { list } else { format!("@each:{list}") };
                 }
+                ctx.bind_csharp_local(ctx.text(ln).trim(), &ty, ln);
             }
         }
         // PHP typed parameters, promoted properties, and `$x = new Foo(...)` local assignments
@@ -12427,7 +12580,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             }
             if ctx.language == Language::Cpp && node.prev_named_sibling().is_none() {
                 if let Some(classes) = cpp_test_classes(node, ctx) {
-                    ctx.bind_cpp_local(CPP_TEST_CLASSES, &classes, node);
+                    ctx.bind_on_lines(CPP_TEST_CLASSES, &classes, node);
                 }
             }
         }
@@ -12490,7 +12643,7 @@ fn bind_c_declarator<'a, 't>(node: Node<'t>, ty_node: Node<'t>, decl_node: Node<
                     0 | 1 if from.starts_with('@') && from != "@local" => format!("@{}:{from}", ["first", "second"][at]),
                     _ => "@local".into(),
                 };
-                ctx.bind_cpp_local(ctx.text(name).trim(), &ty, node);
+                ctx.bind_on_lines(ctx.text(name).trim(), &ty, node);
             }
             return;
         }
@@ -12514,7 +12667,7 @@ fn bind_c_declarator<'a, 't>(node: Node<'t>, ty_node: Node<'t>, decl_node: Node<
         if ty.is_empty() && raw_ty.starts_with(|c: char| c.is_ascii_uppercase()) {
             ty.push_str("@local");
         }
-        ctx.bind_cpp_local(&var_name, &ty, node);
+        ctx.bind_on_lines(&var_name, &ty, node);
     } else if !ty.is_empty() {
         ctx.bind_local(&var_name, ty);
     }
@@ -13280,6 +13433,20 @@ fn extract_call<'a, 't>(
                                     None
                                 }
                             })
+                            .or_else(|| {
+                                // `(await a.Load()).Run()`, `items[0].Run()`, `new Foo<int>().Run()`,
+                                // `a.Load().Next.Run()`
+                                let value = expr_n.filter(|n| {
+                                    matches!(
+                                        ctx.kind_of(*n),
+                                        "element_access_expression" | "parenthesized_expression" | "object_creation_expression"
+                                            | "postfix_unary_expression"
+                                    ) || matches!(ctx.kind_of(*n), "member_access_expression" | "conditional_access_expression")
+                                        && csharp_chain_receiver(*n, ctx, 0).is_none_or(|chain| chain.contains('('))
+                                });
+                                let value = value.map(|n| csharp_value(n, ctx)).filter(|value| value != "@local");
+                                value.map(|value| format!("{CSHARP_VALUE}{value}"))
+                            })
                             .or_else(|| expr_n.map(|n| clean_java_csharp_receiver(ctx.text(n))))
                             .map(|r| if r.is_empty() { LOST_RECEIVER.to_string() } else { r }),
                     };
@@ -13301,7 +13468,17 @@ fn extract_call<'a, 't>(
                     _ => member.map(|(_, name)| name).filter(|n| ctx.kind_of(*n) == "generic_name"),
                 };
                 let class = member.map_or("", |(on, _)| ctx.text(on));
-                let labels = csharp_type_args(generic_name.map_or("", |n| ctx.text(n)), class);
+                let mut labels = csharp_type_args(generic_name.map_or("", |n| ctx.text(n)), class);
+                let before = member.and_then(|(on, _)| on.child_by_field_id(ctx.ids.f_function));
+                let before = before.map(|f| csharp_member(f, ctx).map_or(f, |(_, name)| name));
+                if let Some(name) = before.filter(|name| ctx.kind_of(*name) == "generic_name").map(|name| ctx.text(name)) {
+                    let one = name.split_once('<').and_then(|(_, arg)| arg.trim_end().strip_suffix('>'));
+                    let one = one.filter(|_| type_arg_count(name) == 1).map_or(String::new(), |arg| ctx.csharp_type(arg));
+                    if !one.is_empty() {
+                        let counts = labels.unwrap_or_else(|| format!("{CSHARP_TYPE_ARGS}0,0").into());
+                        labels = Some(format!("{counts}:{one}").into());
+                    }
+                }
                 if let Some(g) = generic_name {
                     let gt = ctx.text(g);
                     if let Some(i) = gt.find("<Mock<") {
@@ -13356,6 +13533,7 @@ fn extract_call<'a, 't>(
                 // between nested types of one name.
                 if let Some(target) = ctx.cs_type_aliases.get(ctx.text(ty_node).trim()) {
                     labels = csharp_type_args("", target);
+                    let target = strip_cpp_template_args(target);
                     let mut segs = target.rsplit('.');
                     if let Some(last) = segs.next().filter(|l| is_ident(l)) {
                         ty = last.to_string();
@@ -13523,7 +13701,7 @@ fn extract_call<'a, 't>(
                             matches!(ctx.text(name), "create" | "of" | "valueOf")
                         })
                     {
-                        if let Some(ty) = infer_java_csharp_rhs_type(n, ctx) {
+                        if let Some(ty) = infer_java_rhs_type(n, ctx) {
                             return ty;
                         }
                     }
@@ -15864,7 +16042,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         loaded_imports: Vec::new(),
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
-        cpp_binding_lines: FastMap::default(),
+        binding_lines: FastMap::default(),
         cpp_plain_globals: Default::default(),
         in_interface_depth: 0,
         symbols: Vec::new(),

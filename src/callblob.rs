@@ -181,6 +181,12 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
             if value.contains('.') && value.split(['.', '(']).any(|name| names.contains(name)) {
                 return Ok(true);
             }
+            // C# `@value:@each:@of:12:options.Retry`
+            if value.starts_with(crate::parser::CSHARP_VALUE)
+                && value.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|name| names.contains(name))
+            {
+                return Ok(true);
+            }
             let value = value.strip_prefix("new ").unwrap_or(value);
             let tail = value.trim().trim_end_lit("()").trim_end_lit("::").rsplit(['.', ':']).next().unwrap_or("");
             if names.contains(tail) {

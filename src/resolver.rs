@@ -541,6 +541,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Swift parameter lists from the S2 blobs; the legacy loader reads stored signatures.
     let mut swift_sigs_s2: Option<Vec<(i64, crate::swift_args::SwiftSig)>> = None;
     let mut java_headers: HashMap<i64, String> = HashMap::default();
+    let mut csharp_returns: HashMap<i64, String> = HashMap::default();
     let (
         files,
         symbols,
@@ -616,6 +617,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 symbols.extend(std::mem::take(&mut d.symbols).into_iter().filter(|s| !resolver_ignores(s)));
                 swift_sigs.extend(std::mem::take(&mut d.swift_sigs));
                 java_headers.extend(std::mem::take(&mut d.java_headers));
+                csharp_returns.extend(std::mem::take(&mut d.csharp_returns));
                 headings.append(&mut d.headings);
                 fn_returns.append(&mut d.fn_returns);
                 if let Some(def) = d.default_export {
@@ -681,7 +683,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         )
     } else {
         let files = reader.all_files()?;
-        let (mut symbols, mut headings, mut fn_returns) = reader.load_resolver_symbols()?;
+        let (mut symbols, mut headings, mut fn_returns, returns) = reader.load_resolver_symbols()?;
+        csharp_returns.extend(returns);
         let (raw_def, raw_mem, raw_mod) = reader.raw_crossfile_bindings()?;
         let mut default_exports: HashMap<i64, String> = HashMap::with_capacity(raw_def.len());
         default_exports.extend(raw_def);
@@ -1045,10 +1048,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Owner keys are short class names: nested classes in different files can share one key.
     let mut field_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
     let mut field_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
-    let mut csharp_ext_methods: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
+    let mut csharp_ext_methods: HashMap<(&str, &str), Vec<(i64, &str, u8)>> = HashMap::new();
     let mut csharp_generic_bases: HashMap<(i64, &str, &str), Vec<(u8, u8)>> = HashMap::new();
     // The same entries by method name: `(file_id, defining_class)` of every C# extension method.
-    let mut csharp_ext_by_name: HashMap<&str, Vec<(i64, &str, &str)>> = HashMap::new();
+    let mut csharp_ext_by_name: HashMap<&str, Vec<(i64, &str, &str, u8)>> = HashMap::new();
     // Kotlin functions whose last parameter is a lambda with a receiver: name -> receiver types.
     let mut kotlin_lambda_recv: HashMap<&str, Vec<&str>> = HashMap::new();
     // The same per declaring file, for the functions a call resolved to.
@@ -1093,7 +1096,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     for (fid, owner, fname, fty) in &raw_field_types {
         let fty = if fty.contains("::") && is_swift(fid) { calls::swift_plain(fty, &known_class_names, &swift_aliases) } else { fty };
         if fname == "=" {
-            if !is_swift(fid) {
+            if file_by_id.get(fid).is_some_and(|f| f.language.is_c()) {
                 cpp_names.add(*fid, owner, fty);
             }
             continue;
@@ -1120,11 +1123,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             continue;
         }
         if let Some(target_ty) = owner.strip_prefix("@ext:") {
-            csharp_ext_methods
-                .entry((target_ty, fname.as_str()))
-                .or_default()
-                .push((*fid, fty));
-            csharp_ext_by_name.entry(fname.as_str()).or_default().push((*fid, fty, target_ty));
+            let type_args = crate::parser::type_arg_count(target_ty);
+            let target_ty = target_ty.split('<').next().unwrap_or(target_ty);
+            csharp_ext_methods.entry((target_ty, fname.as_str())).or_default().push((*fid, fty, type_args));
+            csharp_ext_by_name.entry(fname.as_str()).or_default().push((*fid, fty, target_ty, type_args));
             continue;
         }
         if let Some(class) = owner.strip_prefix(crate::parser::CSHARP_BASE) {
@@ -1143,13 +1145,23 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             field_type_by_owner.entry(key).or_insert(owner.as_str());
             continue;
         }
+        // C#: `Policy` and `Policy<T>` both have a field `inner`, of the types `Policy` and `Policy<T>`.
+        // `Policy<` is one of the two.
+        let either = field_type_by_owner.get(&key).filter(|prev| **prev != fty && file_by_id.get(fid).is_some_and(|f| f.language == Language::CSharp));
+        let either = either.and_then(|prev| calls::csharp_either(prev, fty));
+        if let Some(either) = either {
+            field_type_by_owner.insert(key, either);
+            field_types_by_name.entry(fname.as_str()).or_default().push((*fid, fty));
+            continue;
+        }
         let should_insert = match field_type_by_owner.get(&key) {
             Some(prev) => {
                 if *prev != fty && !(is_swift(fid) && same_type(prev, fty)) {
                     field_owner_conflicts.insert(key);
                 }
-                let prev_is_cls = known_class_names.contains(*prev);
-                let new_is_cls = known_class_names.contains(fty);
+                let is_class = |ty: &str| known_class_names.contains(ty.split('<').next().unwrap_or(ty));
+                let prev_is_cls = is_class(prev);
+                let new_is_cls = is_class(fty);
                 !prev_is_cls || new_is_cls
             }
             None => true,
@@ -3641,6 +3653,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         php_functions: &php_functions,
         rust_mod_reexports: &rust_mod_reexports,
         csharp_ext_methods: &csharp_ext_methods,
+        csharp_returns: &csharp_returns,
         csharp_ext_by_name: &csharp_ext_by_name,
         php_classes: &php_classes,
         ruby_alias_names: &ruby_alias_names,
