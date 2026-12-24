@@ -837,25 +837,34 @@ fn parse_file_from_bytes_inner(
                 if language == Language::Kotlin && !text.ends_with('\n') {
                     text.to_mut().push('\n');
                 }
-                let tree = parse_limited(parser, &*text);
-                match tree {
-                    Ok(tree) if tree.root_node().has_error() => {
-                        has_parse_error = true;
-                        let starts: Vec<usize> =
-                            std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
-                        let apart = crate::broken_files::read_apart(language == Language::Swift, &text, tree, &mut |text, parts, old| {
-                            parse_parts(parser, text, &starts, parts, old)
-                        });
-                        match apart {
-                            Some((rest, found)) => {
-                                broken = found;
-                                Ok(rest)
-                            }
-                            None => parse_limited(parser, &*text),
-                        }
+                parse_limited(parser, &*text).and_then(|tree| {
+                    has_parse_error = tree.root_node().has_error();
+                    let annotations = if has_parse_error || language == Language::Swift {
+                        Vec::new()
+                    } else {
+                        crate::broken_files::misread_annotations(&text, &tree)
+                    };
+                    if !has_parse_error && annotations.is_empty() {
+                        return Ok(tree);
                     }
-                    tree => tree,
-                }
+                    let starts: Vec<usize> =
+                        std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+                    let mut parse = |text: &[u8], parts: &[std::ops::Range<usize>], old: Option<&tree_sitter::Tree>| {
+                        parse_parts(parser, text, &starts, parts, old)
+                    };
+                    let apart = if has_parse_error {
+                        crate::broken_files::read_apart(language == Language::Swift, &text, tree, &mut parse)
+                    } else {
+                        crate::broken_files::read_without(&text, tree, annotations, &mut parse)
+                    };
+                    match apart {
+                        Some((rest, found)) => {
+                            broken = found;
+                            Ok(rest)
+                        }
+                        None => parse_limited(parser, &*text),
+                    }
+                })
             }
             Language::C | Language::Cpp => match cpp_ctx
                 .and_then(|c| crate::cpp_prepass::blank_noop_macros(&source, c))
@@ -5110,10 +5119,7 @@ fn extract_kotlin_symbol<'a, 't>(
     match kind {
         "class_declaration" => {
             let name_node = node.child_by_field_id(ctx.ids.f_name)?;
-            let name = ctx.text(name_node).trim();
-            if !is_ident(name) {
-                return None;
-            }
+            let name = declared_name(ctx.text(name_node))?;
             let mut sym_kind = SymbolKind::Class;
             let mut cur = node.walk();
             for ch in node.children(&mut cur) {
@@ -5139,10 +5145,7 @@ fn extract_kotlin_symbol<'a, 't>(
         "object_declaration" => {
             let name = node
                 .child_by_field_id(ctx.ids.f_name)
-                .map(|n| ctx.text(n).trim())?;
-            if !is_ident(name) {
-                return None;
-            }
+                .and_then(|n| declared_name(ctx.text(n)))?;
             let supers = extract_kotlin_supertypes(node, ctx);
             Some((
                 make_sym(
@@ -5161,10 +5164,7 @@ fn extract_kotlin_symbol<'a, 't>(
         }
         "function_declaration" => {
             let name_node = node.child_by_field_id(ctx.ids.f_name)?;
-            let name = ctx.text(name_node).trim();
-            if !is_ident(name) {
-                return None;
-            }
+            let name = declared_name(ctx.text(name_node))?;
             // Check for Kotlin extension receiver (`fun Buffer.commonCopyTo(...)` -> `Buffer::commonCopyTo`)
             let mut ext_recv: Option<String> = None;
             let mut cur = node.walk();
@@ -5263,10 +5263,7 @@ fn extract_kotlin_symbol<'a, 't>(
             let name = node
                 .named_children(&mut cur)
                 .find(|ch| ctx.kind_of(*ch) == "identifier")
-                .map(|n| ctx.text(n).trim())?;
-            if !is_ident(name) {
-                return None;
-            }
+                .and_then(|n| declared_name(ctx.text(n)))?;
             Some((
                 make_sym(
                     name,
@@ -5287,10 +5284,7 @@ fn extract_kotlin_symbol<'a, 't>(
             let name = node
                 .named_children(&mut cur)
                 .find(|ch| ctx.kind_of(*ch) == "identifier")
-                .map(|n| ctx.text(n).trim())?;
-            if !is_ident(name) {
-                return None;
-            }
+                .and_then(|n| declared_name(ctx.text(n)))?;
             Some((
                 make_sym(
                     name,
@@ -5321,7 +5315,7 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
             for vch in ch.named_children(&mut vcur) {
                 let vk = ctx.kind_of(vch);
                 if vk == "identifier" && name.is_empty() {
-                    name = ctx.text(vch).trim().to_string();
+                    name = unquoted(ctx.text(vch).trim()).to_string();
                 } else if matches!(vk, "user_type" | "nullable_type") && ty.is_empty() {
                     ty = clean_kotlin_swift_type_name(ctx.text(vch));
                 }
@@ -5349,7 +5343,7 @@ fn extract_kotlin_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(S
     for ch in node.named_children(&mut cur) {
         let ck = ctx.kind_of(ch);
         if ck == "identifier" && name.is_empty() {
-            name = ctx.text(ch).trim().to_string();
+            name = unquoted(ctx.text(ch).trim()).to_string();
         } else if matches!(ck, "user_type" | "nullable_type") && ty.is_empty() {
             ty = clean_kotlin_swift_type_name(ctx.text(ch));
         }
@@ -5378,6 +5372,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
                 .trim_start_matches('.')
                 .trim_start_lit("?.")
                 .trim();
+            let callee = unquoted(callee);
             let call_line = suffix_n.start_position().row + 1;
             let recv_raw = ctx.text(target_n).trim();
             let recv = if matches!(recv_raw, "this" | "super") {
@@ -5423,7 +5418,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
         }
         return;
     }
-    let callee = ctx.text(first).trim();
+    let callee = unquoted(ctx.text(first).trim());
     if is_ident(callee) {
         let is_ctor = callee
             .chars()
@@ -5628,6 +5623,7 @@ fn extract_swift_symbol<'a, 't>(
             let name = node
                 .child_by_field_id(ctx.ids.f_name)
                 .map(|n| ctx.text(n).trim())?;
+            let name = unquoted(name);
             let clean_name = clean_swift_type_name(name);
             let sym_name = if clean_name.is_empty() {
                 name
@@ -5654,10 +5650,7 @@ fn extract_swift_symbol<'a, 't>(
         "protocol_declaration" => {
             let name = node
                 .child_by_field_id(ctx.ids.f_name)
-                .map(|n| ctx.text(n).trim())?;
-            if !is_ident(name) {
-                return None;
-            }
+                .and_then(|n| declared_name(ctx.text(n)))?;
             let supers = extract_swift_supertypes(node, ctx);
             Some((
                 make_sym(
@@ -5678,6 +5671,8 @@ fn extract_swift_symbol<'a, 't>(
             let name = node
                 .child_by_field_id(ctx.ids.f_name)
                 .map(|n| ctx.text(n).trim())?;
+            // `==` in `static func == (..)` stays as it is.
+            let name = declared_name(name).unwrap_or(name);
             if name.is_empty() {
                 return None;
             }
@@ -5775,10 +5770,7 @@ fn extract_swift_symbol<'a, 't>(
         "enum_entry" => {
             let name = node
                 .child_by_field_id(ctx.ids.f_name)
-                .map(|n| ctx.text(n).trim())?;
-            if !is_ident(name) {
-                return None;
-            }
+                .and_then(|n| declared_name(ctx.text(n)))?;
             Some((
                 make_sym(
                     name,
@@ -6150,7 +6142,7 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
         let callee_node = suffix_n
             .and_then(|s| s.child_by_field_id(ctx.ids.f_suffix).or(Some(s)))
             .unwrap_or(first);
-        let callee = ctx.text(callee_node).trim().trim_start_matches('.').trim();
+        let callee = unquoted(ctx.text(callee_node).trim().trim_start_matches('.').trim());
         let call_line = callee_node.start_position().row + 1;
         let target_raw = target_n.map(|t| ctx.text(t).trim()).unwrap_or("");
         if callee == "init" {
@@ -6211,7 +6203,7 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
         }
         return;
     }
-    let callee = ctx.text(first).trim();
+    let callee = unquoted(ctx.text(first).trim());
     if is_ident(callee) {
         let is_ctor = callee
             .chars()
@@ -7706,6 +7698,10 @@ fn java_chain_receiver<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<
 }
 
 fn clean_java_csharp_receiver(raw: &str) -> String {
+    // `in`.close() in Kotlin and Swift
+    if raw.contains('`') {
+        return clean_java_csharp_receiver(&raw.replace('`', ""));
+    }
     let trimmed = raw.trim();
     if matches!(trimmed, "this" | "super" | "base") {
         return trimmed.to_string();
@@ -15524,6 +15520,18 @@ fn clean_type_name(raw: &str) -> String {
     } else {
         String::new()
     }
+}
+
+/// The name between backticks: `in` can be a name in Kotlin and Swift if it has them.
+fn unquoted(name: &str) -> &str {
+    name.strip_prefix('`').and_then(|n| n.strip_suffix('`')).unwrap_or(name)
+}
+
+/// The name of a Kotlin or Swift declaration. One in backticks can be a sentence: a test.
+fn declared_name(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let name = unquoted(text);
+    (is_ident(name) || name.len() < text.len() && !name.trim().is_empty() && !name.contains("::")).then_some(name)
 }
 
 fn is_ident(s: &str) -> bool {

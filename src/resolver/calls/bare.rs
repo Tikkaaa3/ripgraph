@@ -591,6 +591,10 @@ pub(super) fn without_receiver<'a>(
         return Some(CallResult::NoMember);
     }
 
+    if found.resolved.is_empty() && matches!(src_file.language, Language::Kotlin | Language::Swift) {
+        found.resolved = cx.nearest_members();
+    }
+
     // 1b: Same-file symbol (plus Go same-package sibling `.go` files in the same directory)
     if found.resolved.is_empty() {
         if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
@@ -641,14 +645,7 @@ pub(super) fn without_receiver<'a>(
             }
         }
         if found.resolved.is_empty()
-            && matches!(
-                src_file.language,
-                Language::Java
-                    | Language::CSharp
-                    | Language::Cpp
-                    | Language::Kotlin
-                    | Language::Swift
-            )
+            && matches!(src_file.language, Language::Java | Language::CSharp | Language::Cpp)
         {
             if let Some((owner, _)) = owner_caller
                 .rsplit_once_cc()
@@ -658,30 +655,6 @@ pub(super) fn without_receiver<'a>(
                     for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
                         if arg_count.map_or(true, |k| dst.matches_arity(k)) {
                             found.resolved.push((dst, 0.93, "inherited_self_method"));
-                        }
-                    }
-                } else if matches!(src_file.language, Language::Kotlin | Language::Swift) {
-                    let owner_short = owner.rsplit_cc().next().unwrap_or(owner);
-                    if let Some(list) =
-                        syms_by_type_method.get(&(owner_short, callee_name.as_str()))
-                    {
-                        let ext_hits: Vec<&ResolverSymbol> = list
-                            .iter()
-                            .copied()
-                            .filter(|s| {
-                                cx.file.extension_visible(s)
-                                    && Some(s.id) != src_sym_id
-                                    && (src_file.language == Language::Swift
-                                        || arg_count.is_none_or(|k| s.matches_arity(k)))
-                                    && file_by_id.get(&s.file_id).is_some_and(|f| {
-                                        languages_compatible(src_file.language, f.language)
-                                    })
-                            })
-                            .collect();
-                        if !ext_hits.is_empty() && few(&ext_hits) {
-                            for dst in ext_hits {
-                                found.resolved.push((dst, 0.94, "split_impl_self_method"));
-                            }
                         }
                     }
                 }
@@ -1409,6 +1382,60 @@ pub(super) fn kotlin_extensions<'a>(
         };
         if found.resolved.iter().any(|(d, _, _)| owner_of(d)) {
             found.resolved.retain(|(d, _, _)| owner_of(d));
+        }
+    }
+}
+
+impl<'a> Call<'_, 'a> {
+    /// Kotlin and Swift: what a bare name is before anything else in the file can be meant. A
+    /// member of the caller's type, its own or inherited, then one of the types around it, then a
+    /// function of the file. An overload that the arguments do not fit is none of these.
+    fn nearest_members(&self) -> Vec<(&'a ResolverSymbol, f64, &'static str)> {
+        let &Call { file, ref callee_name, arg_count, call_labels, src_sym_id, owner_caller, .. } = self;
+        let &File { repo, src_file, file_id, .. } = file;
+        let &Repo { file_by_id, sym_by_file_qname, syms_by_file_name, syms_by_type_method, swift_sigs, .. } = repo;
+        let fits = |s: &ResolverSymbol| match (src_file.language, call_labels) {
+            (Language::Swift, Some(call)) => {
+                swift_sigs.get(&s.id).is_none_or(|sig| crate::swift_args::fit_cost(sig, call).is_some())
+            }
+            (Language::Swift, None) => true,
+            _ => arg_count.is_none_or(|k| s.matches_arity(k)),
+        };
+        let in_file = syms_by_file_name.get(&(*file_id, callee_name.as_str()));
+        let mut scope = owner_caller;
+        loop {
+            let own: Vec<_> = in_file
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|s| s.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner) == scope && fits(s))
+                .map(|s| (s, 0.95, if Some(s.id) == src_sym_id { "recursive" } else { "same_file" }))
+                .collect();
+            if !own.is_empty() || scope.is_empty() {
+                return own;
+            }
+            let short = scope.rsplit_cc().next().unwrap_or(scope);
+            let class = sym_by_file_qname.get(&(*file_id, scope));
+            let inherited = class.map_or(Vec::new(), |class| repo.resolve_method_in_base_ids(class.id, callee_name));
+            let inherited: Vec<_> =
+                inherited.into_iter().filter(|s| fits(s)).map(|s| (s, 0.93, "inherited_self_method")).collect();
+            if !inherited.is_empty() {
+                return inherited;
+            }
+            // An extension of the type, or the type itself, in another file.
+            let elsewhere: Vec<&ResolverSymbol> = syms_by_type_method
+                .get(&(short, callee_name.as_str()))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|s| s.file_id != *file_id && file.extension_visible(s) && fits(s))
+                .filter(|s| class.is_none() || s.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| owner == scope))
+                .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| languages_compatible(src_file.language, f.language)))
+                .collect();
+            if !elsewhere.is_empty() && few(&elsewhere) {
+                return elsewhere.into_iter().map(|s| (s, 0.94, "split_impl_self_method")).collect();
+            }
+            scope = scope.rsplit_once_cc().map_or("", |(around, _)| around);
         }
     }
 }

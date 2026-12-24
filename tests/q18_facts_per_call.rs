@@ -86,3 +86,138 @@ fn a_kotlin_class_with_a_version_per_platform_is_one_class() {
     files.push(("Main.kt", "package a\nfun main(s: Server) {\n    s.start(true)\n}\n"));
     assert_eq!(link(&files, "Main.kt", "start"), [""; 0]);
 }
+
+#[test]
+fn a_bare_name_is_the_nearest_member_in_kotlin_and_swift() {
+    let kotlin = "package a
+class A {
+    fun walk(n: Int) {
+        walk(n - 1)
+    }
+    fun close() {
+        close(null)
+    }
+    fun close(cause: Throwable?) {}
+    object Inner {
+        fun go() { walk(1) }
+    }
+    fun stop(force: Boolean) {
+        stop()
+    }
+    fun other(b: B) {
+        with(b) { only() }
+    }
+}
+class B {
+    fun walk(n: Int) {}
+    fun close(cause: Throwable?) {}
+    fun only() {}
+}
+fun stop() {}
+";
+    let files = [("A.kt", kotlin)];
+    let linked = |names: &[&str]| (names.iter().map(|n| format!("A.kt:{n}")).collect::<Vec<_>>(), CallResult::Linked);
+    assert_eq!(links(&files, "A.kt", "walk"), [linked(&["A::walk"]), linked(&["A::walk"])]);
+    assert_eq!(links(&files, "A.kt", "close"), [linked(&["A::close"])]);
+    // Two arguments too few for the member: the function of the file.
+    assert_eq!(links(&files, "A.kt", "stop"), [linked(&["stop"])]);
+    // The caller's type has no such member: one of another type can be meant (`with(b) { .. }`).
+    assert_eq!(links(&files, "A.kt", "only"), [linked(&["B::only"])]);
+
+    let swift = "struct A {
+    func walk(n: Int) {
+        walk(n: n - 1)
+    }
+    func close() {
+        close(cause: nil)
+    }
+}
+extension A {
+    func close(cause: String?) {}
+}
+struct B {
+    func walk(n: Int) {}
+    func close(cause: String?) {}
+}
+";
+    let files = [("A.kt", ""), ("A.swift", swift)];
+    assert_eq!(link(&files, "A.swift", "walk"), ["A.swift:A::walk"]);
+    assert_eq!(link(&files, "A.swift", "close"), ["A.swift:A::close"]);
+}
+
+/// The functions of a file and what each calls.
+fn callers(files: &[(&str, &str)], callee: &str) -> Vec<String> {
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), files);
+    let symbols = store.all_symbols().unwrap();
+    let name = |id: Option<i64>| symbols.iter().find(|s| Some(s.id) == id).map_or("", |s| s.qualified_name.as_str());
+    let edges = store.all_edges().unwrap();
+    let to = edges.iter().filter(|e| e.line.is_some() && name(e.dst_symbol_id) == callee);
+    to.map(|e| name(e.src_symbol_id).to_string()).collect()
+}
+
+#[test]
+fn a_name_in_backticks_is_the_name_without_them() {
+    let kotlin = "package a
+class T {
+    fun `reads all of it`() {
+        go()
+        `in`.close()
+        `is`()
+    }
+    fun `is`() {}
+    val `in` = B()
+}
+class B {
+    fun close() {}
+}
+fun go() {}
+";
+    let files = [("A.kt", kotlin)];
+    for callee in ["go", "B::close", "T::is"] {
+        assert_eq!(callers(&files, callee), ["T::reads all of it"], "{callee}");
+    }
+    let swift = "struct T {
+    func `reads all of it`() {
+        `default`()
+        `in`.close()
+    }
+    func `default`() {}
+    let `in`: B
+}
+struct B {
+    func close() {}
+}
+";
+    let files = [("A.swift", swift)];
+    for callee in ["T::default", "B::close"] {
+        assert_eq!(callers(&files, callee), ["T::reads all of it"], "{callee}");
+    }
+}
+
+#[test]
+fn a_kotlin_declaration_after_an_annotation_keeps_its_name() {
+    let kotlin = "package a
+@Marker(B::class)
+actual abstract class A {
+    fun run() {}
+}
+@Marker(of())
+annotation class M
+class B
+@Marker(B::class)
+fun use(a: A) {
+    a.run()
+}
+fun of() = 1
+annotation class Marker(val of: Any)
+";
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("A.kt", kotlin)]);
+    let names: Vec<String> = store.all_symbols().unwrap().into_iter().map(|s| s.qualified_name).collect();
+    for name in ["A", "A::run", "M", "B", "use", "Marker"] {
+        assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+    }
+    // What is in the annotation is still read.
+    assert_eq!(link(&[("A.kt", kotlin)], "A.kt", "of"), ["A.kt:of"]);
+}

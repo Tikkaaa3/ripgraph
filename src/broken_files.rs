@@ -62,14 +62,7 @@ pub(crate) fn read_apart(swift: bool, text: &str, mut tree: Tree, parse: Parse) 
     let mut scan = Scan::new(swift, text.as_bytes(), 0);
     scan.body(&mut Vec::new())?;
     let Scan { types, found, .. } = scan;
-    let mut file = File {
-        swift,
-        text: text.as_bytes(),
-        rest: text.as_bytes().to_vec(),
-        parse,
-        broken: Vec::new(),
-        budget: text.len().saturating_mul(24),
-    };
+    let mut file = File::new(swift, text, parse);
     for Declaration { at, types: around } in found {
         if is_read(&tree, &at) {
             continue;
@@ -103,7 +96,45 @@ pub(crate) fn read_apart(swift: bool, text: &str, mut tree: Tree, parse: Parse) 
             tree = file.parse_rest(tree, &heads)?;
         }
     }
+    if !swift {
+        tree = file.leave_out(misread_annotations(text, &tree), tree)?;
+    }
     Some((tree, file.broken))
+}
+
+/// The tree of a Kotlin file without these annotations, and their nodes.
+pub(crate) fn read_without(text: &str, tree: Tree, annotations: Vec<Range<usize>>, parse: Parse) -> Option<(Tree, Vec<Broken>)> {
+    let mut file = File::new(false, text, parse);
+    let tree = file.leave_out(annotations, tree)?;
+    Some((tree, file.broken))
+}
+
+/// Annotations that make the Kotlin grammar read what follows as an expression: `actual class Text`
+/// after a line `@Test` looks like `a shl b`, and the class would have no name.
+pub(crate) fn misread_annotations(text: &str, tree: &Tree) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    for keyword in ["class ", "interface ", "object ", "fun "] {
+        for (at, _) in text.match_indices(keyword) {
+            let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
+            let above = text[..line].trim_end().lines().next_back().unwrap_or("").trim_start();
+            if !text[line..at].contains('@') && !above.starts_with(['@', ')']) {
+                continue;
+            }
+            let mut node = tree.root_node().descendant_for_byte_range(at, at + keyword.len() - 1);
+            if node.is_none_or(|n| n.kind() != "identifier" || n.start_byte() != at) {
+                continue;
+            }
+            while node.is_some_and(|n| n.kind() != "annotated_expression") {
+                node = node.and_then(|n| n.parent()).filter(|p| p.kind().ends_with("_expression"));
+            }
+            let Some(node) = node else { continue };
+            let last = node.children(&mut node.walk()).filter(|c| c.kind() == "annotation").last();
+            found.extend(last.map(|last| node.start_byte()..last.end_byte()));
+        }
+    }
+    found.sort_by_key(|at| at.start);
+    found.dedup();
+    found
 }
 
 /// The tree has nodes without an error for all of this part, and not one text that goes over it.
@@ -151,7 +182,12 @@ struct File<'f> {
     budget: usize,
 }
 
-impl File<'_> {
+impl<'f> File<'f> {
+    fn new(swift: bool, text: &'f str, parse: Parse<'f>) -> Self {
+        let text = text.as_bytes();
+        File { swift, text, rest: text.to_vec(), parse, broken: Vec::new(), budget: text.len().saturating_mul(24) }
+    }
+
     fn parse(&mut self, around: &Around, at: &Range<usize>) -> Option<Tree> {
         let parts = [&around.before[..], std::slice::from_ref(at), &around.after[..]].concat();
         self.budget = self.budget.saturating_sub(parts.iter().map(Range::len).sum());
@@ -175,6 +211,18 @@ impl File<'_> {
             });
         }
         (self.parse)(&self.rest, &[], Some(&tree))
+    }
+
+    /// The tree without these parts, whose nodes in `tree` are kept.
+    fn leave_out(&mut self, parts: Vec<Range<usize>>, tree: Tree) -> Option<Tree> {
+        if parts.is_empty() {
+            return Some(tree);
+        }
+        for at in &parts {
+            blank(&mut self.rest[at.clone()]);
+            self.broken.push(Broken { at: at.clone(), tree: tree.clone() });
+        }
+        self.parse_rest(tree, &parts)
     }
 
     /// Takes what has the error out of `at`, which `tree` could not read: the statement in its
