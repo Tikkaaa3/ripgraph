@@ -319,6 +319,83 @@ fn a_cpp_auto_variable_has_the_type_of_its_value() {
     assert!(!shapes_by_type("void go(Board& board) { auto s = lib::make(1); s->Id(); }", "Id"));
 }
 
+/// Both `Shape` and `Other` have an `Id`. Without a type, no link says which one it is.
+fn typed_id(text: &str) -> Option<String> {
+    shapes_by_type(text, "Id").then(|| shapes(text, "Id").join(" "))
+}
+
+#[test]
+fn a_cpp_value_has_the_type_of_the_line_that_declares_it() {
+    let shape = Some("shapes.cpp:Shape::Id".to_string());
+    let other = Some("shapes.h:Other::Id".to_string());
+    // Another `v` where the copy is used.
+    assert_eq!(typed_id("void go(Shape& v) {\n    auto s = v;\n    { Other v; s.Id(); }\n}"), shape);
+    // Two calls of that name on a line give the same, or not.
+    let two = |a: &str, b: &str| typed_id(&format!("void go({a}& x, {b}& y) {{\n    auto s = x.Next(); auto t = y.Next();\n    s->Id();\n}}"));
+    assert_eq!(two("Shape", "Shape"), shape);
+    assert_eq!(two("Shape", "Other"), None);
+    // `make` of another namespace, and an overload that gives an `int`.
+    let made = |makers: &str| typed_id(&format!("{makers}void go() {{\n    auto s = make(1);\n    s.Id();\n}}"));
+    assert_eq!(made("Other make(int a) { return Other(); }\n"), other);
+    assert_eq!(made("Other make(int a) { return Other(); }\nnamespace far { Shape make(int a) { return Shape(); } }\n"), None);
+    assert_eq!(made("int make(char a) { return 1; }\nOther make(int a) { return Other(); }\n"), None);
+}
+
+#[test]
+fn a_cpp_name_in_a_prototype_is_no_variable() {
+    let setup = "void Setup(Other& item);\nclass Row { void Add(Other& item); };\n";
+    assert_eq!(typed_id(&format!("{setup}void go() {{\n    EACH(item) {{ item.Id(); }}\n}}")), None);
+    assert_eq!(typed_id("extern Other item;\nvoid go() {\n    item.Id();\n}"), Some("shapes.h:Other::Id".into()));
+    // The parameter of a definition is one.
+    assert_eq!(typed_id("void go(Other& item) {\n    item.Id();\n}"), Some("shapes.h:Other::Id".into()));
+}
+
+#[test]
+fn a_cpp_block_of_a_macro_has_its_own_variables() {
+    let targets = |last: &str| format!("FUZZ_TARGET(one)\n{{\n    Shape* s = first();\n}}\nFUZZ_TARGET(two)\n{{\n    {last}\n    s->Id();\n}}\n");
+    assert_eq!(typed_id(&targets("Other* s = second();")), Some("shapes.h:Other::Id".into()));
+    assert_eq!(typed_id(&targets("")), None);
+}
+
+#[test]
+fn a_cpp_test_is_in_the_class_that_its_macro_names() {
+    let class = "class Setup {\npublic:\n    Other* item;\n    int Run() { return 1; }\n};\nclass Else {\n    Shape* item;\n    int Run() { return 2; }\n};\n";
+    let other = Some("shapes.h:Other::Id".to_string());
+    for head in ["TEST_F(Setup, first)", "BOOST_FIXTURE_TEST_CASE(first, Setup)"] {
+        let text = format!("{class}{head} {{\n    item->Id();\n    Run();\n}}");
+        assert_eq!(typed_id(&text), other, "{head}");
+        assert_eq!(shapes(&text, "Run"), ["use.cpp:Setup::Run"], "{head}");
+    }
+    // The name of the test may be that of a class too.
+    assert_eq!(typed_id(&format!("{class}TEST(first, Setup) {{\n    item->Id();\n}}")), None);
+    // A variable with the name of its class.
+    let named = "class item_id {\npublic:\n    int Id() { return 1; }\n};\nTEST(first, item_id) {\n    item_id item_id(42);\n    item_id.Id();\n}";
+    assert_eq!(typed_id(named), Some("use.cpp:item_id::Id".into()));
+    assert_eq!(typed_id(&format!("{class}TEST(first, second) {{\n    item->Id();\n}}")), None);
+}
+
+#[test]
+fn a_cpp_element_is_found_through_lists_and_names_for_them() {
+    let other = Some("shapes.h:Other::Id".to_string());
+    let go = |body: &str| typed_id(&format!("using Items = std::map<int, Other>;\nvoid go(Items& all, std::vector<std::vector<Other>>& rows) {{\n    {body}\n}}"));
+    assert_eq!(go("rows[0][1].Id();"), other);
+    assert_eq!(go("auto& o = rows[0][1];\n    o.Id();"), other);
+    assert_eq!(go("rows[0].Id();"), None);
+    assert_eq!(go("Items::iterator it = find(1);\n    it->second.Id();"), other);
+    assert_eq!(go("auto [it, is_new] = all.try_emplace(1);\n    it->second.Id();"), other);
+    assert_eq!(go("auto made = all.emplace(1, 2);\n    made.first->second.Id();"), other);
+    assert_eq!(go("auto made = all.emplace(1, 2);\n    made.second.Id();"), None);
+    // A field of the base.
+    let below = "struct Base { Other item; };\nstruct Below : Base {};\nvoid go(Below& b) {\n    b.item.Id();\n}";
+    assert_eq!(typed_id(below), other);
+}
+
+#[test]
+fn a_cpp_type_of_any_depth_is_read() {
+    let deep = format!("{}Other{}", "std::vector<".repeat(3000), " >".repeat(3000));
+    assert_eq!(typed_id(&format!("{deep} all;\nvoid go(Other& o) {{\n    o.Id();\n}}")), Some("shapes.h:Other::Id".into()));
+}
+
 #[test]
 fn a_cpp_override_of_a_class_in_a_namespace_is_reached() {
     let header = "namespace one {\nclass Events {\npublic:\n    virtual void Done() {}\n};\ntemplate <typename T> void Tell(T& to) { to.Done(); }\n}\n";

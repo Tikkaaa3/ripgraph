@@ -732,6 +732,7 @@ fn parse_file_from_bytes_inner(
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
         cpp_binding_lines: FastMap::default(),
+        cpp_plain_globals: Default::default(),
         in_interface_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),
@@ -1673,6 +1674,8 @@ struct ExtractCtx<'a, 't> {
     cpp_template_params: Vec<(&'a str, usize)>,
     /// C++: the first and the last line on which a binding holds, by its number.
     cpp_binding_lines: FastMap<usize, (usize, usize)>,
+    /// C++: the variables and functions of the file that have the type `int`.
+    cpp_plain_globals: FastSet<String>,
     in_interface_depth: usize,
     symbols: Vec<ParsedSymbol>,
     imports: Vec<ParsedImport>,
@@ -1825,7 +1828,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     /// (another loop, an overload, the next `TEST(..)` of the file) each one holds on the lines of
     /// its block, and they stand behind each other. See `type_on_line`.
     fn bind_cpp_local(&mut self, var: &str, ty: &str, decl: Node<'t>) {
-        let scope = self.current_caller();
+        let mut scope = self.current_caller();
+        let mut in_block = false;
         let mut block = decl;
         while let Some(outer) = self.parent_of(block) {
             block = outer;
@@ -1834,16 +1838,27 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 "compound_statement" | "function_definition" | "lambda_expression" | "for_range_loop" | "for_statement"
                     | "if_statement" | "while_statement" | "switch_statement" | "catch_clause"
             ) {
+                in_block = true;
                 break;
             }
         }
         let lines = (decl.start_position().row + 1, block.end_position().row + 1);
+        if scope == "<module>" {
+            if !in_block {
+                return self.bind_cpp_global(var.to_string(), ty);
+            }
+            // `FUZZ_TARGET(coins) { Coin coin; .. }`: the block belongs to no function.
+            scope = CPP_LOOSE_BLOCK.to_string();
+        }
         let bound = self.local_binding_index.get(&scope).and_then(|names| names.get(var)).copied();
-        let Some(at) = bound.filter(|_| scope != "<module>") else {
+        let Some(at) = bound else {
             // A variable of type `int` counts only where it hides another one.
-            if !ty.is_empty() {
+            if !ty.is_empty() && is_ident(var) {
                 self.cpp_binding_lines.insert(self.local_bindings.len(), lines);
-                self.bind_local(var, ty.to_string());
+                // The next `TEST(..)` of the file has the same name.
+                let is_shared = scope == CPP_LOOSE_BLOCK || is_c_macro_name(scope.rsplit_cc().next().unwrap_or(""));
+                let ty = if is_shared { format!("{NEXT_BINDING}{}-{}:{ty}", lines.0, lines.1) } else { ty.to_string() };
+                self.push_local_binding(scope, var.to_string(), ty);
             }
             return;
         };
@@ -1857,6 +1872,25 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             *known = format!("{NEXT_BINDING}{from}-{to}:{known}");
         }
         known.push_str(&format!("{NEXT_BINDING}{}-{}:{ty}", lines.0, lines.1));
+    }
+
+    /// A variable or function outside every function. `@local` when the file gives the name to two of
+    /// different types: overloads, or one in another namespace. `ty` is empty for `int`.
+    fn bind_cpp_global(&mut self, name: String, ty: &str) {
+        if !is_ident(name.trim_end_matches("()")) {
+            return;
+        }
+        let bound = self.local_binding_index.get("<module>").and_then(|names| names.get(&name)).copied();
+        if let Some(at) = bound {
+            if self.local_bindings[at].2 != ty {
+                self.local_bindings[at].2 = "@local".to_string();
+            }
+        } else if ty.is_empty() {
+            self.cpp_plain_globals.insert(name);
+        } else {
+            let ty = if self.cpp_plain_globals.contains(&name) { "@local" } else { ty };
+            self.push_local_binding("<module>".to_string(), name, ty.to_string());
+        }
     }
 
     /// `cpp_value_type` where `at` is, without the names that stand for any type there.
@@ -7936,6 +7970,15 @@ fn clean_cpp_type_name(raw: &str) -> String {
 /// library its `std::` and what `[]` gives (`std::vector<shared_ptr<CBlock>>`), or `second` of a
 /// pair. An iterator is what it stands on.
 fn cpp_value_type(raw: &str) -> String {
+    cpp_type_text(raw, 0)
+}
+
+fn cpp_type_text(raw: &str, depth: usize) -> String {
+    // No receiver goes that deep into a type.
+    if depth > 8 {
+        return String::new();
+    }
+    let inner = |arg: &str| cpp_type_text(arg, depth + 1);
     let outer = clean_cpp_type_name(raw);
     if !crate::resolver::is_cpp_pointer_class(&outer) {
         let mut words = raw.split_whitespace().filter(|w| !matches!(*w, "const" | "static" | "extern" | "typename" | "mutable" | "volatile"));
@@ -7945,7 +7988,7 @@ fn cpp_value_type(raw: &str) -> String {
         }
         let list = raw.split('<').next().unwrap_or(raw).rsplit_cc().next().unwrap_or(raw);
         let pairs = list.ends_with("map") || list == "pair";
-        let held = cpp_template_arg(raw, usize::from(pairs)).map(cpp_value_type).filter(|held| !held.is_empty());
+        let held = cpp_template_arg(raw, usize::from(pairs)).map(inner).filter(|held| !held.is_empty());
         let Some(held) = held else { return format!("std::{outer}") };
         // `std::vector<Row>::iterator it`
         let inside = matches!(outer.as_str(), "iterator" | "const_iterator" | "reverse_iterator" | "value_type" | "reference" | "const_reference");
@@ -7955,7 +7998,7 @@ fn cpp_value_type(raw: &str) -> String {
             _ => format!("std::{outer}<{held}>"),
         };
     }
-    match cpp_template_arg(raw, 0).map(cpp_value_type) {
+    match cpp_template_arg(raw, 0).map(inner) {
         Some(held) if !held.is_empty() => format!("{outer}<{held}>"),
         _ => outer,
     }
@@ -10426,6 +10469,12 @@ pub const TS_PATTERN_LOCAL_TAG: &str = "@local:pattern";
 /// its block: `\x1f12-20:Foo\x1f40-52:Bar`.
 const NEXT_BINDING: char = '\x1f';
 
+/// The variable with the classes of `cpp_test_classes`.
+pub(crate) const CPP_TEST_CLASSES: &str = "__test_classes";
+
+/// The scope of the C++ variables in a block that no function owns.
+pub(crate) const CPP_LOOSE_BLOCK: &str = "<block>";
+
 /// The type of a local variable where `line` is, from all its types in the function. No type
 /// outside the blocks that declare it.
 pub(crate) fn type_on_line(types: &str, line: usize) -> Option<&str> {
@@ -11642,26 +11691,67 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             };
             let ty = ctx.cpp_return_type(ty, name);
             let Some(name) = extract_c_declarator_name(name, ctx).filter(|name| is_ident(name)) else { return };
-            if ty.is_empty() || matches!(ty.as_str(), "void" | "bool" | "int") {
-                return;
-            }
+            let ty = if matches!(ty.as_str(), "void" | "bool" | "int") { "" } else { ty.as_str() };
             match ctx.scope_stack.last().filter(|_| ctx.scope_is_namespace.last() == Some(&false)) {
-                Some(class) => ctx.field_types.push((class.clone(), name, ty)),
-                None => ctx.push_local_binding("<module>".to_string(), format!("{name}()"), ty),
+                Some(class) if !ty.is_empty() => ctx.field_types.push((class.clone(), name, ty.to_string())),
+                Some(_) => {}
+                None => ctx.bind_cpp_global(format!("{name}()"), ty),
             }
         }
         // C / C++ local variables & parameters: `Type v, w;`, `Type v(...)`, `auto v = Type(...)`,
         // `auto v = new Type(...)`, `const Type& param`
         (Language::C | Language::Cpp, "declaration" | "parameter_declaration" | "for_range_loop") => {
+            if kind == "parameter_declaration" && is_c_prototype_param(node, ctx) {
+                return;
+            }
             let Some(ty) = node.child_by_field_id(ctx.ids.f_type) else { return };
             let Some(names) = std::num::NonZeroU16::new(ctx.ids.f_declarator) else { return };
             let mut cursor = node.walk();
             for name in node.children_by_field_id(names, &mut cursor) {
                 bind_c_declarator(node, ty, name, ctx);
             }
+            if ctx.language == Language::Cpp && node.prev_named_sibling().is_none() {
+                if let Some(classes) = cpp_test_classes(node, ctx) {
+                    ctx.bind_cpp_local(CPP_TEST_CLASSES, &classes, node);
+                }
+            }
         }
         _ => {}
     }
+}
+
+/// `args` in `void Setup(Args& args);`: a name that nothing uses.
+fn is_c_prototype_param<'t>(param: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
+    let mut node = param;
+    while let Some(outer) = ctx.parent_of(node) {
+        match ctx.kind_of(outer) {
+            "parameter_list" | "function_declarator" | "pointer_declarator" | "reference_declarator"
+            | "parenthesized_declarator" | "init_declarator" => node = outer,
+            kind => return matches!(kind, "declaration" | "field_declaration" | "parameter_declaration" | "type_definition"),
+        }
+    }
+    false
+}
+
+fn is_c_macro_name(name: &str) -> bool {
+    name.len() > 3 && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// `DBTest` of `TEST_F(DBTest, Empty) {..}`: a function without a type that is written with the name
+/// of a macro may be a member of the class that its first argument names. In
+/// `BOOST_FIXTURE_TEST_CASE(empty, Setup)` it is another one.
+fn cpp_test_classes<'t>(param: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<String> {
+    let list = ctx.parent_of(param).filter(|n| ctx.kind_of(*n) == "parameter_list")?;
+    let head = ctx.parent_of(list).filter(|n| ctx.kind_of(*n) == "function_declarator")?;
+    let function = ctx.parent_of(head).filter(|n| ctx.kind_of(*n) == "function_definition")?;
+    let name = ctx.text(head.child_by_field_id(ctx.ids.f_declarator)?);
+    if !is_c_macro_name(name) || function.child_by_field_id(ctx.ids.f_type).is_some() {
+        return None;
+    }
+    let mut cursor = list.walk();
+    let given = if name.contains("FIXTURE") { usize::MAX } else { 1 };
+    let names: Vec<&str> = list.named_children(&mut cursor).take(given).map(|arg| ctx.text(arg).trim()).collect();
+    names.iter().all(|name| is_ident(name)).then(|| names.join(","))
 }
 
 /// One of the names of a C or C++ declaration, with its type.
@@ -11681,7 +11771,10 @@ fn bind_c_declarator<'a, 't>(node: Node<'t>, ty_node: Node<'t>, decl_node: Node<
             let from = cpp_auto_value(node, init_val, ctx);
             let mut cursor = names.walk();
             for (at, name) in names.named_children(&mut cursor).enumerate() {
-                let ty = if at == 1 && from.starts_with('@') && from != "@local" { format!("@second:{from}") } else { "@local".into() };
+                let ty = match at {
+                    0 | 1 if from.starts_with('@') && from != "@local" => format!("@{}:{from}", ["first", "second"][at]),
+                    _ => "@local".into(),
+                };
                 ctx.bind_cpp_local(ctx.text(name).trim(), &ty, node);
             }
             return;
@@ -11696,6 +11789,10 @@ fn bind_c_declarator<'a, 't>(node: Node<'t>, ty_node: Node<'t>, decl_node: Node<
         ty = ctx.cpp_return_type(ty_node, decl_node);
     } else if is_auto {
         ty = cpp_auto_value(node, init_val, ctx);
+    } else if ctx.language == Language::Cpp && matches!(ty.as_str(), "iterator" | "const_iterator" | "reverse_iterator") {
+        // `Coins::iterator it`, where the file may not say what `Coins` is.
+        let list = raw_ty.rsplit_once_cc().map(|(list, _)| ctx.cpp_type(list, node)).filter(|list| is_ident(list));
+        ty = list.map_or(ty.clone(), |list| format!("@in:{list}:{ty}"));
     }
     if ctx.language == Language::Cpp {
         // A type that a template leaves open.
@@ -11718,8 +11815,8 @@ fn cpp_auto_value<'a, 't>(node: Node<'t>, first: Option<Node<'t>>, ctx: &Extract
 
 /// The type of an `auto` variable that starts as `value`, or as an element of it. Where the file
 /// does not say, what it depends on: `@made:12:GetTip` is what the call of `GetTip` on line 12
-/// gives, `@of:block.header` the type of a value, and `@each:` in front an element of either.
-/// `@second:` is the second name of `auto [key, value]`.
+/// gives, `@of:12:block.header` the type of a value there, and `@each:` in front an element of either.
+/// `@first:` and `@second:` are the names of `auto [key, value]`.
 /// `@local` is a variable of a type that is not known.
 fn cpp_auto_type<'a, 't>(mut value: Node<'t>, element: bool, ctx: &ExtractCtx<'a, 't>) -> String {
     // `auto tip{GetTip()};`, `auto tip = (GetTip());`
@@ -11753,8 +11850,8 @@ fn cpp_auto_type<'a, 't>(mut value: Node<'t>, element: bool, ctx: &ExtractCtx<'a
         }),
         "identifier" | "field_expression" | "pointer_expression" | "subscript_expression" => {
             let from = cpp_receiver(value, ctx, 0);
-            let names = from.strip_suffix("[]").unwrap_or(&from);
-            names.split('.').all(is_ident).then(|| format!("@of:{from}"))
+            let names = from.trim_end_matches("[]");
+            names.split('.').all(is_ident).then(|| format!("@of:{}:{from}", value.start_position().row + 1))
         }
         _ => None,
     };
@@ -11955,7 +12052,7 @@ fn cpp_receiver<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize) 
         "subscript_expression" => {
             if let Some(n) = inner(ctx.ids.f_argument) {
                 let of = cpp_receiver(n, ctx, depth + 1);
-                return if of.is_empty() || of.ends_with(['(', ')', ']']) { of } else { of + "[]" };
+                return if of.is_empty() || of.ends_with(['(', ')']) { of } else { of + "[]" };
             }
         }
         // `block.header.GetHash()` keeps the names it goes through.
@@ -14828,6 +14925,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
         cpp_binding_lines: FastMap::default(),
+        cpp_plain_globals: Default::default(),
         in_interface_depth: 0,
         symbols: Vec::new(),
         imports: Vec::new(),

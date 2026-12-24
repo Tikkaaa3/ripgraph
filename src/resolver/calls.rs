@@ -354,9 +354,9 @@ pub(super) struct File<'c, 'a> {
 }
 
 impl<'c, 'a> File<'c, 'a> {
-    /// The number of the call of `name` on `line`: the outer one when there are more.
-    pub(super) fn call_on_line(&self, line: usize, name: &str) -> Option<usize> {
-        let calls = self.calls.as_ref()?;
+    /// The numbers of the calls of `name` on `line`.
+    fn calls_on_line(&self, line: usize, name: &str) -> Vec<usize> {
+        let Some(calls) = self.calls.as_ref() else { return Vec::new() };
         let by_line = self.calls_by_line.get_or_init(|| {
             let line = |number: usize| calls.get(number).map_or(0, |call| call.3 as u32);
             let mut all: Vec<(u32, u32)> = (0..calls.len()).map(|number| (line(number), number as u32)).collect();
@@ -365,7 +365,7 @@ impl<'c, 'a> File<'c, 'a> {
         });
         let from = by_line.partition_point(|&(at, _)| (at as usize) < line);
         let on_line = by_line[from..].iter().take_while(|&&(at, _)| at as usize == line);
-        on_line.map(|&(_, number)| number as usize).find(|&number| calls.get(number).is_some_and(|call| call.2 == name))
+        on_line.map(|&(_, number)| number as usize).filter(|&number| calls.get(number).is_some_and(|call| call.2 == name)).collect()
     }
 
     pub(super) fn imports_by_path(&self) -> Option<&Vec<i64>> {
@@ -500,8 +500,8 @@ pub(super) struct Call<'c, 'a> {
     made_receiver: Option<usize>,
     /// JS and TS `a.b.m()`: the receiver `b` is a property of another object than `this`.
     recv_of_another: bool,
-    /// C++ `outputs[i].Amount()`.
-    recv_is_element: bool,
+    /// C++ `outputs[i].Amount()`: how many `[i]` there are.
+    recv_elements: usize,
     /// C++ `fmt::format()`: the receiver is a namespace or a type.
     recv_is_scope: bool,
     recv_new_obj: Option<&'c str>,
@@ -605,14 +605,15 @@ impl<'c, 'a> Call<'c, 'a> {
             || (is_php || matches!(src_file.language, Language::Java | Language::CSharp | Language::Kotlin | Language::Rust | Language::C | Language::Cpp))
                 && receiver_s.is_some_and(|r| r.len() > 2 && r.ends_with("()"));
         let is_c = src_file.language.is_c();
-        let recv_is_element = is_c && receiver_s.is_some_and(|r| r.ends_with("[]"));
+        let recv_elements = receiver_s.filter(|_| is_c).map_or(0, |r| (r.len() - r.trim_end_matches("[]").len()) / 2);
         let recv_is_scope = is_c && receiver_s.is_some_and(|r| r.ends_with("::"));
         // PHP marks `(new X(...))->m()` receivers as `new X`: an instance of `X`, not `X::m()`.
         let recv_new_obj = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("new "));
         let receiver = receiver_s
             .map(|r| match recv_new_obj {
                 Some(ty) => ty,
-                None if (recv_is_call && recv_fn_call.is_none()) || recv_is_element || recv_is_scope => &r[..r.len() - 2],
+                None if (recv_is_call && recv_fn_call.is_none()) || recv_is_scope => &r[..r.len() - 2],
+                None if recv_elements > 0 => &r[..r.len() - 2 * recv_elements],
                 None => r,
             })
             .map(StrRef);
@@ -665,7 +666,8 @@ impl<'c, 'a> Call<'c, 'a> {
             }
             cur
         };
-        let fn_local_binds = file_fn_scopes.and_then(|m| m.get(caller_qname.as_str()));
+        let scope = if src_file.language == Language::Cpp && caller_qname == "<module>" { crate::parser::CPP_LOOSE_BLOCK } else { caller_qname.as_str() };
+        let fn_local_binds = file_fn_scopes.and_then(|m| m.get(scope));
         // The parser records `a.b().c()` as `c` and then `b`.
         let made_receiver = file.calls.as_ref().filter(|_| recv_is_call).and_then(|calls| {
             let (caller, _, callee, made_on, ..) = calls.get(number + 1)?;
@@ -695,7 +697,7 @@ impl<'c, 'a> Call<'c, 'a> {
             rb_new_ns,
             recv_is_call,
             made_receiver,
-            recv_is_element,
+            recv_elements,
             recv_is_scope,
             recv_new_obj,
             recv_fn_call,
@@ -830,10 +832,14 @@ impl<'c, 'a> Call<'c, 'a> {
 
     /// The type of a local variable on the line of the call.
     fn type_here(&self, types: &'c str) -> Option<&'c str> {
+        self.type_on(self.line, types)
+    }
+
+    fn type_on(&self, line: usize, types: &'c str) -> Option<&'c str> {
         if self.file.src_file.language != Language::Cpp {
             return Some(types);
         }
-        crate::parser::type_on_line(types, self.line)
+        crate::parser::type_on_line(types, line)
     }
 
     /// Receiver / value-type lookups: like `lookup_local_bind`, but destructuring-pattern
@@ -841,6 +847,11 @@ impl<'c, 'a> Call<'c, 'a> {
     /// to enclosing scopes), so
     /// `x.foo()` resolves exactly as it did before destructured names were recorded.
     pub(super) fn lookup_recv_bind(&self, var: &str) -> Option<&'c str> {
+        self.recv_bind_on(self.line, var)
+    }
+
+    /// `lookup_recv_bind` as if the call were on `line`.
+    fn recv_bind_on(&self, line: usize, var: &str) -> Option<&'c str> {
         let &Call { file, ref caller_qname, fn_local_binds, .. } = self;
         let &File { mod_local_binds, file_fn_scopes, .. } = file;
         let keep = |v: &str| {
@@ -851,7 +862,7 @@ impl<'c, 'a> Call<'c, 'a> {
         if let Some(v) = fn_local_binds
             .and_then(|m| m.get(var))
             .filter(|&&v| keep(v))
-            .and_then(|v| self.type_here(v))
+            .and_then(|v| self.type_on(line, v))
         {
             return Some(v);
         }
@@ -862,7 +873,7 @@ impl<'c, 'a> Call<'c, 'a> {
                     .get(parent)
                     .and_then(|m| m.get(var))
                     .filter(|&&v| keep(v))
-                    .and_then(|v| self.type_here(v))
+                    .and_then(|v| self.type_on(line, v))
                 {
                     return Some(v);
                 }

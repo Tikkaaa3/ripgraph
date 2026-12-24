@@ -56,10 +56,13 @@ pub(super) fn on_type<'a>(
         .unwrap_or(&type_name)
         .to_string();
     // Follow 1-hop Python generic type aliases: `Concrete = InnerModel[int]; c = Concrete(); c.model_dump()`
+    // Not in C++: `fmt::format_int format_int(42);` is a variable.
     if let Some(aliased) = fn_local_binds
+        .filter(|_| src_file.language != Language::Cpp)
         .and_then(|m| m.get(clean_type.as_str()).copied())
         .or_else(|| {
             mod_local_binds
+                .filter(|_| src_file.language != Language::Cpp)
                 .and_then(|m| m.get(&clean_type))
         })
     {
@@ -393,6 +396,9 @@ fn receiver_type<'a>(
                     return None;
                 }
                 if let Some(ty) = cx.made_receiver.and_then(|made| cx.type_of_call(made, barrel_cache)) {
+                    return Some((ty, TySource::Hierarchy));
+                }
+                if let Some(ty) = cx.cpp_test_field(recv_tail).filter(|_| !recv_is_call && !recv_raw.contains('.')) {
                     return Some((ty, TySource::Hierarchy));
                 }
                 if resolve_field_ty(recv_tail).is_some_and(|(_, src)| src != TySource::Guess) {

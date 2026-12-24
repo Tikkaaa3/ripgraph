@@ -276,8 +276,8 @@ impl GraphStore {
                 Some(name) => types.contains(name),
                 None => {
                     names_any(hint, &classes)
-                        // C++: `@made:12:GetTip`, `@of:block.header`
-                        || (hint.contains("@made:") || hint.contains("@of:"))
+                        // C++: `@made:12:GetTip`, `@of:12:block.header`
+                        || (["@made:", "@of:", "@in:"].iter().any(|mark| hint.contains(mark)))
                             && hint.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|name| types.contains(name))
                         || hint
                             .strip_prefix("@chain:")
