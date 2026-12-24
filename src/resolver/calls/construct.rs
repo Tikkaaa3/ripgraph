@@ -412,7 +412,7 @@ pub(super) fn link_new(
                 }
             }
             if !found_for_cls {
-                for anc_ctor in repo.resolve_method_in_base_ids(cls.id, cm) {
+                for anc_ctor in repo.resolve_method_in_base_ids(cls.id, cm, |_| true) {
                     if arg_count.map_or(true, |k| anc_ctor.matches_arity(k)) {
                         ctor_hits.push((anc_ctor, w - 0.04, "new_inherited_ctor"));
                     }

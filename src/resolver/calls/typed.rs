@@ -861,6 +861,9 @@ fn class_of<'a>(
     if lex_cls.is_none() && src_file.language == Language::Cpp {
         lex_cls = cx.cpp_class_named(clean_type);
     }
+    if lex_cls.is_none() && src_file.language == Language::Kotlin && !type_name.contains('.') {
+        lex_cls = cx.kotlin_class_named(clean_type);
+    }
 
     // Java: a top-level class of the caller's package needs no import. The same
     // directory first, then the package in another source root
@@ -907,7 +910,7 @@ pub(super) fn in_class<'a>(
     found: &mut Found<'a>,
     barrel_cache: &mut BarrelCache,
 ) {
-    let &Call { file, ref callee_name, arg_count, .. } = cx;
+    let &Call { file, ref callee_name, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo { methods_by_class_id, .. } = repo;
     found.dispatch_class_id = Some(cls.id);
@@ -918,8 +921,7 @@ pub(super) fn in_class<'a>(
             .iter()
             .copied()
             .filter(|dst| {
-                !cx.closed_here(dst)
-                    && (!picks_by_arg_count(src_file.language) || arg_count.map_or(true, |k| dst.matches_arity(k)))
+                !cx.closed_here(dst) && cx.takes(dst)
             })
             .collect();
         // Java same-arity overloads (`IOUtils.consume(in)` for `consume(InputStream)`
@@ -946,9 +948,13 @@ pub(super) fn in_class<'a>(
     in_other_files(cx, cls, clean_type, found);
     // Walk ONLY this exact class's resolved base `sym_id`s (never another file's `Model`!)
     if found.resolved.is_empty() && !found.java_own_overloads {
-        for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
+        for dst in repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)) {
             found.resolved.push((dst, 0.92, "typed_recv_inherited"));
         }
+    }
+    if found.resolved.is_empty() && src_file.language == Language::Kotlin {
+        let extensions = cx.kotlin_extensions_of_bases(cls);
+        found.resolved.extend(extensions.into_iter().map(|dst| (dst, 0.92, "typed_recv_inherited")));
     }
     in_implementations(cx, cls, found);
     in_rust_traits(cx, found, barrel_cache);
@@ -984,7 +990,7 @@ fn in_other_files<'a>(
                 .get(&cls.file_id)
                 .map(|f| f.path.as_str())
                 .unwrap_or("");
-            let same_scope: Vec<&&ResolverSymbol> = list
+            let mut same_scope: Vec<&&ResolverSymbol> = list
                 .iter()
                 .filter(|s| {
                     let sp = file_by_id
@@ -1021,6 +1027,10 @@ fn in_other_files<'a>(
                                 })))
                 })
                 .collect();
+            // Kotlin: a private extension of the caller's own class comes first.
+            if src_file.language == Language::Kotlin && same_scope.iter().any(|s| s.file_private) {
+                same_scope.retain(|s| s.file_private);
+            }
             if !same_scope.is_empty() && few(&same_scope) {
                 for dst in same_scope {
                     found.resolved.push((*dst, 0.94, "typed_recv_scoped"));
@@ -1088,7 +1098,7 @@ pub(super) fn in_implementations<'a>(cx: &Call<'_, 'a>, cls: &ResolverSymbol, fo
             }
         }
         if !impl_hits.is_empty() && impl_hits.len() <= 6 {
-            for dst in impl_hits {
+            for dst in impl_hits.into_iter().filter(|dst| cx.takes(dst)) {
                 found.resolved.push((dst, 0.86, "interface_impl_method"));
             }
         }
@@ -1172,7 +1182,7 @@ pub(super) fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mu
     if let Some(list) =
         syms_by_type_method.get(&(clean_type, callee_name.as_str()))
     {
-        let list: Vec<&ResolverSymbol> = list.iter().copied().filter(|s| !cx.closed_here(s)).collect();
+        let list: Vec<&ResolverSymbol> = list.iter().copied().filter(|s| !cx.closed_here(s) && cx.takes(s)).collect();
         // Prefer methods in imported files or same file; for Java same-package
         // siblings (no explicit import), link only when the method name is
         // unambiguous (not overloaded) so calls like `IOUtils.copy(...)` are
@@ -1282,9 +1292,12 @@ pub(super) fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mu
                 })
                 .collect();
             narrow(&mut all_list);
+            // `Policy.Handle<X>()` fits a method of `Policy` and one of `Policy<T>`.
+            let sure = src_file.language != Language::CSharp || chosen.len() < 2;
             if !chosen.is_empty() && few(chosen) {
+                let (weight, rule) = if sure { (0.88, "typed_recv_global") } else { (0.6, "overload_ambiguous") };
                 for dst in chosen {
-                    found.resolved.push((**dst, 0.88, "typed_recv_global"));
+                    found.resolved.push((**dst, weight, rule));
                 }
             } else if few(&all_list) && src_file.language != Language::Rust {
                 for dst in all_list {
@@ -1304,6 +1317,7 @@ pub(super) fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mu
             &class_bases,
             &syms_by_type_method,
             &file_by_id,
+            |m| cx.takes(m),
         ) {
             found.resolved.push((dst, 0.92, "typed_recv_inherited"));
         }

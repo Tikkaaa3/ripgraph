@@ -139,7 +139,7 @@ pub(super) fn is_cpp_pointer_member(name: &str) -> bool {
 }
 
 pub(super) fn picks_by_arg_count(language: Language) -> bool {
-    matches!(language, Language::CSharp | Language::Cpp | Language::Java)
+    matches!(language, Language::CSharp | Language::Cpp | Language::Java | Language::Kotlin)
 }
 
 /// Whether the members of one type can be in several files: `impl` blocks, extensions, partial and

@@ -79,6 +79,9 @@ pub(super) fn link_call<'c>(
         cx.cpp_constructors(&mut found);
     }
     add_overrides(cx, &mut found);
+    if language == Language::Kotlin {
+        cx.kotlin_extensions_next_to(&mut found);
+    }
     narrow(cx, &mut found);
     if language == Language::Kotlin && !found.resolved.is_empty() {
         let mut fids: Vec<i64> = found.resolved.iter().map(|(d, _, _)| d.file_id).collect();
@@ -210,7 +213,9 @@ pub(super) fn write_links(cx: &Call, found: &Found, edges: &mut Vec<ResolvedEdge
             && reason != "polymorphic_override"
             && src_file.language != Language::Swift
         {
+            // In Kotlin the class of the `expect` member, when the call reaches the `actual` one too.
             let owner_cls: Option<&ResolverSymbol> = found.dispatch_class_id
+                .filter(|_| src_file.language != Language::Kotlin || !dst.is_kt_expect())
                 .and_then(|cid| sym_by_id.get(&cid).copied())
                 .or_else(|| {
                     dst.qualified_name()

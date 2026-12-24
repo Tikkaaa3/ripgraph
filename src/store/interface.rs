@@ -10,7 +10,12 @@ pub(crate) fn is_kotlin_extension(sig: &str) -> bool {
 
 /// The type that a Kotlin extension function extends: `Receiver<T>`.
 fn kotlin_extension_type(sig: &str) -> Option<&str> {
-    let at = sig.find("fun ").filter(|&i| i == 0 || sig.as_bytes()[i - 1] == b' ')?;
+    kotlin_function(sig)?.0
+}
+
+/// Of a Kotlin function: the type it extends, and the signature from its name on.
+fn kotlin_function(sig: &str) -> Option<(Option<&str>, &str)> {
+    let at = sig.match_indices("fun ").map(|(i, _)| i).find(|&i| i == 0 || sig.as_bytes()[i - 1] == b' ')?;
     let mut rest = sig[at + 4..].trim_start();
     if rest.starts_with('<') {
         let mut depth = 0i32;
@@ -31,17 +36,22 @@ fn kotlin_extension_type(sig: &str) -> Option<&str> {
         rest = rest[end? + 1..].trim_start();
     }
     let mut depth = 0i32;
-    let mut ty = None;
+    let mut name = 0;
+    let mut before = ' ';
     for (i, c) in rest.char_indices() {
         match c {
+            // `fun (() -> Unit).later()`
+            '(' if i == 0 => depth += 1,
             '(' | ' ' | ':' | '=' if depth == 0 => break,
             '<' | '(' => depth += 1,
+            '>' if before == '-' => {}
             '>' | ')' => depth -= 1,
-            '.' if depth == 0 => ty = Some(&rest[..i]),
+            '.' if depth == 0 => name = i + 1,
             _ => {}
         }
+        before = c;
     }
-    ty
+    Some(((name > 0).then(|| &rest[..name - 1]), &rest[name..]))
 }
 
 /// `static R Method(this T x, ..)` in C#.
@@ -252,6 +262,12 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     if sig.starts_with("actual ") || sig.contains(" actual ") {
         flags |= SYM_FLAG_KT_ACTUAL;
     }
+    // `override suspend fun close(cause: Throwable?)`: the word `fun` is only Kotlin's.
+    if let Some((before, _)) = sig.split_once("fun ") {
+        if before.split_whitespace().any(|word| word == "override") {
+            flags |= SYM_FLAG_KT_OVERRIDE;
+        }
+    }
     let extends = matches!(kind, SymbolKind::Function | SymbolKind::Method).then(|| kotlin_extension_type(sig)).flatten();
     if let Some(ty) = extends {
         flags |= SYM_FLAG_KT_EXT;
@@ -278,12 +294,49 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     (flags, None)
 }
 
+/// The signature with every text and character in it replaced by `_`.
+fn without_literals(sig: &str) -> std::borrow::Cow<'_, str> {
+    if !sig.contains(['"', '\'']) {
+        return sig.into();
+    }
+    let mut out = String::with_capacity(sig.len());
+    let mut rest = sig;
+    while let Some(at) = rest.find(['"', '\'']) {
+        let quote = rest.as_bytes()[at];
+        // `1'000'000` in C++
+        let in_number = quote == b'\'' && at > 0 && rest.as_bytes()[at - 1].is_ascii_hexdigit();
+        let mut escaped = false;
+        let end = rest.bytes().enumerate().skip(at + 1).find(|&(_, b)| {
+            let ends = b == quote && !escaped;
+            escaped = b == b'\\' && !escaped;
+            ends
+        });
+        let Some((end, _)) = end.filter(|_| !in_number) else {
+            out.push_str(&rest[..=at]);
+            rest = &rest[at + 1..];
+            continue;
+        };
+        out.push_str(&rest[..at]);
+        out.push('_');
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 /// Extract `(min_params, max_params)` from a Java/C#/C/C++ callable signature when the parameter
 /// list `(...)` is complete (not truncated). Varargs (`...`, `params `) yield `max = u8::MAX`.
-pub(crate) fn parse_param_arity(kind: SymbolKind, sig: &str) -> Option<(u8, u8)> {
+pub(crate) fn parse_param_arity(lang: Language, kind: SymbolKind, sig: &str) -> Option<(u8, u8)> {
     if !matches!(kind, SymbolKind::Function | SymbolKind::Method) {
         return None;
     }
+    // `context(user: User) fun (() -> Unit).later(at: Int)` has the parameters after its name.
+    let sig = match lang {
+        Language::Kotlin => kotlin_function(sig).map_or(sig, |(_, from_name)| from_name),
+        _ => sig,
+    };
+    // `sep: Char = ','`: what a text or a character holds separates nothing.
+    let sig = &*without_literals(sig);
     let bytes = sig.as_bytes();
     let mut angle = 0i32;
     let mut open = None;

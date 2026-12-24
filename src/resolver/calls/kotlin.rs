@@ -8,8 +8,8 @@ impl<'a> Call<'_, 'a> {
     /// nothing there fits the arguments, or when the file has the name from a library.
     pub(super) fn kotlin_in_scope(&self) -> Vec<&'a ResolverSymbol> {
         let &Call { file, ref callee_name, arg_count, owner_caller, .. } = self;
-        let &File { repo, src_file, file_id, .. } = file;
-        let &Repo { file_by_id, syms_by_name, syms_by_file_name, library_types, .. } = repo;
+        let &File { repo, file_id, .. } = file;
+        let &Repo { syms_by_file_name, .. } = repo;
         let name = callee_name.as_str();
         let can_be = |s: &ResolverSymbol| match s.kind {
             // `Listener { .. }` makes one of a `fun interface Listener`.
@@ -25,28 +25,102 @@ impl<'a> Call<'_, 'a> {
             hits.extend(in_file.into_iter().flatten().copied().filter(|s| owner(s) && can_be(s)));
             scope = scope.rsplit_once_cc().map_or("", |(around, _)| around);
         }
-        if hits.is_empty() && !library_types.library_names.contains(&(*file_id, name)) {
-            let mut best = u8::MAX;
-            for s in syms_by_name.get(name).into_iter().flatten().copied() {
-                if !can_be(s) || self.closed_here(s) {
-                    continue;
-                }
-                let Some(level) = repo.kotlin_scope(*file_id, s).filter(|level| *level <= best) else {
-                    continue;
-                };
-                if !file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&src_file.path, s, &f.path)) {
-                    continue;
-                }
-                if level < best {
-                    best = level;
-                    hits.clear();
-                }
-                hits.push(s);
-            }
+        if hits.is_empty() {
+            hits = self.kotlin_nearest(name, can_be);
         }
         if hits.iter().any(|s| s.kind != SymbolKind::Interface) {
             hits.retain(|s| s.kind != SymbolKind::Interface);
         }
+        self.kotlin_own_module(&mut hits);
+        hits
+    }
+
+    /// The class that a type name means in the file: imported by name, of its package, or imported with
+    /// `.*`. A class with a version for the platform of the file is that version.
+    pub(super) fn kotlin_class_named(&self, name: &str) -> Option<&'a ResolverSymbol> {
+        let mut hits = self.kotlin_nearest(name, |s| self.file.repo.is_class_like(s));
+        self.kotlin_own_module(&mut hits);
+        if hits.iter().any(|s| s.is_kt_actual()) {
+            hits.retain(|s| !s.is_kt_expect());
+        }
+        match hits[..] {
+            [class] => Some(class),
+            _ => None,
+        }
+    }
+
+    /// The extension functions of the nearest base of a class: `fun Source.skip()` for a `Buffer : Source`.
+    pub(super) fn kotlin_extensions_of_bases(&self, class: &ResolverSymbol) -> Vec<&'a ResolverSymbol> {
+        let &File { repo, .. } = self.file;
+        let &Repo { resolved_bases_by_sym_id, .. } = repo;
+        let mut seen = vec![class.id];
+        let mut level = vec![class.id];
+        while !level.is_empty() {
+            let mut above: Vec<i64> = Vec::new();
+            for base in level.iter().filter_map(|id| resolved_bases_by_sym_id.get(id)).flatten() {
+                if !seen.contains(base) {
+                    seen.push(*base);
+                    above.push(*base);
+                }
+            }
+            let hits = self.kotlin_extensions_of(&above);
+            if !hits.is_empty() {
+                return if few(&hits) { hits } else { Vec::new() };
+            }
+            level = above;
+        }
+        Vec::new()
+    }
+
+    /// The extension functions of these classes that the file sees and that take the arguments.
+    fn kotlin_extensions_of(&self, classes: &[i64]) -> Vec<&'a ResolverSymbol> {
+        let &Repo { sym_by_id, syms_by_type_method, .. } = self.file.repo;
+        let mut hits: Vec<&ResolverSymbol> = Vec::new();
+        for class in classes.iter().filter_map(|id| sym_by_id.get(id)) {
+            let named = syms_by_type_method.get(&(class.name(), self.callee_name.as_str())).into_iter().flatten().copied();
+            for s in named.filter(|s| s.is_kt_ext() && self.takes(s) && self.file.extension_visible(s)) {
+                if !hits.iter().any(|h| h.id == s.id) {
+                    hits.push(s);
+                }
+            }
+        }
+        hits
+    }
+
+    /// A member wins over an extension that takes the same arguments. One with as many parameters is
+    /// there for another type (`fun url(block: Url.() -> Unit)` and `fun Request.url(text: String)`), so
+    /// the call may be one of it.
+    pub(super) fn kotlin_extensions_next_to(&self, found: &mut Found<'a>) {
+        let &Repo { sym_by_id, sym_by_file_qname, .. } = self.file.repo;
+        let Some((member, ..)) = found.resolved.first() else { return };
+        if self.arg_count == Some(0) || found.resolved.iter().any(|(s, ..)| s.is_kt_ext() || s.kind != SymbolKind::Method) {
+            return;
+        }
+        let owner = member.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner);
+        let class = found.dispatch_class_id.and_then(|id| sym_by_id.get(&id)).or_else(|| sym_by_file_qname.get(&(member.file_id, owner)));
+        let Some(class) = class.copied() else { return };
+        let mut extensions = self.kotlin_extensions_of(&[class.id]);
+        if extensions.is_empty() {
+            extensions = self.kotlin_extensions_of_bases(class);
+        }
+        if few(&extensions) {
+            found.resolved.extend(extensions.into_iter().map(|s| (s, 0.4, "overload_ambiguous")));
+        }
+    }
+
+    /// The declarations of a name outside of the classes around the call that are nearest to the file.
+    fn kotlin_nearest(&self, name: &str, can_be: impl Fn(&ResolverSymbol) -> bool) -> Vec<&'a ResolverSymbol> {
+        let &File { repo, src_file, file_id, .. } = self.file;
+        let &Repo { file_by_id, syms_by_name, library_types, .. } = repo;
+        if library_types.library_names.contains(&(*file_id, name)) {
+            return Vec::new();
+        }
+        repo.kotlin.nearest(src_file, name, can_be, syms_by_name, file_by_id)
+    }
+
+    /// Leaves out what only tests have, and what a declaration of the caller's own module hides.
+    fn kotlin_own_module(&self, hits: &mut Vec<&ResolverSymbol>) {
+        let &File { repo, src_file, .. } = self.file;
         if !self.src_is_test && hits.iter().any(|s| !s.is_test) {
             hits.retain(|s| !s.is_test);
         }
@@ -58,7 +132,6 @@ impl<'a> Call<'_, 'a> {
             let same = |a: &ResolverSymbol, b: &ResolverSymbol| a.kind == b.kind && a.arity_max == b.arity_max;
             hits.retain(|s| is_near(s) || !near.iter().any(|n| same(n, s)));
         }
-        hits
     }
 
     /// The links for a plain call of such a name, or why there is none.
@@ -74,15 +147,55 @@ impl<'a> Call<'_, 'a> {
     }
 }
 
-impl Repo<'_> {
+/// Kotlin: the package of each file, and what the files import from the packages of the repo.
+#[derive(Clone, Copy)]
+pub(in crate::resolver) struct KotlinScope<'a> {
+    pub(in crate::resolver) package: &'a HashMap<i64, usize>,
+    /// The packages imported with `.*`.
+    pub(in crate::resolver) star_packages: &'a HashMap<i64, Vec<usize>>,
+    /// The names imported one by one, by file and package.
+    pub(in crate::resolver) named: &'a HashMap<(i64, usize), Vec<Box<str>>>,
+}
+
+impl KotlinScope<'_> {
+    /// The declarations of a name that are nearest to the names of the file.
+    pub(in crate::resolver) fn nearest<'a>(
+        &self,
+        from: &FileRecord,
+        name: &str,
+        can_be: impl Fn(&ResolverSymbol) -> bool,
+        syms_by_name: &SymsByName<'a>,
+        file_by_id: &HashMap<i64, &FileRecord>,
+    ) -> Vec<&'a ResolverSymbol> {
+        let mut hits: Vec<&ResolverSymbol> = Vec::new();
+        let mut best = u8::MAX;
+        for s in syms_by_name.get(name).into_iter().flatten().copied() {
+            if !can_be(s) || s.file_private && s.file_id != from.id {
+                continue;
+            }
+            let Some(level) = self.level(from.id, s).filter(|level| *level <= best) else {
+                continue;
+            };
+            if !file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&from.path, s, &f.path)) {
+                continue;
+            }
+            if level < best {
+                best = level;
+                hits.clear();
+            }
+            hits.push(s);
+        }
+        hits
+    }
+
     /// How near a Kotlin declaration is to the names of file `from`: 0 when the file imports it, 1 in
     /// the package of the file, 2 when it is imported with `.*`. `None`: the file cannot mean it.
-    pub(super) fn kotlin_scope(&self, from: i64, s: &ResolverSymbol) -> Option<u8> {
+    pub(super) fn level(&self, from: i64, s: &ResolverSymbol) -> Option<u8> {
         match s.qualified_name().rsplit_once_cc() {
-            None => self.kotlin_name_scope(from, s.file_id, s.name()),
+            None => self.level_of(from, s.file_id, s.name()),
             Some((owner, _)) => {
-                let package = self.kotlin_package.get(&s.file_id)?;
-                let names = self.kotlin_named_imports.get(&(from, *package))?;
+                let package = self.package.get(&s.file_id)?;
+                let names = self.named.get(&(from, *package))?;
                 let level = |n: &str| match n.rsplit_once_cc()? {
                     (class, _) if class != owner => None,
                     (_, "*") => Some(2),
@@ -94,16 +207,15 @@ impl Repo<'_> {
     }
 
     /// The same for a name that file `id` declares outside of all types.
-    pub(super) fn kotlin_name_scope(&self, from: i64, id: i64, name: &str) -> Option<u8> {
-        let &Repo { kotlin_package, kotlin_star_pkgs, kotlin_named_imports, .. } = self;
-        let package = kotlin_package.get(&id);
-        let named = package.and_then(|p| kotlin_named_imports.get(&(from, *p)));
+    pub(super) fn level_of(&self, from: i64, id: i64, name: &str) -> Option<u8> {
+        let package = self.package.get(&id);
+        let named = package.and_then(|p| self.named.get(&(from, *p)));
         if named.is_some_and(|names| names.iter().any(|n| &**n == name)) {
             Some(0)
-        } else if id == from || package.is_some() && kotlin_package.get(&from) == package {
+        } else if id == from || package.is_some() && self.package.get(&from) == package {
             Some(1)
         } else {
-            kotlin_star_pkgs.get(&from)?.contains(package?).then_some(2)
+            self.star_packages.get(&from)?.contains(package?).then_some(2)
         }
     }
 }

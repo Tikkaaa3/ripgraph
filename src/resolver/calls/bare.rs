@@ -118,7 +118,7 @@ pub(super) fn without_receiver<'a>(
     let java_member_in_scope = || {
         let has = |id: i64| {
             methods_by_class_id.get(&(id, callee_name.as_str())).is_some_and(|l| !l.is_empty())
-                || !repo.resolve_method_in_base_ids(id, callee_name).is_empty()
+                || !repo.resolve_method_in_base_ids(id, callee_name, |m| cx.takes(m)).is_empty()
         };
         let mut scope = owner_caller;
         while let Some((owner, _)) = scope.rsplit_once_cc() {
@@ -155,7 +155,7 @@ pub(super) fn without_receiver<'a>(
                 if let Some(class) = class.filter(|_| !java_member_in_scope()) {
                     methods.extend(methods_by_class_id.get(&(class.id, callee_name.as_str())).into_iter().flatten());
                     if methods.is_empty() {
-                        methods = repo.resolve_method_in_base_ids(class.id, callee_name);
+                        methods = repo.resolve_method_in_base_ids(class.id, callee_name, |m| cx.takes(m));
                     }
                 }
                 methods.retain(|m| arg_count.is_none_or(|k| m.matches_arity(k)));
@@ -503,7 +503,7 @@ pub(super) fn without_receiver<'a>(
             }
             if found.resolved.is_empty() {
                 if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
-                    for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
+                    for dst in repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)) {
                         found.resolved.push((dst, 0.94, "inherited_self_method"));
                     }
                 } else {
@@ -516,6 +516,7 @@ pub(super) fn without_receiver<'a>(
                         &class_bases,
                         &syms_by_type_method,
                         &file_by_id,
+                        |m| cx.takes(m),
                     ) {
                         found.resolved.push((dst, 0.94, "inherited_self_method"));
                     }
@@ -565,7 +566,7 @@ pub(super) fn without_receiver<'a>(
             let own = methods_by_class_id.get(&(cls.id, callee_name.as_str()));
             let methods: Vec<&ResolverSymbol> = match own {
                 Some(l) if !l.is_empty() => l.to_vec(),
-                _ => repo.resolve_method_in_base_ids(cls.id, callee_name),
+                _ => repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)),
             };
             for m in methods {
                 if arg_count.is_none_or(|k| m.matches_arity(k)) && !hits.iter().any(|h| h.id == m.id) {
@@ -662,7 +663,7 @@ pub(super) fn without_receiver<'a>(
                 .or_else(|| owner_caller.rsplit_once('.'))
             {
                 if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
-                    for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
+                    for dst in repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)) {
                         if arg_count.map_or(true, |k| dst.matches_arity(k)) {
                             found.resolved.push((dst, 0.93, "inherited_self_method"));
                         }
@@ -795,6 +796,11 @@ pub(super) fn without_receiver<'a>(
                             dst.kind,
                             SymbolKind::Interface | SymbolKind::TypeAlias
                         ) {
+                            continue;
+                        }
+                        // In Java, C# and Kotlin the one with other parameters is not the one meant. C++
+                        // picks among its overloads below.
+                        if src_file.language != Language::Cpp && !cx.takes(dst) {
                             continue;
                         }
                         imp_hits.push(*dst);
@@ -1075,7 +1081,7 @@ pub(super) fn python_callable_instance<'a>(
                         }
                     }
                     if call_targets.is_empty() {
-                        for dst in repo.resolve_method_in_base_ids(cls.id, "__call__") {
+                        for dst in repo.resolve_method_in_base_ids(cls.id, "__call__", |_| true) {
                             call_targets.push((dst, 0.92, reason_label));
                         }
                     }
@@ -1099,6 +1105,7 @@ pub(super) fn python_callable_instance<'a>(
                             &class_bases,
                             &syms_by_type_method,
                             &file_by_id,
+                            |_| true,
                         ) {
                             call_targets.push((dst, 0.88, reason_label));
                         }
@@ -1456,7 +1463,7 @@ impl<'a> Call<'_, 'a> {
             }
             let short = scope.rsplit_cc().next().unwrap_or(scope);
             let class = sym_by_file_qname.get(&(*file_id, scope));
-            let inherited = class.map_or(Vec::new(), |class| repo.resolve_method_in_base_ids(class.id, callee_name));
+            let inherited = class.map_or(Vec::new(), |class| repo.resolve_method_in_base_ids(class.id, callee_name, &fits));
             let inherited: Vec<_> =
                 inherited.into_iter().filter(|s| fits(s)).map(|s| (s, 0.93, "inherited_self_method")).collect();
             if !inherited.is_empty() {
@@ -1474,6 +1481,13 @@ impl<'a> Call<'_, 'a> {
                 .collect();
             if !elsewhere.is_empty() && few(&elsewhere) {
                 return elsewhere.into_iter().map(|s| (s, 0.94, "split_impl_self_method")).collect();
+            }
+            let of_bases = match class {
+                Some(class) if src_file.language == Language::Kotlin => self.kotlin_extensions_of_bases(class),
+                _ => Vec::new(),
+            };
+            if !of_bases.is_empty() {
+                return of_bases.into_iter().map(|s| (s, 0.93, "inherited_self_method")).collect();
             }
             scope = scope.rsplit_once_cc().map_or("", |(around, _)| around);
         }

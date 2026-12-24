@@ -214,6 +214,7 @@ pub(super) fn link_property_read(
                     &class_bases,
                     &syms_by_type_method,
                     &file_by_id,
+                    |_| true,
                 ) {
                     if py_property_ids.contains(&dst.id) {
                         prop_hits.push((dst, 0.92, "py_property_inherited_self"));
@@ -279,6 +280,7 @@ pub(super) fn link_property_read(
                     &class_bases,
                     &syms_by_type_method,
                     &file_by_id,
+                    |_| true,
                 ) {
                     let lang_ok = file_by_id
                         .get(&dst.file_id)
@@ -461,6 +463,7 @@ pub(super) fn link_property_write(
                     &class_bases,
                     &syms_by_type_method,
                     &file_by_id,
+                    |_| true,
                 ) {
                     if py_setter_ids.contains(&dst.id) {
                         set_hits.push((dst, 0.92, "py_property_setter_inherited_self"));
@@ -518,6 +521,7 @@ pub(super) fn link_property_write(
                     &class_bases,
                     &syms_by_type_method,
                     &file_by_id,
+                    |_| true,
                 ) {
                     let lang_ok = file_by_id
                         .get(&dst.file_id)
@@ -641,6 +645,7 @@ pub(super) fn link_value(
                         &class_bases,
                         &syms_by_type_method,
                         &file_by_id,
+                        |_| true,
                     ) {
                         if Some(dst.id) != src_sym_id
                             && !(src_file.language == Language::Python
@@ -754,6 +759,7 @@ pub(super) fn link_value(
                     &class_bases,
                     &syms_by_type_method,
                     &file_by_id,
+                    |_| true,
                 ) {
                     if Some(dst.id) != src_sym_id {
                         val_hits.push((dst, 0.78, "ts_bound_method_ref"));

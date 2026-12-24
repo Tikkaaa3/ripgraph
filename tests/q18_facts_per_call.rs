@@ -830,3 +830,114 @@ fn a_function_named_like_a_type_leaves_the_type_its_bases() {
     ];
     assert_eq!(links(&files, files[1].0, "entries"), [(vec!["a/Base.kt:Base::entries".to_string()], CallResult::Linked)]);
 }
+
+/// A type is the class of the package or of an `import a.*`, for a value and for a base class.
+#[test]
+fn a_kotlin_type_name_means_what_the_package_and_the_imports_give() {
+    let files = [
+        ("a/Box.kt", "package a\nclass Box {\n  fun unpack(): Int = 1\n}\n"),
+        ("b/Box.kt", "package b\nopen class Box {\n  fun unpack(): Int = 2\n}\n"),
+        ("c/Use.kt", "package c\nimport b.*\nclass Crate : Box()\nfun one(box: Box) {\n  box.unpack()\n}\n"),
+        ("c/Near.kt", "package c\nfun two(crate: Crate) {\n  crate.unpack()\n}\n"),
+        ("a/Near.kt", "package a\nimport b.*\nfun three(box: Box) {\n  box.unpack()\n}\n"),
+    ];
+    let to = |file: &str| vec![(vec![format!("{file}:Box::unpack")], CallResult::Linked)];
+    assert_eq!(links(&files, "c/Use.kt", "unpack"), to("b/Box.kt"));
+    assert_eq!(links(&files, "c/Near.kt", "unpack"), to("b/Box.kt"));
+    // The package of the file comes before an `import b.*`.
+    assert_eq!(links(&files, "a/Near.kt", "unpack"), to("a/Box.kt"));
+}
+
+/// The members of an `expect` class are the ones that the `actual` class declares again.
+#[test]
+fn a_call_of_an_actual_member_is_one_of_the_expect_member() {
+    let files = [
+        ("src/commonMain/kotlin/p/Pool.kt", "package p\nexpect class Pool {\n  fun recycle(a: Int)\n}\n"),
+        ("src/jvmMain/kotlin/p/Pool.kt", "package p\nactual class Pool {\n  actual fun recycle(a: Int) {}\n}\n"),
+        ("src/jsMain/kotlin/p/Pool.kt", "package p\nactual class Pool {\n  actual fun recycle(a: Int) {}\n}\n"),
+        ("src/jvmMain/kotlin/p/Use.kt", "package p\nfun use(pool: Pool) {\n  pool.recycle(1)\n}\n"),
+    ];
+    let to = |file: &str| format!("{file}:Pool::recycle");
+    assert_eq!(link(&files, files[3].0, "recycle"), [to(files[0].0), to(files[1].0)]);
+}
+
+/// Kotlin picks the function that takes the arguments, in every step of the search.
+#[test]
+fn a_kotlin_call_means_a_function_that_takes_its_arguments() {
+    let one = |text: &str, callee: &str| {
+        let files = [
+            ("p/Box.kt", "package p\nopen class Base {\n  open fun load(a: Int, deep: Boolean = false) {}\n}\nclass Box : Base() {\n  override fun load(a: Int, deep: Boolean) {}\n  fun load(a: Int, b: Int, c: Int) {}\n  fun fill(a: Int) {}\n}\nfun Base.fill() {}\nfun Box.pad(text: String, by: Char = ',', end: String = \"),(\") {}\n"),
+            ("p/Scoped.kt", "package p\ncontext(user: Int)\nfun Box.check(a: Int, b: Int) {}\nfun (() -> Unit).later(at: Int) {}\n"),
+            ("p/Use.kt", text),
+        ];
+        links(&files, "p/Use.kt", callee).swap_remove(0)
+    };
+    let at = |names: &[&str]| (names.iter().map(|n| format!("p/{n}")).collect::<Vec<_>>(), CallResult::Linked);
+    // An `override` has the defaults of its base.
+    let call = |args: &str| format!("package p\nfun use(box: Box) {{\n  box.load({args})\n}}\n");
+    assert_eq!(one(&call("1"), "load"), at(&["Box.kt:Box::load"]));
+    assert_eq!(one(&call("1, true"), "load"), at(&["Box.kt:Box::load"]));
+    assert_eq!(one(&call("1, 2, 3, 4"), "load").0, [""; 0]);
+    // The member takes one argument, so this is the extension of the base class.
+    let fill = "package p\nfun use(box: Box) {\n  box.fill()\n}\n";
+    assert_eq!(one(fill, "fill"), at(&["Box.kt:Base::fill"]));
+    // Commas and brackets in a text separate nothing.
+    assert_eq!(one("package p\nfun use(box: Box) {\n  box.pad(\"a\")\n}\n", "pad"), at(&["Box.kt:Box::pad"]));
+    // What stands before `fun` and before the name is no parameter.
+    assert_eq!(one("package p\nfun use(box: Box) {\n  box.check(1, 2)\n}\n", "check"), at(&["Scoped.kt:Box::check"]));
+    assert_eq!(one("package p\nfun use(box: Box) {\n  box.check(1)\n}\n", "check").0, [""; 0]);
+}
+
+/// One with other parameters in an imported file does not end the search.
+#[test]
+fn a_function_with_other_parameters_does_not_hide_the_one_that_is_meant() {
+    let files = [
+        ("a/Near.kt", "package a\nclass Client\nfun Client.href(a: Int): Int = a\n"),
+        ("b/Far.kt", "package b\nfun href(a: Int, b: Int, c: Int) {}\n"),
+        ("a/Use.kt", "package a\nimport b.*\nimport a.Client\nfun use() {\n  href(1, 2, 3)\n}\n"),
+    ];
+    assert_eq!(links(&files, files[2].0, "href"), [(vec!["b/Far.kt:href".to_string()], CallResult::Linked)]);
+}
+
+/// `Policy.Handle(1)` fits a method of `Policy` and one of `Policy<T>`: neither is certain.
+#[test]
+fn a_member_of_two_c_sharp_types_of_one_name_is_a_guess() {
+    let files = [
+        ("a/Policy.cs", "namespace A;\npublic class Policy {\n  public static int Handle(int a) => a;\n  public static int Handle(int a, int b) => b;\n}\n"),
+        ("a/PolicyT.cs", "namespace A;\npublic class Policy<T> {\n  public static int Handle(int a) => a;\n  public static int Handle(int a, int b) => b;\n}\n"),
+        ("b/Use.cs", "using A;\nclass Use {\n  void Go() {\n    Policy.Handle(1);\n  }\n}\n"),
+    ];
+    let (found, result) = links(&files, files[2].0, "Handle").swap_remove(0);
+    assert_eq!(found, ["a/Policy.cs:Policy::Handle", "a/PolicyT.cs:Policy::Handle"]);
+    assert_eq!(result, CallResult::Guessed);
+}
+
+/// A member wins over an extension with the same parameters, so one beside it takes other types.
+#[test]
+fn a_kotlin_extension_next_to_a_member_can_be_the_one_that_is_meant() {
+    let files = [
+        ("p/Request.kt", "package p\nopen class Request {\n  fun url(block: () -> Unit) {}\n  fun close() {}\n}\nfun Request.close() {}\n"),
+        ("p/Text.kt", "package p\nfun Request.url(text: String) {}\nfun Request.stop(why: String) {}\n"),
+        ("p/Use.kt", "package p\nfun use(r: Request) {\n  r.url(\"a\")\n  r.close()\n}\n"),
+        ("p/Post.kt", "package p\nclass Post : Request() {\n  fun send() {\n    stop(\"a\")\n  }\n}\n"),
+    ];
+    let both = vec!["p/Request.kt:Request::url".to_string(), "p/Text.kt:Request::url".to_string()];
+    assert_eq!(links(&files, "p/Use.kt", "url"), [(both, CallResult::Guessed)]);
+    // Without parameters both take the same: it is the member.
+    assert_eq!(links(&files, "p/Use.kt", "close"), [(vec!["p/Request.kt:Request::close".to_string()], CallResult::Linked)]);
+    // A class calls the extensions of its bases by their name alone.
+    assert_eq!(links(&files, "p/Post.kt", "stop"), [(vec!["p/Text.kt:Request::stop".to_string()], CallResult::Linked)]);
+}
+
+/// Wasm code does not see an extension that only JS has.
+#[test]
+fn a_kotlin_extension_of_another_platform_is_not_seen() {
+    let files = [
+        ("src/commonMain/kotlin/p/Reader.kt", "package p\ninterface Reader {\n  fun size(): Int\n}\n"),
+        ("src/jsMain/kotlin/p/Reader.js.kt", "package p\nfun Reader.pull(a: Int) {}\n"),
+        ("src/wasmJsMain/kotlin/p/Use.kt", "package p\nfun use(r: Reader) {\n  r.pull(1)\n}\n"),
+        ("src/jsMain/kotlin/p/Use.kt", "package p\nfun use(r: Reader) {\n  r.pull(1)\n}\n"),
+    ];
+    assert_eq!(links(&files, files[2].0, "pull")[0].0, [""; 0]);
+    assert_eq!(link(&files, files[3].0, "pull"), ["src/jsMain/kotlin/p/Reader.js.kt:Reader::pull"]);
+}

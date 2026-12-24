@@ -323,7 +323,7 @@ pub(super) fn on_imported_name<'a>(
                             });
                         rust_type = imp_cls.filter(|_| src_file.language == Language::Rust);
                         if let Some(cls) = imp_cls {
-                            for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
+                            for dst in repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)) {
                                 found.resolved.push((dst, 0.94, "imported_type_inherited_method"));
                             }
                             if found.resolved.is_empty() {
@@ -336,6 +336,7 @@ pub(super) fn on_imported_name<'a>(
                                     &class_bases,
                                     &syms_by_type_method,
                                     &file_by_id,
+                                    |m| cx.takes(m),
                                 ) {
                                     found.resolved.push((
                                         dst,
@@ -445,6 +446,7 @@ pub(super) fn on_imported_name<'a>(
                                     &class_bases,
                                     &syms_by_type_method,
                                     &file_by_id,
+                                    |m| cx.takes(m),
                                 ) {
                                     found.resolved.push((dst, 0.92, "imported_singleton_inherited"));
                                 }

@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "81";
+const SCHEMA_VERSION: &str = "82";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -378,6 +378,8 @@ pub const SYM_FLAG_PROPERTY: u16 = 1 << 1;
 pub const SYM_FLAG_SETTER: u16 = 1 << 2;
 pub const SYM_FLAG_EXPORT_DEFAULT: u16 = 1 << 3;
 pub const SYM_FLAG_PUB_VIS: u16 = 1 << 4;
+/// Kotlin's use of that bit: a function that says `override`.
+pub const SYM_FLAG_KT_OVERRIDE: u16 = SYM_FLAG_PUB_VIS;
 pub const SYM_FLAG_RUST_SELF_PARAM: u16 = 1 << 5;
 /// Kotlin's use of that bit: an extension of a builtin type (`fun String.toPath()`), whose owner is
 /// the class it is declared in, if any.
@@ -567,6 +569,11 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_kt_actual(&self) -> bool {
         (self.flags & SYM_FLAG_KT_ACTUAL) != 0
+    }
+    /// Only of a Kotlin symbol.
+    #[inline]
+    pub fn is_kt_override(&self) -> bool {
+        (self.flags & SYM_FLAG_KT_OVERRIDE) != 0
     }
     #[inline]
     pub fn is_kt_ext(&self) -> bool {
@@ -3538,7 +3545,7 @@ impl GraphStore {
                 lang,
                 Language::Java | Language::CSharp | Language::Cpp | Language::C | Language::Kotlin
             ) {
-                if let Some((amin, amax)) = interface::parse_param_arity(kind, &sig) {
+                if let Some((amin, amax)) = interface::parse_param_arity(lang, kind, &sig) {
                     flags |= SYM_FLAG_HAS_ARITY;
                     (amin, amax)
                 } else {

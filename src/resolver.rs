@@ -29,7 +29,7 @@ use modules::*;
 use types::*;
 pub use config::config_fingerprint;
 pub(crate) use config::{config_scan, config_scan_from_persisted, invalidate_config_scan, seed_config_scan};
-pub(crate) use modules::swift_target;
+pub(crate) use modules::{kotlin_platforms_meet, swift_target};
 pub(crate) use types::{extract_signature_return_type, rust_sig_has_self_param};
 
 type BarrelNamed = HashMap<i64, BarrelBinds>;
@@ -802,7 +802,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             s.arity_min = fewest.unwrap_or(u8::MAX).min(s.arity_min);
         }
     }
+    kotlin_members_of_expect(&mut symbols);
     kotlin_defaults_of_expect(&mut symbols);
+    kotlin_defaults_of_base(&mut symbols, &raw_supertypes, &files);
     let symbols = symbols;
     // Frozen into one sorted array and string buffer per map: they live through every layer.
     // Each file's maps freeze independently, so the files are spread over the thread pool.
@@ -2724,6 +2726,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         file_by_id: &file_by_id,
         kotlin_package: &kotlin_package,
     };
+    let kotlin =
+        KotlinScope { package: &kotlin_package, star_packages: &kotlin_star_pkgs, named: &kotlin_named_imports };
     // A library's base (`java.io.Reader`) must not lead to the repo class of that name.
     let library_base = |fid: i64, base: &str| {
         file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))
@@ -2733,7 +2737,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // `block.cpp`), with the name of the class.
     let mut outside: Vec<(&ResolverSymbol, &str)> = Vec::new();
     for s in &symbols {
-        if s.is_type_checking() || s.is_nested_local() || s.kind.is_non_callable_member() {
+        // An extension is no member of its type, also not next to it in one file.
+        if s.is_type_checking() || s.is_nested_local() || s.kind.is_non_callable_member() || s.is_kt_ext() {
             continue;
         }
         if let Some((owner_qname, _)) = s
@@ -3004,6 +3009,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
 
+            // Kotlin: a class of the package, or of a package imported with `.*`.
+            if let Some(file) = src_file_opt.filter(|f| f.language == Language::Kotlin) {
+                if scoped_chosen.is_empty() && supertype_name == short_sup {
+                    let can_be = |s: &ResolverSymbol| Some(s.id) != src_sym_id && is_class_like(s);
+                    scoped_chosen = kotlin.nearest(file, short_sup, can_be, &syms_by_name, &file_by_id);
+                }
+            }
             // Ruby looks a constant up in the enclosing namespaces, innermost first: `class Child
             // < Base` in `Grape::Validators` is `Grape::Validators::Base`, not another `Base`.
             if scoped_chosen.is_empty()
@@ -3240,6 +3252,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         && dst.is_kt_expect()
                         && kotlin_package.get(&s.file_id) == kotlin_package.get(&dst.file_id)
                         && dst.kind == s.kind
+                        && dst.arity_max == s.arity_max
                         && dst.qualified_name() == s.qualified_name()
                     {
                         let b_entry = resolved_bases_by_sym_id.entry(s.id).or_default();
@@ -3596,8 +3609,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         py_plain_attr_names: &py_plain_attr_names,
         java_overload_params: &java_overload_params,
         kotlin_package: &kotlin_package,
-        kotlin_star_pkgs: &kotlin_star_pkgs,
-        kotlin_named_imports: &kotlin_named_imports,
+        kotlin,
         kotlin_lambda_recv: &kotlin_lambda_recv,
         kotlin_lambda_recv_by_file: &kotlin_lambda_recv_by_file,
         declared: &declared,

@@ -18,6 +18,7 @@ use construct::*;
 pub(super) use cpp::CppNames;
 use cpp::*;
 use guesses::*;
+pub(super) use kotlin::KotlinScope;
 use members::*;
 use overrides::*;
 use paths::*;
@@ -99,8 +100,7 @@ pub(super) struct Repo<'a> {
     // Java, Kotlin
     pub(super) java_overload_params: &'a HashMap<i64, crate::java_overload::JavaParams>,
     pub(super) kotlin_package: &'a HashMap<i64, usize>,
-    pub(super) kotlin_star_pkgs: &'a HashMap<i64, Vec<usize>>,
-    pub(super) kotlin_named_imports: &'a HashMap<(i64, usize), Vec<Box<str>>>,
+    pub(super) kotlin: KotlinScope<'a>,
     pub(super) kotlin_lambda_recv: &'a HashMap<&'a str, Vec<&'a str>>,
     pub(super) kotlin_lambda_recv_by_file: &'a HashMap<(i64, &'a str), Vec<&'a str>>,
     // C#, PHP
@@ -156,7 +156,13 @@ impl<'a> Repo<'a> {
     }
 
     /// Walk exact resolved base `sym_id`s (BFS up to depth 6, returning matches at first matching depth)
-    pub(super) fn resolve_method_in_base_ids(&self, start_cls_id: i64, meth_name: &str) -> Vec<&'a ResolverSymbol> {
+    /// among those that `fits` takes.
+    pub(super) fn resolve_method_in_base_ids(
+        &self,
+        start_cls_id: i64,
+        meth_name: &str,
+        fits: impl Fn(&ResolverSymbol) -> bool,
+    ) -> Vec<&'a ResolverSymbol> {
         let &Repo { methods_by_class_id, resolved_bases_by_sym_id, .. } = self;
         let mut visited: HashSet<i64> = HashSet::new();
         let mut queue: std::collections::VecDeque<(i64, usize)> =
@@ -183,7 +189,7 @@ impl<'a> Repo<'a> {
                         methods_by_class_id.get(&(base_id, meth_name))
                     {
                         for m in mlist {
-                            if !found.iter().any(|x| x.id == m.id) {
+                            if fits(m) && !found.iter().any(|x| x.id == m.id) {
                                 found.push(*m);
                                 found_depth = Some(depth + 1);
                             }
@@ -235,7 +241,7 @@ impl<'a> Repo<'a> {
                 && self.kotlin_package.contains_key(&s.file_id)
                 && matches!(s.kind, SymbolKind::Function | SymbolKind::Class)
                 && s.qualified_name() == s.name()
-                && self.kotlin_scope(src.id, s).is_none())
+                && self.kotlin.level(src.id, s).is_none())
     }
 
     /// Ruby: `describe 'x' do def output .. end end`. No other file sees such a method, and other
@@ -470,7 +476,7 @@ impl<'c, 'a> File<'c, 'a> {
     /// A Kotlin top-level function of file `id` named `name` is in scope here: same file or
     /// package, or its package imported with `.*` or the name imported.
     pub(super) fn kotlin_fn_visible(&self, id: i64, name: &str) -> bool {
-        self.repo.kotlin_name_scope(*self.file_id, id, name).is_some()
+        self.repo.kotlin.level_of(*self.file_id, id, name).is_some()
     }
 
     /// The member can be used here. A private one of another file is not even a candidate: it
@@ -481,6 +487,8 @@ impl<'c, 'a> File<'c, 'a> {
         let id = member.file_id;
         id == *file_id
             || !member.file_private
+                && (src_file.language != Language::Kotlin
+                    || kotlin_platforms_compatible(&src_file.path, member, repo.path_of(member)))
                 && (file_imports.is_some_and(|set| set.contains(&id))
                     || match src_file.language {
                         Language::Swift => swift_targets.get(file_id) == swift_targets.get(&id),
@@ -970,6 +978,12 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     /// No file can use another file's private member, however the receiver was typed.
+    /// Whether a function takes the arguments of the call, in a language that picks one of several
+    /// functions by them.
+    pub(super) fn takes(&self, dst: &ResolverSymbol) -> bool {
+        !picks_by_arg_count(self.file.src_file.language) || self.arg_count.is_none_or(|k| dst.matches_arity(k))
+    }
+
     pub(super) fn closed_here(&self, dst: &ResolverSymbol) -> bool {
         let &Call { file, .. } = self;
         let &File { file_id, .. } = file;

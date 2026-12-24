@@ -260,7 +260,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                 }
                 if found.resolved.is_empty() {
                     if let Some(cls) = self_cls {
-                        for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
+                        for dst in repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)) {
                             found.resolved.push((dst, 0.94, "inherited_self_method"));
                         }
                     } else {
@@ -273,6 +273,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                             &class_bases,
                             &syms_by_type_method,
                             &file_by_id,
+                            |m| cx.takes(m),
                         ) {
                             found.resolved.push((dst, 0.94, "inherited_self_method"));
                         }
@@ -293,7 +294,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
             .or_else(|| owner_caller.rsplit_once('.'))
         {
             if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
-                for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
+                for dst in repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)) {
                     found.resolved.push((dst, 0.95, "super_method"));
                 }
                 found.super_of = Some(cls.id);
@@ -308,6 +309,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                     &class_bases,
                     &syms_by_type_method,
                     &file_by_id,
+                    |m| cx.takes(m),
                 ) {
                     found.resolved.push((dst, 0.95, "super_method"));
                 }

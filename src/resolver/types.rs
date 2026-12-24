@@ -521,6 +521,7 @@ pub(super) fn resolve_in_ancestors<'a>(
     class_bases: &HashMap<&str, Vec<(i64, &str, Vec<&str>)>>,
     syms_by_type_method: &SymsByTypeMethod<'a>,
     file_by_id: &HashMap<i64, &FileRecord>,
+    fits: impl Fn(&ResolverSymbol) -> bool,
 ) -> Vec<&'a ResolverSymbol> {
     let owner_short = owner
         .rsplit_cc()
@@ -559,6 +560,7 @@ pub(super) fn resolve_in_ancestors<'a>(
 
     while let Some((anc, depth)) = queue.pop_front() {
         if let Some(list) = syms_by_type_method.get(&(anc.as_str(), callee_name)) {
+            let list: Vec<&'a ResolverSymbol> = list.iter().copied().filter(|s| fits(s)).collect();
             let scoped: Vec<&'a ResolverSymbol> = list
                 .iter()
                 .copied()
@@ -586,8 +588,8 @@ pub(super) fn resolve_in_ancestors<'a>(
             if !prod.is_empty() && few(&prod) {
                 return prod;
             }
-            if few(list) {
-                return list.to_vec();
+            if !list.is_empty() && few(&list) {
+                return list;
             }
         }
         if depth < 6 {

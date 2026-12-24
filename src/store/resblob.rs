@@ -217,7 +217,7 @@ pub(crate) fn encode_with_fingerprints(
             None => 0,
         };
         let arity = if track_arity {
-            super::interface::parse_param_arity(s.kind, header)
+            super::interface::parse_param_arity(pf.language, s.kind, header)
         } else {
             None
         };

@@ -2479,9 +2479,8 @@ impl CodeGraph {
             })
             .unwrap_or_default();
 
-        // A Kotlin `actual` is also reached through calls to its `expect` (the resolver links a
-        // call in shared code to the `expect` only). Keep a caller of the `expect` unless it sits
-        // closer to another `actual` of it than to the target (a sibling platform source set).
+        // A Kotlin `actual` is also reached through calls to its `expect`. Not by a caller for other
+        // platforms, or one that sits closer to another `actual` of it than to the target.
         let mut via_expect_eidxs: Vec<usize> = Vec::new();
         for &oi in self.sym_out.get(&target.id).map(|v| v.as_slice()).unwrap_or(&[]) {
             let oe = &self.edges[oi];
@@ -2511,6 +2510,9 @@ impl CodeGraph {
                 let Some(cf) = self.files.get(&e.src_file_id) else {
                     continue;
                 };
+                if !crate::resolver::kotlin_platforms_meet(&cf.path, &target.file_path) {
+                    continue;
+                }
                 let own = shared_dir_prefix_depth(&cf.path, &target.file_path);
                 if other_actual_paths
                     .iter()

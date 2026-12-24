@@ -178,6 +178,11 @@ fn kotlin_source_set(path: &str) -> Option<(u8, usize)> {
     None
 }
 
+/// Whether two Kotlin files are built for a common platform, as far as their paths say.
+pub(crate) fn kotlin_platforms_meet(a: &str, b: &str) -> bool {
+    kotlin_platforms(a).zip(kotlin_platforms(b)).is_none_or(|(a, b)| a & b != 0)
+}
+
 /// A Kotlin file at `caller` can reach the declaration `s` at `decl`: every platform of the caller has
 /// it. One is enough for an `actual` declaration, reached through its `expect` one, and for a member,
 /// which may override one that the caller knows.
@@ -192,21 +197,30 @@ pub(super) fn kotlin_platforms_compatible(caller: &str, s: &ResolverSymbol, decl
     }
 }
 
+/// Kotlin: the members of an `expect` class do not say `expect` themselves.
+pub(super) fn kotlin_members_of_expect(symbols: &mut [ResolverSymbol]) {
+    let classes: HashSet<(i64, String)> = symbols
+        .iter()
+        .filter(|s| s.is_kt_expect() && !matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+        .map(|s| (s.file_id, s.qualified_name().to_string()))
+        .collect();
+    if classes.is_empty() {
+        return;
+    }
+    let files: HashSet<i64> = classes.iter().map(|(file, _)| *file).collect();
+    for s in symbols.iter_mut().filter(|s| files.contains(&s.file_id)) {
+        let around = std::iter::successors(s.qualified_name().rsplit_once_cc(), |(owner, _)| owner.rsplit_once_cc());
+        if around.into_iter().any(|(owner, _)| classes.contains(&(s.file_id, owner.to_string()))) {
+            s.flags |= crate::store::SYM_FLAG_KT_EXPECT;
+        }
+    }
+}
+
 /// Kotlin: only the `expect` declaration says which parameters have a default. An `actual` one with
 /// as many parameters takes as few arguments.
 pub(super) fn kotlin_defaults_of_expect(symbols: &mut [ResolverSymbol]) {
-    if !symbols.iter().any(|s| s.is_kt_expect()) {
-        return;
-    }
-    // The members of an `expect` class do not say `expect` themselves.
-    let classes: HashSet<(i64, &str)> =
-        symbols.iter().filter(|s| s.is_kt_expect()).map(|s| (s.file_id, s.qualified_name())).collect();
-    let is_expected = |s: &ResolverSymbol| {
-        let owner = s.qualified_name().rsplit_once_cc().map(|(owner, _)| owner);
-        s.is_kt_expect() || owner.is_some_and(|owner| classes.contains(&(s.file_id, owner)))
-    };
     let mut fewest: HashMap<(&str, u8), u8> = HashMap::default();
-    for s in symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && is_expected(s)) {
+    for s in symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && s.is_kt_expect()) {
         let min = fewest.entry((s.qualified_name(), s.arity_max)).or_insert(s.arity_min);
         *min = s.arity_min.min(*min);
     }
@@ -214,6 +228,57 @@ pub(super) fn kotlin_defaults_of_expect(symbols: &mut [ResolverSymbol]) {
     let actual = symbols.iter().enumerate().filter(|(_, s)| s.is_kt_actual());
     let lower: Vec<(usize, u8)> =
         actual.filter_map(|(i, s)| of_expect(s).filter(|min| *min < s.arity_min).map(|min| (i, min))).collect();
+    for (i, min) in lower {
+        symbols[i].arity_min = min;
+    }
+}
+
+/// Kotlin: a function that overrides another must not repeat its defaults. It takes as few arguments
+/// as the one of the nearest base that has as many parameters, or any number up to its own when that
+/// base is not in the repo.
+pub(super) fn kotlin_defaults_of_base(symbols: &mut [ResolverSymbol], supertypes: &[(i64, String, String)], files: &[FileRecord]) {
+    let kotlin: HashSet<i64> = files.iter().filter(|f| f.language == Language::Kotlin).map(|f| f.id).collect();
+    let is_member = |s: &ResolverSymbol| s.kind == SymbolKind::Method && !s.is_kt_ext() && kotlin.contains(&s.file_id);
+    fn class_of(s: &ResolverSymbol) -> Option<&str> {
+        s.qualified_name().rsplit_once_cc().map(|(owner, _)| owner.rsplit_cc().next().unwrap_or(owner))
+    }
+    let overriding: HashSet<&str> =
+        symbols.iter().filter(|s| is_member(s) && s.is_kt_override() && s.arity_min > 0).map(|s| s.name()).collect();
+    if overriding.is_empty() {
+        return;
+    }
+    let mut bases: HashMap<&str, Vec<&str>> = HashMap::default();
+    for (_, class, base) in supertypes.iter().filter(|(file, ..)| kotlin.contains(file)) {
+        bases.entry(class.rsplit_cc().next().unwrap_or(class)).or_default().push(base.rsplit('.').next().unwrap_or(base));
+    }
+    let mut declared: HashMap<(&str, &str, u8), u8> = HashMap::default();
+    for s in symbols.iter().filter(|s| is_member(s) && !s.is_kt_override() && overriding.contains(s.name())) {
+        let Some(class) = class_of(s) else { continue };
+        let min = declared.entry((class, s.name(), s.arity_max)).or_insert(s.arity_min);
+        *min = s.arity_min.min(*min);
+    }
+    let fewest = |s: &ResolverSymbol| {
+        let mut above = vec![class_of(s)?];
+        let mut min = None;
+        let mut at = 0;
+        while at < above.len() {
+            for base in bases.get(above[at]).into_iter().flatten() {
+                if !above.contains(base) {
+                    above.push(base);
+                }
+            }
+            let own = declared.get(&(above[at], s.name(), s.arity_max)).filter(|_| at > 0).copied();
+            min = min.into_iter().chain(own).min();
+            at += 1;
+        }
+        Some(min.unwrap_or(0))
+    };
+    let lower: Vec<(usize, u8)> = symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_member(s) && s.is_kt_override())
+        .filter_map(|(i, s)| fewest(s).filter(|min| *min < s.arity_min).map(|min| (i, min)))
+        .collect();
     for (i, min) in lower {
         symbols[i].arity_min = min;
     }

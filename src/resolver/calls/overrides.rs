@@ -212,14 +212,14 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             if !d.is_kt_actual() {
                 continue;
             }
-            let expect = syms_by_name.get(d.name()).into_iter().flatten().copied().find(|e| {
+            let expect = syms_by_name.get(d.name()).into_iter().flatten().copied().filter(|e| {
                 e.is_kt_expect()
                     && e.kind == d.kind
                     && e.arity_max == d.arity_max
                     && e.qualified_name() == d.qualified_name()
                     && kotlin_package.get(&e.file_id) == kotlin_package.get(&d.file_id)
             });
-            if let Some(e) = expect {
+            for e in expect {
                 if seen.insert(e.id) {
                     extra.push((e, w, why));
                 }

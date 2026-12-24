@@ -186,7 +186,7 @@ pub(super) fn drop_library_names(cx: &Call, found: &mut Found) {
     let &File { repo, src_file, file_id, .. } = file;
     let &Repo { library_types, .. } = repo;
     // However the receiver was typed.
-    found.resolved.retain(|(dst, _, _)| !cx.closed_here(dst));
+    found.resolved.retain(|(dst, _, _)| !cx.closed_here(dst) && (!dst.is_kt_ext() || file.extension_visible(dst)));
 
     // `import kotlinx.coroutines.delay`: a call by that name is the library's, so a repo
     // declaration found by name alone is not it. What the calling class, its supertypes or the
