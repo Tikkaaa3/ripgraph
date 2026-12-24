@@ -774,9 +774,14 @@ fn literal_end(b: &[u8], i: usize) -> Option<usize> {
 
 /// The end of the preprocessor line that starts at `i`, with the lines that it goes on in.
 fn directive_end(b: &[u8], mut i: usize) -> usize {
+    // The last character of the line that is no space.
+    let mut last = 0;
     while i < b.len() {
-        if b[i] == b'\n' && !b[..i].trim_ascii_end().ends_with(b"\\") {
-            break;
+        match b[i] {
+            b'\n' if last != b'\\' => break,
+            b'\n' => last = 0,
+            c if !c.is_ascii_whitespace() => last = c,
+            _ => {}
         }
         i += 1;
     }
@@ -803,23 +808,29 @@ fn next_code(text: &[u8]) -> &[u8] {
     next
 }
 
-/// The place behind the `)` of the `(` at `open`.
-fn paren_end(b: &[u8], open: usize) -> Option<usize> {
-    let (mut depth, mut i) = (0i32, open);
+/// Each `(` that is closed, and the place behind its `)`, in the order of the text.
+fn paren_ends(b: &[u8]) -> Vec<(u32, u32)> {
+    let (mut open, mut ends, mut i): (Vec<u32>, Vec<(u32, u32)>, usize) = Default::default();
+    let mut line_start = true;
     while i < b.len() {
+        if let Some(end) = if line_start && b[i] == b'#' { Some(directive_end(b, i)) } else { comment_end(b, i) } {
+            i = end;
+            continue;
+        }
+        line_start = b[i] == b'\n' || line_start && b[i].is_ascii_whitespace();
         match b[i] {
             b'"' | b'\'' => {
                 i = literal_end(b, i).unwrap_or(i + 1);
                 continue;
             }
-            b'(' => depth += 1,
-            b')' if depth == 1 => return Some(i + 1),
-            b')' => depth -= 1,
+            b'(' => open.push(i as u32),
+            b')' => ends.extend(open.pop().map(|open| (open, i as u32 + 1))),
             _ => {}
         }
         i += 1;
     }
-    None
+    ends.sort_unstable();
+    ends
 }
 
 /// A branch of an `#if`.
@@ -1014,6 +1025,12 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
     let mut class_head = false;
     let n = b.len();
     let mut out: Option<Vec<u8>> = None;
+    let parens = std::cell::OnceCell::new();
+    let paren_end = |open: usize| {
+        let ends: &Vec<(u32, u32)> = parens.get_or_init(|| paren_ends(b));
+        let at = ends.binary_search_by_key(&(open as u32), |&(from, _)| from).ok()?;
+        Some(ends[at].1 as usize)
+    };
     let mut i = 0usize;
     let mut at_line_start = true;
 
@@ -1099,7 +1116,7 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
             let noop = ctx.noop_func_macros.contains(ident) || matches!(ident, "__attribute__" | "__declspec");
             let alone = matches!(before, 0 | b';' | b'{' | b'}' | b':') && ident.len() > 3 && is_macro_name(ident);
             let end = if next.first() == Some(&b'(') && (noop || alone || of_class) {
-                paren_end(b, n - next.len()).filter(|end| {
+                paren_end(n - next.len()).filter(|end| {
                     let after = next_code(&b[*end..]);
                     let in_class = class_bodies.last() == Some(&true);
                     noop || of_class && starts_class(after) || alone && (starts_statement(after) || in_class && starts_member(after))
