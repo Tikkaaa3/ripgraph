@@ -774,9 +774,25 @@ impl<'c, 'a> Call<'c, 'a> {
     /// The Java overload the argument types prove, when the call shows them.
     pub(super) fn java_pick(&self, cands: &[&ResolverSymbol]) -> Option<usize> {
         let &Call { file, call_labels, .. } = self;
-        let &Repo { supertypes_by_class, known_class_names, java_overload_params, .. } = file.repo;
+        let &Repo {
+            supertypes_by_class, known_class_names, java_overload_params, syms_by_name, fn_return_type_by_owner, ..
+        } = file.repo;
         let hints = call_labels.as_deref()?.strip_prefix("@jargs:")?;
-        let hints: Vec<&str> = hints.split(',').collect();
+        // `~Duration:Duration`: not if the repo has a class `Duration`, `~toFile():File`: not if a
+        // method `toFile` of the repo gives something else.
+        let is_of_jdk = |name: &str, ty: &str| match name.strip_suffix("()") {
+            None => file.repo.library_types.library_names.contains(&(*file.file_id, name)) || !known_class_names.contains(name),
+            Some(method) => !syms_by_name.get(method).into_iter().flatten().any(|s| {
+                let owner = s.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner.rsplit_cc().next().unwrap_or(owner));
+                fn_return_type_by_owner.get(&(owner, method)).is_some_and(|gives| *gives != ty)
+            }),
+        };
+        let mut hints: Vec<&str> = hints.split(',').collect();
+        for hint in &mut hints {
+            if let Some((name, ty)) = hint.strip_prefix(crate::java_overload::JDK_HINT).and_then(|hint| hint.split_once(':')) {
+                *hint = if is_of_jdk(name, ty) { ty } else { "?" };
+            }
+        }
         let types = crate::java_overload::JavaTypes {
             supertypes: &|c| supertypes_by_class.get(c),
             is_repo_class: &|c| known_class_names.contains(c),

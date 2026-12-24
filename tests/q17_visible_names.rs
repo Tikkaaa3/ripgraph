@@ -691,3 +691,25 @@ fn a_cpp_field_named_like_a_class_is_not_built() {
     assert_eq!(go("struct Row : Count {\n    Row() : Count(42) {}\n};\n"), built);
     assert_eq!(go("struct Row {\n    int count;\n    Row() : count(1) { use(Count(42)); }\n};\n"), built);
 }
+
+#[test]
+fn a_java_argument_has_a_type_of_the_jdk_only_if_the_repo_has_no_other() {
+    // The number of overloads of `put(one)` and `put(two)` that `put(arg)` links to.
+    let linked = |one: &str, two: &str, doc: &str, arg: &str| {
+        let user = format!("package p;\nclass User {{\n  static void put({one} a) {{}}\n  static void put({two} a) {{}}\n}}\n");
+        let go = format!("package p;\nclass Go {{\n  void go(Doc d) {{ User.put({arg}); }}\n}}\n");
+        let tmp = TempDir::new().unwrap();
+        let store = index(tmp.path(), &[("p/User.java", &user), ("p/Go.java", &go), ("p/Doc.java", &format!("package p;\npublic class {doc}\n"))]);
+        let puts: Vec<i64> = store.all_symbols().unwrap().iter().filter(|s| s.name == "put").map(|s| s.id).collect();
+        store.all_edges().unwrap().iter().filter(|e| e.line == Some(3) && e.dst_symbol_id.is_some_and(|id| puts.contains(&id))).count()
+    };
+    assert_eq!(linked("File", "Level", "Doc {}", "d.toFile()"), 1);
+    assert_eq!(linked("File", "Level", "Doc { public Level toFile() { return null; } }", "d.toFile()"), 2);
+    assert_eq!(linked("java.time.Duration", "long", "Doc {}", "Duration.ZERO"), 1);
+    assert_eq!(linked("java.time.Duration", "long", "Duration { public static final long ZERO = 0; }", "Duration.ZERO"), 2);
+    // `ROUND_UP` is an `int`, `ZERO` is not.
+    assert_eq!(linked("java.math.BigDecimal", "int", "Doc {}", "BigDecimal.ZERO"), 1);
+    assert_eq!(linked("java.math.BigDecimal", "int", "Doc {}", "BigDecimal.ROUND_UP"), 2);
+    // Every class has `toString()`.
+    assert_eq!(linked("String", "Level", "Doc { public String toString() { return null; } }", "d.toString()"), 1);
+}

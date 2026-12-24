@@ -156,13 +156,17 @@ fn type_var_bounds(head: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// In front of a hint from the tables of the JDK, which holds only if the repo has no class or method
+/// of that name: `~Duration:Duration`, `~toFile():File`.
+pub(crate) const JDK_HINT: char = '~';
+
 /// The type of a constant that a JDK class declares (`BigInteger.ZERO`, `Integer.MAX_VALUE`).
 pub(crate) fn jdk_constant(class: &str, name: &str) -> Option<&'static str> {
     if !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && name != "NaN" {
         return None;
     }
     Some(match class {
-        "Boolean" => "Boolean",
+        "Boolean" if matches!(name, "TRUE" | "FALSE") => "Boolean",
         "StandardCharsets" => "Charset",
         "Byte" | "Short" | "Character" | "Integer" | "Long" | "Float" | "Double" => match name {
             "SIZE" | "BYTES" => "int",
@@ -170,14 +174,15 @@ pub(crate) fn jdk_constant(class: &str, name: &str) -> Option<&'static str> {
             "POSITIVE_INFINITY" | "NEGATIVE_INFINITY" | "MIN_NORMAL" => unboxed(class)?,
             _ => return None,
         },
-        "BigDecimal" => "BigDecimal",
-        "BigInteger" => "BigInteger",
-        "Duration" => "Duration",
-        "Instant" => "Instant",
-        "LocalDate" => "LocalDate",
-        "LocalDateTime" => "LocalDateTime",
-        "LocalTime" => "LocalTime",
-        "Locale" => "Locale",
+        // `BigDecimal.ROUND_UP` is an `int`.
+        "BigDecimal" if matches!(name, "ZERO" | "ONE" | "TWO" | "TEN") => "BigDecimal",
+        "BigInteger" if matches!(name, "ZERO" | "ONE" | "TWO" | "TEN") => "BigInteger",
+        "Duration" if name == "ZERO" => "Duration",
+        "Instant" if matches!(name, "EPOCH" | "MIN" | "MAX") => "Instant",
+        "LocalDate" if matches!(name, "EPOCH" | "MIN" | "MAX") => "LocalDate",
+        "LocalDateTime" if matches!(name, "MIN" | "MAX") => "LocalDateTime",
+        "LocalTime" if matches!(name, "MIN" | "MAX" | "MIDNIGHT" | "NOON") => "LocalTime",
+        "Locale" if !name.ends_with("_EXTENSION") => "Locale",
         "TimeUnit" => "TimeUnit",
         _ => return None,
     })
@@ -540,6 +545,8 @@ mod tests {
         assert_eq!(jdk_constant("Integer", "MAX_VALUE"), Some("int"));
         assert_eq!(jdk_constant("Long", "BYTES"), Some("int"));
         assert_eq!(jdk_constant("Integer", "TYPE"), None);
+        assert_eq!(jdk_constant("BigDecimal", "ROUND_UP"), None);
+        assert_eq!(jdk_constant("Locale", "PRIVATE_USE_EXTENSION"), None);
         assert_eq!(jdk_constant("Widget", "ZERO"), None);
         assert_eq!(jdk_result(Some("Date"), "getTime"), Some("long"));
         assert_eq!(jdk_result(Some("Calendar"), "getTime"), Some("Date"));

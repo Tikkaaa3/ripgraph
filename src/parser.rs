@@ -7377,7 +7377,10 @@ fn java_arg_type_hints<'a, 't>(call: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opti
                     }
                     (Some(o), Some(nm)) if a.child_by_field_id(ctx.ids.f_arguments).is_some_and(|args| args.named_child_count() == 0) => {
                         let of = (ctx.kind_of(o) == "identifier").then(|| ctx.java_local_hint(ctx.text(o).trim(), a.start_byte()));
-                        crate::java_overload::jdk_result(of.flatten(), nm).map(str::to_string)
+                        let ty = crate::java_overload::jdk_result(of.flatten(), nm);
+                        // Every class has these two.
+                        let is_sure = matches!(nm, "toString" | "hashCode");
+                        ty.map(|ty| if is_sure { ty.to_string() } else { format!("{}{nm}():{ty}", crate::java_overload::JDK_HINT) })
                     }
                     _ => None,
                 }
@@ -7385,7 +7388,8 @@ fn java_arg_type_hints<'a, 't>(call: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opti
             "field_access" => {
                 let class = a.child_by_field_id(ctx.ids.f_object).map(|o| ctx.text(o).trim());
                 let name = a.child_by_field_id(ctx.ids.f_field).map(|f| ctx.text(f).trim());
-                class.zip(name).and_then(|(class, name)| crate::java_overload::jdk_constant(class, name)).map(str::to_string)
+                let class = class.zip(name).and_then(|(class, name)| Some((class, crate::java_overload::jdk_constant(class, name)?)));
+                class.map(|(class, ty)| format!("{}{class}:{ty}", crate::java_overload::JDK_HINT))
             }
             _ => None,
         };
