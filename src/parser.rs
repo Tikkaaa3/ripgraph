@@ -2586,6 +2586,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         (Language::Go, "import_spec") => {
             extract_go_import(node, ctx);
         }
+        (Language::Go, "package_clause") => {
+            if ctx.file_is_test && ctx.text(node).trim_end().ends_with("_test") {
+                ctx.field_types.push((GO_OUTSIDE_TEST.to_string(), String::new(), String::new()));
+            }
+        }
         // The file's namespace, for `impact` to tell which files see its types.
         (Language::CSharp, "namespace_declaration" | "file_scoped_namespace_declaration") => {
             if let Some(n) = node.child_by_field_name("name") {
@@ -2708,7 +2713,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 .trim()
                 .trim_end_matches(';')
                 .trim();
-            for part in txt.split(',') {
+            let kind_of = |text: &str| ["function ", "const "].into_iter().find(|kind| text.starts_with(kind)).unwrap_or("");
+            let kind = kind_of(txt);
+            // `use function A\{one, two as other};`
+            let (group, names) = txt[kind.len()..].split_once('{').unwrap_or(("", &txt[kind.len()..]));
+            for part in names.trim_end_matches('}').split(',') {
                 let p = part.trim();
                 if p.is_empty() {
                     continue;
@@ -2718,11 +2727,13 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 } else {
                     (p, None)
                 };
-                let norm = path_part.trim_start_matches('\\').replace('\\', "/");
+                let own_kind = kind_of(path_part);
+                let path = format!("{}{}", group.trim(), path_part[own_kind.len()..].trim());
+                let norm = path.trim_start_matches('\\').replace('\\', "/");
                 let short = norm.rsplit('/').next().map(|s| s.to_string());
                 if !norm.is_empty() {
                     ctx.imports.push(ParsedImport {
-                        raw_module: norm,
+                        raw_module: format!("{kind}{own_kind}{norm}"),
                         imported_name: short,
                         alias,
                         line: node.start_position().row + 1,
@@ -9895,8 +9906,12 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             let mut cursor = node.walk();
             for decl in node.children_by_field_id(names, &mut cursor) {
                 let ty = ctx.cpp_return_type(ty, decl);
-                let name = extract_c_declarator_name(decl, ctx).filter(|name| !ty.is_empty() && is_ident(name));
-                if let Some(name) = name {
+                let Some(name) = extract_c_declarator_name(decl, ctx).filter(|name| is_ident(name)) else { continue };
+                // A field that looks like a class: `X() : Count(1)`.
+                if name.starts_with(|c: char| c.is_ascii_uppercase()) && ctx.language == Language::Cpp {
+                    ctx.field_types.push((owner.clone(), format!("{CPP_CLASS_LIKE_FIELD}{name}"), String::new()));
+                }
+                if !ty.is_empty() {
                     ctx.field_types.push((owner.clone(), name, ty));
                 }
             }
@@ -10468,6 +10483,13 @@ const NEXT_BINDING: char = '\x1f';
 /// The field of a C++ function that says how many arguments a call needs, and how many it may have:
 /// `1-2`.
 pub(crate) const CPP_DEFAULTS: &str = "@defaults";
+
+/// In front of the name of a C++ field that starts with a capital letter, like a class.
+pub(crate) const CPP_CLASS_LIKE_FIELD: &str = "@field:";
+
+/// The owner of the entry that a Go test file has for its `package a_test`, which is not the `a` of
+/// the other files in its folder.
+pub(crate) const GO_OUTSIDE_TEST: &str = "@outside_test";
 
 /// The variable with the classes of `cpp_test_classes`.
 pub(crate) const CPP_TEST_CLASSES: &str = "__test_classes";

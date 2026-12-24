@@ -1038,12 +1038,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Ruby `alias new old` names (pseudo-fields `@alias:<new>`), checked before a lookup.
     let mut ruby_alias_names: HashSet<&str> = HashSet::new();
     let mut cpp_names = CppNames::default();
+    let mut go_outside_tests: HashSet<i64> = HashSet::new();
     for (fid, owner, fname, fty) in &raw_field_types {
         if fname == "=" {
             cpp_names.add(*fid, owner, fty);
             continue;
         }
         if fname == crate::parser::CPP_DEFAULTS {
+            continue;
+        }
+        if owner == crate::parser::GO_OUTSIDE_TEST {
+            go_outside_tests.insert(*fid);
             continue;
         }
         if let Some(new) = fname.strip_prefix("@alias:") {
@@ -1129,7 +1134,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut php_classes: HashMap<String, Option<i64>> = HashMap::new();
     // Owned: the import rows are freed before the call pass reads this.
     let mut declared: DeclaredPackages = HashMap::new();
-    for (fid, module, _, _, _) in raw_imports.iter() {
+    let mut php_functions = PhpFunctions::new();
+    for (fid, module, name, alias, _) in raw_imports.iter() {
+        if let (Some(path), Some(name)) = (module.strip_prefix("function "), name) {
+            let (namespace, name) = path.trim_start().rsplit_once('/').unwrap_or(("", name));
+            php_functions.entry(fid).or_default().push((alias.unwrap_or(name).into(), namespace.into(), name.into()));
+            continue;
+        }
         if let Some(package) = module.strip_prefix("__kt_package__:") {
             declared.entry(fid).or_insert_with(|| package.into());
             continue;
@@ -1505,7 +1516,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .map(|(d, _)| d)
                     .unwrap_or("");
                 if let Some(tests) = go_test_files_by_dir.get(dir).filter(|_| f.is_test) {
-                    let others = tests.iter().copied().filter(|&id| id != f.id);
+                    let is_outside = go_outside_tests.contains(&f.id);
+                    let others = tests.iter().copied().filter(|id| *id != f.id && go_outside_tests.contains(id) == is_outside);
                     imported_files.entry(f.id).or_default().extend(others);
                 }
                 if let Some(siblings) = go_pkg_files_by_dir.get(dir) {
@@ -3325,6 +3337,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         go_external_pkg_bindings: &go_external_pkg_bindings,
         go_pkg_files_by_dir: &go_pkg_files_by_dir,
         go_test_files_by_dir: &go_test_files_by_dir,
+        go_outside_tests: &go_outside_tests,
         rust_ws: &rust_ws,
         rust_external_bindings: &rust_external_bindings,
         py_roots: &py_roots,
@@ -3341,6 +3354,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         kotlin_lambda_recv: &kotlin_lambda_recv,
         kotlin_lambda_recv_by_file: &kotlin_lambda_recv_by_file,
         declared: &declared,
+        php_functions: &php_functions,
         csharp_ext_methods: &csharp_ext_methods,
         csharp_ext_by_name: &csharp_ext_by_name,
         php_classes: &php_classes,

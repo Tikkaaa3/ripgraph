@@ -277,6 +277,10 @@ pub(super) fn try_match_file(candidate_base: &str, path_to_id: &HashMap<&str, i6
 /// The package or namespace each Kotlin and PHP file declares.
 pub(super) type DeclaredPackages = HashMap<i64, Box<str>>;
 
+/// PHP: what a file imports with `use function A\helper as h;`, as the name in the file, the
+/// namespace and the name of the function.
+pub(super) type PhpFunctions = HashMap<i64, Vec<(Box<str>, Box<str>, Box<str>)>>;
+
 /// Java and Kotlin: the package and the class of an import (`a.b` and `C` of `a.b.C.member`). The
 /// class is the first capitalized name; without one, the last name (`okio` and `buffer`).
 pub(super) fn jvm_import_parts(raw: &str) -> (&str, &str) {

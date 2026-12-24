@@ -263,7 +263,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             "import_statement" | "import_from_statement" | "assignment",
         ) => true,
         (Language::Rust, "use_declaration" | "mod_item") => true,
-        (Language::Go, "import_spec") => true,
+        (Language::Go, "import_spec" | "package_clause") => true,
         (Language::CSharp, "using_directive" | "namespace_declaration" | "file_scoped_namespace_declaration") => true,
         (Language::Java, "import_declaration") => true,
         (Language::C | Language::Cpp, "preproc_include") => true,

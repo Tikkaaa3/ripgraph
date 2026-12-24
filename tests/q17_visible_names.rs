@@ -648,3 +648,46 @@ fn a_base_with_a_namespace_is_only_that_class() {
     // A class of the file in another namespace is not it.
     assert_eq!(go("namespace own {\nclass Base { public: void Stop() {} };\n}\nclass Row : public one::Base { void go() { Stop(); } };\n"), ["one.h:one::Base::Stop"]);
 }
+
+#[test]
+fn a_php_function_import_names_one_function() {
+    let own = ("a.php", "<?php\nnamespace A;\nfunction helper() {}\nfunction other() {}\n");
+    let global = ("g.php", "<?php\nfunction helper() {}\n");
+    let go = |head: &str, call: &str| {
+        let name = call.trim_end_matches("()");
+        link(&[own, global, ("c.php", &format!("<?php\nnamespace B;\n{head}\nfunction go() {{ {call}; }}\n"))], "c.php", name).0
+    };
+    assert_eq!(go("use function A\\helper;", "helper()"), ["a.php:helper"]);
+    assert_eq!(go("use function A\\{other, helper};", "helper()"), ["a.php:helper"]);
+    // One of a library is neither of them. Without an import it is the global one.
+    assert_eq!(go("use function Lib\\helper;", "helper()"), Vec::<String>::new());
+    assert_eq!(go("", "helper()"), ["g.php:helper"]);
+    assert_eq!(go("use Lib\\helper;", "helper()"), ["g.php:helper"]);
+}
+
+#[test]
+fn a_go_test_in_its_own_package_sees_only_that_one() {
+    let inside = ("p/b_test.go", "package p\n\nfunc helper() {}\n");
+    let outside = ("p/h_test.go", "package p_test\n\nfunc helper() {}\n");
+    let code = ("p/p.go", "package p\n\nfunc Run() {}\n");
+    let go = |package: &str, call: &str| {
+        let text = format!("package {package}\n\nfunc TestIt() {{ {call}() }}\n");
+        link(&[inside, outside, code, ("p/a_test.go", &text)], "p/a_test.go", call).0
+    };
+    assert_eq!(go("p", "helper"), ["p/b_test.go:helper"]);
+    assert_eq!(go("p_test", "helper"), ["p/h_test.go:helper"]);
+    assert_eq!(go("p", "Run"), ["p/p.go:Run"]);
+    // Only with `import . "p"`.
+    assert_eq!(go("p_test", "Run"), ["p/p.go:Run"]);
+}
+
+#[test]
+fn a_cpp_field_named_like_a_class_is_not_built() {
+    let count = "struct Count { Count(int a) {} };\n";
+    let go = |class: &str| link(&[("a.cpp", &format!("{count}{class}"))], "a.cpp", "Count").0;
+    assert_eq!(go("struct Row {\n    int Count;\n    Row() : Count(42) {}\n};\n"), Vec::<String>::new());
+    // A base of that name, and a field of another name.
+    let built = ["a.cpp:Count", "a.cpp:Count::Count"];
+    assert_eq!(go("struct Row : Count {\n    Row() : Count(42) {}\n};\n"), built);
+    assert_eq!(go("struct Row {\n    int count;\n    Row() : count(1) { use(Count(42)); }\n};\n"), built);
+}

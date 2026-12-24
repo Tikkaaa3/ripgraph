@@ -81,6 +81,7 @@ pub(super) struct Repo<'a> {
     pub(super) go_external_pkg_bindings: &'a HashMap<i64, NameSet>,
     pub(super) go_pkg_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
     pub(super) go_test_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
+    pub(super) go_outside_tests: &'a HashSet<i64>,
     // Rust
     pub(super) rust_ws: &'a RustWorkspaceGraph,
     pub(super) rust_crates: &'a HashMap<String, String>,
@@ -102,6 +103,7 @@ pub(super) struct Repo<'a> {
     pub(super) kotlin_lambda_recv_by_file: &'a HashMap<(i64, &'a str), Vec<&'a str>>,
     // C#, PHP
     pub(super) declared: &'a DeclaredPackages,
+    pub(super) php_functions: &'a PhpFunctions,
     pub(super) csharp_ext_methods: &'a HashMap<(&'a str, &'a str), Vec<(i64, &'a str)>>,
     pub(super) csharp_ext_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str, &'a str)>>,
     pub(super) php_classes: &'a HashMap<String, Option<i64>>,

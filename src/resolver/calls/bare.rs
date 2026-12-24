@@ -20,7 +20,7 @@ pub(super) fn without_receiver<'a>(
         escaping_by_file_name, nested_by_file, syms_by_type_method, methods_by_class_id,
         supertypes_by_class, class_bases, resolved_bases_by_sym_id, field_type_by_owner,
         star_imported_files, barrel_star, barrel_named, ts_external_bindings, go_pkg_files_by_dir,
-        go_test_files_by_dir, declared,
+        go_test_files_by_dir, go_outside_tests, declared, php_functions,
         rust_external_bindings, py_external_bindings, ruby_alias_names, ruby_attrs, swift_targets,
         swift_sigs,
         ..
@@ -699,21 +699,28 @@ pub(super) fn without_receiver<'a>(
             }
         }
     }
-    // PHP: the function of the file's own namespace, else the one outside every namespace. A `use
-    // function` was looked up before.
+    // PHP: the function that a `use function` names, else the one of the file's own namespace, else
+    // the one outside every namespace.
     if found.resolved.is_empty() && src_file.language == Language::Php {
-        let functions = |ns: Option<&str>| -> Vec<&'a ResolverSymbol> {
-            let of_name = syms_by_name.get(callee_name.as_str()).into_iter().flatten().copied();
+        let functions = |ns: Option<&str>, name: &str| -> Vec<&'a ResolverSymbol> {
+            let of_name = syms_by_name.get(name).into_iter().flatten().copied();
             of_name
-                .filter(|s| s.kind == SymbolKind::Function && s.qualified_name() == callee_name.as_str())
+                .filter(|s| s.kind == SymbolKind::Function && s.qualified_name() == name)
                 .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Php))
                 .filter(|s| declared.get(&s.file_id).map(|n| &**n) == ns)
                 .collect()
         };
         let own = declared.get(file_id).map(|n| &**n);
-        let mut hits = functions(own);
+        let imported = php_functions.get(file_id).into_iter().flatten().find(|(local, ..)| **local == **callee_name);
+        let mut hits = match imported {
+            Some((_, ns, name)) => functions((!ns.is_empty()).then_some(ns), name),
+            None => functions(own, callee_name),
+        };
+        if hits.is_empty() && imported.is_some() {
+            return Some(CallResult::Outside);
+        }
         if hits.is_empty() && own.is_some() {
-            hits = functions(None);
+            hits = functions(None, callee_name);
         }
         if hits.len() > 3 {
             return Some(CallResult::Capped);
@@ -727,14 +734,21 @@ pub(super) fn without_receiver<'a>(
             .map(|(d, _)| d)
             .unwrap_or("");
         let tests = go_test_files_by_dir.get(src_dir).filter(|_| src_file.is_test);
-        for &sib_fid in go_pkg_files_by_dir.get(src_dir).into_iter().chain(tests).flatten() {
-            if sib_fid == *file_id {
-                continue;
+        let is_outside = go_outside_tests.contains(file_id);
+        for own_package in [true, false] {
+            // `package a_test` sees nothing of `package a`, but `import . "a"` may bring it.
+            if !own_package && (!is_outside || !found.resolved.is_empty()) {
+                break;
             }
-            if let Some(list) = syms_by_file_name.get(&(sib_fid, callee_name.as_str())) {
-                for dst in list {
-                    if Some(dst.id) != src_sym_id {
-                        found.resolved.push((*dst, 0.92, "go_same_package"));
+            for &sib_fid in go_pkg_files_by_dir.get(src_dir).into_iter().chain(tests).flatten() {
+                if sib_fid == *file_id || (go_outside_tests.contains(&sib_fid) == is_outside) != own_package {
+                    continue;
+                }
+                if let Some(list) = syms_by_file_name.get(&(sib_fid, callee_name.as_str())) {
+                    for dst in list {
+                        if Some(dst.id) != src_sym_id {
+                            found.resolved.push((*dst, 0.92, "go_same_package"));
+                        }
                     }
                 }
             }

@@ -20,9 +20,18 @@ pub(super) fn link_new(
     let &Repo {
         file_by_id, sym_by_id, syms_by_name, syms_by_file_name, syms_by_type_method,
         known_class_names, library_types, barrel_star, barrel_named, swift_targets, swift_sigs,
-        methods_by_class_id, ts_external_bindings,
+        methods_by_class_id, ts_external_bindings, field_type_by_owner,
         ..
     } = repo;
+    // C++: `X() : Count(1)` sets the field `Count` of `X`, next to a class of that name.
+    if src_file.language == Language::Cpp {
+        let class = owner_caller.rsplit_once_cc().map_or("", |(class, _)| class.rsplit_cc().next().unwrap_or(class));
+        let field = format!("{}{callee_name}", crate::parser::CPP_CLASS_LIKE_FIELD);
+        if class != callee_name.as_str() && field_type_by_owner.contains_key(&(class, field.as_str())) {
+            results.set(CallResult::LocalValue);
+            return;
+        }
+    }
     // Kotlin: `Deflater(nowrap = true)` inside a class that declares `fun Deflater(..)`
     // calls that member, which shadows the class's constructor.
     if src_file.language == Language::Kotlin && !owner_caller.is_empty() {
