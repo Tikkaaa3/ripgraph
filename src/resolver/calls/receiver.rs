@@ -136,7 +136,7 @@ fn ruby_writer<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a>
 fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a>) {
     let &Receiver { recv_raw, is_super_recv, .. } = receiver;
     let &Call {
-        file, ref callee_name, arg_count, src_sym_id, src_is_test, owner_caller, anon_super,
+        file, ref callee_name, src_sym_id, src_is_test, owner_caller, anon_super,
         ..
     } = cx;
     let &File { repo, src_file, file_id, file_imports, .. } = file;
@@ -167,9 +167,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                 .next()
                 .unwrap_or(owner);
             found.dispatch_type = Some(owner_short.to_string());
-            let self_cls = sym_by_file_qname
-                .get(&(*file_id, owner))
-                .copied()
+            let self_cls = repo.class_at(*file_id, owner, cx.line)
                 .filter(|s| repo.is_class_like(s))
                 .or_else(|| cx.cpp_class_outside());
             if src_file.language == Language::Cpp {
@@ -195,7 +193,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                         if (dst.qualified_name() == candidate_qname_colon
                             || dst.qualified_name() == candidate_qname_dot)
                             && (src_file.language == Language::Swift
-                                || arg_count.map_or(true, |k| dst.matches_arity(k)))
+                                || cx.takes(dst))
                         {
                             found.resolved.push((*dst, 0.96, "self_method"));
                         }
@@ -631,10 +629,9 @@ fn csharp_extension<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Foun
     // (`item.HasImage(type)` next to `BaseItem.HasImage(type, index)`).
     let cs_arity_miss = src_file.language == Language::CSharp
         && !found.resolved.is_empty()
-        && arg_count.is_some_and(|k| {
-            found.resolved.iter().all(|(d, _, why)| {
-                !d.matches_arity(if *why == "csharp_ext_method" { k.saturating_add(1) } else { k })
-            })
+        && arg_count.is_some()
+        && found.resolved.iter().all(|(d, _, why)| {
+            !(if *why == "csharp_ext_method" { cx.extension_takes(d) } else { cx.takes(d) })
         });
     if cs_arity_miss {
         found.resolved.clear();
@@ -689,7 +686,7 @@ fn csharp_extension<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Foun
                             o == ext_owner || o.rsplit_cc().next() == Some(ext_owner)
                         });
                     if owner_ok
-                        && arg_count.is_none_or(|k| dst.matches_arity(k.saturating_add(1)))
+                        && cx.extension_takes(dst)
                         && !hits.iter().any(|h| h.id == dst.id)
                     {
                         hits.push(*dst);

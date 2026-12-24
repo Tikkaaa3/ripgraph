@@ -82,7 +82,13 @@ pub(super) fn on_type<'a>(
         }
     }
     found.dispatch_type = Some(clean_type.clone());
-    let lex_cls = class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache);
+    let mut lex_cls = class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache);
+    if src_file.language == Language::CSharp && found.type_from_receiver.get() {
+        // `User.GetUserId()`: a property named like a class that has no such member.
+        let named = cx.csharp_class_named(&clean_type, cx.type_args.1);
+        let named = named.filter(|class| repo.has_member(class.id, cx.callee_name.as_str(), Language::CSharp));
+        lex_cls = named.or(lex_cls);
+    }
     let is_library_call = is_swift_library_call(cx, &clean_type);
     if let Some(cls) = lex_cls {
         in_class(cx, cls, &clean_type, ty_src, found, barrel_cache);
@@ -939,6 +945,11 @@ pub(super) fn in_class<'a>(
                     found.java_overloads = matched;
                 }
             }
+        } else if src_file.language == Language::CSharp && matched.len() > 1 {
+            // The argument count alone does not tell which overload is called.
+            if few(&matched) {
+                found.resolved.extend(matched.into_iter().map(|dst| (dst, 0.6, "overload_ambiguous")));
+            }
         } else {
             for dst in matched {
                 found.resolved.push((dst, 0.96, "typed_recv_scoped"));
@@ -999,6 +1010,7 @@ fn in_other_files<'a>(
                         .unwrap_or("");
                     cx.file.extension_visible(s)
                         && arg_count.map_or(true, |k| s.matches_arity(k))
+                        && cx.takes_types(s)
                         && (s.file_id == cls.file_id
                             || (src_file.language == Language::Rust
                                 && rust_ws.crate_prefix_of(sp)
@@ -1438,6 +1450,23 @@ pub(super) fn in_swift_library_protocols<'a>(cx: &Call<'_, 'a>, class: &str, fou
     }
 }
 
+impl<'a> Call<'_, 'a> {
+    /// C#: the one class with this name and so many type parameters, `Policy<TResult>` or `Policy`.
+    fn csharp_class_named(&self, name: &str, type_params: u8) -> Option<&'a ResolverSymbol> {
+        let repo = self.file.repo;
+        let partial = repo.methods_by_class_id.partial();
+        let mut classes = repo.syms_by_name.get(name)?.to_vec();
+        classes.retain(|class| {
+            repo.is_class_like(class)
+                && class.type_param_count() == type_params
+                && partial.main_part(class.id) == class.id
+                && repo.file_by_id.get(&class.file_id).is_some_and(|f| f.language == Language::CSharp)
+        });
+        keep_nearest_namespace_csharp(&mut classes, *self.file.file_id, repo.declared);
+        if let [class] = classes.as_slice() { Some(*class) } else { None }
+    }
+}
+
 /// C#: an extension method of the type, its bases or its interfaces.
 fn csharp_extension_of<'a>(
     cx: &Call<'_, 'a>,
@@ -1445,7 +1474,7 @@ fn csharp_extension_of<'a>(
     lex_cls: Option<&ResolverSymbol>,
     found: &mut Found<'a>,
 ) {
-    let &Call { file, ref callee_name, arg_count, .. } = cx;
+    let &Call { file, ref callee_name, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo {
         sym_by_id, syms_by_file_name, supertypes_by_class, resolved_bases_by_sym_id,
@@ -1508,9 +1537,7 @@ fn csharp_extension_of<'a>(
                                     },
                                 );
                             if owner_ok
-                                && arg_count.map_or(true, |k| {
-                                    dst.matches_arity(k.saturating_add(1))
-                                })
+                                && cx.extension_takes(dst)
                                 && !found.resolved.iter().any(|(r, _, _)| r.id == dst.id)
                             {
                                 found.resolved.push((*dst, 0.90, "csharp_ext_method"));

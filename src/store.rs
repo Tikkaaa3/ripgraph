@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "85";
+const SCHEMA_VERSION: &str = "86";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -420,8 +420,12 @@ pub struct ResolverSymbol {
     /// One declaration of a C# `partial` class.
     pub is_partial: bool,
     /// How many type parameters a C# type or method has: `Policy<TResult>` is another class than `Policy`.
+    /// With `NAMES_ITS_TYPES` when a call of the method has to name them.
     pub type_params: u8,
 }
+
+/// In `ResolverSymbol::type_params`: no parameter shows the type (`T Get<T>(Guid id)`).
+pub(crate) const NAMES_ITS_TYPES: u8 = 0x80;
 
 impl AsRef<ResolverSymbol> for ResolverSymbol {
     fn as_ref(&self) -> &ResolverSymbol {
@@ -606,6 +610,13 @@ impl ResolverSymbol {
     #[inline]
     pub fn takes(&self, argc: u8) -> bool {
         (self.flags & SYM_FLAG_HAS_ARITY) == 0 || argc >= self.arity_min && argc <= self.arity_max
+    }
+    pub(crate) fn type_param_count(&self) -> u8 {
+        self.type_params & !NAMES_ITS_TYPES
+    }
+    /// Whether a C# call that names this many types can mean the method.
+    pub(crate) fn takes_types(&self, named: u8) -> bool {
+        if named > 0 { self.type_param_count() == named } else { self.type_params & NAMES_ITS_TYPES == 0 }
     }
     /// `constructor(..)` in a class. Only of a Kotlin symbol.
     pub fn is_kt_constructor(&self) -> bool {
@@ -3597,7 +3608,7 @@ impl GraphStore {
             }
             syms.push(ResolverSymbol {
                 is_partial,
-                type_params: interface::csharp_type_params(lang, &sig, &name),
+                type_params: interface::csharp_type_params(lang, kind, &sig, &name),
                 file_private: interface::closed_to_other_files(lang, &sig),
                 id,
                 file_id,
@@ -6945,6 +6956,33 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// The other declarations of a C# `partial` class.
+    fn other_class_parts(&self, target: &Symbol) -> Result<Vec<i64>> {
+        let is_part = |s: &Symbol| interface::is_partial_class(Language::CSharp, s.kind, &s.signature);
+        if !is_part(target) || !target.file_path.ends_with(".cs") {
+            return Ok(Vec::new());
+        }
+        let types = |s: &Symbol| interface::csharp_type_params(Language::CSharp, s.kind, &s.signature, &s.name);
+        let mut namespaces = self.conn.prepare(
+            "SELECT raw_module FROM imports
+             WHERE file_id = ?1 AND raw_module >= '__cs_namespace__:' AND raw_module < '__cs_namespace__;' ORDER BY id",
+        )?;
+        let mut namespace = |file: i64| namespaces.query_row([file], |r| r.get::<_, String>(0)).optional();
+        let own = namespace(target.file_id)?;
+        let mut parts = Vec::new();
+        for s in self.symbols_by_names_for_types(std::slice::from_ref(&target.name))? {
+            let same = s.id != target.id
+                && s.qualified_name == target.qualified_name
+                && s.file_path.ends_with(".cs")
+                && is_part(&s)
+                && types(&s) == types(target);
+            if same && namespace(s.file_id)? == own {
+                parts.push(s.id);
+            }
+        }
+        Ok(parts)
+    }
+
     fn symbols_by_names_for_types(&self, names: &[String]) -> Result<Vec<Symbol>> {
         let mut out = Vec::new();
         for chunk in names.chunks(200) {
@@ -7586,6 +7624,25 @@ impl GraphStore {
             let tf_src_fids: Vec<i64> = target_file_in.iter().map(|e| e.src_file_id).collect();
             hydrate_files(self, &mut file_map, &tf_src_fids)?;
             push_unique_edges(&mut all_edges, &mut seen_edges, target_file_in);
+        }
+
+        // A C# class is all its `partial` parts: a use of one is a use of the class.
+        let parts = self.other_class_parts(&target)?;
+        if !parts.is_empty() {
+            let mut used = self.edges_by_id_col("dst_symbol_id", &parts, None)?;
+            for e in &mut used {
+                e.dst_symbol_id = Some(target.id);
+                e.dst_file_id = target.file_id;
+            }
+            hydrate_files(self, &mut file_map, &used.iter().map(|e| e.src_file_id).collect::<Vec<_>>())?;
+            let mut callers: Vec<i64> = used.iter().filter_map(|e| e.src_symbol_id).collect();
+            callers.retain(|id| !sym_map.contains_key(id));
+            callers.sort_unstable();
+            callers.dedup();
+            for s in self.symbols_by_ids_slim(&callers, file_cache)? {
+                sym_map.insert(s.id, s);
+            }
+            push_unique_edges(&mut all_edges, &mut seen_edges, used);
         }
 
         // Step B: Expand ONLY `target`'s bounded multi-hop neighborhood in SQLite!

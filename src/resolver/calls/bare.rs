@@ -1451,7 +1451,7 @@ impl<'a> Call<'_, 'a> {
         let mut scope = owner_caller;
         // A property is no caller of its own: there it is the class.
         while found.resolved.is_empty() && !scope.is_empty() {
-            let class = repo.sym_by_file_qname.get(&(*file_id, scope)).filter(|s| repo.is_class_like(s));
+            let class = repo.class_at(*file_id, scope, self.line).filter(|s| repo.is_class_like(s));
             scope = scope.rsplit_once_cc().map_or("", |(around, _)| around);
             let Some(class) = class else { continue };
             let own = repo.methods_by_class_id.get(&(class.id, callee_name.as_str())).into_iter().flatten();

@@ -161,10 +161,13 @@ impl GraphStore {
             .filter(|d| matches!(d.kind.as_str(), "class" | "struct" | "interface" | "trait" | "enum" | "module"))
             .map(|d| last_segment(&d.qualified_name).to_owned())
             .collect();
+        // The classes with another base now, and those below them, inherit other members.
+        let mut rebased: HashSet<String> = HashSet::new();
         for (a, b) in [(old, new), (new, old)] {
             let other: HashSet<_> = b.supertypes.iter().collect();
-            classes.extend(a.supertypes.iter().filter(|p| !other.contains(p)).map(|p| p.0.clone()));
+            rebased.extend(a.supertypes.iter().filter(|p| !other.contains(p)).map(|p| p.0.clone()));
         }
+        classes.extend(rebased.iter().cloned());
         classes.extend(changed_keys(&old.imports, &new.imports));
         // A constructor is called by the name of its type, or of a type that inherits it.
         let built: HashSet<String> = changed_defs()
@@ -184,6 +187,11 @@ impl GraphStore {
             renamed.extend(reach(&renamed, names_for()));
             let mut bases = self.supertype_pairs(&old.supertypes)?;
             bases.extend(aliases);
+            if !rebased.is_empty() {
+                affected.extend(self.file_ids_of_classes_below(&rebased)?);
+                rebased.extend(reach(&rebased, bases.iter().map(|(class, base)| (base, class))));
+                affected.extend(self.file_ids_of_partial_classes(&rebased)?);
+            }
             if !renamed.is_empty() {
                 // `class Sub : public Input` has another base now, and what sees `Sub` other members.
                 let below = self.file_ids_of_classes_below(&renamed)?;
@@ -273,6 +281,7 @@ impl GraphStore {
         // the method name nor any existing destination was edited. So can a class that comes or
         // goes: for a variable of that type, and for what a function or field of that type gives.
         let mut types = changed_keys(&old.receiver_types, &new.receiver_types);
+        classes.extend(rebased);
         if !classes.is_empty() {
             types.extend(self.members_of_type(&classes)?);
             types.extend(classes.iter().cloned());
@@ -362,6 +371,20 @@ impl GraphStore {
         let below = reach(names, rows.iter().map(|(_, class, base)| (base, class)));
         let is_below = |base: &String| names.contains(base) || below.contains(base);
         Ok(rows.iter().filter(|(_, _, base)| is_below(base)).map(|(file, _, _)| *file).collect())
+    }
+
+    /// The files with a part of a C# `partial` class with one of these names.
+    fn file_ids_of_partial_classes(&self, names: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.file_id FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 COLLATE NOCASE AND s.signature LIKE '%partial %' AND f.language = 'csharp'",
+        )?;
+        let mut out = Vec::new();
+        for name in names {
+            let ids = stmt.query_map([name], |r| r.get(0))?;
+            out.extend(ids.collect::<rusqlite::Result<Vec<i64>>>()?);
+        }
+        Ok(out)
     }
 
     /// `(class, base)` for every class, by last name, with the pairs in `old` added. A base known

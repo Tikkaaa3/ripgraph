@@ -7807,6 +7807,32 @@ fn csharp_chain_receiver<'a, 't>(n: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: u
     csharp_chain_into(n, ctx, depth, &mut out).then_some(out)
 }
 
+/// How many types the brackets at the end of a text name: 2 for `Map<int, List<string>>`.
+fn type_arg_count(text: &str) -> u8 {
+    let text = text.trim_end().trim_end_matches('?');
+    if !text.ends_with('>') {
+        return 0;
+    }
+    let (mut depth, mut count) = (0, 1u8);
+    for c in text.chars().rev() {
+        match c {
+            '>' | ')' | ']' => depth += 1,
+            '<' if depth == 1 => return count,
+            '<' | '(' | '[' => depth -= 1,
+            ',' if depth == 1 => count = count.saturating_add(1),
+            _ => {}
+        }
+    }
+    0
+}
+
+/// `ParsedCall::labels` of a C# call that names types: how many for the method, and how many for the
+/// class that it is called on or makes. `Policy<int>.Handle<E>()` is `@targs:1,1`.
+fn csharp_type_args(method: &str, class: &str) -> Option<Box<str>> {
+    let (method, class) = (type_arg_count(method), type_arg_count(class));
+    (method > 0 || class > 0).then(|| format!("{CSHARP_TYPE_ARGS}{method},{class}").into())
+}
+
 /// The receiver and the name of `a.B` or `a?.B`.
 fn csharp_member<'t>(n: Node<'t>, ctx: &ExtractCtx) -> Option<(Node<'t>, Node<'t>)> {
     match ctx.kind_of(n) {
@@ -8157,6 +8183,31 @@ fn extract_java_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
         }
     }
     out
+}
+
+/// `class Cache<T> : Policy<T>`: how many types the class has and how many it gives to its base, as
+/// the pseudo-field `Policy` of `@base:Cache`, with `1>1` as the type. Only if there are any.
+fn record_csharp_base_types<'a, 't>(class: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
+    let Some(name) = class.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim()) else { return };
+    let mut cur = class.walk();
+    let mut own = 0;
+    for part in class.named_children(&mut cur) {
+        match ctx.kind_of(part) {
+            "type_parameter_list" => own = type_arg_count(ctx.text(part)),
+            "base_list" => {
+                let mut cur = part.walk();
+                for base in part.named_children(&mut cur) {
+                    let written = ctx.text(base).split('(').next().unwrap_or("").trim();
+                    let count = type_arg_count(written);
+                    let base = clean_java_csharp_type_name(written);
+                    if (own > 0 || count > 0) && !base.is_empty() {
+                        ctx.field_types.push((format!("{CSHARP_BASE}{}", ctx.qualify(name)), base, format!("{own}>{count}")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn extract_csharp_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
@@ -10011,6 +10062,9 @@ fn extract_go_rhs_hint(val: Node, ctx: &ExtractCtx) -> Option<String> {
 }
 
 fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
+    if ctx.language == Language::CSharp && node.child_by_field_id(ctx.ids.f_body).is_some() {
+        record_csharp_base_types(node, ctx);
+    }
     if ctx.scope_stack.is_empty() && kind != "record_declaration" {
         return;
     }
@@ -11051,6 +11105,12 @@ pub const TS_PATTERN_LOCAL_TAG: &str = "@local:pattern";
 /// In front of each type of a C++ variable that has several in one function, with the lines of
 /// its block: `\x1f12-20:Foo\x1f40-52:Bar`.
 const NEXT_BINDING: char = '\x1f';
+
+/// The owner of the bases of a C# class with type parameters (`record_csharp_base_types`).
+pub(crate) const CSHARP_BASE: &str = "@base:";
+
+/// `ParsedCall::labels` of a C# call that names types (`csharp_type_args`).
+pub(crate) const CSHARP_TYPE_ARGS: &str = "@targs:";
 
 /// The field of a C++ function that says how many arguments a call needs, and how many it may have:
 /// `1-2`.
@@ -13240,6 +13300,8 @@ fn extract_call<'a, 't>(
                     "generic_name" => Some(fn_n),
                     _ => member.map(|(_, name)| name).filter(|n| ctx.kind_of(*n) == "generic_name"),
                 };
+                let class = member.map_or("", |(on, _)| ctx.text(on));
+                let labels = csharp_type_args(generic_name.map_or("", |n| ctx.text(n)), class);
                 if let Some(g) = generic_name {
                     let gt = ctx.text(g);
                     if let Some(i) = gt.find("<Mock<") {
@@ -13278,7 +13340,7 @@ fn extract_call<'a, 't>(
                         callee_name: callee,
                         line: call_line,
                         arg_count,
-                        labels: None,
+                        labels,
                     });
                 }
             }
@@ -13289,9 +13351,11 @@ fn extract_call<'a, 't>(
                 csharp_record_mock(node, ctx.text(ty_node), ctx);
                 let mut ty = clean_java_csharp_type_name(ctx.text(ty_node));
                 let mut receiver = "@new".to_string();
+                let mut labels = csharp_type_args("", ctx.text(ty_node));
                 // An alias names its target type; its outer type (`PolicyExtensionsAsync`) picks
                 // between nested types of one name.
                 if let Some(target) = ctx.cs_type_aliases.get(ctx.text(ty_node).trim()) {
+                    labels = csharp_type_args("", target);
                     let mut segs = target.rsplit('.');
                     if let Some(last) = segs.next().filter(|l| is_ident(l)) {
                         ty = last.to_string();
@@ -13328,7 +13392,7 @@ fn extract_call<'a, 't>(
                         callee_name: ty,
                         line: ty_node.start_position().row + 1,
                         arg_count,
-                        labels: None,
+                        labels,
                     });
                 }
             }
@@ -13371,13 +13435,14 @@ fn extract_call<'a, 't>(
                 callee_name,
                 line: name_node.start_position().row + 1,
                 arg_count: Some(positional),
-                labels: None,
+                labels: csharp_type_args("", ctx.text(name_node)),
             });
             return;
         }
         (Language::CSharp, "implicit_object_creation_expression") => {
             // Target-typed `T x = new(...);` -> recover target type from enclosing declaration/property
             let mut target_ty = String::new();
+            let mut labels = None;
             let mut cur = ctx.parent_of(node);
             for _ in 0..4 {
                 let Some(p) = cur else { break };
@@ -13386,6 +13451,7 @@ fn extract_call<'a, 't>(
                     if let Some(tn) = p.child_by_field_id(ctx.ids.f_type) {
                         csharp_record_mock(node, ctx.text(tn), ctx);
                         target_ty = clean_java_csharp_type_name(ctx.text(tn));
+                        labels = csharp_type_args("", ctx.text(tn));
                     }
                     break;
                 }
@@ -13398,7 +13464,7 @@ fn extract_call<'a, 't>(
                     callee_name: target_ty,
                     line: fallback_line,
                     arg_count,
-                    labels: None,
+                    labels,
                 });
             }
             return;
@@ -13423,13 +13489,16 @@ fn extract_call<'a, 't>(
                 });
             } else if head == "this" {
                 if let Some(cls_name) = ctx.scope_stack.last() {
+                    let class = ctx.parent_of(node).and_then(|made| ctx.parent_of(made)).and_then(|body| ctx.parent_of(body));
+                    let mut cur = node.walk();
+                    let params = class.and_then(|c| c.named_children(&mut cur).find(|n| ctx.kind_of(*n) == "type_parameter_list"));
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: Some("@new".to_string()),
                         callee_name: cls_name.clone(),
                         line: fallback_line,
                         arg_count,
-                        labels: None,
+                        labels: csharp_type_args("", params.map_or("", |n| ctx.text(n))),
                     });
                 }
             }

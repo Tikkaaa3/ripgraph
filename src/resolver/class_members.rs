@@ -18,7 +18,7 @@ impl PartialClasses {
         let mut classes: HashMap<(Option<&str>, &str, u8), Vec<&ResolverSymbol>> = HashMap::new();
         for part in symbols.iter().filter(|s| s.is_partial) {
             let namespace = declared.get(&part.file_id).map(|n| &**n);
-            classes.entry((namespace, part.qualified_name(), part.type_params)).or_default().push(part);
+            classes.entry((namespace, part.qualified_name(), part.type_param_count())).or_default().push(part);
         }
         let mut out = Self::default();
         for parts in classes.into_values().filter(|parts| parts.len() > 1) {
@@ -68,11 +68,38 @@ impl PartialClasses {
 pub(super) struct ClassMembers<'a> {
     by_class: HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
     partial: PartialClasses,
+    /// C#: `Policy` and `Policy<TResult>` in one file.
+    twins: HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
 }
 
 impl<'a> ClassMembers<'a> {
-    pub(super) fn new(partial: PartialClasses) -> Self {
-        Self { by_class: HashMap::new(), partial }
+    pub(super) fn new(
+        symbols: &'a [ResolverSymbol],
+        syms_by_file_name: &SymsByFileName<'a>,
+        file_by_id: &HashMap<i64, &FileRecord>,
+        declared: &DeclaredPackages,
+    ) -> Self {
+        let mut twins: HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>> = HashMap::new();
+        for class in symbols.iter().filter(|s| s.type_param_count() > 0 && is_class_like(file_by_id, s)) {
+            let same_name = syms_by_file_name.get(&(class.file_id, class.name())).into_iter().flatten().copied();
+            let same_name: Vec<_> = same_name
+                .filter(|s| s.qualified_name() == class.qualified_name() && is_class_like(file_by_id, s))
+                .collect();
+            if same_name.len() > 1 {
+                twins.insert((class.file_id, class.qualified_name()), same_name);
+            }
+        }
+        Self { by_class: HashMap::new(), partial: PartialClasses::new(symbols, file_by_id, declared), twins }
+    }
+
+    /// Of several classes with this name in a file, the one around the line.
+    pub(super) fn twin_at(&self, file: i64, name: &str, line: usize) -> Option<&'a ResolverSymbol> {
+        self.twins.get(&(file, name))?.iter().copied().find(|class| class.spans(line))
+    }
+
+    /// Of several classes with this name in a file, the one with so many type parameters.
+    pub(super) fn twin_with(&self, file: i64, name: &str, type_params: u8) -> Option<&'a ResolverSymbol> {
+        self.twins.get(&(file, name))?.iter().copied().find(|class| class.type_param_count() == type_params)
     }
 
     pub(super) fn partial(&self) -> &PartialClasses {
@@ -90,4 +117,34 @@ impl<'a> ClassMembers<'a> {
     pub(super) fn contains_key(&self, key: &(i64, &str)) -> bool {
         self.get(key).is_some()
     }
+}
+
+/// C#: of the classes with one name, those of the file's namespace, or else of the nearest one around
+/// it. All of them stay if there is none: a `using` can bring any of them.
+pub(super) fn keep_nearest_namespace_csharp(classes: &mut Vec<&ResolverSymbol>, file: i64, declared: &DeclaredPackages) {
+    let namespace_of = |file: i64| declared.get(&file).map(|n| &**n);
+    let mut namespace = namespace_of(file).filter(|_| classes.len() > 1);
+    while let Some(near) = namespace {
+        if classes.iter().any(|s| namespace_of(s.file_id) == Some(near)) {
+            classes.retain(|s| namespace_of(s.file_id) == Some(near));
+            return;
+        }
+        namespace = near.rsplit_once('.').map(|(around, _)| around);
+    }
+}
+
+/// How many types each row of `supertypes` names in C#, for the class and for its base, from the rows
+/// that the parser wrote about generic ones (`parser::CSHARP_BASE`).
+pub(super) fn named_types_of_bases<'a>(
+    supertypes: &'a [(i64, String, String)],
+    mut generic: HashMap<(i64, &'a str, &'a str), Vec<(u8, u8)>>,
+) -> Vec<(u8, u8)> {
+    if generic.is_empty() {
+        return Vec::new();
+    }
+    // `Cache : Policy` and `Cache<T> : Policy<T>` in one file are two equal rows.
+    let counts = supertypes.iter().map(|(file, class, base)| {
+        generic.get_mut(&(*file, class.as_str(), base.as_str())).and_then(Vec::pop).unwrap_or((0, 0))
+    });
+    counts.collect()
 }

@@ -482,3 +482,29 @@ fn sync_follows_the_other_files_of_a_partial_class() {
         assert_eq!(from_go(synced_calls(root, &["Two.cs"])), ["Base::InBase", "Two::Own"]);
     }
 }
+
+/// C#: a class in the middle gets another base. A variable of the class below it has other members
+/// then, and so has a part of it in another file.
+#[test]
+fn sync_follows_a_base_that_changes_above_the_class() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write(root, "Item.cs", "namespace P;\npublic class Item {\n  protected void InBase(int x) {}\n  public void Set(int x) {}\n}\n");
+    write(root, "Video.cs", "namespace P;\npublic class Video : Item {}\n");
+    write(root, "Movie.cs", "namespace P;\npublic partial class Movie : Video {}\n");
+    write(root, "Movie.Go.cs", "namespace P;\npublic partial class Movie {\n  void Go() { InBase(1); }\n}\n");
+    write(root, "Use.cs", "namespace P;\npublic class Use {\n  void Go() {\n    var movie = new Movie();\n    movie.Set(1);\n  }\n}\n");
+    for i in 0..5 {
+        write(root, &format!("Far{i}.cs"), &format!("namespace Q;\npublic class Far{i} {{\n  public void InBase(int x) {{}}\n  public void Set(int x) {{}}\n}}\n"));
+    }
+    index_repo(root, 0, true).unwrap();
+    let members = |calls: Vec<(String, String, String)>| {
+        calls.into_iter().map(|(_, _, to)| to).filter(|to| to.starts_with("Item::")).collect::<Vec<_>>()
+    };
+    let both = ["Item::InBase", "Item::Set"];
+    assert_eq!(members(edges(root, "calls")), both);
+    write(root, "Video.cs", "namespace P;\npublic class Video {}\n");
+    assert_eq!(members(synced_calls(root, &["Video.cs"])), Vec::<String>::new());
+    write(root, "Video.cs", "namespace P;\npublic class Video : Item {}\n");
+    assert_eq!(members(synced_calls(root, &["Video.cs"])), both);
+}

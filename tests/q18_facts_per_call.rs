@@ -899,17 +899,20 @@ fn a_function_with_other_parameters_does_not_hide_the_one_that_is_meant() {
     assert_eq!(links(&files, files[2].0, "href"), [(vec!["b/Far.kt:href".to_string()], CallResult::Linked)]);
 }
 
-/// `Policy.Handle(1)` fits a method of `Policy` and one of `Policy<T>`: neither is certain.
+/// `Policy.Handle(1)` is the method of `Policy`, not that of `Policy<T>`. If two overloads take one
+/// argument, neither is certain.
 #[test]
-fn a_member_of_two_c_sharp_types_of_one_name_is_a_guess() {
+fn a_member_of_two_c_sharp_types_of_one_name_is_that_of_the_type_that_is_named() {
     let files = [
         ("a/Policy.cs", "namespace A;\npublic class Policy {\n  public static int Handle(int a) => a;\n  public static int Handle(int a, int b) => b;\n}\n"),
         ("a/PolicyT.cs", "namespace A;\npublic class Policy<T> {\n  public static int Handle(int a) => a;\n  public static int Handle(int a, int b) => b;\n}\n"),
         ("b/Use.cs", "using A;\nclass Use {\n  void Go() {\n    Policy.Handle(1);\n  }\n}\n"),
     ];
-    let (found, result) = links(&files, files[2].0, "Handle").swap_remove(0);
-    assert_eq!(found, ["a/Policy.cs:Policy::Handle", "a/PolicyT.cs:Policy::Handle"]);
-    assert_eq!(result, CallResult::Guessed);
+    let one = vec!["a/Policy.cs:Policy::Handle".to_string()];
+    assert_eq!(links(&files, files[2].0, "Handle"), [(one.clone(), CallResult::Linked)]);
+    let two = files[0].1.replace("(int a, int b) => b", "(string a) => 1");
+    let files = [(files[0].0, two.as_str()), files[1], files[2]];
+    assert_eq!(links(&files, files[2].0, "Handle"), [(one, CallResult::Guessed)]);
 }
 
 /// A member wins over an extension with the same parameters, so one beside it takes other types.
@@ -1080,4 +1083,95 @@ fn a_bare_csharp_call_is_a_member_of_the_classes_around_it() {
     let make = links(&files, "A.cs", "Make");
     assert!(make.len() == 4 && make.iter().all(|l| *l == (vec!["A.cs:A::Make".to_string()], CallResult::Linked)), "{make:?}");
     assert!(links(&files, "A.cs", "Far").iter().all(|(_, result)| *result != CallResult::Linked));
+}
+
+/// C#: `NoOp()` and `NoOp<T>()` are two methods.
+#[test]
+fn a_csharp_call_that_names_types_means_the_method_with_so_many() {
+    let plain = ("p/Policy.cs", "namespace P;\npublic partial class Policy {\n  public static void NoOp() {}\n  public object Get(int id) => null;\n  public void Two(int x) {}\n}\n");
+    let generic = ("p/Policy.T.cs", "namespace P;\npublic partial class Policy {\n  public static void NoOp<TResult>() {}\n  public T Get<T>(int id) where T : class => null;\n  public void Two<A, B>(int x) {}\n  public T Echo<[Some(typeof(int), 1)] T>(T value) => value;\n}\n");
+    let calls = |body: &str, callee: &str| {
+        let text = format!("namespace P;\npublic class Use {{\n  void Go(Policy p) {{\n    {body}\n  }}\n}}\n");
+        links(&[plain, generic, ("p/Use.cs", text.as_str())], "p/Use.cs", callee)
+    };
+    let to = |file: &str, name: &str| vec![(vec![format!("p/{file}:Policy::{name}")], CallResult::Linked)];
+    assert_eq!(calls("Policy.NoOp();", "NoOp"), to("Policy.cs", "NoOp"));
+    assert_eq!(calls("Policy.NoOp<int>();", "NoOp"), to("Policy.T.cs", "NoOp"));
+    // No argument shows what `T` is, so a call without it is the other one.
+    assert_eq!(calls("p.Get(1);", "Get"), to("Policy.cs", "Get"));
+    assert_eq!(calls("p.Get<string>(1);", "Get"), to("Policy.T.cs", "Get"));
+    assert_eq!(calls("p.Two<int, List<string>>(1);", "Two"), to("Policy.T.cs", "Two"));
+    // Here the argument shows it.
+    assert_eq!(calls("p.Echo(1);", "Echo"), to("Policy.T.cs", "Echo"));
+    assert_eq!(calls("p.Echo<int>(1);", "Echo"), to("Policy.T.cs", "Echo"));
+}
+
+/// C#: `Box` and `Box<T>` are two classes, also in one file, with their own members and bases.
+#[test]
+fn csharp_classes_with_another_number_of_types_are_other_classes() {
+    let one = ("p/Box.cs", "namespace P;\npublic class Box : Lid {\n  public Box(int a) {}\n  public static void Make(int a) {}\n  void Go() { Shut(); }\n}\n");
+    let two = ("p/BoxT.cs", "namespace P;\npublic class Box<T> : Lid<T> {\n  public Box(int a) {}\n  public Box(T a, int b) : this(b) {}\n  public static void Make(int a) {}\n  void Go() { Shut(); }\n}\n");
+    let lid = ("p/Lid.cs", "namespace P;\npublic class Lid { protected void Shut() {} }\n");
+    let lid_t = ("p/LidT.cs", "namespace P;\npublic class Lid<T> { protected void Shut() {} }\n");
+    let calls = |body: &str, callee: &str| {
+        let text = format!("namespace P;\npublic class Use {{\n  {body}\n}}\n");
+        links(&[one, two, lid, lid_t, ("p/Use.cs", text.as_str())], "p/Use.cs", callee)
+    };
+    let made = |file: &str| vec![(vec![format!("p/{file}:Box"), format!("p/{file}:Box::Box")], CallResult::Linked)];
+    assert_eq!(calls("void Go() { new Box(1); }", "Box"), made("Box.cs"));
+    assert_eq!(calls("void Go() { new Box<Map<int, int>>(1); }", "Box"), made("BoxT.cs"));
+    assert_eq!(calls("Box<int> box = new(1);", "Box"), made("BoxT.cs"));
+    // A class of a library, as the repo has none with two.
+    assert_eq!(calls("void Go() { new Box<int, int>(1); }", "Box"), [(vec![], CallResult::NotVisible)]);
+    let to = |file: &str, name: &str| vec![(vec![format!("p/{file}:{name}")], CallResult::Linked)];
+    assert_eq!(calls("void Go() { Box.Make(1); }", "Make"), to("Box.cs", "Box::Make"));
+    assert_eq!(calls("void Go() { Box<int>.Make(1); }", "Make"), to("BoxT.cs", "Box::Make"));
+    let files = [one, two, lid, lid_t];
+    assert_eq!(links(&files, one.0, "Shut"), to("Lid.cs", "Lid::Shut"));
+    assert_eq!(links(&files, two.0, "Shut"), to("LidT.cs", "Lid::Shut"));
+    assert_eq!(links(&files, two.0, "Box"), made("BoxT.cs"));
+    // Both in one file.
+    let both = format!("{}{}", one.1, two.1.trim_start_matches("namespace P;\n"));
+    let files = [("p/Box.cs", both.as_str()), lid, lid_t];
+    let shut = links(&files, "p/Box.cs", "Shut");
+    assert_eq!(shut, [to("Lid.cs", "Lid::Shut"), to("LidT.cs", "Lid::Shut")].concat());
+}
+
+/// C#: a property can have the name of a class: `User.GetId()` is no member of the class `User`.
+#[test]
+fn a_csharp_receiver_named_like_a_class_can_be_a_property() {
+    let user = ("User.cs", "public class User {\n  public string Name;\n}\n");
+    let ext = ("Ext.cs", "public static class Claims {\n  public static int GetId(this ClaimsPrincipal user) => 1;\n}\n");
+    let from = ("Use.cs", "public class Use : ControllerBase {\n  int Go() => User.GetId();\n}\n");
+    let found = links(&[user, ext, from], from.0, "GetId");
+    assert!(found.len() == 1 && found[0].0 == ["Ext.cs:Claims::GetId"], "{found:?}");
+}
+
+/// C#: the callers of one part of a `partial` class are those of all of them.
+#[test]
+fn a_part_of_a_partial_class_has_the_callers_of_the_class() {
+    let files = [
+        ("p/Policy.cs", "namespace P;\npublic partial class Policy {\n  public static void Run() {}\n}\n"),
+        ("p/Policy.Exec.cs", "namespace P;\npublic partial class Policy {\n  public static void Exec() {}\n}\n"),
+        ("p/Policy.T.cs", "namespace P;\npublic partial class Policy<T> {}\n"),
+        ("q/Policy.cs", "namespace Q;\npublic partial class Policy {}\n"),
+        ("p/Use.cs", "namespace P;\npublic class Use {\n  void Go() { Policy.Run(); }\n}\npublic class Retry : Policy {}\n"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let store = index(dir.path(), &files);
+    let used = |file: &str| {
+        let query = format!("{file}:Policy");
+        let graph = store.load_impact_subgraph(&query, 1, ripgraph::model::ImpactDirection::Callers).unwrap();
+        let report = graph.compute_impact(&query, 1).unwrap();
+        assert_eq!(report.target.file_path, file);
+        let groups = report.all_hop1_files.iter().flat_map(|f| &f.groups);
+        let mut lines: Vec<usize> = groups.flat_map(|g| g.call_lines.iter().chain(&g.inherit_lines)).copied().collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(used("p/Policy.cs"), [3, 5]);
+    assert_eq!(used("p/Policy.Exec.cs"), [3, 5]);
+    // Other classes of that name.
+    assert_eq!(used("p/Policy.T.cs"), Vec::<usize>::new());
+    assert_eq!(used("q/Policy.cs"), Vec::<usize>::new());
 }

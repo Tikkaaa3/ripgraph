@@ -157,6 +157,7 @@ pub(super) fn link_new(
             ) && s.kind == SymbolKind::Function))
             && swift_nested_visible(s)
             && !cx.closed_here(s)
+            && cx.names_class(s)
     };
     let ctor_method_name: Option<&str> = match src_file.language {
         Language::Php => Some("__construct"),
@@ -398,6 +399,9 @@ pub(super) fn link_new(
             let mut eff = if !prod.is_empty() { prod } else { compat };
             let partial = repo.methods_by_class_id.partial();
             eff.retain(|s| partial.main_part(s.id) == s.id);
+            if src_file.language == Language::CSharp {
+                keep_nearest_namespace_csharp(&mut eff, *file_id, repo.declared);
+            }
             if eff.len() == 1 {
                 class_hits.push((eff[0], 0.82, "new_global"));
             }
@@ -453,6 +457,13 @@ pub(super) fn link_new(
                 continue;
             }
             let mut found_for_cls = false;
+            // C#: another class of the file can have the name (`Box` and `Box<T>`), and a constructor
+            // can be in another part of the class.
+            if src_file.language == Language::CSharp {
+                let made = methods_by_class_id.get(&(cls.id, cm)).into_iter().flatten();
+                ctor_hits.extend(made.filter(|s| cx.takes(s)).map(|s| (*s, w, reason)));
+                continue;
+            }
             // A C++ constructor may be defined in another file than its class.
             if src_file.language == Language::Cpp {
                 let mut made: Vec<&ResolverSymbol> =
@@ -581,7 +592,7 @@ pub(super) fn link_super_ctor(cx: &Call, edges: &mut Vec<ResolvedEdge>, results:
     let &Call { file, ref line, arg_count, call_labels, src_sym_id, owner_caller, .. } = cx;
     let &File { repo, src_file, file_id, .. } = file;
     let &Repo {
-        sym_by_id, sym_by_file_qname, methods_by_class_id, resolved_bases_by_sym_id, swift_targets,
+        sym_by_id, methods_by_class_id, resolved_bases_by_sym_id, swift_targets,
         swift_sigs,
         ..
     } = repo;
@@ -589,7 +600,7 @@ pub(super) fn link_super_ctor(cx: &Call, edges: &mut Vec<ResolvedEdge>, results:
         .rsplit_once_cc()
         .or_else(|| owner_caller.rsplit_once('.'))
     {
-        if let Some(cls) = sym_by_file_qname.get(&(*file_id, owner)) {
+        if let Some(cls) = repo.class_at(*file_id, owner, *line) {
             if let Some(bases) = resolved_bases_by_sym_id.get(&cls.id) {
                 for &base_id in bases {
                     let Some(base_cls) = sym_by_id.get(&base_id) else {

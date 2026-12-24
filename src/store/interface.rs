@@ -101,7 +101,7 @@ pub(super) fn is_partial_class(lang: Language, kind: SymbolKind, sig: &str) -> b
 }
 
 /// How many type parameters a C# type or method declares: 1 for `Policy<TResult>` and `NoOp<T>()`.
-pub(super) fn csharp_type_params(lang: Language, sig: &str, name: &str) -> u8 {
+pub(super) fn csharp_type_params(lang: Language, kind: SymbolKind, sig: &str, name: &str) -> u8 {
     if lang != Language::CSharp || name.is_empty() {
         return 0;
     }
@@ -118,24 +118,51 @@ pub(super) fn csharp_type_params(lang: Language, sig: &str, name: &str) -> u8 {
             }
             continue;
         };
-        let (mut depth, mut count) = (0, 1u8);
-        let end = list.find(|c| {
+        let (mut depth, mut names, mut from) = (0, Vec::new(), 0);
+        let end = list.char_indices().find_map(|(i, c)| {
             match c {
                 '<' | '[' | '(' => depth += 1,
-                '>' if depth == 0 => return true,
+                '>' if depth == 0 => return Some(i),
                 '>' | ']' | ')' => depth -= 1,
-                ',' if depth == 0 => count = count.saturating_add(1),
+                ',' if depth == 0 => {
+                    names.push(&list[from..i]);
+                    from = i + 1;
+                }
                 _ => {}
             }
-            false
+            None
         });
+        names.push(&list[from..end.unwrap_or(list.len())]);
+        let count = names.len().min(usize::from(super::NAMES_ITS_TYPES - 1)) as u8;
         let Some(end) = end else { return count };
         // `Outcome<T> Get()`: a type, not what is declared.
-        if !list[end + 1..].trim_start().starts_with(is_word) || list[end + 1..].trim_start().starts_with("where ") {
-            return count;
+        let rest = list[end + 1..].trim_start();
+        if rest.starts_with(is_word) && !rest.starts_with("where ") {
+            continue;
         }
+        let params = rest.strip_prefix('(').and_then(|rest| rest.get(..closing_bracket(rest)?));
+        let is_shown = |param: &&str| {
+            let param = param.trim_end().rsplit(|c| !is_word(c)).next().unwrap_or("");
+            params.is_none_or(|params| params.split(|c| !is_word(c)).any(|word| word == param))
+        };
+        let is_method = matches!(kind, SymbolKind::Method | SymbolKind::Function);
+        return if is_method && !names.iter().all(is_shown) { count | super::NAMES_ITS_TYPES } else { count };
     }
     0
+}
+
+/// Where the bracket ends that is open at the start of the text.
+fn closing_bracket(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    text.char_indices().find_map(|(i, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            _ => {}
+        }
+        None
+    })
 }
 
 /// `(int A, int B) Pair(int x)`: C# has the types of what a method returns in brackets too, and the

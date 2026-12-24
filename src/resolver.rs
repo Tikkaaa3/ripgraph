@@ -1046,6 +1046,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut field_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
     let mut field_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     let mut csharp_ext_methods: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
+    let mut csharp_generic_bases: HashMap<(i64, &str, &str), Vec<(u8, u8)>> = HashMap::new();
     // The same entries by method name: `(file_id, defining_class)` of every C# extension method.
     let mut csharp_ext_by_name: HashMap<&str, Vec<(i64, &str, &str)>> = HashMap::new();
     // Kotlin functions whose last parameter is a lambda with a receiver: name -> receiver types.
@@ -1124,6 +1125,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .or_default()
                 .push((*fid, fty));
             csharp_ext_by_name.entry(fname.as_str()).or_default().push((*fid, fty, target_ty));
+            continue;
+        }
+        if let Some(class) = owner.strip_prefix(crate::parser::CSHARP_BASE) {
+            let counts = fty.split_once('>').and_then(|(own, base)| Some((own.parse().ok()?, base.parse().ok()?)));
+            csharp_generic_bases.entry((*fid, class, fname.as_str())).or_default().extend(counts);
             continue;
         }
         let key = (owner.as_str(), fname.as_str());
@@ -2739,7 +2745,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let library_base = |fid: i64, base: &str| {
         file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))
     };
-    let mut methods_by_class_id = ClassMembers::new(PartialClasses::new(&symbols, &file_by_id, &declared));
+    let mut methods_by_class_id = ClassMembers::new(&symbols, &syms_by_file_name, &file_by_id, &declared);
     // C++: members defined outside their class (`uint256 CBlockHeader::GetHash() const` in
     // `block.cpp`), with the name of the class.
     let mut outside: Vec<(&ResolverSymbol, &str)> = Vec::new();
@@ -2753,7 +2759,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .rsplit_once_cc()
             .or_else(|| s.qualified_name().rsplit_once('.'))
         {
-            if let Some(cls) = sym_by_file_qname.get(&(s.file_id, owner_qname)).filter(|cls| is_class_like(cls)) {
+            let twin = methods_by_class_id.twin_at(s.file_id, owner_qname, s.start_line as usize);
+            let class = twin.or_else(|| sym_by_file_qname.get(&(s.file_id, owner_qname)).copied());
+            if let Some(cls) = class.filter(|cls| is_class_like(cls)) {
                 methods_by_class_id.add(cls.id, s);
             } else if s.kind == SymbolKind::Method && includes.contains_key(&s.file_id) {
                 outside.push((s, owner_qname));
@@ -2838,6 +2846,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
     }
     let first_extended = raw_supertypes.len() - extended_in.len();
+    let base_types = named_types_of_bases(&raw_supertypes, csharp_generic_bases);
     let mut resolved_bases_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut resolved_subs_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     if let Some(ref sset) = scoped_set {
@@ -2871,7 +2880,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     continue;
                 }
             }
-            let src_sym = sym_by_file_qname.get(&(*file_id, sym_qname.as_str())).copied();
+            let (own_types, types_of_base) = base_types.get(at).copied().unwrap_or((0, 0));
+            let twin = methods_by_class_id.twin_with(*file_id, sym_qname, own_types);
+            let src_sym = twin.or_else(|| sym_by_file_qname.get(&(*file_id, sym_qname.as_str())).copied());
             let src_sym_id = src_sym.map(|s| s.id);
             let src_line = src_sym.map(|s| s.start_line as usize);
             let file_id = extended_in.unwrap_or(file_id);
@@ -3160,7 +3171,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
                 // C#: each part of a partial class is the same class.
                 let partial = methods_by_class_id.partial();
-                compat_targets.retain(|s| partial.main_part(s.id) == s.id);
+                compat_targets.retain(|s| partial.main_part(s.id) == s.id && s.type_param_count() == types_of_base);
+                if src_file_opt.is_some_and(|f| f.language == Language::CSharp) {
+                    keep_nearest_namespace_csharp(&mut compat_targets, *file_id, &declared);
+                }
                 if let Some(sf) = src_file_opt.filter(|f| f.language == Language::Kotlin) {
                     let same_platform = |s: &&ResolverSymbol| {
                         file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&sf.path, s, &f.path))
@@ -3310,9 +3324,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Classes with a base that is not in the repo, and every class below them.
     let mut library_below: HashSet<i64> = HashSet::new();
     let mut declared_bases: HashMap<i64, HashSet<&str>> = HashMap::new();
-    for (fid, class, base) in &raw_supertypes {
+    for (at, (fid, class, base)) in raw_supertypes.iter().enumerate() {
         let base = base.rsplit_cc().next().unwrap_or(base);
-        if let Some(class) = sym_by_file_qname.get(&(*fid, class.as_str())) {
+        let twin = methods_by_class_id.twin_with(*fid, class, base_types.get(at).map_or(0, |(own, _)| *own));
+        if let Some(class) = twin.or_else(|| sym_by_file_qname.get(&(*fid, class.as_str())).copied()) {
             declared_bases.entry(class.id).or_default().insert(base.rsplit('.').next().unwrap_or(base));
         }
     }

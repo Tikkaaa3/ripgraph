@@ -248,7 +248,7 @@ pub(crate) fn encode_with_fingerprints(
         };
         let java_header = pf.language == Language::Java && s.long_header.is_some();
         let header_sid = if java_header { intern_str(header, &mut strings, &mut str_idx) } else { 0 };
-        let type_params = interface::csharp_type_params(pf.language, header, &s.name);
+        let type_params = interface::csharp_type_params(pf.language, s.kind, header, &s.name);
         let bools = (s.exported as u8)
             | ((s.is_test as u8) << 1)
             | if java_header { HAS_JAVA_HEADER } else { 0 }

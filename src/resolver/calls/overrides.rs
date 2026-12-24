@@ -233,9 +233,9 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         if let Some(argc) = arg_count {
             found.resolved.retain(|(dst, _, reason)| {
                 if matches!(*reason, "csharp_ext_method" | "csharp_ext_untyped") {
-                    dst.matches_arity(argc.saturating_add(1))
+                    cx.extension_takes(dst)
                 } else {
-                    dst.matches_arity(argc)
+                    dst.matches_arity(argc) && cx.takes_types(dst)
                 }
             });
             // More than three C# extension overloads fit the argument count (Polly's

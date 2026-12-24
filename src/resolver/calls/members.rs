@@ -120,7 +120,7 @@ fn another_class_has_it(cx: &Call, found: &Found) -> bool {
     }
     let class_of = |m: &ResolverSymbol| {
         let (owner, _) = m.qualified_name().rsplit_once_cc()?;
-        repo.sym_by_file_qname.get(&(m.file_id, owner)).map(|c| c.id)
+        repo.class_at(m.file_id, owner, m.start_line as usize).map(|c| c.id)
     };
     let linked: Vec<i64> =
         found.resolved.iter().filter_map(|(d, _, _)| class_of(d)).chain(found.dispatch_class_id).collect();

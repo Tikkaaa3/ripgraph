@@ -155,6 +155,13 @@ impl<'a> Repo<'a> {
         is_class_like(self.file_by_id, s)
     }
 
+    /// The class of that name in the file. A C# file can hold `Policy` and `Policy<T>`: then the one
+    /// around the line.
+    pub(super) fn class_at(&self, file: i64, name: &str, line: usize) -> Option<&'a ResolverSymbol> {
+        let twin = self.methods_by_class_id.twin_at(file, name, line);
+        twin.or_else(|| self.sym_by_file_qname.get(&(file, name)).copied())
+    }
+
     /// Walk exact resolved base `sym_id`s (BFS up to depth 6, returning matches at first matching depth)
     /// among those that `fits` takes.
     pub(super) fn resolve_method_in_base_ids(
@@ -633,6 +640,8 @@ pub(super) struct Call<'c, 'a> {
     line: usize,
     arg_count: Option<u8>,
     call_labels: Option<&'c str>,
+    /// C#: how many types the call names, for the method and for the class before it or made by it.
+    type_args: (u8, u8),
     src_sym: Option<&'a ResolverSymbol>,
     src_sym_id: Option<i64>,
     src_is_test: bool,
@@ -842,6 +851,7 @@ impl<'c, 'a> Call<'c, 'a> {
             line: line_val,
             arg_count,
             call_labels,
+            type_args: call_labels.filter(|_| src_file.language == Language::CSharp).map_or((0, 0), named_types),
             src_sym,
             src_sym_id,
             src_is_test,
@@ -976,13 +986,31 @@ impl<'c, 'a> Call<'c, 'a> {
         .unwrap_or(false)
     }
 
-    /// No file can use another file's private member, however the receiver was typed.
     /// Whether a function takes the arguments of the call, in a language that picks one of several
     /// functions by them.
     pub(super) fn takes(&self, dst: &ResolverSymbol) -> bool {
-        !picks_by_arg_count(self.file.src_file.language) || self.arg_count.is_none_or(|k| dst.matches_arity(k))
+        !picks_by_arg_count(self.file.src_file.language)
+            || self.arg_count.is_none_or(|k| dst.matches_arity(k)) && self.takes_types(dst)
     }
 
+    /// The same for a C# extension method, whose first parameter is the receiver.
+    pub(super) fn extension_takes(&self, dst: &ResolverSymbol) -> bool {
+        self.arg_count.is_none_or(|k| dst.matches_arity(k.saturating_add(1))) && self.takes_types(dst)
+    }
+
+    /// C#: `NoOp()` is another method than `NoOp<T>()`.
+    fn takes_types(&self, dst: &ResolverSymbol) -> bool {
+        self.file.src_file.language != Language::CSharp
+            || !matches!(dst.kind, SymbolKind::Method | SymbolKind::Function)
+            || dst.takes_types(self.type_args.0)
+    }
+
+    /// C#: the call can mean the class: `new Box()` does not make a `Box<T>`.
+    pub(super) fn names_class(&self, class: &ResolverSymbol) -> bool {
+        self.file.src_file.language != Language::CSharp || class.type_param_count() == self.type_args.1
+    }
+
+    /// No file can use another file's private member, however the receiver was typed.
     pub(super) fn closed_here(&self, dst: &ResolverSymbol) -> bool {
         let &Call { file, .. } = self;
         let &File { file_id, .. } = file;
@@ -1238,4 +1266,10 @@ pub(super) fn resolve_file<'a>(
         edges,
         results: results.into_blob(),
     })
+}
+
+/// The two numbers of `parser::CSHARP_TYPE_ARGS`.
+fn named_types(labels: &str) -> (u8, u8) {
+    let numbers = labels.strip_prefix(crate::parser::CSHARP_TYPE_ARGS).and_then(|n| n.split_once(','));
+    numbers.map_or((0, 0), |(method, class)| (method.parse().unwrap_or(0), class.parse().unwrap_or(0)))
 }

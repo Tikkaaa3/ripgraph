@@ -384,6 +384,9 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 "field_declaration"
                     | "property_declaration"
                     | "record_declaration"
+                    | "class_declaration"
+                    | "struct_declaration"
+                    | "interface_declaration"
                     | "method_declaration"
             )
             | (
