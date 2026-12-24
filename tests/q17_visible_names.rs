@@ -363,6 +363,16 @@ fn a_macro_the_parser_cannot_know_leaves_its_class_whole() {
     assert_eq!(class("", "QT_BEGIN_NAMESPACE\nclass Early;\nQT_END_NAMESPACE\n\n"), all);
     assert_eq!(class("    __attribute__((noinline)) int value;\n", ""), all);
     assert_eq!(names(&[("api.h", "class LIB_API Window final : public Base {\n    int size() { return 1; }\n};\nstruct TM_DATA now{1, 2};\nstruct TM_DATA make() { return now; }\n")]), ["Window", "make", "size"]);
+    // A macro with arguments that stands alone, also before a preprocessor line, or behind `class`.
+    assert_eq!(class("    MAKE_RANGE(Items, Row, &Row::Count)\n", ""), all);
+    assert_eq!(class("    BINARY_OP(IsEq, ==)\n    BINARY_OP(IsLt, <)\n#undef BINARY_OP\n    int value;\n", ""), all);
+    assert_eq!(class("", "UCLASS(Blueprintable)\n"), all);
+    assert_eq!(names(&[("lock.h", "class CAN_LOCK(\"mutex\") Lock {\npublic:\n    int size() { return 1; }\n};\n")]), ["Lock", "size"]);
+    // A constructor and a method of that form are no macros, and neither is a call in a function.
+    let shouting = "class DATA {\npublic:\n    DATA(int a) : a(a) {}\n    DATA(long b) noexcept;\n    ~DATA() {}\n    int a;\n};\n";
+    assert_eq!(names(&[("data.h", shouting)]), names(&[("data.h", &shouting.replace("DATA", "Data"))]).iter().map(|name| name.replace("Data", "DATA")).collect::<Vec<_>>());
+    let run = [("run.cpp", "int CHECK(int a) { return a; }\nint run(int a) {\n    CHECK(a);\n    return a;\n}\n")];
+    assert_eq!(link(&run, "run.cpp", "CHECK").0, ["run.cpp:CHECK"]);
     // The last name of an enum, a label and a bit field are no macros.
     assert_eq!(names(&[("kind.h", "enum Kind {\n    KIND_A,\n    KIND_B\n};\nstruct Bits {\n    unsigned WIDTH : 3;\n};\n")]), names(&[("kind.h", "enum Kind { KIND_A, KIND_B };\nstruct Bits { unsigned WIDTH : 3; };\n")]));
 }

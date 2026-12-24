@@ -734,11 +734,12 @@ pub fn scan_cpp_paths(paths: &[&PathBuf], repo_prefers_cpp: bool) -> CppRepoCont
 /// Skips preprocessor directives (`#...`), comments (`//...`, `/*...*/`), and string/char literals.
 /// Returns `None` when nothing changes.
 ///
-/// Four uses of a name are a macro whatever it stands for, because no C or C++ has them, and the
+/// Some uses of a name are a macro whatever it stands for, because no C or C++ has them, and the
 /// parser would lose the class around them: one that ends a block without a `;`
 /// (`int x; MAKE_MEMBERS }`), one behind `public` (`public Q_SLOTS:`), one between a finished
-/// statement and a word that starts the next (`QT_END_NAMESPACE class Window {`), and one in front
-/// of the name of a class (`class LIB_API Window {`).
+/// statement and a word that starts the next (`QT_END_NAMESPACE class Window {`), one in front
+/// of the name of a class (`class LIB_API Window {`, `class CAPABILITY("mutex") Mutex {`), and one with arguments that stands alone
+/// between the members of a class (`Q_PROPERTY(int size READ size)`).
 pub fn blank_noop_macros(source: &str, ctx: &CppRepoContext) -> Option<String> {
     match keep_one_branch(source) {
         Some(kept) => Some(blank_names(&kept, ctx).unwrap_or(kept)),
@@ -789,6 +790,36 @@ fn comment_end(b: &[u8], i: usize) -> Option<usize> {
         (b'/', Some(b'*')) => Some(b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |end| i + end + 4)),
         _ => None,
     }
+}
+
+/// What follows the spaces, the comments and the preprocessor lines at the start of the text.
+fn next_code(text: &[u8]) -> &[u8] {
+    let mut next = text.trim_ascii_start();
+    while let Some(first) = next.first() {
+        let end = if *first == b'#' { Some(directive_end(next, 0)) } else { comment_end(next, 0) };
+        let Some(end) = end else { break };
+        next = next[end.min(next.len())..].trim_ascii_start();
+    }
+    next
+}
+
+/// The place behind the `)` of the `(` at `open`.
+fn paren_end(b: &[u8], open: usize) -> Option<usize> {
+    let (mut depth, mut i) = (0i32, open);
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                i = literal_end(b, i).unwrap_or(i + 1);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' if depth == 1 => return Some(i + 1),
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// A branch of an `#if`.
@@ -938,6 +969,9 @@ fn is_macro_name(name: &str) -> bool {
 fn starts_class(text: &[u8]) -> bool {
     let is_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
     let (name, rest) = text.split_at(text.iter().position(|c| !is_word(c)).unwrap_or(text.len()));
+    if name.is_empty() {
+        return false;
+    }
     let rest = rest.trim_ascii_start();
     let is_final = rest.strip_prefix(b"final").filter(|rest| rest.first().is_some_and(|c| !is_word(c)));
     match is_final.unwrap_or(rest).trim_ascii_start() {
@@ -958,11 +992,26 @@ fn starts_statement(text: &[u8]) -> bool {
     )
 }
 
+/// Whether the text is a new member or the end of the class, not the rest of a function.
+fn starts_member(text: &[u8]) -> bool {
+    let word = text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).next().unwrap_or(&[]);
+    match text.first() {
+        Some(b'}' | b'~' | b'[') => true,
+        Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
+            !matches!(word, b"const" | b"noexcept" | b"override" | b"final" | b"volatile" | b"throw" | b"try" | b"requires" | b"mutable")
+        }
+        _ => false,
+    }
+}
+
 fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
     let b = source.as_bytes();
     // What stands before the name: the last byte that is no space, and the word that ends there.
     let mut before = 0u8;
     let mut last_word = "";
+    // Whether each block around is the body of a class, and whether the next one is.
+    let mut class_bodies: Vec<bool> = Vec::new();
+    let mut class_head = false;
     let n = b.len();
     let mut out: Option<Vec<u8>> = None;
     let mut i = 0usize;
@@ -1038,78 +1087,50 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
                 i += 1;
             }
             let ident = &source[start..i];
-            let mut next = b[i..].trim_ascii_start();
-            while let Some(end) = (!next.is_empty()).then(|| comment_end(next, 0)).flatten() {
-                next = next[end.min(next.len())..].trim_ascii_start();
-            }
+            let next = next_code(&b[i..]);
+            let of_class = matches!(last_word, "class" | "struct" | "union") && ident.contains('_') && is_macro_name(ident);
             let whole = match next.first() {
                 Some(b'}') => matches!(before, b';' | b'}'),
                 Some(b':') => matches!(last_word, "public" | "protected" | "private") && next.get(1) != Some(&b':'),
-                Some(b'A'..=b'Z' | b'a'..=b'z' | b'_') if matches!(last_word, "class" | "struct" | "union") => {
-                    ident.contains('_') && is_macro_name(ident) && starts_class(next)
-                }
+                Some(b'A'..=b'Z' | b'a'..=b'z' | b'_') if of_class => starts_class(next),
                 Some(b'a'..=b'z') => matches!(before, 0 | b';' | b'{' | b'}') && ident.len() > 3 && is_macro_name(ident) && starts_statement(next),
                 _ => false,
             };
-            (before, last_word) = (b'a', ident);
-            if ctx.noop_func_macros.contains(ident) || matches!(ident, "__attribute__" | "__declspec") {
-                let mut j = i;
-                while j < n && b[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < n && b[j] == b'(' {
-                    let mut depth = 0i32;
-                    let mut quote: Option<u8> = None;
-                    let mut end = None;
-                    let mut k = j;
-                    while k < n {
-                        let ch = b[k];
-                        if let Some(q) = quote {
-                            if ch == b'\\' {
-                                k += 2;
-                                continue;
-                            }
-                            if ch == q {
-                                quote = None;
-                            }
-                            k += 1;
-                            continue;
-                        }
-                        match ch {
-                            b'"' | b'\'' => quote = Some(ch),
-                            b'(' => depth += 1,
-                            b')' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    end = Some(k);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        k += 1;
-                    }
-                    if let Some(end_pos) = end {
-                        let buf = out.get_or_insert_with(|| b.to_vec());
-                        for byte in &mut buf[start..=end_pos] {
-                            if !matches!(*byte, b'\n' | b'\r') {
-                                *byte = b' ';
-                            }
-                        }
-                        i = end_pos + 1;
-                    }
-                }
-            } else if whole || ctx.noop_object_macros.contains(ident) {
-                let buf = out.get_or_insert_with(|| b.to_vec());
-                for byte in &mut buf[start..i] {
-                    if !matches!(*byte, b'\n' | b'\r') {
-                        *byte = b' ';
-                    }
+            let noop = ctx.noop_func_macros.contains(ident) || matches!(ident, "__attribute__" | "__declspec");
+            let alone = matches!(before, 0 | b';' | b'{' | b'}' | b':') && ident.len() > 3 && is_macro_name(ident);
+            let end = if next.first() == Some(&b'(') && (noop || alone || of_class) {
+                paren_end(b, n - next.len()).filter(|end| {
+                    let after = next_code(&b[*end..]);
+                    let in_class = class_bodies.last() == Some(&true);
+                    noop || of_class && starts_class(after) || alone && (starts_statement(after) || in_class && starts_member(after))
+                })
+            } else {
+                (whole || ctx.noop_object_macros.contains(ident)).then_some(i)
+            };
+            let Some(end) = end else {
+                class_head |= matches!(ident, "class" | "struct" | "union") && last_word != "enum";
+                (before, last_word) = (b'a', ident);
+                continue;
+            };
+            let buf = out.get_or_insert_with(|| b.to_vec());
+            for byte in &mut buf[start..end] {
+                if !matches!(*byte, b'\n' | b'\r') {
+                    *byte = b' ';
                 }
             }
+            i = end;
             continue;
         }
 
+        match c {
+            b'{' => class_bodies.push(std::mem::take(&mut class_head)),
+            b'}' => {
+                class_bodies.pop();
+                class_head = false;
+            }
+            b';' | b'(' | b'=' => class_head = false,
+            _ => {}
+        }
         at_line_start = false;
         (before, last_word) = (c, "");
         i += 1;
