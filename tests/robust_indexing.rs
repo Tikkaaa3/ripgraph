@@ -94,6 +94,10 @@ fn syntax_that_the_grammar_cannot_read_costs_no_symbol() {
         read("b.kt", "context(project: Project, log: (Int) -> Unit)\ninternal fun show(x: Int) {\n  go(x)\n}\n\nclass K {\n  context(Scope) fun m() {}\n}"),
         ok("show K K::m", "go:3")
     );
+    assert_eq!(
+        read("d.kt", "fun show(x: Any, f: context(Scope) () -> Unit) {\n  when (x) {\n    is Text if ok(x) -> one()\n    else if big(x) -> two()\n    else -> three()\n  }\n  if (x is Text) four()\n}\n"),
+        ok("show", "ok:3 one:3 big:4 two:4 three:5 four:7")
+    );
     // Calls and types that only look like it.
     assert_eq!(
         read("c.kt", "class K {\n  suspend fun load(f: suspend () -> Unit) {\n    context(scope)\n    val a = 1\n    f()\n  }\n}\n"),
@@ -103,6 +107,39 @@ fn syntax_that_the_grammar_cannot_read_costs_no_symbol() {
     let unix = read("a.swift", swift);
     assert_eq!(unix, ok("Text Text::a Text::n Next", "go:6"));
     assert_eq!(read("a.swift", &swift.replace('\n', "\r\n")), unix);
+}
+
+#[test]
+fn a_syntax_error_costs_only_its_statement() {
+    let read = |name: &str, text: &str| match parse(name, text) {
+        ParseOutcome::Parsed(pf) => {
+            let names: Vec<String> = pf.symbols.iter().map(|s| s.qualified_name.to_string()).collect();
+            let calls: Vec<String> =
+                pf.calls.iter().map(|c| format!("{}>{}", c.caller_qualified_name, c.callee_name)).collect();
+            assert!(pf.has_parse_error, "{text}");
+            (names.join(" "), calls.join(" "))
+        }
+        ParseOutcome::Skipped { .. } => panic!("skipped: {text}"),
+    };
+    let ok = |names: &str, calls: &str| (names.to_string(), calls.to_string());
+    // An error in a statement of a block, with brackets in texts and comments around it.
+    let kotlin = "/** A { */\nclass A(val f: () -> Int = { 1 }) : Base() {\n    enum class Color { RED; fun hue() = one() }\n\n    fun load(x: Any) = run {\n        two(\"}\")\n        val r = a ? b : c\n        three()\n    }\n\n    fun after() { four() }\n    companion object {\n        fun make() { five() }\n    }\n}\n\nfun top() { six() }\n";
+    assert_eq!(
+        read("a.kt", kotlin),
+        ok(
+            "A A::Color A::Color::RED A::Color::hue A::load A::after A::make top",
+            "A>Base A::Color::hue>one A::load>run A::load>two A::load>three A::after>four A::make>five top>six"
+        )
+    );
+    // The head of a class: it keeps its name and members, and what follows is not one.
+    assert_eq!(
+        read("b.kt", "class B\nactual constructor(val a: Int) : Base() {\n    fun b() { one() }\n}\n\nfun top() { two() }\n"),
+        ok("B B::b top", "B::b>one top>two")
+    );
+    let swift = "public final class Op: Base {\n    #if os(Linux)\n    let a = 1\n    #endif\n    init(x: Int) { one() }\n    func broken() {\n        two(\"\\(x + \"}\")\")\n        let r = = b\n        three()\n    }\n    enum Kind { case a; func k() { four() } }\n    class func make() -> Op { five() }\n}\n\nfunc free() { six() }\n";
+    let (names, calls) = read("a.swift", swift);
+    assert_eq!(names, "Op Op::a Op::init Op::broken Op::Kind Op::Kind::a Op::Kind::k Op::make free");
+    assert_eq!(calls, "Op::init>one Op::broken>two Op::broken>three Op::Kind::k>four Op::make>five free>six");
 }
 
 #[test]

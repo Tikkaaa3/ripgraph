@@ -2910,6 +2910,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .collect();
                     prefer_caller_tree(&mut compat_targets, &sf.path, &paths);
                 }
+                if let Some(sf) = src_file_opt.filter(|f| f.language == Language::Kotlin) {
+                    let same_platform = |s: &&ResolverSymbol| {
+                        file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&sf.path, &f.path))
+                    };
+                    if compat_targets.iter().any(same_platform) {
+                        compat_targets.retain(same_platform);
+                    }
+                }
                 let mut preferred: Vec<&ResolverSymbol> = compat_targets
                     .iter()
                     .copied()
@@ -2927,7 +2935,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
                 if !preferred.is_empty() {
                     (preferred, 0.90)
-                } else if compat_targets.len() <= 2 {
+                } else if at_most(2, &compat_targets) {
                     (compat_targets, 0.72)
                 } else {
                     (Vec::new(), 0.72)

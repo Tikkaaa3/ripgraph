@@ -840,7 +840,7 @@ fn in_other_files<'a>(
                                 })))
                 })
                 .collect();
-            if !same_scope.is_empty() && same_scope.len() <= 3 {
+            if !same_scope.is_empty() && few(&same_scope) {
                 for dst in same_scope {
                     found.resolved.push((*dst, 0.94, "typed_recv_scoped"));
                 }
@@ -1085,7 +1085,7 @@ fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mut Found<'a>
                 .filter(|s| s.exported)
                 .collect();
             let chosen: &[&&ResolverSymbol] =
-                if !exported_prod.is_empty() && exported_prod.len() <= 3 {
+                if !exported_prod.is_empty() && few(&exported_prod) {
                     &exported_prod
                 } else if !prod_list.is_empty() {
                     &prod_list
@@ -1101,11 +1101,11 @@ fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mut Found<'a>
                 })
                 .collect();
             narrow(&mut all_list);
-            if !chosen.is_empty() && chosen.len() <= 3 {
+            if !chosen.is_empty() && few(chosen) {
                 for dst in chosen {
                     found.resolved.push((**dst, 0.88, "typed_recv_global"));
                 }
-            } else if all_list.len() <= 3 && src_file.language != Language::Rust {
+            } else if few(&all_list) && src_file.language != Language::Rust {
                 for dst in all_list {
                     found.resolved.push((*dst, 0.88, "typed_recv_global"));
                 }

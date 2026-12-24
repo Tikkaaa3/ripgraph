@@ -244,7 +244,7 @@ pub(super) fn without_receiver<'a>(
                 for dst_fid in imps {
                     hits.extend(closures_in(*dst_fid));
                 }
-                if !hits.is_empty() && hits.len() <= 3 {
+                if !hits.is_empty() && few(&hits) {
                     for dst in hits {
                         found.resolved.push((dst, 0.85, "imported_file"));
                     }
@@ -342,7 +342,7 @@ pub(super) fn without_receiver<'a>(
                 for dst in factory_same {
                     found.resolved.push((dst, 0.92, "same_file"));
                 }
-            } else if !test_nested_same.is_empty() && test_nested_same.len() <= 3 {
+            } else if !test_nested_same.is_empty() && few(&test_nested_same) {
                 // Test-nested helpers sit in `syms_by_file_name`, so the plain
                 // same-file tier would give them 0.92; keep that weight.
                 for dst in test_nested_same {
@@ -412,7 +412,7 @@ pub(super) fn without_receiver<'a>(
                             }
                         }
                     }
-                    if !imp_hits.is_empty() && imp_hits.len() <= 3 {
+                    if !imp_hits.is_empty() && few(&imp_hits) {
                         for dst in imp_hits {
                             found.resolved.push((dst, 0.85, "imported_file"));
                         }
@@ -494,7 +494,7 @@ pub(super) fn without_receiver<'a>(
                                     .is_some_and(|f| f.language == Language::Ruby)
                         })
                         .collect();
-                    if !reopened.is_empty() && reopened.len() <= 3 {
+                    if !reopened.is_empty() && few(&reopened) {
                         for dst in reopened {
                             found.resolved.push((dst, 0.95, "split_impl_self_method"));
                         }
@@ -678,7 +678,7 @@ pub(super) fn without_receiver<'a>(
                                     })
                             })
                             .collect();
-                        if !ext_hits.is_empty() && ext_hits.len() <= 3 {
+                        if !ext_hits.is_empty() && few(&ext_hits) {
                             for dst in ext_hits {
                                 found.resolved.push((dst, 0.94, "split_impl_self_method"));
                             }
@@ -724,7 +724,7 @@ pub(super) fn without_receiver<'a>(
         if hits.is_empty() && own.is_some() {
             hits = functions(None, callee_name);
         }
-        if hits.len() > 3 {
+        if !few(&hits) {
             return Some(CallResult::Capped);
         }
         found.resolved.extend(hits.into_iter().filter(|s| Some(s.id) != src_sym_id).map(|s| (s, 0.9, "php_function")));
@@ -781,7 +781,7 @@ pub(super) fn without_receiver<'a>(
                     }
                 }
             }
-            if !star_hits.is_empty() && star_hits.len() <= 3 {
+            if !star_hits.is_empty() && few(&star_hits) {
                 for dst in star_hits {
                     found.resolved.push((dst, 0.85, "imported_file"));
                 }
@@ -850,7 +850,7 @@ pub(super) fn without_receiver<'a>(
                     }
                 }
             }
-            if !imp_hits.is_empty() && imp_hits.len() <= 3 {
+            if !imp_hits.is_empty() && few(&imp_hits) {
                 // ES-module visibility gate (counted above, filtered here: removal only).
                 // When every hit is gated, stop: falling through to the global tier
                 // could add an edge to a different same-named symbol.
@@ -1292,7 +1292,7 @@ pub(super) fn kotlin_extensions<'a>(
             }
             if members.len() == 1 {
                 found.resolved.push((members[0], 0.8, "kotlin_lambda_member"));
-            } else if members.len() <= 3 {
+            } else if few(&members) {
                 for dst in members {
                     found.resolved.push((dst, 0.7, "kotlin_lambda_member"));
                 }
@@ -1393,7 +1393,7 @@ pub(super) fn kotlin_extensions<'a>(
         }
         if hits.len() == 1 {
             found.resolved.push((hits[0], 0.7, "kotlin_ext"));
-        } else if hits.len() <= 3 {
+        } else if few(&hits) {
             for dst in hits {
                 found.resolved.push((dst, 0.6, "kotlin_ext"));
             }

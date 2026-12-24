@@ -227,7 +227,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                         } else {
                             &same_lang
                         };
-                        if !chosen.is_empty() && chosen.len() <= 3 {
+                        if !chosen.is_empty() && few(chosen) {
                             for dst in chosen {
                                 found.resolved.push((**dst, 0.95, "split_impl_self_method"));
                             }
@@ -558,9 +558,9 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                     }
                 }
             }
-            if imp_hits.len() == 1 {
+            if !imp_hits.is_empty() && at_most(1, &imp_hits) {
                 // Unknown-receiver heuristic dot-call: keep below `cycles` 0.80 confidence gate
-                found.resolved.push((imp_hits[0], 0.72, "imported_file_method"));
+                found.resolved.extend(imp_hits.iter().map(|dst| (*dst, 0.72, "imported_file_method")));
             } else if imp_hits.len() == 2 {
                 for dst in imp_hits {
                     found.resolved.push((dst, 0.65, "imported_file_method_multi"));

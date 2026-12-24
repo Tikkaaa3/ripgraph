@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "67";
+const SCHEMA_VERSION: &str = "68";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -410,6 +410,12 @@ pub struct ResolverSymbol {
     pub arity_max: u8,
     /// The language lets no other file use it (`interface::closed_to_other_files`).
     pub file_private: bool,
+}
+
+impl AsRef<ResolverSymbol> for ResolverSymbol {
+    fn as_ref(&self) -> &ResolverSymbol {
+        self
+    }
 }
 
 /// A symbol's qualified name and short name in one allocation. The short name is a suffix of the

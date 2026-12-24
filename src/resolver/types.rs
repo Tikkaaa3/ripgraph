@@ -484,6 +484,27 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
     }
 }
 
+/// At most three different functions: with more, a call by name says too little. A Kotlin function
+/// counts once, however many platforms have an `actual` one.
+pub(super) fn few<S: AsRef<ResolverSymbol>>(hits: &[S]) -> bool {
+    at_most(3, hits)
+}
+
+pub(super) fn at_most<S: AsRef<ResolverSymbol>>(max: usize, hits: &[S]) -> bool {
+    let mut n = 0;
+    for (i, hit) in hits.iter().map(AsRef::as_ref).enumerate() {
+        let copy = hit.is_kt_actual()
+            && hits.iter().map(AsRef::as_ref).enumerate().any(|(j, other)| {
+                (j < i || !other.is_kt_actual()) && other.qualified_name() == hit.qualified_name()
+            });
+        n += !copy as usize;
+        if n > max {
+            return false;
+        }
+    }
+    true
+}
+
 /// Walk class inheritance ancestors (`supertypes_by_class`) via BFS up to depth 6 to resolve
 /// inherited `self.method()`, `cls.method()`, and `super().method()` calls without sibling cross-wiring.
 pub(super) fn resolve_in_ancestors<'a>(
@@ -557,10 +578,10 @@ pub(super) fn resolve_in_ancestors<'a>(
                             .unwrap_or(false)
                 })
                 .collect();
-            if !prod.is_empty() && prod.len() <= 3 {
+            if !prod.is_empty() && few(&prod) {
                 return prod;
             }
-            if list.len() <= 3 {
+            if few(list) {
                 return list.to_vec();
             }
         }

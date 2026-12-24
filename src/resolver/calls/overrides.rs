@@ -253,7 +253,7 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                     && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
             })
             .collect();
-        if !visible.is_empty() && visible.len() <= 3 {
+        if !visible.is_empty() && few(&visible) {
             found.resolved.clear();
             let w = if visible.len() == 1 { 0.8 } else { 0.6 };
             for dst in visible {

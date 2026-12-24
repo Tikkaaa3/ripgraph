@@ -406,11 +406,28 @@ fn blank_unread_syntax(language: Language, src: &str) -> Option<String> {
                 out.get_or_insert_with(|| b.to_vec())[at..at + word.len()].fill(b' ');
             }
         }
-        // `context(scope: Scope)` in front of a declaration, not a call `context(scope)`.
+        // A condition in a `when`: `is Text if ok(it) -> ..`, `else if ok(it) -> ..`. The condition
+        // stays, as if the line were `ok(it) -> ..`.
+        for (at, word) in src.match_indices(" if ") {
+            let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
+            let rest = src[at + word.len()..].lines().next().unwrap_or("");
+            let start = line + src[line..].len() - src[line..].trim_start().len();
+            let Some(before) = src.get(start..at) else { continue };
+            if (before.starts_with("is ") || before == "else")
+                && !before.contains("->")
+                && rest.find("->").is_some_and(|arrow| !rest[..arrow].contains('{'))
+            {
+                out.get_or_insert_with(|| b.to_vec())[start..at + 3].fill(b' ');
+            }
+        }
+        // `context(scope: Scope)` in front of a declaration or a function type (`f: context(Scope)
+        // () -> Unit`), not a call `context(scope)`.
         for (at, word) in src.match_indices("context(") {
             let from = at + word.len();
             let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
-            if !src[line..at].trim().is_empty() {
+            let before = src[line..at].trim_end();
+            let in_type = before.ends_with([':', '(']) || before.ends_with("suspend");
+            if !in_type && !before.is_empty() {
                 continue;
             }
             let mut depth = 1;
@@ -421,15 +438,17 @@ fn blank_unread_syntax(language: Language, src: &str) -> Option<String> {
                 continue;
             };
             let params = &src[from..from + len];
-            let next = src[from + len + 1..].trim_start();
-            let next = next.split(|c: char| !c.is_ascii_lowercase()).next().unwrap_or("");
-            if (params.contains(':') || params.trim_start().starts_with(|c: char| c.is_uppercase()))
-                && (src[from + len + 1..].trim_start().starts_with('@')
-                    || matches!(
-                        next,
-                        "fun" | "val" | "var" | "public" | "internal" | "private" | "protected" | "override" | "suspend"
-                            | "inline" | "operator" | "infix" | "abstract" | "open" | "final" | "actual" | "expect" | "tailrec"
-                    ))
+            let after = src[from + len + 1..].trim_start();
+            let next = after.split(|c: char| !c.is_ascii_lowercase()).next().unwrap_or("");
+            let typed = params.trim_start().starts_with(|c: char| c.is_uppercase());
+            let declares = after.starts_with('@')
+                || matches!(
+                    next,
+                    "fun" | "val" | "var" | "public" | "internal" | "private" | "protected" | "override" | "suspend"
+                        | "inline" | "operator" | "infix" | "abstract" | "open" | "final" | "actual" | "expect" | "tailrec"
+                );
+            if in_type && typed && after.starts_with(|c: char| c == '(' || c.is_uppercase())
+                || declares && (typed || params.contains(':'))
             {
                 for byte in &mut out.get_or_insert_with(|| b.to_vec())[at..=from + len] {
                     if !matches!(*byte, b'\n' | b'\r') {
@@ -566,6 +585,33 @@ fn parse_within(parser: &mut Parser, text: &str, limit: usize) -> std::result::R
             Err(if reports > limit { SkipReason::ParseLimit } else { SkipReason::ParseFailed })
         }
     }
+}
+
+/// Parses only these parts of the text (all of it if there are none). Every byte keeps its place.
+/// `lines`: where each line starts.
+fn parse_parts(
+    parser: &mut Parser,
+    text: &str,
+    lines: &[usize],
+    parts: &[std::ops::Range<usize>],
+) -> Option<tree_sitter::Tree> {
+    let point = |at: usize| {
+        let line = lines.partition_point(|start| *start <= at) - 1;
+        tree_sitter::Point::new(line, at - lines[line])
+    };
+    let ranges: Vec<tree_sitter::Range> = parts
+        .iter()
+        .map(|part| tree_sitter::Range {
+            start_byte: part.start,
+            end_byte: part.end,
+            start_point: point(part.start),
+            end_point: point(part.end),
+        })
+        .collect();
+    parser.set_included_ranges(&ranges).ok()?;
+    let tree = parse_limited(parser, text);
+    parser.set_included_ranges(&[]).ok()?;
+    tree.ok()
 }
 
 #[test]
@@ -720,12 +766,13 @@ fn parse_file_from_bytes_inner(
     let line_count = lines.len().max(1);
 
     enum PoolParse {
-        Tree(tree_sitter::Tree, &'static LangTables),
+        Tree(tree_sitter::Tree, Vec<crate::broken_files::Broken>, &'static LangTables),
         Unsupported,
         GrammarError(String),
         Failed(SkipReason),
     }
 
+    let mut has_parse_error = false;
     let pool_res = TS_PARSER_POOL.with(|pool_cell| -> PoolParse {
         let mut pool = pool_cell.borrow_mut();
         let entry = pool.entry(language).or_insert_with(|| {
@@ -748,6 +795,7 @@ fn parse_file_from_bytes_inner(
         };
         let timed = crate::timings_active();
         let t_parse = if timed { Some(std::time::Instant::now()) } else { None };
+        let mut broken = Vec::new();
         let parsed = match language {
             Language::TypeScript | Language::Tsx => {
                 match ts_blank_typeof_import_type_args(&source) {
@@ -763,7 +811,20 @@ fn parse_file_from_bytes_inner(
                 if language == Language::Kotlin && !text.ends_with('\n') {
                     text.to_mut().push('\n');
                 }
-                parse_limited(parser, &text)
+                let mut tree = parse_limited(parser, &text);
+                if tree.as_ref().is_ok_and(|t| t.root_node().has_error()) {
+                    has_parse_error = true;
+                    let starts: Vec<usize> =
+                        std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+                    let apart = crate::broken_files::read_apart(language == Language::Swift, &text, &mut |text, parts| {
+                        parse_parts(parser, text, &starts, parts)
+                    });
+                    if let Some((rest, found)) = apart {
+                        tree = Ok(rest);
+                        broken = found;
+                    }
+                }
+                tree
             }
             Language::C | Language::Cpp => match cpp_ctx
                 .and_then(|c| crate::cpp_prepass::blank_noop_macros(&source, c))
@@ -780,12 +841,12 @@ fn parse_file_from_bytes_inner(
             );
         }
         match parsed {
-            Ok(t) => PoolParse::Tree(t, *ids),
+            Ok(t) => PoolParse::Tree(t, broken, *ids),
             Err(reason) => PoolParse::Failed(reason),
         }
     });
-    let (tree, ids) = match pool_res {
-        PoolParse::Tree(t, ids) => (t, ids),
+    let (tree, broken, ids) = match pool_res {
+        PoolParse::Tree(t, broken, ids) => (t, broken, ids),
         PoolParse::Unsupported => {
             return ParseOutcome::Skipped {
                 reason: SkipReason::UnsupportedExtension,
@@ -811,7 +872,7 @@ fn parse_file_from_bytes_inner(
             };
         }
     };
-    let has_parse_error = tree.root_node().has_error();
+    has_parse_error |= tree.root_node().has_error();
 
     let mut ctx = ExtractCtx {
         source: &source,
@@ -865,6 +926,7 @@ fn parse_file_from_bytes_inner(
             0
         }),
         swift_params: Vec::new(),
+        broken: FastMap::default(),
     };
 
     let t_walk = if crate::timings_active() {
@@ -872,6 +934,9 @@ fn parse_file_from_bytes_inner(
     } else {
         None
     };
+    for part in &broken {
+        ctx.broken.entry(part.host(tree.root_node()).id()).or_default().extend(part.nodes());
+    }
     walk_node(tree.root_node(), &mut ctx);
     let is_es_module = matches!(
         language,
@@ -1808,6 +1873,8 @@ struct ExtractCtx<'a, 't> {
     sibling_arena: Vec<Node<'t>>,
     /// See `ParsedFile::swift_params`.
     swift_params: Vec<(usize, Box<str>)>,
+    /// Declarations with a syntax error, by the node they belong in (`broken_files`).
+    broken: FastMap<usize, Vec<Node<'t>>>,
 }
 
 impl<'a, 't> ExtractCtx<'a, 't> {
@@ -2506,6 +2573,21 @@ fn push_children_cursor<'t>(
     sibling_arena.len()
 }
 
+/// The declarations with a syntax error that belong in this node, between its own children.
+fn push_broken<'t>(node: Node<'t>, depth: usize, before: usize, stack: &mut Vec<WalkEvent<'t>>, ctx: &mut ExtractCtx<'_, 't>) {
+    if ctx.broken.is_empty() {
+        return;
+    }
+    if let Some(nodes) = ctx.broken.remove(&node.id()) {
+        stack.extend(nodes.into_iter().map(|n| WalkEvent::Enter(n, depth + 1, 0, 0)));
+        // The last one is entered first.
+        stack[before..].sort_by_key(|event| match event {
+            WalkEvent::Enter(n, ..) => std::cmp::Reverse(n.start_byte()),
+            WalkEvent::Exit { .. } => std::cmp::Reverse(0),
+        });
+    }
+}
+
 fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
     let mut stack: Vec<WalkEvent<'t>> = Vec::with_capacity(64);
     let mut cursor = root.walk();
@@ -2598,6 +2680,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         let kid = node.kind_id();
         let kf = ctx.ids.kind_flags(kid);
         if kf == 0 {
+            let before = stack.len();
             let sib_end = push_children_cursor(
                 node,
                 depth,
@@ -2607,6 +2690,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 &mut ctx.sibling_arena,
             );
             ctx.ancestors[anc_idx].3 = sib_end;
+            push_broken(node, depth, before, &mut stack, ctx);
             continue;
         }
         if kf == KF_TS_IDENT {
@@ -3478,6 +3562,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             });
         }
 
+        let before = stack.len();
         let sib_end = push_children_cursor(
             node,
             depth,
@@ -3487,6 +3572,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             &mut ctx.sibling_arena,
         );
         ctx.ancestors[anc_idx].3 = sib_end;
+        push_broken(node, depth, before, &mut stack, ctx);
     }
 }
 
@@ -15095,6 +15181,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ancestors: Vec::with_capacity(64),
         sibling_arena: Vec::with_capacity(64),
         swift_params: Vec::new(),
+        broken: FastMap::default(),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);
 

@@ -59,3 +59,30 @@ fn a_private_function_of_another_file_does_not_hide_the_one_that_is_meant() {
     // In its own file the private one is the one that is meant.
     assert_eq!(link(&files, "U.kt", "execute"), ["U.kt:Pipeline::execute"]);
 }
+
+#[test]
+fn a_kotlin_class_with_a_version_per_platform_is_one_class() {
+    let server = |word: &str, body: &str| format!("package a\n{word} open class Server {{\n    {word} fun start(wait: Boolean){body}\n}}\n");
+    let (expect, actual) = (server("expect", "").replace("    expect fun", "    fun"), server("actual", " {}"));
+    let files = |main: &'static str| {
+        vec![
+            ("src/commonMain/kotlin/Server.kt", expect.clone()),
+            ("src/jvmMain/kotlin/Server.kt", actual.clone()),
+            ("src/linuxMain/kotlin/Server.kt", actual.clone()),
+            ("src/macosMain/kotlin/Server.kt", actual.clone()),
+            ("src/jsMain/kotlin/Server.kt", actual.clone()),
+            ("src/commonMain/kotlin/Main.kt", format!("package a\n{main}")),
+        ]
+    };
+    for main in ["fun main(s: Server) {\n    s.start(true)\n}\n", "class Test : Server() {\n    fun main() {\n        start(true)\n    }\n}\n"] {
+        let files = files(main);
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let to = link(&files, "src/commonMain/kotlin/Main.kt", "start");
+        assert!(to.contains(&"src/commonMain/kotlin/Server.kt:Server::start".to_string()), "{main}: {to:?}");
+    }
+    // Four classes with that name and no `actual`: which one is meant is not known.
+    let files: Vec<(String, String)> = (0..4).map(|i| (format!("p{i}/S.kt"), format!("package p{i}\nclass Server {{\n    fun start(wait: Boolean) {{}}\n}}\n"))).collect();
+    let mut files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    files.push(("Main.kt", "package a\nfun main(s: Server) {\n    s.start(true)\n}\n"));
+    assert_eq!(link(&files, "Main.kt", "start"), [""; 0]);
+}
