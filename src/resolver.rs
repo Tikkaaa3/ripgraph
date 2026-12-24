@@ -983,9 +983,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 if s.is_type_checking() || s.kind.is_non_callable_member() {
                                     continue;
                                 }
-                                // A setter never replaces the property it shadows.
-                                sym_by_file_qname
-                                    .insert_unless(s, |prev| s.is_setter() && prev.is_property());
+                                // A setter never replaces the property it shadows, nor a function
+                                // the type it is named after: `fun Builder(): Builder` next to
+                                // `interface Builder : Base`. Members and bases belong to the type.
+                                sym_by_file_qname.insert_unless(s, |prev| {
+                                    s.is_setter() && prev.is_property()
+                                        || s.kind == SymbolKind::Function
+                                            && matches!(
+                                                prev.kind,
+                                                SymbolKind::Class
+                                                    | SymbolKind::Struct
+                                                    | SymbolKind::Interface
+                                                    | SymbolKind::Trait
+                                                    | SymbolKind::Enum
+                                            )
+                                });
                             }
                             sym_by_file_qname.shrink_to_fit();
                             sym_by_file_qname

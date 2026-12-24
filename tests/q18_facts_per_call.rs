@@ -819,3 +819,14 @@ fn a_header_starts_after_the_annotations() {
     let java = "class A {\n  @SuppressWarnings({\n    \"x\", // it doesn't matter\n  })\n  void go(int a) {}\n}\n";
     assert_eq!(signature("A.java", java, "go"), "void go(int a)");
 }
+
+/// `fun Builder(): Builder` next to `interface Builder : Base` does not take the bases of the type.
+#[test]
+fn a_function_named_like_a_type_leaves_the_type_its_bases() {
+    let files = [
+        ("a/Base.kt", "package a\ninterface Base {\n  fun entries(): Int\n}\n"),
+        ("b/Builder.kt", "package b\nimport a.*\ninterface Builder : Base\nfun Builder(): Builder = TODO()\nfun use(it: Builder) {\n  it.entries()\n}\n"),
+        ("b/Other.kt", "package b\nclass Other {\n  fun entries(): Int = 2\n}\n"),
+    ];
+    assert_eq!(links(&files, files[1].0, "entries"), [(vec!["a/Base.kt:Base::entries".to_string()], CallResult::Linked)]);
+}
