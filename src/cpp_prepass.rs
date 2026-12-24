@@ -733,11 +733,236 @@ pub fn scan_cpp_paths(paths: &[&PathBuf], repo_prefers_cpp: bool) -> CppRepoCont
 /// Blank uses of no-op macros in C/C++ source to spaces, keeping exact byte length and newlines.
 /// Skips preprocessor directives (`#...`), comments (`//...`, `/*...*/`), and string/char literals.
 /// Returns `None` when nothing changes.
+///
+/// Four uses of a name are a macro whatever it stands for, because no C or C++ has them, and the
+/// parser would lose the class around them: one that ends a block without a `;`
+/// (`int x; MAKE_MEMBERS }`), one behind `public` (`public Q_SLOTS:`), one between a finished
+/// statement and a word that starts the next (`QT_END_NAMESPACE class Window {`), and one in front
+/// of the name of a class (`class LIB_API Window {`).
 pub fn blank_noop_macros(source: &str, ctx: &CppRepoContext) -> Option<String> {
-    if ctx.noop_object_macros.is_empty() && ctx.noop_func_macros.is_empty() {
+    match keep_one_branch(source) {
+        Some(kept) => Some(blank_names(&kept, ctx).unwrap_or(kept)),
+        None => blank_names(source, ctx),
+    }
+}
+
+/// Where the literal that starts at `i` ends: `"a"`, `'a'`, `R"(a)"`. `None` for the `'` of
+/// `1'000`.
+fn literal_end(b: &[u8], i: usize) -> Option<usize> {
+    let quote = b[i];
+    if quote == b'\'' && i > 0 && b[i - 1].is_ascii_hexdigit() && b.get(i + 2) != Some(&b'\'') && b.get(i + 1) != Some(&b'\\') {
+        return None;
+    }
+    if quote == b'"' && i > 0 && b[i - 1] == b'R' {
+        let open = b[i..].iter().take(18).position(|c| *c == b'(')?;
+        let close: Vec<u8> = [b")", &b[i + 1..i + open], b"\""].concat();
+        let end = b[i + open..].windows(close.len()).position(|w| w == close)?;
+        return Some(i + open + end + close.len());
+    }
+    let mut at = i + 1;
+    while at < b.len() && b[at] != b'\n' {
+        match b[at] {
+            b'\\' => at += 1,
+            c if c == quote => return Some(at + 1),
+            _ => {}
+        }
+        at += 1;
+    }
+    Some(at.min(b.len()))
+}
+
+/// The end of the preprocessor line that starts at `i`, with the lines that it goes on in.
+fn directive_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        if b[i] == b'\n' && !b[..i].trim_ascii_end().ends_with(b"\\") {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The text behind the comment that starts at `i`, or `None` when none does.
+fn comment_end(b: &[u8], i: usize) -> Option<usize> {
+    match (b[i], b.get(i + 1)) {
+        (b'/', Some(b'/')) => Some(b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |end| i + end)),
+        (b'/', Some(b'*')) => Some(b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |end| i + end + 4)),
+        _ => None,
+    }
+}
+
+/// A branch of an `#if`.
+struct Branch {
+    /// Its `#if`, `#elif` or `#else` line.
+    line: (usize, usize),
+    end: usize,
+    /// `#if 0`
+    never: bool,
+    /// It closes what it opens, and nothing else.
+    balanced: bool,
+    /// How many brackets it leaves open.
+    net: i32,
+    /// Its last character, 0 when it is empty.
+    last: u8,
+    /// It has a `;` or a block.
+    statements: bool,
+}
+
+/// The lines of an `#if` that become spaces so that the rest is code: all but one branch where a
+/// branch opens a block and leaves it open (`#ifdef A` / `if (a) {` / `#else` / `if (b) {` /
+/// `#endif`), only the `#` lines around a part of a statement or of a list.
+fn blank_branches(before: u8, branches: &[Branch], blank: &mut Vec<(usize, usize)>) -> Option<usize> {
+    let kept = branches.iter().position(|branch| !branch.never).unwrap_or(0);
+    if branches.iter().all(|branch| branch.balanced) {
+        let whole = branches.iter().all(|branch| matches!(branch.last, 0 | b';' | b'}' | b':'));
+        if whole && !matches!(before, b',' | b'(' | b'=' | b'&' | b'|' | b'+' | b'?') {
+            return None;
+        }
+        // `{ A,` / `#ifdef X` / `B,` / `#endif`
+        if branches.iter().all(|branch| matches!(branch.last, 0 | b',')) {
+            blank.extend(branches.iter().map(|branch| branch.line));
+            return Some(kept);
+        }
+        // Whole functions of another branch are worth more than the part of a statement.
+        if branches.iter().enumerate().any(|(at, branch)| at != kept && branch.statements) {
+            return None;
+        }
+    }
+    blank.extend(branches.iter().enumerate().map(|(at, branch)| if at == kept { branch.line } else { (branch.line.0, branch.end) }));
+    Some(kept)
+}
+
+/// An `#if` around less than whole statements breaks the tree of the whole file. See
+/// `blank_branches`.
+fn keep_one_branch(source: &str) -> Option<String> {
+    if !source.contains("#if") && !source.contains("# if") {
         return None;
     }
     let b = source.as_bytes();
+    let mut blank: Vec<(usize, usize)> = Vec::new();
+    // The branches of each `#if` around, with the open brackets and the character in front of it.
+    let mut open: Vec<(Vec<Branch>, i32, u8, bool)> = Vec::new();
+    let (mut depth, mut lowest, mut last, mut statements) = (0i32, 0i32, 0u8, false);
+    let mut line_start = true;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(end) = comment_end(b, i) {
+            i = end;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            line_start |= c == b'\n';
+            i += 1;
+            continue;
+        }
+        if c == b'#' && line_start {
+            let end = directive_end(b, i);
+            let text = source[i + 1..end].trim_start();
+            let word = text.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            let next = matches!(word, "elif" | "elifdef" | "elifndef" | "else");
+            if next || word == "endif" {
+                if let Some((branches, start, ..)) = open.last_mut() {
+                    if let Some(branch) = branches.last_mut() {
+                        branch.end = i;
+                        branch.balanced = depth == *start && lowest >= *start;
+                        (branch.net, branch.last, branch.statements) = (depth - *start, last, statements);
+                    }
+                    // Each branch starts where the first one did.
+                    (depth, lowest) = (*start, *start);
+                }
+            }
+            if matches!(word, "if" | "ifdef" | "ifndef") {
+                open.push((Vec::new(), depth, last, statements));
+                lowest = depth;
+            }
+            if next || matches!(word, "if" | "ifdef" | "ifndef") {
+                (last, statements) = (0, false);
+                if let Some((branches, ..)) = open.last_mut() {
+                    let never = word == "if" && text[2..].trim() == "0";
+                    branches.push(Branch { line: (i, end), end, never, balanced: true, net: 0, last: 0, statements: false });
+                }
+            }
+            if word == "endif" {
+                if let Some((branches, start, before, outer)) = open.pop() {
+                    let kept = blank_branches(before, &branches, &mut blank);
+                    if kept.is_some() {
+                        blank.push((i, end));
+                    }
+                    let kept = &branches[kept.unwrap_or(0)];
+                    depth = start + kept.net;
+                    lowest = lowest.min(depth);
+                    last = if kept.last == 0 { before } else { kept.last };
+                    statements = outer || branches.iter().any(|branch| branch.statements);
+                }
+            }
+            i = end;
+            continue;
+        }
+        line_start = false;
+        last = c;
+        i += 1;
+        match c {
+            b'"' | b'\'' => i = literal_end(b, i - 1).unwrap_or(i),
+            b'{' | b'(' | b'[' => {
+                statements |= c == b'{';
+                depth += 1;
+            }
+            b'}' | b')' | b']' => {
+                statements |= c == b'}';
+                depth -= 1;
+                lowest = lowest.min(depth);
+            }
+            b';' => statements = true,
+            _ => {}
+        }
+    }
+    if blank.is_empty() {
+        return None;
+    }
+    let mut out = b.to_vec();
+    for (from, to) in blank {
+        out[from..to].iter_mut().filter(|c| !matches!(**c, b'\n' | b'\r')).for_each(|c| *c = b' ');
+    }
+    // Only whole characters became spaces.
+    String::from_utf8(out).ok()
+}
+
+/// `QT_BEGIN_NAMESPACE`
+fn is_macro_name(name: &str) -> bool {
+    name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Whether the text starts with the name of a class and what follows it: `Window : public Base`,
+/// `Window {`. `struct TM_DATA now{}` is a variable.
+fn starts_class(text: &[u8]) -> bool {
+    let is_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+    let (name, rest) = text.split_at(text.iter().position(|c| !is_word(c)).unwrap_or(text.len()));
+    let rest = rest.trim_ascii_start();
+    let is_final = rest.strip_prefix(b"final").filter(|rest| rest.first().is_some_and(|c| !is_word(c)));
+    match is_final.unwrap_or(rest).trim_ascii_start() {
+        [b':', b':', ..] => false,
+        [b':', ..] => true,
+        [b'{', ..] => is_final.is_some() || name.first().is_some_and(u8::is_ascii_uppercase),
+        _ => false,
+    }
+}
+
+/// Whether the text starts with a word that cannot stand behind the type of a variable.
+fn starts_statement(text: &[u8]) -> bool {
+    let word = text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).next().unwrap_or(&[]);
+    matches!(
+        word,
+        b"class" | b"struct" | b"union" | b"enum" | b"namespace" | b"template" | b"using" | b"typedef" | b"friend"
+            | b"public" | b"private" | b"protected"
+    )
+}
+
+fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
+    let b = source.as_bytes();
+    // What stands before the name: the last byte that is no space, and the word that ends there.
+    let mut before = 0u8;
+    let mut last_word = "";
     let n = b.len();
     let mut out: Option<Vec<u8>> = None;
     let mut i = 0usize;
@@ -768,25 +993,9 @@ pub fn blank_noop_macros(source: &str, ctx: &CppRepoContext) -> Option<String> {
         }
         // Skip string / char literals
         if c == b'"' || c == b'\'' {
-            let q = c;
             at_line_start = false;
-            i += 1;
-            while i < n {
-                if b[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == q {
-                    i += 1;
-                    break;
-                }
-                if b[i] == b'\n' {
-                    at_line_start = true;
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            (before, last_word) = (c, "");
+            i = literal_end(b, i).unwrap_or(i + 1);
             continue;
         }
         if c == b'\n' {
@@ -829,7 +1038,21 @@ pub fn blank_noop_macros(source: &str, ctx: &CppRepoContext) -> Option<String> {
                 i += 1;
             }
             let ident = &source[start..i];
-            if ctx.noop_func_macros.contains(ident) {
+            let mut next = b[i..].trim_ascii_start();
+            while let Some(end) = (!next.is_empty()).then(|| comment_end(next, 0)).flatten() {
+                next = next[end.min(next.len())..].trim_ascii_start();
+            }
+            let whole = match next.first() {
+                Some(b'}') => matches!(before, b';' | b'}'),
+                Some(b':') => matches!(last_word, "public" | "protected" | "private") && next.get(1) != Some(&b':'),
+                Some(b'A'..=b'Z' | b'a'..=b'z' | b'_') if matches!(last_word, "class" | "struct" | "union") => {
+                    ident.contains('_') && is_macro_name(ident) && starts_class(next)
+                }
+                Some(b'a'..=b'z') => matches!(before, 0 | b';' | b'{' | b'}') && ident.len() > 3 && is_macro_name(ident) && starts_statement(next),
+                _ => false,
+            };
+            (before, last_word) = (b'a', ident);
+            if ctx.noop_func_macros.contains(ident) || matches!(ident, "__attribute__" | "__declspec") {
                 let mut j = i;
                 while j < n && b[j].is_ascii_whitespace() {
                     j += 1;
@@ -876,7 +1099,7 @@ pub fn blank_noop_macros(source: &str, ctx: &CppRepoContext) -> Option<String> {
                         i = end_pos + 1;
                     }
                 }
-            } else if ctx.noop_object_macros.contains(ident) {
+            } else if whole || ctx.noop_object_macros.contains(ident) {
                 let buf = out.get_or_insert_with(|| b.to_vec());
                 for byte in &mut buf[start..i] {
                     if !matches!(*byte, b'\n' | b'\r') {
@@ -888,6 +1111,7 @@ pub fn blank_noop_macros(source: &str, ctx: &CppRepoContext) -> Option<String> {
         }
 
         at_line_start = false;
+        (before, last_word) = (c, "");
         i += 1;
     }
 

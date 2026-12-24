@@ -228,3 +228,32 @@ fn a_rust_call_result_has_the_type_that_its_method_returns() {
     // A receiver from outside the repo gives no type.
     assert_eq!(call("s: &std::fs::File"), Vec::<String>::new());
 }
+
+#[test]
+fn a_macro_the_parser_cannot_know_leaves_its_class_whole() {
+    let all = ["Next", "Window", "move", "size"];
+    let class = |inside: &str, before: &str| names(&[("window.h", &format!("{before}class Window {{\npublic:\n    int size() {{ return 1; }}\n{inside}}};\nclass Next {{ int move() {{ return 2; }} }};\n"))]);
+    assert_eq!(class("", ""), all);
+    // A macro in front of the `}`, behind `public`, and between two statements.
+    assert_eq!(class("    int value;\n    MAKE_MEMBERS\n", ""), all);
+    assert_eq!(class("public Q_SLOTS:\n    int value;\n", ""), all);
+    assert_eq!(class("", "QT_BEGIN_NAMESPACE\nclass Early;\nQT_END_NAMESPACE\n\n"), all);
+    assert_eq!(class("    __attribute__((noinline)) int value;\n", ""), all);
+    assert_eq!(names(&[("api.h", "class LIB_API Window final : public Base {\n    int size() { return 1; }\n};\nstruct TM_DATA now{1, 2};\nstruct TM_DATA make() { return now; }\n")]), ["Window", "make", "size"]);
+    // The last name of an enum, a label and a bit field are no macros.
+    assert_eq!(names(&[("kind.h", "enum Kind {\n    KIND_A,\n    KIND_B\n};\nstruct Bits {\n    unsigned WIDTH : 3;\n};\n")]), names(&[("kind.h", "enum Kind { KIND_A, KIND_B };\nstruct Bits { unsigned WIDTH : 3; };\n")]));
+}
+
+#[test]
+fn an_if_around_a_part_of_a_statement_keeps_the_file_whole() {
+    let file = |middle: &str| names(&[("run.c", &format!("int first(int a) {{\n{middle}\n    return a;\n}}\nint second(void) {{ return 2; }}\n"))]);
+    let both = ["first", "second"];
+    assert_eq!(file("#ifdef FAST\n    if (a > 1) {\n#else\n    if (a > 2) {\n#endif\n        a++;\n    }"), both);
+    assert_eq!(file("    int all[] = { 1,\n#ifdef FAST\n        2,\n#endif\n        3 };"), both);
+    assert_eq!(file("    a = a\n#ifdef FAST\n        + 1\n#endif\n        ;"), both);
+    // The branch that is never built is not the one to keep.
+    assert_eq!(file("#if 0\n    if (a > 1) {{{\n#else\n    if (a > 2) {\n#endif\n    }"), both);
+    // Whole functions stay, in every branch.
+    let whole = "#ifdef FAST\nint fast(void) { return 1; }\n#else\nint slow(void) { return 2; }\n#endif\nint last(void) { return 3; }\n";
+    assert_eq!(names(&[("run.c", whole)]), ["fast", "last", "slow"]);
+}
