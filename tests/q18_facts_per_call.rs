@@ -283,3 +283,26 @@ fn a_ruby_method_without_a_class_calls_itself() {
     let text = "Item = Class.new(Base) do\n  def header(key = nil)\n    header(key) if key\n  end\nend\n";
     assert_eq!(link(&[("a.rb", text)], "a.rb", "header"), ["a.rb:header"]);
 }
+
+#[test]
+fn a_php_function_with_a_namespace_is_the_one_of_that_namespace() {
+    let helpers = "<?php\nif (! function_exists('route')) {\n    function route($name) { return \\route($name); }\n}\n";
+    let support = "<?php\nnamespace App\\Support;\nfunction route($x) { return $x; }\nfunction helper($x) { return $x; }\n";
+    let http = "<?php\nnamespace App\\Http;\nfunction route($x) { return $x; }\n";
+    for (call, target) in [
+        ("route('x')", Some("http.php")),
+        ("\\route('x')", Some("helpers.php")),
+        ("namespace\\route('x')", Some("http.php")),
+        ("\\App\\Support\\route('x')", Some("support.php")),
+        ("Support\\route('x')", Some("support.php")),
+        ("Other\\route('x')", None),
+        ("\\Other\\route('x')", None),
+    ] {
+        let user = format!("<?php\nnamespace App\\Http;\nuse App\\Support;\nclass User {{\n    public function a() {{ return {call}; }}\n}}\n");
+        let files = [("helpers.php", helpers), ("support.php", support), ("http.php", http), ("User.php", user.as_str())];
+        let (to, result) = links(&files, "User.php", "route").swap_remove(0);
+        assert_eq!(to, target.map(|t| format!("{t}:route")).into_iter().collect::<Vec<_>>(), "{call}");
+        assert_eq!(result == CallResult::Outside, target.is_none(), "{call}: {result:?}");
+        assert_eq!(link(&files, "helpers.php", "route"), ["helpers.php:route"]);
+    }
+}

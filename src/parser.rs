@@ -6914,6 +6914,32 @@ fn is_ruby_keyword(s: &str) -> bool {
     )
 }
 
+/// PHP `\A\f()`, `A\f()`, `namespace\f()`: the namespace (`A/B`, empty for the global one) and the
+/// name of the function.
+fn php_function_name(raw: &str, ctx: &ExtractCtx) -> (String, String) {
+    let path = raw.replace('\\', "/");
+    let (space, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    let name = name.trim().to_string();
+    if let Some(space) = path.starts_with('/').then(|| space.trim_start_matches('/')) {
+        return (space.to_string(), name);
+    }
+    let own = ctx.imports.iter().rev().find_map(|i| i.raw_module.strip_prefix("__php_ns__:")).unwrap_or("");
+    let under = |rest: &str| if own.is_empty() || rest.is_empty() { format!("{own}{rest}") } else { format!("{own}/{rest}") };
+    if let Some(rest) = space.strip_prefix("namespace") {
+        return (under(rest.trim_start_matches('/')), name);
+    }
+    let (first, rest) = space.split_once('/').map_or((space, ""), |(first, rest)| (first, rest));
+    let imported = ctx.imports.iter().find(|i| {
+        !i.raw_module.starts_with("function ") && !i.raw_module.starts_with("const ") && !i.raw_module.starts_with("__php_ns__:")
+            && i.alias.as_deref().or(i.imported_name.as_deref()) == Some(first)
+    });
+    match imported {
+        Some(i) if rest.is_empty() => (i.raw_module.clone(), name),
+        Some(i) => (format!("{}/{rest}", i.raw_module), name),
+        None => (under(space), name),
+    }
+}
+
 fn is_rspec_dsl(s: &str) -> bool {
     matches!(
         s,
@@ -12679,7 +12705,24 @@ fn extract_call<'a, 't>(
             }
             return;
         }
-        (Language::Php, "function_call_expression") => node.child_by_field_id(ctx.ids.f_function),
+        (Language::Php, "function_call_expression") => {
+            let function = node.child_by_field_id(ctx.ids.f_function);
+            if let Some(name) = function.filter(|f| matches!(ctx.kind_of(*f), "qualified_name" | "relative_name")) {
+                let (namespace, callee) = php_function_name(ctx.text(name).trim(), ctx);
+                if is_ident(&callee) && !is_noise_call_with_recv(ctx.language, &callee, None) {
+                    ctx.calls.push(ParsedCall {
+                        caller_qualified_name: ctx.current_caller(),
+                        receiver: Some(format!("{PHP_NAMESPACE}{namespace}")),
+                        callee_name: callee,
+                        line: name.start_position().row + 1,
+                        arg_count: None,
+                        labels: None,
+                    });
+                }
+                return;
+            }
+            function
+        }
         (Language::Php, "object_creation_expression") => {
             if let Some(ty) = extract_php_new_type(node, ctx) {
                 if ty == "@super_ctor" {
@@ -13611,6 +13654,8 @@ pub(crate) const LOST_RECEIVER: &str = "@lost";
 
 /// A receiver that is a literal, with its type: `@lit:str` for `"a".into_url()`.
 pub(crate) const LITERAL_RECEIVER: &str = "@lit:";
+/// PHP: what follows is the namespace of the function that is called (`\\A\\f()`: `A`).
+pub(crate) const PHP_NAMESPACE: &str = "@ns:";
 
 /// What the member behind `function` in a call is a member of: `a` in `a.b()`.
 fn called_on<'t>(function: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t>> {

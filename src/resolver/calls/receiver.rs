@@ -53,6 +53,9 @@ pub(super) fn on_receiver<'a>(
     found: &mut Found<'a>,
     barrel_cache: &mut BarrelCache,
 ) -> Option<CallResult> {
+    if let Some(namespace) = recv_raw.0.strip_prefix(crate::parser::PHP_NAMESPACE) {
+        return cx.php_function_of(namespace, found);
+    }
     let receiver = &Receiver::new(cx, recv_raw);
     if cx.recv_literal {
         // Its type is certain, so only what the repo adds to that type has such a member.

@@ -678,14 +678,7 @@ pub(super) fn without_receiver<'a>(
     // PHP: the function that a `use function` names, else the one of the file's own namespace, else
     // the one outside every namespace.
     if found.resolved.is_empty() && src_file.language == Language::Php {
-        let functions = |ns: Option<&str>, name: &str| -> Vec<&'a ResolverSymbol> {
-            let of_name = syms_by_name.get(name).into_iter().flatten().copied();
-            of_name
-                .filter(|s| s.kind == SymbolKind::Function && s.qualified_name() == name)
-                .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Php))
-                .filter(|s| declared.get(&s.file_id).map(|n| &**n) == ns)
-                .collect()
-        };
+        let functions = |ns, name| cx.php_functions_of(ns, name);
         let own = declared.get(file_id).map(|n| &**n);
         let imported = php_functions.get(file_id).into_iter().flatten().find(|(local, ..)| **local == **callee_name);
         let mut hits = match imported {
@@ -1397,6 +1390,31 @@ pub(super) fn kotlin_extensions<'a>(
 }
 
 impl<'a> Call<'_, 'a> {
+    /// The PHP functions of that name in a namespace, or outside every namespace.
+    fn php_functions_of(&self, namespace: Option<&str>, name: &str) -> Vec<&'a ResolverSymbol> {
+        let &Repo { syms_by_name, file_by_id, declared, .. } = self.file.repo;
+        let of_name = syms_by_name.get(name).into_iter().flatten().copied();
+        of_name
+            .filter(|s| s.kind == SymbolKind::Function && s.qualified_name() == name)
+            .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Php))
+            .filter(|s| declared.get(&s.file_id).map(|n| &**n) == namespace)
+            .collect()
+    }
+
+    /// PHP `\A\f()`: the function of exactly that namespace.
+    pub(super) fn php_function_of(&self, namespace: &str, found: &mut Found<'a>) -> Option<CallResult> {
+        let hits = self.php_functions_of((!namespace.is_empty()).then_some(namespace), &self.callee_name);
+        if hits.is_empty() {
+            return Some(CallResult::Outside);
+        }
+        if !few(&hits) {
+            return Some(CallResult::Capped);
+        }
+        let rule = |s: &ResolverSymbol| if Some(s.id) == self.src_sym_id { "recursive" } else { "php_function" };
+        found.resolved.extend(hits.into_iter().map(|s| (s, 0.95, rule(s))));
+        None
+    }
+
     /// Kotlin and Swift: what a bare name is before anything else in the file can be meant. A
     /// member of the caller's type, its own or inherited, then one of the types around it, then a
     /// function of the file. An overload that the arguments do not fit is none of these.
