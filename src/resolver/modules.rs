@@ -473,6 +473,12 @@ pub(super) fn resolve_module_to_file(
             if segments.is_empty() {
                 return None;
             }
+            if matches!(segments[0], "crate" | "self" | "super") || rust_crates.contains_key(segments[0]) {
+                let path = cleaned.trim_end_lit("::");
+                if let Some((file, 0)) = rust_module_file(src_file, path, path_to_id, file_by_id, rust_crates, None) {
+                    return Some(file);
+                }
+            }
             // Locate crate root ("src", sibling `src` for `tests/`|`benches/`|`examples/`, or parent of `/src/`)
             let crate_src = if let Some(idx) = src_file.path.find("/src/") {
                 format!("{}/src", &src_file.path[..idx])
@@ -1097,13 +1103,18 @@ pub(super) fn resolve_rust_exact_submodule(
     }
 }
 
+/// A folder in which each file is a crate of its own.
+fn is_rust_target_dir(dir: &str) -> bool {
+    matches!(dir.rsplit('/').next(), Some("tests" | "examples" | "benches")) || dir == "src/bin" || dir.ends_with("/src/bin")
+}
+
 /// Rust: the folder of the modules of the crate that a file belongs to, and the file at its root:
 /// `src` and `src/lib.rs`, `src/bin/tool` and `src/bin/tool/main.rs`, `tests/it` and
 /// `tests/it/main.rs`. A file directly in `tests`, `examples`, `benches` or `src/bin` is a root.
 fn rust_crate_root<'p>(src_file: &'p FileRecord, path_to_id: &HashMap<&str, i64>) -> Option<(&'p str, i64)> {
     let mut dir = parent_dir(&src_file.path);
-    if matches!(dir.rsplit('/').next(), Some("tests" | "examples" | "benches")) || dir == "src/bin" || dir.ends_with("/src/bin") {
-        return Some((dir, src_file.id));
+    if is_rust_target_dir(dir) {
+        return Some((dir, *path_to_id.get(src_file.path.as_str())?));
     }
     loop {
         for root in ["lib.rs", "main.rs"] {
@@ -1119,53 +1130,64 @@ fn rust_crate_root<'p>(src_file: &'p FileRecord, path_to_id: &HashMap<&str, i64>
     }
 }
 
+/// The modules that a Rust file makes visible under a name, by `mod a;` or `use other::a;`.
+pub(super) type RustModReexports = HashMap<i64, HashMap<String, i64>>;
+
 /// Rust: the file that holds the module of a path of the own repo: `crate::a::b`, `super::a`,
-/// `self`, `my_crate::a`. A module inside a file (`mod b { .. }` in `a.rs`) leads to that file.
+/// `self`, `my_crate::a`, and how many names at the end of the path are no file: `mod b { .. }` in
+/// `a.rs`, or a type. With `reexports`, `crate::a` can be what the root of the crate imports.
 /// `None` when the path starts with a module that is no file.
 pub(super) fn rust_module_file(
     src_file: &FileRecord,
     path: &str,
     path_to_id: &HashMap<&str, i64>,
+    file_by_id: &HashMap<i64, &FileRecord>,
     rust_crates: &HashMap<String, String>,
-) -> Option<i64> {
-    let mut path = path.split("::").peekable();
-    let first = path.next()?;
-    let (root_dir, root);
-    let mut modules: Vec<&str> = Vec::new();
-    if let Some(dir) = rust_crates.get(first) {
-        root_dir = dir.as_str();
-        root = try_match_file(&format!("{dir}/lib"), path_to_id)?;
+    reexports: Option<&RustModReexports>,
+) -> Option<(i64, usize)> {
+    let is_file = |path: String| path_to_id.get(path.as_str()).copied();
+    let module_of = |dir: &str, name: &str| {
+        let file = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+        is_file(format!("{file}.rs")).or_else(|| is_file(format!("{file}/mod.rs")))
+    };
+    let child = |file: i64, name: &str| {
+        let path = file_by_id.get(&file)?.path.as_str();
+        let (dir, stem) = (parent_dir(path), file_stem_path(path));
+        let is_root = matches!(stem.rsplit('/').next(), Some("lib" | "main" | "mod")) || is_rust_target_dir(dir);
+        module_of(if is_root { dir } else { &stem }, name).or_else(|| reexports?.get(&file)?.get(name).copied())
+    };
+    let mut names = path.split("::").peekable();
+    let first = names.next()?;
+    let own = path_to_id.get(src_file.path.as_str()).copied()?;
+    let mut file = if let Some(dir) = rust_crates.get(first) {
+        try_match_file(&format!("{dir}/lib"), path_to_id)?
     } else {
-        (root_dir, root) = rust_crate_root(src_file, path_to_id)?;
-        if first != "crate" {
-            if src_file.id != root {
-                let own = src_file.path.strip_prefix(root_dir)?.trim_start_matches('/');
-                let own = own.strip_suffix(".rs")?;
-                modules.extend(own.strip_suffix("/mod").unwrap_or(own).split('/'));
-            }
-            match first {
-                "self" => {}
-                "super" => {
-                    modules.pop()?;
-                    while path.next_if_eq(&"super").is_some() {
-                        modules.pop()?;
+        match first {
+            "crate" => rust_crate_root(src_file, path_to_id)?.1,
+            "self" => own,
+            "super" => {
+                let (root_dir, root) = rust_crate_root(src_file, path_to_id)?;
+                let inside = src_file.path.strip_prefix(root_dir)?.trim_start_matches('/').strip_suffix(".rs")?;
+                let mut module = if own == root { "" } else { inside.strip_suffix("/mod").unwrap_or(inside) };
+                loop {
+                    if module.is_empty() {
+                        return None;
+                    }
+                    module = parent_dir(module);
+                    if names.next_if_eq(&"super").is_none() {
+                        break;
                     }
                 }
-                child => modules.push(child),
+                if module.is_empty() { root } else { module_of(root_dir, module)? }
             }
+            name => child(own, name)?,
         }
+    };
+    while let Some(next) = names.peek().and_then(|name| child(file, name)) {
+        file = next;
+        names.next();
     }
-    let of_root = modules.len();
-    modules.extend(path);
-    if modules.is_empty() {
-        return Some(root);
-    }
-    let prefix = if root_dir.is_empty() { String::new() } else { format!("{root_dir}/") };
-    (of_root.max(1)..=modules.len()).rev().find_map(|take| {
-        let file = format!("{prefix}{}", modules[..take].join("/"));
-        let is_file = |path: String| path_to_id.get(path.as_str()).copied();
-        is_file(format!("{file}.rs")).or_else(|| is_file(format!("{file}/mod.rs")))
-    })
+    Some((file, names.count()))
 }
 
 /// Follow TS/JS barrel re-exports (`export * from './...'`, `export { Foo as Bar } from './...'`)

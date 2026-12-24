@@ -414,3 +414,60 @@ fn a_rust_path_leads_to_the_module_it_names() {
     let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
     assert_eq!(link(&files, "src/caller.rs", "helper"), ["src/caller.rs:helper"]);
 }
+
+#[test]
+fn a_rust_crate_is_where_its_manifest_says() {
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"app\"\n[workspace]\nmembers = [\n  \"crates/*\",\n  \"extra/deep\",\n]\n"),
+        ("src/lib.rs", "pub mod util;\npub mod low;\npub fn go() {\n    my_io::fetch();\n    my_io::Registry::get();\n    extra_deep::dig();\n}\n"),
+        ("src/util.rs", "pub fn opt() {}\npub fn fetch() {}\npub fn dig() {}\n"),
+        ("src/low.rs", "#[derive(Default)]\npub struct Args;\npub struct Mode;\nimpl Default for Mode {\n    fn default() -> Self { Mode }\n}\npub trait Shout {\n    fn shout() {}\n}\nimpl<T> Shout for T {}\n"),
+        // The names that the root of the binary brings in.
+        ("src/bin/tool/main.rs", "use app::util as prelude;\nmod run;\nmod other;\nfn main() { run::go(); }\n"),
+        ("src/bin/tool/run.rs", "use crate::prelude::*;\nuse app::low::{Args, Mode, Shout};\npub fn go() {\n    opt();\n    let a = Args::default();\n    Mode::default();\n    Mode::shout();\n}\n"),
+        ("src/bin/tool/other.rs", "pub fn opt() {}\n"),
+        // `[lib] path` and `name`, and a member outside `crates`.
+        ("crates/my-io/Cargo.toml", "[package]\nname = \"my-own-io\"\n[lib]\nname = \"my_io\"\npath = \"lib.rs\"\n"),
+        ("crates/my-io/lib.rs", "pub fn fetch() {}\npub struct Registry;\nimpl Registry {\n    pub fn get() {}\n}\n"),
+        ("extra/deep/Cargo.toml", "[package]\nname = \"extra-deep\"\n"),
+        ("extra/deep/src/lib.rs", "pub fn dig() {}\n"),
+    ];
+    assert_eq!(link(&files, "src/lib.rs", "fetch"), ["crates/my-io/lib.rs:fetch"]);
+    assert_eq!(link(&files, "src/lib.rs", "get"), ["crates/my-io/lib.rs:Registry::get"]);
+    assert_eq!(link(&files, "src/lib.rs", "dig"), ["extra/deep/src/lib.rs:dig"]);
+    let run = "src/bin/tool/run.rs";
+    assert_eq!(link(&files, run, "opt"), ["src/util.rs:opt"]);
+    // `derive` wrote it: no function of another type in that file.
+    let calls = links(&files, run, "default");
+    assert_eq!(calls[0], (vec![], CallResult::NoMember));
+    assert_eq!(calls[1].0, ["src/low.rs:Mode::default"]);
+    assert_eq!(link(&files, run, "shout"), ["src/low.rs:Shout::shout"]);
+}
+
+#[test]
+fn a_rust_module_inside_a_file_is_that_file() {
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"app\"\n[workspace]\nmembers = [\"crates/ts\"]\n[dev-dependencies]\nts = { path = \"crates/ts\" }\n"),
+        ("crates/ts/Cargo.toml", "[package]\nname = \"ts\"\n"),
+        ("crates/ts/src/lib.rs", "pub fn helper() {}\npub mod prelude {\n    pub use crate::helper;\n    pub fn made() {}\n}\n"),
+        ("src/lib.rs", "pub mod util;\npub mod deep;\npub fn top() {}\npub fn run() {}\n"),
+        // `super` leads out of the modules of the file first.
+        ("src/util.rs", "pub fn here() {}\npub fn top() {}\nmod tests {\n    use super::here as renamed;\n    fn t() {\n        renamed();\n    }\n    mod deep {\n        use super::super::*;\n        use super::super::super::run;\n        fn u() {\n            here();\n            run();\n        }\n    }\n}\n"),
+        ("src/deep.rs", "mod tests {\n    use super::super::top;\n    fn t() {\n        top();\n    }\n}\n"),
+        // `use crate::prelude::*` brings what `mod prelude` has, also from another crate.
+        ("tests/suite/main.rs", "mod prelude {\n    pub use ts::prelude::*;\n    pub fn own() {}\n}\nmod one;\n"),
+        ("tests/suite/one.rs", "use crate::prelude::*;\nfn t() {\n    helper();\n    made();\n    own();\n}\n"),
+        ("src/other.rs", "pub fn helper() {}\npub fn made() {}\npub fn own() {}\n"),
+    ];
+    for (from, callee, target) in [
+        ("src/util.rs", "here", "src/util.rs"),
+        ("src/util.rs", "run", "src/lib.rs"),
+        ("src/deep.rs", "top", "src/lib.rs"),
+        ("tests/suite/one.rs", "helper", "crates/ts/src/lib.rs"),
+        ("tests/suite/one.rs", "made", "crates/ts/src/lib.rs"),
+        ("tests/suite/one.rs", "own", "tests/suite/main.rs"),
+    ] {
+        assert_eq!(link(&files, from, callee), [format!("{target}:{callee}")], "{callee} in {from}");
+    }
+    assert_eq!(links(&files, "src/util.rs", "renamed")[0].1, CallResult::Linked);
+}

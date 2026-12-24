@@ -156,3 +156,26 @@ fn a_function_of_a_rust_module_is_no_method() {
     let files = [("src/lib.rs", user), ("src/text.rs", "pub fn from_text(s: &str) {}\n"), ("src/other.rs", "pub fn from_text(s: &str) {}\n")];
     assert_eq!(coverage(&files, "src/text.rs:1"), "partial");
 }
+
+#[test]
+fn an_import_of_all_names_that_leads_nowhere_keeps_rust_calls_open() {
+    for (import, expected) in [("crate::made::*", "partial"), ("app::made::*", "partial"), ("other::made::*", "exact"), ("crate::two::*", "exact")] {
+        let user = format!("use {import};\npub fn go() {{\n    opt();\n}}\n");
+        let files = [
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("src/lib.rs", "mod one;\nmod two;\nmod user;\ninclude!(\"made.rs.in\");\n"),
+            ("src/one.rs", "pub fn opt() {}\n"),
+            ("src/two.rs", "pub fn opt() {}\n"),
+            ("src/user.rs", user.as_str()),
+        ];
+        assert_eq!(coverage(&files, "src/one.rs:1"), expected, "{import}");
+    }
+}
+
+#[test]
+fn the_test_module_of_a_rust_file_does_not_open_its_calls() {
+    // `use super::*` there is the file itself.
+    let lib = "mod one;\nmod two;\npub fn go() {\n    opt();\n}\nmod tests {\n    use super::*;\n    fn t() {\n        go();\n    }\n}\n";
+    let files = [("Cargo.toml", "[package]\nname = \"app\"\n"), ("src/lib.rs", lib), ("src/one.rs", "pub fn opt() {}\n"), ("src/two.rs", "pub fn opt() {}\n")];
+    assert_eq!(coverage(&files, "src/one.rs:1"), "exact");
+}

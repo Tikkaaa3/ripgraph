@@ -164,6 +164,8 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
     } else if src_file.language.is_c() && repo.has_c_function(callee_name.as_str()) {
         // The linker finds it wherever it is: one of the versions for several systems.
         CallResult::Capped
+    } else if src_file.language == Language::Rust && cx.file.is_unsure("*") {
+        CallResult::OutsideGuess
     } else {
         CallResult::NotVisible
     }

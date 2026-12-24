@@ -34,7 +34,6 @@ pub(crate) use types::{extract_signature_return_type, rust_sig_has_self_param};
 
 type BarrelNamed = HashMap<i64, BarrelBinds>;
 type BarrelCache = HashMap<i64, HashMap<String, Option<(i64, i64)>>>;
-type RustModReexports = HashMap<i64, HashMap<String, i64>>;
 
 /// Zero-cost `&str` wrapper that preserves `.as_str()` and `Option<StrRef>::as_deref()`
 /// so Layer 2 decodes call blobs directly into borrowed slices with zero `String` allocations.
@@ -1313,12 +1312,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         Vec<(i64, i64)>,
         Vec<((i64, String), (i64, String))>,
         Vec<((i64, String), i64)>,
+        Vec<usize>,
     )> = barrel_input
         .par_chunks(1024)
         .map(|chunk| {
             let mut stars = Vec::new();
             let mut named = Vec::new();
             let mut rust_reexp = Vec::new();
+            let mut rust_open = Vec::new();
             for &ridx in chunk {
                 let (file_id, raw_module_orig, imported_name, alias, _line) = raw_imports.get(ridx);
                 if raw_module_orig.starts_with("@lazy:") {
@@ -1334,7 +1335,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     continue;
                 };
                 if src_file.language == Language::Rust && iname == "__rust_mod__" {
-                    if let Some(mod_fid) = resolve_mod_cached(&mod_resolve_cache, src_file, raw_module) {
+                    if raw_module == "self" {
+                        rust_reexp.push(((file_id, alias.unwrap_or_default().to_string()), file_id));
+                    } else if let Some(mod_fid) = resolve_mod_cached(&mod_resolve_cache, src_file, raw_module) {
                         if mod_fid != file_id {
                             let key = alias.as_deref().unwrap_or(raw_module);
                             rust_reexp.push(((file_id, key.to_string()), mod_fid));
@@ -1353,6 +1356,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         alias.as_deref().unwrap_or(iname),
                     ));
                 if !is_ts_reexport && !is_py_init && !is_py_module_reexport {
+                    // Rust: `use my_crate::util::prelude;` at the root of a binary: its modules can
+                    // write `use crate::prelude::*`.
+                    let is_root = ["main.rs", "lib.rs", "mod.rs"].iter().any(|name| {
+                        src_file.path.strip_suffix(name).is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
+                    });
+                    if src_file.language == Language::Rust && is_root && iname.starts_with(|c: char| c.is_ascii_lowercase()) {
+                        let path = format!("{}::{iname}", raw_module.trim_end_lit("::"));
+                        let module = rust_module_file(src_file, &path, &path_to_id, &file_by_id, rust_crates, None);
+                        if let Some((mod_fid, _)) = module.filter(|&(fid, left)| left == 0 && fid != file_id) {
+                            rust_reexp.push(((file_id, alias.unwrap_or(iname).to_string()), mod_fid));
+                        }
+                    }
                     continue;
                 }
                 if src_file.language == Language::Rust {
@@ -1375,6 +1390,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     resolve_mod_cached(&mod_resolve_cache, src_file, raw_module)
                 };
                 let Some(dst_file_id) = dst_file_id else {
+                    if src_file.language == Language::Rust {
+                        rust_open.push(ridx);
+                    }
                     continue;
                 };
                 if dst_file_id == file_id {
@@ -1396,7 +1414,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     ));
                 }
             }
-            (stars, named, rust_reexp)
+            (stars, named, rust_reexp, rust_open)
         })
         .collect();
     drop(barrel_input);
@@ -1404,18 +1422,41 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut fresh_stars: Vec<(i64, i64)> = Vec::new();
     let mut fresh_named: Vec<((i64, String), (i64, String))> = Vec::new();
     let mut fresh_rust: Vec<((i64, String), i64)> = Vec::new();
-    for (mut stars, mut named, mut rust_reexp) in barrel_chunks {
+    let mut rust_open: Vec<usize> = Vec::new();
+    for (mut stars, mut named, mut rust_reexp, mut open) in barrel_chunks {
         fresh_stars.append(&mut stars);
         fresh_named.append(&mut named);
         fresh_rust.append(&mut rust_reexp);
+        rust_open.append(&mut open);
     }
 
     let mut barrel_star: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut barrel_named: HashMap<i64, HashMap<String, (i64, String)>> = HashMap::new();
     let mut rust_mod_reexports: RustModReexports = HashMap::new();
+    let (p_stars, p_named, p_rust) = if use_persisted_barrels { reader.load_barrel_exports()? } else { Default::default() };
+    for ((fid, exp_as), dst_fid) in p_rust {
+        if !scoped_set.as_ref().unwrap().contains(&fid) {
+            rust_mod_reexports.entry(fid).or_default().insert(exp_as, dst_fid);
+        }
+    }
+    for ((fid, exp_as), v) in &fresh_rust {
+        rust_mod_reexports.entry(*fid).or_default().insert(exp_as.clone(), *v);
+    }
+    // Rust: `pub use my_crate::prelude::*` where `prelude` is no file but `mod prelude { .. }` in one.
+    for ridx in rust_open {
+        let (fid, raw_module, name, alias, _) = raw_imports.get(ridx);
+        let (Some(name), Some(src_file)) = (name, file_by_id.get(&fid)) else { continue };
+        let path = raw_module.trim_start_lit("::").trim_end_lit("::");
+        let module = rust_module_file(src_file, path, &path_to_id, &file_by_id, rust_crates, Some(&rust_mod_reexports));
+        let Some((dst_fid, _)) = module.filter(|&(dst, left)| left == 0 && dst != fid) else { continue };
+        if name == "__reexport__*" {
+            fresh_stars.push((fid, dst_fid));
+        } else if let Some(orig) = name.strip_prefix("__reexport__:") {
+            fresh_named.push(((fid, alias.unwrap_or(orig).to_string()), (dst_fid, orig.to_string())));
+        }
+    }
     if use_persisted_barrels {
         let sset = scoped_set.as_ref().unwrap();
-        let (p_stars, p_named, p_rust) = reader.load_barrel_exports()?;
         for (fid, dst_fid) in p_stars {
             if !sset.contains(&fid) {
                 barrel_star.entry(fid).or_default().push(dst_fid);
@@ -1424,14 +1465,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         for ((fid, exp_as), dst) in p_named {
             if !sset.contains(&fid) {
                 barrel_named.entry(fid).or_default().insert(exp_as, dst);
-            }
-        }
-        for ((fid, exp_as), dst_fid) in p_rust {
-            if !sset.contains(&fid) {
-                rust_mod_reexports
-                    .entry(fid)
-                    .or_default()
-                    .insert(exp_as, dst_fid);
             }
         }
         if let ResolveScope::Scoped { target_fids, .. } = scope {
@@ -1450,9 +1483,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
     for ((fid, exp_as), v) in fresh_named {
         barrel_named.entry(fid).or_default().insert(exp_as, v);
-    }
-    for ((fid, exp_as), v) in fresh_rust {
-        rust_mod_reexports.entry(fid).or_default().insert(exp_as, v);
     }
     for (&fid, def_name) in &default_exports {
         barrel_named
@@ -1721,6 +1751,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             let joined = format!("{}::{}", raw_module.trim_end_lit("::"), iname);
                             resolve_rust_exact_submodule(src_file, &joined, &path_to_id, &rust_crates)
                                 .or_else(|| {
+                                    let own = rust_module_file(src_file, &joined, &path_to_id, &file_by_id, rust_crates, Some(&rust_mod_reexports));
+                                    own.filter(|&(_, left)| left == 0).map(|(fid, _)| fid)
+                                })
+                                .or_else(|| {
                                     let parent_fid = resolve_mod_cached(mod_resolve_cache, src_file, raw_module)?;
                                     let mut visited = HashSet::new();
                                     let mut queue = std::collections::VecDeque::new();
@@ -1767,7 +1801,25 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     None
                 };
 
-                let Some(dst_file_id) = submod_fid.or_else(|| {
+                // Rust: what the own repo has at that path, also through a `use` at the root of the crate.
+                let own_rust = if src_file.language == Language::Rust && !is_rust_mod_decl && submod_fid.is_none() {
+                    let path = raw_module.trim_start_lit("::").trim_end_lit("::");
+                    rust_module_file(src_file, path, &path_to_id, &file_by_id, rust_crates, Some(&rust_mod_reexports))
+                        .filter(|&(_, left)| left == 0)
+                        .map(|(fid, _)| fid)
+                } else {
+                    None
+                };
+                if src_file.language == Language::Rust && imported_name.as_deref() == Some("*") {
+                    // `use crate::generated::*`: names that the repo has somewhere, but not in a file.
+                    let first = raw_module.trim_start_lit("::").split("::").next().unwrap_or("");
+                    let is_own = matches!(first, "crate" | "self" | "super") || rust_crates.contains_key(first);
+                    let is_type = raw_module.trim_end_lit("::").rsplit_cc().next().is_some_and(|t| t.starts_with(|c: char| c.is_ascii_uppercase()));
+                    if is_own && !is_type && own_rust.is_none() {
+                        f_unsure.insert("*".to_string());
+                    }
+                }
+                let Some(dst_file_id) = submod_fid.or(own_rust).or_else(|| {
                     resolve_mod_cached(mod_resolve_cache, src_file, raw_module)
                 }) else {
                     if src_file.language == Language::Rust && !is_reexport {
@@ -1828,6 +1880,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     continue;
                 };
                 if dst_file_id == *file_id {
+                    if let (Language::Rust, Some(name), Some(alias)) = (src_file.language, imported_name, alias) {
+                        // `use super::run as run_all;` in a module inside the file.
+                        if !is_reexport && !is_rust_mod_decl && syms_by_file_name.contains_key(&(dst_file_id, name)) {
+                            f_imp_binds.insert(alias.to_string(), (dst_file_id, Some(name.to_string())));
+                        }
+                    }
                     continue;
                 }
 
@@ -3363,6 +3421,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         kotlin_lambda_recv_by_file: &kotlin_lambda_recv_by_file,
         declared: &declared,
         php_functions: &php_functions,
+        rust_mod_reexports: &rust_mod_reexports,
         csharp_ext_methods: &csharp_ext_methods,
         csharp_ext_by_name: &csharp_ext_by_name,
         php_classes: &php_classes,

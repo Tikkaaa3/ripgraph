@@ -736,8 +736,9 @@ pub(super) fn without_receiver<'a>(
     // 1c: Wildcard/file-level imported symbol
     // In Python, `import rich` or `from rich.console import Console` does NOT bring
     // `rich.print` or `Console.print` into bare local scope — ONLY explicit `from mod import *`
-    // (`star_imported_files`) does!
-    if found.resolved.is_empty() && src_file.language == Language::Python {
+    // (`star_imported_files`) does! Rust: `use crate::prelude::*` also brings what the prelude
+    // has by `pub use`.
+    if found.resolved.is_empty() && matches!(src_file.language, Language::Python | Language::Rust) {
         if let Some(star_fids) = star_imported_files.get(file_id) {
             let mut star_hits: Vec<&ResolverSymbol> = Vec::new();
             let mut seen_sids: HashSet<i64> = HashSet::new();
@@ -763,7 +764,9 @@ pub(super) fn without_receiver<'a>(
                 }
             }
         }
-    } else if found.resolved.is_empty()
+    }
+    if found.resolved.is_empty()
+        && src_file.language != Language::Python
         // In C and C++ a header that the file sees declares it: no guess by a common name.
         && (src_file.language.is_c()
             || !ignored_calls.contains(callee_name.as_str())

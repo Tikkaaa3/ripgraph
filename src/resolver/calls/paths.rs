@@ -16,7 +16,7 @@ pub(super) fn on_rust_path<'a>(
     let &Repo {
         file_by_id, sym_by_id, syms_by_file_name, path_to_id, stem_to_ids, all_path_segments,
         barrel_star, barrel_named, tsconfig, rust_crates, rust_external_bindings, py_roots,
-        declared, php_classes,
+        declared, php_classes, rust_mod_reexports,
         ..
     } = repo;
     // 2a-bis: Rust external / stdlib module guard (`std::fs::remove_file`, `fs::remove_file`,
@@ -113,8 +113,9 @@ pub(super) fn on_rust_path<'a>(
             // otherwise resolve the scoped module path directly!
             let is_module = crate::parser::is_rust_module_path(recv_raw.0);
             let own_module = (is_module && (is_own_path || rust_crates.contains_key(first_seg)))
-                .then(|| rust_module_file(src_file, clean_mod_recv, path_to_id, rust_crates))
-                .flatten();
+                .then(|| rust_module_file(src_file, clean_mod_recv, path_to_id, file_by_id, rust_crates, Some(rust_mod_reexports)))
+                .flatten()
+                .map(|(file, _)| file);
             let inline_dst_fid = if own_module.is_some() {
                 own_module
             } else if !clean_mod_recv.contains("::") {
@@ -272,7 +273,7 @@ pub(super) fn on_imported_name<'a>(
     let &Repo {
         file_by_id, sym_by_id, syms_by_file_name, escaping_by_file_name, syms_by_type_method,
         supertypes_by_class, class_bases, import_bindings, module_bindings, member_bindings,
-        barrel_star, barrel_named, defining_scope, defining_imports,
+        barrel_star, barrel_named, defining_scope, defining_imports, sym_by_file_qname,
         ..
     } = repo;
     // Java, Kotlin: a statically imported method or constant is no class. In
@@ -283,6 +284,9 @@ pub(super) fn on_imported_name<'a>(
     if found.resolved.is_empty() && !is_super_recv && !member_import {
         if let Some(binds) = file_imp_binds {
             if let Some((dst_fid, orig_name)) = binds.get(recv_tail) {
+                // Rust: the type of that name. `LowArgs::default()` of a `#[derive(Default)]` is no
+                // `default` of another type in that file.
+                let mut rust_type = None;
                 if let Some(orig) = orig_name {
                     // Imported type/class alias -> `Type::callee_name` inside dst_fid
                     if let Some(list) =
@@ -310,6 +314,7 @@ pub(super) fn on_imported_name<'a>(
                                 .and_then(|(_, rsid)| sym_by_id.get(&rsid).copied())
                                 .filter(|s| repo.is_class_like(s))
                             });
+                        rust_type = imp_cls.filter(|_| src_file.language == Language::Rust);
                         if let Some(cls) = imp_cls {
                             for dst in repo.resolve_method_in_base_ids(cls.id, callee_name) {
                                 found.resolved.push((dst, 0.94, "imported_type_inherited_method"));
@@ -443,6 +448,15 @@ pub(super) fn on_imported_name<'a>(
                 // A Java file is no namespace: what class `C` and its supertypes lack is not
                 // a method of another class in `C`'s file.
                 if found.resolved.is_empty() && src_file.language != Language::Java {
+                    if let Some(class) = rust_type {
+                        found.dispatch_class_id = Some(class.id);
+                        found.type_is_declared = true;
+                    }
+                    // `impl<T> Shout for T` gives every type the functions of the trait.
+                    let is_in_trait = |s: &ResolverSymbol| {
+                        let owner = s.qualified_name().rsplit_once_cc().map(|(owner, _)| owner);
+                        owner.and_then(|owner| sym_by_file_qname.get(&(s.file_id, owner))).is_some_and(|o| o.kind == SymbolKind::Trait)
+                    };
                     let is_rust_mod_ns = src_file.language == Language::Rust
                         && recv_tail
                             .chars()
@@ -453,7 +467,7 @@ pub(super) fn on_imported_name<'a>(
                         syms_by_file_name.get(&(dst_fid, callee_name.as_str()))
                     {
                         for dst in list {
-                            if is_rust_mod_ns && dst.kind == SymbolKind::Method {
+                            if is_rust_mod_ns && dst.kind == SymbolKind::Method || rust_type.is_some() && !is_in_trait(dst) {
                                 continue;
                             }
                             found.resolved.push((*dst, 0.96, "imported_ns_call"));

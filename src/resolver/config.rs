@@ -853,13 +853,30 @@ pub(super) fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph 
     enum CargoSec {
         Other,
         Package,
+        Lib,
         Deps,
         DevDeps,
     }
+    /// What a `Cargo.toml` says of its crate.
+    #[derive(Default)]
+    struct Manifest {
+        /// The name of the package, then that of `[lib]`.
+        names: Vec<String>,
+        /// `[lib] path`
+        lib_path: Option<String>,
+        deps: Vec<String>,
+        dev_deps: Vec<String>,
+    }
+    fn quoted(value: &str) -> Option<String> {
+        let value = value.split('#').next().unwrap_or(value).trim().trim_matches(['"', '\'']).trim();
+        (!value.is_empty()).then(|| value.to_string())
+    }
 
-    let parse_cargo_toml = |cargo_path: &Path| -> Option<(Option<String>, Vec<String>, Vec<String>)> {
+    let parse_cargo_toml = |cargo_path: &Path| -> Option<Manifest> {
         let raw = fs::read_to_string(cargo_path).ok()?;
         let mut pkg_name: Option<String> = None;
+        let mut lib_name: Option<String> = None;
+        let mut lib_path: Option<String> = None;
         let mut deps: Vec<String> = Vec::new();
         let mut dev_deps: Vec<String> = Vec::new();
         let mut sec = CargoSec::Other;
@@ -890,6 +907,8 @@ pub(super) fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph 
                     .trim();
                 if header == "package" {
                     sec = CargoSec::Package;
+                } else if header == "lib" {
+                    sec = CargoSec::Lib;
                 } else if header == "dependencies"
                     || (header.starts_with("target.") && header.ends_with(".dependencies"))
                 {
@@ -935,21 +954,16 @@ pub(super) fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph 
                         if let Some(rest) = trimmed.strip_prefix("name") {
                             let rest = rest.trim();
                             if let Some(val) = rest.strip_prefix('=') {
-                                let name = val
-                                    .split('#')
-                                    .next()
-                                    .unwrap_or(val)
-                                    .trim()
-                                    .trim_matches('"')
-                                    .trim_matches('\'')
-                                    .trim();
-                                if !name.is_empty() {
-                                    pkg_name = Some(name.to_string());
-                                }
+                                pkg_name = quoted(val);
                             }
                         }
                     }
                 }
+                CargoSec::Lib => match trimmed.split_once('=').map(|(key, val)| (key.trim(), val)) {
+                    Some(("name", val)) => lib_name = quoted(val),
+                    Some(("path", val)) => lib_path = quoted(val),
+                    _ => {}
+                },
                 CargoSec::Deps | CargoSec::DevDeps => {
                     if let Some((lhs, rhs)) = trimmed.split_once('=') {
                         // Support both standard (`foo = { workspace = true }`) AND dotted TOML keys
@@ -981,13 +995,23 @@ pub(super) fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph 
                 CargoSec::Other => {}
             }
         }
-        Some((pkg_name, deps, dev_deps))
+        Some(Manifest { names: pkg_name.into_iter().chain(lib_name).collect(), lib_path, deps, dev_deps })
     };
 
-    let mut register = |crate_dir: &Path, crate_prefix: String, rel_src: String| {
+    let mut register = |crate_dir: &Path, crate_prefix: String| {
         let cargo_toml = crate_dir.join("Cargo.toml");
-        if let Some((pkg_name, deps, dev_deps)) = parse_cargo_toml(&cargo_toml) {
-            if let Some(name) = pkg_name {
+        if crate_prefixes.contains(&crate_prefix) || !cargo_toml.is_file() {
+            return;
+        }
+        if let Some(Manifest { names, lib_path, deps, dev_deps }) = parse_cargo_toml(&cargo_toml) {
+            // The folder of the library's `lib.rs`: `src`, or what `[lib] path` says.
+            let lib_dir = match lib_path.as_deref() {
+                Some(path) if crate_dir.join(path).is_file() => path.rsplit_once('/').map_or("", |(dir, _)| dir),
+                _ if crate_dir.join("src").is_dir() => "src",
+                _ => return,
+            };
+            let rel_src = [crate_prefix.as_str(), lib_dir].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/");
+            for name in names {
                 let ident = name.replace('-', "_");
                 map.entry(ident.clone()).or_insert_with(|| rel_src.clone());
                 map.entry(name.clone()).or_insert_with(|| rel_src.clone());
@@ -1002,16 +1026,14 @@ pub(super) fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph 
                     .entry(dir_name.to_string())
                     .or_insert_with(|| crate_prefix.clone());
             }
-            if !crate_prefixes.contains(&crate_prefix) {
-                crate_prefixes.push(crate_prefix.clone());
-            }
+            crate_prefixes.push(crate_prefix.clone());
             raw_prod_deps.entry(crate_prefix.clone()).or_default().extend(deps);
             raw_dev_deps.entry(crate_prefix).or_default().extend(dev_deps);
         }
     };
 
-    if repo_root.join("Cargo.toml").is_file() && repo_root.join("src").is_dir() {
-        register(repo_root, String::new(), "src".to_string());
+    if repo_root.join("src").is_dir() {
+        register(repo_root, String::new());
     }
 
     for parent in ["crates", "packages", "libs", "apps", "modules"] {
@@ -1021,12 +1043,8 @@ pub(super) fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph 
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() && p.join("Cargo.toml").is_file() && p.join("src").is_dir() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    let pref = format!("{}/{}", parent, fname);
-                    let src = format!("{}/src", pref);
-                    register(&p, pref, src);
-                }
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()).filter(|_| p.is_dir()) {
+                register(&p, format!("{parent}/{fname}"));
             }
         }
     }
@@ -1034,15 +1052,37 @@ pub(super) fn load_rust_workspace_graph(repo_root: &Path) -> RustWorkspaceGraph 
     if let Ok(entries) = fs::read_dir(repo_root) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() && p.join("Cargo.toml").is_file() && p.join("src").is_dir() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    if !matches!(fname, "target" | ".git" | ".ripgraph") {
-                        let pref = fname.to_string();
-                        let src = format!("{}/src", pref);
-                        register(&p, pref, src);
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()).filter(|_| p.is_dir()) {
+                if !matches!(fname, "target" | ".git" | ".ripgraph") {
+                    register(&p, fname.to_string());
+                }
+            }
+        }
+    }
+
+    // `[workspace] members = ["credential/*", "benches/benchsuite"]`
+    let members = fs::read_to_string(repo_root.join("Cargo.toml")).unwrap_or_default();
+    let members = members.split_once("[workspace]").and_then(|(_, rest)| {
+        let list = rest.split("\n[").next()?.split("\n").skip_while(|line| !line.trim_start().starts_with("members")).collect::<Vec<_>>().join("\n");
+        Some(list.split_once('[')?.1.split(']').next()?.to_string())
+    });
+    for member in members.iter().flat_map(|list| list.split(['"', '\'']).skip(1).step_by(2)) {
+        let member = member.trim_start_matches("./").trim_end_matches('/');
+        match member.strip_suffix("/*") {
+            Some(parent) => {
+                let entries = fs::read_dir(repo_root.join(parent)).into_iter().flatten().flatten();
+                let mut entries: Vec<PathBuf> = entries.map(|entry| entry.path()).filter(|p| p.is_dir()).collect();
+                entries.sort();
+                for p in entries {
+                    if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                        register(&p, format!("{parent}/{fname}"));
                     }
                 }
             }
+            None if !member.contains('*') && !member.contains("..") && !member.is_empty() && member != "." => {
+                register(&repo_root.join(member), member.to_string());
+            }
+            None => {}
         }
     }
 

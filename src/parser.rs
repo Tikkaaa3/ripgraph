@@ -1160,8 +1160,9 @@ fn parse_file_from_bytes_inner(
 
     let mods = std::mem::take(&mut ctx.rust_inline_mods);
     if !mods.is_empty() {
-        let imported: FastSet<&str> =
-            ctx.imports.iter().filter_map(|i| i.alias.as_deref().or(i.imported_name.as_deref())).collect();
+        let is_other = |i: &&ParsedImport| i.raw_module != "self" || i.imported_name.as_deref() != Some("__rust_mod__");
+        let others = ctx.imports.iter().filter(is_other);
+        let imported: FastSet<&str> = others.filter_map(|i| i.alias.as_deref().or(i.imported_name.as_deref())).collect();
         for call in &mut ctx.calls {
             let Some(on) = call.receiver.as_deref().filter(|on| is_rust_module_path(on)) else { continue };
             let first = on.split("::").find(|name| *name != "self").unwrap_or("");
@@ -2841,7 +2842,15 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     }
                 }
             } else if let Some(name) = node.child_by_field_id(ctx.ids.f_name) {
-                ctx.rust_inline_mods.insert(ctx.text(name).trim());
+                let name = ctx.text(name).trim();
+                ctx.rust_inline_mods.insert(name);
+                // `mod prelude { .. }`: a module of the file itself.
+                ctx.imports.push(ParsedImport {
+                    raw_module: "self".to_string(),
+                    imported_name: Some("__rust_mod__".to_string()),
+                    alias: Some(name.to_string()),
+                    line: node.start_position().row + 1,
+                });
             }
         }
         (Language::Go, "import_spec") => {
@@ -9529,7 +9538,10 @@ fn extract_rust_use(node: Node, ctx: &mut ExtractCtx) {
         return;
     }
 
+    let inside = if txt.contains("super") { rust_modules_around(ctx) } else { 0 };
     let mut push_item = |raw_mod: &str, name: Option<&str>, alias: Option<String>| {
+        let from_file = (inside > 0 && raw_mod.starts_with("super")).then(|| rust_path_from_file(raw_mod, inside));
+        let raw_mod = from_file.as_deref().unwrap_or(raw_mod);
         ctx.imports.push(ParsedImport {
             raw_module: raw_mod.to_string(),
             imported_name: name.map(|s| s.to_string()),
@@ -13833,12 +13845,21 @@ fn rust_path_in_file(path: String, ctx: &ExtractCtx) -> String {
     if !path.starts_with("super::") || !is_rust_module_path(&path) {
         return path;
     }
-    let modules: Vec<&str> = path.strip_suffix("::").unwrap_or(&path).split("::").collect();
+    let path = rust_path_from_file(&path, rust_modules_around(ctx));
+    if path.contains("::") { path } else { path + "::" }
+}
+
+/// How many modules inside the file are around the current node.
+fn rust_modules_around(ctx: &ExtractCtx) -> usize {
+    ctx.ancestors.iter().filter(|(node, ..)| ctx.kind_of(*node) == "mod_item").count()
+}
+
+/// The path without the `super` that only leads out of the `inside` modules of the file itself.
+fn rust_path_from_file(path: &str, inside: usize) -> String {
+    let modules: Vec<&str> = path.strip_suffix("::").unwrap_or(path).split("::").collect();
     let outward = modules.iter().take_while(|m| **m == "super").count();
-    let inside = ctx.ancestors.iter().filter(|(node, ..)| ctx.kind_of(*node) == "mod_item").count();
     match &modules[outward.min(inside)..] {
-        [] => "self::".to_string(),
-        ["super"] => "super::".to_string(),
+        [] => "self".to_string(),
         rest if rest[0] == "super" || inside == 0 => rest.join("::"),
         rest => format!("self::{}", rest.join("::")),
     }

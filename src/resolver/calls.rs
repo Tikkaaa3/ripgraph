@@ -85,6 +85,7 @@ pub(super) struct Repo<'a> {
     // Rust
     pub(super) rust_ws: &'a RustWorkspaceGraph,
     pub(super) rust_crates: &'a HashMap<String, String>,
+    pub(super) rust_mod_reexports: &'a RustModReexports,
     pub(super) rust_external_bindings: &'a HashMap<i64, NameSet>,
     // Python
     pub(super) py_roots: &'a Vec<String>,
@@ -492,10 +493,12 @@ impl<'c, 'a> File<'c, 'a> {
 
     /// The result for a call on a name imported from a module that was not found.
     pub(super) fn outside(&self, names: &[&str]) -> CallResult {
-        let &File { repo, file_id, .. } = self;
-        let &Repo { unsure_bindings, .. } = repo;
-        let unsure = unsure_bindings.get(file_id).is_some_and(|s| names.iter().any(|name| s.contains(name)));
-        if unsure { CallResult::OutsideGuess } else { CallResult::Outside }
+        if names.iter().any(|name| self.is_unsure(name)) { CallResult::OutsideGuess } else { CallResult::Outside }
+    }
+
+    /// Whether the file imports a name that may be one of the repo. `*`: a whole module.
+    pub(super) fn is_unsure(&self, name: &str) -> bool {
+        self.repo.unsure_bindings.get(self.file_id).is_some_and(|names| names.contains(name))
     }
 }
 
