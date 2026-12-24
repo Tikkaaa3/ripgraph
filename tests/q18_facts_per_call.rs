@@ -1280,3 +1280,86 @@ fn a_csharp_extension_is_for_the_values_of_its_type() {
     let has = calls("set.Has(\"a\");", "Has");
     assert_eq!(has, [(vec!["p/Ext.cs:Ext::Has".to_string()], CallResult::Guessed)]);
 }
+
+/// JS: a name in a closure or a block says nothing of the calls outside of it.
+#[test]
+fn a_js_local_holds_only_in_its_block() {
+    let lib = ("lib.js", "export function uv() { return 1; }\nexport function make() { return 2; }\nexport function pick() { return 3; }\nexport class One { go() {} }\nexport class Two { go() {} }\n");
+    let calls = |body: &str, callee: &str| {
+        let text = format!("import {{ uv, make, pick, One, Two }} from './lib.js';\nexport function run(items, uv0) {{\n{body}\n}}\n");
+        links(&[lib, ("use.js", text.as_str())], "use.js", callee)
+    };
+    let to = |name: &str| (vec![format!("lib.js:{name}")], CallResult::Linked);
+    let local = || (vec![], CallResult::LocalValue);
+    assert_eq!(calls("  uv();\n  items.map(([uv, k]) => uv + k);", "uv"), [to("uv")]);
+    assert_eq!(calls("  make();\n  items.map(make => {\n    return make();\n  });", "make"), [to("make"), local()]);
+    assert_eq!(calls("  if (items) {\n    const pick = items.choose();\n    pick();\n  }\n  return pick();", "pick"), [local(), to("pick")]);
+    assert_eq!(calls("  try {\n    make();\n  } catch (make) {\n    make();\n  }\n  make();", "make"), [to("make"), local(), to("make")]);
+    // `var` holds in the whole function, also before its line.
+    assert_eq!(calls("  if (items) {\n    var pick = items.choose();\n  }\n  pick();", "pick"), [local()]);
+    let two_types = "  items.forEach(i => {\n    const it = new One();\n    it.go();\n  });\n  const it = new Two();\n  it.go();";
+    assert_eq!(calls(two_types, "go"), [to("One::go"), to("Two::go")]);
+    // An alias of a typed variable.
+    assert_eq!(calls("  const first = new One();\n  const now = first;\n  now.go();", "go"), [to("One::go")]);
+}
+
+/// JS: `body = {}` says what `body` is after it, until the end of its block. It says nothing of the
+/// class that `body` was before.
+#[test]
+fn an_object_for_a_js_variable_counts_from_its_line() {
+    let lib = ("lib.ts", "export class Body { getStream() {} }\n");
+    let from = ("use.ts", "import { Body } from './lib';\nexport function reply(body: any) {\n  if (body instanceof Body) {\n    return body.getStream();\n  }\n  if (!body) {\n    body = { getStream: 1 };\n    body.getStream();\n  }\n}\nexport function mocked(on: any) {\n  let mock;\n  if (on) {\n    mock = { getStream: () => 1 };\n  }\n  mock.getStream();\n}\n");
+    let results: Vec<_> = links(&[lib, from], from.0, "getStream").into_iter().map(|(_, result)| result).collect();
+    assert_ne!(results[0], CallResult::LocalValue);
+    assert_eq!(results[1..], [CallResult::LocalValue, CallResult::LocalValue]);
+}
+
+/// JS: variables in the closures of a test file belong to these closures, also when two tests have
+/// one name.
+#[test]
+fn the_variables_of_a_js_test_belong_to_it() {
+    let lib = ("lib.ts", "export class One { go() {} }\nexport class Two { go() {} }\nexport function make() {}\n");
+    let from = ("a.test.ts", "import { One, Two, make } from './lib';
+describe('a', () => {
+  let svc: One;
+  const two = new Two();
+  it('works', () => {
+    svc.go();
+    two.go();
+  });
+  it('makes', () => {
+    const make = () => 1;
+    make();
+  });
+  it('makes', () => {
+    make();
+  });
+});
+describe('b', () => {
+  const two = new One();
+  it('works', () => {
+    two.go();
+  });
+});
+");
+    let to = |name: &str| (vec![format!("lib.ts:{name}")], CallResult::Linked);
+    assert_eq!(links(&[lib, from], from.0, "go"), [to("One::go"), to("Two::go"), to("One::go")]);
+    assert_eq!(links(&[lib, from], from.0, "make"), [(vec![], CallResult::LocalValue), to("make")]);
+}
+
+/// JS: a function that is declared in a closure hides a variable of that name around it.
+#[test]
+fn a_js_function_in_a_closure_hides_the_variable_around_it() {
+    let from = ("a.js", "(function() {\n  var ret = (function() {\n    function ret(f) { return f; }\n    ret(1);\n    return ret;\n  }());\n  var other = start();\n  other();\n}());\n");
+    let ret = links(&[from], from.0, "ret");
+    assert!(ret.len() == 2 && ret.iter().all(|link| *link == (vec!["a.js:ret".to_string()], CallResult::Linked)), "{ret:?}");
+    assert_eq!(links(&[from], from.0, "other"), [(vec![], CallResult::LocalValue)]);
+}
+
+/// JS: the default value of a parameter suggests its type, but another value can come.
+#[test]
+fn a_js_default_value_is_a_guess() {
+    let lib = ("lib.js", "export class One { go() {} }\nexport class Two { go() {} }\n");
+    let from = ("use.js", "import { One } from './lib.js';\nexport function run(it = new One(), other) {\n  it.go();\n}\n");
+    assert_eq!(links(&[lib, from], from.0, "go"), [(vec!["lib.js:One::go".to_string()], CallResult::Guessed)]);
+}

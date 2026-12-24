@@ -91,6 +91,7 @@ pub(super) fn without_receiver<'a>(
                     return Some(CallResult::LocalValue);
                 }
             } else if local_tag == "@local"
+                || local_tag.starts_with(crate::parser::JS_LIKELY)
                 || local_tag == crate::parser::TS_PATTERN_LOCAL_TAG
                 || local_tag.starts_with("@obj")
             {

@@ -235,6 +235,8 @@ fn receiver_type<'a>(
             Language::Cpp | Language::Swift | Language::CSharp => b.starts_with('@'),
             _ => false,
         });
+    let is_unknown = !recv_raw.contains('.') && !recv_is_call && raw_local_bind.is_none_or(|b| b == "@local");
+    let type_elsewhere = if is_unknown { cx.js_type_elsewhere(recv_tail) } else { None };
     found.recv_member_root = raw_local_bind
         .as_deref()
         .and_then(|s| s.strip_prefix("@member:"))
@@ -274,6 +276,9 @@ fn receiver_type<'a>(
         Some(s) if s.starts_with(crate::parser::SWIFT_PATH) => {
             let path = &s[crate::parser::SWIFT_PATH.len()..];
             cx.swift_path_type(path, caller_owner_ref, 0).map(|ty| (ty, TySource::Hierarchy))
+        }
+        Some(s) if s.starts_with(crate::parser::JS_LIKELY) => {
+            Some((s[crate::parser::JS_LIKELY.len()..].to_string(), TySource::Guess))
         }
         Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
         Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
@@ -490,6 +495,7 @@ fn receiver_type<'a>(
                 cx.cpp_type_of(&recv_raw, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
             })
             .or(resolved_local_bind)
+            .or_else(|| type_elsewhere.map(|ty| (ty.to_string(), TySource::Guess)))
             .or_else(|| {
                 // `gArgs.GetArg()`, `Params().GetConsensus()`: a prototype has the type its
                 // function returns.

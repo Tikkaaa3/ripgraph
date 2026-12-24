@@ -144,6 +144,12 @@ impl Language {
         matches!(self, Language::TypeScript | Language::Tsx | Language::JavaScript)
     }
 
+    /// Whether the type of a local is stored with the lines that it holds on.
+    #[inline]
+    pub fn types_on_lines(self) -> bool {
+        self.is_js() || matches!(self, Language::Cpp | Language::CSharp)
+    }
+
     #[inline]
     pub fn is_c(self) -> bool {
         matches!(self, Language::C | Language::Cpp)

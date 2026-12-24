@@ -839,7 +839,8 @@ impl<'c, 'a> Call<'c, 'a> {
             }
             cur
         };
-        let scope = if src_file.language == Language::Cpp && caller_qname == "<module>" { crate::parser::CPP_LOOSE_BLOCK } else { caller_qname.as_str() };
+        let has_blocks = src_file.language == Language::Cpp || src_file.language.is_js();
+        let scope = if has_blocks && caller_qname == "<module>" { crate::parser::CPP_LOOSE_BLOCK } else { caller_qname.as_str() };
         let fn_local_binds = file_fn_scopes.and_then(|m| m.get(scope));
         // The parser records `a.b().c()` as `c` and then `b`.
         let made_receiver = file.calls.as_ref().filter(|_| recv_is_call).and_then(|calls| {
@@ -1037,13 +1038,20 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     pub(super) fn lookup_local_bind(&self, var: &str) -> Option<&'c str> {
-        let &Call { file, ref caller_qname, fn_local_binds, .. } = self;
-        let &File { mod_local_binds, file_fn_scopes, .. } = file;
-        if let Some(v) = fn_local_binds.and_then(|m| m.get(var)).and_then(|v| self.type_here(v)) {
+        self.nearest_local(var).filter(|ty| *ty != crate::parser::JS_SYMBOL)
+    }
+
+    fn nearest_local(&self, var: &str) -> Option<&'c str> {
+        self.nearest_fn_local(var).or_else(|| self.file.mod_local_binds.and_then(|m| m.get(var)))
+    }
+
+    /// A local of the calling function, of one around it or of a loose block.
+    fn nearest_fn_local(&self, var: &str) -> Option<&'c str> {
+        if let Some(v) = self.fn_local_binds.and_then(|m| m.get(var)).and_then(|v| self.type_here(v)) {
             return Some(v);
         }
-        if let Some(scopes) = file_fn_scopes {
-            let mut cur: &str = caller_qname.as_str();
+        if let Some(scopes) = self.file.file_fn_scopes {
+            let mut cur: &str = self.caller_qname.as_str();
             while let Some((parent, _)) = cur.rsplit_once_cc() {
                 if let Some(v) = scopes.get(parent).and_then(|m| m.get(var)).and_then(|v| self.type_here(v)) {
                     return Some(v);
@@ -1051,7 +1059,34 @@ impl<'c, 'a> Call<'c, 'a> {
                 cur = parent;
             }
         }
-        mod_local_binds.and_then(|m| m.get(var))
+        self.js_block_bind(self.line, var)
+    }
+
+    /// `lookup_local_bind` without the variables of the whole file.
+    pub(super) fn lookup_fn_local(&self, var: &str) -> Option<&'c str> {
+        self.nearest_fn_local(var).filter(|ty| *ty != crate::parser::JS_SYMBOL)
+    }
+
+    /// JS: a variable of a closure or block that is in no indexed function, `describe('..', () => { .. })`.
+    fn js_block_bind(&self, line: usize, var: &str) -> Option<&'c str> {
+        let scopes = self.file.file_fn_scopes.filter(|_| self.file.src_file.language.is_js())?;
+        self.type_on(line, scopes.get(crate::parser::CPP_LOOSE_BLOCK)?.get(var)?)
+    }
+
+    /// JS: the type that another block of the function gives to a variable of this name.
+    pub(super) fn js_type_elsewhere(&self, var: &str) -> Option<&'c str> {
+        let scopes = self.file.file_fn_scopes.filter(|_| self.file.src_file.language.is_js())?;
+        let of = |scope: &str| scopes.get(scope)?.get(var).and_then(|types| crate::parser::type_in_other_block(types));
+        let mut scope = self.caller_qname.as_str();
+        loop {
+            if let Some(ty) = of(scope) {
+                return Some(ty);
+            }
+            match scope.rsplit_once_cc() {
+                Some((outer, _)) => scope = outer,
+                None => return of(crate::parser::CPP_LOOSE_BLOCK),
+            }
+        }
     }
 
     /// The type of a local variable on the line of the call.
@@ -1060,7 +1095,7 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     fn type_on(&self, line: usize, types: &'c str) -> Option<&'c str> {
-        if !matches!(self.file.src_file.language, Language::Cpp | Language::CSharp) {
+        if !self.file.src_file.language.types_on_lines() {
             return Some(types);
         }
         crate::parser::type_on_line(types, line)
@@ -1079,6 +1114,10 @@ impl<'c, 'a> Call<'c, 'a> {
 
     /// `lookup_recv_bind` as if the call were on `line`.
     fn recv_bind_on(&self, line: usize, var: &str) -> Option<&'c str> {
+        self.nearest_recv_local(line, var).filter(|ty| *ty != crate::parser::JS_SYMBOL)
+    }
+
+    fn nearest_recv_local(&self, line: usize, var: &str) -> Option<&'c str> {
         let &Call { file, ref caller_qname, fn_local_binds, .. } = self;
         let &File { mod_local_binds, file_fn_scopes, .. } = file;
         let keep = |v: &str| {
@@ -1088,8 +1127,8 @@ impl<'c, 'a> Call<'c, 'a> {
         };
         if let Some(v) = fn_local_binds
             .and_then(|m| m.get(var))
-            .filter(|&&v| keep(v))
             .and_then(|v| self.type_on(line, v))
+            .filter(|v| keep(v))
         {
             return Some(v);
         }
@@ -1099,13 +1138,16 @@ impl<'c, 'a> Call<'c, 'a> {
                 if let Some(v) = scopes
                     .get(parent)
                     .and_then(|m| m.get(var))
-                    .filter(|&&v| keep(v))
                     .and_then(|v| self.type_on(line, v))
+                    .filter(|v| keep(v))
                 {
                     return Some(v);
                 }
                 cur = parent;
             }
+        }
+        if let Some(v) = self.js_block_bind(line, var).filter(|v| keep(v)) {
+            return Some(v);
         }
         mod_local_binds
             .and_then(|m| m.get(var))
@@ -1120,21 +1162,7 @@ impl<'c, 'a> Call<'c, 'a> {
     /// `true` when `var` is bound in the caller's function scope (or an enclosing one),
     /// i.e. NOT only at module level.
     pub(super) fn is_fn_scope_bound(&self, var: &str) -> bool {
-        let &Call { file, ref caller_qname, fn_local_binds, .. } = self;
-        let &File { file_fn_scopes, .. } = file;
-        if fn_local_binds.map(|m| m.contains_key(var)).unwrap_or(false) {
-            return true;
-        }
-        if let Some(scopes) = file_fn_scopes {
-            let mut cur: &str = caller_qname.as_str();
-            while let Some((parent, _)) = cur.rsplit_once_cc() {
-                if scopes.get(parent).map(|m| m.contains_key(var)).unwrap_or(false) {
-                    return true;
-                }
-                cur = parent;
-            }
-        }
-        false
+        self.lookup_fn_local(var).is_some()
     }
 }
 

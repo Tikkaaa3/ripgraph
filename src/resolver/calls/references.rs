@@ -582,10 +582,10 @@ pub(super) fn link_value(
 ) {
     let &Call {
         file, ref caller_qname, ref callee_name, ref line, receiver, src_sym_id, src_is_test,
-        owner_caller, fn_local_binds,
+        owner_caller,
         ..
     } = cx;
-    let &File { repo, src_file, file_id, file_imports, file_imp_binds, file_fn_scopes, .. } = file;
+    let &File { repo, src_file, file_id, file_imports, file_imp_binds, .. } = file;
     let &Repo {
         file_by_id, sym_by_id, sym_by_file_qname, syms_by_file_name, nested_by_file,
         syms_by_type_method, methods_by_class_id, supertypes_by_class, class_bases,
@@ -593,21 +593,6 @@ pub(super) fn link_value(
         ..
     } = repo;
     let mut val_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
-    let lookup_fn_scope_bind = |var: &str| -> Option<&str> {
-        if let Some(&v) = fn_local_binds.and_then(|m| m.get(var)) {
-            return Some(v);
-        }
-        if let Some(scopes) = file_fn_scopes {
-            let mut cur: &str = caller_qname.as_str();
-            while let Some((parent, _)) = cur.rsplit_once_cc() {
-                if let Some(&v) = scopes.get(parent).and_then(|m| m.get(var)) {
-                    return Some(v);
-                }
-                cur = parent;
-            }
-        }
-        None
-    };
     if let Some(val_recv_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@val:")) {
         let val_recv = val_recv_raw
             .trim()
@@ -770,7 +755,7 @@ pub(super) fn link_value(
         // Bare value reference (`setTimeout(useLater, 10)`, `{ value: drainBuffer }`,
         // `onClick={handleToggleExpand}`): resolve `@fn:` nested locals lexically, and
         // skip other local parameter/variable shadows.
-        match lookup_fn_scope_bind(callee_name) {
+        match cx.lookup_fn_local(callee_name) {
             Some(ref tag) if tag.starts_with("@fn:") => {
                 let target_q = &tag[4..];
                 if let Some(dst) = sym_by_file_qname.get(&(*file_id, target_q)) {

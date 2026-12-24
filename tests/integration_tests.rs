@@ -12603,8 +12603,8 @@ export function f({ newId, a: { deep } }: any, [first]: any[], ...rest: any[]) {
     assert_eq!(tag(u, "f", "others").as_deref(), Some("@local:pattern"));
     assert_eq!(tag(u, "f", "title").as_deref(), Some("@destr:[]title<-useState"));
     assert_eq!(tag(u, "f", "setTitle").as_deref(), Some("@destr:[]setTitle<-useState"));
-    assert_eq!(tag(u, "f", "itemValue").as_deref(), Some("@local:pattern"));
-    assert_eq!(tag(u, "f", "onErrorCb").as_deref(), Some("@local:pattern"));
+    assert_eq!(tag(u, "f", "itemValue").as_deref(), Some("\u{1f}7-7:@local:pattern"), "holds in its loop");
+    assert_eq!(tag(u, "f", "onErrorCb").as_deref(), Some("\u{1f}8-8:@local:pattern"));
     assert_eq!(tag(u, "f", "_l").as_deref(), Some("@destr:listener"));
     assert!(
         tag(u, "f", "listener").is_some_and(|t| t.starts_with("@fn:") || t == "@local"),

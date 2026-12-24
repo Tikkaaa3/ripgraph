@@ -944,6 +944,10 @@ fn parse_file_from_bytes_inner(
         scope_stack: Vec::new(),
         scope_is_namespace: Vec::new(),
         active_fn_stack: Vec::new(),
+        fn_nodes: Vec::new(),
+        seen_fns: Default::default(),
+        repeated_fns: Default::default(),
+        js_untyped: Vec::new(),
         macro_depth: 0,
         ruby_locals: FastMap::default(),
         ruby_loose: Vec::new(),
@@ -1083,7 +1087,17 @@ fn parse_file_from_bytes_inner(
                 let old_fn_prefix = format!("@fn:{}::", old_q);
                 let new_fn_prefix = format!("@fn:{}::", new_q);
                 for b in &mut ctx.local_bindings {
-                    if b.2 == old_fn_tag {
+                    if b.2.starts_with(NEXT_BINDING) && b.2.contains(&old_fn_tag) {
+                        let rename = |part: &str| match part.split_once(':') {
+                            Some((lines, ty)) if ty == old_fn_tag => format!("{NEXT_BINDING}{lines}:{new_fn_tag}"),
+                            Some((lines, ty)) => match ty.strip_prefix(&old_fn_prefix) {
+                                Some(rest) => format!("{NEXT_BINDING}{lines}:{new_fn_prefix}{rest}"),
+                                None => format!("{NEXT_BINDING}{part}"),
+                            },
+                            None => format!("{NEXT_BINDING}{part}"),
+                        };
+                        b.2 = b.2.split(NEXT_BINDING).skip(1).map(rename).collect();
+                    } else if b.2 == old_fn_tag {
                         b.2 = new_fn_tag.clone();
                     } else if let Some(rest) = b.2.strip_prefix(&old_fn_prefix) {
                         b.2 = format!("{}{}", new_fn_prefix, rest);
@@ -1197,6 +1211,14 @@ fn parse_file_from_bytes_inner(
                 }
             }
         }
+    }
+
+    // A function hides something only where a variable has its name too.
+    if ctx.local_binding_index.contains_key(CPP_LOOSE_BLOCK) && language.is_js() {
+        let is_symbol = |part: &str| part.split_once(':').is_some_and(|(_, ty)| ty == JS_SYMBOL);
+        ctx.local_bindings.retain(|(scope, _, types)| {
+            scope != CPP_LOOSE_BLOCK || !types.split(NEXT_BINDING).skip(1).all(is_symbol)
+        });
     }
 
     if !ctx.loaded_imports.is_empty() {
@@ -1925,6 +1947,13 @@ struct ExtractCtx<'a, 't> {
     scope_stack: Vec<String>,
     scope_is_namespace: Vec<bool>,
     active_fn_stack: Vec<String>,
+    /// The nodes of the functions in `active_fn_stack`, each with its first and last line.
+    fn_nodes: Vec<(usize, (usize, usize))>,
+    /// JS: the hashes of the names in `active_fn_stack` so far, and those that came twice (`it('works')`).
+    seen_fns: FastSet<u64>,
+    repeated_fns: FastSet<String>,
+    /// JS `let x;`: the name, the lines it holds on, and what `js_block_lines` says of them.
+    js_untyped: Vec<(&'a str, (usize, usize), Option<(usize, usize)>)>,
     macro_depth: usize,
     /// Ruby: the locals outside every method, with the end of the block that they hold in.
     ruby_locals: FastMap<&'a str, usize>,
@@ -2067,8 +2096,108 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         self.local_bindings.push((scope, var, ty));
     }
 
+    /// The walk comes into the function `qname`.
+    fn enter_fn(&mut self, qname: String, node: Node<'t>) {
+        if self.language.is_js() {
+            let name = std::hash::BuildHasher::hash_one(&crate::model::FastBuildHasher::default(), &qname);
+            if !self.seen_fns.insert(name) && self.repeated_fns.insert(qname.clone()) {
+                // What the first function of that name declares holds on its own lines.
+                for &at in self.local_binding_index.get(&qname).into_iter().flat_map(|names| names.values()) {
+                    let known = &mut self.local_bindings[at].2;
+                    if let Some((from, to)) = self.binding_lines.get(&at).filter(|_| !known.starts_with(NEXT_BINDING)) {
+                        *known = format!("{NEXT_BINDING}{from}-{to}:{known}");
+                    }
+                }
+            }
+        }
+        self.active_fn_stack.push(qname);
+        self.fn_nodes.push((node.id(), (node.start_position().row + 1, node.end_position().row + 1)));
+    }
+
+    /// JS: the lines of the closure or block that a name declared here belongs to, when that is less
+    /// than the indexed function around it. `None`: the name holds in that whole function, or file.
+    fn js_block_lines(&self) -> Option<(usize, usize)> {
+        let is_fn = |kind: &str| {
+            matches!(
+                kind,
+                "arrow_function" | "function_expression" | "generator_function" | "function_declaration"
+                    | "generator_function_declaration" | "method_definition"
+            )
+        };
+        let mut nodes = self.ancestors.iter().rev().map(|&(node, ..)| (node, self.kind_of(node))).peekable();
+        // A declared function gives its name to the block around it.
+        nodes.next_if(|(_, kind)| matches!(*kind, "function_declaration" | "generator_function_declaration"));
+        let mut block: Option<Node> = None;
+        let mut outer_fn: Option<Node> = None;
+        let mut is_var = false;
+        while let Some((node, kind)) = nodes.next() {
+            let is_own = self.fn_nodes.last().is_some_and(|(own, _)| *own == node.id());
+            if is_fn(kind) {
+                outer_fn = Some(node);
+                block = block.or(outer_fn);
+            } else if block.is_none() {
+                is_var |= kind == "variable_declaration";
+                let is_block = matches!(kind, "for_statement" | "for_in_statement" | "catch_clause" | "switch_body")
+                    || kind == "statement_block"
+                        && !nodes.peek().is_some_and(|(_, outer)| is_fn(outer) || matches!(*outer, "internal_module" | "module"));
+                if is_block && !is_var && !is_own {
+                    block = Some(node);
+                }
+            }
+            if is_own {
+                // `const run = () => { .. }`: the function in it is the indexed one.
+                block = block.filter(|block| outer_fn.is_none_or(|own| own.id() != block.id()));
+                break;
+            }
+        }
+        block.map(|block| (block.start_position().row + 1, block.end_position().row + 1))
+    }
+
+    /// JS: `ty` is the type of `var` on these lines, or in the whole function or file.
+    fn bind_js_local(&mut self, var: &str, ty: String, lines: Option<(usize, usize)>) {
+        let mut scope = self.current_caller();
+        if lines.is_some() && scope == "<module>" {
+            scope = CPP_LOOSE_BLOCK.to_string();
+        }
+        let own_lines = self.fn_nodes.last().map(|(_, lines)| *lines);
+        let lines = lines.or(own_lines.filter(|_| self.repeated_fns.contains(&scope)));
+        let on_lines = |(from, to): (usize, usize), ty: &str| format!("{NEXT_BINDING}{from}-{to}:{ty}");
+        let Some(at) = self.local_binding_index.get(&scope).and_then(|names| names.get(var)).copied() else {
+            let ty = match (lines, own_lines) {
+                (Some(lines), _) => on_lines(lines, &ty),
+                (None, Some(own)) => {
+                    self.binding_lines.insert(self.local_bindings.len(), own);
+                    ty
+                }
+                (None, None) => ty,
+            };
+            return self.push_local_binding(scope, var.to_string(), ty);
+        };
+        let known = &mut self.local_bindings[at].2;
+        if lines.is_none() && !known.starts_with(NEXT_BINDING) {
+            *known = ty;
+            return;
+        }
+        if !known.starts_with(NEXT_BINDING) {
+            *known = on_lines(WHOLE_FUNCTION, known);
+        }
+        known.push_str(&on_lines(lines.unwrap_or(WHOLE_FUNCTION), &ty));
+    }
+
+    /// JS: a function that is declared in a closure or block outside of every indexed function. It hides
+    /// the variables of that name around it.
+    fn bind_js_symbol(&mut self, name: &str) {
+        let lines = self.js_block_lines().filter(|_| self.active_fn_stack.is_empty() && is_ident(name));
+        if lines.is_some() {
+            self.bind_js_local(name, JS_SYMBOL.to_string(), lines);
+        }
+    }
+
     fn bind_local(&mut self, var: &str, ty: String) {
         if is_ident(var) && !ty.is_empty() {
+            if self.language.is_js() {
+                return self.bind_js_local(var, ty, self.js_block_lines());
+            }
             let scope = self.current_caller();
             self.push_local_binding(scope, var.to_string(), ty);
         }
@@ -2280,6 +2409,31 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         self.java_locals.iter().rev().find(|l| l.2 > at && l.0 == var)?.1.as_deref()
     }
 
+    /// The type at `at`, if it holds where the walk is.
+    fn type_at_walk(&self, at: usize) -> Option<String> {
+        let ty = &self.local_bindings[at].2;
+        if !self.language.is_js() {
+            return Some(ty.clone());
+        }
+        let line = self.ancestors.last().map_or(0, |(node, ..)| node.start_position().row + 1);
+        type_on_line(ty, line).map(str::to_string)
+    }
+
+    /// JS: whether the name already has a type that starts on the lines of this block.
+    fn is_bound_in_js_block(&self, var: &str) -> bool {
+        let scope = self.active_fn_stack.last().map_or("<module>", |s| s.as_str());
+        let lines = self.js_block_lines();
+        let scope = if lines.is_some() && scope == "<module>" { CPP_LOOSE_BLOCK } else { scope };
+        let Some(&at) = self.local_binding_index.get(scope).and_then(|names| names.get(var)) else { return false };
+        let known = &self.local_bindings[at].2;
+        let own = self.fn_nodes.last().map(|(_, lines)| *lines).filter(|_| self.repeated_fns.contains(scope));
+        let (from, to) = lines.or(own).unwrap_or(WHOLE_FUNCTION);
+        match known.starts_with(NEXT_BINDING) {
+            true => known.contains(&format!("{NEXT_BINDING}{from}-{to}:")),
+            false => lines.is_none(),
+        }
+    }
+
     fn has_local_in_current_scope(&self, var: &str) -> bool {
         let cur = self
             .active_fn_stack
@@ -2298,17 +2452,18 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             .last()
             .map(|s| s.as_str())
             .unwrap_or("<module>");
-        if let Some(&idx) = self.local_binding_index.get(cur).and_then(|m| m.get(var)) {
-            return Some(self.local_bindings[idx].2.clone());
+        if let Some(ty) = self.local_binding_index.get(cur).and_then(|m| m.get(var)).and_then(|&at| self.type_at_walk(at)) {
+            return Some(ty);
         }
         let mut parent = cur;
         while let Some((p, _)) = parent.rsplit_once_cc() {
-            if let Some(&idx) = self.local_binding_index.get(p).and_then(|m| m.get(var)) {
-                return Some(self.local_bindings[idx].2.clone());
+            if let Some(ty) = self.local_binding_index.get(p).and_then(|m| m.get(var)).and_then(|&at| self.type_at_walk(at)) {
+                return Some(ty);
             }
             parent = p;
         }
-        None
+        let blocks = self.local_binding_index.get(CPP_LOOSE_BLOCK).filter(|_| self.language.is_js())?;
+        self.type_at_walk(*blocks.get(var)?)
     }
 
     fn qualify(&self, name: &str) -> String {
@@ -2772,6 +2927,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
                 if pushed_fn {
                     ctx.active_fn_stack.pop();
+                    ctx.fn_nodes.pop();
                 }
                 if pushed_scope {
                     ctx.scope_stack.pop();
@@ -3536,6 +3692,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 ctx.bind_local(&name, format!("@fn:{qname}"));
             }
             if is_nested_sym {
+                // Another function of that name gets another one at the end of the file.
+                ctx.local_binding_index.remove(&qname);
                 nested_span_idx = Some(ctx.nested_spans.len());
                 ctx.nested_spans.push(NestedSpan {
                     sym_idx,
@@ -3576,7 +3734,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             emit_extra_java_csharp_symbols(node, kind, ctx);
         }
         if is_callable {
-            ctx.active_fn_stack.push(qname);
+            ctx.enter_fn(qname, node);
             pushed_fn = true;
             // Bind Go method receiver variable (`func (s *Server) Handle()` -> `s -> Server`)
             if ctx.language == Language::Go && kind == "method_declaration" {
@@ -3596,7 +3754,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         emit_extra_java_csharp_symbols(node, kind, ctx);
         // `int size = Count();` in a class: the field calls it.
         if let Some(field) = ctx.symbols.get(first).filter(|_| ctx.language == Language::CSharp) {
-            ctx.active_fn_stack.push(field.qualified_name.clone());
+            ctx.enter_fn(field.qualified_name.clone(), node);
             pushed_fn = true;
         }
     } else if (ctx.language == Language::Php
@@ -3722,7 +3880,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                         ctx,
                     ));
                 }
-                ctx.active_fn_stack.push(qname);
+                ctx.enter_fn(qname, node);
                 pushed_fn = true;
             }
         }
@@ -10715,8 +10873,17 @@ fn extract_js_rhs_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
     }
     if ctx.kind_of(val) == "new_expression" {
         let ctor = val.child_by_field_id(ctx.ids.f_constructor)?;
-        let t = clean_type_name(ctx.text(ctor));
-        return if t.is_empty() { None } else { Some(t) };
+        // `new Curves['LineCurve']()`
+        let name = match ctx.kind_of(ctor) {
+            "subscript_expression" => ctx.text(ctor.child_by_field_name("index")?).trim_matches(['\'', '"']),
+            _ => ctx.text(ctor),
+        };
+        let t = clean_type_name(name);
+        return if t.is_empty() || ctx.kind_of(ctor) == "subscript_expression" && !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            None
+        } else {
+            Some(t)
+        };
     }
     if ctx.kind_of(val) == "call_expression" {
         // Static factory methods returning an instance of their owning class:
@@ -11064,7 +11231,25 @@ fn unwrap_component_wrappers<'t>(val: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Nod
 /// `require('./x').default`, `await Promise.all([import('./a'), ...])`, `await wrap(import('./x'), ..)`):
 /// those destructured names keep
 /// resolving through the import/global tiers.
+/// `() => {}`, `exports.run = function() {}`, and `(function() { .. }())`, which often gives a function
+/// of the same name.
+fn js_is_function_value(val: Node, ctx: &ExtractCtx) -> bool {
+    let val = ts_unwrap_parens(val);
+    match ctx.kind_of(val) {
+        "arrow_function" | "function_expression" | "generator_function" | "class" => true,
+        "assignment_expression" => val.child_by_field_id(ctx.ids.f_right).is_some_and(|val| js_is_function_value(val, ctx)),
+        "call_expression" => val.child_by_field_id(ctx.ids.f_function).is_some_and(|called| {
+            matches!(ctx.kind_of(ts_unwrap_parens(called)), "arrow_function" | "function_expression")
+        }),
+        _ => false,
+    }
+}
+
 fn ts_is_module_load_value(val: Node, ctx: &ExtractCtx) -> bool {
+    // `await import('./a.js').then(({ run }) => run)`
+    if ctx.text(val).trim_start_lit("await ").starts_with("import(") {
+        return true;
+    }
     const TEST_LOADERS: &[&str] = &[
         "vi.importActual",
         "vi.importMock",
@@ -11292,18 +11477,38 @@ pub(crate) const CPP_TEST_CLASSES: &str = "__test_classes";
 /// The scope of the C++ variables in a block that no function owns.
 pub(crate) const CPP_LOOSE_BLOCK: &str = "<block>";
 
+/// JS: the name is a function of the file here, no variable (`bind_js_symbol`).
+pub(crate) const JS_SYMBOL: &str = "@sym";
+
+/// JS: in front of the type that the default value of a parameter has.
+pub(crate) const JS_LIKELY: &str = "@like:";
+
+/// The lines of a type that holds in the whole function.
+const WHOLE_FUNCTION: (usize, usize) = (1, u32::MAX as usize);
+
 /// The type of a local variable where `line` is, from all its types in the function. No type
 /// outside the blocks that declare it.
 pub(crate) fn type_on_line(types: &str, line: usize) -> Option<&str> {
     let Some(types) = types.strip_prefix(NEXT_BINDING) else { return Some(types) };
-    let on_line = |part: &&str| {
-        let lines = part.split_once(':').and_then(|(lines, _)| lines.split_once('-'));
-        lines.is_some_and(|(from, to)| {
-            from.parse().is_ok_and(|from: usize| from <= line) && to.parse().is_ok_and(|to: usize| line <= to)
-        })
-    };
-    // The innermost block is declared last.
-    types.rsplit(NEXT_BINDING).find(on_line)?.split_once(':').map(|(_, ty)| ty)
+    // The innermost block, which is mostly declared last.
+    let mut best: Option<(usize, &str)> = None;
+    for part in types.rsplit(NEXT_BINDING) {
+        let Some((lines, ty)) = part.split_once(':') else { continue };
+        let Some((Ok(from), Ok(to))) = lines.split_once('-').map(|(from, to)| (from.parse::<usize>(), to.parse::<usize>())) else {
+            continue;
+        };
+        if from <= line && line <= to && best.is_none_or(|(length, _)| to - from < length) {
+            best = Some((to - from, ty));
+        }
+    }
+    best.map(|(_, ty)| ty)
+}
+
+/// The last type of a local variable in any of its blocks that names a class.
+pub(crate) fn type_in_other_block(types: &str) -> Option<&str> {
+    let names_class = |ty: &&str| !ty.starts_with('@');
+    let Some(types) = types.strip_prefix(NEXT_BINDING) else { return Some(types).filter(names_class) };
+    types.rsplit(NEXT_BINDING).filter_map(|part| part.split_once(':')).map(|(_, ty)| ty).find(names_class)
 }
 
 /// Key prefix inside a `@destr:` tag marking an array element (`@destr:[]startTransition<-useTransition`):
@@ -11350,9 +11555,8 @@ fn bind_ts_pattern_from<'a, 't>(
         ctx: &mut ExtractCtx<'a, 't>,
     ) {
         let var = ctx.text(local).trim();
-        // Never override an earlier binding of the same name in the same function scope
-        // (`const listener = () => {}; ... const { listener } = watcher;` keeps its `@fn:` binding).
-        if ctx.has_local_in_current_scope(var) {
+        // Never override an earlier binding of the same name in the same block.
+        if ctx.is_bound_in_js_block(var) {
             return;
         }
         let tag = match (src, key) {
@@ -11638,22 +11842,26 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         }
                     }
                 }
-                if !ctx.active_fn_stack.is_empty()
-                    && matches!(
-                        ctx.kind_of(val),
-                        "arrow_function"
-                            | "function_expression"
-                            | "number"
-                            | "string"
-                            | "template_string"
-                            | "array"
-                            | "true"
-                            | "false"
-                            | "null"
-                    )
-                {
+                // `const current = first`
+                if let Some(ty) = (ctx.kind_of(val) == "identifier").then(|| ctx.lookup_local_type(ctx.text(val))).flatten() {
+                    if !ty.starts_with('@') && ctx.js_block_lines().is_some() | !ctx.active_fn_stack.is_empty() {
+                        ctx.bind_local(var_name, ty);
+                        return;
+                    }
+                }
+                // `const draw = canvas.draw` still leads to `draw`, and so does a loaded module. A function
+                // outside of all indexed ones is indexed.
+                let is_same_name = ctx.text(val).trim_end().rsplit('.').next() == Some(var_name);
+                let is_loose = ctx.active_fn_stack.is_empty();
+                if is_loose && js_is_function_value(val, ctx) {
+                    ctx.bind_js_symbol(var_name);
+                } else if !is_same_name && !ts_is_module_load_value(val, ctx) && (!is_loose || ctx.js_block_lines().is_some()) {
                     ctx.bind_local(var_name, "@local".to_string());
                 }
+            } else {
+                let lines = ctx.js_block_lines();
+                let own = ctx.fn_nodes.last().map(|(_, lines)| *lines);
+                ctx.js_untyped.push((var_name, lines.or(own).unwrap_or(WHOLE_FUNCTION), lines));
             }
         }
         // JS/TS nested `function f() {}` declaration binding in enclosing scope
@@ -11663,6 +11871,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         ) => {
             if let Some((fn_name, qname)) = ts_nested_fn_info(node, ctx) {
                 ctx.bind_local(fn_name, format!("@fn:{}", qname));
+            } else if let Some(name) = node.child_by_field_id(ctx.ids.f_name) {
+                ctx.bind_js_symbol(ctx.text(name).trim());
             }
         }
         // TS/JS object literal re-assignment (`let mock; mock = { findAll: () => [] }`)
@@ -11673,9 +11883,18 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 node.child_by_field_id(ctx.ids.f_right),
             ) {
                 if ctx.kind_of(lhs) == "identifier" && ctx.kind_of(rhs) == "object" {
+                    // `body = { .. }` says nothing of `body` before it, nor where another type is known.
                     let var_name = ctx.text(lhs).trim();
-                    if is_ident(var_name) {
-                        ctx.bind_local(var_name, "@obj".to_string());
+                    let known = ctx.lookup_local_type(var_name);
+                    if is_ident(var_name) && matches!(known.as_deref(), None | Some("@local" | "any" | "unknown")) {
+                        let line = node.start_position().row + 1;
+                        let mut declared = ctx.js_untyped.iter().rev();
+                        let declared = declared.find(|(name, (from, to), _)| *name == var_name && (*from..=*to).contains(&line));
+                        let lines = declared.map_or_else(
+                            || Some((line, ctx.js_block_lines().map_or(WHOLE_FUNCTION.1, |(_, to)| to))),
+                            |(_, _, lines)| *lines,
+                        );
+                        ctx.bind_js_local(var_name, "@obj".to_string(), lines);
                     }
                 } else if ctx.active_fn_stack.is_empty()
                     && ctx.kind_of(lhs) == "member_expression"
@@ -11742,8 +11961,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
-        // JS destructured parameters (`function f({ onDone }) {}`, `([a, b]) => ...`): the JS grammar
-        // has no `required_parameter` wrapper. Plain identifier parameters are left as before.
+        // JS parameters (`function f(a, { onDone }) {}`, `([a, b]) => ...`): the JS grammar has no
+        // `required_parameter` wrapper. `target = new Vector3()` suggests the type of `target`. A
+        // parameter `CodeMirror` is mostly the class of that name.
         (Language::JavaScript, "formal_parameters") => {
             if ts_params_receive_module(node, ctx) {
                 return;
@@ -11758,15 +11978,19 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 };
                 if pat.map(is_ts_destructuring_pattern).unwrap_or(false) {
                     bind_ts_pattern(p, TsPatternSource::Param, ctx);
+                } else if let Some(name) = pat.filter(|pat| ctx.kind_of(*pat) == "identifier") {
+                    let ty = p.child_by_field_id(ctx.ids.f_right).and_then(|default| extract_js_rhs_type(default, ctx));
+                    let name = ctx.text(name).trim();
+                    if let Some(ty) = ty {
+                        ctx.bind_local(name, format!("{JS_LIKELY}{ty}"));
+                    } else if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        ctx.bind_local(name, "@local".to_string());
+                    }
                 }
             }
         }
-        // TS/JS `catch (err)` / `catch ({ message })`: block-scoped, bound only inside functions so a
-        // module-level `try` never shadows the whole file.
+        // TS/JS `catch (err)` / `catch ({ message })`
         (Language::TypeScript | Language::Tsx | Language::JavaScript, "catch_clause") => {
-            if ctx.active_fn_stack.is_empty() {
-                return;
-            }
             if let Some(param) = node.child_by_field_id(ctx.ids.f_parameter) {
                 bind_ts_pattern(param, TsPatternSource::Local, ctx);
             }
@@ -11788,12 +12012,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 return;
             };
             // `for (const { itemValue } of items)` / `for (const [k, v] of entries)`: element locals
-            // (inside functions only; block-scoped like `catch`).
             if is_ts_destructuring_pattern(lhs) {
-                if !ctx.active_fn_stack.is_empty() {
-                    bind_ts_pattern(lhs, TsPatternSource::Local, ctx);
-                }
-                return;
+                return bind_ts_pattern(lhs, TsPatternSource::Local, ctx);
             }
             let Some(rhs) = node.child_by_field_id(ctx.ids.f_right) else {
                 return;
@@ -16055,6 +16275,10 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         scope_stack: ctx.scope_stack.clone(),
         scope_is_namespace: ctx.scope_is_namespace.clone(),
         active_fn_stack: Vec::new(),
+        fn_nodes: Vec::new(),
+        seen_fns: Default::default(),
+        repeated_fns: Default::default(),
+        js_untyped: Vec::new(),
         macro_depth: ctx.macro_depth + 1,
         ruby_locals: FastMap::default(),
         ruby_loose: Vec::new(),
