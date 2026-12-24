@@ -713,6 +713,7 @@ pub fn intern_edge_detail(s: &str) -> Cow<'static, str> {
         "imported_ns_call" => Cow::Borrowed("imported_ns_call"),
         "unique_global" => Cow::Borrowed("unique_global"),
         "low_conf_global" => Cow::Borrowed("low_conf_global"),
+        "php_function" => Cow::Borrowed("php_function"),
         "overload_ambiguous" => Cow::Borrowed("overload_ambiguous"),
         "implicit_member" => Cow::Borrowed("implicit_member"),
         "static_class_ref" => Cow::Borrowed("static_class_ref"),

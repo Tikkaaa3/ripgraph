@@ -20,7 +20,7 @@ pub(super) fn without_receiver<'a>(
         escaping_by_file_name, nested_by_file, syms_by_type_method, methods_by_class_id,
         supertypes_by_class, class_bases, resolved_bases_by_sym_id, field_type_by_owner,
         star_imported_files, barrel_star, barrel_named, ts_external_bindings, go_pkg_files_by_dir,
-        go_test_files_by_dir,
+        go_test_files_by_dir, declared,
         rust_external_bindings, py_external_bindings, ruby_alias_names, ruby_attrs, swift_targets,
         swift_sigs,
         ..
@@ -616,6 +616,7 @@ pub(super) fn without_receiver<'a>(
                         | Language::TypeScript
                         | Language::Tsx
                         | Language::JavaScript
+                        | Language::Php
                 ) && dst.kind == SymbolKind::Method
                 {
                     continue;
@@ -690,6 +691,27 @@ pub(super) fn without_receiver<'a>(
                 }
             }
         }
+    }
+    // PHP: the function of the file's own namespace, else the one outside every namespace. A `use
+    // function` was looked up before.
+    if found.resolved.is_empty() && src_file.language == Language::Php {
+        let functions = |ns: Option<&str>| -> Vec<&'a ResolverSymbol> {
+            let of_name = syms_by_name.get(callee_name.as_str()).into_iter().flatten().copied();
+            of_name
+                .filter(|s| s.kind == SymbolKind::Function && s.qualified_name() == callee_name.as_str())
+                .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Php))
+                .filter(|s| declared.get(&s.file_id).map(|n| &**n) == ns)
+                .collect()
+        };
+        let own = declared.get(file_id).map(|n| &**n);
+        let mut hits = functions(own);
+        if hits.is_empty() && own.is_some() {
+            hits = functions(None);
+        }
+        if hits.len() > 3 {
+            return Some(CallResult::Capped);
+        }
+        found.resolved.extend(hits.into_iter().filter(|s| Some(s.id) != src_sym_id).map(|s| (s, 0.9, "php_function")));
     }
     if found.resolved.is_empty() && src_file.language == Language::Go {
         let src_dir = src_file

@@ -166,6 +166,24 @@ fn a_cpp_object_is_built_by_its_constructor() {
 }
 
 #[test]
+fn a_php_call_finds_the_function_of_its_namespace_or_the_global_one() {
+    let global = "<?php\nif (! function_exists('value')) {\n    function value($v) { return $v; }\n}\nfunction e($v) { return $v; }\n";
+    let spaced = "<?php\nnamespace App\\Log;\nfunction log($m) { return $m; }\nfunction e($v) { return $v; }\n";
+    let class = "<?php\nnamespace App;\nclass Box { public function tap($v) { return $v; } }\n";
+    let call = |ns: &str, callee: &str| {
+        let text = format!("<?php\nnamespace {ns};\nclass Use {{\n    public function go() {{ return {callee}(1); }}\n}}\n");
+        let files = [("global.php", global), ("log.php", spaced), ("box.php", class), ("use.php", text.as_str())];
+        link(&files, "use.php", callee)
+    };
+    assert_eq!(call("App", "value"), (vec!["global.php:value".into()], CallResult::Linked));
+    assert_eq!(call("App", "e").0, ["global.php:e"]);
+    assert_eq!(call("App\\Log", "e").0, ["log.php:e"]);
+    // The function of another namespace (this is PHP's own `log`), and a method of another class.
+    assert_eq!(call("App", "log"), (vec![], CallResult::NotVisible));
+    assert_eq!(call("App", "tap"), (vec![], CallResult::NotVisible));
+}
+
+#[test]
 fn a_c_function_with_a_version_per_system_may_be_the_one_called() {
     let version = "void Platform_getUptime(void) {}\nstatic void helper(void) {}\n";
     let main = "void go(void) {\n    Platform_getUptime();\n    helper();\n}\n";

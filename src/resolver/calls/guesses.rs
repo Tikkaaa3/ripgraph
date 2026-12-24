@@ -67,6 +67,7 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                                 | Language::TypeScript
                                 | Language::Tsx
                                 | Language::JavaScript
+                                | Language::Php
                         )
                         && s.kind == SymbolKind::Method
                     {
