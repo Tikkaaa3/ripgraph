@@ -18,7 +18,7 @@ pub(super) fn link_new(
     } = cx;
     let &File { repo, src_file, file_id, file_imp_binds, .. } = file;
     let &Repo {
-        file_by_id, sym_by_id, syms_by_name, syms_by_file_name, syms_by_type_method,
+        file_by_id, sym_by_id, syms_by_name, syms_by_file_name,
         known_class_names, library_types, barrel_star, barrel_named, swift_targets, swift_sigs,
         methods_by_class_id, ts_external_bindings, field_type_by_owner,
         ..
@@ -368,29 +368,7 @@ pub(super) fn link_new(
                 // Keep the type edge and choose the init whose parameter labels fit
                 // the call. Without labels, only when the type and its extensions
                 // agree on one init.
-                if let Some(inits) = syms_by_type_method.get(&(cls.name(), cm)) {
-                    let visible: Vec<&ResolverSymbol> = inits.iter().copied().filter(|s| {
-                        s.kind == SymbolKind::Method
-                            && swift_targets.contains_key(&s.file_id)
-                            && (swift_targets.get(&s.file_id) == swift_targets.get(&cls.file_id)
-                                || cx.file.extension_visible(s))
-                            && s.qualified_name().rsplit_once_cc()
-                                .is_some_and(|(owner, _)| owner == cls.qualified_name())
-                    }).collect();
-                    match call_labels {
-                        Some(call) => {
-                            let mut fit: Vec<(&ResolverSymbol, f64, &'static str)> =
-                                visible.into_iter().map(|s| (s, w, reason)).collect();
-                            swift_pick_overloads(&mut fit, call, &swift_sigs, &swift_targets);
-                            ctor_hits.extend(fit);
-                        }
-                        None => {
-                            if let [init] = visible.as_slice() {
-                                ctor_hits.push((*init, w, reason));
-                            }
-                        }
-                    }
-                }
+                ctor_hits.extend(cx.swift_inits(cls, w, reason));
                 continue;
             }
             if !matches!(cls.kind, SymbolKind::Class | SymbolKind::Struct) {
@@ -479,6 +457,44 @@ pub(super) fn link_new(
     } else {
         CallResult::Outside
     });
+}
+
+impl<'c, 'a> Call<'c, 'a> {
+    /// The initializers of a Swift type, in it or in its extensions, that take the arguments.
+    pub(super) fn swift_inits(
+        &self,
+        class: &ResolverSymbol,
+        weight: f64,
+        reason: &'static str,
+    ) -> Vec<(&'a ResolverSymbol, f64, &'static str)> {
+        let repo = self.file.repo;
+        let &Repo { syms_by_name, syms_by_type_method, swift_targets, swift_sigs, .. } = repo;
+        if !matches!(class.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum) {
+            return Vec::new();
+        }
+        let module = |s: &ResolverSymbol| swift_targets.get(&s.file_id);
+        // An extension in another module can be of the type of this name there.
+        let has_own_type = |s: &ResolverSymbol| {
+            let mut types = syms_by_name.get(class.name()).into_iter().flatten();
+            types.any(|t| repo.is_class_like(t) && t.qualified_name() == class.qualified_name() && module(t) == module(s))
+        };
+        let inits = syms_by_type_method.get(&(class.name(), "init")).into_iter().flatten().copied();
+        let mut fit: Vec<(&ResolverSymbol, f64, &'static str)> = inits
+            .filter(|s| {
+                s.kind == SymbolKind::Method
+                    && swift_targets.contains_key(&s.file_id)
+                    && (module(s) == module(class) || self.file.extension_visible(s) && !has_own_type(s))
+                    && s.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| owner == class.qualified_name())
+            })
+            .map(|s| (s, weight, reason))
+            .collect();
+        match self.call_labels {
+            Some(call) => swift_pick_overloads(&mut fit, call, swift_sigs, swift_targets),
+            None if fit.len() > 1 => fit.clear(),
+            None => {}
+        }
+        fit
+    }
 }
 
 /// Dedicated path for `@super_ctor` (`super(...)` in Java / `: base(...)` in C#):

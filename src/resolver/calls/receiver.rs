@@ -80,6 +80,9 @@ pub(super) fn on_receiver<'a>(
     if let Some(result) = on_go_package(cx, receiver, found) {
         return Some(result);
     }
+    if let Some(result) = on_swift_module(cx, receiver, found, barrel_cache) {
+        return Some(result);
+    }
     on_imported_name(cx, receiver, found, barrel_cache);
     on_static_member(cx, receiver, found);
     if found.resolved.is_empty() {
@@ -93,6 +96,12 @@ pub(super) fn on_receiver<'a>(
     swift_library_extension(cx, receiver, found);
     by_name_nearby(cx, receiver, found);
     csharp_extension(cx, receiver, found);
+    // Swift `Outer.Inner(x: 1)` calls an initializer of the type.
+    if cx.file.src_file.language == Language::Swift {
+        for (class, weight, reason) in found.resolved.clone() {
+            found.resolved.extend(cx.swift_inits(class, weight, reason));
+        }
+    }
     None
 }
 

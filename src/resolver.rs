@@ -2540,24 +2540,41 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
     }
+    // Swift: the module of the repo that a name means in a file that imports it.
+    let mut swift_modules: HashMap<(i64, &str), (&str, bool, &str)> = HashMap::new();
     if !targets.is_empty() {
-        let mut unique: HashMap<&str, Option<&Vec<i64>>> = HashMap::new();
-        for (&(_, test, name), ids) in &targets {
+        // The packages that have a module of the name, in Swift or in C.
+        let mut packages: HashMap<&str, Vec<&str>> = HashMap::new();
+        for &(root, test, name) in targets.keys() {
             if !test {
-                unique
-                    .entry(name)
-                    .and_modify(|v| *v = None)
-                    .or_insert(Some(ids));
+                packages.entry(name).or_default().push(root);
+            }
+        }
+        for f in files.iter().filter(|f| f.language.is_c()) {
+            let (root, test, name) = swift_target(&f.path);
+            if let Some(roots) = (!test && !name.is_empty()).then(|| packages.entry(name).or_default()) {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
             }
         }
         for (fid, module, _, _, _) in raw_imports.iter() {
-            let Some(&(root, _, _)) = swift_targets.get(&fid) else {
+            let Some(&(own, _, _)) = swift_targets.get(&fid) else {
                 continue;
             };
-            let ids = targets
-                .get(&(root, false, module))
-                .or_else(|| unique.get(module).copied().flatten());
-            if let Some(ids) = ids {
+            // Of several packages, the one that is nearest (`warnings/upstream` for `warnings/app`).
+            let near = |root: &str| own.split('/').zip(root.split('/')).take_while(|(a, b)| a == b).count();
+            let Some((&module, roots)) = packages.get_key_value(module) else { continue };
+            let best = roots.iter().map(|root| near(root)).max().unwrap_or(0);
+            let mut nearest = roots.iter().filter(|root| near(root) == best);
+            let root = match (nearest.next(), nearest.next()) {
+                _ if roots.contains(&own) => own,
+                (Some(root), None) => root,
+                _ => continue,
+            };
+            let key = (root, false, module);
+            swift_modules.insert((fid, module), key);
+            if let Some(ids) = targets.get(&key) {
                 imported_files
                     .entry(fid)
                     .or_default()
@@ -3478,6 +3495,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         ruby_attrs: &ruby_attrs,
         ruby_classes_by_file: &ruby_classes_by_file,
         swift_targets: &swift_targets,
+        swift_modules: &swift_modules,
         swift_sigs: &swift_sigs,
         swift_props: &swift_props,
         swift_enum_cases: &swift_enum_cases,

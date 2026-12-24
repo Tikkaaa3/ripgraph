@@ -33,7 +33,7 @@ fn links(files: &[(&str, &str)], from: &str, callee: &str) -> Vec<(Vec<String>, 
             .iter()
             .filter(|e| e.src_file_id == from && e.line == Some(line))
             .filter_map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id))
-            .filter(|s| s.name == callee)
+            .filter(|s| s.name == callee || s.name == "init")
             .map(|s| format!("{}:{}", files.iter().find(|f| f.id == s.file_id).unwrap().path, s.qualified_name))
             .collect();
         out.sort();
@@ -524,4 +524,59 @@ fn a_go_field_is_no_package_of_that_name() {
     let user = "package m\n\nimport \"example.com/m/lab\"\n\nfunc f(p lab.Pair) {\n\tp.Labels.Check()\n}\n";
     let files = [("go.mod", "module example.com/m\n"), ("a.go", user), ("lab/l.go", lab), ("two/t.go", two)];
     assert_eq!(link(&files, "a.go", "Check"), ["lab/l.go:Labels::Check"]);
+}
+
+#[test]
+fn a_swift_module_name_leads_to_its_functions_and_types() {
+    let commands = "public func build(_ n: Int) {}\npublic func build(name: String) {}\npublic struct Tool {\n  public init(path: String) {}\n  public init(size: Int) {}\n  public static func make() {}\n  public struct Inner {\n    public init(x: Int) {}\n  }\n}\nstruct Runner {\n  func build(_ n: Int) { Commands.build(n) }\n}\n";
+    let other = "public func build(_ n: Int) {}\npublic func exit(_ n: Int) {}\npublic struct Tool {\n  public init(path: String) {}\n  public static func make() {}\n}\npublic struct Other {\n  public static func start() {}\n}\npublic func start() {}\n";
+    let files = |call: &str| {
+        vec![
+            ("Sources/Commands/A.swift", commands.to_string()),
+            ("Sources/Other/O.swift", other.to_string()),
+            ("Sources/App/B.swift", format!("import Commands\nimport Other\nimport Glibc\nstruct Job {{ func build(_ n: Int) {{}} }}\nfunc run() {{\n  {call}\n}}\n")),
+            ("Tests/CommandsTests/T.swift", "@testable import Commands\nfunc t() { Commands.build(3) }\n".to_string()),
+        ]
+    };
+    let to = |call: &str, callee: &str, from: &str| {
+        let files = files(call);
+        let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+        links(&files, from, callee).swap_remove(0)
+    };
+    let app = "Sources/App/B.swift";
+    for (call, callee, targets) in [
+        ("Commands.build(1)", "build", &["Sources/Commands/A.swift:build"][..]),
+        ("_ = Commands.Tool(path: \"a\")", "Tool", &["Sources/Commands/A.swift:Tool", "Sources/Commands/A.swift:Tool::init"]),
+        ("Commands.Tool.make()", "make", &["Sources/Commands/A.swift:Tool::make"]),
+        ("_ = Commands.Tool.Inner(x: 1)", "Inner", &["Sources/Commands/A.swift:Tool::Inner", "Sources/Commands/A.swift:Tool::Inner::init"]),
+        // A type with the name of the module comes first.
+        ("Other.start()", "start", &["Sources/Other/O.swift:Other::start"]),
+        ("let Commands = Job(); Commands.build(2)", "build", &["Sources/App/B.swift:Job::build"]),
+        // Not in the repo.
+        ("Glibc.exit(0)", "exit", &[]),
+        ("Commands.exit(0)", "exit", &[]),
+    ] {
+        let (found, result) = to(call, callee, app);
+        assert_eq!(found, targets, "{call}");
+        assert_eq!(result == CallResult::Outside, targets.is_empty(), "{call}: {result:?}");
+    }
+    assert_eq!(to("", "build", "Sources/Commands/A.swift").0, ["Sources/Commands/A.swift:build"]);
+    assert_eq!(to("", "build", "Tests/CommandsTests/T.swift").0, ["Sources/Commands/A.swift:build"]);
+}
+
+#[test]
+fn a_swift_import_takes_the_nearest_package() {
+    let up = "public func newApi() {}\n";
+    let down = "import Upstream\nfunc d() { Upstream.newApi() }\n";
+    let files = [
+        ("one/up/Sources/Upstream/U.swift", up),
+        ("one/down/Sources/Down/D.swift", down),
+        ("two/up/Sources/Upstream/U.swift", up),
+        ("two/down/Sources/Down/D.swift", down),
+        ("far/Sources/Down/D.swift", down),
+    ];
+    assert_eq!(link(&files, "one/down/Sources/Down/D.swift", "newApi"), ["one/up/Sources/Upstream/U.swift:newApi"]);
+    assert_eq!(link(&files, "two/down/Sources/Down/D.swift", "newApi"), ["two/up/Sources/Upstream/U.swift:newApi"]);
+    // Both are as near.
+    assert!(link(&files, "far/Sources/Down/D.swift", "newApi").is_empty());
 }

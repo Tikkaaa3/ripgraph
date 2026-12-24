@@ -765,7 +765,7 @@ fn class_of<'a>(
 }
 
 /// A member of the class that the receiver has.
-fn in_class<'a>(
+pub(super) fn in_class<'a>(
     cx: &Call<'_, 'a>,
     cls: &ResolverSymbol,
     clean_type: &str,
@@ -1178,7 +1178,7 @@ pub(super) fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mu
 
 /// Swift: `Failure.notFound(name)` makes a value of an enum. The lookups of members skip the cases,
 /// which are fields.
-fn on_enum_case<'a>(
+pub(super) fn on_enum_case<'a>(
     cx: &Call<'_, 'a>,
     clean_type: &str,
     lex_cls: Option<&ResolverSymbol>,

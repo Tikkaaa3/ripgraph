@@ -508,6 +508,67 @@ pub(super) fn on_imported_name<'a>(
     }
 }
 
+/// Swift: `Commands.build()`, `Commands.Tool(..)` and `Commands.Tool.make()` after `import Commands`.
+pub(super) fn on_swift_module<'a>(
+    cx: &Call<'_, 'a>,
+    receiver: &Receiver,
+    found: &mut Found<'a>,
+    barrel_cache: &mut BarrelCache,
+) -> Option<CallResult> {
+    let &Call { file, ref callee_name, owner_caller, .. } = cx;
+    let &File { repo, src_file, file_id, .. } = file;
+    let &Repo { file_by_id, syms_by_name, swift_targets, swift_modules, .. } = repo;
+    if src_file.language != Language::Swift || !found.resolved.is_empty() || cx.recv_is_call {
+        return None;
+    }
+    let (name, path) = receiver.recv_raw.0.split_once('.').unwrap_or((receiver.recv_raw.0, ""));
+    if name == "_Concurrency" {
+        return Some(CallResult::Outside);
+    }
+    let own = swift_targets.get(file_id).filter(|module| module.2 == name);
+    let module = own.or_else(|| swift_modules.get(&(*file_id, name)))?;
+    // A variable or a type of that name comes before the module.
+    let is_type = |s: &&ResolverSymbol| {
+        let outer = s.qualified_name().rsplit_once_cc().map(|(outer, _)| outer);
+        repo.is_class_like(s) && file.extension_visible(s) && outer.is_none_or(|outer| owner_caller.starts_with(outer))
+    };
+    if cx.lookup_recv_bind(name).is_some() || syms_by_name.get(name).into_iter().flatten().copied().any(|s| is_type(&s)) {
+        return None;
+    }
+    let in_module = |s: &&ResolverSymbol| {
+        !cx.closed_here(s) && file_by_id.get(&s.file_id).is_some_and(|f| swift_target(&f.path) == *module)
+    };
+    let of_name = |name: &str| syms_by_name.get(name).into_iter().flatten().copied().filter(in_module);
+    if path.is_empty() {
+        let members = of_name(callee_name).filter(|s| s.qualified_name() == s.name());
+        found.resolved.extend(members.map(|s| (s, 0.95, "swift_module_call")));
+        if !found.resolved.is_empty() {
+            return None;
+        }
+        // The module may pass on a name of a module that it imports (`@_exported import`).
+        let is_passed_on = |s: &ResolverSymbol| {
+            let Some(from) = swift_targets.get(&s.file_id) else { return false };
+            let mut imports = swift_targets.iter().filter(|(_, of)| *of == module);
+            s.qualified_name() == s.name() && imports.any(|(file, _)| swift_modules.get(&(*file, from.2)) == Some(from))
+        };
+        let is_open = syms_by_name.get(callee_name.as_str()).into_iter().flatten().any(|s| is_passed_on(s));
+        return Some(if is_open { CallResult::OutsideGuess } else { CallResult::Outside });
+    }
+    let class_name = path.replace('.', "::");
+    let last = path.rsplit('.').next().unwrap_or(path);
+    let class = of_name(last).find(|s| repo.is_class_like(s) && s.qualified_name() == class_name)?;
+    in_class(cx, class, last, TySource::Hierarchy, found, barrel_cache);
+    on_enum_case(cx, last, Some(class), found);
+    if found.resolved.is_empty() {
+        // An extension in a module that the file does not import: the rules by type name find it.
+        (found.dispatch_class_id, found.member_missing, found.has_known_external_type) = (None, false, false);
+        return None;
+    }
+    found.type_is_declared = true;
+    found.dispatch_type = Some(last.to_string());
+    None
+}
+
 /// JavaScript: `Menu.Item` after `Menu.Item = MenuItem`.
 pub(super) fn on_static_member<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a>) {
     let &Receiver { recv_tail, is_super_recv, .. } = receiver;

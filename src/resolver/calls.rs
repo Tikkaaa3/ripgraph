@@ -114,6 +114,7 @@ pub(super) struct Repo<'a> {
     pub(super) ruby_classes_by_file: &'a HashMap<i64, Vec<&'a ResolverSymbol>>,
     // Swift
     pub(super) swift_targets: &'a HashMap<i64, (&'a str, bool, &'a str)>,
+    pub(super) swift_modules: &'a HashMap<(i64, &'a str), (&'a str, bool, &'a str)>,
     pub(super) swift_sigs: &'a crate::swift_args::SwiftSigs,
     pub(super) swift_props: &'a HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
     pub(super) swift_enum_cases: &'a HashMap<&'a str, Vec<&'a ResolverSymbol>>,
