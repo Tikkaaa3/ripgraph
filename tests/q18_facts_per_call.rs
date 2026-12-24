@@ -1038,3 +1038,46 @@ fn a_member_of_an_imported_class_is_not_that_of_a_neighbour() {
     let easing = links(&files, "use.js", "In");
     assert!(easing.len() == 1 && easing[0].1 == CallResult::Linked && !easing[0].0.is_empty(), "{easing:?}");
 }
+
+/// C#: a `partial` class is one class, whichever file its members and bases stand in.
+#[test]
+fn a_partial_class_is_the_same_class_in_all_its_files() {
+    let policy = ("p/Policy.cs", "namespace P;\npublic abstract partial class Policy {\n  protected abstract void Impl(int x);\n  protected virtual void Set(int x) {}\n}\n");
+    let exec = ("p/Policy.Exec.cs", "namespace P;\npublic partial class Policy : Base {\n  public void Run(int x) {\n    Impl(x);\n    this.Set(x);\n    Only(x);\n  }\n}\n");
+    let make = ("p/Policy.Make.cs", "namespace P;\npublic partial class Policy {\n  static void Only(int x) {}\n  void Up() { InBase(); }\n}\n");
+    let four = ("p/Policy.Four.cs", "namespace P;\npublic partial class Policy {}\n");
+    // Another class of that name.
+    let other = ("q/Policy.cs", "namespace Q;\npublic partial class Policy {\n  static void Only(int x) {}\n  void Impl(int x) {}\n}\n");
+    let retry = ("p/Retry.cs", "namespace P;\npublic class Base { protected void InBase() {} }\npublic class Retry : Policy {\n  protected override void Impl(int x) {}\n  void Go() { Set(1); }\n  void Up() { InBase(); }\n}\n");
+    let files = [policy, exec, make, four, other, retry];
+    let to = |names: &[&str]| vec![(names.iter().map(|n| n.to_string()).collect::<Vec<_>>(), CallResult::Linked)];
+    assert_eq!(links(&files, exec.0, "Impl"), to(&["p/Policy.cs:Policy::Impl", "p/Retry.cs:Retry::Impl"]));
+    assert_eq!(links(&files, exec.0, "Set"), to(&["p/Policy.cs:Policy::Set"]));
+    assert_eq!(links(&files, exec.0, "Only"), to(&["p/Policy.Make.cs:Policy::Only"]));
+    assert_eq!(links(&files, make.0, "InBase"), to(&["p/Retry.cs:Base::InBase"]));
+    // The class below it has all of them too.
+    assert_eq!(links(&files, retry.0, "Set"), to(&["p/Policy.cs:Policy::Set"]));
+    assert_eq!(links(&files, retry.0, "InBase"), to(&["p/Retry.cs:Base::InBase"]));
+}
+
+/// C#: what a method returns can stand in brackets before its name.
+#[test]
+fn a_csharp_tuple_is_no_parameter_list() {
+    let text = "class A {\n  (int X, int? Y) Pair(int a) => (1, 2);\n  private static (int, string)[] List() => null;\n  void Where<T>(int a) where T : class {}\n  A(int a) : base(a, 1) {}\n  void Go() {\n    Pair(1);\n    List();\n    Where<A>(1);\n    Pair(1, 2);\n  }\n}\n";
+    let files = [("A.cs", text)];
+    let results = |callee: &str| links(&files, "A.cs", callee).into_iter().map(|(to, result)| (to.len(), result)).collect::<Vec<_>>();
+    assert_eq!(results("Pair"), [(1, CallResult::Linked), (0, CallResult::NotVisible)]);
+    assert_eq!(results("List"), [(1, CallResult::Linked)]);
+    assert_eq!(results("Where"), [(1, CallResult::Linked)]);
+}
+
+/// C#: the code of a property and after the `=` of a field is in the class. A bare name there is
+/// a member of it or of a class around it, not of another class in the file.
+#[test]
+fn a_bare_csharp_call_is_a_member_of_the_classes_around_it() {
+    let text = "class A {\n  int x = Make(1);\n  int P => Make(2);\n  int Q { get { return Make(3); } }\n  static int Make(int a) => a;\n  class In {\n    int R => Make(4);\n  }\n}\nclass Z {\n  static int Make(int a) => a;\n  static int Far(int a) => a;\n}\nclass Y {\n  void Go() { Far(1); }\n}\n";
+    let files = [("A.cs", text)];
+    let make = links(&files, "A.cs", "Make");
+    assert!(make.len() == 4 && make.iter().all(|l| *l == (vec!["A.cs:A::Make".to_string()], CallResult::Linked)), "{make:?}");
+    assert!(links(&files, "A.cs", "Far").iter().all(|(_, result)| *result != CallResult::Linked));
+}

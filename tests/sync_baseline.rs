@@ -455,3 +455,30 @@ fn sync_follows_an_import_that_gives_a_class_another_base() {
         assert!(reaches_sub(synced_calls(root, &[&sub_file])), "{ext}");
     }
 }
+
+/// C#: what one file of a `partial` class adds or takes away changes the calls in its other files.
+#[test]
+fn sync_follows_the_other_files_of_a_partial_class() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let part = |base: &str, member: &str| format!("namespace P;\npublic partial class Two{base} {{\n{member}}}\n");
+    write(root, "Base.cs", "namespace P;\npublic class Base {\n  protected void InBase(int x) {}\n}\n");
+    write(root, "Two.cs", &part(" : Base", "  void Own(int x) {}\n"));
+    write(root, "Two.Go.cs", "namespace P;\npublic partial class Two {\n  void Go() {\n    InBase(1);\n    Own(1);\n  }\n}\n");
+    // So many of one name that the name alone links to none.
+    for i in 0..5 {
+        write(root, &format!("Far{i}.cs"), &format!("namespace Q;\npublic class Far{i} {{\n  public void InBase(int x) {{}}\n  public void Own(int x) {{}}\n}}\n"));
+    }
+    index_repo(root, 0, true).unwrap();
+    let from_go = |calls: Vec<(String, String, String)>| {
+        calls.into_iter().filter(|(from, ..)| from == "Two.Go.cs").map(|(_, _, to)| to).collect::<Vec<_>>()
+    };
+    let own = "  void Own(int x) {}\n";
+    assert_eq!(from_go(edges(root, "calls")), ["Base::InBase", "Two::Own"]);
+    for (base, member, left) in [("", own, "Two::Own"), (" : Base", "", "Base::InBase")] {
+        write(root, "Two.cs", &part(base, member));
+        assert_eq!(from_go(synced_calls(root, &["Two.cs"])), [left]);
+        write(root, "Two.cs", &part(" : Base", own));
+        assert_eq!(from_go(synced_calls(root, &["Two.cs"])), ["Base::InBase", "Two::Own"]);
+    }
+}

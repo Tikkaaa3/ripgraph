@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "84";
+const SCHEMA_VERSION: &str = "85";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -417,6 +417,10 @@ pub struct ResolverSymbol {
     pub arity_max: u8,
     /// The language lets no other file use it (`interface::closed_to_other_files`).
     pub file_private: bool,
+    /// One declaration of a C# `partial` class.
+    pub is_partial: bool,
+    /// How many type parameters a C# type or method has: `Policy<TResult>` is another class than `Policy`.
+    pub type_params: u8,
 }
 
 impl AsRef<ResolverSymbol> for ResolverSymbol {
@@ -3587,10 +3591,13 @@ impl GraphStore {
                 }
             }
 
-            if interface::is_partial_class(lang, kind, &sig) {
+            let is_partial = interface::is_partial_class(lang, kind, &sig);
+            if is_partial {
                 partial_classes.insert((file_id, qualified_name.clone()));
             }
             syms.push(ResolverSymbol {
+                is_partial,
+                type_params: interface::csharp_type_params(lang, &sig, &name),
                 file_private: interface::closed_to_other_files(lang, &sig),
                 id,
                 file_id,
@@ -4833,12 +4840,14 @@ impl GraphStore {
 
     /// `__php_ns__:` rows (one per namespaced PHP file): a scoped sync still needs every file's
     /// namespace to map a `use`d class name to its file.
-    pub fn raw_php_namespaces(
+    /// The namespaces that PHP and C# files declare.
+    pub fn raw_namespaces(
         &self,
     ) -> Result<Vec<(i64, String, Option<String>, Option<String>, usize)>> {
         let mut stmt = self.conn.prepare(
             "SELECT file_id, raw_module, imported_name, alias, line FROM imports
-             WHERE raw_module >= '__php_ns__:' AND raw_module < '__php_ns__;'",
+             WHERE raw_module >= '__php_ns__:' AND raw_module < '__php_ns__;'
+                OR raw_module >= '__cs_namespace__:' AND raw_module < '__cs_namespace__;'",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((

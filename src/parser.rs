@@ -3516,7 +3516,13 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             "field_declaration" | "constant_declaration" | "event_field_declaration"
         )
     {
+        let first = ctx.symbols.len();
         emit_extra_java_csharp_symbols(node, kind, ctx);
+        // `int size = Count();` in a class: the field calls it.
+        if let Some(field) = ctx.symbols.get(first).filter(|_| ctx.language == Language::CSharp) {
+            ctx.active_fn_stack.push(field.qualified_name.clone());
+            pushed_fn = true;
+        }
     } else if (ctx.language == Language::Php
         && matches!(kind, "property_declaration" | "const_declaration"))
         || (ctx.language == Language::Ruby && matches!(kind, "call" | "assignment" | "alias"))
@@ -4764,7 +4770,8 @@ fn extract_symbol<'a, 't>(
                     Some((
                         make_sym(name, SymbolKind::Property, start_line, end_line, exported, Vec::new(), node, ctx),
                         false,
-                        false,
+                        // The code in it, or after its `=`, is the property's.
+                        ctx.language == Language::CSharp,
                     ))
                 }
                 "event_declaration" | "enum_constant" | "enum_member_declaration" => {
@@ -4786,7 +4793,7 @@ fn extract_symbol<'a, 't>(
                 "indexer_declaration" => Some((
                     make_sym("this[]", SymbolKind::Property, start_line, end_line, exported, Vec::new(), node, ctx),
                     false,
-                    false,
+                    true,
                 )),
                 "operator_declaration" => {
                     let op = node

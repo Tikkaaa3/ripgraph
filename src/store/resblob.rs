@@ -13,12 +13,16 @@ use super::*;
 use crate::model::{FastMap, SymbolKind};
 use anyhow::{bail, Result};
 
-const FORMAT_VERSION: u8 = 4;
+const FORMAT_VERSION: u8 = 5;
 
 /// In a symbol's `bools` byte: its whole Java header follows, because the stored signature is cut.
 const HAS_JAVA_HEADER: u8 = 1 << 2;
 /// In a symbol's `bools` byte: see `ResolverSymbol::file_private`.
 const FILE_PRIVATE: u8 = 1 << 3;
+/// In a symbol's `bools` byte: see `ResolverSymbol::is_partial`.
+const IS_PARTIAL: u8 = 1 << 4;
+/// In a symbol's `bools` byte: `ResolverSymbol::type_params` follows.
+const HAS_TYPE_PARAMS: u8 = 1 << 5;
 
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
@@ -195,7 +199,7 @@ pub(crate) fn encode_with_fingerprints(
         pf.language,
         Language::Java | Language::CSharp | Language::Cpp | Language::C | Language::Kotlin
     );
-    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>, usize, usize)> =
+    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>, usize, usize, u8)> =
         Vec::with_capacity(pf.symbols.len());
     // Swift parameter lists by declaration line; a list goes to the first callable there.
     let mut swift_params: FastMap<usize, &str> = FastMap::default();
@@ -244,6 +248,7 @@ pub(crate) fn encode_with_fingerprints(
         };
         let java_header = pf.language == Language::Java && s.long_header.is_some();
         let header_sid = if java_header { intern_str(header, &mut strings, &mut str_idx) } else { 0 };
+        let type_params = interface::csharp_type_params(pf.language, header, &s.name);
         let bools = (s.exported as u8)
             | ((s.is_test as u8) << 1)
             | if java_header { HAS_JAVA_HEADER } else { 0 }
@@ -253,7 +258,9 @@ pub(crate) fn encode_with_fingerprints(
                 FILE_PRIVATE
             } else {
                 0
-            };
+            }
+            | if interface::is_partial_class(pf.language, s.kind, &s.signature) { IS_PARTIAL } else { 0 }
+            | if type_params > 0 { HAS_TYPE_PARAMS } else { 0 };
         enc_syms.push((
             name_sid,
             qname_sid,
@@ -264,6 +271,7 @@ pub(crate) fn encode_with_fingerprints(
             arity,
             params_sid,
             header_sid,
+            type_params,
         ));
         for sup in &s.supertypes {
             let sup_sid = intern_str(sup.as_str(), &mut strings, &mut str_idx);
@@ -333,7 +341,7 @@ pub(crate) fn encode_with_fingerprints(
         iface.extend_from_slice(s.as_bytes());
     }
     write_varint(enc_syms.len(), &mut iface);
-    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1, arity, params_sid, header_sid) in enc_syms {
+    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1, arity, params_sid, header_sid, type_params) in enc_syms {
         write_varint(name_sid, &mut iface);
         write_varint(qname_sid, &mut iface);
         iface.push(kind_code);
@@ -349,6 +357,9 @@ pub(crate) fn encode_with_fingerprints(
         }
         if bools & HAS_JAVA_HEADER != 0 {
             write_varint(header_sid, &mut iface);
+        }
+        if bools & HAS_TYPE_PARAMS != 0 {
+            iface.push(type_params);
         }
     }
     write_varint(enc_binds.len(), &mut iface);
@@ -451,8 +462,8 @@ pub(crate) enum ImportRows {
     All,
     /// Skipped without allocating (e.g. non-target file under persisted barrels).
     None,
-    /// Only the `__php_ns__:` row: the PHP class map needs every file's namespace.
-    PhpNamespace,
+    /// Only the namespace that a PHP or C# file declares: which file has a class depends on it.
+    Namespace,
 }
 
 /// The interface section of an unpacked blob, the local section, the interface's string table and
@@ -549,6 +560,7 @@ pub(crate) fn decode(
             let header = str_at(&strings, read_varint(iface, &mut ipos)?)?;
             java_headers.push((first_sym_id + idx as i64, header.to_string()));
         }
+        let type_params = if bools & HAS_TYPE_PARAMS != 0 { read_u8(iface, &mut ipos)? } else { 0 };
 
         let start_line = read_varint(local, &mut lpos)?;
         let end_line = read_varint(local, &mut lpos)?;
@@ -563,6 +575,8 @@ pub(crate) fn decode(
         }
         symbols.push(ResolverSymbol {
             file_private: bools & FILE_PRIVATE != 0,
+            is_partial: bools & IS_PARTIAL != 0,
+            type_params,
             id: sym_id,
             file_id,
             names: super::SymNames::new(name, qname),
@@ -629,7 +643,7 @@ pub(crate) fn decode(
             let imp_name = opt_str_ref(&strings, read_varint(iface, &mut ipos)?)?;
             let alias = opt_str_ref(&strings, read_varint(iface, &mut ipos)?)?;
             let line = read_varint(local, &mut lpos)?;
-            if import_rows == ImportRows::All || raw_mod.starts_with("__php_ns__:") {
+            if import_rows == ImportRows::All || raw_mod.starts_with("__php_ns__:") || raw_mod.starts_with("__cs_namespace__:") {
                 imports.push(file_id, raw_mod, imp_name, alias, line);
             }
         }

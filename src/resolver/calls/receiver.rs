@@ -180,6 +180,11 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
             }
             let candidate_qname_colon = format!("{}::{}", owner, callee_name);
             let candidate_qname_dot = format!("{}.{}", owner, callee_name);
+            // C#: from every part of a partial class.
+            if let Some(cls) = self_cls.filter(|_| src_file.language == Language::CSharp) {
+                let own = repo.methods_by_class_id.get(&(cls.id, callee_name.as_str())).into_iter().flatten();
+                found.resolved.extend(own.copied().filter(|m| cx.takes(m)).map(|m| (m, 0.96, "self_method")));
+            }
             // Every same-file overload: Swift picks by argument labels below.
             if found.resolved.is_empty() && matches!(
                 src_file.language,

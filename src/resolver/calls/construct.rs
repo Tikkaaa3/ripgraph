@@ -395,7 +395,9 @@ pub(super) fn link_new(
                             .unwrap_or(false)
                 })
                 .collect();
-            let eff = if !prod.is_empty() { prod } else { compat };
+            let mut eff = if !prod.is_empty() { prod } else { compat };
+            let partial = repo.methods_by_class_id.partial();
+            eff.retain(|s| partial.main_part(s.id) == s.id);
             if eff.len() == 1 {
                 class_hits.push((eff[0], 0.82, "new_global"));
             }

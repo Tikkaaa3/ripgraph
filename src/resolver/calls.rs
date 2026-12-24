@@ -36,7 +36,7 @@ pub(super) struct Repo<'a> {
     pub(super) escaping_by_file_name: &'a SymsByFileName<'a>,
     pub(super) nested_by_file: &'a SymsByFile<'a>,
     pub(super) syms_by_type_method: &'a SymsByTypeMethod<'a>,
-    pub(super) methods_by_class_id: &'a HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
+    pub(super) methods_by_class_id: &'a ClassMembers<'a>,
     /// C++: the class of a method that is defined outside it. `None` for a function that is written
     /// with its namespace: `std::string util::ThreadName() {..}`.
     pub(super) cpp_class_of: &'a HashMap<i64, Option<i64>>,

@@ -100,6 +100,71 @@ pub(super) fn is_partial_class(lang: Language, kind: SymbolKind, sig: &str) -> b
         && sig.split_whitespace().any(|w| w == "partial")
 }
 
+/// How many type parameters a C# type or method declares: 1 for `Policy<TResult>` and `NoOp<T>()`.
+pub(super) fn csharp_type_params(lang: Language, sig: &str, name: &str) -> u8 {
+    if lang != Language::CSharp || name.is_empty() {
+        return 0;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    for (at, _) in sig.match_indices(name) {
+        let after = &sig[at + name.len()..];
+        if sig[..at].ends_with(is_word) || after.starts_with(is_word) {
+            continue;
+        }
+        let Some(list) = after.strip_prefix('<') else {
+            // `Task<Outcome> Outcome<T>(..)`: the name stands before the brackets.
+            if after.trim_start().starts_with(['(', ':', '{']) || after.trim().is_empty() {
+                return 0;
+            }
+            continue;
+        };
+        let (mut depth, mut count) = (0, 1u8);
+        let end = list.find(|c| {
+            match c {
+                '<' | '[' | '(' => depth += 1,
+                '>' if depth == 0 => return true,
+                '>' | ']' | ')' => depth -= 1,
+                ',' if depth == 0 => count = count.saturating_add(1),
+                _ => {}
+            }
+            false
+        });
+        let Some(end) = end else { return count };
+        // `Outcome<T> Get()`: a type, not what is declared.
+        if !list[end + 1..].trim_start().starts_with(is_word) || list[end + 1..].trim_start().starts_with("where ") {
+            return count;
+        }
+    }
+    0
+}
+
+/// `(int A, int B) Pair(int x)`: C# has the types of what a method returns in brackets too, and the
+/// name after them. What is left starts at the name.
+fn after_csharp_tuple(sig: &str) -> &str {
+    let mut rest = sig;
+    let (mut depth, mut angle) = (0, 0);
+    for (i, c) in sig.char_indices() {
+        match c {
+            '<' if depth == 0 => angle += 1,
+            '>' if depth == 0 && angle > 0 => angle -= 1,
+            '(' if angle == 0 => depth += 1,
+            ')' if depth > 0 => {
+                depth -= 1;
+                let after = sig[i + 1..].trim_start_matches(['?', '[', ']', ',', ' ']);
+                if depth == 0 {
+                    let is_name = after.starts_with(|c: char| c.is_alphabetic() || c == '_') && !after.starts_with("where ");
+                    if !is_name {
+                        break;
+                    }
+                    rest = after;
+                }
+            }
+            _ => {}
+        }
+    }
+    rest
+}
+
 /// The declared return type of a C# method (`private PluginsController CreateController()` ->
 /// `PluginsController`): the word before its name. Generic and built-in value types
 /// (`Task<T>`, `void`, `int`) type no receiver a repo method could be called on.
@@ -333,6 +398,7 @@ pub(crate) fn parse_param_arity(lang: Language, kind: SymbolKind, sig: &str) -> 
     // `context(user: User) fun (() -> Unit).later(at: Int)` has the parameters after its name.
     let sig = match lang {
         Language::Kotlin => kotlin_function(sig).map_or(sig, |(_, from_name)| from_name),
+        Language::CSharp => after_csharp_tuple(sig),
         _ => sig,
     };
     count_params(sig)

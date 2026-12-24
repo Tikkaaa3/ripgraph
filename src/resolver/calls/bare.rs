@@ -595,6 +595,9 @@ pub(super) fn without_receiver<'a>(
     if found.resolved.is_empty() && matches!(src_file.language, Language::Kotlin | Language::Swift) {
         found.resolved = cx.nearest_members();
     }
+    if found.resolved.is_empty() && src_file.language == Language::CSharp {
+        cx.csharp_members(found);
+    }
 
     // 1b: Same-file symbol (plus Go same-package sibling `.go` files in the same directory)
     if found.resolved.is_empty() {
@@ -647,6 +650,10 @@ pub(super) fn without_receiver<'a>(
                 {
                     continue;
                 }
+                // C#: only a function outside of all types. The members in scope were looked up above.
+                if src_file.language == Language::CSharp && dst.qualified_name() != dst.name() {
+                    continue;
+                }
                 found.resolved.push((*dst, 0.92, "same_file"));
             }
             if let Some(sh) = self_hit {
@@ -656,7 +663,7 @@ pub(super) fn without_receiver<'a>(
             }
         }
         if found.resolved.is_empty()
-            && matches!(src_file.language, Language::Java | Language::CSharp | Language::Cpp)
+            && matches!(src_file.language, Language::Java | Language::Cpp)
         {
             if let Some((owner, _)) = owner_caller
                 .rsplit_once_cc()
@@ -1435,6 +1442,28 @@ impl<'a> Call<'_, 'a> {
         let rule = |s: &ResolverSymbol| if Some(s.id) == self.src_sym_id { "recursive" } else { "php_function" };
         found.resolved.extend(hits.into_iter().map(|s| (s, 0.95, rule(s))));
         None
+    }
+
+    /// C#: a member of the caller's class, its own or inherited, else of a class around that one.
+    fn csharp_members(&self, found: &mut Found<'a>) {
+        let &Call { file, ref callee_name, src_sym_id, owner_caller, .. } = self;
+        let &File { repo, file_id, .. } = file;
+        let mut scope = owner_caller;
+        // A property is no caller of its own: there it is the class.
+        while found.resolved.is_empty() && !scope.is_empty() {
+            let class = repo.sym_by_file_qname.get(&(*file_id, scope)).filter(|s| repo.is_class_like(s));
+            scope = scope.rsplit_once_cc().map_or("", |(around, _)| around);
+            let Some(class) = class else { continue };
+            let own = repo.methods_by_class_id.get(&(class.id, callee_name.as_str())).into_iter().flatten();
+            found.resolved.extend(own.copied().filter(|m| self.takes(m)).map(|m| {
+                (m, 0.96, if Some(m.id) == src_sym_id { "recursive" } else { "self_method" })
+            }));
+            if found.resolved.is_empty() {
+                let inherited = repo.resolve_method_in_base_ids(class.id, callee_name, |m| self.takes(m));
+                found.resolved.extend(inherited.into_iter().map(|m| (m, 0.94, "inherited_self_method")));
+            }
+            found.dispatch_class_id = Some(class.id).filter(|_| !found.resolved.is_empty());
+        }
     }
 
     /// Kotlin and Swift: what a bare name is before anything else in the file can be meant. A

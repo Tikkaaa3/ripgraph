@@ -17,11 +17,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod calls;
+mod class_members;
 mod config;
 mod facts;
 mod modules;
 mod types;
 use calls::*;
+use class_members::*;
 use config::*;
 use facts::*;
 pub(crate) use facts::is_cpp_pointer_class;
@@ -581,8 +583,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         || scoped_set.as_ref().map_or(true, |s| s.contains(&f.id));
                     let rows = if need_imps {
                         ImportRows::All
-                    } else if f.language == Language::Php {
-                        ImportRows::PhpNamespace
+                    } else if matches!(f.language, Language::Php | Language::CSharp) {
+                        ImportRows::Namespace
                     } else {
                         ImportRows::None
                     };
@@ -705,12 +707,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .map(|f| f.id)
                     .collect();
                 let mut rows = reader.raw_imports_for_file_ids(&ids)?;
-                // The PHP class map needs the namespace of every PHP file, not only the scoped ones.
-                if files.iter().any(|f| f.language == Language::Php) {
+                // Which PHP or C# file has a class depends on the namespace of every file, not only the scoped ones.
+                if files.iter().any(|f| matches!(f.language, Language::Php | Language::CSharp)) {
                     let loaded: HashSet<i64> = ids.iter().copied().collect();
                     rows.extend(
                         reader
-                            .raw_php_namespaces()?
+                            .raw_namespaces()?
                             .into_iter()
                             .filter(|r| !loaded.contains(&r.0)),
                     );
@@ -1198,6 +1200,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if let Some(package) = module.strip_prefix("__kt_package__:") {
             declared.entry(fid).or_insert_with(|| package.into());
+            continue;
+        }
+        if let Some(namespace) = module.strip_prefix("__cs_namespace__:") {
+            declared.entry(fid).or_insert_with(|| namespace.into());
             continue;
         }
         let Some(ns) = module.strip_prefix("__php_ns__:") else {
@@ -2733,7 +2739,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let library_base = |fid: i64, base: &str| {
         file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))
     };
-    let mut methods_by_class_id: HashMap<(i64, &str), Vec<&ResolverSymbol>> = HashMap::new();
+    let mut methods_by_class_id = ClassMembers::new(PartialClasses::new(&symbols, &file_by_id, &declared));
     // C++: members defined outside their class (`uint256 CBlockHeader::GetHash() const` in
     // `block.cpp`), with the name of the class.
     let mut outside: Vec<(&ResolverSymbol, &str)> = Vec::new();
@@ -2748,10 +2754,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .or_else(|| s.qualified_name().rsplit_once('.'))
         {
             if let Some(cls) = sym_by_file_qname.get(&(s.file_id, owner_qname)).filter(|cls| is_class_like(cls)) {
-                methods_by_class_id
-                    .entry((cls.id, s.name()))
-                    .or_default()
-                    .push(s);
+                methods_by_class_id.add(cls.id, s);
             } else if s.kind == SymbolKind::Method && includes.contains_key(&s.file_id) {
                 outside.push((s, owner_qname));
             }
@@ -2787,7 +2790,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
             if let [class] = classes.as_slice() {
-                methods_by_class_id.entry((class.id, s.name())).or_default().push(s);
+                methods_by_class_id.add(class.id, s);
                 cpp_class_of.insert(s.id, Some(class.id));
             } else if none {
                 cpp_class_of.insert(s.id, None);
@@ -3155,6 +3158,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .collect();
                     prefer_caller_tree(&mut compat_targets, &sf.path, &paths);
                 }
+                // C#: each part of a partial class is the same class.
+                let partial = methods_by_class_id.partial();
+                compat_targets.retain(|s| partial.main_part(s.id) == s.id);
                 if let Some(sf) = src_file_opt.filter(|f| f.language == Language::Kotlin) {
                     let same_platform = |s: &&ResolverSymbol| {
                         file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&sf.path, s, &f.path))
@@ -3325,6 +3331,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             library_below.insert(class);
         }
     }
+    let partial = methods_by_class_id.partial();
+    partial.share(&mut resolved_bases_by_sym_id);
+    partial.share(&mut resolved_subs_by_sym_id);
+    partial.complete(&mut library_below);
     let mut below: Vec<i64> = library_below.iter().copied().collect();
     while let Some(class) = below.pop() {
         for sub in resolved_subs_by_sym_id.get(&class).into_iter().flatten() {
