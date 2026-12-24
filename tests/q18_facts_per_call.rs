@@ -306,3 +306,40 @@ fn a_php_function_with_a_namespace_is_the_one_of_that_namespace() {
         assert_eq!(link(&files, "helpers.php", "route"), ["helpers.php:route"]);
     }
 }
+
+#[test]
+fn a_ruby_name_without_brackets_outside_a_method_is_a_call() {
+    let lib = "class Runner\n  def params\n  end\nend\n";
+    let helper = "def workspace_dir\nend\n";
+    let other = "describe 'other' do\n  def output\n  end\nend\n";
+    let spec = |body: &str| {
+        format!("class Look\n  def params\n  end\nend\ndescribe Runner do\n  let(:given) {{ 1 }}\n  def run\n  end\n  def given\n  end\n  it 'runs' do |arg|\n    {body}\n  end\nend\n")
+    };
+    for (body, callee, target) in [
+        ("run", "run", Some("a_spec.rb:run")),
+        ("expect(run).to eq(1)", "run", Some("a_spec.rb:run")),
+        ("run.first", "run", Some("a_spec.rb:run")),
+        ("Dir.chdir(workspace_dir)", "workspace_dir", Some("helper.rb:workspace_dir")),
+        // A local, a parameter, a `let` and a word of Ruby are none.
+        ("run = 1; run", "run", None),
+        ("[1].each { |run| run }", "run", None),
+        ("given", "given", None),
+        ("private", "private", None),
+    ] {
+        let text = spec(body);
+        let files = [("lib/runner.rb", lib), ("helper.rb", helper), ("other_spec.rb", other), ("a_spec.rb", text.as_str())];
+        let calls = links(&files, "a_spec.rb", callee);
+        match target {
+            Some(target) => assert_eq!(calls[0].0, [target], "{body}"),
+            None => assert!(calls.is_empty(), "{body}: {calls:?}"),
+        }
+    }
+    // The local ends with its block.
+    let text = spec("[1].each { |run| 1 }; run");
+    assert_eq!(link(&[("a_spec.rb", text.as_str())], "a_spec.rb", "run"), ["a_spec.rb:run"]);
+    // A member of a class that is not around the call, and a method in a block of another test.
+    let text = spec("params; output");
+    let files = [("other_spec.rb", other), ("a_spec.rb", text.as_str())];
+    assert_ne!(links(&files, "a_spec.rb", "params")[0].1, CallResult::Outside);
+    assert_eq!(link(&files, "a_spec.rb", "output"), [""; 0]);
+}

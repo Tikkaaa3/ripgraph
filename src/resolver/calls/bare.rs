@@ -629,6 +629,15 @@ pub(super) fn without_receiver<'a>(
                 {
                     continue;
                 }
+                // Ruby: outside every method `params` is no member of some class of the file. That
+                // of the class around it was looked up above.
+                if src_file.language == Language::Ruby
+                    && owner_caller == "<module>"
+                    && dst.kind == SymbolKind::Method
+                    && dst.qualified_name().rsplit_once_cc().is_some()
+                {
+                    continue;
+                }
                 // C++: only what is no member of a class, which was looked up above.
                 if src_file.language == Language::Cpp && !cx.cpp_names_bare(dst) {
                     continue;

@@ -220,6 +220,15 @@ impl<'a> Repo<'a> {
             || (s.file_private && s.file_id != src.id)
             || (src.language.is_js() && s.file_id != src.id
                 && s.is_test_nested())
+            || (src.language == Language::Ruby && s.file_id != src.id && self.in_ruby_test_block(s))
+    }
+
+    /// Ruby: `describe 'x' do def output .. end end`. No other file sees such a method, and other
+    /// files do not load a `_spec.rb` or `_test.rb` for one that stands outside a block.
+    fn in_ruby_test_block(&self, s: &ResolverSymbol) -> bool {
+        s.qualified_name().rsplit_once_cc().is_none()
+            && matches!(s.kind, SymbolKind::Method | SymbolKind::Function)
+            && self.file_by_id.get(&s.file_id).is_some_and(|f| f.path.ends_with("_spec.rb") || f.path.ends_with("_test.rb"))
     }
 
     /// Whether a C or C++ file defines a function `name` that other files can call.

@@ -943,6 +943,9 @@ fn parse_file_from_bytes_inner(
         scope_is_namespace: Vec::new(),
         active_fn_stack: Vec::new(),
         macro_depth: 0,
+        ruby_locals: FastMap::default(),
+        ruby_loose: Vec::new(),
+        ruby_lets: FastSet::default(),
         seen_type_refs: FastSet::default(),
         local_reexports: FastSet::default(),
         ts_value_idents: FastSet::default(),
@@ -1149,6 +1152,10 @@ fn parse_file_from_bytes_inner(
             }
         }
     }
+
+    let lets = std::mem::take(&mut ctx.ruby_lets);
+    let loose = std::mem::take(&mut ctx.ruby_loose);
+    ctx.calls.extend(loose.into_iter().filter(|call| !lets.contains(call.callee_name.as_str())));
 
     // Swift: a call in a type body outside any function sits in a property (an initializer, a
     // computed getter, a wrapper attribute): that property is its caller, not the type, so
@@ -1890,6 +1897,12 @@ struct ExtractCtx<'a, 't> {
     scope_is_namespace: Vec<bool>,
     active_fn_stack: Vec<String>,
     macro_depth: usize,
+    /// Ruby: the locals outside every method, with the end of the block that they hold in.
+    ruby_locals: FastMap<&'a str, usize>,
+    /// Ruby: the names without brackets outside every method. They are calls, unless a `let(:name)`
+    /// of the file defines them.
+    ruby_loose: Vec<ParsedCall>,
+    ruby_lets: FastSet<&'a str>,
     seen_type_refs: FastSet<(String, String, usize)>,
     local_reexports: FastSet<&'a str>,
     ts_value_idents: FastSet<&'a str>,
@@ -2139,6 +2152,15 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             let hint = crate::java_overload::hint_of_type(ty, extra_dims);
             self.java_locals.push((var, hint, scope.end_byte()));
         }
+    }
+
+    /// Ruby: a local outside every method holds until the block around it ends.
+    fn note_ruby_local(&mut self, name: Node<'t>) {
+        let is_block = |kind: &str| matches!(kind, "do_block" | "block" | "lambda" | "class" | "module" | "program");
+        let block = self.ancestors.iter().rev().find(|(n, ..)| is_block(self.kind_of(*n)));
+        let end = block.map_or(usize::MAX, |(n, ..)| n.end_byte());
+        let known = self.ruby_locals.entry(self.text(name).trim()).or_default();
+        *known = end.max(*known);
     }
 
     fn java_local_hint(&self, var: &str, at: usize) -> Option<&str> {
@@ -6938,6 +6960,41 @@ fn php_function_name(raw: &str, ctx: &ExtractCtx) -> (String, String) {
         Some(i) => (format!("{}/{rest}", i.raw_module), name),
         None => (under(space), name),
     }
+}
+
+/// The locals of a block's parameters or of the left side of an assignment outside every method.
+fn note_ruby_locals<'t>(node: Node<'t>, ctx: &mut ExtractCtx<'_, 't>) {
+    match ctx.kind_of(node) {
+        "identifier" => ctx.note_ruby_local(node),
+        // `item.name = 1`, `list[i] = 1`: no local.
+        "call" | "element_reference" => {}
+        _ => {
+            let mut cur = node.walk();
+            for child in node.named_children(&mut cur).collect::<Vec<_>>() {
+                note_ruby_locals(child, ctx);
+            }
+        }
+    }
+}
+
+fn push_ruby_loose(name: &str, line: usize, ctx: &mut ExtractCtx) {
+    ctx.ruby_loose.push(ParsedCall {
+        caller_qualified_name: ctx.current_caller(),
+        receiver: None,
+        callee_name: name.to_string(),
+        line,
+        arg_count: None,
+        labels: None,
+    });
+}
+
+/// A name outside every method that is a word of Ruby or of rspec, not a method of the repo.
+fn is_ruby_word_outside(name: &str) -> bool {
+    matches!(
+        name,
+        "private" | "public" | "protected" | "module_function" | "private_class_method" | "block_given?" | "binding"
+            | "raise" | "loop" | "__method__" | "described_class" | "it" | "puts" | "p" | "_1" | "_2" | "subject"
+    )
 }
 
 fn is_rspec_dsl(s: &str) -> bool {
@@ -11853,6 +11910,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 let rhs = node.child_by_field_id(ctx.ids.f_right);
                 let rhs_ty = rhs.and_then(|r| extract_ruby_new_type(r, ctx));
                 let lk = ctx.kind_of(lhs);
+                if ctx.active_fn_stack.is_empty() {
+                    note_ruby_locals(lhs, ctx);
+                }
                 if lk == "identifier" {
                     let var = ctx.text(lhs).trim();
                     if is_ident(var) {
@@ -11877,12 +11937,18 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         (Language::Ruby, "method_parameters" | "block_parameters" | "lambda_parameters") => {
             if ctx.active_fn_stack.is_empty() {
+                note_ruby_locals(node, ctx);
                 return;
             }
             bind_ruby_params(node, ctx);
         }
         (Language::Ruby, "rescue") => {
             if ctx.active_fn_stack.is_empty() {
+                let mut cur = node.walk();
+                let var = node.named_children(&mut cur).find(|n| ctx.kind_of(*n) == "exception_variable");
+                if let Some(var) = var {
+                    note_ruby_locals(var, ctx);
+                }
                 return;
             }
             let mut exc_ty: Option<String> = None;
@@ -12509,6 +12575,12 @@ fn extract_call<'a, 't>(
                             | "module_function"
                     )
                 {
+                    if obj.is_none() && matches!(callee, "let" | "let!" | "let_it_be" | "subject" | "subject!") {
+                        let first = node.child_by_field_id(ctx.ids.f_arguments).and_then(|a| a.named_child(0));
+                        if let Some(name) = first {
+                            ctx.ruby_lets.insert(ctx.text(name).trim().trim_start_matches(':'));
+                        }
+                    }
                     if ctx.file_is_test && obj.is_none() && is_rspec_dsl(callee) {
                         return;
                     }
@@ -12585,10 +12657,14 @@ fn extract_call<'a, 't>(
             return;
         }
         (Language::Ruby, "identifier") => {
-            if ctx.active_fn_stack.is_empty() {
+            let ident = ctx.text(node).trim();
+            let outside = ctx.active_fn_stack.is_empty();
+            if outside
+                && (ctx.ruby_locals.get(ident).is_some_and(|&end| node.start_byte() < end)
+                    || is_ruby_word_outside(ident))
+            {
                 return;
             }
-            let ident = ctx.text(node).trim();
             if ident.is_empty()
                 || is_ruby_keyword(ident)
                 || (ctx.file_is_test && is_rspec_dsl(ident))
@@ -12666,7 +12742,9 @@ fn extract_call<'a, 't>(
                         .child_by_field_id(ctx.ids.f_receiver)
                         .is_some_and(|r| r.id() == node.id())
                 {
-                    if ctx.lookup_local_type(ident).is_none() {
+                    if outside {
+                        push_ruby_loose(ident, fallback_line, ctx);
+                    } else if ctx.lookup_local_type(ident).is_none() {
                         ctx.calls.push(ParsedCall {
                             caller_qualified_name: ctx.current_caller(),
                             receiver: Some("@rbself".to_string()),
@@ -12693,7 +12771,9 @@ fn extract_call<'a, 't>(
                     return;
                 }
             }
-            if ctx.lookup_local_type(ident).is_none() {
+            if outside {
+                push_ruby_loose(ident, fallback_line, ctx);
+            } else if ctx.lookup_local_type(ident).is_none() {
                 ctx.calls.push(ParsedCall {
                     caller_qualified_name: ctx.current_caller(),
                     receiver: None,
@@ -15415,6 +15495,9 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         scope_is_namespace: ctx.scope_is_namespace.clone(),
         active_fn_stack: Vec::new(),
         macro_depth: ctx.macro_depth + 1,
+        ruby_locals: FastMap::default(),
+        ruby_loose: Vec::new(),
+        ruby_lets: FastSet::default(),
         seen_type_refs: FastSet::default(),
         local_reexports: FastSet::default(),
         ts_value_idents: FastSet::default(),
