@@ -3910,12 +3910,18 @@ impl CodeGraph {
         out
     }
 
+    /// The file at this path, else the shortest path that ends with it.
+    fn file_at(&self, path: &str) -> Option<&FileRecord> {
+        let lower = path.to_ascii_lowercase();
+        let ends = self.files.values().filter(|f| {
+            f.path.len() >= lower.len()
+                && f.path.as_bytes()[f.path.len() - lower.len()..].eq_ignore_ascii_case(lower.as_bytes())
+        });
+        ends.min_by_key(|f| (f.path.len(), &f.path))
+    }
+
     fn find_enclosing_symbol(&self, rel_path: &str, line: usize) -> Option<&Symbol> {
-        let lower = rel_path.to_ascii_lowercase();
-        let file = self
-            .files
-            .values()
-            .find(|f| f.path.to_ascii_lowercase() == lower || f.path.to_ascii_lowercase().ends_with(&lower))?;
+        let file = self.file_at(rel_path)?;
         let sids = self.symbols_by_file.get(&file.id)?;
         // Return the narrowest (most specific) symbol enclosing `line`
         sids.iter()
@@ -3925,11 +3931,7 @@ impl CodeGraph {
     }
 
     fn find_overlapping_symbols_label(&self, rel_path: &str, start: usize, end: usize) -> Option<String> {
-        let lower = rel_path.to_ascii_lowercase();
-        let file = self
-            .files
-            .values()
-            .find(|f| f.path.to_ascii_lowercase() == lower || f.path.to_ascii_lowercase().ends_with(&lower))?;
+        let file = self.file_at(rel_path)?;
         let sids = self.symbols_by_file.get(&file.id)?;
         let mut syms: Vec<&Symbol> = sids
             .iter()

@@ -3155,6 +3155,19 @@ fn v010_batch1_hygiene_global_storage_hooks_install_watch_and_doctor() {
 }
 
 #[test]
+fn a_slice_by_line_names_the_function_of_that_very_file() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(&tmp, "tests/util.rs", "pub fn at_the_root() {\n    work();\n}\n");
+    for i in 0..10 {
+        write_test_file(&tmp, &format!("crates/c{i}/tests/util.rs"), &format!("pub fn in_crate_{i}() {{\n    work();\n}}\n"));
+    }
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+    let slice = |spec: &str| ripgraph::run_slice(tmp.path(), &[spec.to_string()], 4000, OutputFormat::Xml, false).unwrap();
+    assert!(slice("tests/util.rs:2").contains("at_the_root"), "{}", slice("tests/util.rs:2"));
+    assert!(slice("c7/tests/util.rs:2").contains("in_crate_7"));
+}
+
+#[test]
 fn v010_batch2_diff_path_arch_and_multi_target_slice() {
     let tmp = TempDir::new().unwrap();
     write_test_file(
