@@ -386,6 +386,20 @@ pub fn parse_file_with_bytes_detailed_with_cpp(
     )
 }
 
+/// A Qt translation (`bitcoin_de.ts`): XML with the extension of TypeScript. Parsing one gives
+/// nothing but syntax errors, and bitcoin has 13 MB of them.
+fn is_qt_translation(source: &str) -> bool {
+    let mut rest = source.trim_start_matches('\u{feff}').trim_start();
+    for (open, close) in [("<?xml", "?>"), ("<!DOCTYPE TS", ">")] {
+        if rest.starts_with(open) {
+            let Some(end) = rest.find(close) else { return false };
+            rest = rest[end + close.len()..].trim_start();
+        }
+    }
+    let root = rest.strip_prefix("<TS").filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace())).and_then(|r| r.split('>').next());
+    root.is_some_and(|attributes| attributes.contains("version=\"")) && rest.trim_end().ends_with("</TS>")
+}
+
 /// tree-sitter-typescript cannot read `typeof import('x')` as a type argument: it parses
 /// `importOriginal<typeof import('x')>()` as comparisons and the empty `()` then breaks the parse of
 /// the rest of the file (every later declaration is lost). Blank those type-argument lists before
@@ -592,6 +606,28 @@ fn parse_file_from_bytes_inner(
 
     let _ = repo_root; // kept for future per-repo config hooks
 
+    if language == Language::TypeScript && is_qt_translation(&source) {
+        return ParseOutcome::Parsed(ParsedFile {
+            rel_path: rel_path.to_string(),
+            language,
+            hash,
+            mtime,
+            mtime_ns,
+            file_size,
+            line_count: source.lines().count().max(1),
+            is_test,
+            is_es_module: false,
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            calls: Vec::new(),
+            local_bindings: Vec::new(),
+            field_types: Vec::new(),
+            literals: Vec::new(),
+            file_fts_text: build_file_fts_text(&source, is_test),
+            has_parse_error: false,
+            swift_params: Vec::new(),
+        });
+    }
     match language {
         Language::Markdown => {
             let line_count = source.lines().count().max(1);

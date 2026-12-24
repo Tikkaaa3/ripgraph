@@ -76,6 +76,29 @@ fn cut_off_files_never_break() {
 }
 
 #[test]
+fn a_qt_translation_is_text_and_not_typescript() {
+    let body = "<context>\n<name>Dialog</name>\n<message>\n<source>Open Wallet</source>\n<translation>go(1)</translation>\n</message>\n</context>\n</TS>\n";
+    let parsed = |text: &str| match parse("a_de.ts", text) {
+        ParseOutcome::Parsed(pf) => pf,
+        ParseOutcome::Skipped { .. } => panic!("skipped: {text}"),
+    };
+    for head in [
+        "<TS version=\"2.1\" language=\"de\">\n",
+        "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE TS>\n<TS version=\"2.1\" sourcelanguage=\"en\">\n",
+        "<!DOCTYPE TS []>\r\n<TS\r\nversion=\"1.1\">\r\n",
+    ] {
+        let pf = parsed(&format!("{head}{body}"));
+        assert!(!pf.has_parse_error && pf.calls.is_empty() && pf.symbols.is_empty(), "{head}");
+        assert!(pf.file_fts_text.contains("Open Wallet"), "{head}");
+    }
+    // TypeScript that only holds such a text, and an old type assertion.
+    let pf = parsed(&format!("export function load() {{ return parse(`<TS version=\"2.1\">{body}`); }}\n"));
+    assert_eq!((pf.symbols.len(), pf.calls.len()), (1, 1));
+    let pf = parsed("<TS>load();\nfunction load() {}\n// </TS>");
+    assert_eq!((pf.symbols.len(), pf.calls.len()), (1, 1));
+}
+
+#[test]
 fn kotlin_annotation_at_the_end_of_the_file_ends() {
     for text in [
         "class A\n@Foo",
