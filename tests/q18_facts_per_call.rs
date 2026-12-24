@@ -635,3 +635,14 @@ fn a_swift_alias_as_a_base_is_the_protocol_behind_it() {
     ];
     assert_eq!(link(&files, "Sources/Net/N.swift", "done"), ["Sources/App/A.swift:Mine::done", "Sources/Net/N.swift:ClientDelegate::done"]);
 }
+
+#[test]
+fn a_header_with_much_white_space_keeps_its_return_type() {
+    let app = "class Maker {\n  func run() { self.make(a: 1).check() }\n}\nstruct Other {\n  func check() {}\n}\n";
+    for spaces in [10, 205, 210, 215, 220, 225, 230, 300] {
+        let pad = " ".repeat(spaces);
+        let net = format!("struct Response {{\n  func check() {{}}\n}}\nextension Maker {{\n  func make(a: Int,\n{pad}b: Int = 0) throws -> Response {{ Response() }}\n}}\n");
+        let files = [("Sources/App/A.swift", app), ("Sources/App/N.swift", net.as_str())];
+        assert_eq!(link(&files, "Sources/App/A.swift", "check"), ["Sources/App/N.swift:Response::check"], "{spaces}");
+    }
+}

@@ -2350,7 +2350,12 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 break;
             }
         }
-        collapse_and_truncate(&cleaned[..cut], usize::MAX, 180)
+        let mut signature = collapse_and_truncate(&cleaned[..cut], usize::MAX, 180);
+        // Much white space: cut before the length limit of the text.
+        if cut > 260 && !signature.ends_with('…') && !cleaned[cut..].trim_start().starts_with('{') && !cleaned[cut..].trim().is_empty() {
+            signature.push('…');
+        }
+        signature
     }
 
     /// The whole header of `node` when `signature` lost the end of its parameters or its return
