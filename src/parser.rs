@@ -11625,6 +11625,15 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
+        // `namespace fs = std::filesystem;`
+        (Language::Cpp, "namespace_alias_definition") => {
+            let text = ctx.text(node).trim_start_lit("namespace").trim_end_matches([';', ' ']);
+            let Some((name, stands_for)) = text.split_once('=') else { return };
+            let (name, stands_for) = (name.trim(), stands_for.trim().trim_start_lit("::"));
+            if is_ident(name) && name != stands_for {
+                ctx.field_types.push((name.to_string(), "=".to_string(), stands_for.to_string()));
+            }
+        }
         // `CChain& ActiveChain() const { .. }`: what a call of it gives, as for the prototype of a
         // member. A function outside every class is the entry `name()` of its file.
         (Language::Cpp, "function_definition") => {

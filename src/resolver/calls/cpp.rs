@@ -76,7 +76,7 @@ impl<'a> Call<'_, 'a> {
     /// What a `using` or `typedef` name stands for.
     fn cpp_alias_end<'t>(&'t self, mut ty: &'t str) -> &'t str {
         for _ in 0..4 {
-            ty = self.file.repo.field_type_by_owner.get(&(ty, "=")).copied().unwrap_or(ty);
+            ty = self.file.cpp_name_for(ty).unwrap_or(ty);
         }
         ty
     }
@@ -111,7 +111,7 @@ impl<'a> Call<'_, 'a> {
         let name = self.callee_name.as_str();
         let free = self.receiver.is_none() || self.recv_is_scope;
         // `memory_buffer()`, another name for a class, or a function that only a header declares.
-        if free && self.file.repo.field_type_by_owner.contains_key(&(name, "=")) {
+        if free && self.file.cpp_name(name).is_some() {
             return Some(name.to_string());
         }
         if let Some(ty) = self.cpp_header_global(name, true).filter(|_| free) {
@@ -197,7 +197,7 @@ impl<'a> Call<'_, 'a> {
     }
 
     fn cpp_type_with(&self, mut ty: String, member: &str, mut element: bool) -> Result<String, Option<bool>> {
-        let &Repo { field_type_by_owner, field_owner_conflicts, known_class_names, subclasses_by_base, .. } = self.file.repo;
+        let &Repo { known_class_names, subclasses_by_base, .. } = self.file.repo;
         for _ in 0..5 {
             if let Some(standard) = ty.strip_prefix("std::") {
                 let held = cpp_held(&ty);
@@ -228,11 +228,8 @@ impl<'a> Call<'_, 'a> {
                 continue;
             }
             let name = outer.rsplit_cc().next().unwrap_or(outer);
-            if known_class_names.contains(name) || field_owner_conflicts.contains(&(name, "=")) {
-                break;
-            }
-            match field_type_by_owner.get(&(name, "=")) {
-                Some(&stands_for) => ty = stands_for.to_string(),
+            match self.file.cpp_name_for(name) {
+                Some(stands_for) => ty = stands_for.to_string(),
                 None => break,
             }
         }
@@ -338,6 +335,48 @@ pub(super) fn is_cpp_constructor(s: &ResolverSymbol) -> bool {
     s.kind == SymbolKind::Method && owner == Some(s.name())
 }
 
+/// What the C++ `using`, `typedef` and `namespace` names of every file stand for.
+#[derive(Default)]
+pub(in crate::resolver) struct CppNames<'a>(HashMap<&'a str, Vec<(i64, &'a str)>>);
+
+impl<'a> CppNames<'a> {
+    pub(in crate::resolver) fn add(&mut self, file: i64, name: &'a str, ty: &'a str) {
+        self.0.entry(name).or_default().push((file, ty));
+    }
+
+    /// What `name` stands for in a file: what the file itself says, else its headers, else any file.
+    /// `Some(None)` when they do not agree.
+    pub(in crate::resolver) fn seen_from(&self, file: i64, headers: Option<&HashSet<i64>>, name: &str) -> Option<Option<&'a str>> {
+        let all = self.0.get(name)?;
+        let agreed = |is_near: &dyn Fn(i64) -> bool| {
+            let mut types = all.iter().filter(|(of, _)| is_near(*of)).map(|(_, ty)| *ty);
+            let first = types.next()?;
+            let class = first.split('<').next().unwrap_or(first);
+            // `Row<int>` and `Row<char>` are both a `Row`.
+            Some(types.try_fold(first, |ty, other| {
+                (ty == other).then_some(ty).or_else(|| (other.split('<').next() == Some(class)).then_some(class))
+            }))
+        };
+        agreed(&|of| of == file)
+            .or_else(|| agreed(&|of| headers.is_some_and(|seen| seen.contains(&of))))
+            .or_else(|| agreed(&|_| true))
+    }
+}
+
+impl<'a> File<'_, 'a> {
+    /// `Some(None)` for a name that stands for several types.
+    pub(super) fn cpp_name(&self, name: &str) -> Option<Option<&'a str>> {
+        let (&name, _) = self.repo.cpp_names.0.get_key_value(name)?;
+        let look = || self.repo.cpp_names.seen_from(*self.file_id, self.file_imports, name).flatten();
+        Some(*self.cpp_names.borrow_mut().entry(name).or_insert_with(look))
+    }
+
+    /// What a name stands for that is not the one of a class.
+    fn cpp_name_for(&self, name: &str) -> Option<&'a str> {
+        self.cpp_name(name)?.filter(|_| !self.repo.known_class_names.contains(name))
+    }
+}
+
 impl<'a> Repo<'a> {
     /// The type of a variable of a file, or of what a function gives when it is `called`.
     fn cpp_global(&self, file: i64, name: &str, called: bool) -> Option<&'a str> {
@@ -371,31 +410,36 @@ impl<'a> Repo<'a> {
 /// `fmt::format()`: a function of a namespace. `None` when the receiver is a type, else what ends
 /// the search, if it found no link.
 pub(super) fn on_cpp_namespace<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a>) -> Option<Option<CallResult>> {
-    let &Repo { syms_by_name, file_by_id, known_class_names, field_type_by_owner, cpp_class_of, .. } = cx.file.repo;
     if !cx.recv_is_scope {
         return None;
     }
     let written = receiver.recv_raw.trim_start_lit("::");
     let tail = written.rsplit_cc().next().unwrap_or(written);
-    // `namespace fs = std::filesystem;`, but not a class that another one gives this name.
-    let alias = field_type_by_owner.get(&(tail, "=")).copied().filter(|_| !known_class_names.contains(tail));
-    let scope = alias.unwrap_or(written);
-    if scope == "std" || scope.starts_with("std::") {
-        return Some(Some(CallResult::Outside));
-    }
-    let last = scope.rsplit_cc().next().unwrap_or(scope);
-    if known_class_names.contains(last) || !last.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
-        return None;
-    }
+    let &Repo { syms_by_name, file_by_id, known_class_names, cpp_class_of, .. } = cx.file.repo;
     let callee = cx.callee_name.as_str();
-    let inside = |s: &ResolverSymbol| {
+    let inside = |s: &ResolverSymbol, scope: &str| {
         s.qualified_name().strip_suffix(callee).and_then(|q| q.strip_suffix("::")).is_some_and(|ns| {
             // A macro may open the outer one: `fmt::detail::write()` is `detail::write` here.
             ns.strip_suffix(scope).or_else(|| scope.strip_suffix(ns)).is_some_and(|outer| outer.is_empty() || outer.ends_with("::"))
         })
     };
     let seen = cx.cpp_visible();
-    let mut hits: Vec<&ResolverSymbol> = seen.iter().copied().filter(|s| inside(s)).collect();
+    // `namespace fs = std::filesystem;`. A namespace of that name comes first: `fs` may be another
+    // name in a file that the call does not see.
+    let is_namespace = seen.iter().any(|s| inside(s, written));
+    if !is_namespace && cx.file.cpp_name(tail) == Some(None) {
+        return None;
+    }
+    let alias = cx.file.cpp_name_for(tail).filter(|_| !is_namespace);
+    let scope = alias.unwrap_or(written);
+    if scope == "std" || scope.starts_with("std::") {
+        return Some(Some(CallResult::Outside));
+    }
+    let last = scope.split('<').next().unwrap_or(scope).rsplit_cc().next().unwrap_or(scope);
+    if known_class_names.contains(last) || !last.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+        return None;
+    }
+    let mut hits: Vec<&ResolverSymbol> = seen.iter().copied().filter(|s| inside(s, scope)).collect();
     if hits.is_empty() {
         // The namespace is opened by a macro (`FMT_BEGIN_NAMESPACE`), so the names lack it.
         hits = seen.into_iter().filter(|s| s.qualified_name() == callee).collect();
@@ -404,7 +448,7 @@ pub(super) fn on_cpp_namespace<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found
     if hits.is_empty() {
         how = (0.55, "unique_global");
         hits = syms_by_name.get(callee).into_iter().flatten().copied().filter(|s| {
-            (s.kind == SymbolKind::Function || cpp_class_of.get(&s.id) == Some(&None)) && s.exported && inside(s)
+            (s.kind == SymbolKind::Function || cpp_class_of.get(&s.id) == Some(&None)) && s.exported && inside(s, scope)
                 && file_by_id.get(&s.file_id).is_some_and(|f| f.language.is_c())
         }).collect();
     }

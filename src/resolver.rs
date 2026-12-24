@@ -1036,7 +1036,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut kotlin_lambda_recv_by_file: HashMap<(i64, &str), Vec<&str>> = HashMap::new();
     // Ruby `alias new old` names (pseudo-fields `@alias:<new>`), checked before a lookup.
     let mut ruby_alias_names: HashSet<&str> = HashSet::new();
+    let mut cpp_names = CppNames::default();
     for (fid, owner, fname, fty) in &raw_field_types {
+        if fname == "=" {
+            cpp_names.add(*fid, owner, fty);
+            continue;
+        }
         if let Some(new) = fname.strip_prefix("@alias:") {
             ruby_alias_names.insert(new);
         }
@@ -2621,18 +2626,20 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .next()
                 .unwrap_or(supertype_name);
             let src_file_opt = file_by_id.get(file_id).copied();
-            // `class CScript : public CScriptBase` after `using CScriptBase = prevector<28, uint8_t>;`
-            let short_sup = field_type_by_owner
-                .get(&(short_sup, "="))
-                .filter(|_| src_file_opt.is_some_and(|f| f.language == Language::Cpp) && !known_class_names.contains(short_sup))
-                .and_then(|ty| ty.split('<').next()?.rsplit_cc().next())
-                .unwrap_or(short_sup);
+            let mut short_sup = short_sup;
             let src_is_t = src_file_opt.map(|f| f.is_test).unwrap_or(false)
                 || src_sym.map(|s| s.is_test).unwrap_or(false);
             if headers.as_ref().is_none_or(|(of, _)| of != file_id) {
                 headers = visible_headers(*file_id, &includes).map(|set| (*file_id, set));
             }
             let file_imps = headers.as_ref().map(|(_, set)| set).or_else(|| imported_files.get(file_id));
+            // `class CScript : public CScriptBase` after `using CScriptBase = prevector<28, uint8_t>;`
+            for _ in 0..if src_file_opt.is_some_and(|f| f.language == Language::Cpp) { 4 } else { 0 } {
+                let stands_for = cpp_names.seen_from(*file_id, file_imps, short_sup).flatten();
+                let stands_for = stands_for.filter(|_| !known_class_names.contains(short_sup));
+                let Some(class) = stands_for.and_then(|ty| ty.split('<').next()?.rsplit_cc().next()) else { break };
+                short_sup = class;
+            }
             let file_imp_binds = import_bindings.get(file_id);
             // `extends Reader` under `import java.io.Reader`: no class of the repo.
             if library_base(*file_id, supertype_name) {
@@ -3261,6 +3268,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         syms_by_type_method: &syms_by_type_method,
         methods_by_class_id: &methods_by_class_id,
         cpp_class_of: &cpp_class_of,
+        cpp_names: &cpp_names,
         path_to_id: &path_to_id,
         path_rank: &path_rank,
         stem_to_ids: &stem_to_ids,

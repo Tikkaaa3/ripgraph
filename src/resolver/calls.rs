@@ -14,6 +14,7 @@ mod references;
 mod typed;
 use bare::*;
 use construct::*;
+pub(super) use cpp::CppNames;
 use cpp::*;
 use guesses::*;
 use members::*;
@@ -37,6 +38,7 @@ pub(super) struct Repo<'a> {
     /// C++: the class of a method that is defined outside it. `None` for a function that is written
     /// with its namespace: `std::string util::ThreadName() {..}`.
     pub(super) cpp_class_of: &'a HashMap<i64, Option<i64>>,
+    pub(super) cpp_names: &'a CppNames<'a>,
     pub(super) path_to_id: &'a HashMap<&'a str, i64>,
     pub(super) path_rank: &'a crate::graph::IdMap<u32>,
     pub(super) stem_to_ids: &'a HashMap<&'a str, Vec<i64>>,
@@ -335,6 +337,8 @@ pub(super) struct File<'c, 'a> {
     /// C++: the types of the variables found in headers so far.
     /// By whether the name is called.
     header_globals: std::cell::RefCell<HashMap<bool, HashMap<String, Option<String>>>>,
+    /// C++: what the names for other types stand for here, as far as they were looked up.
+    cpp_names: std::cell::RefCell<HashMap<&'a str, Option<&'a str>>>,
     /// Rust and C++, where the type of a receiver can be what another call of the file gives.
     calls: Option<crate::callblob::CallsByNumber<'c>>,
     /// The line and the number of each call, in that order.
@@ -956,6 +960,7 @@ pub(super) fn resolve_file<'a>(
         file_fn_scopes,
         recv_types,
         header_globals: Default::default(),
+        cpp_names: Default::default(),
         calls: (matches!(src_file.language, Language::Rust | Language::Cpp) || src_file.language.is_js()).then(|| calls.by_number()),
         calls_by_line: Default::default(),
         call_types: Default::default(),

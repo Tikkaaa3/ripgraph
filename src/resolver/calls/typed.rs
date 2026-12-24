@@ -18,7 +18,7 @@ pub(super) fn on_type<'a>(
     };
     if src_file.language == Language::Cpp {
         // Two files use the name for different types.
-        if repo.field_owner_conflicts.contains(&(type_name.as_str(), "=")) {
+        if file.cpp_name(&type_name) == Some(None) {
             return;
         }
         match cx.cpp_object_type(type_name) {

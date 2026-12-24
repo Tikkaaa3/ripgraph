@@ -386,6 +386,35 @@ fn a_cpp_pure_virtual_leads_to_what_implements_it() {
 }
 
 #[test]
+fn a_cpp_name_for_a_type_does_not_hide_a_namespace() {
+    let util = ("util.h", "namespace util { inline int Pick(int a) { return a; } }\n");
+    let other = ("other.h", "using util = std::vector<int>;\nnamespace short_name = util::detail;\n");
+    let main = ("main.cpp", "#include \"util.h\"\nint run() { return util::Pick(1); }\n");
+    assert_eq!(link(&[util, other, main], "main.cpp", "Pick"), (vec!["util.h:util::Pick".into()], CallResult::Linked));
+    // Without a namespace of that name, the other name is what counts.
+    let files = ("files.h", "namespace files = std::filesystem;\ninline bool exists(int a) { return a; }\n");
+    let main = ("main.cpp", "#include \"files.h\"\nbool run() { return files::exists(1); }\n");
+    assert_eq!(link(&[files, main], "main.cpp", "exists"), (vec![], CallResult::Outside));
+}
+
+#[test]
+fn a_cpp_base_is_found_by_every_name_for_it() {
+    let base = "struct Base { void Go() {} };\nstruct Other { void Go() {} };\n";
+    let run = "class Sub : public Second { void Run() { Go(); } };\n";
+    let go = |first: &str, near: &str, far: &str| {
+        let text = format!("#include \"near.h\"\n#include \"other.h\"\n{base}{first}using Second = First;\n{run}");
+        let files = [("main.cpp", text.as_str()), ("near.h", near), ("other.h", "using First = Other;\n"), ("far.h", far)];
+        link(&files, "main.cpp", "Go").0
+    };
+    let (is_base, is_other) = ("using First = Base;\n", "using First = Other;\n");
+    // The file itself says it, then its headers, and a file that it does not see says nothing.
+    assert_eq!(go(is_base, "", ""), ["main.cpp:Base::Go"]);
+    assert_eq!(go("", is_other, is_base), ["main.cpp:Other::Go"]);
+    // Two headers that give the name to different classes.
+    assert!(go("", is_base, "").is_empty());
+}
+
+#[test]
 fn a_function_written_with_its_namespace_is_no_method() {
     let files = [
         ("tool.h", "namespace tool { int Run(int a); }\n"),
