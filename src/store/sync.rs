@@ -423,6 +423,40 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// The files that include one of these C or C++ files, directly or through others: each sees the
+    /// headers behind it.
+    fn file_ids_including(&self, files: Vec<i64>) -> Result<HashSet<i64>> {
+        let mut out = HashSet::new();
+        let mut next = files;
+        while !next.is_empty() {
+            next = self.file_ids_importing(&next)?.into_iter().filter(|id| out.insert(*id)).collect();
+        }
+        Ok(out)
+    }
+
+    /// The files with an `#include` of a file of one of these names.
+    fn file_ids_naming_headers(&self, names: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT file_id, raw_module FROM imports")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if row.get_ref(1)?.as_str()?.rsplit(['/', '\\']).next().is_some_and(|name| names.contains(name)) {
+                out.push(row.get(0)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the file imports what the stored one of that id does.
+    fn same_imports(&self, id: i64, file: &crate::model::ParsedFile) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached("SELECT raw_module FROM imports WHERE file_id=?1")?;
+        let mut old = stmt.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut new: Vec<&str> = file.imports.iter().map(|import| import.raw_module.as_str()).collect();
+        old.sort_unstable();
+        new.sort_unstable();
+        Ok(old == new)
+    }
+
     // Traverse the old inheritance graph before symbol replacement cascades
     // delete its edges. UNION deduplicates cycles and diamonds.
     pub(crate) fn inherited_callers(&self, changed: &[i64]) -> Result<Vec<i64>> {
@@ -464,7 +498,13 @@ pub(crate) struct ChangeSet {
     stems: Vec<String>,
     packages: HashSet<String>,
     go_dirs: HashSet<String>,
+    /// The names of new C and C++ files.
+    headers: HashSet<String>,
     added: bool,
+}
+
+fn is_c_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| crate::model::Language::from_extension(ext).is_c())
 }
 
 /// Files that stand for their folder: an import names the folder, and what it finds there is
@@ -495,15 +535,19 @@ impl ChangeSet {
         let mut packages = HashSet::new();
         let mut go_dirs = HashSet::new();
         let mut go_packages = HashSet::new();
+        let mut headers = HashSet::new();
+        // C and C++ files that go, or that include other files than before.
+        let mut chains = Vec::new();
         let mut added = false;
         let mut find = store
             .conn
             .prepare_cached("SELECT id FROM files WHERE path=?1")?;
-        for (rel, removing) in files
+        for (rel, file) in files
             .iter()
-            .map(|f| (&f.parsed.rel_path, false))
-            .chain(removed.iter().map(|p| (p, true)))
+            .map(|f| (&f.parsed.rel_path, Some(&f.parsed)))
+            .chain(removed.iter().map(|p| (p, None)))
         {
+            let removing = file.is_none();
             let id = find
                 .query_row([rel], |row| row.get::<_, i64>(0))
                 .optional()?;
@@ -511,6 +555,15 @@ impl ChangeSet {
             // Coming or going, it changes imports that have no link to the file itself.
             if is_package_file(name) && (removing || id.is_none()) {
                 packages.insert(dir.to_owned());
+            }
+            if is_c_path(rel) {
+                match (id, file) {
+                    (Some(id), Some(file)) if store.same_imports(id, file)? => {}
+                    (Some(id), _) => chains.push(id),
+                    (None, _) => {
+                        headers.insert(name.to_owned());
+                    }
+                }
             }
             if let Some(id) = id {
                 if removing {
@@ -545,6 +598,7 @@ impl ChangeSet {
             .into_iter()
             .collect();
         importers.extend(store.inherited_callers(&changed)?);
+        importers.extend(store.file_ids_including(chains)?);
         // A Go import links to every file of the package folder.
         if !go_packages.is_empty() {
             let peers = store.go_file_ids_in_dirs(&go_packages)?;
@@ -561,6 +615,7 @@ impl ChangeSet {
             stems,
             packages,
             go_dirs,
+            headers,
             added,
         }))
     }
@@ -600,6 +655,9 @@ impl ChangeSet {
         };
         if !self.stems.is_empty() {
             affected.extend(store.file_ids_with_imports_matching_stems(&self.stems)?);
+        }
+        if !self.headers.is_empty() {
+            affected.extend(store.file_ids_including(store.file_ids_naming_headers(&self.headers)?)?);
         }
         if !self.packages.is_empty() {
             affected.extend(store.file_ids_importing_packages(self.packages)?);

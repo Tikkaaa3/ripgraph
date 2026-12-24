@@ -254,3 +254,41 @@ fn ui_breaks_equal_link_weights_by_content() {
         .windows(2)
         .all(|pair| pair[0]["to"].as_str() < pair[1]["to"].as_str()));
 }
+
+#[test]
+fn sync_revisits_files_that_see_a_header_through_others() {
+    let start = [
+        ("near.h", "static inline int area(void) { return 1; }\n"),
+        ("far.h", "static inline int area(void) { return 2; }\n"),
+        ("mid.h", "#include \"near.h\"\n"),
+        ("all.h", "#include \"mid.h\"\n"),
+        ("main.c", "#include \"all.h\"\nint run(void) { return area(); }\n"),
+        // With three of that name, nothing is guessed.
+        ("third.h", "static inline int area(void) { return 3; }\n"),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for (file, text) in start {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    let to = |target: &str| vec![("main.c".to_string(), target.to_string(), "area".to_string())];
+    assert_eq!(edges(root, "calls"), to("near.h"));
+    let sync = |paths: &[&str]| {
+        sync_files(root, &paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap();
+        let fresh = TempDir::new().unwrap();
+        for entry in fs::read_dir(root).unwrap().flatten().filter(|e| e.path().is_file()) {
+            fs::copy(entry.path(), fresh.path().join(entry.file_name())).unwrap();
+        }
+        index_repo(fresh.path(), 0, true).unwrap();
+        assert_eq!(edges(root, "calls"), edges(fresh.path(), "calls"), "{paths:?}");
+        edges(root, "calls")
+    };
+    // Two headers away: one includes something else, moves, and comes back.
+    write(root, "mid.h", "#include \"far.h\"\n");
+    assert_eq!(sync(&["mid.h"]), to("far.h"));
+    fs::rename(root.join("mid.h"), root.join("moved.h")).unwrap();
+    assert_eq!(sync(&["mid.h", "moved.h"]), vec![]);
+    fs::rename(root.join("moved.h"), root.join("mid.h")).unwrap();
+    assert_eq!(sync(&["mid.h", "moved.h"]), to("far.h"));
+}
