@@ -18,6 +18,8 @@ pub struct CppRepoContext {
     pub repo_prefers_cpp: bool,
     pub noop_object_macros: FastSet<String>,
     pub noop_func_macros: FastSet<String>,
+    /// Macros that stand for `try` or, with their argument, for `catch (..)`.
+    pub try_macros: FastMap<String, &'static str>,
     pub fingerprint: String,
 }
 
@@ -523,6 +525,20 @@ fn body_is_noop_macro(
     true
 }
 
+/// The word that a macro stands for when one of its definitions is `try` or `catch (x)`. Without
+/// exceptions it is something else: `#define FMT_CATCH(x) if (false)`.
+fn try_or_catch(name: &str, variants: &[MacroDef]) -> Option<&'static str> {
+    let is = |v: &MacroDef, word: &str, is_func: bool| {
+        let body = strip_c_comments(&v.body);
+        let rest = body.trim().strip_prefix(word).map(str::trim_start);
+        v.is_func == is_func && rest.is_some_and(|rest| if is_func { rest.starts_with('(') } else { rest.is_empty() })
+    };
+    if name.len() >= 3 && variants.iter().any(|v| is(v, "try", false)) {
+        return Some("try");
+    }
+    (name.len() >= 5 && variants.iter().any(|v| is(v, "catch", true))).then_some("catch")
+}
+
 fn scan_file_for_macros_and_fns(
     source: &str,
     defs: &mut FastMap<String, Vec<MacroDef>>,
@@ -707,10 +723,14 @@ pub fn scan_cpp_paths(paths: &[&PathBuf], repo_prefers_cpp: bool) -> CppRepoCont
         }
     }
 
+    let try_macros: FastMap<String, &'static str> =
+        defs.iter().filter_map(|(name, variants)| Some((name.clone(), try_or_catch(name, variants)?))).collect();
+
     let mut sorted_names: Vec<String> = noop_obj
         .iter()
         .map(|s| format!("O:{s}"))
         .chain(noop_fn.iter().map(|s| format!("F:{s}")))
+        .chain(try_macros.iter().map(|(s, word)| format!("{word}:{s}")))
         .collect();
     sorted_names.sort();
     let mut hasher = blake3::Hasher::new();
@@ -726,6 +746,7 @@ pub fn scan_cpp_paths(paths: &[&PathBuf], repo_prefers_cpp: bool) -> CppRepoCont
         repo_prefers_cpp,
         noop_object_macros: noop_obj,
         noop_func_macros: noop_fn,
+        try_macros,
         fingerprint,
     }
 }
@@ -1212,6 +1233,13 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
                 i += 1;
             }
             let ident = &source[start..i];
+            if let Some(word) = ctx.try_macros.get(ident) {
+                let name = &mut out.get_or_insert_with(|| b.to_vec())[start..i];
+                name.fill(b' ');
+                name[..word.len()].copy_from_slice(word.as_bytes());
+                (before, last_word) = (b'a', word);
+                continue;
+            }
             let next = next_code(&b[i..]);
             let of_class = matches!(last_word, "class" | "struct" | "union") && ident.contains('_') && is_macro_name(ident);
             let whole = match next.first() {

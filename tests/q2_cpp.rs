@@ -330,3 +330,31 @@ public:
         "auto* heap = new MemoryBuffer(64); heap->flush() must resolve to out-of-line flush"
     );
 }
+
+#[test]
+fn a_macro_for_try_or_catch_does_not_end_the_class() {
+    let source = |defines: &str| {
+        format!(
+            "{defines}\nclass Buffer {{\n public:\n  ~Buffer() {{\n    LIB_TRY {{ flush(); }}\n    LIB_CATCH(...) {{}}\n  }}\n  void flush() {{}}\n  int size() {{ return 1; }}\n  int count() {{ return this->size(); }}\n}};\n"
+        )
+    };
+    let index = |text: &str| {
+        let tmp = TempDir::new().unwrap();
+        write_file(&tmp, "a.cpp", text);
+        ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+        GraphStore::open(tmp.path()).unwrap()
+    };
+    let store = index(&source(
+        "#ifdef LIB_EXCEPTIONS\n#  define LIB_TRY try\n#  define LIB_CATCH(x) catch (x)\n#else\n#  define LIB_TRY if (true)\n#  define LIB_CATCH(x) if (false)\n#endif",
+    ));
+    let symbols = store.all_symbols().unwrap();
+    let names: Vec<&str> = symbols.iter().map(|s| s.qualified_name.as_str()).collect();
+    for name in ["Buffer::flush", "Buffer::size", "Buffer::count"] {
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    let size = symbols.iter().find(|s| s.name == "size").unwrap().id;
+    assert!(store.all_edges().unwrap().iter().any(|e| e.dst_symbol_id == Some(size)), "this->size()");
+    // A macro that only starts like `catch` is a call like any other.
+    let store = index("#define LIB_CATCH(x) catcher(x)\nvoid catcher(int x) {}\nvoid go() {\n  LIB_CATCH(1);\n}\n");
+    assert!(store.raw_calls().unwrap().iter().any(|c| c.callee == "LIB_CATCH"));
+}
