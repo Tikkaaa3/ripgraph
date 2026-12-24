@@ -5,11 +5,16 @@ use super::*;
 /// More functions that the arguments leave open say nothing about the one that is called.
 const MOST_OVERLOADS: usize = 16;
 
+/// `CBlock` of `std::vector<CBlock>`.
+fn cpp_held(ty: &str) -> Option<&str> {
+    ty.split_once('<')?.1.strip_suffix('>')
+}
+
 impl<'a> Call<'_, 'a> {
     /// The type whose member is called on a value of type `ty`. Follows `using` and `typedef`
     /// names and the `->` of a pointer class. No type for a member of the library, with whether it
-    /// may be one of the repo after all.
-    pub(super) fn cpp_object_type(&self, ty: String) -> Result<String, bool> {
+    /// may be one of the repo after all, or `None` for an element of a list that does not say.
+    pub(super) fn cpp_object_type(&self, ty: String) -> Result<String, Option<bool>> {
         self.cpp_type_with(ty, self.callee_name.as_str(), self.recv_is_element)
     }
 
@@ -27,6 +32,10 @@ impl<'a> Call<'_, 'a> {
             },
         };
         for field in names {
+            if field == "second" && ty.starts_with("std::pair<") {
+                ty = cpp_held(&ty)?.to_string();
+                continue;
+            }
             let class = self.cpp_type_with(ty, field, false).ok()?;
             let class = class.split('<').next()?.rsplit_cc().next()?;
             if repo.field_owner_conflicts.contains(&(class, field)) {
@@ -46,10 +55,13 @@ impl<'a> Call<'_, 'a> {
         }
         waiting.set(waiting.get() + 1);
         let ty = if let Some(of) = from.strip_prefix("each:") {
-            self.cpp_bound_type(of, barrel_cache).and_then(|ty| self.cpp_element_type(ty))
+            self.cpp_bound_type(of, barrel_cache).and_then(|ty| self.cpp_element_type(ty, true))
+        } else if let Some(pair) = from.strip_prefix("second:") {
+            let pair = self.cpp_bound_type(pair, barrel_cache).map(|ty| self.cpp_alias_end(&ty).to_string());
+            pair.filter(|ty| ty.starts_with("std::pair<")).and_then(|ty| Some(cpp_held(&ty)?.to_string()))
         } else if let Some(value) = from.strip_prefix("of:") {
             match value.strip_suffix("[]") {
-                Some(all) => self.cpp_type_of(all, barrel_cache).and_then(|ty| self.cpp_element_type(ty)),
+                Some(all) => self.cpp_type_of(all, barrel_cache).and_then(|ty| self.cpp_element_type(ty, false)),
                 None => self.cpp_type_of(value, barrel_cache),
             }
         } else {
@@ -61,26 +73,36 @@ impl<'a> Call<'_, 'a> {
         ty
     }
 
-    /// The type of the elements of a list of the standard library. Those of a map are pairs.
-    fn cpp_element_type(&self, ty: String) -> Option<String> {
-        let mut list = ty.as_str();
+    /// What a `using` or `typedef` name stands for.
+    fn cpp_alias_end<'t>(&'t self, mut ty: &'t str) -> &'t str {
         for _ in 0..4 {
-            list = self.file.repo.field_type_by_owner.get(&(list, "=")).copied().unwrap_or(list);
+            ty = self.file.repo.field_type_by_owner.get(&(ty, "=")).copied().unwrap_or(ty);
         }
-        let (outer, held) = list.strip_prefix("std::")?.split_once('<')?;
-        (!outer.ends_with("map")).then(|| held.strip_suffix('>').map(str::to_string))?
+        ty
     }
 
-    /// `blocks.back()`, `node.at(i)`: what a list of the standard library holds.
+    /// The type of the elements of a list of the standard library. What goes through a map gets pairs,
+    /// `[]` and `at` the value.
+    fn cpp_element_type(&self, ty: String, through: bool) -> Option<String> {
+        let list = self.cpp_alias_end(&ty);
+        let held = cpp_held(list.strip_prefix("std::")?)?;
+        let is_map = through && list.split('<').next().is_some_and(|outer| outer.ends_with("map"));
+        Some(if is_map { format!("std::pair<{held}>") } else { held.to_string() })
+    }
+
+    /// `blocks.back()`, `node.at(i)`, `rows.begin()`: what a list of the standard library holds. An
+    /// iterator is what it stands on.
     pub(super) fn cpp_held_element(&self, barrel_cache: &mut BarrelCache) -> Option<String> {
-        if !matches!(self.callee_name.as_str(), "front" | "back" | "at" | "top") || self.recv_is_scope || self.recv_is_element {
+        let callee = self.callee_name.as_str();
+        let iterator = matches!(callee, "begin" | "cbegin" | "rbegin" | "end" | "find" | "lower_bound" | "upper_bound");
+        if !(iterator || matches!(callee, "front" | "back" | "at" | "top")) || self.recv_is_scope || self.recv_is_element {
             return None;
         }
         let list = match self.made_receiver {
             Some(made) => self.type_of_call(made, barrel_cache)?,
             None => self.cpp_type_of(self.receiver?.as_str(), barrel_cache)?,
         };
-        self.cpp_element_type(list)
+        self.cpp_element_type(list, callee != "at")
     }
 
     /// The type of a library that the call makes: `QString("a")`, when the repo has nothing of that
@@ -174,25 +196,29 @@ impl<'a> Call<'_, 'a> {
             || same_class()
     }
 
-    fn cpp_type_with(&self, mut ty: String, member: &str, mut element: bool) -> Result<String, bool> {
+    fn cpp_type_with(&self, mut ty: String, member: &str, mut element: bool) -> Result<String, Option<bool>> {
         let &Repo { field_type_by_owner, field_owner_conflicts, known_class_names, subclasses_by_base, .. } = self.file.repo;
         for _ in 0..5 {
             if let Some(standard) = ty.strip_prefix("std::") {
-                let held = ty.split_once('<').and_then(|(_, t)| t.strip_suffix('>'));
+                let held = cpp_held(&ty);
+                let name = standard.split('<').next().unwrap_or(standard);
+                // `std::conditional_t<..>` and `std::remove_reference<..>::type` can be any type.
+                if name == "type" || name.ends_with("_t") {
+                    return Err(None);
+                }
                 if let Some(held) = held.filter(|_| element) {
                     // `std::vector<TxRef>`: what is called on one is a member of what it points to.
                     (ty, element) = (held.to_string(), false);
                     continue;
                 }
-                let standard = standard.split('<').next().unwrap_or(standard);
                 // `e.what()` on a `std::exception` can run the one of a class of the repo.
-                return Err(subclasses_by_base.contains_key(standard));
+                return Err((!element).then(|| subclasses_by_base.contains_key(name)));
             }
             let outer = ty.split('<').next().unwrap_or(&ty);
             if is_cpp_pointer_class(outer) && !known_class_names.contains(outer) {
                 // `ptr.reset()`, or a member of what `ptr` holds: the text does not say which.
                 if is_cpp_pointer_member(member) {
-                    return Err(true);
+                    return Err((!element).then_some(true));
                 }
                 let held = ty.strip_prefix(outer).and_then(|t| t.strip_prefix('<')?.strip_suffix('>')).map(str::to_string);
                 match held {

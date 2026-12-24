@@ -25,10 +25,11 @@ pub(super) fn on_type<'a>(
             Ok(ty) => type_name = ty,
             // `outputs[i].Amount()` where only the type of `outputs` is known, or that of another
             // class's field: nothing is known.
-            Err(_) if cx.recv_is_element || ty_src == TySource::Guess => return,
             Err(unproven) => {
-                found.has_known_external_type = true;
-                found.external_type_unproven = unproven;
+                if let Some(unproven) = unproven.filter(|_| ty_src != TySource::Guess) {
+                    found.has_known_external_type = true;
+                    found.external_type_unproven = unproven;
+                }
                 return;
             }
         }

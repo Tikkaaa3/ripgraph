@@ -282,6 +282,36 @@ fn a_cpp_auto_variable_has_the_type_of_its_value() {
     // A list of a name that stands for a pointer: the member is one of what it points to.
     let refs = "typedef std::shared_ptr<const Shape> ShapeRef;\nstruct Row { std::vector<ShapeRef> all; };\nvoid go(Row& row) { row.all[2]->Id(); }";
     assert_eq!(shapes(refs, "Id"), id);
+    // A list of pointers, and every name of a declaration.
+    let lists = "std::vector<std::shared_ptr<const Shape>> one, two;\n";
+    assert_eq!(go(&format!("{lists}two[1]->Id();"), "Id"), id);
+    assert_eq!(go(&format!("{lists}for (const auto& s : two) {{ s->Id(); }}"), "Id"), id);
+    assert_eq!(go(&format!("{lists}const auto& s = one[0];\ns->Id();"), "Id"), id);
+    assert_eq!(shapes("struct Row { Other *left, *right; };\nvoid go(Row& row) { row.right->Id(); }", "Id"), ["shapes.h:Other::Id"]);
+    assert_eq!(shapes("typedef Other Line, *LineRef;\nvoid go(LineRef line) { line->Id(); }", "Id"), ["shapes.h:Other::Id"]);
+    // An iterator is what it stands on, and `second` the value of a map.
+    let other = ["shapes.h:Other::Id"];
+    assert_eq!(go("std::vector<Other>::iterator at = board.others.begin();\nat->Id();", "Id"), other);
+    assert_eq!(go("auto at = board.others.begin();\nat->Id();", "Id"), other);
+    let map = "std::map<Shape, Other> all;\n";
+    for (use_, right) in [
+        ("for (auto& [key, value] : all) value.Id();", &other[..]),
+        ("for (auto& entry : all) entry.second.Id();", &other[..]),
+        ("auto at = all.find(1);\nat->second.Id();", &other[..]),
+        ("auto& value = all[1];\nvalue.Id();", &other[..]),
+        ("all.at(1).Id();", &other[..]),
+        ("for (auto& [key, value] : all) key.Id();", &[]),
+    ] {
+        let text = format!("void go(Board& board) {{\n{map}{use_}\n}}");
+        assert_eq!(shapes_by_type(&text, "Id"), !right.is_empty(), "{use_}");
+        assert!(right.is_empty() || shapes(&text, "Id") == right, "{use_}");
+    }
+    // `std::conditional_t<..>` can be any type: the call may still be one of the repo.
+    let any = "template <bool B> using Any = std::conditional_t<B, Shape, Other>;\nvoid go(Any<true>& any) { any.Alone(); }";
+    assert_eq!(shapes(any, "Alone"), ["shapes.h:Other::Alone"]);
+    // An element that is of the library has no member of the repo.
+    let library = "std::vector<std::vector<Shape>> rows, more;\nmore[0].Id();";
+    assert!(go(library, "Id").is_empty(), "{:?}", go(library, "Id"));
     // A chain of calls, each with what the one before it gives.
     assert_eq!(go("board.First()->Next()->Id();", "Id"), id);
     // What a library gives has no type.

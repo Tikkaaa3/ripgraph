@@ -7933,7 +7933,8 @@ fn clean_cpp_type_name(raw: &str) -> String {
 
 /// The type of a C++ value, by `clean_cpp_type_name`. That of a pointer class keeps what it points
 /// to (`const std::shared_ptr<const CBlock>&` is `shared_ptr<CBlock>`), another one of the standard
-/// library its `std::`.
+/// library its `std::` and what `[]` gives (`std::vector<shared_ptr<CBlock>>`), or `second` of a
+/// pair. An iterator is what it stands on.
 fn cpp_value_type(raw: &str) -> String {
     let outer = clean_cpp_type_name(raw);
     if !crate::resolver::is_cpp_pointer_class(&outer) {
@@ -7942,14 +7943,19 @@ fn cpp_value_type(raw: &str) -> String {
         if !standard || outer.is_empty() {
             return outer;
         }
-        // What `[]` gives, when it is not of the library too.
-        let at = usize::from(matches!(outer.as_str(), "map" | "unordered_map"));
-        return match cpp_template_arg(raw, at).filter(|arg| !arg.contains("std::")).map(clean_cpp_type_name) {
-            Some(element) if !element.is_empty() => format!("std::{outer}<{element}>"),
-            _ => format!("std::{outer}"),
+        let list = raw.split('<').next().unwrap_or(raw).rsplit_cc().next().unwrap_or(raw);
+        let pairs = list.ends_with("map") || list == "pair";
+        let held = cpp_template_arg(raw, usize::from(pairs)).map(cpp_value_type).filter(|held| !held.is_empty());
+        let Some(held) = held else { return format!("std::{outer}") };
+        // `std::vector<Row>::iterator it`
+        let inside = matches!(outer.as_str(), "iterator" | "const_iterator" | "reverse_iterator" | "value_type" | "reference" | "const_reference");
+        return match (inside && list != outer, pairs) {
+            (true, false) => held,
+            (true, true) => format!("std::pair<{held}>"),
+            _ => format!("std::{outer}<{held}>"),
         };
     }
-    match cpp_template_arg(raw, 0).map(clean_cpp_type_name) {
+    match cpp_template_arg(raw, 0).map(cpp_value_type) {
         Some(held) if !held.is_empty() => format!("{outer}<{held}>"),
         _ => outer,
     }
@@ -9840,21 +9846,19 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 }
             }
         }
-        // C / C++ struct/class member fields: `Type member_;` / `const Type* member;`
+        // C / C++ struct/class member fields: `Type member_;` / `const Type *one, *two;`
         (Language::C | Language::Cpp, "field_declaration") => {
-            if !ctx.scope_is_namespace.last().copied().unwrap_or(false) {
-                if let (Some(ty_node), Some(decl_node)) = (
-                    node.child_by_field_id(ctx.ids.f_type),
-                    node.child_by_field_id(ctx.ids.f_declarator),
-                ) {
-                    let fty = ctx.cpp_return_type(ty_node, decl_node);
-                    if !fty.is_empty() {
-                        if let Some(fname) = extract_c_declarator_name(decl_node, ctx) {
-                            if is_ident(&fname) {
-                                ctx.field_types.push((owner, fname, fty));
-                            }
-                        }
-                    }
+            if ctx.scope_is_namespace.last().copied().unwrap_or(false) {
+                return;
+            }
+            let Some(ty) = node.child_by_field_id(ctx.ids.f_type) else { return };
+            let Some(names) = std::num::NonZeroU16::new(ctx.ids.f_declarator) else { return };
+            let mut cursor = node.walk();
+            for decl in node.children_by_field_id(names, &mut cursor) {
+                let ty = ctx.cpp_return_type(ty, decl);
+                let name = extract_c_declarator_name(decl, ctx).filter(|name| !ty.is_empty() && is_ident(name));
+                if let Some(name) = name {
+                    ctx.field_types.push((owner.clone(), name, ty));
                 }
             }
         }
@@ -11604,12 +11608,21 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         // `using CTransactionRef = std::shared_ptr<const CTransaction>;`, `typedef Foo Bar;`:
         // what the name stands for is the entry `=` of its type.
         (Language::Cpp, "alias_declaration" | "type_definition") => {
-            let name = node.child_by_field_id(if kind == "alias_declaration" { ctx.ids.f_name } else { ctx.ids.f_declarator });
-            let (Some(name), Some(ty)) = (name, node.child_by_field_id(ctx.ids.f_type)) else { return };
-            let (name, ty) = (ctx.text(name).trim(), ctx.cpp_type(ctx.text(ty), node));
+            let Some(ty) = node.child_by_field_id(ctx.ids.f_type) else { return };
+            let ty = ctx.cpp_type(ctx.text(ty), node);
             // `typedef struct { int a; } Pair;` has no other name.
-            if is_ident(name) && !ty.is_empty() && ty != name && !ty.contains('{') {
-                ctx.field_types.push((name.to_string(), "=".to_string(), ty));
+            if ty.is_empty() || ty.contains('{') {
+                return;
+            }
+            let names = if kind == "alias_declaration" { ctx.ids.f_name } else { ctx.ids.f_declarator };
+            let mut cursor = node.walk();
+            let Some(names) = std::num::NonZeroU16::new(names) else { return };
+            for name in node.children_by_field_id(names, &mut cursor) {
+                // `typedef Row Line, *LineRef;`
+                let name = ctx.text(name).trim_start_matches(['*', ' ']).trim_end();
+                if is_ident(name) && ty != name {
+                    ctx.field_types.push((name.to_string(), "=".to_string(), ty.clone()));
+                }
             }
         }
         // `CChain& ActiveChain() const { .. }`: what a call of it gives, as for the prototype of a
@@ -11628,68 +11641,76 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 None => ctx.push_local_binding("<module>".to_string(), format!("{name}()"), ty),
             }
         }
-        // C / C++ local variables & parameters: `Type v;`, `Type v(...)`, `auto v = Type(...)`,
+        // C / C++ local variables & parameters: `Type v, w;`, `Type v(...)`, `auto v = Type(...)`,
         // `auto v = new Type(...)`, `const Type& param`
         (Language::C | Language::Cpp, "declaration" | "parameter_declaration" | "for_range_loop") => {
-            let ty_node = node.child_by_field_id(ctx.ids.f_type);
-            let decl_node = node.child_by_field_id(ctx.ids.f_declarator);
-            let (Some(ty_node), Some(decl_node)) = (ty_node, decl_node) else {
-                return;
-            };
-            let raw_ty = ctx.text(ty_node).trim();
-            let mut ty = ctx.cpp_type(raw_ty, node);
-            let (var_node, init_val) = if ctx.kind_of(decl_node) == "init_declarator" {
-                (
-                    decl_node.child_by_field_id(ctx.ids.f_declarator),
-                    decl_node.child_by_field_id(ctx.ids.f_value),
-                )
-            } else {
-                (Some(decl_node), None)
-            };
-            let is_auto = ctx.language == Language::Cpp && raw_ty.split_whitespace().last() == Some("auto");
-            // `const auto& [key, value] : map`, where the `&` is around the names.
-            let mut pair = var_node.filter(|_| is_auto);
-            while let Some(names) = pair {
-                if ctx.kind_of(names) == "structured_binding_declarator" {
-                    let mut cursor = names.walk();
-                    for name in names.named_children(&mut cursor) {
-                        ctx.bind_cpp_local(ctx.text(name).trim(), "@local", node);
-                    }
-                    return;
-                }
-                pair = names.named_child(0).filter(|_| ctx.kind_of(names) == "reference_declarator");
-            }
-            let Some(var_name) = var_node.and_then(|vn| extract_c_declarator_name(vn, ctx)) else {
-                return;
-            };
-            if !is_ident(&var_name) {
-                return;
-            }
-            if is_auto && var_node.is_some_and(|n| ctx.kind_of(n) == "function_declarator") {
-                // `auto output_file(..) -> ostream;`
-                ty = ctx.cpp_return_type(ty_node, decl_node);
-            } else if is_auto {
-                let element = kind == "for_range_loop";
-                let value = if element { node.child_by_field_id(ctx.ids.f_right) } else { init_val };
-                ty = value.map_or_else(|| "@local".to_string(), |value| cpp_auto_type(value, element, ctx));
-            }
-            if ctx.language == Language::Cpp {
-                // A type that a template leaves open.
-                if ty.is_empty() && raw_ty.starts_with(|c: char| c.is_ascii_uppercase()) {
-                    ty.push_str("@local");
-                }
-                ctx.bind_cpp_local(&var_name, &ty, node);
-            } else if !ty.is_empty() {
-                ctx.bind_local(&var_name, ty);
+            let Some(ty) = node.child_by_field_id(ctx.ids.f_type) else { return };
+            let Some(names) = std::num::NonZeroU16::new(ctx.ids.f_declarator) else { return };
+            let mut cursor = node.walk();
+            for name in node.children_by_field_id(names, &mut cursor) {
+                bind_c_declarator(node, ty, name, ctx);
             }
         }
         _ => {}
     }
 }
 
+/// One of the names of a C or C++ declaration, with its type.
+fn bind_c_declarator<'a, 't>(node: Node<'t>, ty_node: Node<'t>, decl_node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
+    let raw_ty = ctx.text(ty_node).trim();
+    let mut ty = ctx.cpp_type(raw_ty, node);
+    let (var_node, init_val) = if ctx.kind_of(decl_node) == "init_declarator" {
+        (decl_node.child_by_field_id(ctx.ids.f_declarator), decl_node.child_by_field_id(ctx.ids.f_value))
+    } else {
+        (Some(decl_node), None)
+    };
+    let is_auto = ctx.language == Language::Cpp && raw_ty.split_whitespace().last() == Some("auto");
+    // `const auto& [key, value] : map`, where the `&` is around the names.
+    let mut pair = var_node.filter(|_| is_auto);
+    while let Some(names) = pair {
+        if ctx.kind_of(names) == "structured_binding_declarator" {
+            let from = cpp_auto_value(node, init_val, ctx);
+            let mut cursor = names.walk();
+            for (at, name) in names.named_children(&mut cursor).enumerate() {
+                let ty = if at == 1 && from.starts_with('@') && from != "@local" { format!("@second:{from}") } else { "@local".into() };
+                ctx.bind_cpp_local(ctx.text(name).trim(), &ty, node);
+            }
+            return;
+        }
+        pair = names.named_child(0).filter(|_| ctx.kind_of(names) == "reference_declarator");
+    }
+    let Some(var_name) = var_node.and_then(|vn| extract_c_declarator_name(vn, ctx)).filter(|name| is_ident(name)) else {
+        return;
+    };
+    if is_auto && var_node.is_some_and(|n| ctx.kind_of(n) == "function_declarator") {
+        // `auto output_file(..) -> ostream;`
+        ty = ctx.cpp_return_type(ty_node, decl_node);
+    } else if is_auto {
+        ty = cpp_auto_value(node, init_val, ctx);
+    }
+    if ctx.language == Language::Cpp {
+        // A type that a template leaves open.
+        if ty.is_empty() && raw_ty.starts_with(|c: char| c.is_ascii_uppercase()) {
+            ty.push_str("@local");
+        }
+        ctx.bind_cpp_local(&var_name, &ty, node);
+    } else if !ty.is_empty() {
+        ctx.bind_local(&var_name, ty);
+    }
+}
+
+/// The type of the `auto` variable that `node` declares, with its first value or the list it goes
+/// through.
+fn cpp_auto_value<'a, 't>(node: Node<'t>, first: Option<Node<'t>>, ctx: &ExtractCtx<'a, 't>) -> String {
+    let element = ctx.kind_of(node) == "for_range_loop";
+    let value = if element { node.child_by_field_id(ctx.ids.f_right) } else { first };
+    value.map_or_else(|| "@local".to_string(), |value| cpp_auto_type(value, element, ctx))
+}
+
 /// The type of an `auto` variable that starts as `value`, or as an element of it. Where the file
 /// does not say, what it depends on: `@made:12:GetTip` is what the call of `GetTip` on line 12
 /// gives, `@of:block.header` the type of a value, and `@each:` in front an element of either.
+/// `@second:` is the second name of `auto [key, value]`.
 /// `@local` is a variable of a type that is not known.
 fn cpp_auto_type<'a, 't>(mut value: Node<'t>, element: bool, ctx: &ExtractCtx<'a, 't>) -> String {
     // `auto tip{GetTip()};`, `auto tip = (GetTip());`
