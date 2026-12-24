@@ -58,6 +58,8 @@ pub(super) struct Repo<'a> {
     pub(super) returns_receiver: &'a HashSet<(&'a str, &'a str)>,
     // Imports
     pub(super) imported_files: &'a HashMap<i64, HashSet<i64>>,
+    /// C/C++: the headers a file includes itself.
+    pub(super) includes: &'a HashMap<i64, Vec<i64>>,
     pub(super) star_imported_files: &'a HashMap<i64, Vec<i64>>,
     pub(super) import_bindings: &'a HashMap<i64, ImportBinds>,
     pub(super) module_bindings: &'a HashMap<i64, StrMap>,
@@ -71,9 +73,9 @@ pub(super) struct Repo<'a> {
     pub(super) go_pkg_import_bindings: &'a HashMap<i64, HashMap<String, Vec<i64>>>,
     pub(super) go_external_pkg_bindings: &'a HashMap<i64, NameSet>,
     pub(super) go_pkg_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
+    pub(super) go_test_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
     // Rust
     pub(super) rust_ws: &'a RustWorkspaceGraph,
-    pub(super) go_test_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
     pub(super) rust_crates: &'a HashMap<String, String>,
     pub(super) rust_external_bindings: &'a HashMap<i64, NameSet>,
     // Python
@@ -746,7 +748,7 @@ pub(super) fn resolve_file<'a>(
     let &Repo {
         file_by_id, sym_by_file_qname, nested_by_file, ignored_names, class_bases,
         field_type_by_owner, field_owner_conflicts, field_types_by_name, fn_return_type_by_owner,
-        fn_return_owner_conflicts, fn_return_types_by_name, imported_files, import_bindings,
+        fn_return_owner_conflicts, fn_return_types_by_name, imported_files, includes, import_bindings,
         module_bindings, mixed_languages,
         ..
     } = repo;
@@ -767,7 +769,8 @@ pub(super) fn resolve_file<'a>(
     let mut edges: Vec<ResolvedEdge> = Vec::new();
     let mut results = CallResults::new();
     let mut edges_before = 0;
-    let file_imports = imported_files.get(file_id);
+    let headers = visible_headers(*file_id, includes);
+    let file_imports = headers.as_ref().or_else(|| imported_files.get(file_id));
     let recv_types = RecvTypes {
         field_type_by_owner: &field_type_by_owner,
         field_owner_conflicts: &field_owner_conflicts,

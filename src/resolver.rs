@@ -159,6 +159,33 @@ fn settle_call(results: &mut CallResults, links: &[ResolvedEdge]) {
     results.set(if guess { CallResult::Guessed } else { CallResult::Linked });
 }
 
+/// Most headers that a C/C++ file sees through the ones it includes itself. More than 256 changed no
+/// link in the repos measured.
+const MAX_FURTHER_HEADERS: usize = 256;
+
+/// The headers a C/C++ file sees: the ones it includes and, nearest first, what those include
+/// (`fmt/format.h` brings `fmt/core.h`). `includes` is in path order, so the limit leaves out the
+/// same headers in every run.
+fn visible_headers(fid: i64, includes: &HashMap<i64, Vec<i64>>) -> Option<HashSet<i64>> {
+    let direct = includes.get(&fid)?;
+    let mut seen: HashSet<i64> = direct.iter().copied().collect();
+    let max = seen.len() + MAX_FURTHER_HEADERS;
+    let mut queue: Vec<i64> = direct.clone();
+    let mut at = 0;
+    'walk: while let Some(header) = queue.get(at) {
+        at += 1;
+        for &next in includes.get(header).into_iter().flatten() {
+            if next != fid && seen.insert(next) {
+                queue.push(next);
+                if seen.len() == max {
+                    break 'walk;
+                }
+            }
+        }
+    }
+    Some(seen)
+}
+
 fn dedup_resolved_edges(edges: Vec<ResolvedEdge>) -> Vec<ResolvedEdge> {
     if edges.len() <= 1 {
         return edges;
@@ -833,6 +860,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     let mut path_to_id: HashMap<&str, i64> = HashMap::with_capacity(files.len());
                     let mut stem_to_ids: HashMap<&str, Vec<i64>> = HashMap::new();
                     let mut go_pkg_files_by_dir: HashMap<&str, Vec<i64>> = HashMap::new();
+                    let mut go_test_files_by_dir: HashMap<&str, Vec<i64>> = HashMap::new();
                     let mut all_path_segments: HashSet<&str> =
                         HashSet::with_capacity(files.len() * 2);
                     for f in &files {
@@ -862,12 +890,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             by_dir.entry(dir).or_default().push(f.id);
                         }
                     }
-                    let mut go_test_files_by_dir: HashMap<&str, Vec<i64>> = HashMap::new();
                     (
                         file_by_id,
                         path_to_id,
                         stem_to_ids,
                         go_pkg_files_by_dir,
+                        go_test_files_by_dir,
                         all_path_segments,
                     )
                 },
@@ -895,7 +923,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             && s.name()
                                 .chars()
                                 .next()
-                        go_test_files_by_dir,
                                 .is_some_and(|c| c.is_ascii_uppercase()))
                         {
                             known_class_names.insert(s.name());
@@ -1445,6 +1472,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .rsplit_once('/')
                     .map(|(d, _)| d)
                     .unwrap_or("");
+                if let Some(tests) = go_test_files_by_dir.get(dir).filter(|_| f.is_test) {
+                    let others = tests.iter().copied().filter(|&id| id != f.id);
+                    imported_files.entry(f.id).or_default().extend(others);
+                }
                 if let Some(siblings) = go_pkg_files_by_dir.get(dir) {
                     for &sib_id in siblings {
                         if sib_id != f.id {
@@ -1472,10 +1503,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
 
     // Group `raw_imports` by `file_id` and run Layer 1 resolution in parallel across files!
-                if let Some(tests) = go_test_files_by_dir.get(dir).filter(|_| f.is_test) {
-                    let others = tests.iter().copied().filter(|&id| id != f.id);
-                    imported_files.entry(f.id).or_default().extend(others);
-                }
     let mut imports_by_file: HashMap<i64, Vec<usize>> = HashMap::new();
     for (idx, (fid, _, _, _, _)) in raw_imports.iter().enumerate() {
         let needed = match &scoped_set {
@@ -2380,58 +2407,23 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
     }
-    // Q2.5: Bounded transitive `#include` closure for C/C++ files (max depth 6, max 64 headers)
-    // so `#include "fmt/format.h"` transitively brings in `"fmt/core.h"` symbols into import scope.
-    {
-        let cpp_fids: Vec<i64> = files
-            .iter()
-            .filter(|f| f.language.is_c())
-            .map(|f| f.id)
-            .collect();
-        if !cpp_fids.is_empty() {
-            let mut closures: Vec<(i64, Vec<i64>)> = Vec::new();
-            for &fid in &cpp_fids {
-                let Some(direct) = imported_files.get(&fid) else {
-                    continue;
-                };
-                if direct.is_empty() {
-                    continue;
-                }
-                let mut seen: HashSet<i64> = HashSet::new();
-                seen.insert(fid);
-                let mut queue: std::collections::VecDeque<(i64, usize)> =
-                    std::collections::VecDeque::new();
-                for &d in direct {
-                    if seen.insert(d) {
-                        queue.push_back((d, 1));
-                    }
-                }
-                let mut added: Vec<i64> = Vec::new();
-                while let Some((cur, depth)) = queue.pop_front() {
-                    if depth >= 6 || added.len() >= 64 {
-                        continue;
-                    }
-                    if let Some(nexts) = imported_files.get(&cur) {
-                        for &n in nexts {
-                            if seen.insert(n) {
-                                added.push(n);
-                                if added.len() >= 64 {
-                                    break;
-                                }
-                                queue.push_back((n, depth + 1));
-                            }
-                        }
-                    }
-                }
-                if !added.is_empty() {
-                    closures.push((fid, added));
-                }
-            }
-            for (fid, added) in closures {
-                imported_files.entry(fid).or_default().extend(added);
-            }
-        }
-    }
+    let path_rank: crate::graph::IdMap<u32> = {
+        let mut by_path: Vec<(&str, i64)> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
+        by_path.sort_unstable();
+        by_path.iter().zip(0..).map(|(&(_, id), rank)| (id, rank)).collect()
+    };
+    // C/C++: the headers each file includes, in path order. What it sees through them is worked out
+    // where it is needed (`visible_headers`): kept for every file it would be most of the memory in
+    // a large C repo.
+    let includes: HashMap<i64, Vec<i64>> = files
+        .iter()
+        .filter(|f| f.language.is_c())
+        .filter_map(|f| {
+            let mut ids: Vec<i64> = imported_files.get(&f.id)?.iter().copied().collect();
+            ids.sort_unstable_by_key(|id| path_rank.get(id).copied());
+            Some((f.id, ids))
+        })
+        .collect();
     // Free Layer 1 raw import buffers before Layer 2!
     drop(imports_work);
     drop(mod_resolve_cache);
@@ -2532,6 +2524,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
     {
         let mut inh_edges: Vec<ResolvedEdge> = Vec::new();
+        let mut headers: Option<(i64, HashSet<i64>)> = None;
         let mut barrel_cache: BarrelCache = BarrelCache::new();
         // Java: the declared supertype names of each class, for member types inherited by
         // nested classes (`java_nested_supertype`).
@@ -2560,7 +2553,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let src_file_opt = file_by_id.get(file_id).copied();
             let src_is_t = src_file_opt.map(|f| f.is_test).unwrap_or(false)
                 || src_sym.map(|s| s.is_test).unwrap_or(false);
-            let file_imps = imported_files.get(file_id);
+            if headers.as_ref().is_none_or(|(of, _)| of != file_id) {
+                headers = visible_headers(*file_id, &includes).map(|set| (*file_id, set));
+            }
+            let file_imps = headers.as_ref().map(|(_, set)| set).or_else(|| imported_files.get(file_id));
             let file_imp_binds = import_bindings.get(file_id);
             // `extends Reader` under `import java.io.Reader`: no class of the repo.
             if library_base(*file_id, supertype_name) {
@@ -3178,11 +3174,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let l2_resolve_ns = std::sync::atomic::AtomicU64::new(0);
     let mut l2_write_ns = 0u128;
 
-    let path_rank: crate::graph::IdMap<u32> = {
-        let mut by_path: Vec<(&str, i64)> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
-        by_path.sort_unstable();
-        by_path.iter().zip(0..).map(|(&(_, id), rank)| (id, rank)).collect()
-    };
     let repo = Repo {
         file_by_id: &file_by_id,
         sym_by_id: &sym_by_id,
@@ -3215,11 +3206,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         free_fn_return_types_by_name: &free_fn_return_types_by_name,
         returns_receiver: &returns_receiver,
         imported_files: &imported_files,
+        includes: &includes,
         star_imported_files: &star_imported_files,
         import_bindings: &import_bindings,
         module_bindings: &module_bindings,
         member_bindings: &member_bindings,
-        go_test_files_by_dir: &go_test_files_by_dir,
         unsure_bindings: &unsure_bindings,
         barrel_star: &barrel_star,
         barrel_named: &barrel_named,
@@ -3228,6 +3219,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         go_pkg_import_bindings: &go_pkg_import_bindings,
         go_external_pkg_bindings: &go_external_pkg_bindings,
         go_pkg_files_by_dir: &go_pkg_files_by_dir,
+        go_test_files_by_dir: &go_test_files_by_dir,
         rust_ws: &rust_ws,
         rust_external_bindings: &rust_external_bindings,
         py_roots: &py_roots,

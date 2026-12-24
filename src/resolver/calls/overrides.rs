@@ -173,7 +173,7 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let &File { repo, src_file, .. } = file;
     let &Repo {
         file_by_id, sym_by_id, syms_by_name, syms_by_type_method, resolved_bases_by_sym_id,
-        imported_files, module_bindings, kotlin_package, swift_targets, swift_sigs,
+        includes, module_bindings, kotlin_package, swift_targets, swift_sigs,
         ..
     } = repo;
     // Java: a call reaches one copy of a class, the one in the caller's tree.
@@ -290,7 +290,7 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 let mut external = defs.iter().copied().filter(|s| {
                     s.kind == SymbolKind::Function && s.exported
                         && file_by_id.get(&s.file_id).is_some_and(|f| f.path.ends_with(".c"))
-                        && imported_files.get(&s.file_id).is_some_and(|ids| ids.contains(&header.file_id))
+                        && visible_headers(s.file_id, includes).is_some_and(|ids| ids.contains(&header.file_id))
                         && arg_count.is_none_or(|k| s.matches_arity(k))
                 });
                 if let (Some(def), None) = (external.next(), external.next()) {

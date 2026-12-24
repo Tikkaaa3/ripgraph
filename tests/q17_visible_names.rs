@@ -58,6 +58,31 @@ fn a_macro_on_its_own_line_is_not_a_function() {
 }
 
 #[test]
+fn every_run_sees_the_same_headers() {
+    // More headers than the limit, each with the function: which ones are cut must not change.
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut all = String::new();
+    for i in 0..400 {
+        files.push((format!("h/part{i}.h"), format!("inline int part{i}() {{ return {i}; }}\n")));
+        all.push_str(&format!("#include \"part{i}.h\"\n"));
+    }
+    files.push(("h/all.h".into(), all));
+    let calls: String = (0..400).map(|i| format!("    part{i}();\n")).collect();
+    files.push(("main.cpp".into(), format!("#include \"h/all.h\"\nint main() {{\n{calls}}}\n")));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    let links = || {
+        let tmp = TempDir::new().unwrap();
+        let store = index(tmp.path(), &files);
+        let mut rows: Vec<String> = store.all_edges().unwrap().iter().map(|e| format!("{:?} {}", e.line, e.detail)).collect();
+        rows.sort();
+        rows
+    };
+    let first = links();
+    assert!(first.iter().any(|row| row.contains("imported_file")), "{first:?}");
+    assert_eq!(first, links());
+}
+
+#[test]
 fn a_go_test_file_sees_the_other_test_files_of_its_folder() {
     let helper = "package a\n\nfunc newMock(t *testing.T) *Mock { return &Mock{} }\n";
     let test = "package a\n\nfunc TestIt(t *testing.T) { newMock(t) }\n";
