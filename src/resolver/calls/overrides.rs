@@ -8,7 +8,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let &File { repo, src_file, .. } = file;
     let &Repo {
         file_by_id, syms_by_type_method, methods_by_class_id, subclasses_by_base,
-        resolved_subs_by_sym_id, java_overload_params,
+        resolved_subs_by_sym_id, java_overload_params, cpp_class_of, sym_by_file_qname,
         ..
     } = repo;
     // Polymorphic dispatch: when a call resolves to a base-class method (e.g.
@@ -57,7 +57,14 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // Prefer exact `dispatch_class_id` traversal over `resolved_subs_by_sym_id` so
             // same-named test classes (`Model`) never inherit subclasses from unrelated files.
             let mut found_for_base: Vec<&ResolverSymbol> = Vec::new();
-            if let Some(root_cls_id) = found.dispatch_class_id {
+            // C++: the name of a class in a namespace is not the one a subclass gives.
+            let owner_id = || {
+                let inside = || sym_by_file_qname.get(&(dst.file_id, base_owner)).map(|class| class.id);
+                cpp_class_of.get(&dst.id).copied().flatten().or_else(inside)
+            };
+            let by_owner = src_file.language.is_c() && found.dispatch_type.is_none();
+            let root = found.dispatch_class_id.or_else(|| by_owner.then(owner_id).flatten());
+            if let Some(root_cls_id) = root {
                 let mut visited_ids: HashSet<i64> = HashSet::new();
                 let mut id_q: std::collections::VecDeque<(i64, usize)> =
                     std::collections::VecDeque::new();
