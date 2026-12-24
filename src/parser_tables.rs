@@ -248,7 +248,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
     let is_import = match (language, kind) {
         (
             Language::TypeScript | Language::Tsx,
-            "import_statement" | "export_statement",
+            "import_statement" | "export_statement" | "variable_declarator",
         ) => true,
         (
             Language::JavaScript,

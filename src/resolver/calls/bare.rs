@@ -839,9 +839,12 @@ pub(super) fn without_receiver<'a>(
                 // ES-module visibility gate (counted above, filtered here: removal only).
                 // When every hit is gated, stop: falling through to the global tier
                 // could add an edge to a different same-named symbol.
+                // JS: no import has this name alone, so two files that have it are two guesses.
+                let is_sure = !src_file.language.is_js() || imp_hits.iter().all(|s| s.file_id == imp_hits[0].file_id);
+                let (weight, rule) = if is_sure { (0.85, "imported_file") } else { (0.6, "overload_ambiguous") };
                 for dst in imp_hits {
                     if !repo.invisible_to_ts_caller(src_file, dst) {
-                        found.resolved.push((dst, 0.85, "imported_file"));
+                        found.resolved.push((dst, weight, rule));
                     }
                 }
                 if found.resolved.is_empty() {

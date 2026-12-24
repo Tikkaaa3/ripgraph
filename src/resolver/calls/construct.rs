@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// JS: what stands before the dot in `new a.B()`.
+enum JsOwner {
+    None,
+    /// All of a file: `import * as THREE from './three.js'`.
+    Module(i64),
+    /// A class, function or object of a file.
+    Member(i64, String),
+    Unknown,
+}
+
 /// Dedicated path for `@new` constructor calls (`new Type(...)`, C++/Java/C#/PHP/JS):
 /// resolve to constructor (`Type::Type` / `Type::__construct` / `Type::initialize` / `Type::constructor`)
 /// filtered by arity where available, AND link to the Class/Struct (or JS constructor Function).
@@ -81,6 +91,32 @@ pub(super) fn link_new(
             rb_new_ns = None;
         }
     }
+    // JS: a class of a module (`new THREE.Mesh()`), or a member of a class or function (`new Stats.Panel()`).
+    let mut js_owner = JsOwner::None;
+    if let Some(on) = rb_new_ns.take_if(|_| src_file.language.is_js()) {
+        let first = on.split('.').next().unwrap_or(on);
+        let binding = file_imp_binds.and_then(|b| b.get(first));
+        let is_outside = ts_external_bindings.get(file_id).is_some_and(|names| names.contains(first));
+        let is_builtin = matches!(first, "Intl" | "WebAssembly") && !syms_by_name.contains_key(first);
+        if (is_outside || is_builtin) && binding.is_none() && cx.lookup_local_bind(first).is_none() {
+            // A file of the repo that is not indexed (`../build/three.module.js`) can be the class of that
+            // name in another file.
+            if file.outside(&[first]) == CallResult::Outside {
+                results.set(CallResult::Outside);
+                return;
+            }
+        }
+        js_owner = match binding {
+            _ if first != on => JsOwner::Unknown,
+            Some((fid, None)) => JsOwner::Module(fid),
+            Some((fid, Some(name))) if name == "*" => JsOwner::Module(fid),
+            Some((fid, Some(name))) => JsOwner::Member(fid, name.to_string()),
+            None if syms_by_file_name.get(&(*file_id, on)).is_some_and(|l| l.iter().any(|s| s.kind != SymbolKind::Method)) => {
+                JsOwner::Member(*file_id, on.to_string())
+            }
+            None => JsOwner::Unknown,
+        };
+    }
     // A Swift nested type (`Outer.Version`) is named bare only inside `Outer` or an
     // extension of it; elsewhere a bare `Version(...)` is another type.
     let swift_nested_visible = |s: &ResolverSymbol| {
@@ -151,6 +187,20 @@ pub(super) fn link_new(
         let rule = if at_most(1, &hits) { "new_imported" } else { "overload_ambiguous" };
         class_hits.extend(hits.into_iter().map(|s| (s, 0.92, rule)));
     }
+    match &js_owner {
+        JsOwner::Module(fid) => {
+            let made = resolve_through_barrels(*fid, callee_name, syms_by_file_name, barrel_star, barrel_named, barrel_cache);
+            let made = made.and_then(|(_, id)| sym_by_id.get(&id)).filter(|s| is_ctor_target(s));
+            class_hits.extend(made.map(|s| (*s, 0.92, "new_imported")));
+        }
+        JsOwner::Member(fid, owner) => {
+            let name = format!("{owner}::{callee_name}");
+            let named = syms_by_file_name.get(&(*fid, callee_name.as_str())).into_iter().flatten();
+            class_hits.extend(named.filter(|s| s.qualified_name() == name).map(|s| (*s, 0.92, "new_imported")));
+        }
+        _ => {}
+    }
+    let is_guess = class_hits.is_empty() && !matches!(js_owner, JsOwner::None);
     // 1. Same-file class/constructor
     if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())).filter(|_| class_hits.is_empty()) {
         for s in list {
@@ -352,6 +402,11 @@ pub(super) fn link_new(
         }
     }
 
+    if is_guess {
+        for hit in &mut class_hits {
+            (hit.1, hit.2) = (0.5, "unique_global");
+        }
+    }
     // Inside `Config`, a bare `Version` is `Config.Version`: the innermost enclosing
     // type's nested type shadows outer and top-level ones.
     if src_file.language == Language::Swift && class_hits.len() > 1 {

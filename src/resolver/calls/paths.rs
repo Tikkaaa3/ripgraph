@@ -466,6 +466,12 @@ pub(super) fn on_imported_name<'a>(
                         let owner = s.qualified_name().rsplit_once_cc().map(|(owner, _)| owner);
                         owner.and_then(|owner| sym_by_file_qname.get(&(s.file_id, owner))).is_some_and(|o| o.kind == SymbolKind::Trait)
                     };
+                    // JS: `Stats.run()` is no function `run` next to the class, unless the file adds it.
+                    let is_js_class = src_file.language.is_js()
+                        && orig_name.is_some_and(|name| {
+                            syms_by_file_name.get(&(dst_fid, name)).is_some_and(|l| l.iter().any(|s| s.kind == SymbolKind::Class))
+                        });
+                    let (weight, rule) = if is_js_class { (0.5, "unique_global") } else { (0.96, "imported_ns_call") };
                     let is_rust_mod_ns = src_file.language == Language::Rust
                         && recv_tail
                             .chars()
@@ -479,7 +485,7 @@ pub(super) fn on_imported_name<'a>(
                             if is_rust_mod_ns && dst.kind == SymbolKind::Method || rust_type.is_some() && !is_in_trait(dst) {
                                 continue;
                             }
-                            found.resolved.push((*dst, 0.96, "imported_ns_call"));
+                            found.resolved.push((*dst, weight, rule));
                         }
                     } else if let Some((_real_fid, real_sid)) = resolve_through_barrels(
                         dst_fid,

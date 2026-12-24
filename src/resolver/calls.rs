@@ -708,7 +708,7 @@ impl<'c, 'a> Call<'c, 'a> {
         // a constructor call whose class sits under that namespace or class.
         let (receiver_s, rb_new_ns) = match receiver_s {
             Some(r)
-                if matches!(src_file.language, Language::Ruby | Language::CSharp | Language::Java)
+                if (matches!(src_file.language, Language::Ruby | Language::CSharp | Language::Java) || src_file.language.is_js())
                     && r.starts_with("@new:") =>
             {
                 (Some("@new"), Some(&r["@new:".len()..]))

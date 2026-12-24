@@ -974,3 +974,67 @@ fn a_constructor_of_an_actual_class_is_one_of_the_expect_class() {
     ];
     assert_eq!(link(&files, files[2].0, "Sink"), [files[0].0, files[1].0].map(|file| format!("{file}:Sink")));
 }
+
+/// JS names from `await import(..)`, in JS and TS files.
+#[test]
+fn names_from_an_awaited_import_are_imports() {
+    // The names in the braces are references: only the calls count here.
+    let calls = |files: &[(&str, &str)], user: &str, callee: &str| {
+        let mut all = links(files, user, callee);
+        all.retain(|(_, result)| *result != CallResult::Reference);
+        all
+    };
+    let lib = ("lib.js", "export function logA() {}\nexport function logB() {}\nexport function logC() {}\n");
+    let other = ("other.js", "export function logA() {}\nexport function logB() {}\nexport function logC() {}\n");
+    let text = "async function go() {\n  const { logA, logB: b } = await import('./lib.js');\n  logA();\n  b();\n  const m = await import('./lib.js');\n  m.logC();\n  (await import('./lib.js')).logB();\n}\n";
+    for user in ["use.js", "use.ts"] {
+        let files = [lib, other, (user, text)];
+        for name in ["logA", "logB", "logC"] {
+            assert_eq!(calls(&files, user, name), [(vec![format!("lib.js:{name}")], CallResult::Linked)], "{user}");
+        }
+        // The helper shows targets named like the call, this one is `logB`.
+        assert_eq!(calls(&files, user, "b"), [(vec![], CallResult::Linked)], "{user}");
+    }
+    // A package is not in the repo, whatever the repo has of that name.
+    let outside = [lib, ("use.js", "async function go() {\n  const { logA } = await import('pkg');\n  logA();\n}\n")];
+    assert_eq!(calls(&outside, "use.js", "logA"), [(vec![], CallResult::Outside)]);
+    // Two functions of one file load the name from two modules: either is possible.
+    let two = "async function a() {\n  const { logA } = await import('./lib.js');\n  logA();\n}\nasync function b() {\n  const { logA } = await import('./other.js');\n  logA();\n}\n";
+    let both = calls(&[lib, other, ("use.js", two)], "use.js", "logA");
+    assert!(both.len() == 2 && both.iter().all(|(_, result)| *result == CallResult::Guessed), "{both:?}");
+}
+
+/// `new A.B()`: `B` belongs to what `A` is here.
+#[test]
+fn a_new_expression_looks_at_the_owner_of_the_class() {
+    let stats = "function Stats() {}\nStats.Panel = function (a) {};\nexport default Stats;\n";
+    let far = ("ui/panel.js", "export function Panel() {}\n");
+    let user = ("use.js", "import Stats from './stats.js';\nfunction go() {\n  new Stats.Panel(1);\n}\n");
+    assert_eq!(links(&[("stats.js", stats), far, user], "use.js", "Panel"), [(vec!["stats.js:Stats::Panel".to_string()], CallResult::Linked)]);
+    // Without that member an unrelated `Panel` is a guess at most.
+    let bare = ("stats.js", "function Stats() {}\nexport default Stats;\n");
+    assert!(links(&[bare, far, user], "use.js", "Panel").iter().all(|(_, result)| *result != CallResult::Linked));
+    // A namespace, here through a file that passes the names on.
+    let files = [
+        ("src/mesh.js", "export class Mesh {\n  constructor() {}\n}\n"),
+        ("src/all.js", "export { Mesh } from './mesh.js';\n"),
+        ("old/mesh.js", "export class Mesh {\n  constructor() {}\n}\n"),
+        ("use.js", "import * as THREE from './src/all.js';\nfunction go() {\n  new THREE.Mesh();\n}\n"),
+    ];
+    let mesh = links(&files, "use.js", "Mesh");
+    assert!(mesh.len() == 1 && mesh[0].1 == CallResult::Linked && mesh[0].0.iter().all(|t| t.starts_with("src/mesh.js:")), "{mesh:?}");
+    // The global `Intl` and names of packages have no class in the repo.
+    let outside = [("a.js", "export class Format {}\n"), ("use.js", "import pkg from 'pkg';\nfunction go() {\n  new Intl.Format();\n  new pkg.Format();\n}\n")];
+    assert_eq!(links(&outside, "use.js", "Format"), [(vec![], CallResult::Outside), (vec![], CallResult::Outside)]);
+}
+
+/// A member of an imported class is not any member of that name in its file.
+#[test]
+fn a_member_of_an_imported_class_is_not_that_of_a_neighbour() {
+    let lib = "export class Box {}\nexport class Point {\n  onChange() {}\n}\nexport const Easing = { Bounce: { In: function (a) {} } };\n";
+    let user = "import { Box, Easing } from './lib.js';\nfunction go() {\n  new Box().onChange();\n  Easing.Bounce.In(2);\n}\n";
+    let files = [("lib.js", lib), ("use.js", user)];
+    assert!(links(&files, "use.js", "onChange").iter().all(|(_, result)| *result != CallResult::Linked));
+    let easing = links(&files, "use.js", "In");
+    assert!(easing.len() == 1 && easing[0].1 == CallResult::Linked && !easing[0].0.is_empty(), "{easing:?}");
+}

@@ -928,6 +928,7 @@ fn parse_file_from_bytes_inner(
         ts_decorated_class_depth: 0,
         in_anon_class_depth: 0,
         java_anon_types: Vec::new(),
+        loaded_imports: Vec::new(),
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
         cpp_binding_lines: FastMap::default(),
@@ -1196,6 +1197,10 @@ fn parse_file_from_bytes_inner(
                 }
             }
         }
+    }
+
+    if !ctx.loaded_imports.is_empty() {
+        add_loaded_imports(std::mem::take(&mut ctx.loaded_imports), &ctx.symbols, &mut ctx.imports);
     }
 
     ParseOutcome::Parsed(ParsedFile {
@@ -1898,6 +1903,8 @@ struct ExtractCtx<'a, 't> {
     /// (`new T() { .. }`), or "" for an enum constant body. Bare calls inside the body resolve on
     /// it first.
     java_anon_types: Vec<(String, usize, usize)>,
+    /// JS and TS: what `const { a } = await import('./m')` binds.
+    loaded_imports: Vec<ParsedImport>,
     /// Java: the variables and fields in scope at this point of the walk, as (name, argument type hint, end
     /// byte of the scope). No hint means the declaration does not show the type.
     java_locals: Vec<(&'a str, Option<String>, usize)>,
@@ -2806,7 +2813,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         (
             Language::JavaScript,
             "variable_declarator" | "assignment_expression" | "call_expression",
-        ) => {
+        )
+        | (Language::TypeScript | Language::Tsx, "variable_declarator") => {
             extract_js_cjs_import_export(node, kind, ctx);
         }
         (Language::Python, "import_statement" | "import_from_statement") => {
@@ -6465,6 +6473,86 @@ fn extract_js_require_specifier(node: Node, ctx: &ExtractCtx) -> Option<String> 
     (!raw.is_empty()).then(|| raw.to_string())
 }
 
+/// `./m` of `await import('./m')`.
+fn js_awaited_import(node: Node, ctx: &ExtractCtx) -> Option<String> {
+    let node = ts_unwrap_parens(node);
+    if ctx.kind_of(node) != "await_expression" {
+        return None;
+    }
+    let call = ts_unwrap_parens(node.named_child(0)?);
+    if ctx.kind_of(call) != "call_expression" || ctx.kind_of(call.child_by_field_id(ctx.ids.f_function)?) != "import" {
+        return None;
+    }
+    let from = call.child_by_field_id(ctx.ids.f_arguments)?.named_child(0)?;
+    let is_text = ctx.kind_of(from) == "string" || ctx.kind_of(from) == "template_string" && !ctx.text(from).contains("${");
+    let name = ctx.text(from).trim().trim_matches(|c| matches!(c, '\'' | '"' | '`')).trim();
+    (is_text && !name.is_empty()).then(|| name.to_string())
+}
+
+/// `const { a, b: c } = await import('./m')`, `const m = await import('./m')` and
+/// `const a = (await import('./m')).a`.
+fn js_loaded_names(node: Node, ctx: &ExtractCtx) -> Option<Vec<ParsedImport>> {
+    let name = node.child_by_field_id(ctx.ids.f_name)?;
+    let value = ts_unwrap_parens(node.child_by_field_id(ctx.ids.f_value)?);
+    let line = node.start_position().row + 1;
+    let import = |from: &str, name: &str, alias: &str| {
+        is_ident(alias).then(|| ParsedImport {
+            raw_module: from.to_string(),
+            imported_name: Some(name.to_string()),
+            alias: Some(alias.to_string()),
+            line,
+        })
+    };
+    let is_name = ctx.kind_of(name) == "identifier";
+    if ctx.kind_of(value) == "member_expression" {
+        let from = js_awaited_import(value.child_by_field_id(ctx.ids.f_object)?, ctx)?;
+        let member = ctx.text(value.child_by_field_id(ctx.ids.f_property)?).trim();
+        return is_name.then(|| import(&from, member, ctx.text(name).trim()).into_iter().collect());
+    }
+    let from = js_awaited_import(value, ctx)?;
+    if is_name {
+        return Some(import(&from, "*", ctx.text(name).trim()).into_iter().collect());
+    }
+    if ctx.kind_of(name) != "object_pattern" {
+        return Some(Vec::new());
+    }
+    let mut cur = name.walk();
+    let names = name.named_children(&mut cur).filter_map(|part| {
+        let of = |n: Node| match ctx.kind_of(n) {
+            "assignment_pattern" | "object_assignment_pattern" => n.child_by_field_id(ctx.ids.f_left).map(|n| ctx.text(n).trim()),
+            _ => Some(ctx.text(n).trim()),
+        };
+        let (key, alias) = match ctx.kind_of(part) {
+            "pair_pattern" => {
+                (ctx.text(part.child_by_field_id(ctx.ids.f_key)?).trim(), of(part.child_by_field_id(ctx.ids.f_value)?)?)
+            }
+            "shorthand_property_identifier_pattern" | "object_assignment_pattern" => (of(part)?, of(part)?),
+            _ => return None,
+        };
+        is_ident(key).then(|| import(&from, key, alias)).flatten()
+    });
+    Some(names.collect())
+}
+
+/// Imports hold for the whole file. When a name stands for two things in it, only the module is kept.
+fn add_loaded_imports(loaded: Vec<ParsedImport>, symbols: &[ParsedSymbol], imports: &mut Vec<ParsedImport>) {
+    fn name(i: &ParsedImport) -> Option<&str> {
+        i.alias.as_deref().or(i.imported_name.as_deref())
+    }
+    let same = |a: &ParsedImport, b: &ParsedImport| a.raw_module == b.raw_module && a.imported_name == b.imported_name;
+    let mut out = Vec::new();
+    for one in &loaded {
+        let is_other = |i: &ParsedImport| name(i) == name(one) && !same(i, one);
+        let is_clear = !loaded.iter().chain(imports.iter()).any(is_other)
+            && !symbols.iter().any(|s| Some(s.qualified_name.as_str()) == name(one));
+        let one = if is_clear { one.clone() } else { ParsedImport { imported_name: None, alias: None, ..one.clone() } };
+        if !out.iter().chain(imports.iter()).any(|i| name(i) == name(&one) && same(i, &one)) {
+            out.push(one);
+        }
+    }
+    imports.extend(out);
+}
+
 fn is_js_require_expr(node: Node, ctx: &ExtractCtx) -> bool {
     let n = ts_unwrap_parens(node);
     if extract_js_require_specifier(n, ctx).is_some() {
@@ -6487,6 +6575,13 @@ fn extract_js_cjs_import_export<'a, 't>(
     let line = node.start_position().row + 1;
     match kind {
         "variable_declarator" => {
+            if let Some(loaded) = js_loaded_names(node, ctx) {
+                ctx.loaded_imports.extend(loaded);
+                return;
+            }
+            if ctx.language != Language::JavaScript {
+                return;
+            }
             let Some(name_node) = node.child_by_field_id(ctx.ids.f_name) else {
                 return;
             };
@@ -14485,9 +14580,12 @@ fn extract_ts_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
                 {
                     // `new Foo()` is a constructor call (a `calls` edge to the class, or to an ES5
                     // constructor function in JS), the same in JS, TS and TSX.
+                    // `new Stats.Panel()`: `@new:Stats`.
+                    let on = raw.rsplit_once('.').map(|(on, _)| on.trim()).filter(|on| on.split('.').all(is_ident));
+                    let on = on.filter(|on| !matches!(on.split('.').next(), Some("this" | "exports" | "module")));
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
-                        receiver: Some("@new".to_string()),
+                        receiver: Some(on.map_or("@new".to_string(), |on| format!("@new:{on}"))),
                         callee_name: leaf.to_string(),
                         line,
                         arg_count: None,
@@ -15687,6 +15785,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ts_decorated_class_depth: 0,
         in_anon_class_depth: 0,
         java_anon_types: Vec::new(),
+        loaded_imports: Vec::new(),
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
         cpp_binding_lines: FastMap::default(),
