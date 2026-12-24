@@ -469,7 +469,10 @@ fn parse_step_limit(len: usize) -> usize {
 
 /// Tree-sitter parse of `text` that gives up at `parse_step_limit`.
 fn parse_limited(parser: &mut Parser, text: &str) -> std::result::Result<tree_sitter::Tree, SkipReason> {
-    let limit = parse_step_limit(text.len());
+    parse_within(parser, text, parse_step_limit(text.len()))
+}
+
+fn parse_within(parser: &mut Parser, text: &str, limit: usize) -> std::result::Result<tree_sitter::Tree, SkipReason> {
     let mut reports = 0usize;
     let mut on_progress = |_: &tree_sitter::ParseState| {
         reports += 1;
@@ -493,6 +496,17 @@ fn parse_limited(parser: &mut Parser, text: &str) -> std::result::Result<tree_si
             Err(if reports > limit { SkipReason::ParseLimit } else { SkipReason::ParseFailed })
         }
     }
+}
+
+#[test]
+fn a_parse_past_its_limit_stops_and_leaves_the_parser_usable() {
+    let text = "fn f(x: i32) -> i32 { g(x) }\n".repeat(200);
+    let mut parser = Parser::new();
+    parser.set_language(&ts_language(Language::Rust).unwrap()).unwrap();
+    assert_eq!(parse_within(&mut parser, &text, 3).err(), Some(SkipReason::ParseLimit));
+    let tree = parse_limited(&mut parser, &text).unwrap();
+    assert!(!tree.root_node().has_error());
+    assert_eq!(tree.root_node().named_child_count(), 200);
 }
 
 thread_local! {

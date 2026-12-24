@@ -96,8 +96,12 @@ fn c_text_after_a_multi_byte_separator_is_still_read() {
 }
 
 /// Error recovery on this text takes millions of parser steps (seconds; minutes in a longer file).
+/// Only on Windows: the Kotlin scanner asks the C library whether `\u{a0}` is a space, and Linux
+/// says no. The limit itself has a test on every system in `parser.rs`.
+#[cfg(windows)]
 const ENDLESS_KT: &str = "  private val mStream: native_box = globalPool.alloc<native_box> {\n    opaque = null\n      openChannel2(\u{a0}\n        frameWidth = if (simple) -15 else 15, // Negative for the simple.\n        strategy = C_ORDINARY_PROFILE,\n      ) == C_OK,\n      globalPool.free(mStream)\n    }\n  }\n\n  @OptIn(RiskyInteger::class)\n  actual fun getItemsSeen(): Long {\n    check(!queueConsumer.closed) { \"closed\" }\n    return mStream.count_in.toLong()\n  }\n\n  actual fun end() {\n    queueConsumer.close()\n  }\n}\n";
 
+#[cfg(windows)]
 #[test]
 fn a_file_the_parser_cannot_finish_is_skipped_with_a_reason() {
     match parse("a.kt", ENDLESS_KT) {
@@ -185,7 +189,14 @@ fn a_call_in_a_skipped_file_makes_the_answer_partial() {
 
 #[test]
 fn a_file_that_becomes_unreadable_leaves_no_stale_links() {
-    for args in [vec!["sync", "caller.kt"], vec!["index"]] {
+    let call = "fun caller(): Int = computeTotal()\n";
+    let too_large = format!("package a\n{}{call}", "// padding padding padding padding padding\n".repeat(40_000));
+    let unreadable = [
+        too_large,
+        #[cfg(windows)]
+        format!("{ENDLESS_KT}{call}"),
+    ];
+    for (args, text) in [vec!["sync", "caller.kt"], vec!["index"]].iter().flat_map(|a| unreadable.iter().map(move |t| (a, t))) {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
         let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
@@ -195,8 +206,8 @@ fn a_file_that_becomes_unreadable_leaves_no_stale_links() {
         assert_eq!(rows(root, "SELECT count(*) FROM files"), 2);
         assert_eq!(rows(root, "SELECT count(*) FROM edges WHERE kind = 0"), 1);
 
-        write("caller.kt", &format!("{ENDLESS_KT}fun caller(): Int = computeTotal()\n"));
-        run(root, &args);
+        write("caller.kt", text);
+        run(root, args);
         assert_eq!(rows(root, "SELECT count(*) FROM files"), 1, "{args:?}");
         assert_eq!(rows(root, "SELECT count(*) FROM edges WHERE kind = 0"), 0, "{args:?}");
         let (cov, note) = coverage(root, "Target.kt:computeTotal");
