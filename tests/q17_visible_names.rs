@@ -230,15 +230,18 @@ fn a_rust_call_result_has_the_type_that_its_method_returns() {
 }
 
 #[test]
-fn a_cpp_overload_that_fits_as_written_goes_first() {
+fn a_cpp_call_leaves_out_what_the_prototype_has_a_default_for() {
     let coins = "int Add(int value, int depth, int out);\nint Add(int pool, int wallet, int value, int fee = 0);\nint Open(int a, int flags = 0);\n";
     let code = "#include \"coins.h\"\nint Add(int value, int depth, int out) { return 1; }\nint Open(int a, int flags) { return 2; }\nnamespace own { int Add(int pool, int wallet, int value, int fee = 0) { return 3; } }\n";
     let call = |body: &str, callee: &str| link(&[("coins.h", coins), ("coins.cpp", &format!("{code}void go() {{ {body} }}\n"))], "coins.cpp", callee).0;
     // Both take three as they are written; only one takes four.
     assert_eq!(call("Add(1, 2, 3);", "Add"), ["coins.cpp:Add", "coins.cpp:own::Add"]);
     assert_eq!(call("Add(1, 2, 3, 4);", "Add"), ["coins.cpp:own::Add"]);
-    // The header may give the argument that is left out. Nothing takes more than there are.
+    // The header gives the argument that is left out. Nothing takes more than there are, or fewer
+    // than the header says.
     assert_eq!(call("Open(1);", "Open"), ["coins.cpp:Open"]);
+    assert_eq!(call("Open();", "Open"), Vec::<String>::new());
+    assert_eq!(call("Add(1, 2);", "Add"), Vec::<String>::new());
     assert_eq!(call("Open(1, 2, 3);", "Open"), Vec::<String>::new());
 
     // The caller's file has one that needs another argument, the header one that fits.
@@ -248,6 +251,19 @@ fn a_cpp_overload_that_fits_as_written_goes_first() {
         ("test.cpp", "#include \"load.h\"\nstatic int Load(int context, int more) { return 2; }\nvoid go() { Load(1); }\n"),
     ];
     assert_eq!(link(&files, "test.cpp", "Load").0, ["load.cpp:Load"]);
+
+    // Only the types of the arguments tell these two apart. `Else::Put` has no default.
+    let class = "class Row {\npublic:\n    void Put(int key, bool sync = false);\n    void Put(const char* text);\n    void Go();\n};\nclass Else {\n    void Put(int key, bool sync);\n    void Go();\n};\n";
+    let code = "#include \"row.h\"\nvoid Row::Put(int key, bool sync) {}\nvoid Row::Put(const char* text) {}\nvoid Else::Put(int key, bool sync) {}\n";
+    let put = |body: &str| link(&[("row.h", class), ("row.cpp", &format!("{code}{body}\n"))], "row.cpp", "Put").0;
+    assert_eq!(put("void Row::Go() { Put(1, true); }"), ["row.cpp:Row::Put"]);
+    assert_eq!(put("void Else::Go() { Put(1); }"), Vec::<String>::new());
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("row.h", class), ("row.cpp", &format!("{code}void Row::Go() {{ Put(1); }}\n"))]);
+    let lines: Vec<usize> = store.all_symbols().unwrap().iter().filter(|s| s.name == "Put").filter(|s| {
+        store.all_edges().unwrap().iter().any(|e| e.dst_symbol_id == Some(s.id))
+    }).map(|s| s.start_line).collect();
+    assert_eq!(lines, [2, 3]);
 }
 
 const SHAPES: &str = "#include <vector>\nclass Shape {\npublic:\n    virtual int Area() const = 0;\n    int Id() const;\n    Shape* Next();\n};\nclass Square : public Shape {\npublic:\n    int Area() const override;\n};\nclass Other {\npublic:\n    int Area() const { return 9; }\n    int Id() const { return 9; }\n    Other* Next() { return this; }\n    int Alone() const { return 9; }\n};\nclass Board {\npublic:\n    int Total();\n    int Count(int a);\n    Shape* First();\n    std::vector<Shape*> shapes;\n    std::vector<Other> others;\n};\nauto MakeBoard() -> Board;\n";

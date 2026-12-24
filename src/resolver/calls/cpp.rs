@@ -341,14 +341,10 @@ impl<'a> Call<'_, 'a> {
         }
     }
 
-    /// C++ overloads: those that take the arguments as they are written, else those that may do so
-    /// with a default argument from their header.
+    /// C++ overloads: those that take as many arguments.
     pub(super) fn cpp_overloads(&self, hits: &mut Vec<&'a ResolverSymbol>) {
         let Some(count) = self.arg_count else { return };
         hits.retain(|s| s.matches_arity(count));
-        if hits.iter().any(|s| s.shows_arity(count)) {
-            hits.retain(|s| s.shows_arity(count));
-        }
         // `Params()`: where a function has the name of a class, a call means the function.
         let is_class = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Class | SymbolKind::Struct);
         if !hits.iter().all(is_class) {

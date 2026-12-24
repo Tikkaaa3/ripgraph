@@ -391,9 +391,6 @@ pub const SYM_FLAG_KT_ACTUAL: u16 = 1 << 12;
 pub const SYM_FLAG_SWIFT_PARAMS: u16 = 1 << 13;
 /// Kotlin extension function (`fun Route.get(...)`).
 pub const SYM_FLAG_KT_EXT: u16 = 1 << 14;
-/// C++ only, set while resolving, on a bit that only Kotlin uses otherwise: the header may give
-/// default arguments that this definition does not show.
-pub const SYM_FLAG_HIDDEN_DEFAULTS: u16 = SYM_FLAG_KT_EXPECT;
 /// A method declared `static` (`public static <E> ImmutableSet<E> of()`).
 pub const SYM_FLAG_STATIC: u16 = 1 << 15;
 
@@ -570,17 +567,12 @@ impl ResolverSymbol {
     pub fn is_static(&self) -> bool {
         (self.flags & SYM_FLAG_STATIC) != 0
     }
-    /// It takes that many arguments as it is written, without a default that its header may give.
-    #[inline]
-    pub(crate) fn shows_arity(&self, argc: u8) -> bool {
-        (self.arity_min..=self.arity_max).contains(&argc)
-    }
     #[inline]
     pub fn matches_arity(&self, argc: u8) -> bool {
         if (self.flags & SYM_FLAG_HAS_ARITY) == 0 {
             return true;
         }
-        self.shows_arity(argc) || argc < self.arity_min && (self.flags & SYM_FLAG_HIDDEN_DEFAULTS) != 0
+        argc >= self.arity_min && argc <= self.arity_max
     }
 }
 

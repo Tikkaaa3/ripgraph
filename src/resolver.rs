@@ -784,22 +784,23 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         )
     };
     // C++: the default arguments of a function stand where it is first declared: in a header, or
-    // in its class.
+    // in its class. The definition does not repeat them.
     let mut symbols: Vec<ResolverSymbol> = symbols;
     {
         let sources: HashSet<i64> = files.iter().filter(|f| f.language == Language::Cpp).map(|f| f.id).collect();
-        let of_source = |s: &&ResolverSymbol| sources.contains(&s.file_id) && matches!(s.kind, SymbolKind::Class | SymbolKind::Struct);
-        let mut bodies: HashMap<i64, Vec<(usize, usize)>> = HashMap::default();
-        for class in symbols.iter().filter(of_source) {
-            bodies.entry(class.file_id).or_default().push((class.start_line, class.end_line));
+        let mut defaults: HashMap<&str, Vec<(u8, u8)>> = HashMap::default();
+        for (_, function, _, counts) in raw_field_types.iter().filter(|f| f.2 == crate::parser::CPP_DEFAULTS) {
+            let counts = counts.split_once('-').and_then(|(min, max)| Some((min.parse().ok()?, max.parse().ok()?)));
+            defaults.entry(function).or_default().extend(counts);
         }
         for s in symbols.iter_mut().filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && sources.contains(&s.file_id)) {
-            // A method that is written in its class shows them.
-            let in_body = s.kind == SymbolKind::Method
-                && bodies.get(&s.file_id).into_iter().flatten().any(|(start, end)| (*start..=*end).contains(&s.start_line));
-            if !in_body {
-                s.flags |= crate::store::SYM_FLAG_HIDDEN_DEFAULTS;
-            }
+            // The prototype with as many parameters: of the class, or of a namespace.
+            let written = s.qualified_name();
+            let member = written.rsplit_once_cc().map(|(class, _)| class.rsplit_cc().next().unwrap_or(class).len());
+            let member = member.map(|class| &written[written.len() - s.name().len() - 2 - class..]);
+            let known = member.and_then(|name| defaults.get(name)).or_else(|| defaults.get(s.name()));
+            let fewest = known.into_iter().flatten().filter(|(_, max)| *max == s.arity_max).map(|(min, _)| *min).min();
+            s.arity_min = fewest.unwrap_or(u8::MAX).min(s.arity_min);
         }
     }
     let symbols = symbols;
@@ -1040,6 +1041,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     for (fid, owner, fname, fty) in &raw_field_types {
         if fname == "=" {
             cpp_names.add(*fid, owner, fty);
+            continue;
+        }
+        if fname == crate::parser::CPP_DEFAULTS {
             continue;
         }
         if let Some(new) = fname.strip_prefix("@alias:") {

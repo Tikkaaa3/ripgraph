@@ -634,17 +634,6 @@ pub(super) fn without_receiver<'a>(
                 }
                 found.resolved.push((*dst, 0.92, "same_file"));
             }
-            // C++: one that fits as it is written, here or in a header, goes before one that needs
-            // a default argument from its header.
-            if let (Language::Cpp, Some(k)) = (src_file.language, arg_count) {
-                let hidden = |s: &ResolverSymbol| !s.shows_arity(k);
-                if found.resolved.iter().map(|(dst, _, _)| *dst).chain(self_hit).any(hidden)
-                    && (found.resolved.iter().any(|(dst, _, _)| !hidden(dst)) || cx.cpp_visible().into_iter().any(|s| !hidden(s) && !repo.is_class_like(s)))
-                {
-                    found.resolved.retain(|(dst, _, _)| !hidden(dst));
-                    self_hit = self_hit.filter(|s| !hidden(s));
-                }
-            }
             if let Some(sh) = self_hit {
                 if found.resolved.is_empty() {
                     found.resolved.push((sh, 0.95, "recursive"));

@@ -10469,6 +10469,10 @@ pub const TS_PATTERN_LOCAL_TAG: &str = "@local:pattern";
 /// its block: `\x1f12-20:Foo\x1f40-52:Bar`.
 const NEXT_BINDING: char = '\x1f';
 
+/// The field of a C++ function that says how many arguments a call needs, and how many it may have:
+/// `1-2`.
+pub(crate) const CPP_DEFAULTS: &str = "@defaults";
+
 /// The variable with the classes of `cpp_test_classes`.
 pub(crate) const CPP_TEST_CLASSES: &str = "__test_classes";
 
@@ -11673,6 +11677,22 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     ctx.field_types.push((name.to_string(), "=".to_string(), ty.clone()));
                 }
             }
+        }
+        // `void Add(int key, bool sync = false);`: only the prototype says what a call may leave out.
+        (Language::Cpp, "optional_parameter_declaration") => {
+            let is_first = node.prev_named_sibling().is_none_or(|n| ctx.kind_of(n) != "optional_parameter_declaration");
+            let Some(list) = ctx.parent_of(node).filter(|n| is_first && ctx.kind_of(*n) == "parameter_list") else { return };
+            let Some(head) = ctx.parent_of(list).filter(|_| is_c_prototype_param(node, ctx)) else { return };
+            let Some(name) = extract_c_declarator_name(head, ctx).filter(|name| is_ident(name)) else { return };
+            let mut cursor = list.walk();
+            let params: Vec<&str> = list.named_children(&mut cursor).map(|n| ctx.kind_of(n)).filter(|kind| *kind != "comment").collect();
+            let needed = params.iter().take_while(|kind| **kind == "parameter_declaration").count();
+            if params.iter().any(|kind| kind.starts_with("variadic")) {
+                return;
+            }
+            let class = ctx.scope_stack.last().filter(|_| ctx.scope_is_namespace.last() == Some(&false));
+            let owner = class.map_or(name.clone(), |class| format!("{class}::{name}"));
+            ctx.field_types.push((owner, CPP_DEFAULTS.to_string(), format!("{needed}-{}", params.len())));
         }
         // `namespace fs = std::filesystem;`
         (Language::Cpp, "namespace_alias_definition") => {

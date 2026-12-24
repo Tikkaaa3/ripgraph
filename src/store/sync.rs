@@ -10,6 +10,8 @@ pub(crate) struct SyncInputs {
     receiver_types: HashMap<String, Vec<(i64, String, String)>>,
     /// The types that C and C++ `using` and `typedef` names stand for.
     aliases: HashMap<String, Vec<(i64, String)>>,
+    /// The default arguments that C++ prototypes give, by the name of the function.
+    defaults: HashMap<String, Vec<(i64, String, String)>>,
     routes: HashSet<(i64, String)>,
     supertypes: Vec<(String, String)>,
 }
@@ -96,6 +98,10 @@ impl GraphStore {
                         inputs.aliases.entry(owner).or_default().push((file, ty));
                         continue;
                     }
+                    if field == crate::parser::CPP_DEFAULTS {
+                        inputs.defaults.entry(last_segment(&owner).to_owned()).or_default().push((file, owner, ty));
+                        continue;
+                    }
                     inputs.receiver_types.entry(field).or_default().push((file, owner, ty));
                 }
                 for (var, ty) in decoded.module_bindings {
@@ -154,6 +160,7 @@ impl GraphStore {
             .filter(|(_, name)| super::is_constructor_name(name))
             .map(|(owner, _)| last_segment(owner).to_owned())
             .collect();
+        names.extend(changed_keys(&old.defaults, &new.defaults));
         // `using Input = A;`: another type of that name.
         let mut renamed: HashSet<String> = changed_keys(&old.aliases, &new.aliases).into_iter().collect();
         classes.extend(renamed.iter().cloned());

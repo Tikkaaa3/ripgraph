@@ -300,6 +300,25 @@ fn sync_follows_a_cpp_name_for_a_type() {
 }
 
 #[test]
+fn sync_follows_the_default_arguments_of_a_prototype() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let header = |flags: &str| format!("int open_it(int a, int flags{flags});\n");
+    write(root, "open.h", &header(""));
+    write(root, "open.cpp", "#include \"open.h\"\nint open_it(int a, int flags) { return a; }\n");
+    // Neither includes the header itself.
+    write(root, "all.h", "#include \"open.h\"\n");
+    write(root, "main.cpp", "#include \"all.h\"\nint run() { return open_it(1); }\n");
+    index_repo(root, 0, true).unwrap();
+    assert_eq!(edges(root, "calls"), []);
+    write(root, "open.h", &header(" = 0"));
+    let to = vec![("main.cpp".to_string(), "open.cpp".to_string(), "open_it".to_string())];
+    assert_eq!(synced_calls(root, &["open.h"]), to);
+    write(root, "open.h", &header(""));
+    assert_eq!(synced_calls(root, &["open.h"]), []);
+}
+
+#[test]
 fn sync_revisits_calls_of_a_source_that_starts_to_include_its_header() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
