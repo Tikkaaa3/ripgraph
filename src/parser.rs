@@ -754,6 +754,7 @@ fn parse_file_from_bytes_inner(
             file_fts_text: build_file_fts_text(&source, is_test),
             has_parse_error: false,
             swift_params: Vec::new(),
+            extension_bases: Vec::new(),
         });
     }
     match language {
@@ -970,6 +971,7 @@ fn parse_file_from_bytes_inner(
             0
         }),
         swift_params: Vec::new(),
+        extension_bases: Vec::new(),
         broken: FastMap::default(),
     };
 
@@ -1215,6 +1217,7 @@ fn parse_file_from_bytes_inner(
         file_fts_text: build_file_fts_text(&source, is_test),
         has_parse_error,
         swift_params: ctx.swift_params,
+        extension_bases: ctx.extension_bases,
     })
 }
 
@@ -1308,6 +1311,7 @@ fn parse_markdown(
         file_fts_text: build_file_fts_text(source, is_test),
         has_parse_error: false,
         swift_params: Vec::new(),
+        extension_bases: Vec::new(),
     }
 }
 
@@ -1530,6 +1534,7 @@ fn parse_powershell(
         file_fts_text: build_file_fts_text(source, is_test),
         has_parse_error: false,
         swift_params: Vec::new(),
+        extension_bases: Vec::new(),
     }
 }
 
@@ -1679,6 +1684,7 @@ fn parse_shell(
         file_fts_text: build_file_fts_text(source, is_test),
         has_parse_error: false,
         swift_params: Vec::new(),
+        extension_bases: Vec::new(),
     }
 }
 
@@ -1863,6 +1869,7 @@ fn parse_sql(
         file_fts_text: build_file_fts_text(source, is_test),
         has_parse_error: false,
         swift_params: Vec::new(),
+        extension_bases: Vec::new(),
     }
 }
 
@@ -1943,6 +1950,8 @@ struct ExtractCtx<'a, 't> {
     sibling_arena: Vec<Node<'t>>,
     /// See `ParsedFile::swift_params`.
     swift_params: Vec<(usize, Box<str>)>,
+    /// See `ParsedFile::extension_bases`.
+    extension_bases: Vec<(String, String)>,
     /// Declarations with a syntax error, by the node they belong in (`broken_files`).
     broken: FastMap<usize, Vec<Node<'t>>>,
 }
@@ -3567,6 +3576,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     }
                 }
                 if !ext_name.is_empty() {
+                    let extended = Some(swift_type_name(raw)).filter(|name| !name.is_empty()).unwrap_or_else(|| ext_name.clone());
+                    let bases = extract_swift_supertypes(node, ctx);
+                    ctx.extension_bases.extend(bases.into_iter().map(|base| (extended.clone(), base)));
                     ctx.scope_stack.push(ext_name);
                     ctx.scope_is_namespace.push(false);
                     pushed_scope = true;
@@ -15740,6 +15752,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ancestors: Vec::with_capacity(64),
         sibling_arena: Vec::with_capacity(64),
         swift_params: Vec::new(),
+        extension_bases: Vec::new(),
         broken: FastMap::default(),
     };
     walk_node(sub_tree.root_node(), &mut sub_ctx);

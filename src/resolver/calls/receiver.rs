@@ -61,6 +61,9 @@ pub(super) fn on_receiver<'a>(
         // Its type is certain, so only what the repo adds to that type has such a member.
         found.dispatch_type = Some(recv_raw.0.to_string());
         in_types_named(cx, recv_raw.0, found);
+        if found.resolved.is_empty() && !is_swift_library_call(cx, recv_raw.0) {
+            in_swift_library_protocols(cx, recv_raw.0, found);
+        }
         swift_library_extension(cx, receiver, found);
         csharp_extension(cx, receiver, found);
         found.has_known_external_type = found.resolved.is_empty();

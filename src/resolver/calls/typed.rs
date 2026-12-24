@@ -83,9 +83,7 @@ pub(super) fn on_type<'a>(
     }
     found.dispatch_type = Some(clean_type.clone());
     let lex_cls = class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache);
-    let is_library_call = src_file.language == Language::Swift
-        && (is_swift_library_type(&clean_type) || clean_type == "Set")
-        && crate::swift_args::is_library_call(&cx.callee_name, cx.call_labels);
+    let is_library_call = is_swift_library_call(cx, &clean_type);
     if let Some(cls) = lex_cls {
         in_class(cx, cls, &clean_type, ty_src, found, barrel_cache);
     } else if !is_library_call {
@@ -95,7 +93,7 @@ pub(super) fn on_type<'a>(
     if let Some(class) = lex_cls.filter(|_| found.resolved.is_empty()) {
         in_swift_extensions(cx, class, found);
     }
-    if lex_cls.is_none() && !is_library_call && found.resolved.is_empty() && src_file.language == Language::Swift {
+    if lex_cls.is_none() && !is_library_call && found.resolved.is_empty() {
         in_swift_library_protocols(cx, &clean_type, found);
     }
     csharp_extension_of(cx, &clean_type, lex_cls, found);
@@ -1377,8 +1375,19 @@ fn in_swift_extensions<'a>(cx: &Call<'_, 'a>, class: &ResolverSymbol, found: &mu
     }
 }
 
-/// Swift: `extension StringProtocol { func wrapped() }` for a `String`.
-fn in_swift_library_protocols<'a>(cx: &Call<'_, 'a>, class: &str, found: &mut Found<'a>) {
+/// Swift: whether the library type has such a member itself (`list.sorted()`).
+pub(super) fn is_swift_library_call(cx: &Call, class: &str) -> bool {
+    cx.file.src_file.language == Language::Swift
+        && (is_swift_library_type(class) || class == "Set")
+        && crate::swift_args::is_library_call(&cx.callee_name, cx.call_labels)
+}
+
+/// Swift: `extension StringProtocol { func wrapped() }` for a `String`, and the members of a protocol of
+/// the repo after `extension String: Provider`.
+pub(super) fn in_swift_library_protocols<'a>(cx: &Call<'_, 'a>, class: &str, found: &mut Found<'a>) {
+    if cx.file.src_file.language != Language::Swift {
+        return;
+    }
     let protocols: &[&str] = match class {
         "String" => &["StringProtocol", "Collection", "Sequence", "BidirectionalCollection", "RangeReplaceableCollection"],
         "Array" => &[
@@ -1390,10 +1399,22 @@ fn in_swift_library_protocols<'a>(cx: &Call<'_, 'a>, class: &str, found: &mut Fo
             "RangeReplaceableCollection",
         ],
         "Dictionary" | "Set" => &["Collection", "Sequence"],
-        _ => return,
+        _ => &[],
     };
+    let &Repo { swift_outside_bases, supertypes_by_class, syms_by_type_method, .. } = cx.file.repo;
+    let mut protocols = protocols.to_vec();
+    protocols.extend(swift_outside_bases.get(class).into_iter().flatten().map(String::as_str));
+    let mut at = 0;
+    while let Some(protocol) = protocols.get(at).filter(|_| at < 32) {
+        for above in supertypes_by_class.get(protocol).into_iter().flatten() {
+            if !protocols.contains(above) {
+                protocols.push(above);
+            }
+        }
+        at += 1;
+    }
     let name = cx.callee_name.as_str();
-    let members = protocols.iter().filter_map(|on| cx.file.repo.syms_by_type_method.get(&(*on, name))).flatten().copied();
+    let members = protocols.iter().filter_map(|on| syms_by_type_method.get(&(*on, name))).flatten().copied();
     let mut members: Vec<&ResolverSymbol> = members.filter(|s| !s.file_private || s.file_id == *cx.file.file_id).collect();
     if members.iter().any(|member| cx.file.extension_visible(member)) {
         members.retain(|member| cx.file.extension_visible(member));

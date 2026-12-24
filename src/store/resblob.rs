@@ -269,6 +269,10 @@ pub(crate) fn encode_with_fingerprints(
             enc_sups.push((qname_sid, sup_sid));
         }
     }
+    for (class, base) in &pf.extension_bases {
+        let class = intern_str(class, &mut strings, &mut str_idx);
+        enc_sups.push((class, intern_str(base, &mut strings, &mut str_idx)));
+    }
 
     let mut enc_binds: Vec<(usize, usize, usize)> = Vec::new();
     for (scope, var, hint) in &pf.local_bindings {
@@ -666,6 +670,7 @@ mod tests {
             file_fts_text: String::new(),
             has_parse_error: false,
             swift_params: Vec::new(),
+            extension_bases: Vec::new(),
             symbols: vec![
                 ParsedSymbol {
                     long_header: None,

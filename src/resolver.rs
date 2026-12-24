@@ -2365,17 +2365,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // has neither its package nor its class; only names that a repo symbol carries are kept. With
     // `as`, only the new name is taken.
     let mut library_names: HashSet<(i64, &str)> = HashSet::new();
+    // A sync also needs to know which bases of the unchanged files are a library's, and which class
+    // an extension in them means.
+    let base_imports = match scoped_set {
+        Some(_) => RawImports::from_rows(reader.raw_imports_of_bases()?),
+        None => RawImports::default(),
+    };
     {
         let mut packages: HashSet<&str> = HashSet::new();
         for (_, module, _, _, _) in raw_imports.iter() {
             let package = module.strip_prefix("__kt_package__:").or_else(|| module.strip_prefix("__php_ns__:"));
             packages.extend(package);
         }
-        // A sync also needs to know which bases of the unchanged files are a library's.
-        let base_imports = match scoped_set {
-            Some(_) => RawImports::from_rows(reader.raw_imports_of_bases()?),
-            None => RawImports::default(),
-        };
         let mut in_repo: HashMap<&str, bool> = HashMap::new();
         for keep_repo_names in [true, false] {
             for (fid, module, name, alias, _) in raw_imports.iter().chain(base_imports.iter()) {
@@ -2575,11 +2576,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
     }
+    let is_scoped = |fid: &i64| scoped_set.as_ref().is_none_or(|set| set.contains(fid));
+    // Swift: the unchanged files that give a class of another file its bases.
+    let is_extension = |(fid, class, _): &&(i64, String, String)| {
+        !is_scoped(fid) && swift_targets.contains_key(fid) && sym_by_file_qname.get(&(*fid, class.as_str())).is_none()
+    };
+    let extension_files: HashSet<i64> = raw_supertypes.iter().filter(is_extension).map(|row| row.0).collect();
     // Bound eager sibling expansion. Direct scope checks below also cover large targets.
     for group in packages.values().chain(targets.values()) {
         if (2..=256).contains(&group.len()) {
             for &fid in group {
-                if scoped_set.as_ref().is_none_or(|set| set.contains(&fid)) {
+                if is_scoped(&fid) || extension_files.contains(&fid) {
                     imported_files
                         .entry(fid)
                         .or_default()
@@ -2606,7 +2613,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
         }
-        for (fid, module, _, _, _) in raw_imports.iter() {
+        let of_extensions = base_imports.iter().filter(|row| extension_files.contains(&row.0));
+        for (fid, module, _, _, _) in raw_imports.iter().chain(of_extensions) {
             let Some(&(own, _, _)) = swift_targets.get(&fid) else {
                 continue;
             };
@@ -2771,6 +2779,36 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             ("deferred_files", deferred.len() as u128),
         ],
     );
+    // Swift: the bases that extensions in other files give a class come last, as rows of the class,
+    // with the file of the extension.
+    let mut extended_in: Vec<i64> = Vec::new();
+    // `extension String: Provider`: the bases that types from outside the repo get here.
+    let mut swift_outside_bases: HashMap<String, Vec<String>> = HashMap::new();
+    if !swift_targets.is_empty() {
+        let is_own = |(fid, class, _): &(i64, String, String)| {
+            !swift_targets.contains_key(fid) || sym_by_file_qname.get(&(*fid, class.as_str())).is_some()
+        };
+        let (own, extensions): (Vec<_>, Vec<_>) = raw_supertypes.into_iter().partition(is_own);
+        raw_supertypes = own;
+        let types = calls::SwiftTypes {
+            syms_by_name: &syms_by_name,
+            swift_targets: &swift_targets,
+            swift_aliases: &swift_aliases,
+            file_by_id: &file_by_id,
+        };
+        for (fid, class, base) in extensions {
+            if let Some((class, _)) = types.find(fid, imported_files.get(&fid), &class, "") {
+                raw_supertypes.push((class.file_id, class.qualified_name().to_string(), base));
+                extended_in.push(fid);
+            } else if !known_class_names.contains(short_type_name(&class)) {
+                let bases = swift_outside_bases.entry(short_type_name(&class).to_string()).or_default();
+                if !bases.iter().any(|known| known == short_type_name(&base)) {
+                    bases.push(short_type_name(&base).to_string());
+                }
+            }
+        }
+    }
+    let first_extended = raw_supertypes.len() - extended_in.len();
     let mut resolved_bases_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut resolved_subs_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     if let Some(ref sset) = scoped_set {
@@ -2797,8 +2835,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 java_supers_by_class.entry((*fid, q.as_str())).or_default().push(sup.as_str());
             }
         }
-        for (file_id, sym_qname, supertype_name) in &raw_supertypes {
-            if let Some(ref sset) = scoped_set {
+        for (at, (file_id, sym_qname, supertype_name)) in raw_supertypes.iter().enumerate() {
+            let extended_in = at.checked_sub(first_extended).map(|at| &extended_in[at]);
+            if let Some(sset) = scoped_set.as_ref().filter(|_| extended_in.is_none()) {
                 if !sset.contains(file_id) {
                     continue;
                 }
@@ -2806,6 +2845,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let src_sym = sym_by_file_qname.get(&(*file_id, sym_qname.as_str())).copied();
             let src_sym_id = src_sym.map(|s| s.id);
             let src_line = src_sym.map(|s| s.start_line);
+            let file_id = extended_in.unwrap_or(file_id);
             let short_sup = supertype_name
                 .rsplit_cc()
                 .next()
@@ -3128,6 +3168,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     if !s_entry.contains(&sid) {
                         s_entry.push(sid);
                     }
+                }
+                // A stored link belongs to the file of the class, which a sync may not read.
+                if extended_in.is_some() {
+                    continue;
                 }
                 inh_edges.push(ResolvedEdge {
                     src_file_id: *file_id,
@@ -3550,6 +3594,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         swift_aliases: &swift_aliases,
         swift_alias_names: &swift_alias_names,
         swift_cases: &swift_cases,
+        swift_outside_bases: &swift_outside_bases,
         swift_globals: &swift_globals,
         swift_sigs: &swift_sigs,
         swift_props: &swift_props,

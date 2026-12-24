@@ -575,6 +575,8 @@ pub struct ParsedFile {
     /// Swift functions and inits: `(start_line, parameter list)` in `swift_args::SwiftSig`'s
     /// stored form, read from the whole declaration (stored signatures are cut at 180 chars).
     pub swift_params: Vec<(usize, Box<str>)>,
+    /// `extension Work: Provider`: the extended type and a protocol that it gets there.
+    pub extension_bases: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

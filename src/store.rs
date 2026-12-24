@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "79";
+const SCHEMA_VERSION: &str = "80";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -2487,6 +2487,9 @@ impl GraphStore {
                         sup_stmt.execute(params![file_id, s.qualified_name, sup])?;
                     }
                 }
+                for (class, base) in &pf.extension_bases {
+                    sup_stmt.execute(params![file_id, class, base])?;
+                }
                 save_inputs.execute(params![
                     file_id,
                     &prep.fingerprints.0[..],
@@ -2858,17 +2861,17 @@ impl GraphStore {
                         }
                         for sup in s.supertypes {
                             sup_buf.push((file_id, s.qualified_name.clone(), sup));
-                            if sup_buf.len() == BULK_BATCH_ROWS {
-                                for (i, r) in sup_buf.iter().enumerate() {
-                                    let b = i * 3;
-                                    sup_batch.raw_bind_parameter(b + 1, r.0)?;
-                                    sup_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
-                                    sup_batch.raw_bind_parameter(b + 3, r.2.as_str())?;
-                                }
-                                sup_batch.raw_execute()?;
-                                sup_buf.clear();
-                            }
                         }
+                    }
+                    sup_buf.extend(pf.extension_bases.into_iter().map(|(class, base)| (file_id, class, base)));
+                    while sup_buf.len() >= BULK_BATCH_ROWS {
+                        for (i, r) in sup_buf.drain(..BULK_BATCH_ROWS).enumerate() {
+                            let b = i * 3;
+                            sup_batch.raw_bind_parameter(b + 1, r.0)?;
+                            sup_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                            sup_batch.raw_bind_parameter(b + 3, r.2.as_str())?;
+                        }
+                        sup_batch.raw_execute()?;
                     }
                     save_inputs.execute(params![
                         file_id,
@@ -4822,7 +4825,8 @@ impl GraphStore {
     }
 
     /// The Java and PHP import rows that name a base of a class in the same file (`import
-    /// java.io.Reader` over `extends Reader`), for a scoped sync.
+    /// java.io.Reader` over `extends Reader`), and those of Swift files with classes or extensions
+    /// that have a base, for a scoped sync.
     pub fn raw_imports_of_bases(
         &self,
     ) -> Result<Vec<(i64, String, Option<String>, Option<String>, usize)>> {
@@ -4831,7 +4835,8 @@ impl GraphStore {
              FROM supertypes t
              JOIN files f ON f.id = t.file_id
              JOIN imports i ON i.file_id = t.file_id
-             WHERE f.language IN ('java', 'php')
+             WHERE f.language = 'swift'
+                OR f.language IN ('java', 'php')
                AND (COALESCE(i.alias, i.imported_name) = t.supertype_name
                  OR t.supertype_name LIKE i.imported_name || '.%')",
         )?;

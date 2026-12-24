@@ -118,6 +118,8 @@ pub(super) struct Repo<'a> {
     pub(super) swift_aliases: &'a SwiftAliases<'a>,
     pub(super) swift_alias_names: &'a HashMap<&'a str, Vec<&'a str>>,
     pub(super) swift_cases: &'a HashSet<(&'a str, &'a str)>,
+    /// Swift: the bases that extensions give a type from outside the repo.
+    pub(super) swift_outside_bases: &'a HashMap<String, Vec<String>>,
     pub(super) swift_globals: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) swift_sigs: &'a crate::swift_args::SwiftSigs,
     pub(super) swift_props: &'a HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
@@ -495,63 +497,10 @@ impl<'c, 'a> File<'c, 'a> {
     /// Swift: the type that a name with an owner (`HTTPClient::Response`) or a `typealias` means here.
     /// `None` for any other name: the rules for all languages know those.
     pub(super) fn swift_type(&self, name: &str, owner_caller: &str) -> Option<&'a ResolverSymbol> {
-        let &File { repo, .. } = self;
-        let &Repo { syms_by_name, swift_targets, swift_aliases, .. } = repo;
-        let module = |file: i64| swift_targets.get(&file);
-        let mut name = name.replace('.', "::");
-        let mut is_alias = false;
-        for _ in 0..4 {
-            let (outer, last) = match name.rsplit_once_cc() {
-                Some((outer, last)) => (outer.rsplit_cc().next(), last),
-                None => (None, name.as_str()),
-            };
-            let own = module(*self.file_id);
-            let fits_outer = |file: i64, _: &str| {
-                file == *self.file_id || self.file_imports.is_some_and(|set| set.contains(&file)) || module(file) == own
-            };
-            let fits = |file: i64, full_name: &str| {
-                let owner = full_name.rsplit_once_cc().map(|(owner, _)| owner);
-                module(file).is_some()
-                    && fits_outer(file, full_name)
-                    && match (outer, owner) {
-                        (Some(outer), Some(owner)) => owner.rsplit_cc().next() == Some(outer),
-                        (Some(outer), None) => module(file).is_some_and(|module| module.2 == outer),
-                        (None, Some(owner)) => owner_caller.strip_prefix(owner).is_some_and(|rest| rest.starts_with("::")),
-                        (None, None) => true,
-                    }
-            };
-            // The class, or what the alias stands for.
-            let classes = syms_by_name.get(last).into_iter().flatten().filter(|s| repo.is_class_like(s));
-            let classes = classes.map(|s| (s.file_id, s.qualified_name(), Ok(*s)));
-            let aliases = swift_aliases.get(last).into_iter().flatten().map(|(file, name, to)| (*file, *name, Err(*to)));
-            let mut types: Vec<_> = classes.chain(aliases).filter(|(file, name, _)| fits(*file, name)).collect();
-            if types.iter().any(|(file, ..)| module(*file) == own) {
-                types.retain(|(file, ..)| module(*file) == own);
-            }
-            // Inside `Client` the name `Response` is `Client.Response` first.
-            if outer.is_none() {
-                let nearest = types.iter().map(|(_, name, _)| name.len()).max();
-                types.retain(|(_, name, _)| Some(name.len()) == nearest);
-            }
-            // `Model.Search` with `typealias Model = PackageCollectionsModel`.
-            if let (Some(outer), true) = (outer, types.is_empty()) {
-                let own_name = |(file, full_name, _): &&(i64, &str, &str)| fits_outer(*file, full_name);
-                let mut outers = swift_aliases.get(outer)?.iter().filter(own_name).map(|(_, _, to)| to.rsplit_cc().next().unwrap_or(to));
-                let to = outers.next().filter(|to| *to != outer)?;
-                if !outers.all(|other| other == to) {
-                    return None;
-                }
-                name = format!("{to}::{last}");
-                continue;
-            }
-            match types.as_slice() {
-                &[(_, _, Ok(class))] => return (is_alias || outer.is_some()).then_some(class),
-                &[(_, _, Err(to))] => name = to.to_string(),
-                _ => return None,
-            }
-            is_alias = true;
-        }
-        None
+        let &Repo { syms_by_name, swift_targets, swift_aliases, file_by_id, .. } = self.repo;
+        let types = SwiftTypes { syms_by_name, swift_targets, swift_aliases, file_by_id };
+        let (class, is_plain) = types.find(*self.file_id, self.file_imports, name, owner_caller)?;
+        (!is_plain).then_some(class)
     }
 
     /// Swift: the type of a variable outside all types that the file sees.
@@ -588,6 +537,83 @@ impl<'c, 'a> File<'c, 'a> {
     /// Whether the file imports a name that may be one of the repo. `*`: a whole module.
     pub(super) fn is_unsure(&self, name: &str) -> bool {
         self.repo.unsure_bindings.get(self.file_id).is_some_and(|names| names.contains(name))
+    }
+}
+
+/// Swift: what the names of types mean.
+pub(super) struct SwiftTypes<'m, 'a> {
+    pub(super) syms_by_name: &'m SymsByName<'a>,
+    pub(super) swift_targets: &'m HashMap<i64, (&'a str, bool, &'a str)>,
+    pub(super) swift_aliases: &'m HashMap<&'a str, Vec<(i64, &'a str, &'a str)>>,
+    pub(super) file_by_id: &'m HashMap<i64, &'a FileRecord>,
+}
+
+impl<'a> SwiftTypes<'_, 'a> {
+    /// The type that `name` means in a file, inside `owner_caller`, and whether it is the plain name
+    /// of a class.
+    pub(super) fn find(
+        &self,
+        file_id: i64,
+        file_imports: Option<&HashSet<i64>>,
+        name: &str,
+        owner_caller: &str,
+    ) -> Option<(&'a ResolverSymbol, bool)> {
+        let &SwiftTypes { syms_by_name, swift_targets, swift_aliases, file_by_id } = self;
+        let module = |file: i64| swift_targets.get(&file);
+        let mut name = name.replace('.', "::");
+        let mut is_alias = false;
+        for _ in 0..4 {
+            let (outer, last) = match name.rsplit_once_cc() {
+                Some((outer, last)) => (outer.rsplit_cc().next(), last),
+                None => (None, name.as_str()),
+            };
+            let own = module(file_id);
+            let fits_outer = |file: i64, _: &str| {
+                file == file_id || file_imports.is_some_and(|set| set.contains(&file)) || module(file) == own
+            };
+            let fits = |file: i64, full_name: &str| {
+                let owner = full_name.rsplit_once_cc().map(|(owner, _)| owner);
+                module(file).is_some()
+                    && fits_outer(file, full_name)
+                    && match (outer, owner) {
+                        (Some(outer), Some(owner)) => owner.rsplit_cc().next() == Some(outer),
+                        (Some(outer), None) => module(file).is_some_and(|module| module.2 == outer),
+                        (None, Some(owner)) => owner_caller.strip_prefix(owner).is_some_and(|rest| rest.starts_with("::")),
+                        (None, None) => true,
+                    }
+            };
+            // The class, or what the alias stands for.
+            let classes = syms_by_name.get(last).into_iter().flatten().filter(|s| is_class_like(file_by_id, s));
+            let classes = classes.map(|s| (s.file_id, s.qualified_name(), Ok(*s)));
+            let aliases = swift_aliases.get(last).into_iter().flatten().map(|(file, name, to)| (*file, *name, Err(*to)));
+            let mut types: Vec<_> = classes.chain(aliases).filter(|(file, name, _)| fits(*file, name)).collect();
+            if types.iter().any(|(file, ..)| module(*file) == own) {
+                types.retain(|(file, ..)| module(*file) == own);
+            }
+            // Inside `Client` the name `Response` is `Client.Response` first.
+            if outer.is_none() {
+                let nearest = types.iter().map(|(_, name, _)| name.len()).max();
+                types.retain(|(_, name, _)| Some(name.len()) == nearest);
+            }
+            // `Model.Search` with `typealias Model = PackageCollectionsModel`.
+            if let (Some(outer), true) = (outer, types.is_empty()) {
+                let own_name = |(file, full_name, _): &&(i64, &str, &str)| fits_outer(*file, full_name);
+                let mut outers = swift_aliases.get(outer)?.iter().filter(own_name).map(|(_, _, to)| to.rsplit_cc().next().unwrap_or(to));
+                let to = outers.next().filter(|to| *to != outer)?;
+                if !outers.all(|other| other == to) {
+                    return None;
+                }
+                name = format!("{to}::{last}");
+                continue;
+            }
+            match types.as_slice() {
+                &[(_, _, Ok(class))] => return Some((class, !is_alias && outer.is_none())),
+                &[(_, _, Err(to))] => name = to.to_string(),
+                _ => return None,
+            }
+            is_alias = true;
+        }
+        None
     }
 }
 

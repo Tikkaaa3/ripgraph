@@ -20,7 +20,10 @@ fn index(root: &Path, files: &[(&str, &str)]) -> GraphStore {
 /// Every call of `callee` in `from`, by line: what it links to (`file:name`), and its result.
 fn links(files: &[(&str, &str)], from: &str, callee: &str) -> Vec<(Vec<String>, CallResult)> {
     let tmp = TempDir::new().unwrap();
-    let store = index(tmp.path(), files);
+    links_in(&index(tmp.path(), files), from, callee)
+}
+
+fn links_in(store: &GraphStore, from: &str, callee: &str) -> Vec<(Vec<String>, CallResult)> {
     let files = store.all_files().unwrap();
     let from = files.iter().find(|f| f.path == from).unwrap().id;
     let symbols = store.all_symbols().unwrap();
@@ -645,4 +648,46 @@ fn a_header_with_much_white_space_keeps_its_return_type() {
         let files = [("Sources/App/A.swift", app), ("Sources/App/N.swift", net.as_str())];
         assert_eq!(link(&files, "Sources/App/A.swift", "check"), ["Sources/App/N.swift:Response::check"], "{spaces}");
     }
+}
+
+#[test]
+fn a_swift_extension_gives_a_type_the_members_of_a_protocol() {
+    let net = "public protocol Provider {\n  func fetch(a: Int, b: Int)\n}\nextension Provider {\n  public func only() {}\n}\npublic class Work {}\npublic struct Outer {\n  public struct Inner {}\n}\n";
+    let extensions = "import Net\nextension Work: Provider {\n  public func fetch(a: Int, b: Int) {}\n}\nextension Outer.Inner: Provider {\n  public func fetch(a: Int, b: Int) {}\n}\nextension Array: Provider {\n  public func fetch(a: Int, b: Int) {}\n}\nextension String: Provider {\n  public func fetch(a: Int, b: Int) {}\n}\n";
+    let other = "public class Work {}\npublic class Other {\n  public func only() {}\n}\n";
+    let to = |call: &str, callee: &str| {
+        let app = format!("import Net\nfunc run(w: Work, i: Outer.Inner, p: Provider, l: [Int]) {{\n  {call}\n}}\n");
+        let files = [
+            ("Sources/Net/N.swift", net),
+            ("Sources/App/E.swift", extensions),
+            ("Sources/App/A.swift", app.as_str()),
+            ("Sources/Other/O.swift", other),
+        ];
+        links(&files, "Sources/App/A.swift", callee).swap_remove(0)
+    };
+    for call in ["w.only()", "i.only()", "l.only()", "\"a\".only()", "let x = [1]; x.only()"] {
+        assert_eq!(to(call, "only"), (vec!["Sources/Net/N.swift:Provider::only".to_string()], CallResult::Linked), "{call}");
+    }
+    assert_eq!(
+        to("p.fetch(a: 1, b: 2)", "fetch").0,
+        ["Sources/App/E.swift:Inner::fetch", "Sources/App/E.swift:Work::fetch", "Sources/Net/N.swift:Provider::fetch"]
+    );
+}
+
+#[test]
+fn a_sync_knows_what_an_unchanged_swift_extension_gives_a_type() {
+    let tmp = TempDir::new().unwrap();
+    let net = "public protocol Provider {}\nextension Provider {\n  public func only() {}\n}\npublic class Work {}\n";
+    let extension = "import Net\nextension Work: Provider {}\n";
+    let app = "import Net\nfunc run(w: Work) {\n  w.only()\n}\npublic class Other {\n  func only() {}\n}\n";
+    drop(index(tmp.path(), &[("Sources/Net/N.swift", net), ("Sources/App/E.swift", extension), ("Sources/App/A.swift", app)]));
+    let after = |path: &str, text: &str| {
+        fs::write(tmp.path().join(path), text).unwrap();
+        ripgraph::sync_files(tmp.path(), &[]).unwrap();
+        links_in(&GraphStore::open(tmp.path()).unwrap(), "Sources/App/A.swift", "only").swap_remove(0).0
+    };
+    let provider = ["Sources/Net/N.swift:Provider::only"];
+    assert_eq!(after("Sources/Net/N.swift", &format!("{net}public class More {{}}\n")), provider);
+    assert_ne!(after("Sources/App/E.swift", "import Net\nextension Work {}\n"), provider);
+    assert_eq!(after("Sources/App/E.swift", extension), provider);
 }
