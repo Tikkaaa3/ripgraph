@@ -3163,7 +3163,9 @@ fn a_slice_by_line_names_the_function_of_that_very_file() {
     }
     ripgraph::index_repo(tmp.path(), 50, true).unwrap();
     let slice = |spec: &str| ripgraph::run_slice(tmp.path(), &[spec.to_string()], 4000, OutputFormat::Xml, false).unwrap();
-    assert!(slice("tests/util.rs:2").contains("at_the_root"), "{}", slice("tests/util.rs:2"));
+    // The function itself, not some lines of the file.
+    let root = slice("tests/util.rs:2");
+    assert!(root.contains("at_the_root") && root.contains("1-3"), "{root}");
     assert!(slice("c7/tests/util.rs:2").contains("in_crate_7"));
 }
 

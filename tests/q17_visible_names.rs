@@ -713,3 +713,18 @@ fn a_java_argument_has_a_type_of_the_jdk_only_if_the_repo_has_no_other() {
     // Every class has `toString()`.
     assert_eq!(linked("String", "Level", "Doc { public String toString() { return null; } }", "d.toString()"), 1);
 }
+
+#[test]
+fn a_js_method_found_by_its_name_alone_is_a_guess_if_another_class_has_it() {
+    let go = |other: &str| {
+        let files = [
+            ("one.js", "export class One {\n  compile() { return 1; }\n}\n"),
+            ("two.js", &format!("export class Two {{\n  {other}() {{ return 2; }}\n}}\n")),
+            ("go.js", "import { One } from './one.js';\nexport function go(maker) {\n  const made = maker(One);\n  made.compile();\n}\n"),
+        ];
+        link(&files, "go.js", "compile")
+    };
+    let one = vec!["one.js:One::compile".to_string()];
+    assert_eq!(go("compile"), (one.clone(), CallResult::Guessed));
+    assert_eq!(go("other"), (one, CallResult::Linked));
+}
