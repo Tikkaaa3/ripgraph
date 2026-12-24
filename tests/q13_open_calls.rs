@@ -110,3 +110,36 @@ fn a_free_function_is_not_called_on_a_value() {
     assert_eq!(coverage(&files, "src/a.rs:1"), "exact");
     assert_eq!(coverage(&files, "src/b.rs:3"), "partial");
 }
+
+#[test]
+fn a_member_of_a_type_without_a_name_can_be_called_on_a_value() {
+    // The unlinked call may reach the member, so the answer stays open.
+    let rust = |target: &str| {
+        let lib = "mod a;\nmod b;\npub fn go(cx: Vec<u8>) {\n    for part in cx.iter() { part.sort_key(); }\n}\n".to_string();
+        let b = "pub struct One;\nimpl One {\n    pub fn sort_key(&self) {}\n}\n".to_string();
+        vec![("src/lib.rs", lib), ("src/a.rs", target.to_string()), ("src/b.rs", b)]
+    };
+    let ruby = |target: &str| {
+        let (b, c) = ("class One\n  def sort_key\n  end\nend\n", "def go(all)\n  all.first.sort_key\nend\n");
+        vec![("a.rb", target.to_string()), ("b.rb", b.to_string()), ("c.rb", c.to_string())]
+    };
+    let kotlin = |target: &str| {
+        let b = "package b\nclass One {\n    fun sortKey() {}\n}\n";
+        let c = "package c\nfun go(all: Unknown) {\n    all.first().sortKey()\n}\n";
+        vec![("A.kt", format!("package a\n{target}")), ("B.kt", b.to_string()), ("C.kt", c.to_string())]
+    };
+    for (files, spec, expected) in [
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for [u8] {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for &str {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for (u8, u8) {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
+        (rust("\n\n\n\npub fn sort_key() {}\n"), "src/a.rs:5", "exact"),
+        (ruby("Item = Class.new(Base) do\n  def sort_key\n  end\nend\n"), "a.rb:2", "partial"),
+        (ruby("Item.class_eval do\n  def sort_key\n  end\nend\n"), "a.rb:2", "partial"),
+        (ruby("item = Item.new\ndef item.sort_key\nend\n"), "a.rb:2", "partial"),
+        (kotlin("fun make(): Job = object : Job {\n    override fun sortKey() {}\n}\n"), "A.kt:3", "partial"),
+        (kotlin("\nfun sortKey() {}\n"), "A.kt:3", "exact"),
+    ] {
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        assert_eq!(coverage(&files, spec), expected, "{}", files.iter().find(|f| spec.starts_with(f.0)).unwrap().1);
+    }
+}

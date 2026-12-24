@@ -3496,6 +3496,14 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                         ext_name = lit.to_string();
                     }
                 }
+                // `extension String`: the name says nothing of a receiver, but the members have
+                // an owner.
+                if ext_name.is_empty() {
+                    let name = raw.split(['<', ' ']).next().unwrap_or("").rsplit('.').next().unwrap_or("");
+                    if is_ident(name) {
+                        ext_name = name.to_string();
+                    }
+                }
                 if !ext_name.is_empty() {
                     ctx.scope_stack.push(ext_name);
                     ctx.scope_is_namespace.push(false);
@@ -3505,7 +3513,16 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         }
     } else if ctx.language == Language::Rust && kind == "impl_item" {
         if let Some(ty) = ctx.field(node, ctx.ids.f_type) {
-            let ty_name = clean_type_name(ctx.text(ty));
+            let mut ty_name = clean_type_name(ctx.text(ty));
+            // `impl Asset for &'a str`, `for [u8]`: the methods have an owner.
+            if ty_name.is_empty() {
+                ty_name = rust_owner_name(ctx.text(ty));
+                // `impl<M: Matcher> Matcher for &M`: `M` is any type.
+                let params = node.child_by_field_name("type_parameters").map_or("", |p| ctx.text(p));
+                if params.split(|c: char| !c.is_alphanumeric() && c != '_').any(|p| p == ty_name) {
+                    ty_name.clear();
+                }
+            }
             if !ty_name.is_empty() {
                 ctx.scope_stack.push(ty_name);
                 ctx.scope_is_namespace.push(false);
@@ -4899,7 +4916,7 @@ fn extract_symbol<'a, 't>(
             }
             "method" | "singleton_method" => {
                 let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
-                let sym_kind = if ctx.scope_stack.is_empty() {
+                let sym_kind = if ctx.scope_stack.is_empty() && !ruby_in_unnamed_class(node, ctx) {
                     SymbolKind::Function
                 } else {
                     SymbolKind::Method
@@ -5022,7 +5039,7 @@ fn swift_collection_literal_type(raw: &str) -> Option<&'static str> {
     Some(if dict { "Dictionary" } else { "Array" })
 }
 
-fn clean_kotlin_swift_type_name(raw: &str) -> String {
+pub(crate) fn clean_kotlin_swift_type_name(raw: &str) -> String {
     let stripped = strip_cpp_template_args(raw);
     let head = stripped.split('(').next().unwrap_or(&stripped).trim();
     let trimmed = head
@@ -5196,7 +5213,9 @@ fn extract_kotlin_symbol<'a, 't>(
                 sym.qualified_name = format!("{}::{}", recv_ty, name);
                 return Some((sym, false, true));
             }
-            let sym_kind = if ctx.scope_stack.is_empty() {
+            // `object : Job { override fun go() }`
+            let in_object = ctx.parent_of(node).is_some_and(|body| ctx.kind_of(body) == "class_body");
+            let sym_kind = if ctx.scope_stack.is_empty() && !in_object {
                 SymbolKind::Function
             } else {
                 SymbolKind::Method
@@ -5377,6 +5396,8 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
             let recv_raw = ctx.text(target_n).trim();
             let recv = if matches!(recv_raw, "this" | "super") {
                 recv_raw.to_string()
+            } else if let Some(literal) = literal_receiver(target_n, ctx) {
+                literal
             } else {
                 clean_java_csharp_receiver(recv_raw)
             };
@@ -5408,7 +5429,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
             if is_ident(callee) {
                 ctx.calls.push(ParsedCall {
                     caller_qualified_name: ctx.current_caller(),
-                    receiver: (!recv.is_empty()).then_some(recv),
+                    receiver: Some(if recv.is_empty() { LOST_RECEIVER.to_string() } else { recv }),
                     callee_name: callee.to_string(),
                     line: call_line,
                     arg_count: count_call_args(node, ctx),
@@ -6186,9 +6207,11 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
                     let c = clean_java_csharp_receiver(raw);
                     (!c.is_empty()).then_some(c)
                 })
+            } else if let Some(literal) = literal_receiver(t, ctx) {
+                Some(literal)
             } else {
                 let c = clean_java_csharp_receiver(raw);
-                (!c.is_empty()).then_some(c)
+                Some(if c.is_empty() { LOST_RECEIVER.to_string() } else { c })
             }
         });
         if is_ident(callee) {
@@ -7231,6 +7254,27 @@ fn emit_extra_php_ruby_symbols<'a, 't>(
         }
         _ => {}
     }
+}
+
+/// `def io.path`, or a method in the block of `Class.new do .. end` or `Text.class_eval do .. end`:
+/// a member of something without a name.
+fn ruby_in_unnamed_class<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> bool {
+    let object = (ctx.kind_of(node) == "singleton_method").then(|| node.child_by_field_name("object")).flatten();
+    if object.is_some_and(|object| ctx.text(object).trim() != "self") {
+        return true;
+    }
+    let mut below = node;
+    while let Some(outer) = ctx.parent_of(below) {
+        if matches!(ctx.kind_of(outer), "do_block" | "block") {
+            let Some(call) = ctx.parent_of(outer).filter(|c| ctx.kind_of(*c) == "call") else { return false };
+            let on = call.child_by_field_id(ctx.ids.f_receiver).map_or("", |n| ctx.text(n).trim());
+            let name = call.child_by_field_id(ctx.ids.f_method).map_or("", |n| ctx.text(n).trim());
+            return matches!((on, name), ("Class" | "Module" | "Struct", "new") | ("Data", "define"))
+                || matches!(name, "class_eval" | "class_exec" | "module_eval" | "module_exec" | "instance_eval" | "instance_exec");
+        }
+        below = outer;
+    }
+    false
 }
 
 /// The constant `X` of `X = Struct.new(..) do .. end` (or `Data.define`) when the call has a block.
@@ -12417,8 +12461,8 @@ fn extract_call<'a, 't>(
                 .unwrap_or(fallback_line);
             let obj = node
                 .child_by_field_id(ctx.ids.f_receiver)
-                .map(|n| clean_ruby_receiver(ctx.text(n)))
-                .filter(|s| !s.is_empty());
+                .map(|n| literal_receiver(n, ctx).unwrap_or_else(|| clean_ruby_receiver(ctx.text(n))))
+                .map(|r| if r.is_empty() { LOST_RECEIVER.to_string() } else { r });
             if let Some(callee) = name {
                 if !callee.is_empty()
                     && !matches!(
@@ -12766,7 +12810,9 @@ fn extract_call<'a, 't>(
                         .filter(|n| bare_call.is_none() && ctx.kind_of(*n) == "invocation_expression")
                         .and_then(|n| csharp_chain_receiver(n, ctx, 0))
                         .filter(|c| c.contains('.'));
+                    let literal = expr_n.and_then(|n| literal_receiver(n, ctx));
                     let r = match (bare_call, chain) {
+                        _ if literal.is_some() => literal,
                         (Some(f), _) => Some(format!("{f}()")),
                         (None, Some(c)) => Some(c),
                         // `PolicyResult<TResult>.Failure(..)`, `Ns.Service<A, B>.Merge(..)`: the
@@ -12787,7 +12833,7 @@ fn extract_call<'a, 't>(
                                 }
                             })
                             .or_else(|| expr_n.map(|n| clean_java_csharp_receiver(ctx.text(n))))
-                            .filter(|s| !s.is_empty()),
+                            .map(|r| if r.is_empty() { LOST_RECEIVER.to_string() } else { r }),
                     };
                     let raw_c = name_n.map(|n| ctx.text(n).trim()).unwrap_or("");
                     let c = strip_cpp_template_args(raw_c);
@@ -13010,6 +13056,9 @@ fn extract_call<'a, 't>(
             let obj = node
                 .child_by_field_id(ctx.ids.f_object)
                 .map(|n| {
+                    if let Some(literal) = literal_receiver(n, ctx) {
+                        return literal;
+                    }
                     // Preserve the receiver for immediate factory chains such as
                     // ContiguousSet.create(range, domain).size().
                     if ctx.kind_of(n) == "method_invocation"
@@ -13053,7 +13102,7 @@ fn extract_call<'a, 't>(
                     // Not one in the constructor arguments (`new T(size()) { .. }`).
                     let obj = obj.or_else(|| {
                         if node.child_by_field_id(ctx.ids.f_object).is_some() {
-                            return None;
+                            return Some(LOST_RECEIVER.to_string());
                         }
                         let (s, e) = (node.start_byte(), node.end_byte());
                         let (ty, _, _) = ctx
@@ -13404,7 +13453,10 @@ fn extract_call<'a, 't>(
         raw_orig
     };
 
-    let (receiver, callee) = if let Some((lhs, rhs)) = raw.rsplit_once("->") {
+    let on_literal = called_on(fn_node, ctx).and_then(|on| literal_receiver(on, ctx));
+    let (receiver, callee) = if on_literal.is_some() {
+        (None, raw.rsplit('.').next().unwrap_or(raw).trim())
+    } else if let Some((lhs, rhs)) = raw.rsplit_once("->") {
         (Some(clean_receiver(lhs)), rhs.trim())
     } else if let Some((lhs, rhs)) = raw.rsplit_once('.') {
         // Go `routes[i].M()`: the receiver is an element of `routes`, marked `routes[]` so the
@@ -13466,6 +13518,7 @@ fn extract_call<'a, 't>(
 
     // Strip generic turbofish or type args from callee (`foo::<T>` / Go `foo[T]` -> `foo`)
     let callee = callee.split(['<', '[']).next().unwrap_or(callee).trim();
+    let lost = receiver.as_deref() == Some("");
     let recv_clean = receiver.filter(|s| !s.is_empty());
     if callee.is_empty()
         || !is_ident(callee)
@@ -13473,6 +13526,7 @@ fn extract_call<'a, 't>(
     {
         return;
     }
+    let recv_clean = on_literal.or(recv_clean).or_else(|| lost.then(|| LOST_RECEIVER.to_string()));
     if matches!(
         ctx.language,
         Language::TypeScript | Language::Tsx | Language::JavaScript
@@ -13551,6 +13605,146 @@ fn extract_rust_macro_calls(macro_node: Node, ctx: &mut ExtractCtx) {
     }
 }
 
+/// A receiver the parser has no name for: `[a, b].map(..)` in a Rust macro. The call is one of a
+/// value of unknown type, not one of a bare name.
+pub(crate) const LOST_RECEIVER: &str = "@lost";
+
+/// A receiver that is a literal, with its type: `@lit:str` for `"a".into_url()`.
+pub(crate) const LITERAL_RECEIVER: &str = "@lit:";
+
+/// What the member behind `function` in a call is a member of: `a` in `a.b()`.
+fn called_on<'t>(function: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t>> {
+    let member = match ctx.kind_of(function) {
+        "generic_function" => function.child_by_field_id(ctx.ids.f_function)?,
+        _ => function,
+    };
+    match ctx.kind_of(member) {
+        "field_expression" => member.child_by_field_id(ctx.ids.f_value),
+        "member_expression" | "attribute" => member.child_by_field_id(ctx.ids.f_object),
+        _ => None,
+    }
+}
+
+/// `LITERAL_RECEIVER` with the type of the literal that a member is called on. Rust types without a
+/// name have those that `rust_owner_name` gives them.
+fn literal_receiver(on: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut on = on;
+    while ctx.kind_of(on) == "parenthesized_expression" && on.named_child_count() == 1 {
+        on = on.named_child(0)?;
+    }
+    let kind = ctx.kind_of(on);
+    let ty = match ctx.language {
+        Language::Rust => match kind {
+            "string_literal" | "raw_string_literal" => "str",
+            "tuple_expression" => "tuple",
+            "array_expression" => "slice",
+            _ => return None,
+        },
+        Language::Python => match kind {
+            "string" | "concatenated_string" if !ctx.text(on).starts_with(['b', 'B']) => "str",
+            "list" | "list_comprehension" => "list",
+            "dictionary" => "dict",
+            _ => return None,
+        },
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Ruby => match kind {
+            "string" | "template_string" | "heredoc_beginning" => "String",
+            "array" => "Array",
+            "hash" => "Hash",
+            _ => return None,
+        },
+        Language::Java | Language::Kotlin | Language::Swift => match kind {
+            "string_literal" | "multiline_string_literal" | "line_string_literal" | "multi_line_string_literal"
+            | "raw_string_literal" => "String",
+            _ => return None,
+        },
+        Language::CSharp => match kind {
+            "string_literal" | "verbatim_string_literal" | "raw_string_literal" | "interpolated_string_expression" => "string",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(format!("{LITERAL_RECEIVER}{ty}"))
+}
+
+/// The receiver of the call whose name is token `i` of a macro, read from the tokens before it as
+/// `extract_call` reads it from a call outside of a macro, and the token of the call that made it.
+fn rust_macro_receiver(tokens: &[Node], i: usize, ctx: &ExtractCtx) -> (Option<String>, Option<usize>) {
+    if i < 2 {
+        return (None, None);
+    }
+    let is = |k: usize, t: &str| ctx.text(tokens[k]) == t;
+    let kind = |k: usize| ctx.kind_of(tokens[k]);
+    let name = |k: usize| matches!(kind(k), "identifier" | "self" | "super" | "crate" | "primitive_type");
+    if is(i - 1, "::") {
+        // `crate::out()`: the bare name, as nothing resolves such a path.
+        if matches!(kind(i - 2), "self" | "super" | "crate") {
+            return (None, None);
+        }
+        let mut from = i;
+        while from >= 2 && is(from - 1, "::") && name(from - 2) {
+            from -= 2;
+        }
+        if from == i {
+            return (None, None);
+        }
+        let path: Vec<&str> = (from..i).step_by(2).map(|k| ctx.text(tokens[k])).collect();
+        let is_module = path.len() == 1 && path[0].starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
+        return (Some(path.join("::") + if is_module { "::" } else { "" }), None);
+    }
+    if !is(i - 1, ".") {
+        return (None, None);
+    }
+    let lost = || (Some(LOST_RECEIVER.to_string()), None);
+    // `gctx.shell()?.out()`: back over names, brackets and `?` to where the value starts.
+    let mut from = i - 1;
+    let mut on_call = None;
+    loop {
+        let end = from;
+        while from > 0 && (is(from - 1, "?") || kind(from - 1) == "token_tree") {
+            from -= 1;
+        }
+        let brackets = from < end;
+        // `vec![1, 2].len()`: a macro makes the value.
+        if brackets && from > 0 && is(from - 1, "!") {
+            return lost();
+        }
+        if from > 0 && (name(from - 1) || kind(from - 1).ends_with("_literal")) {
+            from -= 1;
+            if brackets && on_call.is_none() && end == i - 1 {
+                on_call = Some(from);
+            }
+        } else if from + 1 == end && end == i - 1 {
+            // `(name, version).to_id()`
+            let list = tokens[from];
+            let mut cursor = list.walk();
+            let ty = match ctx.text(list).as_bytes().first() {
+                Some(b'(') if list.children(&mut cursor).any(|t| ctx.kind_of(t) == ",") => "tuple",
+                Some(b'[') => "slice",
+                _ => return lost(),
+            };
+            return (Some(format!("{LITERAL_RECEIVER}{ty}")), None);
+        }
+        if from < end && from >= 2 && (is(from - 1, ".") || is(from - 1, "::")) {
+            from -= 1;
+            continue;
+        }
+        break;
+    }
+    if from >= i - 1 {
+        return lost();
+    }
+    if from + 2 == i && matches!(kind(from), "string_literal" | "raw_string_literal") {
+        return (Some(format!("{LITERAL_RECEIVER}str")), None);
+    }
+    let raw = &ctx.source[tokens[from].start_byte()..tokens[i].end_byte()];
+    let recv = clean_receiver(raw.rsplit_once('.').map_or("", |(on, _)| on));
+    if recv.is_empty() {
+        return lost();
+    }
+    let is_call = is_rust_method_call_result(raw);
+    (Some(if is_call { recv + "()" } else { recv }), on_call.filter(|_| is_call))
+}
+
 fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
     let mut children: Vec<Node> = Vec::new();
     let mut cursor = tt.walk();
@@ -13559,6 +13753,8 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
     }
 
     bind_rust_macro_closure_params(&children, ctx);
+    // The calls of this token list: token of the name, place in `ctx.calls`.
+    let mut made: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < children.len() {
         let ch = children[i];
@@ -13613,37 +13809,19 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
                 let ntt = children[call_idx];
                 let callee = ctx.text(ch).trim();
                 if is_ident(callee) && !is_noise_call(ctx.language, callee) && !is_rust_keyword(callee) {
-                    // Look backward for `Receiver ::` or `receiver .`
-                    let receiver = if i >= 2 {
-                        let sep = ctx.text(children[i - 1]).trim();
-                        let prev = children[i - 2];
-                        if (sep == "::" || sep == ".") && ctx.kind_of(prev) == "identifier" {
-                            let pt = ctx.text(prev).trim();
-                            if sep == "::"
-                                && pt
-                                    .chars()
-                                    .next()
-                                    .map(|c| c.is_ascii_lowercase() || c == '_')
-                                    .unwrap_or(false)
-                            {
-                                Some(format!("{}::", pt))
-                            } else {
-                                Some(pt.to_string())
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    ctx.calls.push(ParsedCall {
+                    let (receiver, on_call) = rust_macro_receiver(&children, i, ctx);
+                    let parsed = ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver,
                         callee_name: callee.to_string(),
                         line: ch.start_position().row + 1,
                         arg_count: None,
                         labels: None,
-                    });
+                    };
+                    // `a.b().c()` is recorded as `c` and then `b`, as outside of a macro.
+                    let at = on_call.and_then(|k| made.iter().find(|(t, _)| *t == k)).map_or(ctx.calls.len(), |(_, n)| *n);
+                    made.push((i, at));
+                    ctx.calls.insert(at, parsed);
                 }
                 // Also recurse into the argument list `(...)` for nested calls!
                 scan_rust_token_tree(ntt, ctx);
@@ -15445,6 +15623,32 @@ fn without_ref_lifetimes(ty: &str) -> Option<String> {
         rest = rest[i + 2..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
     }
     (!out.is_empty()).then(|| out + rest)
+}
+
+/// The type in `&'a mut T`, or what kind of type it is when it has no name.
+fn rust_owner_name(raw: &str) -> String {
+    let mut ty = raw.trim();
+    loop {
+        let shorter = ty.trim_start_matches(['&', '*']).trim_start().trim_start_lit("mut ").trim_start_lit("const ").trim_start_lit("dyn ").trim_start();
+        let shorter = match shorter.strip_prefix('\'') {
+            Some(rest) => rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start(),
+            None => shorter,
+        };
+        if shorter.len() == ty.len() {
+            break;
+        }
+        ty = shorter;
+    }
+    let name = clean_type_name(ty);
+    if !name.is_empty() {
+        return name;
+    }
+    match ty.chars().next() {
+        Some('[') => "slice",
+        Some('(') => "tuple",
+        _ => "value",
+    }
+    .to_string()
 }
 
 fn clean_type_name(raw: &str) -> String {

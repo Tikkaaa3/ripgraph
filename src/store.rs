@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "70";
+const SCHEMA_VERSION: &str = "71";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -379,6 +379,9 @@ pub const SYM_FLAG_SETTER: u16 = 1 << 2;
 pub const SYM_FLAG_EXPORT_DEFAULT: u16 = 1 << 3;
 pub const SYM_FLAG_PUB_VIS: u16 = 1 << 4;
 pub const SYM_FLAG_RUST_SELF_PARAM: u16 = 1 << 5;
+/// Kotlin's use of that bit: an extension of a builtin type (`fun String.toPath()`), whose owner is
+/// the class it is declared in, if any.
+pub const SYM_FLAG_KT_EXT_BUILTIN: u16 = SYM_FLAG_RUST_SELF_PARAM;
 pub const SYM_FLAG_NESTED_LOCAL: u16 = 1 << 6;
 pub const SYM_FLAG_ESCAPING: u16 = 1 << 7;
 /// TS ambient declaration (`declare ...`, incl. members of `declare global {}` / `declare module`).
@@ -543,7 +546,7 @@ impl ResolverSymbol {
     }
     #[inline]
     pub fn has_rust_self_param(&self) -> bool {
-        (self.flags & SYM_FLAG_RUST_SELF_PARAM) != 0
+        !self.is_kt_ext() && (self.flags & SYM_FLAG_RUST_SELF_PARAM) != 0
     }
     #[inline]
     pub fn is_nested_local(&self) -> bool {
@@ -568,6 +571,10 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_kt_ext(&self) -> bool {
         (self.flags & SYM_FLAG_KT_EXT) != 0
+    }
+    #[inline]
+    pub fn is_kt_builtin_ext(&self) -> bool {
+        self.is_kt_ext() && (self.flags & SYM_FLAG_KT_EXT_BUILTIN) != 0
     }
     #[inline]
     pub fn is_static(&self) -> bool {

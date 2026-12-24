@@ -518,6 +518,8 @@ pub(super) struct Call<'c, 'a> {
     recv_is_scope: bool,
     recv_new_obj: Option<&'c str>,
     recv_fn_call: Option<&'c str>,
+    /// The receiver is the type of a literal: `"a".m()`.
+    recv_literal: bool,
     kt_infix: bool,
     kt_lambdas: Option<&'c str>,
     java_anon: Option<&'c str>,
@@ -540,6 +542,8 @@ impl<'c, 'a> Call<'c, 'a> {
         // PHP marks `redirect()->m()` receivers as `@fncall:redirect`: a plain function's result.
         let recv_fn_call = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("@fncall:"));
         let receiver_s = recv_fn_call.or(receiver_s);
+        let literal = receiver_s.and_then(|r| r.strip_prefix(crate::parser::LITERAL_RECEIVER));
+        let receiver_s = literal.or(receiver_s);
         // Kotlin `a shr b`: an infix call whose receiver type the parser does not know.
         // Only the Kotlin extension tier below resolves it.
         let kt_infix =
@@ -713,6 +717,7 @@ impl<'c, 'a> Call<'c, 'a> {
             recv_is_scope,
             recv_new_obj,
             recv_fn_call,
+            recv_literal: literal.is_some(),
             kt_infix,
             kt_lambdas,
             java_anon,
@@ -813,7 +818,7 @@ impl<'c, 'a> Call<'c, 'a> {
 
     /// The receiver names a type: `Type.m()`, `T::m()`.
     pub(super) fn names_type(&self) -> bool {
-        self.recv_new_obj.is_none() && self.receiver
+        self.recv_new_obj.is_none() && !self.recv_literal && self.receiver
         .as_deref()
         .map(|r| {
             let tail = r

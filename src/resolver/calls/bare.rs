@@ -611,6 +611,7 @@ pub(super) fn without_receiver<'a>(
                 if Some(dst.id) == src_sym_id {
                     if src_sym.is_some_and(|s| s.kind != SymbolKind::Method)
                         || picks_by_arg_count(src_file.language)
+                        || src_file.language == Language::Ruby
                     {
                         self_hit = Some(*dst);
                     }
@@ -1284,10 +1285,13 @@ pub(super) fn kotlin_extensions<'a>(
                     && cx.file.kotlin_fn_visible(s.file_id, callee_name.as_str())
                     && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
             });
-        fn ext_ty(s: &ResolverSymbol) -> Option<&str> {
+        fn owner(s: &ResolverSymbol) -> Option<&str> {
             (s.kind == SymbolKind::Method)
                 .then(|| s.qualified_name().rsplit_once_cc().map(|(o, _)| o.rsplit_cc().next().unwrap_or(o)))
                 .flatten()
+        }
+        fn ext_ty(s: &ResolverSymbol) -> Option<&str> {
+            owner(s).filter(|_| !s.is_kt_builtin_ext())
         }
         let generic = |t: &str| t.len() == 1 && t.starts_with(|c: char| c.is_ascii_uppercase());
         let mut hits: Vec<&ResolverSymbol> = if !found.resolved.is_empty() {
@@ -1343,16 +1347,22 @@ pub(super) fn kotlin_extensions<'a>(
         // (`x.buffer()` on `Source` or `Sink`): any pick is a guess, so none is linked.
         if hint.is_none() && hits.len() > 1 && !hits.iter().any(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e))) {
             // A builtin-type extension (`fun Int.f()`) is a `Function` without its type.
-            let first = ext_ty(hits[0]);
-            if hits.iter().any(|s| ext_ty(s) != first || s.kind == SymbolKind::Function) {
+            let first = owner(hits[0]);
+            if hits.iter().any(|s| owner(s) != first || s.kind == SymbolKind::Function) {
                 hits.clear();
             }
         }
         // An infix call on a builtin type (`b and 0xff`): the left operand's type is unknown
         // and the standard library defines the same operators for the other types.
         if kt_infix
+            && matches!(
+                callee_name.as_str(),
+                "and" | "or" | "xor" | "shl" | "shr" | "ushr" | "to" | "until" | "downTo" | "step" | "union"
+                    | "intersect" | "subtract" | "zip" | "matches"
+            )
             && hits.iter().any(|s| {
                 s.kind == SymbolKind::Function
+                    || s.is_kt_builtin_ext()
                     || ext_ty(s).is_some_and(|e| {
                     matches!(
                         e,

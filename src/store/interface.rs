@@ -5,9 +5,12 @@ use std::collections::HashSet;
 
 /// A Kotlin extension function's signature: `fun <T> Receiver<T>.name(...)`.
 pub(crate) fn is_kotlin_extension(sig: &str) -> bool {
-    let Some(at) = sig.find("fun ").filter(|&i| i == 0 || sig.as_bytes()[i - 1] == b' ') else {
-        return false;
-    };
+    kotlin_extension_type(sig).is_some()
+}
+
+/// The type that a Kotlin extension function extends: `Receiver<T>`.
+fn kotlin_extension_type(sig: &str) -> Option<&str> {
+    let at = sig.find("fun ").filter(|&i| i == 0 || sig.as_bytes()[i - 1] == b' ')?;
     let mut rest = sig[at + 4..].trim_start();
     if rest.starts_with('<') {
         let mut depth = 0i32;
@@ -25,21 +28,20 @@ pub(crate) fn is_kotlin_extension(sig: &str) -> bool {
                 _ => {}
             }
         }
-        let Some(end) = end else { return false };
-        rest = rest[end + 1..].trim_start();
+        rest = rest[end? + 1..].trim_start();
     }
     let mut depth = 0i32;
-    for c in rest.chars() {
+    let mut ty = None;
+    for (i, c) in rest.char_indices() {
         match c {
-            '<' | '(' if depth == 0 && c == '(' => return false,
+            '(' | ' ' | ':' | '=' if depth == 0 => break,
             '<' | '(' => depth += 1,
             '>' | ')' => depth -= 1,
-            '.' if depth == 0 => return true,
-            ' ' | ':' | '=' if depth == 0 => return false,
+            '.' if depth == 0 => ty = Some(&rest[..i]),
             _ => {}
         }
     }
-    false
+    ty
 }
 
 /// `static R Method(this T x, ..)` in C#.
@@ -219,8 +221,12 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     if sig.starts_with("actual ") || sig.contains(" actual ") {
         flags |= SYM_FLAG_KT_ACTUAL;
     }
-    if matches!(kind, SymbolKind::Function | SymbolKind::Method) && is_kotlin_extension(sig) {
+    let extends = matches!(kind, SymbolKind::Function | SymbolKind::Method).then(|| kotlin_extension_type(sig)).flatten();
+    if let Some(ty) = extends {
         flags |= SYM_FLAG_KT_EXT;
+        if crate::parser::clean_kotlin_swift_type_name(ty).is_empty() {
+            flags |= SYM_FLAG_KT_EXT_BUILTIN;
+        }
     }
     if kind == SymbolKind::Method
         && sig.split('(').next().is_some_and(|head| head.split_whitespace().any(|w| w == "static"))
@@ -228,7 +234,7 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
         flags |= SYM_FLAG_STATIC;
     }
     if matches!(kind, SymbolKind::Function | SymbolKind::Method) {
-        if crate::resolver::rust_sig_has_self_param(sig) {
+        if extends.is_none() && crate::resolver::rust_sig_has_self_param(sig) {
             flags |= SYM_FLAG_RUST_SELF_PARAM;
         }
         if (flags & SYM_FLAG_NESTED_LOCAL) == 0 {

@@ -54,6 +54,15 @@ pub(super) fn on_receiver<'a>(
     barrel_cache: &mut BarrelCache,
 ) -> Option<CallResult> {
     let receiver = &Receiver::new(cx, recv_raw);
+    if cx.recv_literal {
+        // Its type is certain, so only what the repo adds to that type has such a member.
+        found.dispatch_type = Some(recv_raw.0.to_string());
+        in_types_named(cx, recv_raw.0, found);
+        swift_library_extension(cx, receiver, found);
+        csharp_extension(cx, receiver, found);
+        found.has_known_external_type = found.resolved.is_empty();
+        return None;
+    }
     ruby_writer(cx, receiver, found);
     if let Some(ended) = on_cpp_namespace(cx, receiver, found) {
         return ended;

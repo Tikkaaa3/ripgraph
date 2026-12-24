@@ -984,7 +984,7 @@ fn in_rust_traits<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>, barrel_cache: &m
 }
 
 /// A member of a type of which only the name is known.
-fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mut Found<'a>) {
+pub(super) fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mut Found<'a>) {
     let &Call { file, ref callee_name, arg_count, src_is_test, .. } = cx;
     let &File { repo, src_file, file_id, file_imports, .. } = file;
     let &Repo { file_by_id, syms_by_type_method, supertypes_by_class, class_bases, rust_ws, .. } = repo;

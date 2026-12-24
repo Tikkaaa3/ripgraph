@@ -221,3 +221,65 @@ annotation class Marker(val of: Any)
     // What is in the annotation is still read.
     assert_eq!(link(&[("A.kt", kotlin)], "A.kt", "of"), ["A.kt:of"]);
 }
+
+#[test]
+fn a_call_on_a_literal_is_one_of_the_type_of_the_literal() {
+    // The only `render` of the repo belongs to a class, and no text is of that class.
+    for (path, text, callee) in [
+        ("a.rs", "pub struct Page;\nimpl Page {\n    pub fn render(&self) {}\n}\nfn go() {\n    \"a\".render();\n}\n", "render"),
+        ("a.py", "class Page:\n    def render(self):\n        pass\n\ndef go():\n    \"a\".render()\n", "render"),
+        ("a.js", "class Page {\n  render() {}\n}\nfunction go() {\n  \"a\".render();\n}\n", "render"),
+        ("a.ts", "class Page {\n  render() {}\n}\nfunction go() {\n  [1].render();\n}\n", "render"),
+        ("a.rb", "class Page\n  def render\n  end\nend\ndef go\n  { a: 1 }.render\nend\n", "render"),
+        ("A.java", "class Page {\n  void render() {}\n  void go() { \"a\".render(); }\n}\n", "render"),
+        ("a.kt", "class Page {\n    fun render() {}\n    fun go() {\n        \"a\".render()\n    }\n}\n", "render"),
+        ("a.swift", "class Page {\n    func render() {}\n    func go() {\n        \"a\".render()\n    }\n}\n", "render"),
+        ("a.cs", "class Page {\n  void Render() {}\n  void Go() { \"a\".Render(); }\n}\n", "Render"),
+    ] {
+        assert_eq!(links(&[(path, text)], path, callee), [(vec![], CallResult::Outside)], "{path}");
+        // On a value that nothing is known of, the call may reach it.
+        let unknown = ["\"a\"", "[1]", "{ a: 1 }"].iter().fold(text.to_string(), |t, l| t.replace(l, "other"));
+        assert_ne!(links(&[(path, &unknown)], path, callee)[0].1, CallResult::Outside, "{path} on a value");
+    }
+    // What the repo adds to that type is meant.
+    for (path, text, target) in [
+        ("a.rs", "pub trait Show {\n    fn render(&self);\n}\nimpl Show for &str {\n    fn render(&self) {}\n}\nimpl Show for u8 {\n    fn render(&self) {}\n}\nfn go() {\n    \"a\".render();\n}\n", "a.rs:str::render"),
+        ("a.rb", "class String\n  def render\n  end\nend\nclass Page\n  def render\n  end\nend\ndef go\n  \"a\".render\nend\n", "a.rb:String::render"),
+        ("a.swift", "extension String {\n    func render() {}\n}\nclass Page {\n    func render() {}\n    func go() {\n        \"a\".render()\n    }\n}\n", "a.swift:String::render"),
+        ("a.kt", "fun String.render() {}\nclass Page {\n    fun render() {}\n    fun go() {\n        \"a\".render()\n    }\n}\n", "a.kt:render"),
+        // Declared in the companion of another class: an extension of `String` all the same.
+        ("a.kt", "class Page {\n    companion object {\n        fun String.render() {}\n    }\n}\nfun go() {\n    \"a\".render()\n}\n", "a.kt:Page::render"),
+        ("a.kt", "class Page {\n    private infix fun String.render(to: String) {}\n    fun go() {\n        \"a\" render \"b\"\n    }\n}\n", "a.kt:Page::render"),
+    ] {
+        assert_eq!(link(&[(path, text)], path, "render"), [target], "{text}");
+    }
+}
+
+#[test]
+fn a_call_in_a_rust_macro_keeps_its_receiver() {
+    let source = |call: &str| {
+        format!(
+            "mod m;\npub struct Shell;\nimpl Shell {{\n    fn out(&self) -> u8 {{ 1 }}\n}}\npub struct Other;\nimpl Other {{\n    fn out(&self) -> u8 {{ 1 }}\n}}\npub struct Ctx;\nimpl Ctx {{\n    fn shell(&self) -> Shell {{ Shell }}\n    fn out(&self) -> u8 {{ 1 }}\n    fn show(&self, other: &Other) {{\n        println!(\"{{}}\", {call});\n    }}\n}}\nfn out() -> u8 {{ 2 }}\n"
+        )
+    };
+    for (call, target) in [
+        ("self.out()", vec!["src/lib.rs:Ctx::out"]),
+        ("other.out()", vec!["src/lib.rs:Other::out"]),
+        ("self.shell().out()", vec!["src/lib.rs:Shell::out"]),
+        ("out()", vec!["src/lib.rs:out"]),
+        ("crate::out()", vec!["src/lib.rs:out"]),
+        ("(1 + 2).out()", vec![]),
+        ("vec![1].out()", vec![]),
+        ("\"a\".out()", vec![]),
+    ] {
+        let source = source(call);
+        let files = [("src/lib.rs", source.as_str()), ("src/m.rs", "")];
+        assert_eq!(link(&files, "src/lib.rs", "out"), target, "{call}");
+    }
+}
+
+#[test]
+fn a_ruby_method_without_a_class_calls_itself() {
+    let text = "Item = Class.new(Base) do\n  def header(key = nil)\n    header(key) if key\n  end\nend\n";
+    assert_eq!(link(&[("a.rb", text)], "a.rb", "header"), ["a.rb:header"]);
+}
