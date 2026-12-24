@@ -156,6 +156,53 @@ fn type_var_bounds(head: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The type of a constant that a JDK class declares (`BigInteger.ZERO`, `Integer.MAX_VALUE`).
+pub(crate) fn jdk_constant(class: &str, name: &str) -> Option<&'static str> {
+    if !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && name != "NaN" {
+        return None;
+    }
+    Some(match class {
+        "Boolean" => "Boolean",
+        "StandardCharsets" => "Charset",
+        "Byte" | "Short" | "Character" | "Integer" | "Long" | "Float" | "Double" => match name {
+            "SIZE" | "BYTES" => "int",
+            "MIN_VALUE" | "MAX_VALUE" | "NaN" => unboxed(class)?,
+            "POSITIVE_INFINITY" | "NEGATIVE_INFINITY" | "MIN_NORMAL" => unboxed(class)?,
+            _ => return None,
+        },
+        "BigDecimal" => "BigDecimal",
+        "BigInteger" => "BigInteger",
+        "Duration" => "Duration",
+        "Instant" => "Instant",
+        "LocalDate" => "LocalDate",
+        "LocalDateTime" => "LocalDateTime",
+        "LocalTime" => "LocalTime",
+        "Locale" => "Locale",
+        "TimeUnit" => "TimeUnit",
+        _ => return None,
+    })
+}
+
+/// The type of `x.name()`: one that every class of the JDK with that method returns, or that of
+/// the class of `x`.
+pub(crate) fn jdk_result(class: Option<&str>, name: &str) -> Option<&'static str> {
+    Some(match name {
+        "toString" => "String",
+        "hashCode" | "intValue" => "int",
+        "longValue" => "long",
+        "doubleValue" => "double",
+        "floatValue" => "float",
+        "booleanValue" => "boolean",
+        "toCharArray" => "char[]",
+        "toInstant" => "Instant",
+        "toFile" => "File",
+        "getTime" if class == Some("Date") => "long",
+        "getTime" if class.is_some_and(|c| matches!(c, "Calendar" | "GregorianCalendar")) => "Date",
+        "getTimeInMillis" => "long",
+        _ => return None,
+    })
+}
+
 const PRIMITIVES: &[&str] = &["byte", "short", "char", "int", "long", "float", "double", "boolean"];
 
 fn is_primitive(t: &str) -> bool {
@@ -485,6 +532,20 @@ mod tests {
         for (_, sups) in JDK_SUPERTYPES {
             assert!(sups.iter().all(|s| jdk_supertypes(s).is_some()), "{sups:?}");
         }
+    }
+
+    #[test]
+    fn jdk_types_of_constants_and_results() {
+        assert_eq!(jdk_constant("BigInteger", "ZERO"), Some("BigInteger"));
+        assert_eq!(jdk_constant("Integer", "MAX_VALUE"), Some("int"));
+        assert_eq!(jdk_constant("Long", "BYTES"), Some("int"));
+        assert_eq!(jdk_constant("Integer", "TYPE"), None);
+        assert_eq!(jdk_constant("Widget", "ZERO"), None);
+        assert_eq!(jdk_result(Some("Date"), "getTime"), Some("long"));
+        assert_eq!(jdk_result(Some("Calendar"), "getTime"), Some("Date"));
+        // Any class may have a `getTime`.
+        assert_eq!(jdk_result(None, "getTime"), None);
+        assert_eq!(jdk_result(None, "toString"), Some("String"));
     }
 
     #[test]
