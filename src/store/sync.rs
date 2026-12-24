@@ -92,6 +92,10 @@ impl GraphStore {
                 for (_, owner, field, ty) in decoded.field_types {
                     inputs.receiver_types.entry(field).or_default().push((file, owner, ty));
                 }
+                for (var, ty) in decoded.module_bindings {
+                    let name = var.trim_end_matches("()").to_owned();
+                    inputs.receiver_types.entry(name).or_default().push((file, var, ty));
+                }
                 for (_, class, base) in &decoded.supertypes {
                     inputs.supertypes.push((last_segment(class).to_owned(), last_segment(base).to_owned()));
                 }
@@ -250,6 +254,9 @@ impl GraphStore {
                 Some(name) => types.contains(name),
                 None => {
                     names_any(hint, &classes)
+                        // C++: `@made:12:GetTip`, `@of:block.header`
+                        || (hint.contains("@made:") || hint.contains("@of:"))
+                            && hint.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|name| types.contains(name))
                         || hint
                             .strip_prefix("@chain:")
                             .is_some_and(|c| c.split([':', '.']).any(|name| types.contains(name)))

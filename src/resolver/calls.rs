@@ -34,6 +34,9 @@ pub(super) struct Repo<'a> {
     pub(super) nested_by_file: &'a SymsByFile<'a>,
     pub(super) syms_by_type_method: &'a SymsByTypeMethod<'a>,
     pub(super) methods_by_class_id: &'a HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
+    /// C++: the class of a method that is defined outside it. `None` for a function that is written
+    /// with its namespace: `std::string util::ThreadName() {..}`.
+    pub(super) cpp_class_of: &'a HashMap<i64, Option<i64>>,
     pub(super) path_to_id: &'a HashMap<&'a str, i64>,
     pub(super) path_rank: &'a crate::graph::IdMap<u32>,
     pub(super) stem_to_ids: &'a HashMap<&'a str, Vec<i64>>,
@@ -312,7 +315,16 @@ pub(super) struct File<'c, 'a> {
     file_fn_scopes: Option<&'c HashMap<&'c str, HashMap<&'c str, &'c str>>>,
     recv_types: RecvTypes<'c, 'c>,
     /// C++: the types of the variables found in headers so far.
-    header_globals: std::cell::RefCell<HashMap<String, Option<String>>>,
+    /// By whether the name is called.
+    header_globals: std::cell::RefCell<HashMap<bool, HashMap<String, Option<String>>>>,
+    /// Rust and C++, where the type of a receiver can be what another call of the file gives.
+    calls: Option<crate::callblob::CallsByNumber<'c>>,
+    /// The line and the number of each call, in that order.
+    calls_by_line: std::cell::OnceCell<Vec<(u32, u32)>>,
+    /// The types that calls give, by number. A call that is being looked at has none yet.
+    call_types: std::cell::RefCell<HashMap<usize, Option<String>>>,
+    /// How many calls and variables wait for the type of another one.
+    waiting: std::cell::Cell<u8>,
     ignored_calls: &'c HashSet<&'static str>,
     // `file_imports` in path order, for the lookups that go through them: a set of file ids has
     // another order in every fresh index, and so would the matches.
@@ -320,6 +332,20 @@ pub(super) struct File<'c, 'a> {
 }
 
 impl<'c, 'a> File<'c, 'a> {
+    /// The number of the call of `name` on `line`: the outer one when there are more.
+    pub(super) fn call_on_line(&self, line: usize, name: &str) -> Option<usize> {
+        let calls = self.calls.as_ref()?;
+        let by_line = self.calls_by_line.get_or_init(|| {
+            let line = |number: usize| calls.get(number).map_or(0, |call| call.3 as u32);
+            let mut all: Vec<(u32, u32)> = (0..calls.len()).map(|number| (line(number), number as u32)).collect();
+            all.sort_unstable();
+            all
+        });
+        let from = by_line.partition_point(|&(at, _)| (at as usize) < line);
+        let on_line = by_line[from..].iter().take_while(|&&(at, _)| at as usize == line);
+        on_line.map(|&(_, number)| number as usize).find(|&number| calls.get(number).is_some_and(|call| call.2 == name))
+    }
+
     pub(super) fn imports_by_path(&self) -> Option<&Vec<i64>> {
         let &File { repo, file_imports, ref ordered_imports, .. } = self;
         let &Repo { path_rank, .. } = repo;
@@ -448,8 +474,8 @@ pub(super) struct Call<'c, 'a> {
     fn_local_binds: Option<&'c HashMap<&'c str, &'c str>>,
     rb_new_ns: Option<&'c str>,
     recv_is_call: bool,
-    /// Rust: the call whose result is the receiver.
-    made_receiver: Option<crate::callblob::BorrowedCall<'c>>,
+    /// Rust and C++: the number of the call whose result is the receiver.
+    made_receiver: Option<usize>,
     /// C++ `outputs[i].Amount()`.
     recv_is_element: bool,
     /// C++ `fmt::format()`: the receiver is a namespace or a type.
@@ -465,7 +491,8 @@ pub(super) struct Call<'c, 'a> {
 }
 
 impl<'c, 'a> Call<'c, 'a> {
-    fn new(file: &'c File<'c, 'a>, raw: crate::callblob::BorrowedCall<'c>) -> Self {
+    /// Call number `number` of the file.
+    fn new(file: &'c File<'c, 'a>, raw: crate::callblob::BorrowedCall<'c>, number: usize) -> Self {
         let (caller_qname_s, receiver_s, callee_name_s, line_val, arg_count, call_labels) = raw;
         let &File { repo, src_file, file_id, file_fn_scopes, .. } = file;
         let &Repo { sym_by_file_qname, syms_by_name, syms_by_file_name, swift_sigs, swift_props, .. } = repo;
@@ -615,6 +642,11 @@ impl<'c, 'a> Call<'c, 'a> {
             cur
         };
         let fn_local_binds = file_fn_scopes.and_then(|m| m.get(caller_qname.as_str()));
+        // The parser records `a.b().c()` as `c` and then `b`.
+        let made_receiver = file.calls.as_ref().filter(|_| recv_is_call).and_then(|calls| {
+            let (caller, _, callee, made_on, ..) = calls.get(number + 1)?;
+            (caller == caller_qname_s && raw.1?.strip_suffix("()") == Some(callee) && made_on <= line_val).then_some(number + 1)
+        });
         Call {
             file,
             caller_qname: *caller_qname,
@@ -630,7 +662,7 @@ impl<'c, 'a> Call<'c, 'a> {
             fn_local_binds,
             rb_new_ns,
             recv_is_call,
-            made_receiver: None,
+            made_receiver,
             recv_is_element,
             recv_is_scope,
             recv_new_obj,
@@ -644,17 +676,54 @@ impl<'c, 'a> Call<'c, 'a> {
         }
     }
 
-    /// The type of a receiver that is a call result: what the method that this call links to
-    /// returns. A type by the name of the method alone may be that of another class.
-    fn type_of_result(&self, barrel_cache: &mut BarrelCache) -> Option<&'a str> {
-        let &File { repo, .. } = self.file;
-        let inner = Call::new(self.file, self.made_receiver?);
+    /// What call number `number` gives: what the function that it links to returns. A type by the
+    /// name of the function alone may be that of another class.
+    pub(super) fn type_of_call(&self, number: usize, barrel_cache: &mut BarrelCache) -> Option<String> {
+        let file = self.file;
+        if let Some(known) = file.call_types.borrow().get(&number) {
+            return known.clone();
+        }
+        let raw = file.calls.as_ref()?.get(number)?;
+        let waiting = file.waiting.get();
+        if waiting > 12 {
+            return None;
+        }
+        // `auto tx = tx.next()` waits for itself.
+        file.call_types.borrow_mut().insert(number, None);
+        file.waiting.set(waiting + 1);
+        let ty = Call::new(file, raw, number).returned_type(barrel_cache);
+        file.waiting.set(waiting);
+        file.call_types.borrow_mut().insert(number, ty.clone());
+        ty
+    }
+
+    fn returned_type(&self, barrel_cache: &mut BarrelCache) -> Option<String> {
+        let &File { repo, src_file, .. } = self.file;
+        if src_file.language == Language::Cpp {
+            if let Some(element) = self.cpp_held_element(barrel_cache) {
+                return Some(element);
+            }
+        }
         let mut found = Found::default();
-        match inner.receiver {
-            Some(recv) => on_receiver(&inner, recv, &mut found, barrel_cache),
-            None => without_receiver(&inner, &mut found, barrel_cache),
+        match self.receiver {
+            Some(recv) => on_receiver(self, recv, &mut found, barrel_cache),
+            None => without_receiver(self, &mut found, barrel_cache),
         };
+        if src_file.language == Language::Cpp {
+            if found.resolved.is_empty() {
+                return self.cpp_library_result();
+            }
+            // `Params()`: the function of a header, not the struct `outer::Params`.
+            if self.receiver.is_none() && found.resolved.iter().all(|(dst, _, _)| repo.is_class_like(dst)) {
+                if let Some(declared) = self.cpp_header_global(&self.callee_name, true) {
+                    return Some(declared);
+                }
+            }
+        }
         let mut returned = found.resolved.iter().map(|(dst, _, _)| {
+            if src_file.language == Language::Cpp {
+                return repo.cpp_returns(dst);
+            }
             let (owner, name) = dst.qualified_name().rsplit_once_cc()?;
             let key = (owner.rsplit_cc().next().unwrap_or(owner), name);
             if repo.fn_return_owner_conflicts.contains(&key) {
@@ -663,7 +732,7 @@ impl<'c, 'a> Call<'c, 'a> {
             repo.fn_return_type_by_owner.get(&key).copied()
         });
         let first = returned.next()??;
-        returned.all(|ty| ty == Some(first)).then_some(first)
+        returned.all(|ty| ty == Some(first)).then(|| first.to_string())
     }
 
     /// The Java overload the argument types prove, when the call shows them.
@@ -712,19 +781,27 @@ impl<'c, 'a> Call<'c, 'a> {
     pub(super) fn lookup_local_bind(&self, var: &str) -> Option<&'c str> {
         let &Call { file, ref caller_qname, fn_local_binds, .. } = self;
         let &File { mod_local_binds, file_fn_scopes, .. } = file;
-        if let Some(&v) = fn_local_binds.and_then(|m| m.get(var)) {
+        if let Some(v) = fn_local_binds.and_then(|m| m.get(var)).and_then(|v| self.type_here(v)) {
             return Some(v);
         }
         if let Some(scopes) = file_fn_scopes {
             let mut cur: &str = caller_qname.as_str();
             while let Some((parent, _)) = cur.rsplit_once_cc() {
-                if let Some(&v) = scopes.get(parent).and_then(|m| m.get(var)) {
+                if let Some(v) = scopes.get(parent).and_then(|m| m.get(var)).and_then(|v| self.type_here(v)) {
                     return Some(v);
                 }
                 cur = parent;
             }
         }
         mod_local_binds.and_then(|m| m.get(var))
+    }
+
+    /// The type of a local variable on the line of the call.
+    fn type_here(&self, types: &'c str) -> Option<&'c str> {
+        if self.file.src_file.language != Language::Cpp {
+            return Some(types);
+        }
+        crate::parser::type_on_line(types, self.line)
     }
 
     /// Receiver / value-type lookups: like `lookup_local_bind`, but destructuring-pattern
@@ -739,19 +816,21 @@ impl<'c, 'a> Call<'c, 'a> {
                 && !v.starts_with("@param:")
                 && v != crate::parser::TS_PATTERN_LOCAL_TAG
         };
-        if let Some(&v) = fn_local_binds
+        if let Some(v) = fn_local_binds
             .and_then(|m| m.get(var))
             .filter(|&&v| keep(v))
+            .and_then(|v| self.type_here(v))
         {
             return Some(v);
         }
         if let Some(scopes) = file_fn_scopes {
             let mut cur: &str = caller_qname.as_str();
             while let Some((parent, _)) = cur.rsplit_once_cc() {
-                if let Some(&v) = scopes
+                if let Some(v) = scopes
                     .get(parent)
                     .and_then(|m| m.get(var))
                     .filter(|&&v| keep(v))
+                    .and_then(|v| self.type_here(v))
                 {
                     return Some(v);
                 }
@@ -761,6 +840,11 @@ impl<'c, 'a> Call<'c, 'a> {
         mod_local_binds
             .and_then(|m| m.get(var))
             .filter(|&v| keep(v))
+            .filter(|_| {
+                // C++: a member of the class hides a variable of the file.
+                let class = self.owner_caller.rsplit_once_cc().filter(|_| file.src_file.language == Language::Cpp);
+                class.is_none_or(|(class, _)| file.recv_types.field(Some(class), var).is_none_or(|(_, from)| from != TySource::Hierarchy))
+            })
     }
 
     /// `true` when `var` is bound in the caller's function scope (or an enclosing one),
@@ -844,6 +928,10 @@ pub(super) fn resolve_file<'a>(
         file_fn_scopes,
         recv_types,
         header_globals: Default::default(),
+        calls: matches!(src_file.language, Language::Rust | Language::Cpp).then(|| calls.by_number()),
+        calls_by_line: Default::default(),
+        call_types: Default::default(),
+        waiting: Default::default(),
         ignored_calls,
         ordered_imports: std::cell::OnceCell::new(),
     };
@@ -851,18 +939,11 @@ pub(super) fn resolve_file<'a>(
     // Kotlin: the declaring files of what each callee name last resolved to in this file,
     // for the receiver types of its trailing lambdas (`apiKey("k") { validate { } }`).
     let mut kt_last_resolved: HashMap<&str, Vec<i64>> = HashMap::new();
-    let mut calls = calls.into_iter().peekable();
-    while let Some(raw) = calls.next() {
+    for (number, raw) in calls.enumerate() {
         settle_call(&mut results, &edges[edges_before..]);
         edges_before = edges.len();
         results.next();
-        let mut call = Call::new(&file, raw);
-        if src_file.language == Language::Rust && call.recv_is_call {
-            // The parser records `a.b().c()` as `c` and then `b`.
-            call.made_receiver = calls.peek().copied().filter(|(caller, _, callee, line, ..)| {
-                *caller == raw.0 && raw.1.and_then(|r| r.strip_suffix("()")) == Some(callee) && *line <= raw.3
-            });
-        }
+        let call = Call::new(&file, raw, number);
         // Set again below when this call resolves; a call that does not resolve (or leaves
         // by an early path) must not keep an earlier same-named call's targets.
         if src_file.language == Language::Kotlin {

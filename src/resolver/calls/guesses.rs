@@ -73,6 +73,9 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                     {
                         return false;
                     }
+                    if receiver.is_none() && src_file.language.is_c() && !cx.cpp_names_bare(s) && !cpp::is_cpp_constructor(s) {
+                        return false;
+                    }
                     if src_file.language == Language::Rust {
                         if !rust_ws.can_reach(&src_file.path, &df.path, src_is_test) {
                             return false;

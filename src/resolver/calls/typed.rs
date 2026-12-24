@@ -17,6 +17,10 @@ pub(super) fn on_type<'a>(
         return;
     };
     if src_file.language == Language::Cpp {
+        // Two files use the name for different types.
+        if repo.field_owner_conflicts.contains(&(type_name.as_str(), "=")) {
+            return;
+        }
         match cx.cpp_object_type(type_name) {
             Ok(ty) => type_name = ty,
             // `outputs[i].Amount()` where only the type of `outputs` is known, or that of another
@@ -186,9 +190,12 @@ fn receiver_type<'a>(
 
     // A call result (`$this->compiler()`) is never a local variable.
     let raw_local_bind = if recv_is_call || cx.recv_is_scope { None } else { cx.lookup_recv_bind(recv_tail) };
-    let rust_untyped_local = src_file.language == Language::Rust
-        && !recv_raw.contains('.')
-        && raw_local_bind.as_deref().is_some_and(|b| b == "@local" || b.starts_with("@chain:"));
+    let untyped_local = !recv_raw.contains('.')
+        && raw_local_bind.as_deref().is_some_and(|b| match src_file.language {
+            Language::Rust => b == "@local" || b.starts_with("@chain:"),
+            Language::Cpp => b.starts_with('@'),
+            _ => false,
+        });
     found.recv_member_root = raw_local_bind
         .as_deref()
         .and_then(|s| s.strip_prefix("@member:"))
@@ -229,6 +236,9 @@ fn receiver_type<'a>(
         Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
         Some(s) if s.starts_with("@chain:") => {
             recv_types.chain(&s["@chain:".len()..]).map(|t| (t.to_string(), TySource::Hierarchy))
+        }
+        Some(s) if src_file.language == Language::Cpp => {
+            cx.cpp_bound_type(s, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
         }
         other => other.map(|s| (s.to_string(), TySource::Hierarchy)),
     };
@@ -371,19 +381,22 @@ fn receiver_type<'a>(
                 if src_file.language != Language::Cpp || cx.recv_is_scope || !recv_raw.contains('.') {
                     return None;
                 }
-                cx.cpp_chain_type(&recv_raw).map(|ty| (ty, TySource::Hierarchy))
+                cx.cpp_type_of(&recv_raw, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
             })
             .or(resolved_local_bind)
             .or_else(|| {
                 // `gArgs.GetArg()`, `Params().GetConsensus()`: a prototype has the type its
                 // function returns.
-                if src_file.language != Language::Cpp
-                    || cx.recv_is_scope
-                    || resolve_field_ty(recv_tail).is_some_and(|(_, src)| src != TySource::Guess)
-                {
+                if src_file.language != Language::Cpp || cx.recv_is_scope || untyped_local {
                     return None;
                 }
-                if let Some(ty) = cx.cpp_header_global(recv_tail) {
+                if let Some(ty) = cx.made_receiver.and_then(|made| cx.type_of_call(made, barrel_cache)) {
+                    return Some((ty, TySource::Hierarchy));
+                }
+                if resolve_field_ty(recv_tail).is_some_and(|(_, src)| src != TySource::Guess) {
+                    return None;
+                }
+                if let Some(ty) = cx.cpp_header_global(recv_tail, recv_is_call) {
                     return Some((ty, TySource::Hierarchy));
                 }
                 // `CSHA1().Write()`
@@ -400,9 +413,16 @@ fn receiver_type<'a>(
                 }
                 // A Rust local bound from a `match` / `if` / block value has no known
                 // type; a same-named field (`self.ignore` for `let ignore = match
-                // self.ignore {..}`) is no evidence of it.
-                if rust_untyped_local {
+                // self.ignore {..}`) is no evidence of it. A C++ `auto` local often has the name of
+                // a field of its type (`auto& chainman = node.chainman`).
+                if untyped_local && src_file.language != Language::Cpp {
                     return None;
+                }
+                if untyped_local || src_file.language == Language::Cpp && cx.made_receiver.is_some() {
+                    let (ty, _) = recv_types.receiver(None, recv_tail, false)?;
+                    let held = cx.cpp_object_type(ty.to_string()).ok()?;
+                    let class = held.split('<').next()?.rsplit_cc().next()?;
+                    return syms_by_type_method.contains_key(&(class, callee_name.as_str())).then_some((held, TySource::Guess));
                 }
                 // A Java instance chain (`delegate.getComparator().m()`) whose steps
                 // were not typed: its last step is a call on another object, so the
@@ -412,8 +432,8 @@ fn receiver_type<'a>(
                     && recv_raw.contains('.')
                     && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
                 let tail_owner = if java_instance_chain { None } else { caller_owner_ref };
-                if let Some(ty) = cx.type_of_result(barrel_cache) {
-                    return Some((ty.to_string(), TySource::Hierarchy));
+                if let Some(ty) = cx.made_receiver.and_then(|made| cx.type_of_call(made, barrel_cache)) {
+                    return Some((ty, TySource::Hierarchy));
                 }
                 recv_types
                     .receiver(
@@ -650,6 +670,10 @@ fn class_of<'a>(
         }
     }
 
+    if lex_cls.is_none() && src_file.language == Language::Cpp {
+        lex_cls = cx.cpp_class_named(clean_type);
+    }
+
     // Java: a top-level class of the caller's package needs no import. The same
     // directory first, then the package in another source root
     // (`guava-tests/test/p` for `guava/src/p`). A nested class of another file is
@@ -819,7 +843,7 @@ fn in_other_files<'a>(
 }
 
 /// A member of an interface: the classes that implement it.
-fn in_implementations<'a>(cx: &Call<'_, 'a>, cls: &ResolverSymbol, found: &mut Found<'a>) {
+pub(super) fn in_implementations<'a>(cx: &Call<'_, 'a>, cls: &ResolverSymbol, found: &mut Found<'a>) {
     let &Call { file, ref callee_name, src_sym_id, src_is_test, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo { file_by_id, methods_by_class_id, resolved_subs_by_sym_id, .. } = repo;
@@ -829,7 +853,9 @@ fn in_implementations<'a>(cx: &Call<'_, 'a>, cls: &ResolverSymbol, found: &mut F
     // Not for a Java static method (`IOIterator.adapt(it)`): no implementation
     // inherits it.
     let java_static = !found.java_overloads.is_empty() && found.java_overloads.iter().all(|m| m.is_static());
-    if found.resolved.is_empty() && cls.kind == SymbolKind::Interface && !java_static {
+    // A class of C++ without the member anywhere, but classes below it have it: a pure virtual one.
+    let abstract_cpp = src_file.language == Language::Cpp && matches!(cls.kind, SymbolKind::Class | SymbolKind::Struct);
+    if found.resolved.is_empty() && (cls.kind == SymbolKind::Interface || abstract_cpp) && !java_static {
         let mut visited_ids: HashSet<i64> = HashSet::new();
         let mut id_q: std::collections::VecDeque<(i64, usize)> =
             std::collections::VecDeque::new();

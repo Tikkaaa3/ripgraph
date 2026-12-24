@@ -316,7 +316,12 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
         let short = short.rsplit('.').next().unwrap_or(short);
         // A nested class (`Multimaps::AsMap::EntrySet`) is keyed by its short name, which other
         // files' classes share: take only a type declared in the caller's own file.
-        if short != owner && by_owner.contains_key(&(short, name)) {
+        if let Some(t) = by_owner.get(&(short, name)).filter(|_| short != owner) {
+            // A C++ class stands in a namespace, and its methods in another file than its fields.
+            // They cannot use a name that only another class declares.
+            if self.language == Language::Cpp && !conflicts.contains(&(short, name)) {
+                return Some(*t);
+            }
             if let Some(t) = in_this_file() {
                 return Some(t);
             }

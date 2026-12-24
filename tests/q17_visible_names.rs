@@ -230,6 +230,129 @@ fn a_rust_call_result_has_the_type_that_its_method_returns() {
 }
 
 #[test]
+fn a_cpp_overload_that_fits_as_written_goes_first() {
+    let coins = "int Add(int value, int depth, int out);\nint Add(int pool, int wallet, int value, int fee = 0);\nint Open(int a, int flags = 0);\n";
+    let code = "#include \"coins.h\"\nint Add(int value, int depth, int out) { return 1; }\nint Open(int a, int flags) { return 2; }\nnamespace own { int Add(int pool, int wallet, int value, int fee = 0) { return 3; } }\n";
+    let call = |body: &str, callee: &str| link(&[("coins.h", coins), ("coins.cpp", &format!("{code}void go() {{ {body} }}\n"))], "coins.cpp", callee).0;
+    // Both take three as they are written; only one takes four.
+    assert_eq!(call("Add(1, 2, 3);", "Add"), ["coins.cpp:Add", "coins.cpp:own::Add"]);
+    assert_eq!(call("Add(1, 2, 3, 4);", "Add"), ["coins.cpp:own::Add"]);
+    // The header may give the argument that is left out. Nothing takes more than there are.
+    assert_eq!(call("Open(1);", "Open"), ["coins.cpp:Open"]);
+    assert_eq!(call("Open(1, 2, 3);", "Open"), Vec::<String>::new());
+
+    // The caller's file has one that needs another argument, the header one that fits.
+    let files = [
+        ("load.h", "int Load(int context);\n"),
+        ("load.cpp", "#include \"load.h\"\nint Load(int context) { return 1; }\n"),
+        ("test.cpp", "#include \"load.h\"\nstatic int Load(int context, int more) { return 2; }\nvoid go() { Load(1); }\n"),
+    ];
+    assert_eq!(link(&files, "test.cpp", "Load").0, ["load.cpp:Load"]);
+}
+
+const SHAPES: &str = "#include <vector>\nclass Shape {\npublic:\n    virtual int Area() const = 0;\n    int Id() const;\n    Shape* Next();\n};\nclass Square : public Shape {\npublic:\n    int Area() const override;\n};\nclass Other {\npublic:\n    int Area() const { return 9; }\n    int Id() const { return 9; }\n    Other* Next() { return this; }\n    int Alone() const { return 9; }\n};\nclass Board {\npublic:\n    int Total();\n    int Count(int a);\n    Shape* First();\n    std::vector<Shape*> shapes;\n    std::vector<Other> others;\n};\nauto MakeBoard() -> Board;\n";
+const SHAPES_CPP: &str = "#include \"shapes.h\"\nint Shape::Id() const { return 1; }\nShape* Shape::Next() { return this; }\nint Square::Area() const { return 2; }\nint Board::Count(int a) { return a; }\nShape* Board::First() { return shapes.front(); }\nauto MakeBoard() -> Board { return Board(); }\nint Board::Total() { return Count(1); }\n";
+
+fn shapes(text: &str, callee: &str) -> Vec<String> {
+    let text = format!("#include \"shapes.h\"\n{text}\n");
+    link(&[("shapes.h", SHAPES), ("shapes.cpp", SHAPES_CPP), ("use.cpp", &text)], "use.cpp", callee).0
+}
+
+/// Whether the link comes from the type of the receiver. Without one, the only class in the headers
+/// that defines such a member is a guess.
+fn shapes_by_type(text: &str, callee: &str) -> bool {
+    let tmp = TempDir::new().unwrap();
+    let text = format!("#include \"shapes.h\"\n{text}\n");
+    let store = index(tmp.path(), &[("shapes.h", SHAPES), ("shapes.cpp", SHAPES_CPP), ("use.cpp", &text)]);
+    let from = store.all_files().unwrap().iter().find(|f| f.path == "use.cpp").unwrap().id;
+    let call = store.raw_calls().unwrap().into_iter().find(|c| c.file_id == from && c.callee == callee).unwrap();
+    let edges = store.all_edges().unwrap();
+    edges.iter().any(|e| e.src_file_id == from && e.line == Some(call.line) && e.detail.starts_with("typed_recv"))
+}
+
+#[test]
+fn a_cpp_auto_variable_has_the_type_of_its_value() {
+    let go = |body: &str, callee: &str| shapes(&format!("void go(Board& board) {{\n{body}\n}}"), callee);
+    let id = ["shapes.cpp:Shape::Id"];
+    assert_eq!(go("auto s = board.First();\ns->Id();", "Id"), id);
+    assert_eq!(go("auto* s = board.shapes.back();\ns->Id();", "Id"), id);
+    assert_eq!(go("for (const auto& s : board.shapes) { s->Id(); }", "Id"), id);
+    assert_eq!(go("for (const auto& s : board.others) { s.Id(); }", "Id"), ["shapes.h:Other::Id"]);
+    assert_eq!(go("auto made = MakeBoard();\nmade.Count(1);", "Count"), ["shapes.cpp:Board::Count"]);
+    // A list of a name that stands for a pointer: the member is one of what it points to.
+    let refs = "typedef std::shared_ptr<const Shape> ShapeRef;\nstruct Row { std::vector<ShapeRef> all; };\nvoid go(Row& row) { row.all[2]->Id(); }";
+    assert_eq!(shapes(refs, "Id"), id);
+    // A chain of calls, each with what the one before it gives.
+    assert_eq!(go("board.First()->Next()->Id();", "Id"), id);
+    // What a library gives has no type.
+    assert!(shapes_by_type("void go(Board& board) { auto s = board.First(); s->Id(); }", "Id"));
+    assert!(!shapes_by_type("void go(Board& board) { auto s = lib::make(1); s->Id(); }", "Id"));
+}
+
+#[test]
+fn a_cpp_variable_ends_with_its_block() {
+    let text = "void go(Board& board, Other& other) {\n    {\n        auto s = board.First();\n        s->Id();\n    }\n    {\n        Other s;\n        s.Next();\n    }\n}";
+    assert_eq!(shapes(text, "Id"), ["shapes.cpp:Shape::Id"]);
+    assert_eq!(shapes(text, "Next"), ["shapes.h:Other::Next"]);
+}
+
+#[test]
+fn a_cpp_member_has_the_type_that_its_own_class_gives() {
+    // Two classes of a namespace have a member of that name.
+    let text = "namespace one {\nclass Left {\n    int Go() { return impl_->Id(); }\n    std::shared_ptr<const Shape> impl_;\n};\nclass Right {\n    int Run() { return impl_->Alone(); }\n    std::shared_ptr<const Other> impl_;\n};\n}";
+    assert_eq!(shapes(text, "Id"), ["shapes.cpp:Shape::Id"]);
+    assert!(shapes_by_type(text, "Alone"));
+    // A macro in front of the name of the class, and a class named like a type of another one.
+    let text = text.replace("class Left", "class LIB_API_ Left").replace("class Right", "class LIB_API_ Right : public Base");
+    assert_eq!(shapes(&text, "Id"), ["shapes.cpp:Shape::Id"]);
+    assert!(shapes_by_type(&text, "Alone"));
+    // The class `Other` is meant, not what a class calls `Other` for itself.
+    let text = "struct Inner { using Other = typename std::conditional<true, int, char>::type; };\nvoid go() { Other::Alone(); }";
+    assert_eq!(shapes(text, "Alone"), ["shapes.h:Other::Alone"]);
+}
+
+#[test]
+fn a_cpp_template_parameter_is_no_type() {
+    // `Other` names whatever the caller gives.
+    assert!(!shapes_by_type("template <typename Other>\nvoid go(Other& value) { value.Alone(); }", "Alone"));
+    assert!(shapes_by_type("template <typename T>\nvoid go(Other& value) { value.Alone(); }", "Alone"));
+}
+
+#[test]
+fn a_cpp_method_outside_its_class_calls_its_own_members() {
+    let files = [("shapes.h", SHAPES), ("shapes.cpp", SHAPES_CPP)];
+    assert_eq!(link(&files, "shapes.cpp", "Count").0, ["shapes.cpp:Board::Count"]);
+    // `Board` has no `Alone`, and the one of an unrelated class is not meant.
+    assert_eq!(shapes("int Board::Total() { return Alone(); }", "Alone"), Vec::<String>::new());
+    // A test body is in no class that the parser can see.
+    assert_eq!(shapes("TEST_F(Other, Runs) { Alone(); }", "Alone"), ["shapes.h:Other::Alone"]);
+    // The class of that very name, not the one inside another class.
+    let files = [
+        ("send.h", "class Pool {\npublic:\n    class Sender { int Go(); int Work(int a) { return a; } };\n};\nclass Sender {\n    int Go();\n    int Work(int a);\n};\n"),
+        ("send.cpp", "#include \"send.h\"\nint Sender::Go() { return Work(1); }\nint Sender::Work(int a) { return a; }\n"),
+    ];
+    assert_eq!(link(&files, "send.cpp", "Work").0, ["send.cpp:Sender::Work"]);
+}
+
+#[test]
+fn a_cpp_pure_virtual_leads_to_what_implements_it() {
+    assert_eq!(shapes("void go(Shape& s) { s.Area(); }", "Area"), ["shapes.cpp:Square::Area"]);
+    assert_eq!(shapes("void go(Other& s) { s.Area(); }", "Area"), ["shapes.h:Other::Area"]);
+}
+
+#[test]
+fn a_function_written_with_its_namespace_is_no_method() {
+    let files = [
+        ("tool.h", "namespace tool { int Run(int a); }\n"),
+        ("tool.cpp", "#include \"tool.h\"\nint tool::Run(int a) { return a; }\n"),
+        ("use.cpp", "#include \"tool.h\"\nvoid go() { tool::Run(1); }\n"),
+        ("near.cpp", "#include \"tool.h\"\nvoid go() { other::Run(1); }\n"),
+    ];
+    assert_eq!(link(&files, "use.cpp", "Run").0, ["tool.cpp:tool::Run"]);
+    assert_eq!(link(&files, "near.cpp", "Run").0, Vec::<String>::new());
+}
+
+#[test]
 fn a_macro_the_parser_cannot_know_leaves_its_class_whole() {
     let all = ["Next", "Window", "move", "size"];
     let class = |inside: &str, before: &str| names(&[("window.h", &format!("{before}class Window {{\npublic:\n    int size() {{ return 1; }}\n{inside}}};\nclass Next {{ int move() {{ return 2; }} }};\n"))]);

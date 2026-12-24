@@ -263,6 +263,40 @@ pub fn calls_borrowed(blob: &[u8]) -> Result<BorrowedCalls<'_>> {
     Ok(calls)
 }
 
+impl<'a> BorrowedCalls<'a> {
+    /// The calls from here on by number, for a reader that needs another call than the next one.
+    pub fn by_number(&self) -> CallsByNumber<'a> {
+        let mut pos = self.pos;
+        let mut starts = Vec::with_capacity(self.left);
+        for _ in 0..self.left {
+            starts.push(pos as u32);
+            if next_borrowed(self.blob, &mut pos, self.ver, &self.strings).is_err() {
+                break;
+            }
+        }
+        CallsByNumber { blob: self.blob, ver: self.ver, strings: self.strings.clone(), starts }
+    }
+}
+
+/// The calls of a blob by number. Holds where each one starts, not the calls.
+pub struct CallsByNumber<'a> {
+    blob: &'a [u8],
+    ver: u8,
+    strings: Vec<&'a str>,
+    starts: Vec<u32>,
+}
+
+impl<'a> CallsByNumber<'a> {
+    pub fn get(&self, number: usize) -> Option<BorrowedCall<'a>> {
+        let mut pos = *self.starts.get(number)? as usize;
+        next_borrowed(self.blob, &mut pos, self.ver, &self.strings).ok()
+    }
+
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+}
+
 pub struct BorrowedCalls<'a> {
     blob: &'a [u8],
     pos: usize,

@@ -343,7 +343,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::C | Language::Cpp,
             "declaration" | "parameter_declaration",
         ) => true,
-        (Language::Cpp, "alias_declaration" | "type_definition" | "for_range_loop") => true,
+        (Language::Cpp, "alias_declaration" | "type_definition" | "for_range_loop" | "function_definition" | "template_declaration") => true,
         (
             Language::Php,
             "simple_parameter" | "property_promotion_parameter" | "assignment_expression",

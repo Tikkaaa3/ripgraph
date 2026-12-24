@@ -783,15 +783,23 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             py_prop_sets,
         )
     };
-    // C++: the default arguments of a function stand in the header that declares it.
+    // C++: the default arguments of a function stand where it is first declared: in a header, or
+    // in its class.
     let mut symbols: Vec<ResolverSymbol> = symbols;
     {
-        let is_source = |f: &&FileRecord| {
-            f.language == Language::Cpp && !matches!(Path::new(&f.path).extension().and_then(|e| e.to_str()), Some("h" | "hh" | "hpp" | "hxx"))
-        };
-        let sources: HashSet<i64> = files.iter().filter(is_source).map(|f| f.id).collect();
-        for s in symbols.iter_mut().filter(|s| s.kind == SymbolKind::Function && sources.contains(&s.file_id)) {
-            s.arity_min = 0;
+        let sources: HashSet<i64> = files.iter().filter(|f| f.language == Language::Cpp).map(|f| f.id).collect();
+        let of_source = |s: &&ResolverSymbol| sources.contains(&s.file_id) && matches!(s.kind, SymbolKind::Class | SymbolKind::Struct);
+        let mut bodies: HashMap<i64, Vec<(usize, usize)>> = HashMap::default();
+        for class in symbols.iter().filter(of_source) {
+            bodies.entry(class.file_id).or_default().push((class.start_line, class.end_line));
+        }
+        for s in symbols.iter_mut().filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && sources.contains(&s.file_id)) {
+            // A method that is written in its class shows them.
+            let in_body = s.kind == SymbolKind::Method
+                && bodies.get(&s.file_id).into_iter().flatten().any(|(start, end)| (*start..=*end).contains(&s.start_line));
+            if !in_body {
+                s.flags |= crate::store::SYM_FLAG_HIDDEN_DEFAULTS;
+            }
         }
     }
     let symbols = symbols;
@@ -2512,18 +2520,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .rsplit_once_cc()
             .or_else(|| s.qualified_name().rsplit_once('.'))
         {
-            if let Some(cls) = sym_by_file_qname.get(&(s.file_id, owner_qname)) {
-                if is_class_like(cls) {
-                    methods_by_class_id
-                        .entry((cls.id, s.name()))
-                        .or_default()
-                        .push(s);
-                }
+            if let Some(cls) = sym_by_file_qname.get(&(s.file_id, owner_qname)).filter(|cls| is_class_like(cls)) {
+                methods_by_class_id
+                    .entry((cls.id, s.name()))
+                    .or_default()
+                    .push(s);
             } else if s.kind == SymbolKind::Method && includes.contains_key(&s.file_id) {
                 outside.push((s, owner_qname));
             }
         }
     }
+    let mut cpp_class_of: HashMap<i64, Option<i64>> = HashMap::new();
     if !outside.is_empty() {
         let mut headers: Option<(i64, HashSet<i64>)> = None;
         for (s, owner) in outside {
@@ -2540,15 +2547,23 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         && file_by_id.get(&c.file_id).is_some_and(|f| f.language.is_c())
                 })
                 .collect();
+            let none = classes.is_empty();
             if classes.len() > 1 {
                 if headers.as_ref().is_none_or(|(of, _)| *of != s.file_id) {
                     headers = visible_headers(s.file_id, &includes).map(|set| (s.file_id, set));
                 }
                 let seen = headers.as_ref().map(|(_, set)| set);
-                classes.retain(|c| seen.is_some_and(|set| set.contains(&c.file_id)));
+                classes.retain(|c| c.file_id == s.file_id || seen.is_some_and(|set| set.contains(&c.file_id)));
+                // `Sender`, not the class `Pool::Sender`.
+                if classes.iter().any(|c| c.qualified_name() == owner) {
+                    classes.retain(|c| c.qualified_name() == owner);
+                }
             }
             if let [class] = classes.as_slice() {
                 methods_by_class_id.entry((class.id, s.name())).or_default().push(s);
+                cpp_class_of.insert(s.id, Some(class.id));
+            } else if none {
+                cpp_class_of.insert(s.id, None);
             }
         }
     }
@@ -2606,6 +2621,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .next()
                 .unwrap_or(supertype_name);
             let src_file_opt = file_by_id.get(file_id).copied();
+            // `class CScript : public CScriptBase` after `using CScriptBase = prevector<28, uint8_t>;`
+            let short_sup = field_type_by_owner
+                .get(&(short_sup, "="))
+                .filter(|_| src_file_opt.is_some_and(|f| f.language == Language::Cpp) && !known_class_names.contains(short_sup))
+                .and_then(|ty| ty.split('<').next()?.rsplit_cc().next())
+                .unwrap_or(short_sup);
             let src_is_t = src_file_opt.map(|f| f.is_test).unwrap_or(false)
                 || src_sym.map(|s| s.is_test).unwrap_or(false);
             if headers.as_ref().is_none_or(|(of, _)| of != file_id) {
@@ -3239,6 +3260,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         nested_by_file: &nested_by_file,
         syms_by_type_method: &syms_by_type_method,
         methods_by_class_id: &methods_by_class_id,
+        cpp_class_of: &cpp_class_of,
         path_to_id: &path_to_id,
         path_rank: &path_rank,
         stem_to_ids: &stem_to_ids,

@@ -146,14 +146,18 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
             let self_cls = sym_by_file_qname
                 .get(&(*file_id, owner))
                 .copied()
-                .filter(|s| repo.is_class_like(s));
+                .filter(|s| repo.is_class_like(s))
+                .or_else(|| cx.cpp_class_outside());
+            if src_file.language == Language::Cpp {
+                cx.cpp_own_members(found);
+            }
             if let Some(cls) = self_cls {
                 found.dispatch_class_id = Some(cls.id);
             }
             let candidate_qname_colon = format!("{}::{}", owner, callee_name);
             let candidate_qname_dot = format!("{}.{}", owner, callee_name);
             // Every same-file overload: Swift picks by argument labels below.
-            if matches!(
+            if found.resolved.is_empty() && matches!(
                 src_file.language,
                 Language::Java | Language::CSharp | Language::Cpp | Language::Swift
             ) {

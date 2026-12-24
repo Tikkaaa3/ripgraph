@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// More functions that the arguments leave open say nothing about the one that is called.
+const MOST_OVERLOADS: usize = 16;
+
 impl<'a> Call<'_, 'a> {
     /// The type whose member is called on a value of type `ty`. Follows `using` and `typedef`
     /// names and the `->` of a pointer class. No type for a member of the library, with whether it
@@ -10,20 +13,20 @@ impl<'a> Call<'_, 'a> {
         self.cpp_type_with(ty, self.callee_name.as_str(), self.recv_is_element)
     }
 
-    /// The type of `block.header`, from the type of `block` and the fields it goes through.
-    pub(super) fn cpp_chain_type(&self, chain: &str) -> Option<String> {
+    /// The type of a variable, or of a field that it leads to: `block.header`.
+    pub(super) fn cpp_type_of(&self, value: &str, barrel_cache: &mut BarrelCache) -> Option<String> {
         let &File { repo, ref recv_types, .. } = self.file;
-        let (first, fields) = chain.trim_start_lit("this.").split_once('.')?;
+        let mut names = value.trim_start_lit("this.").split('.');
+        let first = names.next()?;
         let owner = self.owner_caller.rsplit_once_cc().map(|(class, _)| class);
         let mut ty = match self.lookup_recv_bind(first) {
-            Some(bound) if bound.starts_with('@') => return None,
-            Some(bound) => bound.to_string(),
+            Some(bound) => self.cpp_bound_type(bound, barrel_cache)?,
             None => match recv_types.field(owner, first) {
                 Some((ty, TySource::Hierarchy | TySource::Scoped)) => ty.to_string(),
-                _ => self.cpp_header_global(first)?,
+                _ => self.cpp_header_global(first, false)?,
             },
         };
-        for field in fields.split('.') {
+        for field in names {
             let class = self.cpp_type_with(ty, field, false).ok()?;
             let class = class.split('<').next()?.rsplit_cc().next()?;
             if repo.field_owner_conflicts.contains(&(class, field)) {
@@ -34,13 +37,152 @@ impl<'a> Call<'_, 'a> {
         Some(ty)
     }
 
-    fn cpp_type_with(&self, mut ty: String, member: &str, element: bool) -> Result<String, bool> {
-        let &Repo { field_type_by_owner, field_owner_conflicts, known_class_names, subclasses_by_base, .. } = self.file.repo;
+    /// The type of a local variable, from what the parser wrote down for it (see `cpp_auto_type`).
+    pub(super) fn cpp_bound_type(&self, bound: &str, barrel_cache: &mut BarrelCache) -> Option<String> {
+        let Some(from) = bound.strip_prefix('@') else { return Some(bound.to_string()) };
+        let waiting = &self.file.waiting;
+        if waiting.get() > 12 {
+            return None;
+        }
+        waiting.set(waiting.get() + 1);
+        let ty = if let Some(of) = from.strip_prefix("each:") {
+            self.cpp_bound_type(of, barrel_cache).and_then(|ty| self.cpp_element_type(ty))
+        } else if let Some(value) = from.strip_prefix("of:") {
+            match value.strip_suffix("[]") {
+                Some(all) => self.cpp_type_of(all, barrel_cache).and_then(|ty| self.cpp_element_type(ty)),
+                None => self.cpp_type_of(value, barrel_cache),
+            }
+        } else {
+            let made = from.strip_prefix("made:").and_then(|made| made.split_once(':'));
+            let number = made.and_then(|(line, name)| self.file.call_on_line(line.parse().ok()?, name));
+            number.and_then(|number| self.type_of_call(number, barrel_cache))
+        };
+        waiting.set(waiting.get() - 1);
+        ty
+    }
+
+    /// The type of the elements of a list of the standard library. Those of a map are pairs.
+    fn cpp_element_type(&self, ty: String) -> Option<String> {
+        let mut list = ty.as_str();
         for _ in 0..4 {
+            list = self.file.repo.field_type_by_owner.get(&(list, "=")).copied().unwrap_or(list);
+        }
+        let (outer, held) = list.strip_prefix("std::")?.split_once('<')?;
+        (!outer.ends_with("map")).then(|| held.strip_suffix('>').map(str::to_string))?
+    }
+
+    /// `blocks.back()`, `node.at(i)`: what a list of the standard library holds.
+    pub(super) fn cpp_held_element(&self, barrel_cache: &mut BarrelCache) -> Option<String> {
+        if !matches!(self.callee_name.as_str(), "front" | "back" | "at" | "top") || self.recv_is_scope || self.recv_is_element {
+            return None;
+        }
+        let list = match self.made_receiver {
+            Some(made) => self.type_of_call(made, barrel_cache)?,
+            None => self.cpp_type_of(self.receiver?.as_str(), barrel_cache)?,
+        };
+        self.cpp_element_type(list)
+    }
+
+    /// The type of a library that the call makes: `QString("a")`, when the repo has nothing of that
+    /// name.
+    pub(super) fn cpp_library_result(&self) -> Option<String> {
+        let name = self.callee_name.as_str();
+        let free = self.receiver.is_none() || self.recv_is_scope;
+        // `memory_buffer()`, another name for a class, or a function that only a header declares.
+        if free && self.file.repo.field_type_by_owner.contains_key(&(name, "=")) {
+            return Some(name.to_string());
+        }
+        if let Some(ty) = self.cpp_header_global(name, true).filter(|_| free) {
+            return (ty != "std::function").then_some(ty);
+        }
+        (free && name.starts_with(|c: char| c.is_ascii_uppercase()) && !self.file.repo.syms_by_name.contains_key(name))
+            .then(|| name.to_string())
+    }
+
+    /// The class of the method that makes the call, when the method is defined outside it.
+    pub(super) fn cpp_class_outside(&self) -> Option<&'a ResolverSymbol> {
+        let &Repo { sym_by_id, cpp_class_of, .. } = self.file.repo;
+        sym_by_id.get(cpp_class_of.get(&self.src_sym_id?)?.as_ref()?).copied()
+    }
+
+    /// The class of the method that makes the call, and those around it.
+    fn cpp_own_classes(&self) -> Vec<i64> {
+        let &File { repo, file_id, .. } = self.file;
+        let &Repo { sym_by_file_qname, .. } = repo;
+        let mut classes = Vec::new();
+        let (mut file, mut name) = (*file_id, self.owner_caller);
+        if let Some(class) = self.cpp_class_outside() {
+            classes.push(class.id);
+            (file, name) = (class.file_id, class.qualified_name());
+        }
+        while let Some((outer, _)) = name.rsplit_once_cc() {
+            classes.extend(sym_by_file_qname.get(&(file, outer)).filter(|c| repo.is_class_like(c)).map(|c| c.id));
+            name = outer;
+        }
+        classes
+    }
+
+    /// `GetConsensus()` in a method: a member of its class, which hides a function of that name.
+    pub(super) fn cpp_own_members(&self, found: &mut Found<'a>) {
+        let &File { repo, .. } = self.file;
+        let callee = self.callee_name.as_str();
+        let mut classes = self.cpp_own_classes();
+        // `Iterator(p + 1)` in the class `Iterator` builds one: that is a call of the class too.
+        classes.retain(|id| repo.sym_by_id.get(id).is_none_or(|class| class.name() != callee));
+        for &class in &classes {
+            let own = repo.methods_by_class_id.get(&(class, callee)).cloned().unwrap_or_default();
+            let rule = if own.is_empty() { (0.94, "inherited_self_method") } else { (0.96, "self_method") };
+            let mut hits = if own.is_empty() { repo.resolve_method_in_base_ids(class, callee) } else { own };
+            self.cpp_overloads(&mut hits);
+            if hits.iter().any(|s| Some(s.id) != self.src_sym_id) {
+                hits.retain(|s| Some(s.id) != self.src_sym_id);
+            } else if let Some(this) = hits.first() {
+                return found.resolved.push((this, 0.95, "recursive"));
+            }
+            if !hits.is_empty() {
+                hits.truncate(if hits.len() > MOST_OVERLOADS { 0 } else { MOST_OVERLOADS });
+                return found.resolved.extend(hits.into_iter().map(|s| (s, rule.0, rule.1)));
+            }
+        }
+        // A pure virtual member. A visible function of that name comes first: nothing says that the
+        // class declares the member.
+        if self.receiver.is_some() || self.cpp_visible().is_empty() {
+            for class in classes.iter().filter_map(|id| repo.sym_by_id.get(id)) {
+                in_implementations(self, class, found);
+            }
+        }
+    }
+
+    /// Whether a call without a receiver may name `s`, once the members of the class around the
+    /// call were looked at: no member of another class, so `free(p)` is not `Arena::free`. The
+    /// constructors of a class come with it.
+    pub(super) fn cpp_names_bare(&self, s: &ResolverSymbol) -> bool {
+        let caller = self.owner_caller.rsplit_cc().next().unwrap_or("");
+        // `TEST_F(DBTest, Empty) { Put("a"); }` is in no class, but `Put` is one of `DBTest`.
+        let in_test_macro = || caller.len() > 3 && caller.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+        // The value of a member, in the body of its class.
+        let in_class_body = || self.caller_qname == "<module>" && s.file_id == *self.file.file_id;
+        // The class of the call may be one that the index has not found.
+        let same_class = || self.owner_caller.rsplit_once_cc().is_some_and(|(owner, _)| s.qualified_name().rsplit_once_cc().is_some_and(|(of, _)| of == owner));
+        if is_cpp_constructor(s) {
+            return false;
+        }
+        s.kind != SymbolKind::Method
+            || self.file.repo.cpp_class_of.get(&s.id) == Some(&None)
+            || in_test_macro()
+            || in_class_body()
+            || same_class()
+    }
+
+    fn cpp_type_with(&self, mut ty: String, member: &str, mut element: bool) -> Result<String, bool> {
+        let &Repo { field_type_by_owner, field_owner_conflicts, known_class_names, subclasses_by_base, .. } = self.file.repo;
+        for _ in 0..5 {
             if let Some(standard) = ty.strip_prefix("std::") {
                 let held = ty.split_once('<').and_then(|(_, t)| t.strip_suffix('>'));
                 if let Some(held) = held.filter(|_| element) {
-                    return Ok(held.to_string());
+                    // `std::vector<TxRef>`: what is called on one is a member of what it points to.
+                    (ty, element) = (held.to_string(), false);
+                    continue;
                 }
                 let standard = standard.split('<').next().unwrap_or(standard);
                 // `e.what()` on a `std::exception` can run the one of a class of the repo.
@@ -72,17 +214,16 @@ impl<'a> Call<'_, 'a> {
     }
 
     /// The type of a variable that a header declares outside every function
-    /// (`extern ArgsManager gArgs;`).
-    pub(super) fn cpp_header_global(&self, name: &str) -> Option<String> {
+    /// (`extern ArgsManager gArgs;`), or of what a function gives that a header or the file has.
+    pub(super) fn cpp_header_global(&self, name: &str, called: bool) -> Option<String> {
         let &File { repo, header_globals, .. } = &self.file;
-        if let Some(known) = header_globals.borrow().get(name) {
+        if let Some(known) = header_globals.borrow().get(&called).and_then(|names| names.get(name)) {
             return known.clone();
         }
-        let ty = self.file.imports_by_path().into_iter().flatten().find_map(|header| {
-            repo.module_bindings.get(header)?.get(name).filter(|ty| !ty.starts_with('@'))
-        });
+        let own = std::iter::once(self.file.file_id).filter(|_| called);
+        let ty = own.chain(self.file.imports_by_path().into_iter().flatten()).find_map(|file| repo.cpp_global(*file, name, called));
         let ty = ty.map(str::to_string);
-        header_globals.borrow_mut().insert(name.to_string(), ty.clone());
+        header_globals.borrow_mut().entry(called).or_default().insert(name.to_string(), ty.clone());
         ty
     }
 
@@ -92,7 +233,7 @@ impl<'a> Call<'_, 'a> {
     pub(super) fn cpp_visible(&self) -> Vec<&'a ResolverSymbol> {
         let &Call { file, ref callee_name, src_sym_id, .. } = self;
         let &File { repo, file_id, file_imports, .. } = file;
-        let &Repo { file_by_id, syms_by_name, includes, path_rank, .. } = repo;
+        let &Repo { file_by_id, syms_by_name, includes, path_rank, cpp_class_of, .. } = repo;
         let sees = |id: &i64| id == file_id || file_imports.is_some_and(|set| set.contains(id));
         let stem = |id: &i64| file_by_id.get(id).and_then(|f| Path::new(&f.path).file_stem());
         let mut hits: Vec<&ResolverSymbol> = syms_by_name
@@ -101,7 +242,7 @@ impl<'a> Call<'_, 'a> {
             .flatten()
             .copied()
             .filter(|s| {
-                matches!(s.kind, SymbolKind::Function | SymbolKind::Class | SymbolKind::Struct)
+                (matches!(s.kind, SymbolKind::Function | SymbolKind::Class | SymbolKind::Struct) || cpp_class_of.get(&s.id) == Some(&None))
                     && !s.is_nested_local()
                     && Some(s.id) != src_sym_id
                     && file_by_id.get(&s.file_id).is_some_and(|f| f.language.is_c())
@@ -116,13 +257,33 @@ impl<'a> Call<'_, 'a> {
         hits
     }
 
-    /// C++ overloads: those that take as many arguments as the call has, else those with default
-    /// arguments, which are not known where a function is defined apart from its header.
+    /// The class of that name, from the headers of the file when there are several.
+    pub(super) fn cpp_class_named(&self, name: &str) -> Option<&'a ResolverSymbol> {
+        let &File { repo, file_imports, .. } = self.file;
+        let of_name = repo.syms_by_name.get(name).into_iter().flatten().copied();
+        let is_c = |c: &&ResolverSymbol| repo.file_by_id.get(&c.file_id).is_some_and(|f| f.language.is_c());
+        let mut classes: Vec<&ResolverSymbol> = of_name.filter(|c| repo.is_class_like(c)).filter(is_c).collect();
+        if classes.len() > 1 {
+            classes.retain(|c| file_imports.is_some_and(|seen| seen.contains(&c.file_id)));
+        }
+        match classes.as_slice() {
+            [class] => Some(*class),
+            _ => None,
+        }
+    }
+
+    /// C++ overloads: those that take the arguments as they are written, else those that may do so
+    /// with a default argument from their header.
     pub(super) fn cpp_overloads(&self, hits: &mut Vec<&'a ResolverSymbol>) {
         let Some(count) = self.arg_count else { return };
         hits.retain(|s| s.matches_arity(count));
-        if hits.iter().any(|s| s.takes_exactly(count)) {
-            hits.retain(|s| s.takes_exactly(count));
+        if hits.iter().any(|s| s.shows_arity(count)) {
+            hits.retain(|s| s.shows_arity(count));
+        }
+        // `Params()`: where a function has the name of a class, a call means the function.
+        let is_class = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Class | SymbolKind::Struct);
+        if !hits.iter().all(is_class) {
+            hits.retain(|s| !is_class(&s));
         }
     }
 
@@ -146,17 +307,53 @@ impl<'a> Call<'_, 'a> {
     }
 }
 
+pub(super) fn is_cpp_constructor(s: &ResolverSymbol) -> bool {
+    let owner = s.qualified_name().rsplit_once_cc().map(|(owner, _)| owner.rsplit_cc().next().unwrap_or(owner));
+    s.kind == SymbolKind::Method && owner == Some(s.name())
+}
+
+impl<'a> Repo<'a> {
+    /// The type of a variable of a file, or of what a function gives when it is `called`.
+    fn cpp_global(&self, file: i64, name: &str, called: bool) -> Option<&'a str> {
+        let names = self.module_bindings.get(&file)?;
+        let defined = called.then(|| names.get(&format!("{name}()"))).flatten();
+        defined.or_else(|| names.get(name)).filter(|ty| !ty.starts_with('@'))
+    }
+
+    /// The type that a call of `callee` gives.
+    pub(super) fn cpp_returns(&self, callee: &'a ResolverSymbol) -> Option<&'a str> {
+        let name = callee.name();
+        if matches!(callee.kind, SymbolKind::Class | SymbolKind::Struct) {
+            return Some(name);
+        }
+        let owner = callee.qualified_name().rsplit_once_cc().map(|(owner, _)| owner.rsplit_cc().next().unwrap_or(owner));
+        if callee.kind != SymbolKind::Method || self.cpp_class_of.get(&callee.id) == Some(&None) {
+            return self.cpp_global(callee.file_id, name, true);
+        }
+        let owner = owner?;
+        if owner == name {
+            return Some(name);
+        }
+        let key = (owner, name);
+        if self.field_owner_conflicts.contains(&key) {
+            return None;
+        }
+        self.field_type_by_owner.get(&key).copied()
+    }
+}
+
 /// `fmt::format()`: a function of a namespace. `None` when the receiver is a type, else what ends
 /// the search, if it found no link.
 pub(super) fn on_cpp_namespace<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a>) -> Option<Option<CallResult>> {
-    let &Repo { syms_by_name, file_by_id, known_class_names, field_type_by_owner, .. } = cx.file.repo;
+    let &Repo { syms_by_name, file_by_id, known_class_names, field_type_by_owner, cpp_class_of, .. } = cx.file.repo;
     if !cx.recv_is_scope {
         return None;
     }
     let written = receiver.recv_raw.trim_start_lit("::");
     let tail = written.rsplit_cc().next().unwrap_or(written);
-    // `namespace fs = std::filesystem;`
-    let scope = field_type_by_owner.get(&(tail, "=")).copied().unwrap_or(written);
+    // `namespace fs = std::filesystem;`, but not a class that another one gives this name.
+    let alias = field_type_by_owner.get(&(tail, "=")).copied().filter(|_| !known_class_names.contains(tail));
+    let scope = alias.unwrap_or(written);
     if scope == "std" || scope.starts_with("std::") {
         return Some(Some(CallResult::Outside));
     }
@@ -167,7 +364,8 @@ pub(super) fn on_cpp_namespace<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found
     let callee = cx.callee_name.as_str();
     let inside = |s: &ResolverSymbol| {
         s.qualified_name().strip_suffix(callee).and_then(|q| q.strip_suffix("::")).is_some_and(|ns| {
-            ns.strip_suffix(scope).is_some_and(|outer| outer.is_empty() || outer.ends_with("::"))
+            // A macro may open the outer one: `fmt::detail::write()` is `detail::write` here.
+            ns.strip_suffix(scope).or_else(|| scope.strip_suffix(ns)).is_some_and(|outer| outer.is_empty() || outer.ends_with("::"))
         })
     };
     let seen = cx.cpp_visible();
@@ -180,7 +378,7 @@ pub(super) fn on_cpp_namespace<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found
     if hits.is_empty() {
         how = (0.55, "unique_global");
         hits = syms_by_name.get(callee).into_iter().flatten().copied().filter(|s| {
-            s.kind == SymbolKind::Function && s.exported && inside(s)
+            (s.kind == SymbolKind::Function || cpp_class_of.get(&s.id) == Some(&None)) && s.exported && inside(s)
                 && file_by_id.get(&s.file_id).is_some_and(|f| f.language.is_c())
         }).collect();
     }
@@ -188,7 +386,7 @@ pub(super) fn on_cpp_namespace<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found
         return Some(Some(CallResult::OutsideGuess));
     }
     cx.cpp_overloads(&mut hits);
-    if hits.is_empty() || hits.len() > 3 {
+    if hits.is_empty() || hits.len() > MOST_OVERLOADS {
         return Some(Some(CallResult::UnclearType));
     }
     found.resolved.extend(hits.into_iter().map(|s| (s, how.0, how.1)));
