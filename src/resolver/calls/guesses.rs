@@ -29,6 +29,8 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                     .unwrap_or(false)
         })
         .unwrap_or(false);
+    let is_rust_module = src_file.language == Language::Rust
+        && receiver.is_some_and(|on| crate::parser::is_rust_module_path(on.0));
     let dot_name_is_distinctive =
         (callee_name.contains('_') && callee_name.len() >= 7) || callee_name.len() >= 10;
     if found.resolved.is_empty()
@@ -71,6 +73,9 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                         )
                         && s.kind == SymbolKind::Method
                     {
+                        return false;
+                    }
+                    if is_rust_module && s.kind == SymbolKind::Method {
                         return false;
                     }
                     if receiver.is_none() && src_file.language.is_c() && !cx.cpp_names_bare(s) && !cpp::is_cpp_constructor(s) {

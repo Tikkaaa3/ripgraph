@@ -31,7 +31,10 @@ pub(super) fn on_rust_path<'a>(
         // A module is written with `::` (`env::`); a plain lower-case name (`env`) is a value.
         let is_value = !recv_raw.contains("::") && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
         let is_rust_stdlib_root = matches!(first_seg, "std" | "core" | "alloc");
-        let is_rust_stdlib_mod = matches!(
+        // `crate::ops::`, `my_crate::ops::`: a module of the repo, whatever its name.
+        let is_own_path = matches!(first_seg, "crate" | "self" | "super")
+            || clean_mod_recv.contains("::") && rust_crates.contains_key(first_seg);
+        let is_rust_stdlib_mod = !is_own_path && matches!(
             recv_tail,
             "fs" | "io"
                 | "env"
@@ -108,7 +111,13 @@ pub(super) fn on_rust_path<'a>(
         if is_rust_scoped_mod_call {
             // Prefer explicit `use` / `mod` binding first when single-segment (`state::foo()`),
             // otherwise resolve the scoped module path directly!
-            let inline_dst_fid = if !clean_mod_recv.contains("::") {
+            let is_module = crate::parser::is_rust_module_path(recv_raw.0);
+            let own_module = (is_module && (is_own_path || rust_crates.contains_key(first_seg)))
+                .then(|| rust_module_file(src_file, clean_mod_recv, path_to_id, rust_crates))
+                .flatten();
+            let inline_dst_fid = if own_module.is_some() {
+                own_module
+            } else if !clean_mod_recv.contains("::") {
                 file_imp_binds
                     .and_then(|m| m.get(clean_mod_recv))
                     .map(|(fid, _)| fid)

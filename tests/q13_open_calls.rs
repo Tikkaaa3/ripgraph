@@ -143,3 +143,16 @@ fn a_member_of_a_type_without_a_name_can_be_called_on_a_value() {
         assert_eq!(coverage(&files, spec), expected, "{}", files.iter().find(|f| spec.starts_with(f.0)).unwrap().1);
     }
 }
+
+#[test]
+fn a_function_of_a_rust_module_is_no_method() {
+    let glob = "pub struct Glob;\nimpl Glob {\n    pub fn from_text(s: &str) -> Glob { Glob }\n}\npub struct Other;\nimpl Other {\n    pub fn from_text(s: &str) -> Other { Other }\n}\n";
+    for (call, expected) in [("library::from_text(s)", "exact"), ("make(s).from_text(s)", "exact"), ("Vec::<Glob>::from_text(s)", "exact")] {
+        let user = format!("mod glob;\npub fn go(s: &str) {{\n    let x = {call};\n}}\n");
+        assert_eq!(coverage(&[("src/lib.rs", &user), ("src/glob.rs", glob)], "src/glob.rs:3"), expected, "{call}");
+    }
+    // The function itself can be meant.
+    let user = "mod text;\nmod other;\npub fn go(s: &str) {\n    library::from_text(s);\n}\n";
+    let files = [("src/lib.rs", user), ("src/text.rs", "pub fn from_text(s: &str) {}\n"), ("src/other.rs", "pub fn from_text(s: &str) {}\n")];
+    assert_eq!(coverage(&files, "src/text.rs:1"), "partial");
+}

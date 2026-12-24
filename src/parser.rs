@@ -946,6 +946,7 @@ fn parse_file_from_bytes_inner(
         ruby_locals: FastMap::default(),
         ruby_loose: Vec::new(),
         ruby_lets: FastSet::default(),
+        rust_inline_mods: FastSet::default(),
         seen_type_refs: FastSet::default(),
         local_reexports: FastSet::default(),
         ts_value_idents: FastSet::default(),
@@ -1156,6 +1157,19 @@ fn parse_file_from_bytes_inner(
     let lets = std::mem::take(&mut ctx.ruby_lets);
     let loose = std::mem::take(&mut ctx.ruby_loose);
     ctx.calls.extend(loose.into_iter().filter(|call| !lets.contains(call.callee_name.as_str())));
+
+    let mods = std::mem::take(&mut ctx.rust_inline_mods);
+    if !mods.is_empty() {
+        let imported: FastSet<&str> =
+            ctx.imports.iter().filter_map(|i| i.alias.as_deref().or(i.imported_name.as_deref())).collect();
+        for call in &mut ctx.calls {
+            let Some(on) = call.receiver.as_deref().filter(|on| is_rust_module_path(on)) else { continue };
+            let first = on.split("::").find(|name| *name != "self").unwrap_or("");
+            if mods.contains(first) && !imported.contains(first) {
+                call.receiver = Some("self::".to_string());
+            }
+        }
+    }
 
     // Swift: a call in a type body outside any function sits in a property (an initializer, a
     // computed getter, a wrapper attribute): that property is its caller, not the type, so
@@ -1903,6 +1917,8 @@ struct ExtractCtx<'a, 't> {
     /// of the file defines them.
     ruby_loose: Vec<ParsedCall>,
     ruby_lets: FastSet<&'a str>,
+    /// Rust: the modules that this file holds itself: `mod convert { .. }`.
+    rust_inline_mods: FastSet<&'a str>,
     seen_type_refs: FastSet<(String, String, usize)>,
     local_reexports: FastSet<&'a str>,
     ts_value_idents: FastSet<&'a str>,
@@ -2824,6 +2840,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                         });
                     }
                 }
+            } else if let Some(name) = node.child_by_field_id(ctx.ids.f_name) {
+                ctx.rust_inline_mods.insert(ctx.text(name).trim());
             }
         }
         (Language::Go, "import_spec") => {
@@ -13547,6 +13565,7 @@ fn extract_call<'a, 't>(
                             } else {
                                 clean_receiver(alhs)
                             };
+                            let a_recv = rust_path_in_file(a_recv, ctx);
                             if !a_recv.is_empty() {
                                 ctx.calls.push(ParsedCall {
                                     caller_qualified_name: ctx.current_caller(),
@@ -13634,6 +13653,7 @@ fn extract_call<'a, 't>(
         } else {
             clean_receiver(lhs)
         };
+        let recv_str = if ctx.language == Language::Rust { rust_path_in_file(recv_str, ctx) } else { recv_str };
         (Some(recv_str), rhs.trim())
     } else {
         (None, raw)
@@ -13791,6 +13811,39 @@ fn literal_receiver(on: Node, ctx: &ExtractCtx) -> Option<String> {
     Some(format!("{LITERAL_RECEIVER}{ty}"))
 }
 
+/// Whether a Rust receiver is the path of a module: `crate::`, `super::util`, `convert::`, not that
+/// of a type (`crate::Shell`, `i64::`).
+pub(crate) fn is_rust_module_path(receiver: &str) -> bool {
+    receiver.contains("::") && {
+        let path = receiver.strip_suffix("::").unwrap_or(receiver);
+        let last = path.rsplit("::").next().unwrap_or("");
+        path.split("::").all(is_ident)
+            && last.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+            && !matches!(
+                last,
+                "str" | "char" | "bool" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64"
+                    | "i128" | "isize" | "f32" | "f64"
+            )
+    }
+}
+
+/// A module path as it is written outside the inline modules of the file: in `mod tests { .. }`
+/// `super::` is the file itself.
+fn rust_path_in_file(path: String, ctx: &ExtractCtx) -> String {
+    if !path.starts_with("super::") || !is_rust_module_path(&path) {
+        return path;
+    }
+    let modules: Vec<&str> = path.strip_suffix("::").unwrap_or(&path).split("::").collect();
+    let outward = modules.iter().take_while(|m| **m == "super").count();
+    let inside = ctx.ancestors.iter().filter(|(node, ..)| ctx.kind_of(*node) == "mod_item").count();
+    match &modules[outward.min(inside)..] {
+        [] => "self::".to_string(),
+        ["super"] => "super::".to_string(),
+        rest if rest[0] == "super" || inside == 0 => rest.join("::"),
+        rest => format!("self::{}", rest.join("::")),
+    }
+}
+
 /// The receiver of the call whose name is token `i` of a macro, read from the tokens before it as
 /// `extract_call` reads it from a call outside of a macro, and the token of the call that made it.
 fn rust_macro_receiver(tokens: &[Node], i: usize, ctx: &ExtractCtx) -> (Option<String>, Option<usize>) {
@@ -13801,10 +13854,6 @@ fn rust_macro_receiver(tokens: &[Node], i: usize, ctx: &ExtractCtx) -> (Option<S
     let kind = |k: usize| ctx.kind_of(tokens[k]);
     let name = |k: usize| matches!(kind(k), "identifier" | "self" | "super" | "crate" | "primitive_type");
     if is(i - 1, "::") {
-        // `crate::out()`: the bare name, as nothing resolves such a path.
-        if matches!(kind(i - 2), "self" | "super" | "crate") {
-            return (None, None);
-        }
         let mut from = i;
         while from >= 2 && is(from - 1, "::") && name(from - 2) {
             from -= 2;
@@ -13814,7 +13863,8 @@ fn rust_macro_receiver(tokens: &[Node], i: usize, ctx: &ExtractCtx) -> (Option<S
         }
         let path: Vec<&str> = (from..i).step_by(2).map(|k| ctx.text(tokens[k])).collect();
         let is_module = path.len() == 1 && path[0].starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
-        return (Some(path.join("::") + if is_module { "::" } else { "" }), None);
+        let path = path.join("::") + if is_module { "::" } else { "" };
+        return (Some(rust_path_in_file(path, ctx)), None);
     }
     if !is(i - 1, ".") {
         return (None, None);
@@ -15498,6 +15548,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ruby_locals: FastMap::default(),
         ruby_loose: Vec::new(),
         ruby_lets: FastSet::default(),
+        rust_inline_mods: FastSet::default(),
         seen_type_refs: FastSet::default(),
         local_reexports: FastSet::default(),
         ts_value_idents: FastSet::default(),

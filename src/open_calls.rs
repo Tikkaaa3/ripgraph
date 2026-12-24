@@ -10,6 +10,7 @@ use crate::callblob::RawCall;
 use crate::graph::is_owner_type_kind;
 use crate::model::{FileRecord, Language, Symbol, SymbolKind};
 use crate::resolver::rust_sig_has_self_param;
+use crate::parser::is_rust_module_path;
 use crate::store::interface::{closed_to_other_files, is_csharp_extension, is_kotlin_extension, parse_param_arity};
 use crate::store::is_constructor_name;
 use std::collections::HashSet;
@@ -188,6 +189,8 @@ impl<'a> OpenCalls<'a> {
             // A function named like a type (`Job()`) looks like a constructor call in Kotlin and Swift.
             _ if builds => matches!(lang, Language::Kotlin | Language::Swift),
             Shape::Member if self.is_static && is_value(receiver) => false,
+            // `serde_json::from_str()` is a function of a module, never `Glob::from_str`.
+            Shape::Member if lang == Language::Rust && is_rust_module_path(receiver) => false,
             Shape::Member => !receiver.is_empty() || !needs_receiver(lang),
             Shape::Function if receiver.is_empty() || self.owner.is_some() || self.any_receiver => true,
             Shape::Function => match lang {

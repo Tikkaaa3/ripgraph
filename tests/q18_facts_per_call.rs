@@ -361,3 +361,56 @@ fn a_java_import_takes_the_nearest_copy_of_a_class() {
     let user = "lib-tests/test/com/a/base/ChecksTest.java";
     assert_eq!(link(&[(one, checks), (two, checks), (user, test)], user, "notNull"), [one, two].map(|p| format!("{p}:Checks::notNull")));
 }
+
+#[test]
+fn a_rust_path_leads_to_the_module_it_names() {
+    let root = "pub mod ops;\nmod version;\npub mod caller;\npub use version::version;\nuse std::fs;\npub fn top() {}\npub struct Shell;\nimpl Shell {\n    pub fn top(&self) {}\n    pub fn compile(&self) {}\n}\n";
+    let inline = "\nmod convert {\n    pub fn str_val() {}\n}\n";
+    let repo = |file: &str, text: String| {
+        let mut files = vec![
+            ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n".to_string()),
+            ("src/lib.rs", format!("{root}{inline}")),
+            ("src/ops/mod.rs", "pub fn compile() {}\n".to_string()),
+            ("src/version.rs", "pub fn version() {}\n".to_string()),
+            ("src/caller.rs", String::new()),
+            ("src/bin/tool/main.rs", "mod cli;\nmod ops;\npub fn top() {}\n".to_string()),
+            ("src/bin/tool/cli.rs", String::new()),
+            ("src/bin/tool/ops.rs", "pub fn compile() {}\n".to_string()),
+        ];
+        let at = files.iter().position(|f| f.0 == file).unwrap();
+        files[at].1.push_str(&text);
+        files
+    };
+    for (file, call, callee, target) in [
+        // Of the crate, also when a type of the file has a method of that name.
+        ("src/lib.rs", "crate::top()", "top", "src/lib.rs"),
+        ("src/lib.rs", "self::top()", "top", "src/lib.rs"),
+        ("src/lib.rs", "println!(\"{:?}\", crate::top())", "top", "src/lib.rs"),
+        ("src/caller.rs", "crate::version()", "version", "src/version.rs"),
+        ("src/caller.rs", "crate::ops::compile()", "compile", "src/ops/mod.rs"),
+        ("src/caller.rs", "app::ops::compile()", "compile", "src/ops/mod.rs"),
+        ("src/ops/mod.rs", "super::top()", "top", "src/lib.rs"),
+        // A module inside a file.
+        ("src/lib.rs", "convert::str_val()", "str_val", "src/lib.rs"),
+        ("src/caller.rs", "crate::convert::str_val()", "str_val", "src/lib.rs"),
+        // A binary has its own root.
+        ("src/bin/tool/cli.rs", "crate::top()", "top", "src/bin/tool/main.rs"),
+        ("src/bin/tool/cli.rs", "super::top()", "top", "src/bin/tool/main.rs"),
+        ("src/bin/tool/cli.rs", "crate::ops::compile()", "compile", "src/bin/tool/ops.rs"),
+        ("src/bin/tool/cli.rs", "app::ops::compile()", "compile", "src/ops/mod.rs"),
+        // The library, and a name that the module does not have.
+        ("src/lib.rs", "fs::copy()", "copy", ""),
+        ("src/lib.rs", "std::convert::identity()", "identity", ""),
+    ] {
+        let files = repo(file, format!("fn go() {{\n    {call};\n}}\n"));
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let expected = if target.is_empty() { vec![] } else { vec![format!("{target}:{callee}")] };
+        let (to, result) = links(&files, file, callee).swap_remove(0);
+        assert_eq!(to, expected, "{call} in {file}");
+        assert_eq!(result == CallResult::Outside, target.is_empty(), "{call} in {file}: {result:?}");
+    }
+    // `super` in a module inside a file is that file.
+    let files = repo("src/caller.rs", "fn helper() {}\nstruct A;\nimpl A {\n    fn helper(&self) {}\n}\nmod tests {\n    fn t() {\n        super::helper();\n    }\n}\n".to_string());
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    assert_eq!(link(&files, "src/caller.rs", "helper"), ["src/caller.rs:helper"]);
+}

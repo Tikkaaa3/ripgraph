@@ -1097,6 +1097,77 @@ pub(super) fn resolve_rust_exact_submodule(
     }
 }
 
+/// Rust: the folder of the modules of the crate that a file belongs to, and the file at its root:
+/// `src` and `src/lib.rs`, `src/bin/tool` and `src/bin/tool/main.rs`, `tests/it` and
+/// `tests/it/main.rs`. A file directly in `tests`, `examples`, `benches` or `src/bin` is a root.
+fn rust_crate_root<'p>(src_file: &'p FileRecord, path_to_id: &HashMap<&str, i64>) -> Option<(&'p str, i64)> {
+    let mut dir = parent_dir(&src_file.path);
+    if matches!(dir.rsplit('/').next(), Some("tests" | "examples" | "benches")) || dir == "src/bin" || dir.ends_with("/src/bin") {
+        return Some((dir, src_file.id));
+    }
+    loop {
+        for root in ["lib.rs", "main.rs"] {
+            let path = if dir.is_empty() { root.to_string() } else { format!("{dir}/{root}") };
+            if let Some(&id) = path_to_id.get(path.as_str()) {
+                return Some((dir, id));
+            }
+        }
+        if dir.is_empty() {
+            return None;
+        }
+        dir = parent_dir(dir);
+    }
+}
+
+/// Rust: the file that holds the module of a path of the own repo: `crate::a::b`, `super::a`,
+/// `self`, `my_crate::a`. A module inside a file (`mod b { .. }` in `a.rs`) leads to that file.
+/// `None` when the path starts with a module that is no file.
+pub(super) fn rust_module_file(
+    src_file: &FileRecord,
+    path: &str,
+    path_to_id: &HashMap<&str, i64>,
+    rust_crates: &HashMap<String, String>,
+) -> Option<i64> {
+    let mut path = path.split("::").peekable();
+    let first = path.next()?;
+    let (root_dir, root);
+    let mut modules: Vec<&str> = Vec::new();
+    if let Some(dir) = rust_crates.get(first) {
+        root_dir = dir.as_str();
+        root = try_match_file(&format!("{dir}/lib"), path_to_id)?;
+    } else {
+        (root_dir, root) = rust_crate_root(src_file, path_to_id)?;
+        if first != "crate" {
+            if src_file.id != root {
+                let own = src_file.path.strip_prefix(root_dir)?.trim_start_matches('/');
+                let own = own.strip_suffix(".rs")?;
+                modules.extend(own.strip_suffix("/mod").unwrap_or(own).split('/'));
+            }
+            match first {
+                "self" => {}
+                "super" => {
+                    modules.pop()?;
+                    while path.next_if_eq(&"super").is_some() {
+                        modules.pop()?;
+                    }
+                }
+                child => modules.push(child),
+            }
+        }
+    }
+    let of_root = modules.len();
+    modules.extend(path);
+    if modules.is_empty() {
+        return Some(root);
+    }
+    let prefix = if root_dir.is_empty() { String::new() } else { format!("{root_dir}/") };
+    (of_root.max(1)..=modules.len()).rev().find_map(|take| {
+        let file = format!("{prefix}{}", modules[..take].join("/"));
+        let is_file = |path: String| path_to_id.get(path.as_str()).copied();
+        is_file(format!("{file}.rs")).or_else(|| is_file(format!("{file}/mod.rs")))
+    })
+}
+
 /// Follow TS/JS barrel re-exports (`export * from './...'`, `export { Foo as Bar } from './...'`)
 /// up to depth 6 using memoized BFS so cross-package imports link straight to defining symbols.
 pub(super) fn resolve_through_barrels<'a>(

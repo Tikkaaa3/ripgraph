@@ -443,7 +443,10 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
         .unwrap_or(false);
     let is_common_name = ignored_calls.contains(callee_name.as_str());
     let is_rust_dot_call = src_file.language == Language::Rust && !recv_raw.contains("::");
+    // `crate::top()` is a function of a module, never the method of a type.
+    let is_module = src_file.language == Language::Rust && crate::parser::is_rust_module_path(recv_raw.0);
     if found.resolved.is_empty()
+        && !is_module
         && !is_super_recv
         && !found.is_self_recv_call
         && !recv_tail_is_type
@@ -524,7 +527,7 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                                 continue;
                             }
                         }
-                        if dst.file_private && dst.file_id != *file_id {
+                        if is_module && dst.kind == SymbolKind::Method || dst.file_private && dst.file_id != *file_id {
                             continue;
                         }
                         imp_hits.push(*dst);
