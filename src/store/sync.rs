@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct SyncInputs {
     symbols: HashMap<String, Vec<Definition>>,
     receiver_types: HashMap<String, Vec<(i64, String, String)>>,
+    /// The types that C and C++ `using` and `typedef` names stand for.
+    aliases: HashMap<String, Vec<(i64, String)>>,
     routes: HashSet<(i64, String)>,
     supertypes: Vec<(String, String)>,
 }
@@ -90,6 +92,10 @@ impl GraphStore {
                     inputs.receiver_types.entry(f.name().to_owned()).or_default().push(entry);
                 }
                 for (_, owner, field, ty) in decoded.field_types {
+                    if field == "=" {
+                        inputs.aliases.entry(owner).or_default().push((file, ty));
+                        continue;
+                    }
                     inputs.receiver_types.entry(field).or_default().push((file, owner, ty));
                 }
                 for (var, ty) in decoded.module_bindings {
@@ -148,8 +154,24 @@ impl GraphStore {
             .filter(|(_, name)| super::is_constructor_name(name))
             .map(|(owner, _)| last_segment(owner).to_owned())
             .collect();
+        // `using Input = A;`: another type of that name.
+        let mut renamed: HashSet<String> = changed_keys(&old.aliases, &new.aliases).into_iter().collect();
+        classes.extend(renamed.iter().cloned());
         if !classes.is_empty() || !built.is_empty() {
-            let bases = self.supertype_pairs(&old.supertypes)?;
+            let aliases = self.cpp_aliases(old)?;
+            // A name for a changed class is changed too, and one for that name.
+            let names_for = || aliases.iter().map(|(alias, class)| (class, alias));
+            classes.extend(reach(&classes, names_for()));
+            renamed.extend(reach(&renamed, names_for()));
+            let mut bases = self.supertype_pairs(&old.supertypes)?;
+            bases.extend(aliases);
+            if !renamed.is_empty() {
+                // `class Sub : public Input` has another base now, and what sees `Sub` other members.
+                let below = self.file_ids_of_classes_below(&renamed)?;
+                affected.extend(self.file_ids_including(below.clone())?);
+                affected.extend(below);
+                names.extend(renamed);
+            }
             names.extend(reach(&built, bases.iter().map(|(class, base)| (base, class))));
             names.extend(built);
             names.sort_unstable();
@@ -283,6 +305,44 @@ impl GraphStore {
             }
         }
         Ok(names.len())
+    }
+
+    /// `(name, class)` for every C++ `using` and `typedef` name and the classes in its type, those of
+    /// `old` included.
+    fn cpp_aliases(&self, old: &SyncInputs) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        let mut add = |alias: &str, ty: &str| {
+            let words = ty.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|word| !matches!(*word, "" | "std"));
+            out.extend(words.map(|class| (alias.to_owned(), class.to_owned())));
+        };
+        for (alias, types) in &old.aliases {
+            types.iter().for_each(|(_, ty)| add(alias, ty));
+        }
+        if self.has_resolver_inputs()? {
+            let mut stmt = self.conn.prepare(
+                "SELECT r.blob FROM resolver_inputs r JOIN files f ON f.id=r.file_id WHERE f.language IN ('c','cpp')",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                for (alias, ty) in resblob::aliases(row.get_ref(0)?.as_blob()?)? {
+                    add(&alias, &ty);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The files with a class that has one of these names as its base, itself or through others.
+    fn file_ids_of_classes_below(&self, names: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT file_id, symbol_qname, supertype_name FROM supertypes")?;
+        let rows = stmt.query_map([], |row| {
+            let last = |name: String| last_segment(&name).to_owned();
+            Ok((row.get(0)?, last(row.get(1)?), last(row.get(2)?)))
+        })?;
+        let rows = rows.collect::<rusqlite::Result<Vec<(i64, String, String)>>>()?;
+        let below = reach(names, rows.iter().map(|(_, class, base)| (base, class)));
+        let is_below = |base: &String| names.contains(base) || below.contains(base);
+        Ok(rows.iter().filter(|(_, _, base)| is_below(base)).map(|(file, _, _)| *file).collect())
     }
 
     /// `(class, base)` for every class, by last name, with the pairs in `old` added. A base known
@@ -447,6 +507,18 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// The names that these files give functions and types.
+    fn names_defined_in(&self, files: &[i64]) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM symbols WHERE file_id=?1 AND exported=1")?;
+        let mut out = Vec::new();
+        for file in files {
+            for name in stmt.query_map([file], |row| row.get(0))? {
+                out.push(name?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether the file imports what the stored one of that id does.
     fn same_imports(&self, id: i64, file: &crate::model::ParsedFile) -> Result<bool> {
         let mut stmt = self.conn.prepare_cached("SELECT raw_module FROM imports WHERE file_id=?1")?;
@@ -500,6 +572,8 @@ pub(crate) struct ChangeSet {
     go_dirs: HashSet<String>,
     /// The names of new C and C++ files.
     headers: HashSet<String>,
+    /// C and C++ files that include other files than before.
+    including: Vec<i64>,
     added: bool,
 }
 
@@ -598,7 +672,8 @@ impl ChangeSet {
             .into_iter()
             .collect();
         importers.extend(store.inherited_callers(&changed)?);
-        importers.extend(store.file_ids_including(chains)?);
+        importers.extend(store.file_ids_including(chains.clone())?);
+        chains.retain(|id| !deleted.contains(id));
         // A Go import links to every file of the package folder.
         if !go_packages.is_empty() {
             let peers = store.go_file_ids_in_dirs(&go_packages)?;
@@ -616,6 +691,7 @@ impl ChangeSet {
             packages,
             go_dirs,
             headers,
+            including: chains,
             added,
         }))
     }
@@ -659,6 +735,8 @@ impl ChangeSet {
         if !self.headers.is_empty() {
             affected.extend(store.file_ids_including(store.file_ids_naming_headers(&self.headers)?)?);
         }
+        // A call sees `policy.cpp` through `policy.h` once that file includes it.
+        affected.extend(store.file_ids_referencing_names(&store.names_defined_in(&self.including)?)?);
         if !self.packages.is_empty() {
             affected.extend(store.file_ids_importing_packages(self.packages)?);
         }

@@ -486,8 +486,17 @@ pub(crate) fn members_of_type(blob: &[u8], wanted: impl Fn(&str) -> bool) -> Res
     }
     let file = decode(0, 0, blob, ImportRows::None)?;
     let returns = file.fn_returns.iter().filter(|f| wanted(f.return_type())).map(|f| f.name().to_owned());
-    let fields = file.field_types.into_iter().filter(|f| wanted(&f.3)).map(|f| f.2);
+    let fields = file.field_types.into_iter().filter(|f| f.2 != "=" && wanted(&f.3)).map(|f| f.2);
     Ok(returns.chain(fields).collect())
+}
+
+/// What the `using` and `typedef` names of a C or C++ file stand for.
+pub(crate) fn aliases(blob: &[u8]) -> Result<Vec<(String, String)>> {
+    if !sections(super::unpack_blob(blob)?.as_ref())?.2.contains(&"=") {
+        return Ok(Vec::new());
+    }
+    let fields = decode(0, 0, blob, ImportRows::None)?.field_types;
+    Ok(fields.into_iter().filter(|f| f.2 == "=").map(|f| (f.1, f.3)).collect())
 }
 
 /// Decode one file's S2 resolver blob into the exact structures consumed by `resolver.rs`.

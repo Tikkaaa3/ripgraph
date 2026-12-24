@@ -255,6 +255,72 @@ fn ui_breaks_equal_link_weights_by_content() {
         .all(|pair| pair[0]["to"].as_str() < pair[1]["to"].as_str()));
 }
 
+/// The calls after a sync of these files. A new index of the folder has the same.
+fn synced_calls(root: &Path, paths: &[&str]) -> Vec<(String, String, String)> {
+    sync_files(root, &paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap();
+    let fresh = TempDir::new().unwrap();
+    for entry in fs::read_dir(root).unwrap().flatten().filter(|e| e.path().is_file()) {
+        fs::copy(entry.path(), fresh.path().join(entry.file_name())).unwrap();
+    }
+    index_repo(fresh.path(), 0, true).unwrap();
+    assert_eq!(edges(root, "calls"), edges(fresh.path(), "calls"), "{paths:?}");
+    edges(root, "calls")
+}
+
+#[test]
+fn sync_follows_a_cpp_name_for_a_type() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for (file, text) in [
+        ("a.h", "struct A { void go(); };\n"),
+        ("a.cpp", "#include \"a.h\"\nvoid A::go() {}\n"),
+        ("b.h", "struct B { void go(); };\n"),
+        ("b.cpp", "#include \"b.h\"\nvoid B::go() {}\n"),
+        ("names.h", "#include \"a.h\"\n#include \"b.h\"\nusing Input = A;\n"),
+        ("more.h", "#include \"names.h\"\nusing Inner = Input;\n"),
+        ("sub.h", "#include \"more.h\"\nclass Sub : public Inner { public: void run(); };\n"),
+        ("sub.cpp", "#include \"sub.h\"\nvoid Sub::run() { go(); }\n"),
+        ("main.cpp", "#include \"more.h\"\nvoid run(Inner& in) { in.go(); }\n"),
+    ] {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    let to = |class: &str| {
+        let target = format!("{}.cpp", class.to_lowercase());
+        ["main.cpp", "sub.cpp"].map(|file| (file.to_string(), target.to_string(), format!("{class}::go"))).to_vec()
+    };
+    assert_eq!(edges(root, "calls"), to("A"));
+    write(root, "names.h", "#include \"a.h\"\n#include \"b.h\"\nusing Input = B;\n");
+    assert_eq!(synced_calls(root, &["names.h"]), to("B"));
+    // The name goes away, and comes back as a `typedef`.
+    write(root, "names.h", "#include \"a.h\"\n#include \"b.h\"\n");
+    synced_calls(root, &["names.h"]);
+    write(root, "names.h", "#include \"a.h\"\n#include \"b.h\"\ntypedef A Input;\n");
+    assert_eq!(synced_calls(root, &["names.h"]), to("A"));
+}
+
+#[test]
+fn sync_revisits_calls_of_a_source_that_starts_to_include_its_header() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let body = "int limit(int a) { return a; }\n";
+    for (file, text) in [
+        ("policy.h", "int limit(int a);\n"),
+        ("policy.cpp", body),
+        ("other.cpp", "namespace other { int limit(int a) { return a + 1; } }\n"),
+        ("third.cpp", "namespace third { int limit(int a) { return a + 2; } }\n"),
+        ("main.cpp", "#include \"policy.h\"\nint run() { return limit(1); }\n"),
+    ] {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    write(root, "policy.cpp", &format!("#include \"policy.h\"\n{body}"));
+    let to = vec![("main.cpp".to_string(), "policy.cpp".to_string(), "limit".to_string())];
+    assert_eq!(synced_calls(root, &["policy.cpp"]), to);
+    write(root, "policy.cpp", body);
+    synced_calls(root, &["policy.cpp"]);
+}
+
 #[test]
 fn sync_revisits_files_that_see_a_header_through_others() {
     let start = [
@@ -274,16 +340,7 @@ fn sync_revisits_files_that_see_a_header_through_others() {
     index_repo(root, 0, true).unwrap();
     let to = |target: &str| vec![("main.c".to_string(), target.to_string(), "area".to_string())];
     assert_eq!(edges(root, "calls"), to("near.h"));
-    let sync = |paths: &[&str]| {
-        sync_files(root, &paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap();
-        let fresh = TempDir::new().unwrap();
-        for entry in fs::read_dir(root).unwrap().flatten().filter(|e| e.path().is_file()) {
-            fs::copy(entry.path(), fresh.path().join(entry.file_name())).unwrap();
-        }
-        index_repo(fresh.path(), 0, true).unwrap();
-        assert_eq!(edges(root, "calls"), edges(fresh.path(), "calls"), "{paths:?}");
-        edges(root, "calls")
-    };
+    let sync = |paths: &[&str]| synced_calls(root, paths);
     // Two headers away: one includes something else, moves, and comes back.
     write(root, "mid.h", "#include \"far.h\"\n");
     assert_eq!(sync(&["mid.h"]), to("far.h"));
