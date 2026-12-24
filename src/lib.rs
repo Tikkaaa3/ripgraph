@@ -193,19 +193,36 @@ const LARGE_PARSE_MIN: i64 = 64 * 1024;
 /// files to slow Prometheus and Laravel by half or more.
 const LARGE_PARSE_BUDGET: i64 = 1024 * 1024;
 
-/// What a file counts against [`LARGE_PARSE_BUDGET`]: its bytes, or half of them for a Swift or
-/// Java file once there are 12 parse threads. The budget caps tree memory, and Swift and Java
-/// trees hold about 0.21 nodes per source byte against 0.49 for JavaScript and 0.32 for PHP, so
-/// two MiB of them stay under the trees one MiB of JavaScript builds. On a many-core machine one
-/// MiB serialized swift-package-manager (40 files over 64 KiB, 5.8 MB; wall time doubled with
-/// most threads idle). A two-MiB budget for every language raised the three.js peak by 65 MB on
-/// 16 threads, so the denser languages keep one MiB.
+/// What a file counts against [`LARGE_PARSE_BUDGET`]: its bytes, or half of them for a Swift, Java,
+/// C or C++ file once there are 12 parse threads. The budget caps tree memory, and the trees of
+/// these languages hold 0.20 to 0.24 nodes per source byte against 0.32 for PHP and 0.34 to 0.49 for
+/// JavaScript, so two MiB of them stay near the trees one MiB of JavaScript builds. On a many-core
+/// machine one MiB serialized swift-package-manager (40 files over 64 KiB, 5.8 MB; wall time doubled
+/// with most threads idle) and redis (55 files, 8.6 of its 15.9 MB). A two-MiB budget for every
+/// language raised the three.js peak by 65 MB on 16 threads, so the denser languages keep one MiB.
 fn large_parse_cost(rel_path: &str, size: i64) -> i64 {
-    let sparse = rel_path.ends_with(".swift") || rel_path.ends_with(".java");
+    let sparse = matches!(
+        rel_path.rsplit_once('.').map(|(_, extension)| extension),
+        Some("swift" | "java" | "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx")
+    );
     if sparse && rayon::current_num_threads() >= 12 {
         size / 2
     } else {
         size
+    }
+}
+
+#[test]
+fn c_files_count_half_only_with_many_threads() {
+    let cost = |threads: usize, path: &str| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| large_parse_cost(path, 200_000))
+    };
+    for path in ["src/server.c", "src/server.h", "a.cpp", "b/A.java", "A.swift"] {
+        assert_eq!((cost(16, path), cost(8, path)), (100_000, 200_000), "{path}");
+    }
+    for path in ["build/three.js", "a.php", "a.go", "cpp", "src/a.cs"] {
+        assert_eq!(cost(16, path), 200_000, "{path}");
     }
 }
 
