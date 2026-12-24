@@ -343,3 +343,21 @@ fn a_ruby_name_without_brackets_outside_a_method_is_a_call() {
     assert_ne!(links(&files, "a_spec.rb", "params")[0].1, CallResult::Outside);
     assert_eq!(link(&files, "a_spec.rb", "output"), [""; 0]);
 }
+
+#[test]
+fn a_java_import_takes_the_nearest_copy_of_a_class() {
+    let checks = "package com.a.base;\npublic class Checks {\n  public static void notNull(Object x) {}\n}\n";
+    let test = "package com.a.base;\nimport static com.a.base.Checks.notNull;\nclass ChecksTest {\n  void t() { notNull(1); }\n}\n";
+    let main = "lib/src/com/a/base/Checks.java";
+    let copy = "android/lib/src/com/a/base/Checks.java";
+    // No folder in common with either: the one nearest to the root.
+    let user = "lib-tests/test/com/a/base/ChecksTest.java";
+    assert_eq!(link(&[(main, checks), (copy, checks), (user, test)], user, "notNull"), [format!("{main}:Checks::notNull")]);
+    // One of them is in the same tree.
+    let user = "android/lib-tests/test/com/a/base/ChecksTest.java";
+    assert_eq!(link(&[(main, checks), (copy, checks), (user, test)], user, "notNull"), [format!("{copy}:Checks::notNull")]);
+    // Two that are equally near: it can be either.
+    let (one, two) = ("one/src/com/a/base/Checks.java", "two/src/com/a/base/Checks.java");
+    let user = "lib-tests/test/com/a/base/ChecksTest.java";
+    assert_eq!(link(&[(one, checks), (two, checks), (user, test)], user, "notNull"), [one, two].map(|p| format!("{p}:Checks::notNull")));
+}

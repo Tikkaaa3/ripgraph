@@ -319,8 +319,7 @@ pub(super) fn jvm_class_file(
     declared: &DeclaredPackages,
 ) -> Option<i64> {
     let (package, class) = jvm_import_parts(raw);
-    let mut best: Option<(usize, i64)> = None;
-    let mut found = 0usize;
+    let mut best: Option<((usize, std::cmp::Reverse<usize>), i64)> = None;
     let mut tied = false;
     for &id in stem_to_ids.get(class)? {
         let Some(f) = file_by_id.get(&id).filter(|f| f.id != src_file.id) else {
@@ -334,19 +333,20 @@ pub(super) fn jvm_class_file(
         if !named {
             continue;
         }
-        found += 1;
-        let depth = crate::graph::shared_dir_prefix_depth(&src_file.path, &f.path);
+        // Several source trees hold the class: the nearest one. With no folder in common it is the
+        // one nearest to the root: `guava-tests/` tests `guava/`, not `android/guava/`.
+        let shared = crate::graph::shared_dir_prefix_depth(&src_file.path, &f.path);
+        let near = (shared, std::cmp::Reverse(f.path.matches('/').count()));
         match best {
-            Some((d, _)) if depth < d => {}
-            Some((d, _)) if depth == d => tied = true,
+            Some((other, _)) if near < other => {}
+            Some((other, _)) if near == other => tied = true,
             _ => {
-                best = Some((depth, id));
+                best = Some((near, id));
                 tied = false;
             }
         }
     }
-    // Several source sets hold the class (guava's `android/` copy): the nearest one.
-    best.filter(|&(depth, _)| found == 1 || (depth >= 1 && !tied)).map(|(_, id)| id)
+    best.filter(|_| !tied).map(|(_, id)| id)
 }
 
 /// Java and Kotlin: a name written like a class (`Path`, `T`), not like a method or a constant
