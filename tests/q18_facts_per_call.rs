@@ -691,3 +691,20 @@ fn a_sync_knows_what_an_unchanged_swift_extension_gives_a_type() {
     assert_ne!(after("Sources/App/E.swift", "import Net\nextension Work {}\n"), provider);
     assert_eq!(after("Sources/App/E.swift", extension), provider);
 }
+
+#[test]
+fn a_kotlin_file_sees_the_versions_of_its_own_platforms() {
+    let version = |name: &str| format!("package p\nactual fun make(a: Int): Int = {name}\n");
+    let sets = ["jvm", "nonJvm", "js", "wasmJs", "posix", "jvmAndPosix", "web", "linux", "darwin"];
+    let seen = |caller: &str| {
+        let mut files = vec![(format!("m/{caller}/src/p/Use.kt"), "package p\nfun use() {\n  make(1)\n}\n".to_string())];
+        files.extend(sets.iter().map(|set| (format!("m/{set}/src/p/Make.{set}.kt"), version("1"))));
+        let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+        let targets = link(&files, files[0].0, "make");
+        let mut found: Vec<String> = targets.iter().map(|t| t.split('/').nth(1).unwrap().to_string()).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(seen("js"), ["js", "nonJvm", "web"]);
+    assert_eq!(seen("jvm"), ["jvm", "jvmAndPosix"]);
+}

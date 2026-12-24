@@ -108,73 +108,66 @@ pub(super) fn prefer_caller_tree<T>(cands: &mut Vec<T>, caller_path: &str, paths
     cands.retain(|_| *k.next().unwrap_or(&true));
 }
 
-/// The platform family of a Kotlin multiplatform source set named in `path` (`ktor-io/jvm/src`,
-/// `okio/src/nativeMain/kotlin`): 1 JVM, 2 JS/Wasm, 3 native; 0 for common, mixed or unknown sets.
-pub(super) fn kotlin_platform_family(path: &str) -> u8 {
+/// The platforms that a Kotlin source set is built for, one bit each: JVM and Android 1, JS 2, Wasm in
+/// a browser 4, Wasm elsewhere 8, Linux 16, Apple 32, Windows 64, Android native 128. None for a name
+/// that says nothing about it.
+fn kotlin_platforms_of_set(set: &str) -> Option<u8> {
+    const NATIVE: u8 = 16 | 32 | 64 | 128;
+    let starts = |names: &[&str]| names.iter().any(|name| set.starts_with(name));
+    Some(match set {
+        "common" => u8::MAX,
+        // Compose means the JVM by it, others Linux, macOS and Windows.
+        "desktop" => 1 | 16 | 32 | 64,
+        "js" => 2,
+        "wasmJs" => 4,
+        "wasmWasi" => 8,
+        "wasm" => 4 | 8,
+        "web" => 2 | 4,
+        "jsAndWasmShared" => 2 | 4 | 8,
+        "native" | "posix" => NATIVE,
+        "nix" => 16 | 32 | 128,
+        "unix" => 16 | 32,
+        _ => match (set.strip_prefix("non"), set.split_once("And")) {
+            (Some(other), _) => !kotlin_platforms_of_set(&lower_first(other))?,
+            (_, Some((a, b))) => kotlin_platforms_of_set(a)? | kotlin_platforms_of_set(&lower_first(b))?,
+            _ if starts(&["androidNative"]) => 128,
+            _ if starts(&["jvm", "android"]) => 1,
+            _ if starts(&["linux"]) => 16,
+            _ if starts(&["darwin", "apple", "ios", "macos", "tvos", "watchos"]) => 32,
+            _ if starts(&["mingw", "windows"]) => 64,
+            _ => return None,
+        },
+    })
+}
+
+fn lower_first(name: &str) -> String {
+    let mut chars = name.chars();
+    chars.next().map_or(String::new(), |first| first.to_lowercase().chain(chars).collect())
+}
+
+/// The platforms that a Kotlin file is built for (`kotlin_platforms_of_set`).
+fn kotlin_platforms(path: &str) -> u8 {
     let segs: Vec<&str> = path.split('/').collect();
     for (i, seg) in segs.iter().enumerate() {
         // `<set>/src`, `<set>/test` (ktor layout) or `src/<set>Main` (Gradle default).
-        let set = if matches!(segs.get(i + 1), Some(&"src") | Some(&"test")) && i + 1 < segs.len() - 1 {
-            *seg
+        let set = if matches!(segs.get(i + 1), Some(&"src") | Some(&"test")) && i + 2 < segs.len() {
+            Some(*seg)
         } else if i > 0 && segs[i - 1] == "src" {
-            seg.strip_suffix("Main").or_else(|| seg.strip_suffix("Test")).unwrap_or("")
+            seg.strip_suffix("Main").or_else(|| seg.strip_suffix("Test"))
         } else {
-            continue;
-        };
-        let fam = match set {
-            "jvm" | "android" | "desktop" | "jvmAndAndroid" => 1,
-            "js" | "wasmJs" | "wasmWasi" | "wasm" | "web" | "jsAndWasmShared" => 2,
-            "posix" | "nix" | "linux" | "darwin" | "windows" | "mingw" | "native" | "ios" | "macos"
-            | "tvos" | "watchos" | "apple" | "linuxX64" | "linuxArm64" | "macosX64" | "macosArm64"
-            | "mingwX64" => 3,
-            _ => 0,
+            None
         };
         // A module directory before `src` (`okio/src/jvmMain`) names no set: keep looking.
-        if fam != 0 || set.starts_with("common") {
-            return fam;
+        if let Some(platforms) = set.and_then(kotlin_platforms_of_set) {
+            return platforms;
         }
     }
-    0
+    u8::MAX
 }
 
-/// A Kotlin file at `caller` can see a declaration at `decl`: their source sets are not of two
-/// different platform families.
+/// A Kotlin file at `caller` can see a declaration at `decl`: some platform has both.
 pub(super) fn kotlin_platforms_compatible(caller: &str, decl: &str) -> bool {
-    let (a, b) = (kotlin_platform_family(caller), kotlin_platform_family(decl));
-    // `nonJvmMain` / `nonWasmMain`: every platform but the named one, so a JVM caller never sees
-    // a `nonJvm` declaration (nor a `nonJvm` caller a JVM one).
-    fn source_set(p: &str) -> Option<&str> {
-        let mut prev = "";
-        for seg in p.split('/') {
-            if prev == "src" {
-                if let Some(set) = seg.strip_suffix("Main").or_else(|| seg.strip_suffix("Test")) {
-                    return Some(set);
-                }
-            }
-            prev = seg;
-        }
-        None
-    }
-    let excludes = |non_set: Option<&str>, other: &str, other_family: u8| -> bool {
-        let Some(excluded) = non_set.and_then(|s| s.strip_prefix("non")) else {
-            return false;
-        };
-        let other_set = source_set(other).unwrap_or("");
-        match excluded {
-            "Jvm" => other_family == 1,
-            "Native" => other_family == 3,
-            "Js" => other_set == "js",
-            "Wasm" => other_set.starts_with("wasm"),
-            "Apple" => matches!(other_set, "apple" | "ios" | "macos" | "tvos" | "watchos" | "darwin")
-                || other_set.starts_with("ios")
-                || other_set.starts_with("macos"),
-            _ => false,
-        }
-    };
-    if excludes(source_set(decl), caller, a) || excludes(source_set(caller), decl, b) {
-        return false;
-    }
-    a == 0 || b == 0 || a == b
+    kotlin_platforms(caller) & kotlin_platforms(decl) != 0
 }
 
 pub(super) fn parent_dir(rel_path: &str) -> &str {
