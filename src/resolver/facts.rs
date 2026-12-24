@@ -120,6 +120,24 @@ pub(super) fn common_names(language: Language) -> HashSet<&'static str> {
 }
 
 /// Whether methods of one name in one class are told apart by the number of arguments.
+/// C++ library classes whose `->` gives the value they hold.
+pub(crate) fn is_cpp_pointer_class(name: &str) -> bool {
+    matches!(
+        name,
+        "shared_ptr" | "unique_ptr" | "weak_ptr" | "optional" | "scoped_ptr" | "intrusive_ptr" | "not_null"
+    )
+}
+
+/// The members those classes have themselves (`ptr.reset()`).
+pub(super) fn is_cpp_pointer_member(name: &str) -> bool {
+    matches!(
+        name,
+        "get" | "reset" | "release" | "swap" | "use_count" | "lock" | "expired" | "owner_before"
+            | "get_deleter" | "has_value" | "value" | "value_or" | "emplace" | "and_then" | "transform"
+            | "or_else"
+    )
+}
+
 pub(super) fn picks_by_arg_count(language: Language) -> bool {
     matches!(language, Language::CSharp | Language::Cpp | Language::Java)
 }

@@ -66,6 +66,9 @@ pub(super) fn link_call<'c>(
     kotlin_extensions(cx, kt_last_resolved, &mut found);
     by_unique_name(cx, &mut found);
     drop_library_names(cx, &mut found);
+    if language == Language::Cpp {
+        cx.cpp_constructors(&mut found);
+    }
     add_overrides(cx, &mut found);
     narrow(cx, &mut found);
     if language == Language::Kotlin && !found.resolved.is_empty() {

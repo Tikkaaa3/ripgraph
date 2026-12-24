@@ -20,6 +20,7 @@ pub(super) fn link_new(
     let &Repo {
         file_by_id, sym_by_id, syms_by_name, syms_by_file_name, syms_by_type_method,
         known_class_names, library_types, barrel_star, barrel_named, swift_targets, swift_sigs,
+        methods_by_class_id,
         ..
     } = repo;
     // Kotlin: `Deflater(nowrap = true)` inside a class that declares `fun Deflater(..)`
@@ -387,6 +388,17 @@ pub(super) fn link_new(
                 continue;
             }
             let mut found_for_cls = false;
+            // A C++ constructor may be defined in another file than its class.
+            if src_file.language == Language::Cpp {
+                let mut made: Vec<&ResolverSymbol> =
+                    methods_by_class_id.get(&(cls.id, cm)).cloned().unwrap_or_default();
+                made.retain(|s| Some(s.id) != src_sym_id);
+                cx.cpp_overloads(&mut made);
+                if made.len() <= 3 {
+                    ctor_hits.extend(made.into_iter().map(|s| (s, w, reason)));
+                }
+                continue;
+            }
             if let Some(list) = syms_by_file_name.get(&(cls.file_id, cm)) {
                 for s in list {
                     if s.kind == SymbolKind::Method

@@ -55,6 +55,9 @@ pub(super) fn on_receiver<'a>(
 ) -> Option<CallResult> {
     let receiver = &Receiver::new(cx, recv_raw);
     ruby_writer(cx, receiver, found);
+    if let Some(ended) = on_cpp_namespace(cx, receiver, found) {
+        return ended;
+    }
     on_own_class(cx, receiver, found);
     if let Some(result) = outside_import(cx, receiver, found) {
         return Some(result);

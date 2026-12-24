@@ -343,6 +343,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::C | Language::Cpp,
             "declaration" | "parameter_declaration",
         ) => true,
+        (Language::Cpp, "alias_declaration" | "type_definition" | "for_range_loop") => true,
         (
             Language::Php,
             "simple_parameter" | "property_promotion_parameter" | "assignment_expression",
@@ -412,7 +413,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 | Language::C
                 | Language::Cpp,
             "call_expression"
-        ) | (Language::Cpp, "new_expression")
+        ) | (Language::Cpp, "new_expression" | "field_initializer")
             | (Language::Python, "call")
             | (Language::Ruby, "call" | "identifier")
             | (

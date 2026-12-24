@@ -92,3 +92,75 @@ fn a_go_test_file_sees_the_other_test_files_of_its_folder() {
     // Code that is not a test never sees them.
     assert_eq!(link(&files, "a/a.go", "newMock").0, Vec::<String>::new());
 }
+
+const HASHES: &str = "class Header {\npublic:\n    int GetHash() const;\n};\nclass Block : public Header {\npublic:\n    int size() const { return 1; }\n};\nclass Tx {\npublic:\n    int GetHash() const { return 2; }\n    int size() const { return 3; }\n    void reset() {}\n};\nusing TxRef = std::shared_ptr<const Tx>;\nextern Block gBlock;\n";
+const HASHES_CPP: &str = "#include \"hashes.h\"\nint Header::GetHash() const { return 1; }\n";
+
+/// The link of `callee` in a function of `use.cpp` with these parameters.
+fn cpp(params: &str, body: &str, callee: &str) -> (Vec<String>, CallResult) {
+    let text = format!("#include \"hashes.h\"\nvoid go({params}) {{\n    {body}\n}}\n");
+    link(&[("hashes.h", HASHES), ("hashes.cpp", HASHES_CPP), ("use.cpp", &text)], "use.cpp", callee)
+}
+
+#[test]
+fn a_cpp_member_defined_outside_its_class_is_inherited() {
+    let header = (vec!["hashes.cpp:Header::GetHash".to_string()], CallResult::Linked);
+    assert_eq!(cpp("const Block& b", "b.GetHash();", "GetHash"), header);
+    assert_eq!(cpp("const Header& b", "b.GetHash();", "GetHash"), header);
+    assert_eq!(cpp("const Tx& b", "b.GetHash();", "GetHash").0, ["hashes.h:Tx::GetHash"]);
+}
+
+#[test]
+fn a_cpp_pointer_gives_what_it_points_to() {
+    let header = (vec!["hashes.cpp:Header::GetHash".to_string()], CallResult::Linked);
+    assert_eq!(cpp("const std::shared_ptr<const Block>& b", "b->GetHash();", "GetHash"), header);
+    assert_eq!(cpp("", "auto b = std::make_unique<Block>(); b->GetHash();", "GetHash"), header);
+    assert_eq!(cpp("TxRef t", "t->GetHash();", "GetHash").0, ["hashes.h:Tx::GetHash"]);
+    // A member of the pointer itself, and a class that holds many.
+    assert_eq!(cpp("std::shared_ptr<Tx> t", "t.reset();", "reset"), (vec![], CallResult::OutsideGuess));
+    assert_eq!(cpp("std::vector<Tx> all", "all.size();", "size").0, Vec::<String>::new());
+}
+
+#[test]
+fn a_cpp_global_has_the_type_its_header_declares() {
+    assert_eq!(cpp("", "gBlock.GetHash();", "GetHash").0, ["hashes.cpp:Header::GetHash"]);
+    // A local of that name is another value.
+    assert_eq!(cpp("Tx gBlock", "gBlock.GetHash();", "GetHash").0, ["hashes.h:Tx::GetHash"]);
+}
+
+const RATES: &str = "class Rate {\npublic:\n    Rate();\n    explicit Rate(int sats);\n    int GetFee() const;\n};\nstruct Entry {\n    Rate rate;\n    std::vector<Rate> rates;\n};\nclass Pool {\npublic:\n    int GetFee() const;\n    Entry entry;\n};\nconst Rate& Params();\nnamespace outer { struct Params {}; }\nint Sum(int a, int b = 0);\nint Sum(const Rate& r);\nnamespace util { int Pick(int a); }\n";
+const RATES_CPP: &str = "#include \"rates.h\"\nRate::Rate() : Rate(1) {}\nRate::Rate(int sats) {}\nint Rate::GetFee() const { return 1; }\nint Pool::GetFee() const { return 2; }\nint Sum(int a, int b) { return a + b; }\nint Sum(const Rate& r) { return 3; }\nnamespace util { int Pick(int a) { return a; } }\n";
+const OTHER: &str = "class Other {\npublic:\n    int Sum(int a) { return a; }\n    int Pick(int a) { return a; }\n};\nnamespace deep { int Pick(int a) { return a; } }\n";
+
+fn rates(body: &str, callee: &str) -> Vec<String> {
+    let text = format!("#include \"rates.h\"\n#include \"other.h\"\nvoid go(const Pool& pool, const std::vector<Rate>& all) {{\n    {body}\n}}\n");
+    link(&[("rates.h", RATES), ("rates.cpp", RATES_CPP), ("other.h", OTHER), ("use.cpp", &text)], "use.cpp", callee).0
+}
+
+#[test]
+fn a_cpp_receiver_keeps_what_it_is() {
+    let fee = ["rates.cpp:Rate::GetFee"];
+    assert_eq!(rates("pool.entry.rate.GetFee();", "GetFee"), fee);
+    assert_eq!(rates("all[0].GetFee();", "GetFee"), fee);
+    assert_eq!(rates("for (const Rate& r : all) { r.GetFee(); }", "GetFee"), fee);
+    // The function of the header, not the struct `outer::Params`.
+    assert_eq!(rates("Params().GetFee();", "GetFee"), fee);
+    assert_eq!(rates("pool.GetFee();", "GetFee"), ["rates.cpp:Pool::GetFee"]);
+}
+
+#[test]
+fn a_cpp_call_finds_the_definition_of_what_a_header_declares() {
+    // The default argument stands in the header. A method of an unrelated class is never meant.
+    assert_eq!(rates("Sum(1, 2);", "Sum"), ["rates.cpp:Sum"]);
+    assert_eq!(rates("Sum(1);", "Sum"), ["rates.cpp:Sum"]);
+    assert_eq!(rates("util::Pick(1);", "Pick"), ["rates.cpp:util::Pick"]);
+    assert_eq!(rates("std::Pick(1);", "Pick"), Vec::<String>::new());
+}
+
+#[test]
+fn a_cpp_object_is_built_by_its_constructor() {
+    assert_eq!(rates("Rate(5);", "Rate"), ["rates.cpp:Rate::Rate", "rates.h:Rate"]);
+    // `Rate::Rate() : Rate(1)`
+    let files = [("rates.h", RATES), ("rates.cpp", RATES_CPP)];
+    assert_eq!(link(&files, "rates.cpp", "Rate").0, ["rates.cpp:Rate::Rate", "rates.h:Rate"]);
+}

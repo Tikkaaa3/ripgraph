@@ -24,6 +24,7 @@ mod types;
 use calls::*;
 use config::*;
 use facts::*;
+pub(crate) use facts::is_cpp_pointer_class;
 use modules::*;
 use types::*;
 pub use config::config_fingerprint;
@@ -782,6 +783,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             py_prop_sets,
         )
     };
+    // C++: the default arguments of a function stand in the header that declares it.
+    let mut symbols: Vec<ResolverSymbol> = symbols;
+    {
+        let is_source = |f: &&FileRecord| {
+            f.language == Language::Cpp && !matches!(Path::new(&f.path).extension().and_then(|e| e.to_str()), Some("h" | "hh" | "hpp" | "hxx"))
+        };
+        let sources: HashSet<i64> = files.iter().filter(is_source).map(|f| f.id).collect();
+        for s in symbols.iter_mut().filter(|s| s.kind == SymbolKind::Function && sources.contains(&s.file_id)) {
+            s.arity_min = 0;
+        }
+    }
+    let symbols = symbols;
     // Frozen into one sorted array and string buffer per map: they live through every layer.
     // Each file's maps freeze independently, so the files are spread over the thread pool.
     let (module_bindings, member_bindings): (

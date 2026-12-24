@@ -568,6 +568,10 @@ impl ResolverSymbol {
         (self.flags & SYM_FLAG_STATIC) != 0
     }
     #[inline]
+    pub(crate) fn takes_exactly(&self, argc: u8) -> bool {
+        (self.flags & SYM_FLAG_HAS_ARITY) != 0 && self.arity_max == argc
+    }
+    #[inline]
     pub fn matches_arity(&self, argc: u8) -> bool {
         if (self.flags & SYM_FLAG_HAS_ARITY) == 0 {
             return true;

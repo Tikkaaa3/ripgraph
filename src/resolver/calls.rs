@@ -4,6 +4,7 @@ use super::*;
 
 mod bare;
 mod construct;
+mod cpp;
 mod guesses;
 mod members;
 mod overrides;
@@ -13,6 +14,7 @@ mod references;
 mod typed;
 use bare::*;
 use construct::*;
+use cpp::*;
 use guesses::*;
 use members::*;
 use overrides::*;
@@ -300,6 +302,8 @@ pub(super) struct File<'c, 'a> {
     /// The types of local names, by function.
     file_fn_scopes: Option<&'c HashMap<&'c str, HashMap<&'c str, &'c str>>>,
     recv_types: RecvTypes<'c, 'c>,
+    /// C++: the types of the variables found in headers so far.
+    header_globals: std::cell::RefCell<HashMap<String, Option<String>>>,
     ignored_calls: &'c HashSet<&'static str>,
     // `file_imports` in path order, for the lookups that go through them: a set of file ids has
     // another order in every fresh index, and so would the matches.
@@ -435,6 +439,10 @@ pub(super) struct Call<'c, 'a> {
     fn_local_binds: Option<&'c HashMap<&'c str, &'c str>>,
     rb_new_ns: Option<&'c str>,
     recv_is_call: bool,
+    /// C++ `outputs[i].Amount()`.
+    recv_is_element: bool,
+    /// C++ `fmt::format()`: the receiver is a namespace or a type.
+    recv_is_scope: bool,
     recv_new_obj: Option<&'c str>,
     recv_fn_call: Option<&'c str>,
     kt_infix: bool,
@@ -532,14 +540,17 @@ impl<'c, 'a> Call<'c, 'a> {
         // Java marks `x.builder().m()` receivers the same way (`builder()`), and Rust does when
         // the function also has a variable of that name.
         let recv_is_call = recv_fn_call.is_some()
-            || (is_php || matches!(src_file.language, Language::Java | Language::CSharp | Language::Kotlin | Language::Rust))
+            || (is_php || matches!(src_file.language, Language::Java | Language::CSharp | Language::Kotlin | Language::Rust | Language::C | Language::Cpp))
                 && receiver_s.is_some_and(|r| r.len() > 2 && r.ends_with("()"));
+        let is_c = src_file.language.is_c();
+        let recv_is_element = is_c && receiver_s.is_some_and(|r| r.ends_with("[]"));
+        let recv_is_scope = is_c && receiver_s.is_some_and(|r| r.ends_with("::"));
         // PHP marks `(new X(...))->m()` receivers as `new X`: an instance of `X`, not `X::m()`.
         let recv_new_obj = receiver_s.filter(|_| is_php).and_then(|r| r.strip_prefix("new "));
         let receiver = receiver_s
             .map(|r| match recv_new_obj {
                 Some(ty) => ty,
-                None if recv_is_call && recv_fn_call.is_none() => &r[..r.len() - 2],
+                None if (recv_is_call && recv_fn_call.is_none()) || recv_is_element || recv_is_scope => &r[..r.len() - 2],
                 None => r,
             })
             .map(StrRef);
@@ -608,6 +619,8 @@ impl<'c, 'a> Call<'c, 'a> {
             fn_local_binds,
             rb_new_ns,
             recv_is_call,
+            recv_is_element,
+            recv_is_scope,
             recv_new_obj,
             recv_fn_call,
             kt_infix,
@@ -796,6 +809,7 @@ pub(super) fn resolve_file<'a>(
         mod_local_binds: module_bindings.get(file_id),
         file_fn_scopes,
         recv_types,
+        header_globals: Default::default(),
         ignored_calls,
         ordered_imports: std::cell::OnceCell::new(),
     };

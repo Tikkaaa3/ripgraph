@@ -13,9 +13,22 @@ pub(super) fn on_type<'a>(
     let &Call { file, ref callee_name, fn_local_binds, .. } = cx;
     let &File { repo, src_file, file_id, file_imp_binds, mod_local_binds, .. } = file;
     let &Repo { syms_by_name, supertypes_by_class, library_types, ts_external_bindings, .. } = repo;
-    let Some((type_name, ty_src, chain_cls)) = receiver_type(cx, receiver, found) else {
+    let Some((mut type_name, ty_src, chain_cls)) = receiver_type(cx, receiver, found) else {
         return;
     };
+    if src_file.language == Language::Cpp {
+        match cx.cpp_object_type(type_name) {
+            Ok(ty) => type_name = ty,
+            // `outputs[i].Amount()` where only the type of `outputs` is known, or that of another
+            // class's field: nothing is known.
+            Err(_) if cx.recv_is_element || ty_src == TySource::Guess => return,
+            Err(unproven) => {
+                found.has_known_external_type = true;
+                found.external_type_unproven = unproven;
+                return;
+            }
+        }
+    }
     let java_outer =
         type_name.rsplit_once_cc().map(|(o, _)| o).filter(|_| src_file.language == Language::Java);
     found.type_is_declared = ty_src == TySource::Hierarchy;
@@ -171,7 +184,7 @@ fn receiver_type<'a>(
     };
 
     // A call result (`$this->compiler()`) is never a local variable.
-    let raw_local_bind = if recv_is_call { None } else { cx.lookup_recv_bind(recv_tail) };
+    let raw_local_bind = if recv_is_call || cx.recv_is_scope { None } else { cx.lookup_recv_bind(recv_tail) };
     let rust_untyped_local = src_file.language == Language::Rust
         && !recv_raw.contains('.')
         && raw_local_bind.as_deref().is_some_and(|b| b == "@local" || b.starts_with("@chain:"));
@@ -353,7 +366,29 @@ fn receiver_type<'a>(
         closure_ty
             .clone()
             .or(java_csharp_chain_type)
+            .or_else(|| {
+                if src_file.language != Language::Cpp || cx.recv_is_scope || !recv_raw.contains('.') {
+                    return None;
+                }
+                cx.cpp_chain_type(&recv_raw).map(|ty| (ty, TySource::Hierarchy))
+            })
             .or(resolved_local_bind)
+            .or_else(|| {
+                // `gArgs.GetArg()`, `Params().GetConsensus()`: a prototype has the type its
+                // function returns.
+                if src_file.language != Language::Cpp
+                    || cx.recv_is_scope
+                    || resolve_field_ty(recv_tail).is_some_and(|(_, src)| src != TySource::Guess)
+                {
+                    return None;
+                }
+                if let Some(ty) = cx.cpp_header_global(recv_tail) {
+                    return Some((ty, TySource::Hierarchy));
+                }
+                // `CSHA1().Write()`
+                (recv_is_call && known_class_names.contains(recv_tail))
+                    .then(|| (recv_tail.to_string(), TySource::Hierarchy))
+            })
             .or_else(|| {
                 if recv_fn_call.is_some() {
                     if let Some((t, s)) =
@@ -447,7 +482,8 @@ fn receiver_type<'a>(
                         Some(recv_tail.to_string())
                     }
                 } else if src_file.language == Language::Cpp
-                    && (recv_raw.contains("::")
+                    && (cx.recv_is_scope
+                        || recv_raw.contains("::")
                         || syms_by_type_method
                             .contains_key(&(recv_tail, callee_name.as_str())))
                 {

@@ -7843,6 +7843,55 @@ fn clean_cpp_type_name(raw: &str) -> String {
     }
 }
 
+/// The type of a C++ value, by `clean_cpp_type_name`. That of a pointer class keeps what it points
+/// to (`const std::shared_ptr<const CBlock>&` is `shared_ptr<CBlock>`), another one of the standard
+/// library its `std::`.
+fn cpp_value_type(raw: &str) -> String {
+    let outer = clean_cpp_type_name(raw);
+    if !crate::resolver::is_cpp_pointer_class(&outer) {
+        let mut words = raw.split_whitespace().filter(|w| !matches!(*w, "const" | "static" | "extern" | "typename" | "mutable" | "volatile"));
+        let standard = words.next().is_some_and(|w| w.trim_start_lit("::").starts_with("std::"));
+        if !standard || outer.is_empty() {
+            return outer;
+        }
+        // What `[]` gives, when it is not of the library too.
+        let at = usize::from(matches!(outer.as_str(), "map" | "unordered_map"));
+        return match cpp_template_arg(raw, at).filter(|arg| !arg.contains("std::")).map(clean_cpp_type_name) {
+            Some(element) if !element.is_empty() => format!("std::{outer}<{element}>"),
+            _ => format!("std::{outer}"),
+        };
+    }
+    match cpp_template_arg(raw, 0).map(clean_cpp_type_name) {
+        Some(held) if !held.is_empty() => format!("{outer}<{held}>"),
+        _ => outer,
+    }
+}
+
+/// Template argument number `at` of the first template in `raw`.
+fn cpp_template_arg(raw: &str, at: usize) -> Option<&str> {
+    let args = &raw[raw.find('<')? + 1..];
+    let (mut depth, mut start, mut seen) = (0i32, 0usize, 0usize);
+    for (i, c) in args.char_indices() {
+        match c {
+            '<' | '(' => depth += 1,
+            ')' => depth -= 1,
+            '>' if depth > 0 => depth -= 1,
+            ',' | '>' if depth == 0 => {
+                if seen == at {
+                    return Some(&args[start..i]);
+                }
+                if c == '>' {
+                    return None;
+                }
+                seen += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn extract_cpp_base_classes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = node.walk();
@@ -9710,7 +9759,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                     node.child_by_field_id(ctx.ids.f_type),
                     node.child_by_field_id(ctx.ids.f_declarator),
                 ) {
-                    let fty = clean_cpp_type_name(ctx.text(ty_node));
+                    let fty = cpp_value_type(ctx.text(ty_node));
                     if !fty.is_empty() {
                         if let Some(fname) = extract_c_declarator_name(decl_node, ctx) {
                             if is_ident(&fname) {
@@ -11432,16 +11481,26 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 ctx.bind_local(var, "@local".to_string());
             }
         }
+        // `using CTransactionRef = std::shared_ptr<const CTransaction>;`, `typedef Foo Bar;`:
+        // what the name stands for is the entry `=` of its type.
+        (Language::Cpp, "alias_declaration" | "type_definition") => {
+            let name = node.child_by_field_id(if kind == "alias_declaration" { ctx.ids.f_name } else { ctx.ids.f_declarator });
+            let (Some(name), Some(ty)) = (name, node.child_by_field_id(ctx.ids.f_type)) else { return };
+            let (name, ty) = (ctx.text(name).trim(), cpp_value_type(ctx.text(ty)));
+            if is_ident(name) && !ty.is_empty() && ty != name {
+                ctx.field_types.push((name.to_string(), "=".to_string(), ty));
+            }
+        }
         // C / C++ local variables & parameters: `Type v;`, `Type v(...)`, `auto v = Type(...)`,
         // `auto v = new Type(...)`, `const Type& param`
-        (Language::C | Language::Cpp, "declaration" | "parameter_declaration") => {
+        (Language::C | Language::Cpp, "declaration" | "parameter_declaration" | "for_range_loop") => {
             let ty_node = node.child_by_field_id(ctx.ids.f_type);
             let decl_node = node.child_by_field_id(ctx.ids.f_declarator);
             let (Some(ty_node), Some(decl_node)) = (ty_node, decl_node) else {
                 return;
             };
             let raw_ty = ctx.text(ty_node).trim();
-            let mut ty = clean_cpp_type_name(raw_ty);
+            let mut ty = cpp_value_type(raw_ty);
             let (var_node, init_val) = if ctx.kind_of(decl_node) == "init_declarator" {
                 (
                     decl_node.child_by_field_id(ctx.ids.f_declarator),
@@ -11471,8 +11530,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                                 && ft.contains('>')
                             {
                                 if let Some(s) = ft.find('<') {
-                                    let inner = ft[s + 1..].split(['>', ',']).next().unwrap_or("");
-                                    ty = clean_cpp_type_name(inner);
+                                    let pointer = if ft.contains("make_unique<") { "unique_ptr" } else { "shared_ptr" };
+                                    ty = cpp_value_type(&format!("{pointer}{}", &ft[s..]));
                                 }
                             } else {
                                 let cand = clean_cpp_type_name(ft);
@@ -11650,9 +11709,10 @@ fn extract_cpp_call_target_inner<'a, 't>(
                     Some(trimmed.to_string())
                 }
             });
+            // `fmt::format()` keeps its `::`: a value may be called `fmt` too.
             let combined_recv = match (scope, sub_recv) {
                 (Some(s), Some(r)) => Some(format!("{}::{}", s, r)),
-                (Some(s), None) => Some(s),
+                (Some(s), None) => Some(format!("{s}::")),
                 (None, r) => r,
             };
             Some((combined_recv, callee))
@@ -11660,27 +11720,57 @@ fn extract_cpp_call_target_inner<'a, 't>(
         "field_expression" => {
             let field_node = fn_node.child_by_field_id(ctx.ids.f_field)?;
             let (_, callee) = extract_cpp_call_target_inner(field_node, ctx, depth + 1)?;
-            let recv = fn_node.child_by_field_id(ctx.ids.f_argument).and_then(|arg| {
-                let raw = ctx.text(arg).trim();
-                let unparen = raw.trim_matches(|c| c == '(' || c == ')').trim();
-                if unparen == "this" || unparen == "*this" {
-                    return Some("this".to_string());
-                }
-                let stripped = raw
-                    .trim_start_lit("this->")
-                    .trim_start_lit("(*this).")
-                    .trim();
-                let cleaned = clean_receiver(stripped);
-                if cleaned.is_empty() {
-                    None
-                } else {
-                    Some(cleaned)
-                }
-            });
-            Some((recv, callee))
+            let recv = fn_node.child_by_field_id(ctx.ids.f_argument).map(|arg| cpp_receiver(arg, ctx, depth + 1));
+            Some((recv.filter(|r| !r.is_empty()), callee))
         }
         _ => None,
     }
+}
+
+/// What a C/C++ member is called on: the last name of the expression, with `()` after a call
+/// (`chain().Tip()`) and `[]` after an element (`vout[i].IsNull()`).
+fn cpp_receiver<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize) -> String {
+    let inner = |id| node.child_by_field_id(id).filter(|_| depth <= 8);
+    match ctx.kind_of(node) {
+        "this" => return "this".to_string(),
+        "parenthesized_expression" => {
+            if let Some(n) = node.named_child(0).filter(|_| depth <= 8) {
+                return cpp_receiver(n, ctx, depth + 1);
+            }
+        }
+        "pointer_expression" => {
+            if let Some(n) = inner(ctx.ids.f_argument) {
+                return cpp_receiver(n, ctx, depth + 1);
+            }
+        }
+        "subscript_expression" => {
+            if let Some(n) = inner(ctx.ids.f_argument) {
+                let of = cpp_receiver(n, ctx, depth + 1);
+                return if of.is_empty() || of.ends_with(['(', ')', ']']) { of } else { of + "[]" };
+            }
+        }
+        // `block.header.GetHash()` keeps the names it goes through.
+        "field_expression" => {
+            if let (Some(of), Some(field)) = (inner(ctx.ids.f_argument), node.child_by_field_id(ctx.ids.f_field)) {
+                let field = ctx.text(field).trim();
+                if is_ident(field) && matches!(ctx.kind_of(of), "identifier" | "field_expression" | "pointer_expression") {
+                    let of = cpp_receiver(of, ctx, depth + 1);
+                    if !of.is_empty() && !of.ends_with([')', ']']) {
+                        return format!("{of}.{field}");
+                    }
+                }
+            }
+        }
+        "call_expression" => {
+            // `static_cast<Foo&>(x).go()` is a `Foo`.
+            let function = inner(ctx.ids.f_function).filter(|f| !ctx.text(*f).contains("_cast<"));
+            if let Some((_, name)) = function.and_then(|f| extract_cpp_call_target_inner(f, ctx, depth + 1)) {
+                return name + "()";
+            }
+        }
+        _ => {}
+    }
+    clean_receiver(ctx.text(node).trim())
 }
 
 fn extract_call<'a, 't>(
@@ -11693,6 +11783,25 @@ fn extract_call<'a, 't>(
     let arg_count = count_call_args(node, ctx);
 
     let fn_node = match (ctx.language, kind) {
+        // `Output(FILE* f) : Output(fileno(f)), Base(1), count(0)`: another constructor of the
+        // class and one of its base, not the field.
+        (Language::Cpp, "field_initializer") => {
+            let Some(made) = node.named_child(0) else { return };
+            let name = clean_cpp_type_name(ctx.text(made));
+            let caller = ctx.current_caller();
+            let own = caller.rsplit_once_cc().is_some_and(|(class, _)| class.rsplit_cc().next() == Some(name.as_str()));
+            if own || name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: caller,
+                    receiver: Some("@new".to_string()),
+                    callee_name: name,
+                    line: made.start_position().row + 1,
+                    arg_count,
+                    labels: None,
+                });
+            }
+            return;
+        }
         (Language::Cpp, "new_expression") => {
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
                 let ty = clean_cpp_type_name(ctx.text(ty_node));

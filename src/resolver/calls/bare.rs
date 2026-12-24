@@ -743,8 +743,10 @@ pub(super) fn without_receiver<'a>(
             }
         }
     } else if found.resolved.is_empty()
-        && !ignored_calls.contains(callee_name.as_str())
-        && !ignored_calls.contains(callee_name.to_ascii_lowercase().as_str())
+        // In C and C++ a header that the file sees declares it: no guess by a common name.
+        && (src_file.language.is_c()
+            || !ignored_calls.contains(callee_name.as_str())
+                && !ignored_calls.contains(callee_name.to_ascii_lowercase().as_str()))
     {
         if let Some(imps) = cx.file.imports_by_path() {
             let mut imp_hits: Vec<&ResolverSymbol> = Vec::new();
@@ -774,6 +776,11 @@ pub(super) fn without_receiver<'a>(
                         imp_hits.push(*dst);
                     }
                 }
+            }
+            // A bare C++ call never means a member of a class that is not around it.
+            if src_file.language == Language::Cpp {
+                imp_hits = cx.cpp_visible();
+                cx.cpp_overloads(&mut imp_hits);
             }
             if imp_hits.is_empty() {
                 for dst_fid in imps {
