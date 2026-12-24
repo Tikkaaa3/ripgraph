@@ -13624,18 +13624,22 @@ fn extract_call<'a, 't>(
             .map(|(_, ty)| ty.trim().trim_start_matches('*'))
             .map(|ty| ty.rsplit('.').next().unwrap_or(ty))
             .filter(|ty| is_ident(ty));
+        // Go `tt.policy.M()`: the field `policy` of `tt`, which is no package of that name.
+        let go_path = |path: &str| ctx.language == Language::Go && path.contains('.') && path.split('.').all(is_ident);
         let recv = match go_asserted {
             Some(ty) => ty.to_string(),
+            None if go_path(lhs_t) => lhs_t.to_string(),
             None => clean_receiver(lhs),
         };
-        let recv = if go_asserted.is_some() {
+        let recv = if go_asserted.is_some() || go_path(lhs_t) {
             recv
         } else if ctx.language == Language::Go
             && lhs_t.ends_with(']')
             && is_ident(&recv)
             && lhs_t.strip_suffix(']').and_then(|h| h.rsplit_once('[')).is_some_and(|(b, _)| b.trim().ends_with(recv.as_str()))
         {
-            format!("{recv}[]")
+            let list = lhs_t.rsplit_once('[').map_or("", |(list, _)| list.trim());
+            if go_path(list) { format!("{list}[]") } else { format!("{recv}[]") }
         } else {
             recv
         };

@@ -222,34 +222,41 @@ pub(super) fn on_go_package<'a>(
     receiver: &Receiver,
     found: &mut Found<'a>,
 ) -> Option<CallResult> {
-    let &Receiver { recv_tail, is_super_recv, .. } = receiver;
+    let &Receiver { recv_raw, is_super_recv, .. } = receiver;
     let &Call { file, ref callee_name, fn_local_binds, .. } = cx;
     let &File { repo, src_file, file_id, .. } = file;
     let &Repo { syms_by_file_name, go_pkg_import_bindings, go_external_pkg_bindings, .. } = repo;
+    // `http.DefaultClient.Do()` is a value of that package. `x.http.Do()` is a field of `x`.
+    let (package, value) = recv_raw.0.split_once('.').map_or((recv_raw.0, None), |(first, rest)| (first, Some(rest)));
     // 2b: Receiver is an imported module/namespace alias (`store.all_files()`, `transaction.atomic()`),
     // OR an imported Go package (`head.Open()`, `router.New()`), OR an imported class/singleton
     if found.resolved.is_empty() && !is_super_recv && src_file.language == Language::Go {
         // Skip calls on Go stdlib / third-party imported packages (`errors.Is`, `filepath.Join`, `time.Duration`)
         // when there is no shadowing local variable with the same name.
-        let shadowed_local = fn_local_binds
-            .and_then(|m| m.get(recv_tail))
-            .is_some();
+        let local_type = fn_local_binds.and_then(|m| m.get(package));
+        let shadowed_local = local_type.is_some();
+        // `labels := labels.New()`: the package before that line.
+        let is_method_of_local = local_type.is_some_and(|ty| {
+            let class = ty.trim_start_matches('*').rsplit('.').next().unwrap_or("");
+            repo.syms_by_type_method.contains_key(&(class, callee_name.as_str()))
+        });
         if !shadowed_local
             && go_external_pkg_bindings
                 .get(file_id)
-                .map(|s| s.contains(recv_tail))
+                .map(|s| s.contains(package))
                 .unwrap_or(false)
         {
             return Some(CallResult::Outside);
         }
         if let Some(pkg_fids) = go_pkg_import_bindings
             .get(file_id)
-            .and_then(|m| m.get(recv_tail))
+            .and_then(|m| m.get(package))
+            .filter(|_| value.is_none() && !is_method_of_local)
         {
             for &dst_fid in pkg_fids {
                 if let Some(list) = syms_by_file_name.get(&(dst_fid, callee_name.as_str())) {
                     for dst in list {
-                        if dst.exported {
+                        if dst.exported && dst.kind != SymbolKind::Method {
                             found.resolved.push((*dst, 0.96, "go_imported_pkg_call"));
                         }
                     }

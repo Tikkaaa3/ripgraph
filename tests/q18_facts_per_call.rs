@@ -487,3 +487,41 @@ fn an_import_in_a_function_is_one_of_that_function() {
     assert_eq!(to("run"), ["a.py:run", "b.py:run"]);
     assert_eq!(to("go"), ["a.py:K::go", "b.py:K::go"]);
 }
+
+#[test]
+fn a_go_field_is_no_package_of_that_name() {
+    let user = "package m\n\nimport (\n\t\"example.com/ext/policy\"\n\t\"example.com/m/other\"\n\t\"example.com/m/pol\"\n\t\"go.uber.org/zap\"\n)\n\ntype Policy struct{ third *other.Third }\n\nfunc (p *Policy) Rules() {}\nfunc (p *Policy) Logger() {}\n\ntype Base struct{ pol *Policy }\ntype Logs struct{}\n\nfunc (l *Logs) Error() {}\n\ntype tc struct {\n\tpolicy *Policy\n\tBase\n\tlist []*Policy\n\tlog  *zap.Logger\n}\n\n";
+    let lib = "package pol\n\ntype Box struct{ In *Box }\n\nfunc (b *Box) Rules() {}\nfunc (b *Box) Deep() {}\nfunc Rules() {}\n\nvar Default = &Box{}\n";
+    for (call, callee, target) in [
+        ("tt.policy.Rules()", "Rules", "a.go:Policy::Rules"),
+        ("tt.pol.Rules()", "Rules", "a.go:Policy::Rules"),
+        ("tt.Base.pol.Rules()", "Rules", "a.go:Policy::Rules"),
+        ("tt.list[0].Rules()", "Rules", "a.go:Policy::Rules"),
+        ("tt.policy.third.Deep()", "Deep", "other/o.go:Third::Deep"),
+        // A package, and a variable of one.
+        ("pol.Rules()", "Rules", "pol/p.go:Rules"),
+        ("pol.Default.In.Deep()", "Deep", "pol/p.go:Box::Deep"),
+        // Of the library, though the repo has a method `Logger`.
+        ("policy.Rules()", "Rules", ""),
+        ("policy.Default.Rules()", "Rules", ""),
+        ("tt.log.Error()", "Error", ""),
+    ] {
+        let text = format!("{user}func f(tt tc) {{\n\t{call}\n}}\n");
+        let files = [
+            ("go.mod", "module example.com/m\n"),
+            ("a.go", text.as_str()),
+            ("other/o.go", "package other\n\ntype Third struct{}\n\nfunc (t *Third) Deep() {}\n"),
+            ("pol/p.go", lib),
+        ];
+        let expected = if target.is_empty() { vec![] } else { vec![target.to_string()] };
+        let (to, result) = links(&files, "a.go", callee).swap_remove(0);
+        assert_eq!(to, expected, "{call}");
+        assert_eq!(result == CallResult::Outside, target.is_empty(), "{call}: {result:?}");
+    }
+    // Two packages have a struct of that name.
+    let lab = "package lab\n\ntype Labels struct{}\n\nfunc (l Labels) Check() {}\n\ntype Pair struct{ Labels Labels }\n";
+    let two = "package two\n\ntype Label struct{}\n\nfunc (l Label) Check() {}\n\ntype Pair struct{ Labels Label }\n";
+    let user = "package m\n\nimport \"example.com/m/lab\"\n\nfunc f(p lab.Pair) {\n\tp.Labels.Check()\n}\n";
+    let files = [("go.mod", "module example.com/m\n"), ("a.go", user), ("lab/l.go", lab), ("two/t.go", two)];
+    assert_eq!(link(&files, "a.go", "Check"), ["lab/l.go:Labels::Check"]);
+}

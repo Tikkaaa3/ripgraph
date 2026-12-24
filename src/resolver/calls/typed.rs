@@ -108,7 +108,10 @@ pub(super) fn on_type<'a>(
             .next()
             .map(|c| c.is_ascii_uppercase())
             .unwrap_or(false)
-        && !syms_by_name.contains_key(clean_type.as_str())
+        && !syms_by_name.get(clean_type.as_str()).into_iter().flatten().any(|s| {
+            // Go: the method `Logger` is not the type of the field `logger *zap.Logger`.
+            src_file.language != Language::Go || !recv.contains('.') || !matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+        })
         && !supertypes_by_class.contains_key(clean_type.as_str())
     {
         // Rust, Java and Kotlin only: in Swift a local of a library type (`let
@@ -176,7 +179,8 @@ fn receiver_type<'a>(
     let &Repo {
         file_by_id, sym_by_file_qname, syms_by_name, syms_by_type_method, known_class_names,
         supertypes_by_class, library_types, field_type_by_owner, fn_return_type_by_owner,
-        fn_return_owner_conflicts, free_fn_return_types_by_name, csharp_ext_methods,
+        fn_return_owner_conflicts, free_fn_return_types_by_name, csharp_ext_methods, go_pkg_import_bindings,
+        module_bindings, field_owner_conflicts, field_types_by_name,
         ..
     } = repo;
     let caller_owner = owner_caller
@@ -193,7 +197,9 @@ fn receiver_type<'a>(
     };
 
     // A call result (`$this->compiler()`) is never a local variable.
-    let raw_local_bind = if recv_is_call || cx.recv_is_scope { None } else { cx.lookup_recv_bind(recv_tail) };
+    // Nor is the field of a Go value (`tt.policy.M()`).
+    let is_go_field = src_file.language == Language::Go && recv_raw.contains('.');
+    let raw_local_bind = if recv_is_call || cx.recv_is_scope || is_go_field { None } else { cx.lookup_recv_bind(recv_tail) };
     let untyped_local = !recv_raw.contains('.')
         && raw_local_bind.as_deref().is_some_and(|b| match src_file.language {
             Language::Rust => b == "@local" || b.starts_with("@chain:"),
@@ -371,6 +377,46 @@ fn receiver_type<'a>(
         None
     };
 
+    // Go `tt.policy.M()`: from the type of `tt`, or of the variable of a package, field by field.
+    let go_field_type = || {
+        if !is_go_field {
+            return None;
+        }
+        let mut names = recv_raw.0.split('.').peekable();
+        let first = names.next()?;
+        let mut ty = match cx.lookup_recv_bind(first).filter(|ty| !ty.starts_with('@')) {
+            Some(ty) => ty.to_string(),
+            None => {
+                let files = go_pkg_import_bindings.get(file_id)?.get(first)?;
+                let var = names.next()?;
+                files.iter().find_map(|file| module_bindings.get(file)?.get(var)).filter(|ty| !ty.starts_with('@'))?.to_string()
+            }
+        };
+        for name in names {
+            let class = ty.trim_start_matches('*').rsplit('.').next().unwrap_or("");
+            // A field without a name has that of its type (`tt.Base`).
+            let embedded = || supertypes_by_class.get(class)?.iter().find(|above| above.rsplit('.').next() == Some(name)).map(|above| above.to_string());
+            let field = if field_owner_conflicts.contains(&(class, name)) {
+                // Several structs of that name: the one of this package, or of an imported one.
+                let structs = || syms_by_name.get(class).into_iter().flatten().filter(|s| s.kind == SymbolKind::Struct);
+                let folder = |file: &i64| file_by_id.get(file).map(|f| parent_dir(&f.path));
+                let here = |s: &&&ResolverSymbol| folder(&s.file_id) == Some(parent_dir(&src_file.path));
+                let seen = |s: &&&ResolverSymbol| file.file_imports.is_some_and(|imports| imports.contains(&s.file_id));
+                let of = if structs().any(|s| here(&s)) { structs().filter(here).collect::<Vec<_>>() } else { structs().filter(seen).collect() };
+                let types = field_types_by_name.get(name).into_iter().flatten().filter(|(file, _)| of.iter().any(|s| s.file_id == *file));
+                let mut types: Vec<&str> = types.map(|(_, ty)| *ty).collect();
+                types.dedup();
+                let &[ty] = types.as_slice() else { return None };
+                Some(ty.to_string())
+            } else {
+                let field = recv_types.field(Some(class), name).filter(|(_, src)| *src == TySource::Hierarchy);
+                field.map(|(ty, _)| ty.to_string())
+            };
+            ty = field.or_else(embedded)?;
+        }
+        Some((ty, TySource::Hierarchy))
+    };
+
     // PHP `parent::m()` names a class, never the type of a field called `$parent`.
     let inferred_type: Option<(String, TySource)> = if found.has_known_external_type
         || is_super_recv
@@ -381,6 +427,7 @@ fn receiver_type<'a>(
         closure_ty
             .clone()
             .or(java_csharp_chain_type)
+            .or_else(go_field_type)
             .or_else(|| {
                 if src_file.language != Language::Cpp || cx.recv_is_scope || !recv_raw.contains('.') {
                     return None;

@@ -179,3 +179,20 @@ fn the_test_module_of_a_rust_file_does_not_open_its_calls() {
     let files = [("Cargo.toml", "[package]\nname = \"app\"\n"), ("src/lib.rs", lib), ("src/one.rs", "pub fn opt() {}\n"), ("src/two.rs", "pub fn opt() {}\n")];
     assert_eq!(coverage(&files, "src/one.rs:1"), "exact");
 }
+
+#[test]
+fn a_go_package_with_the_name_of_a_field_closes_the_call() {
+    let own = "package m\n\ntype Policy struct{}\n\nfunc (p *Policy) Rules() {}\n\nfunc g(p *Policy) {\n\tp.Rules()\n}\n\ntype Other struct{}\n\nfunc (o *Other) Rules() {}\n";
+    let user = |call: &str| format!("package m\n\nimport \"example.com/ext/policy\"\n\ntype tc struct{{ policy *Policy }}\n\nfunc f(tt tc) {{\n\tpolicy.Do()\n\t{call}\n}}\n");
+    let answer = |call: &str| {
+        let user = user(call);
+        coverage(&[("go.mod", "module example.com/m\n"), ("a.go", user.as_str()), ("p.go", own)], "Policy::Rules")
+    };
+    // Of the library.
+    assert_eq!(answer("policy.Rules()"), "exact");
+    assert_eq!(answer("policy.Default.Rules()"), "exact");
+    // The field: a caller that is found.
+    assert_eq!(answer("tt.policy.Rules()"), "exact");
+    // A field of a type of the library can hold it.
+    assert_eq!(answer("policy.New().Current.Rules()"), "partial");
+}
