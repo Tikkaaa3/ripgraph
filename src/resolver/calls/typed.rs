@@ -37,6 +37,7 @@ pub(super) fn on_type<'a>(
     let java_outer =
         type_name.rsplit_once_cc().map(|(o, _)| o).filter(|_| src_file.language == Language::Java);
     found.type_is_declared = ty_src == TySource::Hierarchy;
+    found.type_by_name = ty_src == TySource::Guess || cx.recv_of_another && !found.type_from_receiver.get();
     let php_qualified = src_file.language == Language::Php && type_name.contains('\\');
     let ty = if php_qualified {
         type_name.rsplit('\\').next().unwrap_or(&type_name)

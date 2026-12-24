@@ -66,3 +66,18 @@ fn a_java_member_that_no_rule_picked_stays_open_to_no_other_class() {
     // The library class may have it.
     assert_eq!(run("package p;\nclass Store extends java.util.TimerTask {\n}\n"), (vec![], LibraryMember));
 }
+
+#[test]
+fn a_property_of_the_same_name_is_a_guess_when_another_class_has_the_method() {
+    let kinds = |more: &str| format!("export class Container {{\n  startAll() {{}}\n}}\nexport class Shelf {{\n  container: Container;\n}}\n{more}");
+    let run = |used: &str, more: &str| links(&[("use.ts", used), ("kinds.ts", &kinds(more))], "startAll");
+    let other = "export class Envelope {\n  startAll() {}\n}\n";
+    let used = "import { Shelf } from './kinds';\nexport function go(env) {\n  env.container.startAll();\n}\n";
+    assert_eq!(run(used, other), (vec!["Container::startAll".into()], Guessed));
+    // No other class has it, or only one below.
+    assert_eq!(run(used, ""), (vec!["Container::startAll".into()], Linked));
+    assert_eq!(run(used, "export class Box extends Container {\n  startAll() {}\n}\n").1, Linked);
+    // The property of the class itself.
+    let own = "import { Container } from './kinds';\nexport class Own {\n  container: Container;\n  go() { this.container.startAll(); }\n}\n";
+    assert_eq!(run(own, other), (vec!["Container::startAll".into()], Linked));
+}

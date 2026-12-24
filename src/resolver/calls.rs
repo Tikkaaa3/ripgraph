@@ -262,6 +262,24 @@ impl<'a> Repo<'a> {
         }
         false
     }
+
+    /// Whether `class` is `base` or has it above.
+    fn is_below(&self, class: i64, base: i64) -> bool {
+        let mut seen = vec![class];
+        let mut at = 0;
+        while let Some(&id) = seen.get(at) {
+            if id == base {
+                return true;
+            }
+            at += 1;
+            for &above in self.resolved_bases_by_sym_id.get(&id).into_iter().flatten() {
+                if !seen.contains(&above) {
+                    seen.push(above);
+                }
+            }
+        }
+        false
+    }
 }
 
 /// The types each file imports from a library.
@@ -476,6 +494,8 @@ pub(super) struct Call<'c, 'a> {
     recv_is_call: bool,
     /// Rust and C++: the number of the call whose result is the receiver.
     made_receiver: Option<usize>,
+    /// JS and TS `a.b.m()`: the receiver `b` is a property of another object than `this`.
+    recv_of_another: bool,
     /// C++ `outputs[i].Amount()`.
     recv_is_element: bool,
     /// C++ `fmt::format()`: the receiver is a namespace or a type.
@@ -647,8 +667,16 @@ impl<'c, 'a> Call<'c, 'a> {
             let (caller, _, callee, made_on, ..) = calls.get(number + 1)?;
             (caller == caller_qname_s && raw.1?.strip_suffix("()") == Some(callee) && made_on <= line_val).then_some(number + 1)
         });
+        // The parser records `a.b.m()` as `m` on `b` and then the property `b` of `a`.
+        let recv_of_another = src_file.language.is_js()
+            && file.calls.as_ref().and_then(|calls| calls.get(number + 1)).is_some_and(|(caller, on, name, ..)| {
+                caller == caller_qname_s
+                    && raw.1 == Some(name)
+                    && on.and_then(|on| on.strip_prefix("@prop:")).is_some_and(|on| on != "this")
+            });
         Call {
             file,
+            recv_of_another,
             caller_qname: *caller_qname,
             receiver,
             callee_name: *callee_name,
@@ -928,7 +956,7 @@ pub(super) fn resolve_file<'a>(
         file_fn_scopes,
         recv_types,
         header_globals: Default::default(),
-        calls: matches!(src_file.language, Language::Rust | Language::Cpp).then(|| calls.by_number()),
+        calls: (matches!(src_file.language, Language::Rust | Language::Cpp) || src_file.language.is_js()).then(|| calls.by_number()),
         calls_by_line: Default::default(),
         call_types: Default::default(),
         waiting: Default::default(),

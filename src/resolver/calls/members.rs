@@ -33,6 +33,9 @@ pub(super) struct Found<'a> {
     pub(super) dispatch_class_id: Option<i64>,
     /// The receiver's type is declared: it does not come from a name alone.
     pub(super) type_is_declared: bool,
+    /// The receiver has the type of a property or method of that name, which may be that of
+    /// another class.
+    pub(super) type_by_name: bool,
     /// The class of the receiver is in the repo, and no rule found the member in it.
     pub(super) member_missing: bool,
     /// The class of a `super.save()`.
@@ -80,10 +83,41 @@ pub(super) fn link_call<'c>(
         results.set(why_no_link(cx, &found));
     } else if found.overrides_left_out {
         results.set(CallResult::Capped);
-    } else if found.member_missing || language == Language::Cpp && only_by_name(&found) {
+    } else if found.member_missing
+        || language == Language::Cpp && only_by_name(&found)
+        || found.type_by_name && another_class_has_it(cx, &found)
+    {
         results.set(CallResult::Guessed);
     }
     write_links(cx, &found, edges);
+}
+
+/// Whether a class that is no relative of the linked ones has such a method too: with a receiver
+/// typed by its name alone, the call may be one of that method.
+fn another_class_has_it(cx: &Call, found: &Found) -> bool {
+    let &Call { file, ref callee_name, .. } = cx;
+    let &File { repo, src_file, .. } = file;
+    // Objects are made with `new`: `$instance->__construct()` is rare and says nothing of other classes.
+    if crate::store::is_constructor_name(callee_name)
+        || !found.resolved.iter().any(|(_, _, why)| why.starts_with("typed_recv"))
+    {
+        return false;
+    }
+    let class_of = |m: &ResolverSymbol| {
+        let (owner, _) = m.qualified_name().rsplit_once_cc()?;
+        repo.sym_by_file_qname.get(&(m.file_id, owner)).map(|c| c.id)
+    };
+    let linked: Vec<i64> =
+        found.resolved.iter().filter_map(|(d, _, _)| class_of(d)).chain(found.dispatch_class_id).collect();
+    repo.syms_by_name.get(callee_name.as_str()).into_iter().flatten().any(|m| {
+        m.kind == SymbolKind::Method
+            // A copy of the class in another source tree has the same name.
+            && !found.resolved.iter().any(|(d, _, _)| d.qualified_name() == m.qualified_name())
+            && repo.file_by_id.get(&m.file_id).is_some_and(|f| languages_compatible(src_file.language, f.language))
+            && class_of(m).is_none_or(|class| {
+                !linked.iter().any(|&other| repo.is_below(class, other) || repo.is_below(other, class))
+            })
+    })
 }
 
 /// C++: nothing is known of the receiver (`f.write()` in a template), and the method was found
