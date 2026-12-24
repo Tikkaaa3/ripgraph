@@ -80,10 +80,16 @@ pub(super) fn link_call<'c>(
         results.set(why_no_link(cx, &found));
     } else if found.overrides_left_out {
         results.set(CallResult::Capped);
-    } else if found.member_missing {
+    } else if found.member_missing || language == Language::Cpp && only_by_name(&found) {
         results.set(CallResult::Guessed);
     }
     write_links(cx, &found, edges);
+}
+
+/// C++: nothing is known of the receiver (`f.write()` in a template), and the method was found
+/// because no other class that the file sees has one of that name.
+fn only_by_name(found: &Found) -> bool {
+    found.resolved.iter().any(|(_, _, why)| matches!(*why, "same_file_method" | "imported_file_method"))
 }
 
 /// The result of a call that no rule could link.

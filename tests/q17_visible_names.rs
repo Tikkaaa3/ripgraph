@@ -320,6 +320,21 @@ fn a_cpp_auto_variable_has_the_type_of_its_value() {
 }
 
 #[test]
+fn a_cpp_override_of_a_class_in_a_namespace_is_reached() {
+    let header = "namespace one {\nclass Events {\npublic:\n    virtual void Done() {}\n};\ntemplate <typename T> void Tell(T& to) { to.Done(); }\n}\n";
+    let mine = "#include \"events.h\"\nclass Mine : public one::Events {\n    void Done() override {}\n};\n";
+    // Another class of that name, in another namespace.
+    let theirs = "namespace two {\nclass Events { int a; };\nclass Theirs : public Events {\n    void Done() {}\n};\n}\n";
+    let files = [("events.h", header), ("mine.cpp", mine), ("theirs.cpp", theirs)];
+    let (links, result) = link(&files, "events.h", "Done");
+    assert_eq!(links, ["events.h:one::Events::Done", "mine.cpp:Mine::Done"]);
+    // Nothing says what `to` is, so a method of that name elsewhere may run too.
+    assert_eq!(result, CallResult::Guessed);
+    let typed = header.replace("T& to", "Events& to");
+    assert_eq!(link(&[("events.h", &typed), files[1], files[2]], "events.h", "Done"), (links, CallResult::Linked));
+}
+
+#[test]
 fn a_cpp_variable_ends_with_its_block() {
     let text = "void go(Board& board, Other& other) {\n    {\n        auto s = board.First();\n        s->Id();\n    }\n    {\n        Other s;\n        s.Next();\n    }\n}";
     assert_eq!(shapes(text, "Id"), ["shapes.cpp:Shape::Id"]);
