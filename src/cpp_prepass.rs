@@ -754,11 +754,13 @@ fn literal_end(b: &[u8], i: usize) -> Option<usize> {
     if quote == b'\'' && i > 0 && b[i - 1].is_ascii_hexdigit() && b.get(i + 2) != Some(&b'\'') && b.get(i + 1) != Some(&b'\\') {
         return None;
     }
-    if quote == b'"' && i > 0 && b[i - 1] == b'R' {
+    // `STR"(a"` is no raw string.
+    let raw = |b: &[u8]| b.strip_suffix(b"R").is_some_and(|b| !b.last().is_some_and(|c| c.is_ascii_alphanumeric() && !b"uUL8".contains(c) || *c == b'_'));
+    if quote == b'"' && raw(&b[..i]) {
         let open = b[i..].iter().take(18).position(|c| *c == b'(')?;
         let close: Vec<u8> = [b")", &b[i + 1..i + open], b"\""].concat();
-        let end = b[i + open..].windows(close.len()).position(|w| w == close)?;
-        return Some(i + open + end + close.len());
+        let end = b[i + open..].windows(close.len()).position(|w| w == close);
+        return Some(end.map_or(b.len(), |end| i + open + end + close.len()));
     }
     let mut at = i + 1;
     while at < b.len() && b[at] != b'\n' {
@@ -840,22 +842,66 @@ struct Branch {
     end: usize,
     /// `#if 0`
     never: bool,
-    /// It closes what it opens, and nothing else.
-    balanced: bool,
+    /// It closes a bracket that it did not open.
+    closes: bool,
     /// How many brackets it leaves open.
     net: i32,
-    /// Its last character, 0 when it is empty.
+    /// Its last character, 0 when it is empty, and where that is.
     last: u8,
+    last_at: usize,
     /// It has a `;` or a block.
     statements: bool,
 }
 
-/// The lines of an `#if` that become spaces so that the rest is code: all but one branch where a
-/// branch opens a block and leaves it open (`#ifdef A` / `if (a) {` / `#else` / `if (b) {` /
-/// `#endif`), only the `#` lines around a part of a statement or of a list.
-fn blank_branches(before: u8, branches: &[Branch], blank: &mut Vec<(usize, usize)>) -> Option<usize> {
+impl Branch {
+    /// It closes what it opens, and nothing else.
+    fn balanced(&self) -> bool {
+        self.net == 0 && !self.closes
+    }
+}
+
+/// How the code of a branch can stand behind the branch that is kept.
+enum Beside {
+    /// `if (a)` / `if (b)`, `|| a()` / `|| b()`
+    AsItIs,
+    /// `x = a()` / `b()` with a `+` between them.
+    Joined,
+    /// `if (a) {` / `if (b) {` without the second `{`, which is here.
+    Without(usize),
+}
+
+/// What of a branch can stay, so that its calls are still seen. `None` when it is another head of
+/// the same function, or a part of a list: that one says nothing new or breaks the tree.
+fn beside(b: &[u8], before: u8, after: u8, branch: &Branch) -> Option<Beside> {
+    let code = next_code(&b[branch.line.1..branch.end]);
+    let word = code.split(|c| !c.is_ascii_alphabetic()).next().unwrap_or(&[]);
+    if branch.never || branch.closes || !code.contains(&b'(') {
+        return None;
+    }
+    if matches!(word, b"if" | b"while" | b"for" | b"switch") {
+        return match (branch.net, branch.last) {
+            (0, b')') => Some(Beside::AsItIs),
+            (1, b'{') => Some(Beside::Without(branch.last_at)),
+            _ => None,
+        };
+    }
+    let operator = |c: u8| b"=&|+-*/%?<>!^(,[".contains(&c);
+    // `template <class T>` and `char *` stand in front of the name of a function.
+    let in_value = operator(before) && !matches!(before, b'<' | b'>' | b'*');
+    let goes_on = code.first().is_some_and(|&c| operator(c) && c != b'(');
+    if branch.net != 0 || !(in_value || goes_on) {
+        return None;
+    }
+    let apart = goes_on || operator(after) || after == 0;
+    Some(if apart { Beside::AsItIs } else { Beside::Joined })
+}
+
+/// The lines of an `#if` that become spaces so that the rest is code: the `#` lines around a part of a
+/// statement or of a list, and the branches that cannot stand beside the one that is kept. The `#`
+/// in `joined` become a `+`.
+fn blank_branches(b: &[u8], before: u8, branches: &[Branch], blank: &mut Vec<(usize, usize)>, joined: &mut Vec<usize>) -> Option<usize> {
     let kept = branches.iter().position(|branch| !branch.never).unwrap_or(0);
-    if branches.iter().all(|branch| branch.balanced) {
+    if branches.iter().all(Branch::balanced) {
         let whole = branches.iter().all(|branch| matches!(branch.last, 0 | b';' | b'}' | b':'));
         if whole && !matches!(before, b',' | b'(' | b'=' | b'&' | b'|' | b'+' | b'?') {
             return None;
@@ -870,7 +916,24 @@ fn blank_branches(before: u8, branches: &[Branch], blank: &mut Vec<(usize, usize
             return None;
         }
     }
-    blank.extend(branches.iter().enumerate().map(|(at, branch)| if at == kept { branch.line } else { (branch.line.0, branch.end) }));
+    let mut after = branches[kept].last;
+    for (at, branch) in branches.iter().enumerate() {
+        blank.push(branch.line);
+        if at == kept {
+            continue;
+        }
+        match beside(b, before, after, branch).filter(|_| at > kept) {
+            Some(how) => {
+                match how {
+                    Beside::AsItIs => {}
+                    Beside::Joined => joined.push(branch.line.0),
+                    Beside::Without(brace) => blank.push((brace, brace + 1)),
+                }
+                after = branch.last;
+            }
+            None => blank.push((branch.line.0, branch.end)),
+        }
+    }
     Some(kept)
 }
 
@@ -881,10 +944,11 @@ fn keep_one_branch(source: &str) -> Option<String> {
         return None;
     }
     let b = source.as_bytes();
-    let mut blank: Vec<(usize, usize)> = Vec::new();
-    // The branches of each `#if` around, with the open brackets and the character in front of it.
-    let mut open: Vec<(Vec<Branch>, i32, u8, bool)> = Vec::new();
-    let (mut depth, mut lowest, mut last, mut statements) = (0i32, 0i32, 0u8, false);
+    let (mut blank, mut joined): (Vec<(usize, usize)>, Vec<usize>) = Default::default();
+    // The branches of each `#if` around, with what was known in front of it: the open brackets, the
+    // character, whether there were statements, and the fewest open brackets.
+    let mut open: Vec<(Vec<Branch>, i32, u8, bool, i32)> = Vec::new();
+    let (mut depth, mut lowest, mut last, mut last_at, mut statements) = (0i32, 0i32, 0u8, 0, false);
     let mut line_start = true;
     let mut i = 0;
     while i < b.len() {
@@ -907,33 +971,36 @@ fn keep_one_branch(source: &str) -> Option<String> {
                 if let Some((branches, start, ..)) = open.last_mut() {
                     if let Some(branch) = branches.last_mut() {
                         branch.end = i;
-                        branch.balanced = depth == *start && lowest >= *start;
-                        (branch.net, branch.last, branch.statements) = (depth - *start, last, statements);
+                        branch.closes = lowest < *start;
+                        (branch.net, branch.statements) = (depth - *start, statements);
+                        (branch.last, branch.last_at) = (last, last_at);
                     }
                     // Each branch starts where the first one did.
                     (depth, lowest) = (*start, *start);
                 }
             }
             if matches!(word, "if" | "ifdef" | "ifndef") {
-                open.push((Vec::new(), depth, last, statements));
+                let returned = last == b'n' && b[..=last_at].ends_with(b"return");
+                open.push((Vec::new(), depth, if returned { b'=' } else { last }, statements, lowest));
                 lowest = depth;
             }
             if next || matches!(word, "if" | "ifdef" | "ifndef") {
                 (last, statements) = (0, false);
                 if let Some((branches, ..)) = open.last_mut() {
-                    let never = word == "if" && text[2..].trim() == "0";
-                    branches.push(Branch { line: (i, end), end, never, balanced: true, net: 0, last: 0, statements: false });
+                    let condition = text[word.len()..].split("//").next().unwrap_or("").split("/*").next().unwrap_or("");
+                    let never = word == "if" && condition.trim() == "0";
+                    branches.push(Branch { line: (i, end), end, never, closes: false, net: 0, last: 0, last_at: 0, statements: false });
                 }
             }
             if word == "endif" {
-                if let Some((branches, start, before, outer)) = open.pop() {
-                    let kept = blank_branches(before, &branches, &mut blank);
+                if let Some((branches, start, before, outer, outer_lowest)) = open.pop() {
+                    let kept = blank_branches(b, before, &branches, &mut blank, &mut joined);
                     if kept.is_some() {
                         blank.push((i, end));
                     }
                     let kept = &branches[kept.unwrap_or(0)];
                     depth = start + kept.net;
-                    lowest = lowest.min(depth);
+                    lowest = outer_lowest.min(depth);
                     last = if kept.last == 0 { before } else { kept.last };
                     statements = outer || branches.iter().any(|branch| branch.statements);
                 }
@@ -942,7 +1009,7 @@ fn keep_one_branch(source: &str) -> Option<String> {
             continue;
         }
         line_start = false;
-        last = c;
+        (last, last_at) = (c, i);
         i += 1;
         match c {
             b'"' | b'\'' => i = literal_end(b, i - 1).unwrap_or(i),
@@ -965,6 +1032,9 @@ fn keep_one_branch(source: &str) -> Option<String> {
     let mut out = b.to_vec();
     for (from, to) in blank {
         out[from..to].iter_mut().filter(|c| !matches!(**c, b'\n' | b'\r')).for_each(|c| *c = b' ');
+    }
+    for at in joined {
+        out[at] = b'+';
     }
     // Only whole characters became spaces.
     String::from_utf8(out).ok()

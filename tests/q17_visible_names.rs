@@ -431,7 +431,40 @@ fn an_if_around_a_part_of_a_statement_keeps_the_file_whole() {
     assert_eq!(file("    a = a\n#ifdef FAST\n        + 1\n#endif\n        ;"), both);
     // The branch that is never built is not the one to keep.
     assert_eq!(file("#if 0\n    if (a > 1) {{{\n#else\n    if (a > 2) {\n#endif\n    }"), both);
+    assert_eq!(file("#if 0 // off\n    if (a > 1) {{{\n#else\n    if (a > 2) {\n#endif\n    }"), both);
+    // A branch that closes a block in front of an inner `#if`.
+    assert_eq!(file("    if (a) {\n#ifdef FAST\n    } else {\n#ifdef TINY\n        a--;\n#endif\n#endif\n    }"), both);
     // Whole functions stay, in every branch.
     let whole = "#ifdef FAST\nint fast(void) { return 1; }\n#else\nint slow(void) { return 2; }\n#endif\nint last(void) { return 3; }\n";
     assert_eq!(names(&[("run.c", whole)]), ["fast", "last", "slow"]);
+}
+
+#[test]
+fn the_calls_of_both_branches_of_an_if_are_seen() {
+    let reached = |body: &str| {
+        let file = format!("int left(int a) {{ return a; }}\nint right(int a) {{ return a; }}\nint go(int x) {{\n{body}\n    return x;\n}}\nint last(void) {{ return 3; }}\n");
+        ["left", "right"].map(|name| {
+            let tmp = TempDir::new().unwrap();
+            let store = index(tmp.path(), &[("run.c", &file)]);
+            let symbols = store.all_symbols().unwrap();
+            assert!(symbols.iter().any(|s| s.name == "last"), "{body}");
+            let go = symbols.iter().find(|s| s.name == "go").unwrap().id;
+            let id = symbols.iter().find(|s| s.name == name).unwrap().id;
+            store.all_edges().unwrap().iter().any(|e| e.dst_symbol_id == Some(id) && e.src_symbol_id == Some(go))
+        })
+    };
+    for body in [
+        "    x =\n#ifdef FAST\n        left(x)\n#else\n        right(x)\n#endif\n        ;",
+        "    if (x > 1\n#ifdef FAST\n        && left(x)\n#else\n        && right(x)\n#endif\n    ) x++;",
+        "#ifdef FAST\n    if (left(x) == 1)\n#else\n    if (right(x) == 1)\n#endif\n    { x++; }",
+        "#ifdef FAST\n    if (left(x)) { // {\n#else\n    if (right(x)) { // {\n#endif\n        x++;\n    }",
+        "    return\n#ifdef FAST\n        left(x)\n#else\n        right(x)\n#endif\n        ;",
+    ] {
+        assert_eq!(reached(body), [true, true], "{body}");
+    }
+    // `#if 0` is never built.
+    assert_eq!(reached("    x =\n#if 0\n        left(x)\n#else\n        right(x)\n#endif\n        ;"), [false, true]);
+    // Two heads of one function are one function.
+    let heads = "static int\n#ifdef FAST\nrun(int a, int b)\n#else\nrun(int a)\n#endif\n{\n    return a;\n}\nint last(void) { return 3; }\n";
+    assert_eq!(names(&[("run.c", heads)]), ["last", "run"]);
 }
