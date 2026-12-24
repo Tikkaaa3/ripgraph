@@ -120,6 +120,9 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
         if known_class_names.contains(ty) { CallResult::UnclearType } else { CallResult::OutsideGuess }
     } else if receiver.is_some() || kt_infix || kt_lambdas.is_some() {
         CallResult::NoType
+    } else if src_file.language.is_c() && repo.has_c_function(callee_name.as_str()) {
+        // The linker finds it wherever it is: one of the versions for several systems.
+        CallResult::Capped
     } else {
         CallResult::NotVisible
     }

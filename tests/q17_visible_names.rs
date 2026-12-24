@@ -164,3 +164,13 @@ fn a_cpp_object_is_built_by_its_constructor() {
     let files = [("rates.h", RATES), ("rates.cpp", RATES_CPP)];
     assert_eq!(link(&files, "rates.cpp", "Rate").0, ["rates.cpp:Rate::Rate", "rates.h:Rate"]);
 }
+
+#[test]
+fn a_c_function_with_a_version_per_system_may_be_the_one_called() {
+    let version = "void Platform_getUptime(void) {}\nstatic void helper(void) {}\n";
+    let main = "void go(void) {\n    Platform_getUptime();\n    helper();\n}\n";
+    let files = [("linux.c", version), ("bsd.c", version), ("mac.c", version), ("sun.c", version), ("main.c", main)];
+    assert_eq!(link(&files, "main.c", "Platform_getUptime"), (vec![], CallResult::Capped));
+    // `static` keeps a function in its own file.
+    assert_eq!(link(&files, "main.c", "helper"), (vec![], CallResult::NotVisible));
+}

@@ -215,6 +215,15 @@ impl<'a> Repo<'a> {
                 && s.is_test_nested())
     }
 
+    /// Whether a C or C++ file defines a function `name` that other files can call.
+    fn has_c_function(&self, name: &str) -> bool {
+        self.syms_by_name.get(name).into_iter().flatten().any(|s| {
+            s.kind == SymbolKind::Function
+                && s.exported
+                && self.file_by_id.get(&s.file_id).is_some_and(|f| f.language.is_c())
+        })
+    }
+
     /// Whether a class or one of its bases has a member `name`, a function in a field included.
     fn has_member(&self, class: i64, name: &str, lang: Language) -> bool {
         self.finds_member(class, name, lang, false)
