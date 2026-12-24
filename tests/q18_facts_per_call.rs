@@ -754,3 +754,53 @@ fn an_actual_kotlin_function_has_the_defaults_of_its_expect() {
     assert_eq!(link(&files, files[2].0, "load"), both("Box::load"));
     assert_eq!(link(&files, files[2].0, "fill"), both("Box::fill"));
 }
+
+/// A Kotlin name without a receiver means, in this order: what a class around the call declares, what
+/// the file imports by name, what its package has, what it imports with `.*`. Nothing else.
+#[test]
+fn a_kotlin_name_means_what_the_package_and_the_imports_give() {
+    let lib = "package lib\nclass Url(val text: String)\nfun parse(text: String): Int = 1\nfun interface Hook {\n  fun run()\n}\n\
+               class Route {\n  class Tag(val name: String)\n}\nprivate fun parse(a: Int, b: Int) {}\n";
+    let targets = |head: &str, call: &str| {
+        let user = format!("package app\n{head}\nfun use() {{\n  {call}\n}}\n");
+        let files = [
+            ("lib/src/main/kotlin/lib/Lib.kt", lib),
+            ("app/src/main/kotlin/app/Own.kt", "package app\nfun own(a: Int) {}\nclass Tag\n"),
+            ("other/src/main/kotlin/other/Other.kt", "package other\nfun parse(text: String) = 2\nfun helper(a: Int) {}\n"),
+            ("app/src/main/kotlin/app/Use.kt", user.as_str()),
+        ];
+        let name = call.split(['(', ' ']).next().unwrap();
+        let short = |t: &String| t.rsplit('/').next().unwrap().to_string();
+        link(&files, files[3].0, name).iter().map(short).collect::<Vec<_>>()
+    };
+    assert_eq!(targets("import lib.*", "parse(\"a\")"), ["Lib.kt:parse"]);
+    assert_eq!(targets("import lib.*", "Url(\"a\")"), ["Lib.kt:Url"]);
+    assert_eq!(targets("import lib.Url", "Url(\"a\")"), ["Lib.kt:Url"]);
+    assert_eq!(targets("import lib.*", "Hook { }"), ["Lib.kt:Hook"]);
+    assert_eq!(targets("", "own(1)"), ["Own.kt:own"]);
+    // The name is imported, so it is not the one of the package.
+    assert_eq!(targets("import lib.Route.Tag", "Tag(\"a\")"), ["Lib.kt:Route::Tag"]);
+    assert_eq!(targets("import lib.*", "Tag(\"a\")"), ["Own.kt:Tag"]);
+    // Not in scope: no import, the import of a library, private there.
+    assert_eq!(targets("", "helper(1)"), [""; 0]);
+    assert_eq!(targets("", "Url(\"a\")"), [""; 0]);
+    assert_eq!(targets("import lib.*\nimport java.net.Url", "Url(\"a\")"), [""; 0]);
+    assert_eq!(targets("import lib.*", "parse(1, 2)"), [""; 0]);
+}
+
+/// Two modules can use one name in the same package: each sees its own. A class of the caller comes
+/// before both, and `import a.Route.*` brings the classes in `Route`.
+#[test]
+fn a_kotlin_file_sees_the_names_of_its_own_module_first() {
+    let sink = "package p\nclass Sink(val a: Int)\n";
+    let files = [
+        ("m1/src/main/kotlin/p/Sink.kt", sink),
+        ("m2/src/main/kotlin/p/Sink.kt", sink),
+        ("m1/src/main/kotlin/p/Use.kt", "package p\nfun use() {\n  Sink(1)\n}\n"),
+        ("m2/src/main/kotlin/p/In.kt", "package p\nclass Outer {\n  class Sink(val a: Int)\n  fun use() {\n    Sink(1)\n  }\n}\n"),
+        ("m3/src/main/kotlin/q/Star.kt", "package q\nimport p.Outer.*\nfun use() {\n  Sink(1)\n}\n"),
+    ];
+    assert_eq!(link(&files, files[2].0, "Sink"), [format!("{}:Sink", files[0].0)]);
+    assert_eq!(link(&files, files[3].0, "Sink"), [format!("{}:Outer::Sink", files[3].0)]);
+    assert_eq!(link(&files, files[4].0, "Sink"), [format!("{}:Outer::Sink", files[3].0)]);
+}

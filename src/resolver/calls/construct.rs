@@ -134,8 +134,17 @@ pub(super) fn link_new(
     let mut class_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
     let mut ctor_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
 
+    if src_file.language == Language::Kotlin {
+        let hits = cx.kotlin_in_scope();
+        if !few(&hits) {
+            results.set(CallResult::Capped);
+            return;
+        }
+        let rule = if at_most(1, &hits) { "new_imported" } else { "overload_ambiguous" };
+        class_hits.extend(hits.into_iter().map(|s| (s, 0.92, rule)));
+    }
     // 1. Same-file class/constructor
-    if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
+    if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())).filter(|_| class_hits.is_empty()) {
         for s in list {
             if is_ctor_target(s) {
                 class_hits.push((*s, 0.94, "new_same_file"));

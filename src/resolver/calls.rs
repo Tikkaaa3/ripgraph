@@ -6,6 +6,7 @@ mod bare;
 mod construct;
 mod cpp;
 mod guesses;
+mod kotlin;
 mod members;
 mod overrides;
 mod paths;
@@ -229,6 +230,12 @@ impl<'a> Repo<'a> {
             || (src.language.is_js() && s.file_id != src.id
                 && s.is_test_nested())
             || (src.language == Language::Ruby && s.file_id != src.id && self.in_ruby_test_block(s))
+            // A Kotlin function or class outside of all types is in the package or imported.
+            || (src.language == Language::Kotlin
+                && self.kotlin_package.contains_key(&s.file_id)
+                && matches!(s.kind, SymbolKind::Function | SymbolKind::Class)
+                && s.qualified_name() == s.name()
+                && self.kotlin_scope(src.id, s).is_none())
     }
 
     /// Ruby: `describe 'x' do def output .. end end`. No other file sees such a method, and other
@@ -463,16 +470,7 @@ impl<'c, 'a> File<'c, 'a> {
     /// A Kotlin top-level function of file `id` named `name` is in scope here: same file or
     /// package, or its package imported with `.*` or the name imported.
     pub(super) fn kotlin_fn_visible(&self, id: i64, name: &str) -> bool {
-        let &File { repo, file_id, .. } = self;
-        let &Repo { kotlin_package, kotlin_star_pkgs, kotlin_named_imports, .. } = repo;
-        id == *file_id
-            || kotlin_package.get(&id).is_some_and(|p| {
-                kotlin_package.get(file_id) == Some(p)
-                    || kotlin_star_pkgs.get(file_id).is_some_and(|v| v.contains(p))
-                    || kotlin_named_imports
-                        .get(&(*file_id, *p))
-                        .is_some_and(|v| v.iter().any(|n| &**n == name))
-            })
+        self.repo.kotlin_name_scope(*self.file_id, id, name).is_some()
     }
 
     /// The member can be used here. A private one of another file is not even a candidate: it

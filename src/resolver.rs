@@ -2429,8 +2429,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         };
         // `import okio.Path.Companion.toPath`: a member of a class (or its companion) of package
         // `okio`, named like any top-level function of that package.
+        let whole_path = pkg_path;
         let mut pkg_path = pkg_path;
-        while name != "*" && !package_ids.contains_key(pkg_path) {
+        while !package_ids.contains_key(pkg_path) {
             match pkg_path.rsplit_once('.') {
                 Some((head, last)) if last.starts_with(|c: char| c.is_ascii_uppercase()) => pkg_path = head,
                 _ => break,
@@ -2442,12 +2443,18 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if !file_by_id.get(&fid).is_some_and(|f| f.language == Language::Kotlin) {
             continue;
         }
-        if name == "*" {
+        // `import a.Route.Tag` and `import a.Route.*`: classes in `Route`.
+        let class = whole_path[pkg_path.len()..].trim_start_matches('.');
+        if !class.is_empty() {
+            let nested = format!("{}::{name}", class.replace('.', "::"));
+            kotlin_named_imports.entry((fid, pkg)).or_default().push(nested.into());
+        }
+        if name == "*" && class.is_empty() {
             let v = kotlin_star_pkgs.entry(fid).or_default();
             if !v.contains(&pkg) {
                 v.push(pkg);
             }
-        } else {
+        } else if name != "*" {
             kotlin_named_imports.entry((fid, pkg)).or_default().push(name.into());
         }
     }

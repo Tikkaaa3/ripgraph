@@ -174,7 +174,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
 pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let &Call {
         file, ref caller_qname, ref callee_name, receiver, arg_count, call_labels, src_sym,
-        src_sym_id, kt_infix,
+        src_sym_id,
         ..
     } = cx;
     let &File { repo, src_file, .. } = file;
@@ -227,44 +227,6 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         }
         found.resolved.extend(extra);
     }
-    // Kotlin bare call: a top-level function it cannot see (another package, not imported)
-    // gives way to the ones it can (`makeString(n)` with `import io.ktor.client.tests.utils.*`).
-    if src_file.language == Language::Kotlin
-        && receiver.is_none()
-        && !kt_infix
-        && found.resolved.iter().any(|(d, _, _)| {
-            d.kind == SymbolKind::Function
-                && !d.qualified_name().contains("::")
-                && !cx.file.kotlin_fn_visible(d.file_id, d.name())
-        })
-    {
-        let visible: Vec<&ResolverSymbol> = syms_by_name
-            .get(callee_name.as_str())
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|s| {
-                s.kind == SymbolKind::Function
-                    && !s.qualified_name().contains("::")
-                    && !s.is_kt_ext()
-                    && Some(s.id) != src_sym_id
-                    && !cx.closed_here(s)
-                    && arg_count.is_none_or(|k| s.matches_arity(k))
-                    && cx.file.kotlin_fn_visible(s.file_id, s.name())
-                    && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
-            })
-            .collect();
-        if !visible.is_empty() && few(&visible) {
-            found.resolved.clear();
-            let w = if visible.len() == 1 { 0.8 } else { 0.6 };
-            for dst in visible {
-                found.resolved.push((dst, w, "kotlin_visible_fn"));
-            }
-        } else if !visible.is_empty() {
-            found.resolved.clear();
-        }
-    }
-
     // The overrides and `actual` declarations added above can be private too.
     found.resolved.retain(|(dst, _, _)| !cx.closed_here(dst));
 
