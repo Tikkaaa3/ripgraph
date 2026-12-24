@@ -192,3 +192,25 @@ fn a_c_function_with_a_version_per_system_may_be_the_one_called() {
     // `static` keeps a function in its own file.
     assert_eq!(link(&files, "main.c", "helper"), (vec![], CallResult::NotVisible));
 }
+
+#[test]
+fn a_repo_that_imports_itself_by_name_finds_its_sources() {
+    let package = r#"{"name": "tree", "exports": {".": "./build/tree.module.js", "./gpu": "./build/tree.gpu.js", "./gone": "./build/gone.js"}}"#;
+    let call = |module: &str| {
+        let text = format!("import {{ Renderer }} from '{module}';\nexport function go() {{ return new Renderer(); }}\n");
+        let files = [
+            ("package.json", package),
+            ("src/Tree.js", "export { Renderer } from './Renderer.js';\n"),
+            ("src/Tree.GPU.js", "export { default as Renderer } from './gpu/Renderer.js';\n"),
+            ("src/Renderer.js", "export class Renderer {}\n"),
+            ("src/gpu/Renderer.js", "class Renderer {}\nexport default Renderer;\n"),
+            ("examples/use.js", text.as_str()),
+        ];
+        link(&files, "examples/use.js", "Renderer")
+    };
+    assert_eq!(call("tree").0, ["src/Renderer.js:Renderer"]);
+    assert_eq!(call("tree/gpu").0, ["src/gpu/Renderer.js:Renderer"]);
+    // No source has the name of that file: the class may still be one of the repo.
+    assert_eq!(call("tree/gone"), (vec![], CallResult::OutsideGuess));
+    assert_eq!(call("forest"), (vec![], CallResult::Outside));
+}

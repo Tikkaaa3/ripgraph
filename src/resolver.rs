@@ -812,7 +812,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         },
     );
 
-    let tsconfig = load_tsconfig_paths(repo_root, cfg_scan);
+    let mut tsconfig = load_tsconfig_paths(repo_root, cfg_scan);
+    tsconfig.find_sources(&files);
+    let tsconfig = tsconfig;
     let go_module_path = load_go_module_path(repo_root);
     let rust_ws = load_rust_workspace_graph(repo_root);
     let rust_crates = &rust_ws.crates;
@@ -1562,6 +1564,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         } else {
             module.split('/').next()
         };
+        if lang.is_js() {
+            let words = if module.starts_with('@') { 2 } else { 1 };
+            let end = module.match_indices('/').nth(words - 1).map_or(module.len(), |(at, _)| at);
+            if tsconfig.packages.contains(&module[..end]) {
+                return true;
+            }
+        }
         package.is_some_and(|name| folder_names.contains(name))
     };
 

@@ -20,7 +20,7 @@ pub(super) fn link_new(
     let &Repo {
         file_by_id, sym_by_id, syms_by_name, syms_by_file_name, syms_by_type_method,
         known_class_names, library_types, barrel_star, barrel_named, swift_targets, swift_sigs,
-        methods_by_class_id,
+        methods_by_class_id, ts_external_bindings,
         ..
     } = repo;
     // Kotlin: `Deflater(nowrap = true)` inside a class that declares `fun Deflater(..)`
@@ -462,7 +462,14 @@ pub(super) fn link_new(
         });
     }
     let declared = known_class_names.contains(callee_name.as_str());
-    results.set(if declared { CallResult::NotVisible } else { CallResult::Outside });
+    let imported = ts_external_bindings.get(file_id).is_some_and(|names| names.contains(callee_name.as_str()));
+    results.set(if imported {
+        file.outside(&[callee_name.as_str()])
+    } else if declared {
+        CallResult::NotVisible
+    } else {
+        CallResult::Outside
+    });
 }
 
 /// Dedicated path for `@super_ctor` (`super(...)` in Java / `: base(...)` in C#):

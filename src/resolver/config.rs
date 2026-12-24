@@ -18,6 +18,67 @@ pub(super) struct TsConfigPaths {
     pub(super) by_dir: HashMap<String, DirTsConfig>,
     /// Monorepo workspace package aliases `(prefix, Vec<target_prefix>)`, longest-prefix-first
     pub(super) workspace_paths: Vec<(String, Vec<String>)>,
+    /// The names of the packages in the repo.
+    pub(super) packages: HashSet<String>,
+}
+
+impl TsConfigPaths {
+    /// A package names the files that its build makes (`build/three.webgpu.js`). When none is where
+    /// `pkg_build_target_to_src` looks, the source is the file below `src/` with that name in any
+    /// case (`src/Three.WebGPU.js`), without the word for the kind of build (`three.module.js`).
+    pub(super) fn find_sources(&mut self, files: &[FileRecord]) {
+        fn key(path: &str) -> String {
+            let mut stem = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+            for ext in [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"] {
+                if let Some(cut) = stem.strip_suffix(ext).map(str::len) {
+                    stem.truncate(cut);
+                    break;
+                }
+            }
+            for kind in [".min", ".module", ".esm", ".cjs", ".umd", ".development", ".production"] {
+                if let Some(cut) = stem.strip_suffix(kind).map(str::len) {
+                    stem.truncate(cut);
+                }
+            }
+            stem
+        }
+        let built = |target: &str| {
+            let (dir, name) = target.rsplit_once('/')?;
+            (!name.is_empty() && (dir == "src" || dir.ends_with("/src"))).then(|| (dir.to_string(), key(name)))
+        };
+        let mut sources: HashMap<(String, String), Vec<&str>> = HashMap::new();
+        for target in self.workspace_paths.iter().flat_map(|(_, targets)| targets) {
+            if let Some(wanted) = built(target) {
+                sources.entry(wanted).or_default();
+            }
+        }
+        let dirs: HashSet<String> = sources.keys().map(|(dir, _)| dir.clone()).collect();
+        for f in files.iter().filter(|f| f.language.is_js()) {
+            for (at, _) in f.path.match_indices("src/").filter(|(at, _)| *at == 0 || f.path.as_bytes()[at - 1] == b'/') {
+                let dir = &f.path[..at + 3];
+                if dirs.contains(dir) {
+                    if let Some(found) = sources.get_mut(&(dir.to_string(), key(&f.path))) {
+                        found.push(&f.path);
+                    }
+                }
+            }
+        }
+        for (_, targets) in &mut self.workspace_paths {
+            let mut at = 0;
+            while at < targets.len() {
+                let found = built(&targets[at]).and_then(|wanted| sources.get(&wanted));
+                at += 1;
+                // The one nearest to `src/`. Two there leave it open.
+                let depth = |path: &&&str| path.matches('/').count();
+                let Some(first) = found.and_then(|all| all.iter().min_by_key(depth)) else { continue };
+                let nearest = found.into_iter().flatten().filter(|path| depth(path) == depth(&first)).count();
+                if nearest == 1 && !targets.iter().any(|t| t == first) {
+                    targets.insert(at, first.to_string());
+                    at += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Strip `//` and `/* */` comments AND trailing commas outside string literals so JSONC
@@ -499,10 +560,8 @@ pub(super) fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> Ts
         if !rel.ends_with("package.json") {
             continue;
         }
+        // Empty for the manifest of the repo itself, whose tests and examples import it by name.
         let rel_base = parent_dir(rel);
-        if rel_base.is_empty() {
-            continue; // skip root workspace manifest itself
-        }
         let lower_dir = format!("/{}/", rel_base.to_ascii_lowercase());
         if lower_dir.contains("/fixtures/")
             || lower_dir.contains("/__fixtures__/")
@@ -523,10 +582,13 @@ pub(super) fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> Ts
         if pkg_name.is_empty() {
             continue;
         }
-        pkg_dir_by_name
-            .entry(pkg_name.to_string())
-            .or_default()
-            .push(rel_base.to_string());
+        cfg.packages.insert(pkg_name.to_string());
+        if !rel_base.is_empty() {
+            pkg_dir_by_name
+                .entry(pkg_name.to_string())
+                .or_default()
+                .push(rel_base.to_string());
+        }
 
         // Inspect `exports` for exact root (`.`) and subpath (`./*`, `./foo`, `./foo/*`) mappings
         if let Some(exports) = val.get("exports") {
@@ -607,11 +669,12 @@ pub(super) fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> Ts
 
         // Standard fallbacks (`pkg/src/...`, `pkg/...`, `pkg/src/index`, `pkg/index`)
         let sub_prefix = format!("{}/", pkg_name);
-        push_ws(sub_prefix.clone(), format!("{}/src/", rel_base));
-        push_ws(sub_prefix, format!("{}/", rel_base));
-        push_ws(pkg_name.to_string(), format!("{}/src/index", rel_base));
-        push_ws(pkg_name.to_string(), format!("{}/index", rel_base));
-        push_ws(pkg_name.to_string(), format!("{}/src", rel_base));
+        let below = |path: &str| if rel_base.is_empty() { path.to_string() } else { format!("{rel_base}/{path}") };
+        push_ws(sub_prefix.clone(), below("src/"));
+        push_ws(sub_prefix, below(""));
+        push_ws(pkg_name.to_string(), below("src/index"));
+        push_ws(pkg_name.to_string(), below("index"));
+        push_ws(pkg_name.to_string(), below("src"));
         push_ws(pkg_name.to_string(), rel_base.to_string());
     }
 
