@@ -217,7 +217,7 @@ pub(super) fn link_new(
         if let Some(caller) = src_sym {
             // Whole lines only: minified bundles put every scope on one line.
             let inside = |s: &ResolverSymbol| {
-                caller.start_line < s.start_line && s.end_line < *line
+                caller.start_line < s.start_line && (s.end_line as usize) < *line
             };
             if class_hits.iter().filter(|(s, _, _)| inside(s)).count() == 1 {
                 class_hits.retain(|(s, _, _)| inside(s));

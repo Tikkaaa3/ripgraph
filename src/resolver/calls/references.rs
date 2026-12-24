@@ -38,7 +38,7 @@ pub(super) fn link_type_ref(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &
         if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
             for dst in list.iter().filter(|s| is_type_sym(s)) {
                 if Some(dst.id) != src_sym_id
-                    && !(*line >= dst.start_line && *line <= dst.end_line)
+                    && !dst.spans(*line)
                 {
                     type_hits.push((*dst, 0.92, "same_file_type_ref"));
                 }
@@ -109,8 +109,7 @@ pub(super) fn link_type_ref(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &
                 // a non-exported class of another ES module cannot be named here.
                 if Some(dst.id) != src_sym_id
                     && !(dst.file_id == *file_id
-                        && *line >= dst.start_line
-                        && *line <= dst.end_line)
+                        && dst.spans(*line))
                     && !repo.hidden_from_global(src_file, dst)
                 {
                     type_hits.push((dst, 0.72, "global_type_ref"));
@@ -896,7 +895,7 @@ pub(super) fn link_value(
                                 dst.kind,
                                 SymbolKind::Function | SymbolKind::Class | SymbolKind::Constant
                             ) && Some(dst.id) != src_sym_id
-                                && !(*line >= dst.start_line && *line <= dst.end_line)
+                                && !dst.spans(*line)
                             {
                                 val_hits.push((*dst, 0.78, "ts_value_ref"));
                             }

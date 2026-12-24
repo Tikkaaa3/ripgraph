@@ -755,7 +755,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         f.is_test,
                         idxs.iter().map(|&i| {
                             let s = &symbols[i];
-                            (s.id, s.kind, s.start_line, s.end_line, s.qualified_name())
+                            (s.id, s.kind, s.start_line as usize, s.end_line as usize, s.qualified_name())
                         }),
                     );
                     for i in idxs {
@@ -2230,9 +2230,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if !f_other_binds.is_empty() {
                 let function_at = |line: usize| {
                     let around = syms_by_file.get(file_id).into_iter().flatten().filter(|s| {
-                        matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && s.start_line <= line && line <= s.end_line
+                        matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && s.spans(line)
                     });
-                    around.map(|s| (s.start_line, s.end_line)).min_by_key(|(from, to)| to - from)
+                    around.map(|s| (s.start_line as usize, s.end_line as usize)).min_by_key(|(from, to)| to - from)
                 };
                 let mut names: Vec<String> = f_other_binds.iter().map(|(_, k, _)| k.clone()).collect();
                 names.sort_unstable();
@@ -2870,7 +2870,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
             let src_sym = sym_by_file_qname.get(&(*file_id, sym_qname.as_str())).copied();
             let src_sym_id = src_sym.map(|s| s.id);
-            let src_line = src_sym.map(|s| s.start_line);
+            let src_line = src_sym.map(|s| s.start_line as usize);
             let file_id = extended_in.unwrap_or(file_id);
             let short_sup = supertype_name
                 .rsplit_cc()
@@ -3270,7 +3270,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             dst_symbol_id: Some(dst.id),
                             kind: EdgeKind::Inherits,
                             weight: 0.96,
-                            line: Some(s.start_line),
+                            line: Some(s.start_line as usize),
                             detail: Cow::Borrowed("kt_actual"),
                         });
                     }

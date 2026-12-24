@@ -898,7 +898,7 @@ pub(super) fn ruby_class_body_self<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>)
     {
         let cls = ruby_classes_by_file
             .get(file_id)
-            .and_then(|v| v.iter().filter(|c| c.start_line <= *line && *line <= c.end_line).max_by_key(|c| c.start_line));
+            .and_then(|v| v.iter().filter(|c| c.spans(*line)).max_by_key(|c| c.start_line));
         if let Some(cls) = cls {
             let mut seen: HashSet<i64> = HashSet::default();
             seen.insert(cls.id);

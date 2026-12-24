@@ -408,8 +408,8 @@ pub struct ResolverSymbol {
     pub file_id: i64,
     pub names: SymNames,
     pub kind: SymbolKind,
-    pub start_line: usize,
-    pub end_line: usize,
+    pub start_line: u32,
+    pub end_line: u32,
     pub exported: bool,
     pub is_test: bool,
     pub flags: u16,
@@ -523,6 +523,11 @@ impl ResolverSymbol {
     #[inline]
     pub fn qualified_name(&self) -> &str {
         self.names.qualified_name()
+    }
+    /// Whether the line is one of the symbol's.
+    #[inline]
+    pub fn spans(&self, line: usize) -> bool {
+        self.start_line as usize <= line && line <= self.end_line as usize
     }
     #[inline]
     pub fn is_type_checking(&self) -> bool {
@@ -3591,8 +3596,8 @@ impl GraphStore {
                 file_id,
                 names: SymNames::new(&name, &qualified_name),
                 kind,
-                start_line,
-                end_line,
+                start_line: start_line as u32,
+                end_line: end_line as u32,
                 exported,
                 is_test,
                 flags,

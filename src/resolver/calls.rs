@@ -776,7 +776,7 @@ impl<'c, 'a> Call<'c, 'a> {
         let src_sym = {
             let direct = sym_by_file_qname.get(&(*file_id, caller_qname.as_str())).copied();
             match direct {
-                Some(s) if s.start_line <= *line && *line <= s.end_line => Some(s),
+                Some(s) if s.spans(*line) => Some(s),
                 other => {
                     let short = caller_qname
                         .rsplit_cc()
@@ -787,8 +787,7 @@ impl<'c, 'a> Call<'c, 'a> {
                         .and_then(|list| {
                             list.iter().copied().find(|s| {
                                 s.qualified_name() == caller_qname.as_str()
-                                    && s.start_line <= *line
-                                    && *line <= s.end_line
+                                    && s.spans(*line)
                             })
                         })
                         .or_else(|| {
@@ -796,7 +795,7 @@ impl<'c, 'a> Call<'c, 'a> {
                                 .get(&(*file_id, caller_qname.as_str()))?
                                 .iter()
                                 .copied()
-                                .find(|s| s.start_line <= *line && *line <= s.end_line)
+                                .find(|s| s.spans(*line))
                         })
                         .or(other)
                 }
@@ -1222,7 +1221,7 @@ pub(super) fn resolve_file<'a>(
                             dst_symbol_id: Some(ns.id),
                             kind: EdgeKind::References,
                             weight: 0.78,
-                            line: Some(ns.start_line),
+                            line: Some(ns.start_line as usize),
                             detail: Cow::Borrowed("nested_def"),
                         });
                     }
