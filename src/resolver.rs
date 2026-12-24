@@ -2478,6 +2478,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))
     };
     let mut methods_by_class_id: HashMap<(i64, &str), Vec<&ResolverSymbol>> = HashMap::new();
+    // C++: members defined outside their class (`uint256 CBlockHeader::GetHash() const` in
+    // `block.cpp`), with the name of the class.
+    let mut outside: Vec<(&ResolverSymbol, &str)> = Vec::new();
     for s in &symbols {
         if s.is_type_checking() || s.is_nested_local() || s.kind.is_non_callable_member() {
             continue;
@@ -2494,6 +2497,36 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .or_default()
                         .push(s);
                 }
+            } else if s.kind == SymbolKind::Method && includes.contains_key(&s.file_id) {
+                outside.push((s, owner_qname));
+            }
+        }
+    }
+    if !outside.is_empty() {
+        let mut headers: Option<(i64, HashSet<i64>)> = None;
+        for (s, owner) in outside {
+            let short = owner.rsplit_cc().next().unwrap_or(owner);
+            // `CWallet::Load` after `using namespace wallet;` is a member of `wallet::CWallet`.
+            let mut classes: Vec<&ResolverSymbol> = syms_by_name
+                .get(short)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|c| {
+                    is_class_like(c)
+                        && c.qualified_name().strip_suffix(owner).is_some_and(|ns| ns.is_empty() || ns.ends_with("::"))
+                        && file_by_id.get(&c.file_id).is_some_and(|f| f.language.is_c())
+                })
+                .collect();
+            if classes.len() > 1 {
+                if headers.as_ref().is_none_or(|(of, _)| *of != s.file_id) {
+                    headers = visible_headers(s.file_id, &includes).map(|set| (s.file_id, set));
+                }
+                let seen = headers.as_ref().map(|(_, set)| set);
+                classes.retain(|c| seen.is_some_and(|set| set.contains(&c.file_id)));
+            }
+            if let [class] = classes.as_slice() {
+                methods_by_class_id.entry((class.id, s.name())).or_default().push(s);
             }
         }
     }
