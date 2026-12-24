@@ -1045,6 +1045,13 @@ fn is_macro_name(name: &str) -> bool {
     name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 
+/// Whether the text behind a `{` is the body of a class, not a value: `struct MY_TYPE Value{1};`.
+fn is_class_body(body: &[u8]) -> bool {
+    let first = next_code(body);
+    let end = first.iter().find(|c| b";:{}#".contains(c));
+    first.first() != Some(&b'{') && (end != Some(&b'}') || first.first() == Some(&b'}'))
+}
+
 /// Whether the text starts with the name of a class and what follows it: `Window : public Base`,
 /// `Window {`. `struct TM_DATA now{}` is a variable.
 fn starts_class(text: &[u8]) -> bool {
@@ -1058,7 +1065,7 @@ fn starts_class(text: &[u8]) -> bool {
     match is_final.unwrap_or(rest).trim_ascii_start() {
         [b':', b':', ..] => false,
         [b':', ..] => true,
-        [b'{', ..] => is_final.is_some() || name.first().is_some_and(u8::is_ascii_uppercase),
+        [b'{', body @ ..] => is_final.is_some() || name.first().is_some_and(u8::is_ascii_uppercase) && is_class_body(body),
         _ => false,
     }
 }
@@ -1090,9 +1097,11 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
     // What stands before the name: the last byte that is no space, and the word that ends there.
     let mut before = 0u8;
     let mut last_word = "";
-    // Whether each block around is the body of a class, and whether the next one is.
-    let mut class_bodies: Vec<bool> = Vec::new();
-    let mut class_head = false;
+    // The class that each block around is the body of, and the one that the next block is.
+    let mut class_bodies: Vec<Option<&str>> = Vec::new();
+    let mut class_head: Option<&str> = None;
+    // `void run(struct List *list) {` is no head of a class.
+    let mut in_parens = 0usize;
     let n = b.len();
     let mut out: Option<Vec<u8>> = None;
     let parens = std::cell::OnceCell::new();
@@ -1188,14 +1197,19 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
             let end = if next.first() == Some(&b'(') && (noop || alone || of_class) {
                 paren_end(n - next.len()).filter(|end| {
                     let after = next_code(&b[*end..]);
-                    let in_class = class_bodies.last() == Some(&true);
+                    // `DATA(int a) MY_ATTR {}` in `DATA` is a constructor.
+                    let in_class = class_bodies.last().copied().flatten().is_some_and(|class| class != ident);
                     noop || of_class && starts_class(after) || alone && (starts_statement(after) || in_class && starts_member(after))
                 })
             } else {
                 (whole || ctx.noop_object_macros.contains(ident)).then_some(i)
             };
             let Some(end) = end else {
-                class_head |= matches!(ident, "class" | "struct" | "union") && last_word != "enum";
+                if matches!(ident, "class" | "struct" | "union") && last_word != "enum" && in_parens == 0 {
+                    class_head = Some("");
+                } else if class_head == Some("") {
+                    class_head = Some(ident);
+                }
                 (before, last_word) = (b'a', ident);
                 continue;
             };
@@ -1210,12 +1224,17 @@ fn blank_names(source: &str, ctx: &CppRepoContext) -> Option<String> {
         }
 
         match c {
-            b'{' => class_bodies.push(std::mem::take(&mut class_head)),
+            b'{' => {
+                class_bodies.push(class_head.take());
+                in_parens = 0;
+            }
             b'}' => {
                 class_bodies.pop();
-                class_head = false;
+                class_head = None;
             }
-            b';' | b'(' | b'=' => class_head = false,
+            b'(' => (class_head, in_parens) = (None, in_parens + 1),
+            b')' => in_parens = in_parens.saturating_sub(1),
+            b';' | b'=' => class_head = None,
             _ => {}
         }
         at_line_start = false;

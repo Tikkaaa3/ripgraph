@@ -418,6 +418,14 @@ fn a_macro_the_parser_cannot_know_leaves_its_class_whole() {
     assert_eq!(names(&[("data.h", shouting)]), names(&[("data.h", &shouting.replace("DATA", "Data"))]).iter().map(|name| name.replace("Data", "DATA")).collect::<Vec<_>>());
     let run = [("run.cpp", "int CHECK(int a) { return a; }\nint run(int a) {\n    CHECK(a);\n    return a;\n}\n")];
     assert_eq!(link(&run, "run.cpp", "CHECK").0, ["run.cpp:CHECK"]);
+    // Neither is one in a function that takes a `struct`, or a constructor with a macro behind it.
+    let each = "struct List { int x; };\nint head_of(struct List *l) { return l->x; }\nvoid run(struct List *list) {\n    FOR_EACH(item, head_of(list))\n        use(item);\n}\n";
+    assert_eq!(link(&[("run.c", each)], "run.c", "head_of").0, ["run.c:head_of"]);
+    let made = "class DATA {\npublic:\n    DATA(int a) MY_ATTR { }\n    int size() { return 1; }\n};\n";
+    assert_eq!(names(&[("data.h", made)]), ["DATA", "DATA", "size"]);
+    // A value in braces is no class.
+    let value = "struct MY_TYPE {\n    int a;\n    int work() { return a; }\n};\nvoid go() {\n    struct MY_TYPE Value{1};\n    Value.work();\n}\n";
+    assert_eq!(link(&[("go.cpp", value)], "go.cpp", "work").0, ["go.cpp:MY_TYPE::work"]);
     // The last name of an enum, a label and a bit field are no macros.
     assert_eq!(names(&[("kind.h", "enum Kind {\n    KIND_A,\n    KIND_B\n};\nstruct Bits {\n    unsigned WIDTH : 3;\n};\n")]), names(&[("kind.h", "enum Kind { KIND_A, KIND_B };\nstruct Bits { unsigned WIDTH : 3; };\n")]));
 }
