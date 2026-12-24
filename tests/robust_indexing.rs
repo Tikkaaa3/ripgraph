@@ -76,6 +76,36 @@ fn cut_off_files_never_break() {
 }
 
 #[test]
+fn syntax_that_the_grammar_cannot_read_costs_no_symbol() {
+    let read = |name: &str, text: &str| match parse(name, text) {
+        ParseOutcome::Parsed(pf) => {
+            let names: Vec<String> = pf.symbols.iter().map(|s| s.qualified_name.to_string()).collect();
+            let calls: Vec<String> = pf.calls.iter().map(|c| format!("{}:{}", c.callee_name, c.line)).collect();
+            (names.join(" "), calls.join(" "), pf.has_parse_error)
+        }
+        ParseOutcome::Skipped { .. } => panic!("skipped: {text}"),
+    };
+    let ok = |names: &str, calls: &str| (names.to_string(), calls.to_string(), false);
+    assert_eq!(
+        read("a.kt", "class K {\n  fun t() {\n    val b = suspend {\n      g()\n    }\n  }\n  fun n() {}\n}\n"),
+        ok("K K::t K::n", "g:4")
+    );
+    assert_eq!(
+        read("b.kt", "context(project: Project, log: (Int) -> Unit)\ninternal fun show(x: Int) {\n  go(x)\n}\n\nclass K {\n  context(Scope) fun m() {}\n}"),
+        ok("show K K::m", "go:3")
+    );
+    // Calls and types that only look like it.
+    assert_eq!(
+        read("c.kt", "class K {\n  suspend fun load(f: suspend () -> Unit) {\n    context(scope)\n    val a = 1\n    f()\n  }\n}\n"),
+        ok("K K::load", "context:3 f:5")
+    );
+    let swift = "struct Text {\n  let a = \"\"\"\n    one \\\n    two\n    \"\"\"\n  func n() { go() }\n}\nstruct Next {}\n";
+    let unix = read("a.swift", swift);
+    assert_eq!(unix, ok("Text Text::a Text::n Next", "go:6"));
+    assert_eq!(read("a.swift", &swift.replace('\n', "\r\n")), unix);
+}
+
+#[test]
 fn a_qt_translation_is_text_and_not_typescript() {
     let body = "<context>\n<name>Dialog</name>\n<message>\n<source>Open Wallet</source>\n<translation>go(1)</translation>\n</message>\n</context>\n</TS>\n";
     let parsed = |text: &str| match parse("a_de.ts", text) {

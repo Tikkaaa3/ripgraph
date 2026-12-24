@@ -386,6 +386,62 @@ pub fn parse_file_with_bytes_detailed_with_cpp(
     )
 }
 
+/// Syntax that the Swift and Kotlin grammars cannot read, after which they lose the types around it.
+/// Blanked like [`ts_blank_typeof_import_type_args`]: every byte stays where it was.
+fn blank_unread_syntax(language: Language, src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    if language == Language::Swift {
+        // A line of a `"""` text that goes on (`\\` at its end), in a file with Windows line ends.
+        for (at, _) in src.match_indices("\\\r\n") {
+            out.get_or_insert_with(|| b.to_vec())[at..at + 2].copy_from_slice(b" \\");
+        }
+    } else {
+        // `val load = suspend { .. }`
+        for (at, word) in src.match_indices("suspend") {
+            let before = src[..at].trim_end();
+            if src[at + word.len()..].trim_start_matches([' ', '\t']).starts_with('{')
+                && (before.ends_with(['=', '(', ',', '{', '>', ':']) || before.ends_with("return"))
+            {
+                out.get_or_insert_with(|| b.to_vec())[at..at + word.len()].fill(b' ');
+            }
+        }
+        // `context(scope: Scope)` in front of a declaration, not a call `context(scope)`.
+        for (at, word) in src.match_indices("context(") {
+            let from = at + word.len();
+            let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
+            if !src[line..at].trim().is_empty() {
+                continue;
+            }
+            let mut depth = 1;
+            let Some(len) = b[from..].iter().position(|c| {
+                depth += (*c == b'(') as i32 - (*c == b')') as i32;
+                depth == 0
+            }) else {
+                continue;
+            };
+            let params = &src[from..from + len];
+            let next = src[from + len + 1..].trim_start();
+            let next = next.split(|c: char| !c.is_ascii_lowercase()).next().unwrap_or("");
+            if (params.contains(':') || params.trim_start().starts_with(|c: char| c.is_uppercase()))
+                && (src[from + len + 1..].trim_start().starts_with('@')
+                    || matches!(
+                        next,
+                        "fun" | "val" | "var" | "public" | "internal" | "private" | "protected" | "override" | "suspend"
+                            | "inline" | "operator" | "infix" | "abstract" | "open" | "final" | "actual" | "expect" | "tailrec"
+                    ))
+            {
+                for byte in &mut out.get_or_insert_with(|| b.to_vec())[at..=from + len] {
+                    if !matches!(*byte, b'\n' | b'\r') {
+                        *byte = b' ';
+                    }
+                }
+            }
+        }
+    }
+    out.and_then(|o| String::from_utf8(o).ok())
+}
+
 /// A Qt translation (`bitcoin_de.ts`): XML with the extension of TypeScript. Parsing one gives
 /// nothing but syntax errors, and bitcoin has 13 MB of them.
 fn is_qt_translation(source: &str) -> bool {
@@ -699,17 +755,22 @@ fn parse_file_from_bytes_inner(
                     None => parse_limited(parser, &source),
                 }
             }
+            Language::Swift | Language::Kotlin => {
+                let blanked = blank_unread_syntax(language, &source);
+                let mut text = blanked.map_or(std::borrow::Cow::Borrowed(source.as_str()), std::borrow::Cow::Owned);
+                // The Kotlin scanner skips an annotation until the next whitespace without checking
+                // for the end of the file, so `@Foo` as the last text never ends.
+                if language == Language::Kotlin && !text.ends_with('\n') {
+                    text.to_mut().push('\n');
+                }
+                parse_limited(parser, &text)
+            }
             Language::C | Language::Cpp => match cpp_ctx
                 .and_then(|c| crate::cpp_prepass::blank_noop_macros(&source, c))
             {
                 Some(blanked) => parse_limited(parser, &blanked),
                 None => parse_limited(parser, &source),
             },
-            // The Kotlin scanner skips an annotation until the next whitespace without checking
-            // for the end of the file, so `@Foo` as the last text never ends.
-            Language::Kotlin if !source.ends_with('\n') => {
-                parse_limited(parser, &format!("{source}\n"))
-            }
             _ => parse_limited(parser, &source),
         };
         if let Some(tp) = t_parse {
