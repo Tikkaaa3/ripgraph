@@ -278,6 +278,8 @@ pub(crate) struct ImportBinds {
     /// Sorted by key text.
     entries: Box<[BindEntry]>,
     text: Box<str>,
+    /// Functions, by first and last line, that import a name of the file from another place.
+    inside: Box<[((usize, usize), ImportBinds)]>,
 }
 
 #[derive(Clone, Copy)]
@@ -323,7 +325,16 @@ impl ImportBinds {
                 BindEntry { key, fid: *fid, orig }
             })
             .collect();
-        ImportBinds { entries, text: text.into_boxed_str() }
+        ImportBinds { entries, text: text.into_boxed_str(), inside: Box::default() }
+    }
+
+    pub(crate) fn with_functions(mut self, inside: Vec<((usize, usize), ImportBinds)>) -> Self {
+        self.inside = inside.into_boxed_slice();
+        self
+    }
+
+    pub(crate) fn functions(&self) -> &[((usize, usize), ImportBinds)] {
+        &self.inside
     }
 
     #[inline]

@@ -990,7 +990,7 @@ pub(super) fn resolve_file<'a>(
     let mut edges_before = 0;
     let headers = visible_headers(*file_id, includes);
     let file_imports = headers.as_ref().or_else(|| imported_files.get(file_id));
-    let recv_types = RecvTypes {
+    let recv_types = || RecvTypes {
         field_type_by_owner: &field_type_by_owner,
         field_owner_conflicts: &field_owner_conflicts,
         field_types_by_name: &field_types_by_name,
@@ -1006,15 +1006,15 @@ pub(super) fn resolve_file<'a>(
         anc_cache: std::cell::RefCell::new(HashMap::new()),
     };
     let ignored_calls = ignored_names.get(&src_file.language)?;
-    let file = File {
+    let file_with = |file_imp_binds| File {
         repo,
         file_id,
         src_file,
         file_imports,
-        file_imp_binds: import_bindings.get(file_id),
+        file_imp_binds,
         mod_local_binds: module_bindings.get(file_id),
         file_fn_scopes,
-        recv_types,
+        recv_types: recv_types(),
         header_globals: Default::default(),
         cpp_names: Default::default(),
         conditional_defs: Default::default(),
@@ -1025,6 +1025,10 @@ pub(super) fn resolve_file<'a>(
         ignored_calls,
         ordered_imports: std::cell::OnceCell::new(),
     };
+    let file_imp_binds = import_bindings.get(file_id);
+    let file = file_with(file_imp_binds);
+    let functions = file_imp_binds.map_or(&[][..], |binds| binds.functions());
+    let functions: Vec<_> = functions.iter().map(|(lines, binds)| (lines, file_with(Some(binds)))).collect();
 
     // Kotlin: the declaring files of what each callee name last resolved to in this file,
     // for the receiver types of its trailing lambdas (`apiKey("k") { validate { } }`).
@@ -1033,7 +1037,9 @@ pub(super) fn resolve_file<'a>(
         settle_call(&mut results, &edges[edges_before..]);
         edges_before = edges.len();
         results.next();
-        let call = Call::new(&file, raw, number);
+        let around = functions.iter().filter(|((from, to), _)| (*from..=*to).contains(&raw.3));
+        let file = around.min_by_key(|((from, to), _)| to - from).map_or(&file, |(_, file)| file);
+        let call = Call::new(file, raw, number);
         // Set again below when this call resolves; a call that does not resolve (or leaves
         // by an early path) must not keep an earlier same-named call's targets.
         if src_file.language == Language::Kotlin {

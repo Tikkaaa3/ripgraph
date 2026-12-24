@@ -471,3 +471,19 @@ fn a_rust_module_inside_a_file_is_that_file() {
     }
     assert_eq!(links(&files, "src/util.rs", "renamed")[0].1, CallResult::Linked);
 }
+
+#[test]
+fn an_import_in_a_function_is_one_of_that_function() {
+    let low = "pub struct One;\nimpl One {\n    pub fn make() -> One { One }\n    pub fn go(&self) {}\n}\npub struct Two;\nimpl Two {\n    pub fn make() -> Two { Two }\n    pub fn go(&self) {}\n}\npub struct Three;\nimpl Three {\n    pub fn make() -> Three { Three }\n}\n";
+    let user = "use crate::low::Three as Sep;\nfn a() {\n    use crate::low::One as Sep;\n    let x = Sep::make();\n    x.go();\n}\nfn b() {\n    use crate::low::Two as Sep;\n    let x = Sep::make();\n    let f = |s: Sep| s.go();\n}\nfn c() {\n    let x = Sep::make();\n}\nfn d() {\n    use crate::low::One as Sep;\n    let x = Sep::make();\n}\n";
+    let files = [("Cargo.toml", "[package]\nname = \"app\"\n"), ("src/lib.rs", "pub mod low;\npub mod user;\n"), ("src/low.rs", low), ("src/user.rs", user)];
+    let to = |callee| links(&files, "src/user.rs", callee).into_iter().flat_map(|(to, _)| to).collect::<Vec<_>>();
+    assert_eq!(to("make"), ["src/low.rs:One::make", "src/low.rs:Two::make", "src/low.rs:Three::make", "src/low.rs:One::make"]);
+    assert_eq!(to("go"), ["src/low.rs:One::go", "src/low.rs:Two::go"]);
+    let module = "def run():\n    pass\n\nclass K:\n    def go(self):\n        pass\n";
+    let user = "def one():\n    from a import run, K\n    run()\n    K().go()\n\ndef two():\n    from b import run, K\n    run()\n    k = K()\n    k.go()\n\ntry:\n    from c import run as r\nexcept ImportError:\n    from b import run as r\n";
+    let files = [("a.py", module), ("b.py", module), ("user.py", user)];
+    let to = |callee| links(&files, "user.py", callee).into_iter().flat_map(|(to, _)| to).collect::<Vec<_>>();
+    assert_eq!(to("run"), ["a.py:run", "b.py:run"]);
+    assert_eq!(to("go"), ["a.py:K::go", "b.py:K::go"]);
+}

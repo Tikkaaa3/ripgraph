@@ -1647,6 +1647,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let mut f_star_files: Vec<i64> = Vec::new();
             let mut f_imp_binds: HashMap<String, (i64, Option<String>)> = HashMap::new();
             let mut f_more_binds: Vec<(String, i64)> = Vec::new();
+            // `use a::One as S;` in one function and `use a::Two as S;` in another, with the lines.
+            let mut f_other_binds: Vec<(usize, String, (i64, Option<String>))> = Vec::new();
             let mut f_go_pkg_binds: HashMap<String, Vec<i64>> = HashMap::new();
             let mut f_go_ext: HashSet<String> = HashSet::new();
             let mut f_rust_ext: HashSet<String> = HashSet::new();
@@ -2154,6 +2156,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 f_more_binds.push((k, resolved_dst_fid));
                             }
                         }
+                        Some((fid, orig))
+                            if matches!(src_file.language, Language::Rust | Language::Python)
+                                && (*fid != resolved_dst_fid || *orig != bound_orig_name) =>
+                        {
+                            f_other_binds.push((line, k, (resolved_dst_fid, bound_orig_name)));
+                        }
                         _ => {
                             f_imp_binds.insert(k, (resolved_dst_fid, bound_orig_name));
                         }
@@ -2161,12 +2169,53 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 }
             }
 
+            // An import in a function is one of that function.
+            let mut f_inside: std::collections::BTreeMap<(usize, usize), HashMap<String, (i64, Option<String>)>> = Default::default();
+            if !f_other_binds.is_empty() {
+                let function_at = |line: usize| {
+                    let around = syms_by_file.get(file_id).into_iter().flatten().filter(|s| {
+                        matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && s.start_line <= line && line <= s.end_line
+                    });
+                    around.map(|s| (s.start_line, s.end_line)).min_by_key(|(from, to)| to - from)
+                };
+                let mut names: Vec<String> = f_other_binds.iter().map(|(_, k, _)| k.clone()).collect();
+                names.sort_unstable();
+                names.dedup();
+                for k in names {
+                    let mut all: Vec<(usize, (i64, Option<String>))> =
+                        f_other_binds.iter().filter(|(_, name, _)| *name == k).map(|(line, _, bind)| (*line, bind.clone())).collect();
+                    // The other lines that import the name bring the first one.
+                    let lines = idxs.iter().map(|&idx| raw_imports.get(idx)).filter(|(_, _, name, alias, _)| alias.or(*name) == Some(k.as_str()));
+                    let lines = lines.map(|(.., line)| line).filter(|line| !all.iter().any(|(other, _)| other == line));
+                    let first: Vec<_> = f_imp_binds.get(&k).into_iter().flat_map(|bind| lines.clone().map(|line| (line, bind.clone()))).collect();
+                    all.extend(first);
+                    all.sort_by_key(|(line, _)| *line);
+                    let mut of_file = None;
+                    for (line, bind) in &all {
+                        match function_at(*line) {
+                            Some(function) => {
+                                f_inside.entry(function).or_default().insert(k.clone(), bind.clone());
+                            }
+                            None => of_file = Some(bind.clone()),
+                        }
+                    }
+                    if let Some(bind) = of_file.or_else(|| all.pop().map(|(_, bind)| bind)) {
+                        f_imp_binds.insert(k, bind);
+                    }
+                }
+            }
+            let f_inside = f_inside.into_iter().map(|(function, binds)| {
+                let all = f_imp_binds.iter().filter(|(k, _)| !binds.contains_key(*k)).map(|(k, bind)| (k.clone(), bind.clone()));
+                (function, ImportBinds::from_map(all.chain(binds.clone()).collect::<HashMap<_, _>>(), Vec::new()))
+            });
+            let f_inside: Vec<_> = f_inside.collect();
+
             Some(FileLayer1Out {
                 fid: *file_id,
                 edges: dedup_resolved_edges(f_edges),
                 imp_files: f_imp_files,
                 star_files: f_star_files,
-                imp_binds: ImportBinds::from_map(f_imp_binds, f_more_binds),
+                imp_binds: ImportBinds::from_map(f_imp_binds, f_more_binds).with_functions(f_inside),
                 go_pkg_binds: f_go_pkg_binds,
                 go_ext: NameSet::from_set(f_go_ext),
                 rust_ext: NameSet::from_set(f_rust_ext),
