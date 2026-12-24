@@ -341,6 +341,8 @@ pub(super) struct File<'c, 'a> {
     header_globals: std::cell::RefCell<HashMap<bool, HashMap<String, Option<String>>>>,
     /// C++: what the names for other types stand for here, as far as they were looked up.
     cpp_names: std::cell::RefCell<HashMap<&'a str, Option<&'a str>>>,
+    /// C: the functions behind a header's `#if .. extern .. #else ..`, by the symbol of the header.
+    conditional_defs: std::cell::RefCell<HashMap<i64, Vec<&'a ResolverSymbol>>>,
     /// Rust and C++, where the type of a receiver can be what another call of the file gives.
     calls: Option<crate::callblob::CallsByNumber<'c>>,
     /// The line and the number of each call, in that order.
@@ -990,6 +992,7 @@ pub(super) fn resolve_file<'a>(
         recv_types,
         header_globals: Default::default(),
         cpp_names: Default::default(),
+        conditional_defs: Default::default(),
         calls: (matches!(src_file.language, Language::Rust | Language::Cpp) || src_file.language.is_js()).then(|| calls.by_number()),
         calls_by_line: Default::default(),
         call_types: Default::default(),

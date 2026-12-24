@@ -293,16 +293,19 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             .and_then(|b| b.get(header.name()))
             .is_some_and(|v| v == "@conditional_extern")
         {
-            if let Some(defs) = syms_by_name.get(header.name()) {
-                let mut external = defs.iter().copied().filter(|s| {
+            let mut known = cx.file.conditional_defs.borrow_mut();
+            let defs = known.entry(header.id).or_insert_with(|| {
+                let defs = syms_by_name.get(header.name()).into_iter().flatten().copied();
+                defs.filter(|s| {
                     s.kind == SymbolKind::Function && s.exported
                         && file_by_id.get(&s.file_id).is_some_and(|f| f.path.ends_with(".c"))
                         && visible_headers(s.file_id, includes).is_some_and(|ids| ids.contains(&header.file_id))
-                        && arg_count.is_none_or(|k| s.matches_arity(k))
-                });
-                if let (Some(def), None) = (external.next(), external.next()) {
-                    found.resolved[0] = (def, 0.94, "conditional_extern");
-                }
+                })
+                .collect()
+            });
+            let mut external = defs.iter().copied().filter(|s| arg_count.is_none_or(|k| s.matches_arity(k)));
+            if let (Some(def), None) = (external.next(), external.next()) {
+                found.resolved[0] = (def, 0.94, "conditional_extern");
             }
         }
     }

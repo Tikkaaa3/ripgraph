@@ -10512,7 +10512,7 @@ pub(crate) fn type_on_line(types: &str, line: usize) -> Option<&str> {
         })
     };
     // The innermost block is declared last.
-    types.split(NEXT_BINDING).filter(on_line).last()?.split_once(':').map(|(_, ty)| ty)
+    types.rsplit(NEXT_BINDING).find(on_line)?.split_once(':').map(|(_, ty)| ty)
 }
 
 /// Key prefix inside a `@destr:` tag marking an array element (`@destr:[]startTransition<-useTransition`):
