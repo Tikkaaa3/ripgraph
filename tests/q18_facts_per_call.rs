@@ -1621,3 +1621,20 @@ func run(s Sample) {
     assert_eq!(links(&files, a.0, "Go"), [to("One"), to("One")]);
     assert_eq!(links(&files, b.0, "Go"), [to("Two")]);
 }
+
+/// Sync: a field gets another type, and a loop in a Go file that does not import the package of the
+/// field runs over it.
+#[test]
+fn a_sync_follows_the_steps_to_the_type_of_a_go_local() {
+    let types = |of: &str| format!("package a\n\nimport \"ex/b\"\n\ntype Case struct {{\n\tList []*b.{of}\n}}\n");
+    let items = "package b\n\ntype One struct{}\n\nfunc (o *One) Go() {}\n\ntype Two struct{}\n\nfunc (t *Two) Go() {}\n";
+    let made = "package d\n\nimport \"ex/a\"\n\nfunc Make() *a.Case { return nil }\n";
+    let used = "package c\n\nimport \"ex/d\"\n\nfunc run() {\n\tfor _, it := range d.Make().List {\n\t\tit.Go()\n\t}\n}\n";
+    let tmp = TempDir::new().unwrap();
+    drop(index(tmp.path(), &[("go.mod", "module ex\n"), ("a/a.go", &types("One")), ("b/b.go", items), ("d/d.go", made), ("c/c.go", used)]));
+    let found = || links_in(&GraphStore::open(tmp.path()).unwrap(), "c/c.go", "Go").swap_remove(0).0;
+    assert_eq!(found(), ["b/b.go:One::Go"]);
+    fs::write(tmp.path().join("a/a.go"), types("Two")).unwrap();
+    ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(found(), ["b/b.go:Two::Go"]);
+}
