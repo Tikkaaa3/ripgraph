@@ -804,3 +804,18 @@ fn a_kotlin_file_sees_the_names_of_its_own_module_first() {
     assert_eq!(link(&files, files[3].0, "Sink"), [format!("{}:Outer::Sink", files[3].0)]);
     assert_eq!(link(&files, files[4].0, "Sink"), [format!("{}:Outer::Sink", files[3].0)]);
 }
+
+/// Brackets, quotes and comments in the arguments of an annotation are not a part of the header.
+#[test]
+fn a_header_starts_after_the_annotations() {
+    let signature = |file: &str, text: &str, name: &str| {
+        let tmp = TempDir::new().unwrap();
+        let store = index(tmp.path(), &[(file, text)]);
+        store.all_symbols().unwrap().into_iter().find(|s| s.name == name).unwrap().signature
+    };
+    assert_eq!(signature("a.kt", "@Resource(\"a/{id}\")\nclass Item(val id: Int)\n", "Item"), "class Item(val id: Int)");
+    let deprecated = "@Deprecated(\"old\", ReplaceWith(\"run { block() }\"))\nexpect fun go(a: Int = 1): Int\n";
+    assert_eq!(signature("b.kt", deprecated, "go"), "expect fun go(a: Int = 1): Int");
+    let java = "class A {\n  @SuppressWarnings({\n    \"x\", // it doesn't matter\n  })\n  void go(int a) {}\n}\n";
+    assert_eq!(signature("A.java", java, "go"), "void go(int a)");
+}

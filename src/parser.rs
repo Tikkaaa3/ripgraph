@@ -2336,6 +2336,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 raw
             }
         } else {
+            // `@Resource("a/{id}")` is before the header, not a part of it.
+            let raw = &raw[after_annotations(raw)..];
             let mut cut = 0usize;
             for ch in raw.chars() {
                 if ch == '{' {
@@ -2447,10 +2449,10 @@ fn whole_header(raw: &str) -> Option<String> {
     (depth <= 0).then(|| out.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// Strip leading comments (`//...`, `/*...*/`) and leading Java/TS/C#/Rust annotations/attributes
-/// (`@Override`, `@SuppressWarnings({"unchecked"})`, `#[...]`, `[Attr(...)]`) plus inline `//`
-/// comments from a declaration header slice.
-fn strip_leading_annotations_and_comments(src: &str) -> String {
+/// Where the declaration starts after comments (`//...`, `/*...*/`) and Java, Kotlin, Swift, TS, C#
+/// and Rust annotations or attributes (`@Override`, `@SuppressWarnings({"unchecked"})`, `#[...]`,
+/// `[Attr(...)]`).
+fn after_annotations(src: &str) -> usize {
     let b = src.as_bytes();
     let n = b.len();
     let mut i = 0usize;
@@ -2458,114 +2460,81 @@ fn strip_leading_annotations_and_comments(src: &str) -> String {
         while i < n && b[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
+        let end = after_comment(b, i);
+        if end > i {
+            i = end;
             continue;
         }
-        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+        match b.get(i) {
+            Some(b'@') => {
+                let start = i;
                 i += 1;
-            }
-            i = (i + 2).min(n);
-            continue;
-        }
-        // Java / TS / Kotlin / Swift annotation: `@Name` or `@Name(...)`
-        if i < n && b[i] == b'@' {
-            let start = i;
-            i += 1;
-            while i < n
-                && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$' | b'.' | b':'))
-            {
-                i += 1;
-            }
-            // Don't strip internal ripgraph marker prefixes if ever passed in
-            if i == start + 1 {
-                i = start;
-                break;
-            }
-            let ws = i;
-            while i < n && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < n && b[i] == b'(' {
-                let mut depth = 0i32;
-                let mut quote: Option<u8> = None;
-                while i < n {
-                    let c = b[i];
-                    if let Some(q) = quote {
-                        if c == b'\\' {
-                            i += 2;
-                            continue;
-                        }
-                        if c == q {
-                            quote = None;
-                        }
-                        i += 1;
-                        continue;
-                    }
-                    match c {
-                        b'"' | b'\'' => quote = Some(c),
-                        b'(' => depth += 1,
-                        b')' => {
-                            depth -= 1;
-                            i += 1;
-                            if depth <= 0 {
-                                break;
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
+                while i < n && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$' | b'.' | b':')) {
                     i += 1;
                 }
-            } else {
-                i = ws;
-            }
-            continue;
-        }
-        // Rust `#[...]` or C#/PHP `[...]` attribute blocks
-        if (i + 1 < n && b[i] == b'#' && b[i + 1] == b'[') || (i < n && b[i] == b'[') {
-            if b[i] == b'#' {
-                i += 1;
-            }
-            let mut depth = 0i32;
-            let mut quote: Option<u8> = None;
-            while i < n {
-                let c = b[i];
-                if let Some(q) = quote {
-                    if c == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if c == q {
-                        quote = None;
-                    }
-                    i += 1;
-                    continue;
+                // Don't strip internal ripgraph marker prefixes if ever passed in
+                if i == start + 1 {
+                    return start;
                 }
-                match c {
-                    b'"' | b'\'' => quote = Some(c),
-                    b'[' => depth += 1,
-                    b']' => {
-                        depth -= 1;
-                        i += 1;
-                        if depth <= 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    _ => {}
+                let arguments = i + b[i..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+                if b.get(arguments) == Some(&b'(') {
+                    i = after_group(b, arguments);
                 }
-                i += 1;
             }
-            continue;
+            Some(b'#') if b.get(i + 1) == Some(&b'[') => i = after_group(b, i + 1),
+            Some(b'[') => i = after_group(b, i),
+            _ => return i,
         }
-        break;
     }
+}
 
+/// The end of the comment that starts at `i`, or `i`.
+fn after_comment(b: &[u8], i: usize) -> usize {
+    let rest = &b[i..];
+    if rest.starts_with(b"//") {
+        i + rest.iter().position(|c| *c == b'\n').unwrap_or(rest.len())
+    } else if rest.starts_with(b"/*") {
+        i + rest[2..].windows(2).position(|w| w == b"*/").map_or(rest.len(), |at| at + 4)
+    } else {
+        i
+    }
+}
+
+/// The end of the `(..)` or `[..]` that starts at `i`. Brackets in strings and comments do not count.
+fn after_group(b: &[u8], mut i: usize) -> usize {
+    let (open, close) = (b[i], if b[i] == b'(' { b')' } else { b']' });
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if quote.is_some() {
+            if c == b'\\' {
+                i += 1;
+            } else if quote == Some(c) {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'/' && after_comment(b, i) > i {
+            i = after_comment(b, i);
+            continue;
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth <= 0 {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// `src` without what is before the declaration (`after_annotations`) and without inline `//`
+/// comments.
+fn strip_leading_annotations_and_comments(src: &str) -> String {
+    let i = after_annotations(src);
     let rest = &src[i..];
     if !rest.contains("//") && !rest.contains("/*") {
         return rest.to_string();
