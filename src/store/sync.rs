@@ -95,7 +95,7 @@ impl GraphStore {
                 }
                 for (_, owner, field, ty) in decoded.field_types {
                     if field == "=" {
-                        inputs.aliases.entry(owner).or_default().push((file, ty));
+                        inputs.aliases.entry(last_segment(&owner).to_owned()).or_default().push((file, ty));
                         continue;
                     }
                     if field == crate::parser::CPP_DEFAULTS {
@@ -284,8 +284,8 @@ impl GraphStore {
                 Some(name) => types.contains(name),
                 None => {
                     names_any(hint, &classes)
-                        // C++: `@made:12:GetTip`, `@of:12:block.header`
-                        || (["@made:", "@of:", "@in:"].iter().any(|mark| hint.contains(mark)))
+                        // C++: `@made:12:GetTip`, `@of:12:block.header`, Swift: `@path:self.get()`
+                        || (["@made:", "@of:", "@in:", crate::parser::SWIFT_PATH].iter().any(|mark| hint.contains(mark)))
                             && hint.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|name| types.contains(name))
                         || hint
                             .strip_prefix("@chain:")
@@ -315,7 +315,7 @@ impl GraphStore {
         Ok(names.len())
     }
 
-    /// `(name, class)` for every C++ `using` and `typedef` name and the classes in its type, those of
+    /// `(name, class)` for every C++ `using` and `typedef` and Swift `typealias` name and the classes in its type, those of
     /// `old` included.
     fn cpp_aliases(&self, old: &SyncInputs) -> Result<Vec<(String, String)>> {
         let mut out = Vec::new();
@@ -328,12 +328,12 @@ impl GraphStore {
         }
         if self.has_resolver_inputs()? {
             let mut stmt = self.conn.prepare(
-                "SELECT r.blob FROM resolver_inputs r JOIN files f ON f.id=r.file_id WHERE f.language IN ('c','cpp')",
+                "SELECT r.blob FROM resolver_inputs r JOIN files f ON f.id=r.file_id WHERE f.language IN ('c','cpp','swift')",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 for (alias, ty) in resblob::aliases(row.get_ref(0)?.as_blob()?)? {
-                    add(&alias, &ty);
+                    add(last_segment(&alias), &ty);
                 }
             }
         }

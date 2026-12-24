@@ -1037,10 +1037,46 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Ruby `alias new old` names (pseudo-fields `@alias:<new>`), checked before a lookup.
     let mut ruby_alias_names: HashSet<&str> = HashSet::new();
     let mut cpp_names = CppNames::default();
+    // Swift `typealias`: the file, the full name and what it stands for, by the last name.
+    let mut swift_aliases: HashMap<&str, Vec<(i64, &str, &str)>> = HashMap::new();
+    let mut swift_alias_names: HashMap<&str, Vec<&str>> = HashMap::new();
+    // The cases of Swift enums, with the last name of the enum.
+    let mut swift_cases: HashSet<(&str, &str)> = HashSet::new();
     let mut go_outside_tests: HashSet<i64> = HashSet::new();
+    let is_swift = |fid: &i64| file_by_id.get(fid).is_some_and(|f| f.language == Language::Swift);
+    for (fid, owner, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_swift(&f.0)) {
+        swift_aliases.entry(short_type_name(owner)).or_default().push((*fid, owner, ty));
+        let names = swift_alias_names.entry(short_type_name(ty)).or_default();
+        if !names.contains(&short_type_name(owner)) {
+            names.push(short_type_name(owner));
+        }
+    }
+    // `extension Store: Client.Delegate` with `typealias Delegate = ClientDelegate` in `Client`.
+    let mut raw_supertypes = raw_supertypes;
+    for (_, class, base) in raw_supertypes.iter_mut().filter(|row| !swift_aliases.is_empty() && is_swift(&row.0)) {
+        for _ in 0..3 {
+            let outer = base.rsplit_once_cc().map(|(outer, _)| short_type_name(outer));
+            let fits = |name: &str| match (outer, name.rsplit_once_cc()) {
+                (Some(outer), Some((owner, _))) => short_type_name(owner) == outer,
+                (None, Some((owner, _))) => class.strip_prefix(owner).is_some_and(|rest| rest.starts_with("::")),
+                (_, None) => true,
+            };
+            let types = swift_aliases.get(short_type_name(base)).into_iter().flatten();
+            let types: Vec<_> = types.filter(|(_, name, _)| fits(name)).collect();
+            let nearest = types.iter().map(|(_, name, _)| name.len()).max();
+            let mut types = types.iter().filter(|(_, name, _)| outer.is_some() || Some(name.len()) == nearest).map(|(_, _, ty)| *ty);
+            let Some(ty) = types.next().filter(|ty| types.all(|other| other == *ty)) else { break };
+            *base = ty.to_string();
+        }
+    }
+    // `Signing::Checks` and `Checks` are one type.
+    let same_type = |a: &str, b: &str| a == b || (a.contains("::") != b.contains("::") && short_type_name(a) == short_type_name(b));
     for (fid, owner, fname, fty) in &raw_field_types {
+        let fty = if fty.contains("::") && is_swift(fid) { calls::swift_plain(fty, &known_class_names, &swift_aliases) } else { fty };
         if fname == "=" {
-            cpp_names.add(*fid, owner, fty);
+            if !is_swift(fid) {
+                cpp_names.add(*fid, owner, fty);
+            }
             continue;
         }
         if fname == crate::parser::CPP_DEFAULTS {
@@ -1055,12 +1091,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if owner == "@klr:" {
             let v = kotlin_lambda_recv.entry(fname.as_str()).or_default();
-            if !v.contains(&fty.as_str()) {
-                v.push(fty.as_str());
+            if !v.contains(&fty) {
+                v.push(fty);
             }
             let v = kotlin_lambda_recv_by_file.entry((*fid, fname.as_str())).or_default();
-            if !v.contains(&fty.as_str()) {
-                v.push(fty.as_str());
+            if !v.contains(&fty) {
+                v.push(fty);
             }
             continue;
         }
@@ -1068,35 +1104,39 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             csharp_ext_methods
                 .entry((target_ty, fname.as_str()))
                 .or_default()
-                .push((*fid, fty.as_str()));
-            csharp_ext_by_name.entry(fname.as_str()).or_default().push((*fid, fty.as_str(), target_ty));
+                .push((*fid, fty));
+            csharp_ext_by_name.entry(fname.as_str()).or_default().push((*fid, fty, target_ty));
             continue;
         }
         let key = (owner.as_str(), fname.as_str());
         // An enum entry is known only through its enum: elsewhere `Default.run()` is more likely
         // an object of that name.
+        if fty == "@entry" && is_swift(fid) {
+            swift_cases.insert(key);
+            continue;
+        }
         if fty == "@entry" {
             field_type_by_owner.entry(key).or_insert(owner.as_str());
             continue;
         }
         let should_insert = match field_type_by_owner.get(&key) {
             Some(prev) => {
-                if *prev != fty.as_str() {
+                if *prev != fty && !(is_swift(fid) && same_type(prev, fty)) {
                     field_owner_conflicts.insert(key);
                 }
                 let prev_is_cls = known_class_names.contains(*prev);
-                let new_is_cls = known_class_names.contains(fty.as_str());
+                let new_is_cls = known_class_names.contains(fty);
                 !prev_is_cls || new_is_cls
             }
             None => true,
         };
         if should_insert {
-            field_type_by_owner.insert(key, fty.as_str());
+            field_type_by_owner.insert(key, fty);
         }
         field_types_by_name
             .entry(fname.as_str())
             .or_default()
-            .push((*fid, fty.as_str()));
+            .push((*fid, fty));
     }
 
     timer.mark("resolver_maps", &[]);
@@ -2510,8 +2550,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
     }
+    // Swift variables outside all types, with their types.
+    let mut swift_globals: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     if !swift_targets.is_empty() {
         for s in &symbols {
+            if s.qualified_name() == s.name() && swift_targets.contains_key(&s.file_id) {
+                let ty = module_bindings.get(&s.file_id).and_then(|names| names.get(s.name()));
+                if let Some(ty) = ty.filter(|ty| !ty.starts_with('@')) {
+                    swift_globals.entry(s.name()).or_default().push((s.file_id, ty));
+                }
+            }
             if s.kind == SymbolKind::Property && swift_targets.contains_key(&s.file_id) {
                 swift_props.entry((s.file_id, s.qualified_name())).or_default().push(s);
             }
@@ -3263,6 +3311,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     for fr in &fn_returns {
         let (file_id, name, qname) = (&fr.file_id, fr.name(), fr.qualified_name());
         let mut rty = fr.return_type();
+        if rty.contains("::") && is_swift(file_id) {
+            rty = calls::swift_plain(rty, &known_class_names, &swift_aliases);
+        }
         if rty == "Self" {
             if let Some((owner, _)) = qname
                 .rsplit_once_cc()
@@ -3294,7 +3345,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if !owner_short.is_empty() {
                 let key = (owner_short, name);
                 match fn_return_type_by_owner.get(&key) {
-                    Some(prev) if *prev != rty => {
+                    Some(prev) if *prev != rty && !(is_swift(file_id) && same_type(prev, rty)) => {
                         fn_return_owner_conflicts.insert(key);
                     }
                     Some(_) => {}
@@ -3496,6 +3547,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         ruby_classes_by_file: &ruby_classes_by_file,
         swift_targets: &swift_targets,
         swift_modules: &swift_modules,
+        swift_aliases: &swift_aliases,
+        swift_alias_names: &swift_alias_names,
+        swift_cases: &swift_cases,
+        swift_globals: &swift_globals,
         swift_sigs: &swift_sigs,
         swift_props: &swift_props,
         swift_enum_cases: &swift_enum_cases,

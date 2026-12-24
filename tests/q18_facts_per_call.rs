@@ -580,3 +580,58 @@ fn a_swift_import_takes_the_nearest_package() {
     // Both are as near.
     assert!(link(&files, "far/Sources/Down/D.swift", "newApi").is_empty());
 }
+
+#[test]
+fn a_swift_value_has_the_type_of_what_made_it() {
+    let net = "public struct HTTPClientResponse {\n  public func check() {}\n}\npublic struct HTTPClient {\n  public typealias Response = HTTPClientResponse\n  public init(name: String) {}\n  public func get() -> HTTPClient.Response { HTTPClientResponse() }\n  public enum Kind {\n    case plain, named(String)\n    public func check() {}\n  }\n}\npublic typealias Reply = HTTPClient.Response\nextension HTTPClient.Response {\n  public func more() {}\n}\npublic let shared = HTTPClient(name: \"x\")\nextension StringProtocol {\n  public func wrapped() {}\n}\nextension Array where Element == HTTPClient {\n  func sorted() -> [HTTPClient] { self }\n}\n";
+    let app = |call: &str| {
+        format!("import Net\nstruct Response {{\n  func check() {{}}\n  func more() {{}}\n}}\nstruct Other {{\n  func check() {{}}\n  func get() -> Other {{ self }}\n  func wrapped() {{}}\n}}\nclass Runner {{\n  let client = HTTPClient(name: \"a\")\n  let list: [Other] = []\n  func get() async throws -> HTTPClient.Response {{ client.get() }}\n  func run(other: Other, r: HTTPClient.Response, q: Reply) async throws {{\n    {call}\n  }}\n}}\n")
+    };
+    let to = |call: &str, callee: &str| {
+        let app = app(call);
+        links(&[("Sources/Net/N.swift", net), ("Sources/App/A.swift", &app)], "Sources/App/A.swift", callee).swap_remove(0)
+    };
+    let response = "Sources/Net/N.swift:HTTPClientResponse::check";
+    let kind = "Sources/Net/N.swift:HTTPClient::Kind::check";
+    for (call, target) in [
+        ("let x = try await self.get(); x.check()", response),
+        ("let x = client.get(); x.check()", response),
+        ("client.get().check()", response),
+        ("if let x = try? await get() { x.check() }", response),
+        ("guard let x = q as? Other, let y = x.get() else { return }; y.check()", "Sources/App/A.swift:Other::check"),
+        ("let x = shared.get(); x.check()", response),
+        ("let x: HTTPClient.Response = make(); x.check()", response),
+        ("r.check()", response),
+        ("q.check()", response),
+        ("let x = HTTPClient(name: \"b\") { 1 }.get()\n    x.check()", response),
+        ("let x = HTTPClient.Kind.named(\"a\"); x.check()", kind),
+        ("HTTPClient.Kind.plain.check()", kind),
+        // The field and not the local.
+        ("let client = Other(); self.client.get().check()", response),
+        ("let client = Other(); client.get().check()", "Sources/App/A.swift:Other::check"),
+        ("let x = Response(); x.check()", "Sources/App/A.swift:Response::check"),
+        ("other.get().check()", "Sources/App/A.swift:Other::check"),
+    ] {
+        assert_eq!(to(call, "check").0, [target], "{call}");
+    }
+    assert_eq!(to("r.more()", "more").0, ["Sources/Net/N.swift:Response::more"]);
+    assert_eq!(to("let x = \"a\"; x.wrapped()", "wrapped").0, ["Sources/Net/N.swift:StringProtocol::wrapped"]);
+    // Nothing says what these are.
+    for call in ["let x = make(); x.check()", "list[0].check()"] {
+        let result = to(call, "check").1;
+        assert!(!matches!(result, CallResult::Outside | CallResult::Linked), "{call}: {result:?}");
+    }
+    // The one of the library.
+    for call in ["let x = [1]; x.sorted()", "list.map { $0 }.sorted()"] {
+        assert!(to(call, "sorted").0.is_empty(), "{call}");
+    }
+}
+
+#[test]
+fn a_swift_alias_as_a_base_is_the_protocol_behind_it() {
+    let files = [
+        ("Sources/Net/N.swift", "public protocol ClientDelegate {\n  func done()\n}\npublic protocol StoreDelegate {\n  func done()\n}\npublic class Client {\n  public typealias Delegate = ClientDelegate\n  var delegate: Delegate?\n  func run() { self.delegate?.done() }\n}\npublic class Store {\n  public typealias Delegate = StoreDelegate\n  let delegate: Delegate\n}\n"),
+        ("Sources/App/A.swift", "import Net\nstruct Mine: Client.Delegate {\n  func done() {}\n}\nstruct Yours: Store.Delegate {\n  func done() {}\n}\n"),
+    ];
+    assert_eq!(link(&files, "Sources/Net/N.swift", "done"), ["Sources/App/A.swift:Mine::done", "Sources/Net/N.swift:ClientDelegate::done"]);
+}

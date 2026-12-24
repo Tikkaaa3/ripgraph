@@ -115,6 +115,10 @@ pub(super) struct Repo<'a> {
     // Swift
     pub(super) swift_targets: &'a HashMap<i64, (&'a str, bool, &'a str)>,
     pub(super) swift_modules: &'a HashMap<(i64, &'a str), (&'a str, bool, &'a str)>,
+    pub(super) swift_aliases: &'a SwiftAliases<'a>,
+    pub(super) swift_alias_names: &'a HashMap<&'a str, Vec<&'a str>>,
+    pub(super) swift_cases: &'a HashSet<(&'a str, &'a str)>,
+    pub(super) swift_globals: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) swift_sigs: &'a crate::swift_args::SwiftSigs,
     pub(super) swift_props: &'a HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
     pub(super) swift_enum_cases: &'a HashMap<&'a str, Vec<&'a ResolverSymbol>>,
@@ -306,6 +310,18 @@ pub(super) struct LibraryTypes<'a> {
     pub(super) kotlin_package: &'a HashMap<i64, usize>,
 }
 
+/// The Swift files, full names and types of each `typealias`, by its last name.
+type SwiftAliases<'a> = HashMap<&'a str, Vec<(i64, &'a str, &'a str)>>;
+
+/// Swift: a type without the module in front of it: `Triple` for `Basics::Triple`. An owner that the
+/// repo knows as a type stays.
+pub(super) fn swift_plain<'t>(ty: &'t str, classes: &HashSet<&str>, aliases: &SwiftAliases) -> &'t str {
+    match ty.split_once("::") {
+        Some((outer, last)) if !classes.contains(outer) && !aliases.contains_key(outer) && !ty.starts_with('@') => last,
+        _ => ty,
+    }
+}
+
 pub(super) fn is_class_like(file_by_id: &HashMap<i64, &FileRecord>, s: &ResolverSymbol) -> bool {
     matches!(
         s.kind,
@@ -476,6 +492,78 @@ impl<'c, 'a> File<'c, 'a> {
                     })
     }
 
+    /// Swift: the type that a name with an owner (`HTTPClient::Response`) or a `typealias` means here.
+    /// `None` for any other name: the rules for all languages know those.
+    pub(super) fn swift_type(&self, name: &str, owner_caller: &str) -> Option<&'a ResolverSymbol> {
+        let &File { repo, .. } = self;
+        let &Repo { syms_by_name, swift_targets, swift_aliases, .. } = repo;
+        let module = |file: i64| swift_targets.get(&file);
+        let mut name = name.replace('.', "::");
+        let mut is_alias = false;
+        for _ in 0..4 {
+            let (outer, last) = match name.rsplit_once_cc() {
+                Some((outer, last)) => (outer.rsplit_cc().next(), last),
+                None => (None, name.as_str()),
+            };
+            let own = module(*self.file_id);
+            let fits_outer = |file: i64, _: &str| {
+                file == *self.file_id || self.file_imports.is_some_and(|set| set.contains(&file)) || module(file) == own
+            };
+            let fits = |file: i64, full_name: &str| {
+                let owner = full_name.rsplit_once_cc().map(|(owner, _)| owner);
+                module(file).is_some()
+                    && fits_outer(file, full_name)
+                    && match (outer, owner) {
+                        (Some(outer), Some(owner)) => owner.rsplit_cc().next() == Some(outer),
+                        (Some(outer), None) => module(file).is_some_and(|module| module.2 == outer),
+                        (None, Some(owner)) => owner_caller.strip_prefix(owner).is_some_and(|rest| rest.starts_with("::")),
+                        (None, None) => true,
+                    }
+            };
+            // The class, or what the alias stands for.
+            let classes = syms_by_name.get(last).into_iter().flatten().filter(|s| repo.is_class_like(s));
+            let classes = classes.map(|s| (s.file_id, s.qualified_name(), Ok(*s)));
+            let aliases = swift_aliases.get(last).into_iter().flatten().map(|(file, name, to)| (*file, *name, Err(*to)));
+            let mut types: Vec<_> = classes.chain(aliases).filter(|(file, name, _)| fits(*file, name)).collect();
+            if types.iter().any(|(file, ..)| module(*file) == own) {
+                types.retain(|(file, ..)| module(*file) == own);
+            }
+            // Inside `Client` the name `Response` is `Client.Response` first.
+            if outer.is_none() {
+                let nearest = types.iter().map(|(_, name, _)| name.len()).max();
+                types.retain(|(_, name, _)| Some(name.len()) == nearest);
+            }
+            // `Model.Search` with `typealias Model = PackageCollectionsModel`.
+            if let (Some(outer), true) = (outer, types.is_empty()) {
+                let own_name = |(file, full_name, _): &&(i64, &str, &str)| fits_outer(*file, full_name);
+                let mut outers = swift_aliases.get(outer)?.iter().filter(own_name).map(|(_, _, to)| to.rsplit_cc().next().unwrap_or(to));
+                let to = outers.next().filter(|to| *to != outer)?;
+                if !outers.all(|other| other == to) {
+                    return None;
+                }
+                name = format!("{to}::{last}");
+                continue;
+            }
+            match types.as_slice() {
+                &[(_, _, Ok(class))] => return (is_alias || outer.is_some()).then_some(class),
+                &[(_, _, Err(to))] => name = to.to_string(),
+                _ => return None,
+            }
+            is_alias = true;
+        }
+        None
+    }
+
+    /// Swift: the type of a variable outside all types that the file sees.
+    pub(super) fn swift_global(&self, name: &str) -> Option<&'a str> {
+        let &Repo { swift_globals, swift_targets, .. } = self.repo;
+        let module = swift_targets.get(self.file_id);
+        let seen = |file: &i64| self.file_imports.is_some_and(|set| set.contains(file)) || swift_targets.get(file) == module;
+        let mut types = swift_globals.get(name)?.iter().filter(|(file, _)| seen(file)).map(|(_, ty)| *ty);
+        let ty = types.next()?;
+        types.all(|other| other == ty).then_some(ty)
+    }
+
     /// PHP: the file declaring class `name` in this file's namespace, unless a `use`
     /// brings in a different class under that name.
     pub(super) fn php_same_namespace_file(&self, name: &str) -> Option<i64> {
@@ -523,6 +611,8 @@ pub(super) struct Call<'c, 'a> {
     recv_is_call: bool,
     /// Rust and C++: the number of the call whose result is the receiver.
     made_receiver: Option<usize>,
+    /// Swift: the path to the receiver when there is a call in it.
+    swift_value: Option<&'c str>,
     /// JS and TS `a.b.m()`: the receiver `b` is a property of another object than `this`.
     recv_of_another: bool,
     /// C++ `outputs[i].Amount()`: how many `[i]` there are.
@@ -557,6 +647,9 @@ impl<'c, 'a> Call<'c, 'a> {
         let receiver_s = recv_fn_call.or(receiver_s);
         let literal = receiver_s.and_then(|r| r.strip_prefix(crate::parser::LITERAL_RECEIVER));
         let receiver_s = literal.or(receiver_s);
+        // Swift `self.provider.container().run()`: the last name for the rules by name.
+        let swift_value = receiver_s.filter(|r| src_file.language == Language::Swift && r.contains("()"));
+        let receiver_s = swift_value.and_then(|path| path.rsplit('.').next()).map(|last| last.trim_end_lit("()")).or(receiver_s);
         // Kotlin `a shr b`: an infix call whose receiver type the parser does not know.
         // Only the Kotlin extension tier below resolves it.
         let kt_infix =
@@ -726,6 +819,7 @@ impl<'c, 'a> Call<'c, 'a> {
             rb_new_ns,
             recv_is_call,
             made_receiver,
+            swift_value,
             recv_elements,
             recv_is_scope,
             recv_new_obj,
@@ -893,7 +987,10 @@ impl<'c, 'a> Call<'c, 'a> {
     /// to enclosing scopes), so
     /// `x.foo()` resolves exactly as it did before destructured names were recorded.
     pub(super) fn lookup_recv_bind(&self, var: &str) -> Option<&'c str> {
-        self.recv_bind_on(self.line, var)
+        let ty = self.recv_bind_on(self.line, var)?;
+        let &Repo { known_class_names, swift_aliases, .. } = self.file.repo;
+        let is_swift = self.file.src_file.language == Language::Swift;
+        Some(if is_swift { swift_plain(ty, known_class_names, swift_aliases) } else { ty })
     }
 
     /// `lookup_recv_bind` as if the call were on `line`.

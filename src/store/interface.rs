@@ -118,6 +118,37 @@ pub(super) fn csharp_return_type(sig: &str, name: &str) -> Option<String> {
     ok.then(|| ret.to_string())
 }
 
+/// The type that a Swift function gives, with the one that it stands in (`HTTPClient::Response`).
+/// None for lists, tuples, basic types and the function's own type parameters.
+pub(super) fn swift_return_type(sig: &str) -> Option<String> {
+    let sig = sig.split_once("func ").map_or(sig, |(_, rest)| rest);
+    let mut depth = 0i32;
+    let mut start = None;
+    let mut last = ' ';
+    for (i, c) in sig.char_indices() {
+        match c {
+            '(' | '[' | '<' => depth += 1,
+            '>' if last == '-' && depth == 0 => {
+                start = Some(i + 1);
+                break;
+            }
+            '>' if last == '-' => {}
+            ')' | ']' | '>' => depth -= 1,
+            '{' if depth == 0 => break,
+            _ => {}
+        }
+        last = c;
+    }
+    let ty = sig[start?..].split('{').next().unwrap_or("").split(" where ").next().unwrap_or("").trim();
+    if ty == "Self" {
+        return Some(ty.to_string());
+    }
+    let name = crate::parser::swift_type_name(ty);
+    let generics = sig.split('(').next().and_then(|head| head.split_once('<')).map_or("", |(_, generics)| generics);
+    let is_parameter = generics.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == name);
+    (name.starts_with(|c: char| c.is_ascii_uppercase()) && !is_parameter).then_some(name)
+}
+
 /// A Java method's declared return type, without type arguments (`ImmutableList<E> copyOf(..)`
 /// returns `ImmutableList`). None for `void`, primitives and arrays.
 pub(super) fn java_return_type(sig: &str, name: &str) -> Option<String> {

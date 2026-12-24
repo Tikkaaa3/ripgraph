@@ -177,6 +177,10 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
         let _ = read_line_and_arity(blob, &mut pos, ver)?;
         if recv != 0 {
             let value = strings.get(recv - 1).ok_or_else(|| anyhow::anyhow!("invalid receiver id"))?;
+            // Swift `self.provider.container()`, Go `tt.policy`: the type depends on each name.
+            if value.contains('.') && value.split(['.', '(']).any(|name| names.contains(name)) {
+                return Ok(true);
+            }
             let value = value.strip_prefix("new ").unwrap_or(value);
             let tail = value.trim().trim_end_lit("()").trim_end_lit("::").rsplit(['.', ':']).next().unwrap_or("");
             if names.contains(tail) {

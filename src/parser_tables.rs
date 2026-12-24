@@ -356,7 +356,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::Kotlin,
             "property_declaration" | "parameter" | "class_parameter",
         ) => true,
-        (Language::Swift, "property_declaration" | "parameter" | "pattern") => true,
+        (Language::Swift, "property_declaration" | "parameter" | "pattern" | "typealias_declaration" | "if_statement" | "guard_statement" | "while_statement") => true,
         _ => false,
     };
     if is_local_bind {
@@ -394,7 +394,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 Language::Kotlin,
                 "property_declaration" | "class_parameter" | "enum_entry"
             )
-            | (Language::Swift, "property_declaration")
+            | (Language::Swift, "property_declaration" | "protocol_property_declaration" | "enum_entry")
             | (Language::Python, "assignment")
     );
     if is_field_type {

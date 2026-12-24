@@ -139,6 +139,8 @@ pub(crate) fn encode_with_fingerprints(
     for (i, s) in pf.symbols.iter().enumerate() {
         let header = headers[i].as_ref();
         let (mut flags, rty) = interface::signature_inputs(s.kind, header);
+        let is_function = matches!(s.kind, SymbolKind::Function | SymbolKind::Method);
+        let rty = if pf.language == Language::Swift && is_function { interface::swift_return_type(header) } else { rty };
         let rty = if rty.is_none() && pf.language == Language::Php && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
             interface::php_return_type(header, &s.doc)
         } else if rty.is_none() && pf.language == Language::CSharp && s.kind == SymbolKind::Method {

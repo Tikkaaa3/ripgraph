@@ -260,6 +260,11 @@ pub(super) fn swift_pick_overloads<M: PartialEq>(
     }
 }
 
+/// The types of Swift literals.
+pub(super) fn is_swift_library_type(name: &str) -> bool {
+    matches!(name, "Array" | "Dictionary" | "String" | "Int" | "UInt" | "Bool" | "Double" | "Float" | "Character")
+}
+
 /// Where a receiver type came from. Only `Guess` (a name unique in the whole repo, but not
 /// declared on the caller's class, its ancestors, its file or its imports) may be wrong, so a
 /// guessed type never vetoes the later by-name rules when it lacks the called method.
@@ -407,7 +412,7 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
         let mut first: Option<&str> = None;
         let mut many = false;
         for (fid, ty) in cands {
-            if self.foreign(*fid) {
+            if self.foreign(*fid) || self.language == Language::Swift && is_swift_library_type(ty) {
                 continue;
             }
             match first {

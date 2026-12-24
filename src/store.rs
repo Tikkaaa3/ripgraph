@@ -18,7 +18,7 @@ pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
 
-const SCHEMA_VERSION: &str = "77";
+const SCHEMA_VERSION: &str = "78";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -3519,6 +3519,9 @@ impl GraphStore {
             }
 
             let (mut flags, return_type) = interface::signature_inputs(kind, &sig);
+        let return_type = if lang == Language::Swift && matches!(kind, SymbolKind::Function | SymbolKind::Method) {
+            interface::swift_return_type(&sig)
+        } else { return_type };
         let return_type = if return_type.is_none() && lang == Language::Php && matches!(kind, SymbolKind::Function | SymbolKind::Method) {
             interface::php_return_type(&sig, r.get_ref(8)?.as_str()?)
         } else if return_type.is_none() && lang == Language::CSharp && kind == SymbolKind::Method {

@@ -2058,6 +2058,14 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
     }
 
+    /// One type counts per name: a declared one before the path to a value.
+    fn bind_swift_local(&mut self, name: &str, ty: String) {
+        let is_path = ty.strip_prefix(SWIFT_PATH);
+        if is_path != Some(name) && !(is_path.is_some() && self.has_local_in_current_scope(name)) {
+            self.bind_local(name, ty);
+        }
+    }
+
     /// C++: `bind_local` for a variable that `decl` declares. With a second type for the name
     /// (another loop, an overload, the next `TEST(..)` of the file) each one holds on the lines of
     /// its block, and they stand behind each other. See `type_on_line`.
@@ -5133,6 +5141,102 @@ fn clean_swift_type_name(raw: &str) -> String {
     clean_kotlin_swift_type_name(without_metatype(raw))
 }
 
+/// Swift: a type with the one that it stands in: `HTTPClient::Response` for `HTTPClient.Response?`.
+/// `Array` for `[T]`, `Dictionary` for `[K: V]`.
+pub(crate) fn swift_type_name(raw: &str) -> String {
+    let plain = without_metatype(raw).trim().trim_start_lit("inout ").trim_end_matches(['?', '!']).trim();
+    if let Some(list) = swift_collection_literal_type(plain) {
+        return list.to_string();
+    }
+    if matches!(plain, "String" | "Int" | "UInt" | "Bool" | "Double" | "Float" | "Character") {
+        return plain.to_string();
+    }
+    let name = clean_swift_type_name(raw);
+    let path = strip_cpp_template_args(without_metatype(raw));
+    let outer = path.rsplit_once('.').and_then(|(outer, _)| outer.rsplit(['.', ' ']).next()).filter(|outer| is_ident(outer));
+    match outer {
+        Some(outer) if !name.is_empty() => format!("{outer}::{name}"),
+        _ => name,
+    }
+}
+
+/// Swift: how a value is reached, for the resolver to follow: `self.provider.container()`. `T()` is
+/// a new `T`, and also what `x as? T` gives.
+fn swift_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
+    let child = |name: &str| value.child_by_field_name(name);
+    let made = |ty: Node| Some(swift_type_name(ctx.text(ty)).replace("::", ".") + "()").filter(|path| path != "()");
+    // The value itself in `XCTUnwrap(value)` and `#require(value)`.
+    let argument = || {
+        let mut cursor = value.walk();
+        let list = value.named_children(&mut cursor).last()?.named_child(0)?;
+        swift_path(list.named_child(0)?.child_by_field_id(ctx.ids.f_value)?, ctx)
+    };
+    let path = match ctx.kind_of(value) {
+        "try_expression" | "await_expression" => swift_path(child("expr")?, ctx)?,
+        "postfix_expression" => swift_path(child("target")?, ctx)?,
+        "tuple_expression" if value.named_child_count() == 1 => swift_path(child("value")?, ctx)?,
+        "self_expression" => "self".to_string(),
+        "simple_identifier" => unquoted(ctx.text(value).trim()).to_string(),
+        "array_literal" => "Array()".to_string(),
+        "dictionary_literal" => "Dictionary()".to_string(),
+        "line_string_literal" | "multi_line_string_literal" => "String()".to_string(),
+        "integer_literal" => "Int()".to_string(),
+        "boolean_literal" => "Bool()".to_string(),
+        "as_expression" => made(child("name")?)?,
+        "constructor_expression" => made(child("constructed_type")?)?,
+        "nil_coalescing_expression" => {
+            let instead = child("if_nil").and_then(|n| swift_path(n, ctx)).filter(|path| swift_made_type(path).is_some());
+            instead.or_else(|| swift_path(child("value")?, ctx))?
+        }
+        "navigation_expression" => {
+            let name = child("suffix")?.child_by_field_name("suffix")?;
+            let name = Some(unquoted(ctx.text(name).trim())).filter(|name| is_ident(name))?;
+            format!("{}.{name}", swift_path(child("target")?, ctx)?)
+        }
+        "macro_invocation" if ctx.text(value).starts_with("#require(") => argument()?,
+        "call_expression" => {
+            let mut cursor = value.walk();
+            let suffix = value.named_children(&mut cursor).last()?;
+            let callee = value.named_child(0)?;
+            if ctx.text(suffix).starts_with('[') {
+                return None;
+            }
+            if ctx.text(callee) == "XCTUnwrap" {
+                argument()?
+            } else if matches!(ctx.kind_of(callee), "array_literal" | "dictionary_literal")
+                || ctx.kind_of(callee) == "call_expression" && ctx.text(suffix).starts_with('{')
+            {
+                // `[T]()`, and `T(x) { .. }` is one call.
+                swift_path(callee, ctx)?
+            } else {
+                swift_path(callee, ctx)? + "()"
+            }
+        }
+        _ => return None,
+    };
+    (path.len() <= 160).then_some(path)
+}
+
+/// Swift: the type `A.B` when the path is a new object: `A.B()`, `A.B.init()`.
+fn swift_made_type(path: &str) -> Option<&str> {
+    let ty = path.strip_suffix("()")?;
+    let ty = ty.strip_suffix(".init").unwrap_or(ty);
+    let is_type = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase()) && is_ident(name);
+    ty.split('.').all(is_type).then_some(ty)
+}
+
+/// Swift: what `let x = value` says about the type of `x`: `T` for `T(..)`, else the path to the value.
+fn swift_value_type(value: Node, ctx: &ExtractCtx) -> Option<String> {
+    let path = swift_path(value, ctx)?;
+    match swift_made_type(&path) {
+        Some(ty) => Some(swift_type_name(ty)).filter(|ty| !ty.is_empty()),
+        None => Some(format!("{SWIFT_PATH}{path}")),
+    }
+}
+
+/// A Swift local with the path to its value (`self.provider.container()`) as its type.
+pub(crate) const SWIFT_PATH: &str = "@path:";
+
 /// Swift: a value of the type `Foo.Type` is the type `Foo` itself.
 fn without_metatype(raw: &str) -> &str {
     let raw = raw.trim_end_matches(|c: char| matches!(c, '?' | '!') || c.is_whitespace());
@@ -5663,7 +5767,7 @@ fn extract_swift_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
                 .child_by_field_id(ctx.ids.f_inherits_from)
                 .map(|n| ctx.text(n))
                 .unwrap_or_else(|| ctx.text(ch));
-            let clean = clean_swift_type_name(raw);
+            let clean = swift_type_name(raw);
             if !clean.is_empty() && !out.contains(&clean) {
                 out.push(clean);
             }
@@ -5911,23 +6015,15 @@ fn extract_swift_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Str
     for ch in node.named_children(&mut cur) {
         if ctx.kind_of(ch) == "type_annotation" {
             let raw_ty = ctx.text(ch).trim().trim_start_matches(':').trim();
-            ty = clean_swift_type_name(raw_ty);
+            ty = swift_type_name(raw_ty);
             if !ty.is_empty() {
                 break;
             }
         }
     }
     if ty.is_empty() {
-        if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
-            if ctx.kind_of(val) == "call_expression" {
-                if let Some(first) = val.named_child(0) {
-                    let cand = clean_swift_type_name(ctx.text(first));
-                    if cand.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                        ty = cand;
-                    }
-                }
-            }
-        }
+        let value = node.child_by_field_id(ctx.ids.f_value);
+        ty = value.and_then(|value| swift_value_type(value, ctx)).unwrap_or_default();
     }
     Some((pname.to_string(), ty))
 }
@@ -6127,8 +6223,8 @@ fn swift_closure_param_receiver(name: &str, ctx: &ExtractCtx<'_, '_>) -> Option<
             continue;
         };
         if let Some(ty) = param.child_by_field_id(ctx.ids.f_type) {
-            let ty = clean_swift_type_name(ctx.text(ty));
-            return (is_ident(&ty) && ty.starts_with(|c: char| c.is_ascii_uppercase()))
+            let ty = swift_type_name(ctx.text(ty)).replace("::", ".");
+            return (ty.split('.').all(is_ident) && ty.starts_with(|c: char| c.is_ascii_uppercase()))
                 .then(|| format!("@clt:{ty}:{name}"));
         }
         let call = anc
@@ -6258,6 +6354,11 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
                 })
             } else if let Some(literal) = literal_receiver(t, ctx) {
                 Some(literal)
+            } else if let Some(path) = swift_path(t, ctx) {
+                Some(path)
+            } else if raw.starts_with('.') || raw.ends_with(']') {
+                // `.regex(x).run()`: `regex` is no variable. `list[0].run()` is not on the list.
+                Some(LOST_RECEIVER.to_string())
             } else {
                 let c = clean_java_csharp_receiver(raw);
                 Some(if c.is_empty() { LOST_RECEIVER.to_string() } else { c })
@@ -9853,7 +9954,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 Language::Kotlin,
                 "property_declaration" | "class_parameter" | "enum_entry"
             )
-            | (Language::Swift, "property_declaration")
+            | (Language::Swift, "property_declaration" | "protocol_property_declaration" | "enum_entry")
             | (Language::Python, "assignment")
     );
     if !relevant {
@@ -10238,6 +10339,16 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 ctx.field_types.push((owner, name.to_string(), "@entry".to_string()));
             }
         }
+        // `case plain, named(String)`
+        (Language::Swift, "enum_entry") => {
+            let mut cur = node.walk();
+            for name in node.children_by_field_name("name", &mut cur) {
+                let name = unquoted(ctx.text(name).trim());
+                if is_ident(name) {
+                    ctx.field_types.push((owner.clone(), name.to_string(), "@entry".to_string()));
+                }
+            }
+        }
         // Kotlin class properties & primary constructor `val`/`var` properties
         (Language::Kotlin, "property_declaration") => {
             if ctx.active_fn_stack.is_empty() {
@@ -10258,10 +10369,10 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             }
         }
         // Swift class/struct/enum/actor/extension stored & computed properties
-        (Language::Swift, "property_declaration") => {
+        (Language::Swift, "property_declaration" | "protocol_property_declaration") => {
             if ctx.active_fn_stack.is_empty() {
                 if let Some((pname, pty)) = extract_swift_prop_name_and_type(node, ctx) {
-                    if !pty.is_empty() {
+                    if !pty.is_empty() && !pty.starts_with('@') {
                         ctx.field_types.push((owner, pname, pty));
                     }
                 }
@@ -11464,7 +11575,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 } else {
                     (var, ty)
                 };
-                let mut ty = clean_type_name(ty);
+                let mut ty = if ctx.language == Language::Swift { swift_type_name(ty) } else { clean_type_name(ty) };
                 if ctx.language == Language::Python
                     && kind == "typed_default_parameter"
                     && (matches!(ty.as_str(), "Callable" | "Any" | "object" | "Optional")
@@ -12025,10 +12136,44 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             // file, used by its test methods). Stored properties are fields.
             if !ctx.active_fn_stack.is_empty() || ctx.scope_stack.is_empty() {
                 if let Some((pname, pty)) = extract_swift_prop_name_and_type(node, ctx) {
-                    if !pty.is_empty() {
-                        ctx.bind_local(&pname, pty);
-                    }
+                    ctx.bind_swift_local(&pname, pty);
                 }
+            }
+        }
+        // `if let x = try? self.make(), let y: T = z`
+        (Language::Swift, "if_statement" | "guard_statement" | "while_statement") => {
+            if ctx.active_fn_stack.is_empty() && !ctx.scope_stack.is_empty() {
+                return;
+            }
+            let mut cursor = node.walk();
+            let parts: Vec<Node> = node.named_children(&mut cursor).collect();
+            for (i, part) in parts.iter().enumerate() {
+                if ctx.kind_of(*part) != "value_binding_pattern" {
+                    continue;
+                }
+                let (Some(name), Some(value)) = (parts.get(i + 1), parts.get(i + 2)) else { break };
+                if ctx.kind_of(*name) != "simple_identifier" {
+                    continue;
+                }
+                let ty = match ctx.kind_of(*value) {
+                    "type_annotation" => swift_type_name(ctx.text(*value).trim().trim_start_matches(':')),
+                    // Not the condition after `if let x, y.isReady()`.
+                    _ if !ctx.source[name.end_byte()..value.start_byte()].contains('=') => continue,
+                    _ => swift_value_type(*value, ctx).unwrap_or_default(),
+                };
+                ctx.bind_swift_local(ctx.text(*name).trim(), ty);
+            }
+        }
+        // `typealias Reply = HTTPClient.Response`
+        (Language::Swift, "typealias_declaration") => {
+            let mut cursor = node.walk();
+            let Some(ty) = node.named_children(&mut cursor).filter(|n| ctx.kind_of(*n) == "user_type").last() else { return };
+            let (Some(name), ty) = (node.child_by_field_id(ctx.ids.f_name), swift_type_name(ctx.text(ty))) else { return };
+            let name = ctx.text(name).trim();
+            if is_ident(name) && !ty.is_empty() && ty != name {
+                let mut owner = ctx.scope_stack.join("::");
+                owner.push_str(if owner.is_empty() { "" } else { "::" });
+                ctx.field_types.push((owner + name, "=".to_string(), ty));
             }
         }
         // `case .exact(let rhs)`, `for rhs in list` next to a parameter `rhs`: another value. A

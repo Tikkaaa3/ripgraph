@@ -13,9 +13,20 @@ pub(super) fn on_type<'a>(
     let &Call { file, fn_local_binds, .. } = cx;
     let &File { repo, src_file, file_id, file_imp_binds, mod_local_binds, .. } = file;
     let &Repo { syms_by_name, supertypes_by_class, library_types, ts_external_bindings, .. } = repo;
-    let Some((mut type_name, ty_src, chain_cls)) = receiver_type(cx, receiver, found, barrel_cache) else {
+    let Some((mut type_name, ty_src, mut chain_cls)) = receiver_type(cx, receiver, found, barrel_cache) else {
         return;
     };
+    if src_file.language == Language::Swift {
+        // `HTTPClient.Response.make()`
+        let path = &receiver.recv_raw.0;
+        if path.contains('.') && !cx.recv_is_call && path.split('.').all(|name| name.starts_with(|c: char| c.is_ascii_uppercase())) {
+            type_name = path.replace('.', "::");
+        }
+        if let Some(class) = file.swift_type(&type_name, cx.owner_caller) {
+            type_name = class.name().to_string();
+            chain_cls = Some(class);
+        }
+    }
     if src_file.language == Language::Cpp {
         // Two files use the name for different types.
         if file.cpp_name(&type_name) == Some(None) {
@@ -72,12 +83,21 @@ pub(super) fn on_type<'a>(
     }
     found.dispatch_type = Some(clean_type.clone());
     let lex_cls = class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache);
+    let is_library_call = src_file.language == Language::Swift
+        && (is_swift_library_type(&clean_type) || clean_type == "Set")
+        && crate::swift_args::is_library_call(&cx.callee_name, cx.call_labels);
     if let Some(cls) = lex_cls {
         in_class(cx, cls, &clean_type, ty_src, found, barrel_cache);
-    } else {
+    } else if !is_library_call {
         in_types_named(cx, &clean_type, found);
     }
     on_enum_case(cx, &clean_type, lex_cls, found);
+    if let Some(class) = lex_cls.filter(|_| found.resolved.is_empty()) {
+        in_swift_extensions(cx, class, found);
+    }
+    if lex_cls.is_none() && !is_library_call && found.resolved.is_empty() && src_file.language == Language::Swift {
+        in_swift_library_protocols(cx, &clean_type, found);
+    }
     csharp_extension_of(cx, &clean_type, lex_cls, found);
     // Kotlin: an extension function is in scope only in its package or through an
     // import. One reached through the receiver's type from elsewhere is another
@@ -199,11 +219,12 @@ fn receiver_type<'a>(
     // A call result (`$this->compiler()`) is never a local variable.
     // Nor is the field of a Go value (`tt.policy.M()`).
     let is_go_field = src_file.language == Language::Go && recv_raw.contains('.');
-    let raw_local_bind = if recv_is_call || cx.recv_is_scope || is_go_field { None } else { cx.lookup_recv_bind(recv_tail) };
+    let is_swift_path = src_file.language == Language::Swift && (cx.swift_value.is_some() || recv_raw.contains('.'));
+    let raw_local_bind = if recv_is_call || cx.recv_is_scope || is_go_field || is_swift_path { None } else { cx.lookup_recv_bind(recv_tail) };
     let untyped_local = !recv_raw.contains('.')
         && raw_local_bind.as_deref().is_some_and(|b| match src_file.language {
             Language::Rust => b == "@local" || b.starts_with("@chain:"),
-            Language::Cpp => b.starts_with('@'),
+            Language::Cpp | Language::Swift => b.starts_with('@'),
             _ => false,
         });
     found.recv_member_root = raw_local_bind
@@ -242,6 +263,10 @@ fn receiver_type<'a>(
         {
             None
         }
+        Some(s) if s.starts_with(crate::parser::SWIFT_PATH) => {
+            let path = &s[crate::parser::SWIFT_PATH.len()..];
+            cx.swift_path_type(path, caller_owner_ref, 0).map(|ty| (ty, TySource::Hierarchy))
+        }
         Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
         Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
         Some(s) if s.starts_with("@chain:") => {
@@ -267,9 +292,15 @@ fn receiver_type<'a>(
     {
         let mut segs = recv_raw.split('.');
         let first = segs.next().unwrap_or("");
-        let mut cur_ty: Option<(String, TySource)> = cx.lookup_recv_bind(first)
+        let first_bind = cx.lookup_recv_bind(first);
+        let swift_path = first_bind.filter(|_| src_file.language == Language::Swift);
+        let swift_path = swift_path.and_then(|b| b.strip_prefix(crate::parser::SWIFT_PATH));
+        let swift_type = swift_path.and_then(|path| cx.swift_path_type(path, caller_owner_ref, 0));
+        let mut cur_ty: Option<(String, TySource)> = first_bind
             .and_then(|b| {
-                if b.starts_with('@') {
+                if swift_type.is_some() {
+                    swift_type.clone().map(|ty| (ty, TySource::Hierarchy))
+                } else if b.starts_with('@') {
                     None
                 } else {
                     Some((b.to_string(), TySource::Hierarchy))
@@ -417,6 +448,15 @@ fn receiver_type<'a>(
         Some((ty, TySource::Hierarchy))
     };
 
+    let swift_type = || {
+        let is_value = is_swift_path || !recv_raw.starts_with(|c: char| c.is_ascii_uppercase());
+        if src_file.language != Language::Swift || !is_value || raw_local_bind.is_some() {
+            return None;
+        }
+        let ty = cx.swift_path_type(cx.swift_value.unwrap_or(&recv_raw), caller_owner_ref, 0)?;
+        Some((ty, TySource::Hierarchy))
+    };
+
     // PHP `parent::m()` names a class, never the type of a field called `$parent`.
     let inferred_type: Option<(String, TySource)> = if found.has_known_external_type
         || is_super_recv
@@ -426,6 +466,7 @@ fn receiver_type<'a>(
     } else {
         closure_ty
             .clone()
+            .or_else(swift_type)
             .or(java_csharp_chain_type)
             .or_else(go_field_type)
             .or_else(|| {
@@ -469,14 +510,17 @@ fn receiver_type<'a>(
                 // type; a same-named field (`self.ignore` for `let ignore = match
                 // self.ignore {..}`) is no evidence of it. A C++ `auto` local often has the name of
                 // a field of its type (`auto& chainman = node.chainman`).
-                if untyped_local && src_file.language != Language::Cpp {
+                if untyped_local && !matches!(src_file.language, Language::Cpp | Language::Swift) {
                     return None;
                 }
                 if untyped_local || src_file.language == Language::Cpp && cx.made_receiver.is_some() {
+                    let is_cpp = src_file.language == Language::Cpp;
                     let (ty, _) = recv_types.receiver(None, recv_tail, false)?;
-                    let held = cx.cpp_object_type(ty.to_string()).ok()?;
+                    let held = if is_cpp { cx.cpp_object_type(ty.to_string()).ok()? } else { ty.to_string() };
                     let class = held.split('<').next()?.rsplit_cc().next()?;
-                    return syms_by_type_method.contains_key(&(class, callee_name.as_str())).then_some((held, TySource::Guess));
+                    let above = supertypes_by_class.get(class).filter(|_| !is_cpp).into_iter().flatten().copied();
+                    let has_it = above.chain([class]).any(|class| syms_by_type_method.contains_key(&(class, callee_name.as_str())));
+                    return has_it.then_some((held, TySource::Guess));
                 }
                 // A Java instance chain (`delegate.getComparator().m()`) whose steps
                 // were not typed: its last step is a call on another object, so the
@@ -615,6 +659,98 @@ fn receiver_type<'a>(
     inferred_type.map(|(t, src)| (t, src, chain_cls))
 }
 
+impl<'c, 'a> Call<'c, 'a> {
+    /// Swift: the type of what the function `name` gives, of the class `owner` or a free one. Only a
+    /// proven one.
+    fn swift_result(&self, name: &str, owner: Option<&str>, or_free: bool) -> Option<String> {
+        let &File { repo, ref recv_types, file_id, file_imports, .. } = self.file;
+        let &Repo { fn_return_owner_conflicts, free_fn_return_types_by_name, swift_targets, .. } = repo;
+        let short = owner.map(|owner| owner.rsplit_cc().next().unwrap_or(owner));
+        if short.is_some_and(|short| fn_return_owner_conflicts.contains(&(short, name))) {
+            return None;
+        }
+        if let Some((ty, _)) = recv_types.ret(owner, name).filter(|(_, src)| *src == TySource::Hierarchy) {
+            return Some(ty.to_string());
+        }
+        let module = swift_targets.get(file_id);
+        let seen = |file: &i64| {
+            file == file_id || file_imports.is_some_and(|imports| imports.contains(file)) || swift_targets.get(file) == module
+        };
+        let functions = free_fn_return_types_by_name.get(name).filter(|_| or_free)?;
+        let mut types = functions.iter().filter(|(file, _)| seen(file)).map(|(_, ty)| *ty);
+        let ty = types.next()?;
+        types.all(|other| other == ty).then(|| ty.to_string())
+    }
+
+    /// Swift: the type at the end of a path that the parser wrote down: `self.provider.container()`.
+    /// Only when every step is proven.
+    pub(super) fn swift_path_type(&self, path: &str, owner: Option<&str>, depth: usize) -> Option<String> {
+        let &File { repo, ref recv_types, .. } = self.file;
+        let is_type = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase());
+        let field = |class: &str, name: &str| {
+            if repo.field_owner_conflicts.contains(&(class.rsplit_cc().next().unwrap_or(class), name)) {
+                return None;
+            }
+            recv_types.field(Some(class), name).filter(|(_, src)| *src == TySource::Hierarchy).map(|(ty, _)| ty.to_string())
+        };
+        // `Token.login` and `Token.user(name)` are a `Token`.
+        let is_case = |class: &str, name: &str| repo.swift_cases.contains(&(class.rsplit_cc().next().unwrap_or(class), name));
+        let mut steps = path.split('.');
+        let first = steps.next()?;
+        let mut ty = match first.strip_suffix("()") {
+            _ if matches!(first, "self" | "Self") => owner?.to_string(),
+            Some(name) if is_type(name) => name.to_string(),
+            Some(name) => self.swift_result(name, owner, true)?,
+            None if is_type(first) => first.to_string(),
+            None => match self.lookup_recv_bind(first) {
+                Some(ty) => match ty.strip_prefix(crate::parser::SWIFT_PATH) {
+                    Some(path) if depth < 4 => self.swift_path_type(path, owner, depth + 1)?,
+                    _ if ty.starts_with('@') => return None,
+                    _ => ty.to_string(),
+                },
+                None => owner.and_then(|owner| field(owner, first)).or_else(|| self.file.swift_global(first).map(str::to_string))?,
+            },
+        };
+        for step in steps {
+            let class = self.file.swift_type(&ty, self.owner_caller).map(|class| class.name().to_string());
+            let class = class.unwrap_or(ty);
+            ty = match step.strip_suffix("()") {
+                Some("init") => class,
+                name if is_case(&class, name.unwrap_or(step)) => class,
+                Some(name) if !is_type(name) => match self.swift_result(name, Some(&class), false) {
+                    Some(ty) => ty,
+                    None => swift_library_result(&class, name)?.to_string(),
+                },
+                None if !is_type(step) => field(&class, step)?,
+                name => format!("{}::{}", class.rsplit_cc().next()?, name.unwrap_or(step)),
+            };
+        }
+        let last = ty.rsplit_cc().next()?;
+        // What a generic type holds: another one for every value.
+        let is_parameter = matches!(last, "Element" | "Key" | "Value" | "Output" | "Input" | "Success" | "Failure" | "Wrapped" | "Body" | "Content");
+        (!is_parameter || repo.known_class_names.contains(last)).then_some(ty)
+    }
+}
+
+/// What a function of the Swift library gives: another list, table or text, or a part of a coder.
+fn swift_library_result(class: &str, name: &str) -> Option<&'static str> {
+    Some(match (class, name) {
+        ("Array" | "Set" | "Dictionary", "map" | "compactMap" | "flatMap" | "sorted" | "shuffled") => "Array",
+        ("Array", "filter") => "Array",
+        ("Set", "filter" | "union" | "intersection" | "subtracting" | "symmetricDifference") => "Set",
+        ("Dictionary", "filter" | "mapValues" | "compactMapValues" | "merging") => "Dictionary",
+        ("String", "lowercased" | "uppercased" | "replacingOccurrences" | "trimmingCharacters") => "String",
+        ("String", "components" | "split") => "Array",
+        ("Decoder", "container") => "KeyedDecodingContainer",
+        ("Decoder", "unkeyedContainer") => "UnkeyedDecodingContainer",
+        ("Decoder", "singleValueContainer") => "SingleValueDecodingContainer",
+        ("Encoder", "container") => "KeyedEncodingContainer",
+        ("Encoder", "unkeyedContainer") => "UnkeyedEncodingContainer",
+        ("Encoder", "singleValueContainer") => "SingleValueEncodingContainer",
+        _ => return None,
+    })
+}
+
 /// The class that a type name means where the call is.
 fn class_of<'a>(
     cx: &Call<'_, 'a>,
@@ -637,7 +773,7 @@ fn class_of<'a>(
     // Prevents `class Model(Base)` in `use_lazy.py` from colliding with `tc/base.py:Model`
     // or `tests/test_aliases.py:test_x::Model(BaseModel)` from colliding with `Model(RootModel)`!
     let mut lex_cls: Option<&ResolverSymbol> = chain_cls.filter(|c| {
-        closure_ty.is_none() && c.name() == clean_type
+        (closure_ty.is_none() || src_file.language == Language::Swift) && c.name() == clean_type
     });
     if php_qualified {
         let suffix = format!("{}.php", type_name.replace('\\', "/"));
@@ -1211,6 +1347,59 @@ pub(super) fn on_enum_case<'a>(
     if let [case] = cases.as_slice() {
         found.resolved.push((*case, 0.94, "typed_recv_scoped"));
         found.member_missing = false;
+    }
+}
+
+/// Swift: a member from an extension that names the class by an alias, or that comes from a module
+/// which the file does not import itself.
+fn in_swift_extensions<'a>(cx: &Call<'_, 'a>, class: &ResolverSymbol, found: &mut Found<'a>) {
+    let &File { repo, src_file, file_id, .. } = cx.file;
+    let &Repo { syms_by_name, syms_by_type_method, swift_targets, swift_alias_names, .. } = repo;
+    if src_file.language != Language::Swift {
+        return;
+    }
+    let mut members: Vec<&ResolverSymbol> = Vec::new();
+    for name in swift_alias_names.get(class.name()).into_iter().flatten().copied().chain([class.name()]) {
+        // `extension Diagnostic` in a module with its own `Diagnostic` is about that one.
+        let is_other = |member: &ResolverSymbol| {
+            let module = swift_targets.get(&member.file_id);
+            let mut classes = syms_by_name.get(name).into_iter().flatten().filter(|s| repo.is_class_like(s));
+            classes.any(|s| s.id != class.id && swift_targets.get(&s.file_id) == module)
+        };
+        let hits = syms_by_type_method.get(&(name, cx.callee_name.as_str())).into_iter().flatten().copied();
+        let is_seen = |s: &&ResolverSymbol| swift_targets.contains_key(&s.file_id) && (!s.file_private || s.file_id == *file_id);
+        members.extend(hits.filter(is_seen).filter(|s| !is_other(s)));
+    }
+    if !members.is_empty() && few(&members) {
+        found.resolved.extend(members.into_iter().map(|member| (member, 0.88, "typed_recv_global")));
+        found.member_missing = false;
+        found.has_known_external_type = false;
+    }
+}
+
+/// Swift: `extension StringProtocol { func wrapped() }` for a `String`.
+fn in_swift_library_protocols<'a>(cx: &Call<'_, 'a>, class: &str, found: &mut Found<'a>) {
+    let protocols: &[&str] = match class {
+        "String" => &["StringProtocol", "Collection", "Sequence", "BidirectionalCollection", "RangeReplaceableCollection"],
+        "Array" => &[
+            "Collection",
+            "Sequence",
+            "BidirectionalCollection",
+            "RandomAccessCollection",
+            "MutableCollection",
+            "RangeReplaceableCollection",
+        ],
+        "Dictionary" | "Set" => &["Collection", "Sequence"],
+        _ => return,
+    };
+    let name = cx.callee_name.as_str();
+    let members = protocols.iter().filter_map(|on| cx.file.repo.syms_by_type_method.get(&(*on, name))).flatten().copied();
+    let mut members: Vec<&ResolverSymbol> = members.filter(|s| !s.file_private || s.file_id == *cx.file.file_id).collect();
+    if members.iter().any(|member| cx.file.extension_visible(member)) {
+        members.retain(|member| cx.file.extension_visible(member));
+    }
+    if few(&members) {
+        found.resolved.extend(members.into_iter().map(|member| (member, 0.92, "typed_recv_inherited")));
     }
 }
 

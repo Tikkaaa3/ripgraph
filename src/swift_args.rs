@@ -628,6 +628,26 @@ pub fn fit_cost(sig: SigRef<'_>, call: &str) -> Option<u32> {
         .then_some(cost + rest.len() as u32)
 }
 
+/// `list.sorted()`, `text.split(separator: ",")`: a function that every list or text has. One of the
+/// repo with that name takes another label, or holds for some elements only.
+pub fn is_library_call(name: &str, call: Option<&str>) -> bool {
+    let known = matches!(
+        name,
+        "append" | "allSatisfy" | "contains" | "compactMap" | "dropFirst" | "dropLast" | "enumerated" | "filter" | "first"
+            | "firstIndex" | "flatMap" | "forEach" | "index" | "insert" | "joined" | "last" | "lastIndex" | "makeIterator"
+            | "map" | "max" | "min" | "prefix" | "reduce" | "remove" | "removeAll" | "removeFirst" | "removeLast"
+            | "reversed" | "sorted" | "split" | "suffix"
+    );
+    let is_known_label = |arg: &str| {
+        matches!(
+            arg.split(':').next().unwrap_or(""),
+            "" | "_" | "{" | "after" | "at" | "before" | "by" | "contentsOf" | "into" | "keepingCapacity" | "maxSplits" | "of"
+                | "offsetBy" | "omittingEmptySubsequences" | "separator" | "where" | "while" | "whereSeparator"
+        )
+    };
+    known && call.is_none_or(|call| call.trim_start_matches('^').split(',').all(is_known_label))
+}
+
 /// Whether the call was written under `await`.
 pub fn awaited(call: &str) -> bool {
     call.starts_with('^')
