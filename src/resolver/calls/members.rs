@@ -84,8 +84,8 @@ pub(super) fn link_call<'c>(
     } else if found.overrides_left_out {
         results.set(CallResult::Capped);
     } else if found.member_missing
-        || language == Language::Cpp && only_by_name(&found)
-        || (found.type_by_name || language.is_js() && only_by_name(&found)) && another_class_has_it(cx, &found)
+        || language == Language::Cpp && (is_by(&found, "same_file_method") || is_by(&found, "imported_file_method"))
+        || (found.type_by_name || language.is_js() && is_by(&found, "imported_file_method")) && another_class_has_it(cx, &found)
     {
         results.set(CallResult::Guessed);
     }
@@ -99,7 +99,7 @@ fn another_class_has_it(cx: &Call, found: &Found) -> bool {
     let &File { repo, src_file, .. } = file;
     // Objects are made with `new`: `$instance->__construct()` is rare and says nothing of other classes.
     if crate::store::is_constructor_name(callee_name)
-        || !(only_by_name(found) || found.resolved.iter().any(|(_, _, why)| why.starts_with("typed_recv")))
+        || !(is_by(found, "imported_file_method") || found.resolved.iter().any(|(_, _, why)| why.starts_with("typed_recv")))
     {
         return false;
     }
@@ -120,10 +120,11 @@ fn another_class_has_it(cx: &Call, found: &Found) -> bool {
     })
 }
 
-/// C++, JS: nothing is known of the receiver (`f.write()` in a template), and the method was found
-/// because no other class that the file sees has one of that name.
-fn only_by_name(found: &Found) -> bool {
-    found.resolved.iter().any(|(_, _, why)| matches!(*why, "same_file_method" | "imported_file_method"))
+/// Whether this rule gave one of the links. By `same_file_method` and `imported_file_method` nothing
+/// is known of the receiver (`f.write()` in a template): the method was found because no other class
+/// that the file sees has one of that name.
+fn is_by(found: &Found, rule: &str) -> bool {
+    found.resolved.iter().any(|(_, _, why)| *why == rule)
 }
 
 /// The result of a call that no rule could link.
