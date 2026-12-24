@@ -1151,7 +1151,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         };
         let changes = if small {
             let gone: Vec<_> = removed_paths.iter().cloned().chain(newly_skipped()).collect();
-            store::ChangeSet::capture(&store, &batch, &gone)?
+            store::ChangeSet::capture(&store, repo_root, &batch, &gone)?
         } else {
             None
         };
@@ -1832,7 +1832,7 @@ fn sync_files_with_timer(
     let files_parsed = parsed_vec.len();
     let prepared: Vec<_> = parsed_vec.into_iter().map(store::prepare_parsed_file).collect();
     let changes = if !any_path_is_cfg && has_existing_files {
-        store::ChangeSet::capture(&store, &prepared, &deleted_rels)?
+        store::ChangeSet::capture(&store, repo_root, &prepared, &deleted_rels)?
     } else {
         None
     };

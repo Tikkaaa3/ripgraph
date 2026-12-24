@@ -256,12 +256,22 @@ fn ui_breaks_equal_link_weights_by_content() {
 }
 
 /// The calls after a sync of these files. A new index of the folder has the same.
+fn copy_files(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_file() {
+            fs::copy(entry.path(), target).unwrap();
+        } else if !entry.file_name().to_string_lossy().starts_with('.') {
+            copy_files(&entry.path(), &target);
+        }
+    }
+}
+
 fn synced_calls(root: &Path, paths: &[&str]) -> Vec<(String, String, String)> {
     sync_files(root, &paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap();
     let fresh = TempDir::new().unwrap();
-    for entry in fs::read_dir(root).unwrap().flatten().filter(|e| e.path().is_file()) {
-        fs::copy(entry.path(), fresh.path().join(entry.file_name())).unwrap();
-    }
+    copy_files(root, fresh.path());
     index_repo(fresh.path(), 0, true).unwrap();
     assert_eq!(edges(root, "calls"), edges(fresh.path(), "calls"), "{paths:?}");
     edges(root, "calls")
@@ -367,4 +377,27 @@ fn sync_revisits_files_that_see_a_header_through_others() {
     assert_eq!(sync(&["mid.h", "moved.h"]), vec![]);
     fs::rename(root.join("moved.h"), root.join("mid.h")).unwrap();
     assert_eq!(sync(&["mid.h", "moved.h"]), to("far.h"));
+}
+
+#[test]
+fn sync_follows_the_source_file_of_the_own_js_package() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    for (file, text) in [
+        ("package.json", "{\"name\": \"pack\", \"exports\": {\".\": \"./build/pack.module.js\"}}"),
+        ("src/sub/Pack.js", "export class Card { constructor() {} }\n"),
+        ("src/other.js", "export class Card { constructor() {} }\n"),
+        ("go.js", "import { Card } from 'pack';\nexport function go() { return new Card(); }\n"),
+    ] {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    let to = |calls: Vec<(String, String, String)>| calls.into_iter().map(|(_, file, _)| file).collect::<Vec<_>>();
+    assert_eq!(to(edges(root, "calls")), ["src/sub/Pack.js"]);
+    // The file nearest to `src/` is the source of the package.
+    write(root, "src/Pack.js", "export { Card } from './other.js';\n");
+    assert_eq!(to(synced_calls(root, &["src/Pack.js"])), ["src/other.js"]);
+    fs::remove_file(root.join("src/Pack.js")).unwrap();
+    assert_eq!(to(synced_calls(root, &["src/Pack.js"])), ["src/sub/Pack.js"]);
 }

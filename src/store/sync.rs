@@ -515,6 +515,20 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// The files with an import of one of these packages: `pack`, `pack/part`.
+    fn file_ids_importing_js(&self, packages: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT file_id, raw_module FROM imports")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let module = row.get_ref(1)?.as_str()?;
+            if packages.iter().any(|name| module.strip_prefix(name.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))) {
+                out.push(row.get(0)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// The names that these files give functions and types.
     fn names_defined_in(&self, files: &[i64]) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM symbols WHERE file_id=?1 AND exported=1")?;
@@ -580,6 +594,8 @@ pub(crate) struct ChangeSet {
     go_dirs: HashSet<String>,
     /// The names of new C and C++ files.
     headers: HashSet<String>,
+    /// The JS packages with a new or removed source file.
+    js_packages: HashSet<String>,
     /// C and C++ files that include other files than before.
     including: Vec<i64>,
     added: bool,
@@ -595,6 +611,13 @@ fn is_package_file(name: &str) -> bool {
     matches!(name, "__init__.py" | "index.ts" | "index.tsx" | "index.js" | "index.jsx" | "mod.rs" | "lib.rs")
 }
 
+/// The name of the JS package in a folder (`""` or `packages/pack/`).
+fn js_package_name(repo_root: &std::path::Path, dir: &str) -> Option<String> {
+    let text = std::fs::read_to_string(repo_root.join(dir).join("package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(manifest.get("name")?.as_str()?.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
 /// `super::x` and `crate::x` name no folder: the module file above the importing one answers.
 fn relative_rust(module: &str) -> bool {
     matches!(module.split("::").next(), Some("super" | "crate" | "self"))
@@ -603,6 +626,7 @@ fn relative_rust(module: &str) -> bool {
 impl ChangeSet {
     pub(crate) fn capture(
         store: &GraphStore,
+        repo_root: &std::path::Path,
         files: &[super::PreparedParsedFile],
         removed: &[String],
     ) -> Result<Option<Self>> {
@@ -618,6 +642,7 @@ impl ChangeSet {
         let mut go_dirs = HashSet::new();
         let mut go_packages = HashSet::new();
         let mut headers = HashSet::new();
+        let mut js_sources = HashSet::new();
         // C and C++ files that go, or that include other files than before.
         let mut chains = Vec::new();
         let mut added = false;
@@ -637,6 +662,12 @@ impl ChangeSet {
             // Coming or going, it changes imports that have no link to the file itself.
             if is_package_file(name) && (removing || id.is_none()) {
                 packages.insert(dir.to_owned());
+            }
+            // It may be the source that `import 'pack'` means: see `find_sources`.
+            if removing || id.is_none() {
+                let is_js = std::path::Path::new(rel).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.contains("js") || ext.contains("ts"));
+                let sources = rel.match_indices("src/").filter(|(at, _)| is_js && (*at == 0 || rel.as_bytes()[at - 1] == b'/'));
+                js_sources.extend(sources.map(|(at, _)| rel[..at].to_owned()));
             }
             if is_c_path(rel) {
                 match (id, file) {
@@ -699,6 +730,7 @@ impl ChangeSet {
             packages,
             go_dirs,
             headers,
+            js_packages: js_sources.iter().filter_map(|dir| js_package_name(repo_root, dir)).collect(),
             including: chains,
             added,
         }))
@@ -742,6 +774,9 @@ impl ChangeSet {
         }
         if !self.headers.is_empty() {
             affected.extend(store.file_ids_including(store.file_ids_naming_headers(&self.headers)?)?);
+        }
+        if !self.js_packages.is_empty() {
+            affected.extend(store.file_ids_importing_js(&self.js_packages)?);
         }
         // A call sees `policy.cpp` through `policy.h` once that file includes it.
         affected.extend(store.file_ids_referencing_names(&store.names_defined_in(&self.including)?)?);
