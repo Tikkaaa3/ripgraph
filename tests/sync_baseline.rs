@@ -401,3 +401,57 @@ fn sync_follows_the_source_file_of_the_own_js_package() {
     fs::remove_file(root.join("src/Pack.js")).unwrap();
     assert_eq!(to(synced_calls(root, &["src/Pack.js"])), ["src/sub/Pack.js"]);
 }
+
+/// A class has another base when its file imports that name from elsewhere, though no class changed.
+/// A call on the old base no longer reaches the class, one on the new base does.
+#[test]
+fn sync_follows_an_import_that_gives_a_class_another_base() {
+    let base = |package: &str| format!("package {package};\npublic class Base {{\n  public void run(int a) {{}}\n}}\n");
+    let kotlin = |package: &str| format!("package {package}\nopen class Base {{\n  open fun run(a: Int) {{}}\n}}\n");
+    let python = "class Base:\n    def run(self, a): pass\n";
+    let cases: [(&str, [String; 2], &str, &str); 3] = [
+        (
+            "kt",
+            ["a", "b"].map(kotlin),
+            "package c\nimport a.Base\nclass Sub : Base() {\n  override fun run(a: Int) {}\n}\n",
+            "package d\nimport a.Base\nfun go(b: Base) {\n  b.run(1)\n}\n",
+        ),
+        (
+            "java",
+            ["a", "b"].map(base),
+            "package c;\nimport a.Base;\npublic class Sub extends Base {\n  public void run(int a) {}\n}\n",
+            "package d;\nimport a.Base;\nclass Use {\n  void go(Base b) {\n    b.run(1);\n  }\n}\n",
+        ),
+        (
+            "py",
+            [python.to_string(), python.to_string()],
+            "from a.base import Base\nclass Sub(Base):\n    def run(self, a): pass\n",
+            "from a.base import Base\ndef go(b: Base):\n    b.run(1)\n",
+        ),
+    ];
+    for (ext, bases, sub, user) in cases {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let base = if ext == "py" { "base" } else { "Base" };
+        for dir in ["a", "b", "c", "d"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (dir, text) in ["a", "b"].iter().zip(&bases) {
+            write(root, &format!("{dir}/{base}.{ext}"), text);
+        }
+        let sub_file = format!("c/Sub.{ext}");
+        write(root, &sub_file, sub);
+        write(root, &format!("d/Use.{ext}"), user);
+        for dir in ["a", "b", "c", "d"].iter().filter(|_| ext == "py") {
+            write(root, &format!("{dir}/__init__.py"), "");
+        }
+        index_repo(root, 0, true).unwrap();
+        let reaches_sub = |calls: Vec<(String, String, String)>| calls.iter().any(|(_, to, _)| *to == sub_file);
+        assert!(reaches_sub(edges(root, "calls")), "{ext}");
+        let other = sub.replace("import a.Base", "import b.Base").replace("from a.base", "from b.base");
+        write(root, &sub_file, &other);
+        assert!(!reaches_sub(synced_calls(root, &[&sub_file])), "{ext}");
+        write(root, &sub_file, sub);
+        assert!(reaches_sub(synced_calls(root, &[&sub_file])), "{ext}");
+    }
+}

@@ -14,6 +14,8 @@ pub(crate) struct SyncInputs {
     defaults: HashMap<String, Vec<(i64, String, String)>>,
     routes: HashSet<(i64, String)>,
     supertypes: Vec<(String, String)>,
+    /// What each file with such a class imports: the base has the meaning that this gives its name.
+    imports: HashMap<String, Vec<(i64, Vec<String>)>>,
 }
 
 #[derive(PartialEq)]
@@ -81,6 +83,7 @@ impl GraphStore {
             "SELECT DISTINCT value FROM literals JOIN files ON files.id=literals.file_id
              WHERE file_id=?1 AND files.is_test=0",
         )?;
+        let mut imports = self.conn.prepare("SELECT raw_module FROM imports WHERE file_id=?1")?;
         let mut ids = fids.to_vec();
         ids.sort_unstable();
         ids.dedup();
@@ -108,6 +111,13 @@ impl GraphStore {
                 for (var, ty) in decoded.module_bindings {
                     let name = var.trim_end_matches("()").to_owned();
                     inputs.receiver_types.entry(name).or_default().push((file, var, ty));
+                }
+                if !decoded.supertypes.is_empty() {
+                    let mut names = imports.query_map([file], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+                    names.sort_unstable();
+                    for (_, class, _) in &decoded.supertypes {
+                        inputs.imports.entry(last_segment(class).to_owned()).or_default().push((file, names.clone()));
+                    }
                 }
                 for (_, class, base) in &decoded.supertypes {
                     inputs.supertypes.push((last_segment(class).to_owned(), last_segment(base).to_owned()));
@@ -155,6 +165,7 @@ impl GraphStore {
             let other: HashSet<_> = b.supertypes.iter().collect();
             classes.extend(a.supertypes.iter().filter(|p| !other.contains(p)).map(|p| p.0.clone()));
         }
+        classes.extend(changed_keys(&old.imports, &new.imports));
         // A constructor is called by the name of its type, or of a type that inherits it.
         let built: HashSet<String> = changed_defs()
             .filter_map(|d| d.qualified_name.rsplit_once_cc())
