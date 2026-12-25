@@ -434,6 +434,8 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
         let cands = cands?;
         let mut scoped: Option<&str> = None;
         let mut scoped_many = false;
+        // A member that the wider type lacks can be one of the other type.
+        let mut is_wider = false;
         let mut first: Option<&str> = None;
         let mut many = false;
         for (fid, ty) in cands {
@@ -452,7 +454,7 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
                 match scoped {
                     None => scoped = Some(ty),
                     Some(s) if s != *ty && !scoped_many => match self.wider(s, ty) {
-                        Some(base) => scoped = Some(base),
+                        Some(base) => (scoped, is_wider) = (Some(base), true),
                         None => scoped_many = true,
                     },
                     _ => {}
@@ -460,7 +462,7 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
             }
         }
         match (scoped, scoped_many, first, many) {
-            (Some(s), false, _, _) if self.names_are_guesses => Some((s, TySource::Guess)),
+            (Some(s), false, _, _) if self.names_are_guesses || is_wider => Some((s, TySource::Guess)),
             (Some(s), false, _, _) => Some((s, TySource::Scoped)),
             (_, _, Some(f), false) => Some((f, TySource::Guess)),
             _ => None,
