@@ -2227,3 +2227,13 @@ fn a_kotlin_name_does_not_stand_for_a_function() {
     assert_eq!(found[1].0, ["Base.kt:Door::open"]);
     assert_eq!(found[2].0, ["Base.kt:Zip::open"]);
 }
+
+/// Java, Kotlin: a name that stands for a type and for one below it has the members of the first.
+#[test]
+fn a_name_with_a_type_and_one_below_it_is_the_wider_one() {
+    let base = "package a\nopen class Timeout {\n    open fun clear() {}\n}\nclass AsyncTimeout : Timeout() {\n    fun enter() {}\n}\nclass Door {\n    fun clear() {}\n}\nclass One {\n    val wait = Timeout()\n    val own = Door()\n}\nclass Two {\n    val wait = AsyncTimeout()\n    val own = Timeout()\n}\n";
+    let used = "package a\nfun use(x: Unknown) {\n    x.wait.clear()\n    x.own.clear()\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "clear");
+    assert_eq!(found[0].0, ["Base.kt:Timeout::clear"]);
+    assert!(found[1].0.is_empty() && found[1].1 != CallResult::Linked);
+}

@@ -441,13 +441,19 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
             }
             match first {
                 None => first = Some(ty),
-                Some(f) if f != *ty => many = true,
+                Some(f) if f != *ty && !many => match self.wider(f, ty) {
+                    Some(base) => first = Some(base),
+                    None => many = true,
+                },
                 _ => {}
             }
             if *fid == self.file_id || self.file_imports.is_some_and(|imps| imps.contains(fid)) {
                 match scoped {
                     None => scoped = Some(ty),
-                    Some(s) if s != *ty => scoped_many = true,
+                    Some(s) if s != *ty && !scoped_many => match self.wider(s, ty) {
+                        Some(base) => scoped = Some(base),
+                        None => scoped_many = true,
+                    },
                     _ => {}
                 }
             }
@@ -458,6 +464,23 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
             (_, _, Some(f), false) => Some((f, TySource::Guess)),
             _ => None,
         }
+    }
+
+    /// Java, Kotlin: the one of two types that the other one extends. Both have its members.
+    fn wider<'t>(&self, one: &'t str, other: &'t str) -> Option<&'t str> {
+        if !self.language.is_jvm() {
+            None
+        } else if self.is_below(other, one, 0) {
+            Some(one)
+        } else {
+            self.is_below(one, other, 0).then_some(other)
+        }
+    }
+
+    /// Whether every class of the name `class` is below a `base`: `expect` and `actual` ones share a name.
+    fn is_below(&self, class: &str, base: &str, depth: usize) -> bool {
+        let defs = self.class_bases.get(class).filter(|_| depth < 6);
+        defs.is_some_and(|defs| defs.iter().all(|(_, _, bases)| bases.iter().any(|above| *above == base || self.is_below(above, base, depth + 1))))
     }
 
     /// What `find` gives for `owner`. Java, Kotlin: or for a class around it, whose members an inner
