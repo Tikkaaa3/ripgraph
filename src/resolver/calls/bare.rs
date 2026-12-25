@@ -980,7 +980,7 @@ pub(super) fn python_callable_instance<'a>(
                     owner,
                     fname,
                 )
-                .map(str::to_string)
+                .map(|(ty, _)| ty.to_string())
         };
         // A field typed on the caller's class, its ancestors, or once in the file and imports.
         let scoped_field_ty = |fname: &str| -> Option<String> {

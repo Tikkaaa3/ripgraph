@@ -1758,3 +1758,14 @@ fn a_rust_local_has_the_type_of_its_value() {
     // Nothing says what `other::get()` gives, and a field of that name is no evidence.
     assert_eq!(rust_loaded("let gone = other::get(); gone.load();"), ["?"]);
 }
+
+#[test]
+fn an_inner_java_class_sees_the_fields_around_it() {
+    let stores = "package a;\npublic class Stores {\n  static class Store { void load() {} }\n  static class Other { void load() {} }\n}\n";
+    let used = "package a;\nimport a.Stores.*;\nclass Use {\n  final Store store = null;\n  Store first() { return null; }\n  class Inner {\n    void run() { store.load(); first().load(); }\n  }\n  class Own {\n    final Other store = null;\n    void run() { store.load(); }\n  }\n}\n";
+    let other = "package b;\nclass Far {\n  a.Stores.Other store;\n  a.Stores.Other first() { return null; }\n}\n";
+    let files = [("a/Use.java", used), ("a/Stores.java", stores), ("b/Far.java", other)];
+    assert_eq!(links(&files, "a/Use.java", "load").into_iter().map(|(to, _)| to).collect::<Vec<_>>()[2], ["a/Stores.java:Stores::Other::load"]);
+    let inner = &links(&files, "a/Use.java", "load")[0];
+    assert_eq!(*inner, (vec!["a/Stores.java:Stores::Store::load".to_string()], CallResult::Linked));
+}

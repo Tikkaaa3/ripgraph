@@ -55,7 +55,7 @@ impl<'a> Call<'_, 'a> {
                 return None;
             }
             // One of a base counts too.
-            ty = recv_types.in_hierarchy(repo.field_type_by_owner, repo.field_owner_conflicts, None, class, field)?.to_string();
+            ty = recv_types.in_hierarchy(repo.field_type_by_owner, repo.field_owner_conflicts, None, class, field)?.0.to_string();
         }
         Some(ty)
     }
@@ -168,7 +168,7 @@ impl<'a> Call<'_, 'a> {
         let field = |class: &ResolverSymbol| {
             recv_types.in_hierarchy(repo.field_type_by_owner, repo.field_owner_conflicts, None, class.name(), name)
         };
-        self.cpp_test_classes().into_iter().find_map(field).map(str::to_string)
+        self.cpp_test_classes().into_iter().find_map(field).map(|(ty, _)| ty.to_string())
     }
 
     /// The class of the method that makes the call, and those around it.

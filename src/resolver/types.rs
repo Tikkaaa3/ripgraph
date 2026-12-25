@@ -297,7 +297,7 @@ pub(super) struct RecvTypes<'m, 'a> {
     pub(super) language: Language,
     /// The files, in a repo with languages that can't call each other.
     pub(super) mixed_files: Option<&'m HashMap<i64, &'a FileRecord>>,
-    pub(super) anc_cache: std::cell::RefCell<HashMap<String, Vec<&'a str>>>,
+    pub(super) anc_cache: std::cell::RefCell<HashMap<String, std::rc::Rc<[&'a str]>>>,
 }
 
 impl<'m, 'a> RecvTypes<'m, 'a> {
@@ -320,18 +320,19 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
         by_name: Option<&Vec<(i64, &'a str)>>,
         owner: &str,
         name: &str,
-    ) -> Option<&'a str> {
+    ) -> Option<(&'a str, TySource)> {
         let in_this_file = || {
             let mut types = by_name?.iter().filter(|(fid, _)| *fid == self.file_id).map(|(_, t)| *t);
             let first = types.next()?;
             types.all(|t| t == first).then_some(first)
         };
+        let proven = |t: &'a str| (t, TySource::Hierarchy);
         if let Some(t) = by_owner.get(&(owner, name)) {
-            return Some(if conflicts.contains(&(owner, name)) {
-                in_this_file().unwrap_or(*t)
-            } else {
-                *t
-            });
+            // Two classes of one name that give it different types: only this file can tell which it is.
+            if conflicts.contains(&(owner, name)) {
+                return Some(in_this_file().map_or((*t, TySource::Scoped), proven));
+            }
+            return Some(proven(t));
         }
         let short = owner.rsplit_cc().next().unwrap_or(owner);
         let short = short.rsplit('.').next().unwrap_or(short);
@@ -341,20 +342,26 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
             // A C++ class stands in a namespace, and its methods in another file than its fields.
             // They cannot use a name that only another class declares.
             if self.language == Language::Cpp && !conflicts.contains(&(short, name)) {
-                return Some(*t);
+                return Some(proven(t));
             }
             if let Some(t) = in_this_file() {
-                return Some(t);
+                return Some(proven(t));
+            }
+            // The only type that a class of this name gives it, and this file has it too.
+            if !conflicts.contains(&(short, name)) && by_name.is_some_and(|all| all.contains(&(self.file_id, *t))) {
+                return Some(proven(t));
             }
         }
-        // The ancestors in walk order depend only on the owner: computed once per owner per file.
-        let hit = |list: &[&'a str]| {
-            list.iter()
-                .find_map(|b| by_owner.get(&(*b, name)).filter(|_| !conflicts.contains(&(*b, name))).copied())
-        };
+        self.above(owner).iter().find_map(|b| by_owner.get(&(*b, name)).filter(|_| !conflicts.contains(&(*b, name))).copied()).map(proven)
+    }
+
+    /// The ancestors of `owner` in walk order. They depend only on it: computed once per owner per file.
+    pub(super) fn above(&self, owner: &str) -> std::rc::Rc<[&'a str]> {
         if let Some(list) = self.anc_cache.borrow().get(owner) {
-            return hit(list);
+            return list.clone();
         }
+        let short = owner.rsplit_cc().next().unwrap_or(owner);
+        let short = short.rsplit('.').next().unwrap_or(short);
         let mut list: Vec<&'a str> = Vec::new();
         if self.bases(short, Some(owner)).is_some_and(|b| !b.is_empty()) {
             let mut q: std::collections::VecDeque<(&str, usize)> = std::collections::VecDeque::new();
@@ -373,9 +380,9 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
                 }
             }
         }
-        let r = hit(&list);
-        self.anc_cache.borrow_mut().insert(owner.to_string(), list);
-        r
+        let list: std::rc::Rc<[&'a str]> = list.into();
+        self.anc_cache.borrow_mut().insert(owner.to_string(), list.clone());
+        list
     }
 
     /// Supertypes of the class `short`, when it names one class: the caller's own (`qname` in
@@ -436,23 +443,33 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
         }
     }
 
+    /// What `find` gives for `owner`. Java, Kotlin: or for a class around it, whose members an inner
+    /// class sees.
+    fn in_scope(&self, owner: &str, is_own: impl Fn(&str) -> bool, find: impl Fn(&str) -> Option<(&'a str, TySource)>) -> Option<(&'a str, TySource)> {
+        let mut class = owner;
+        loop {
+            if let Some(ty) = find(class) {
+                return Some(ty);
+            }
+            // Its own member hides the ones around it.
+            let (outer, _) = class.rsplit_once_cc().filter(|(_, name)| self.language.is_jvm() && !is_own(name))?;
+            class = outer;
+        }
+    }
+
     pub(super) fn field(&self, owner: Option<&str>, name: &str) -> Option<(&'a str, TySource)> {
         let cands = self.field_types_by_name.get(name);
+        let find = |o: &str| self.in_hierarchy(self.field_type_by_owner, self.field_owner_conflicts, cands, o, name);
         owner
-            .and_then(|o| {
-                self.in_hierarchy(self.field_type_by_owner, self.field_owner_conflicts, cands, o, name)
-            })
-            .map(|t| (t, TySource::Hierarchy))
+            .and_then(|o| self.in_scope(o, |class| self.field_type_by_owner.contains_key(&(class, name)), find))
             .or_else(|| self.by_name(cands))
     }
 
     pub(super) fn ret(&self, owner: Option<&str>, name: &str) -> Option<(&'a str, TySource)> {
         let cands = self.fn_return_types_by_name.get(name);
+        let find = |o: &str| self.in_hierarchy(self.fn_return_type_by_owner, self.fn_return_owner_conflicts, cands, o, name);
         owner
-            .and_then(|o| {
-                self.in_hierarchy(self.fn_return_type_by_owner, self.fn_return_owner_conflicts, cands, o, name)
-            })
-            .map(|t| (t, TySource::Hierarchy))
+            .and_then(|o| self.in_scope(o, |class| self.fn_return_type_by_owner.contains_key(&(class, name)), find))
             .or_else(|| match self.language {
                 // `root()` gives a `PathBuf` in most classes, and a `Shell` in the one that is of interest here.
                 Language::Rust => {
