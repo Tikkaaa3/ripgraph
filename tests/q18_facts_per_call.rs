@@ -2689,6 +2689,34 @@ fn a_kotlin_call_means_a_function_before_a_property() {
     assert_eq!(to("close"), ["Source.kt:Buffered::close,Source.kt:Real::close"]);
 }
 
+/// Kotlin: in `install(CallId) { generate { .. } }` the lambda runs on what the plugin says. The only class in reach
+/// that has the member is a guess.
+#[test]
+fn a_kotlin_call_in_a_lambda_of_unknown_type_leads_to_the_only_member_in_reach() {
+    let host = "package host\ninterface Plugin<C>\nfun <C> install(plugin: Plugin<C>, configure: C.() -> Unit) {}\n";
+    let ids = "package ids\nimport host.*\nclass IdConfig {\n    fun generate(make: () -> String) {}\n    fun limit(size: Int) {}\n    fun check() {}\n}\nobject Ids : Plugin<IdConfig>\n";
+    let logs = "package logs\nimport host.*\nclass LogConfig { fun limit(size: Int) {} }\nobject Logs : Plugin<LogConfig>\nfun LogConfig.check() {}\n";
+    let used = "package app\nimport host.*\nimport ids.*\nimport logs.*\nfun run() {\n    install(Ids) {\n        generate { \"a\" }\n        generate(1, 2)\n        limit(1)\n        check()\n    }\n}\n";
+    let files = [("Host.kt", host), ("Ids.kt", ids), ("Logs.kt", logs), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("generate"), ["Ids.kt:IdConfig::generate", ""]);
+    assert_eq!(to("limit"), ["Ids.kt:IdConfig::limit,Logs.kt:LogConfig::limit"]);
+    assert_eq!(to("check"), ["Logs.kt:LogConfig::check"]);
+}
+
+/// Kotlin: `{ _, _ -> .. }` is no `Handler`, which runs on a `Route` and has no parameter. Where nothing tells what
+/// `x.get("a")` is called on, an extension that takes a text is no better than one that does not.
+#[test]
+fn a_kotlin_lambda_with_two_names_is_for_a_function_with_two_parameters() {
+    let web = "package web\nclass Route\nclass Client\ntypealias Handler = suspend Route.() -> Unit\nfun Route.options(body: Handler) {}\nfun Client.options(block: Client.() -> Unit) {}\nfun Client.fetch(url: String) {}\nfun Route.fetch(body: Handler) {}\n";
+    let host = "package host\nimport web.*\ninterface Plugin<C>\nfun <C> install(plugin: Plugin<C>, configure: C.() -> Unit) {}\nfun install(name: String, configure: Route.() -> Unit) {}\n";
+    let cache = "package cache\nimport host.*\nclass CacheConfig { fun options(provider: (Int, Int) -> Unit) {} }\nobject Cache : Plugin<CacheConfig>\n";
+    let used = "package app\nimport web.*\nimport host.*\nimport cache.*\nfun run(all: Unknown) {\n    install(Cache) {\n        options { _, _ -> 1 }\n    }\n    all.first().fetch(\"a\")\n}\n";
+    let files = [("Web.kt", web), ("Host.kt", host), ("Cache.kt", cache), ("Use.kt", used)];
+    assert_eq!(links(&files, "Use.kt", "options"), [(vec!["Cache.kt:CacheConfig::options".to_string()], CallResult::Guessed)]);
+    assert_eq!(links(&files, "Use.kt", "fetch"), [(Vec::new(), CallResult::NoType)]);
+}
+
 /// Kotlin: a class with many functions of a name that take the arguments: no extension of another class is meant.
 #[test]
 fn a_kotlin_lambda_on_a_class_with_many_overloads_means_none_of_another_class() {

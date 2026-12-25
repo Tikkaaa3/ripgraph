@@ -8,13 +8,14 @@ use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 
 /// Edge details produced by the bare-name global tiers: the link rests on a name match alone.
-pub(crate) const NAME_ONLY_DETAILS: [&str; 6] = [
+pub(crate) const NAME_ONLY_DETAILS: [&str; 7] = [
     "unique_global",
     "low_conf_global",
     "py_property_unique_global",
     "overload_ambiguous",
     "one_of_constructors",
     "csharp_ext_other_type",
+    "kotlin_lambda_guess",
 ];
 
 #[inline]

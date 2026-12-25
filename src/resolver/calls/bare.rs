@@ -1408,7 +1408,10 @@ pub(super) fn kotlin_extensions<'a>(
         if hint.is_none() && !hits.is_empty() && !hits.iter().any(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e))) {
             // A builtin-type extension (`fun Int.f()`) is a `Function` without its type.
             let first = owner(hits[0]);
-            if hits.iter().any(|s| owner(s) != first || s.kind == SymbolKind::Function) {
+            let is_other = |s: &&&ResolverSymbol| s.is_kt_ext() && Some(s.id) != src_sym_id && (src_is_test || !s.is_test);
+            let takes_as_many = |s: &&&ResolverSymbol| cx.arg_count.is_none_or(|k| s.matches_arity(k)) && cx.file.extension_visible(s);
+            let mut like_it = all.into_iter().flatten().filter(is_other).filter(takes_as_many);
+            if like_it.any(|s| owner(s) != first) || hits.len() > 1 && hits.iter().any(|s| s.kind == SymbolKind::Function) {
                 hits.clear();
             }
         }
