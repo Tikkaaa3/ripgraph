@@ -2436,3 +2436,15 @@ fn a_python_class_that_a_function_defines_twice() {
     let found = links(&files, "test_use.py", "one");
     assert!(found.iter().all(|(to, _)| *to == ["test_use.py:Tests::test_steps::Admin::one"]), "{found:?}");
 }
+
+/// Kotlin: `fun codec() = Codec(..)` declares no type, but its value tells it.
+#[test]
+fn a_kotlin_function_that_makes_a_value_gives_its_type() {
+    let codec = "class Codec(val key: Int) {\n    fun encode() {}\n}\nclass Pipe {\n    fun encode() {}\n}\nfun size() = 4\n";
+    let used = "class CodecTest {\n    private fun codec(key: Int = size()) = Codec(key)\n    private fun other() = size()\n    fun test() {\n        codec().encode()\n        codec(2).encode()\n        val made = codec()\n        made.encode()\n        \"a\".pipe().encode()\n        other().encode()\n    }\n}\nfun String.pipe() = Pipe()\n";
+    let files = [("Codec.kt", codec), ("CodecTest.kt", used)];
+    let found: Vec<_> = links(&files, "CodecTest.kt", "encode").into_iter().map(|(to, _)| to).collect();
+    let made = vec!["Codec.kt:Codec::encode".to_string()];
+    assert_eq!(found[..4], [made.clone(), made.clone(), made, vec!["Codec.kt:Pipe::encode".to_string()]]);
+    assert!(found[4].len() != 1, "{found:?}");
+}

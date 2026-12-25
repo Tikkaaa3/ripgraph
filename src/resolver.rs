@@ -3592,7 +3592,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     for (file_id, owner, name, ty) in returned {
         let owner = short_type_name(owner);
         // `const make = () => new Store()` in another function, or in the callback of `describe()`.
-        let owner = if known_class_names.contains(owner) { owner } else { "" };
+        // Kotlin: `fun String.store() = Store(this)`.
+        let is_kotlin = file_by_id.get(&file_id).is_some_and(|f| f.language == Language::Kotlin);
+        let owner = if is_kotlin || known_class_names.contains(owner) { owner } else { "" };
         if let Some(path) = ty.strip_prefix(crate::parser::VALUE_PATH).or(ty.starts_with(crate::parser::GIVEN_TYPE).then_some(ty)) {
             let key = (owner, name);
             if owner.is_empty() {

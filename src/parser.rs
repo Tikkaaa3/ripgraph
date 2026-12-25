@@ -3974,6 +3974,10 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 if let Some(ty) = kotlin_last_param_lambda_receiver(&sym.signature) {
                     ctx.field_types.push(("@klr:".to_string(), name.to_string(), ty.to_string()));
                 }
+                if let Some(ty) = kotlin_made_type(node, ctx).filter(|_| !is_nested_sym) {
+                    let owner = qname.rsplit_once_cc().map_or("", |(owner, _)| owner);
+                    ctx.field_types.push((owner.to_string(), format!("{RETURNED}{name}"), ty));
+                }
             }
             ctx.symbols.push(sym);
             if kind == "local_function_statement" && ctx.language == Language::CSharp {
@@ -6074,6 +6078,15 @@ fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
         _ => return None,
     };
     (path.len() < 200).then_some(path)
+}
+
+/// `Codec` for `fun codec(key: Key = newKey()) = Codec(key)`, a Kotlin function that declares no type.
+fn kotlin_made_type(function: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut cursor = function.walk();
+    let after = function.named_children(&mut cursor).skip_while(|part| ctx.kind_of(*part) != "function_value_parameters").nth(1);
+    let body = after.filter(|part| ctx.kind_of(*part) == "function_body" && ctx.text(*part).starts_with('='))?;
+    let value = body.named_child(0).filter(|value| matches!(ctx.kind_of(*value), "call_expression" | "as_expression"))?;
+    kotlin_value_path(value, ctx).filter(|path| path.starts_with(|c: char| c.is_ascii_uppercase()) && !path.contains('.'))
 }
 
 /// Kotlin: `is Zip -> value.open()` and `if (value is Zip) value.open()`. The variable has the type there.
@@ -15496,7 +15509,7 @@ fn called_on<'t>(function: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t
 /// follows when a step of the path has no name.
 pub(crate) const RECEIVER_PATH: char = '\u{1f}';
 
-/// JS, Python: a field `@ret:clone` holds the type that `clone()` returns, where only its body tells.
+/// JS, Python, Kotlin: a field `@ret:clone` holds the type that `clone()` returns, where only its body tells.
 pub(crate) const RETURNED: &str = "@ret:";
 
 /// `return new Store()`, `return this`: what the function around it gives.
