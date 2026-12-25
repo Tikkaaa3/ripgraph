@@ -370,6 +370,7 @@ fn receiver_type<'a>(
                 break;
             };
             // `IOSpliterator<T>` / `IOComparator<? super T>`: look members up on the raw type.
+            let ct = cx.java_bound_with(ct, seg.trim_end_lit("()"));
             let ct_raw = ct.split('<').next().unwrap_or(ct).trim();
             let ct_short = ct_raw.rsplit_cc().next().unwrap_or(ct_raw);
             let ct_short = ct_short.rsplit('.').next().unwrap_or(ct_short);
@@ -623,6 +624,10 @@ fn receiver_type<'a>(
                     })
             })
             .or_else(|| if src_file.language.is_js() { None } else { type_elsewhere() })
+            .map(|(ty, src)| match src_file.language {
+                Language::Java => (cx.java_bound_with(&ty, callee_name.as_str()).to_string(), src),
+                _ => (ty, src),
+            })
             // A generic parameter (`M multimap()`, `T value`) names no type: resolve
             // the call as if the receiver were untyped. Not in Go, which binds
             // `t *testing.T` as `T`.
@@ -710,6 +715,33 @@ fn receiver_type<'a>(
 }
 
 impl<'c, 'a> Call<'c, 'a> {
+    /// Java: what a type variable of the classes around the call extends. Of `A & B`, the one that has
+    /// the member.
+    fn java_bound_with<'t>(&self, ty: &'t str, member: &str) -> &'t str
+    where
+        'a: 't,
+    {
+        let &Repo { known_class_names, field_type_by_owner, field_owner_conflicts, .. } = self.file.repo;
+        if self.file.src_file.language != Language::Java || known_class_names.contains(ty) {
+            return ty;
+        }
+        let var = format!("{}{ty}", crate::parser::JAVA_TYPE_VAR);
+        let bounds = self.owner_caller.rsplit_cc().find_map(|class| {
+            field_type_by_owner.get(&(class, var.as_str())).filter(|_| !field_owner_conflicts.contains(&(class, var.as_str())))
+        });
+        let ty = bounds.copied().unwrap_or(ty);
+        if !ty.contains('&') {
+            return ty;
+        }
+        let has_it = |ty: &str| {
+            let has = |class: &str| self.file.repo.syms_by_type_method.contains_key(&(class, member));
+            has(ty.rsplit_cc().next().unwrap_or(ty)) || self.file.recv_types.above(ty).iter().any(|class| has(class))
+        };
+        let mut bounds = ty.split('&');
+        let first = bounds.next().unwrap_or(ty);
+        if has_it(first) { first } else { bounds.find(|ty| has_it(ty)).unwrap_or(first) }
+    }
+
     /// Swift: the type of what the function `name` gives, of the class `owner` or a free one. Only a
     /// proven one.
     fn swift_result(&self, name: &str, owner: Option<&str>, or_free: bool) -> Option<String> {

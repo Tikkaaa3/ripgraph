@@ -937,6 +937,7 @@ fn parse_file_from_bytes_inner(
         loaded_imports: Vec::new(),
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
+        java_type_vars: Vec::new(),
         cpp_objects: FastMap::default(),
         binding_lines: FastMap::default(),
         same_type_lines: Vec::new(),
@@ -1952,6 +1953,8 @@ struct ExtractCtx<'a, 't> {
     java_locals: Vec<(&'a str, Option<String>, usize)>,
     /// C++: the parameters of the templates around, each with the byte its template ends at.
     cpp_template_params: Vec<(&'a str, usize)>,
+    /// Java: the type variables with a bound, what `java_type` gives for them, and where they end.
+    java_type_vars: Vec<(&'a str, String, usize)>,
     /// C++: the variables of a class of the repo declared last by that name, and whether each is an object
     /// or a pointer to one.
     cpp_objects: FastMap<String, bool>,
@@ -2615,6 +2618,16 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         } else {
             let ty = if self.cpp_plain_globals.contains(&name) { "@local" } else { ty };
             self.push_local_binding("<module>".to_string(), name, ty.to_string());
+        }
+    }
+
+    /// `java_type_name`, and for a type variable what it extends: `A&B` for `T extends A<X> & B`.
+    fn java_type(&self, ty: Node<'t>) -> String {
+        let name = java_type_name(self.text(ty));
+        let mut vars = self.java_type_vars.iter().rev();
+        match vars.find(|(var, _, end)| *end > ty.start_byte() && *var == name) {
+            Some((_, bounds, _)) => bounds.clone(),
+            None => name,
         }
     }
 
@@ -10910,7 +10923,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             )
             | (
                 Language::Java,
-                "field_declaration" | "constant_declaration" | "enum_constant" | "record_declaration"
+                "field_declaration" | "constant_declaration" | "enum_constant" | "record_declaration" | "type_parameters"
             )
             | (
                 Language::CSharp,
@@ -11130,6 +11143,15 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                         }
                     }
                 }
+            }
+        }
+        // `class Store<M extends Map<K, V>>`: what a field of the type `M` is in this class. In one
+        // that extends `Store<SortedMap<K, V>>` it is something else.
+        (Language::Java, "type_parameters") => {
+            let class = ctx.parent_of(node).filter(|outer| !matches!(ctx.kind_of(*outer), "method_declaration" | "constructor_declaration"));
+            let Some(end) = class.map(|class| class.end_byte()) else { return };
+            for (var, bounds, _) in ctx.java_type_vars.iter().filter(|(.., var_end)| *var_end == end) {
+                ctx.field_types.push((owner.clone(), format!("{JAVA_TYPE_VAR}{var}"), bounds.clone()));
             }
         }
         (Language::Java, "enum_constant") => {
@@ -11993,6 +12015,8 @@ pub(crate) const CPP_DEFAULTS: &str = "@defaults";
 
 /// In front of the name of a C++ field that starts with a capital letter, like a class.
 pub(crate) const CPP_CLASS_LIKE_FIELD: &str = "@field:";
+/// Java: the entry `<M` of a class with a type variable `M extends A & B` is `A&B`.
+pub(crate) const JAVA_TYPE_VAR: char = '<';
 
 /// The owner of the entry that a Go test file has for its `package a_test`, which is not the `a` of
 /// the other files in its folder.
@@ -12991,7 +13015,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         (Language::Java, "local_variable_declaration") => {
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
                 let raw_ty = ctx.text(ty_node).trim();
-                let explicit_ty = java_type_name(raw_ty);
+                let explicit_ty = ctx.java_type(ty_node);
                 let mut cur = node.walk();
                 for ch in node.named_children(&mut cur) {
                     if ctx.kind_of(ch) == "variable_declarator" {
@@ -13015,6 +13039,22 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         }
                     }
                 }
+            }
+        }
+        // `<T extends Runnable & Closeable>`
+        (Language::Java, "type_parameters") => {
+            let Some(outer) = ctx.parent_of(node) else { return };
+            ctx.java_type_vars.retain(|(_, _, end)| *end > node.start_byte());
+            let mut cursor = node.walk();
+            for var in node.named_children(&mut cursor) {
+                let mut cursor = var.walk();
+                let parts: Vec<Node> = var.named_children(&mut cursor).collect();
+                let name = parts.iter().find(|n| matches!(ctx.kind_of(**n), "type_identifier" | "identifier"));
+                let bound = parts.iter().find(|n| ctx.kind_of(**n) == "type_bound");
+                let (Some(name), Some(bound)) = (name, bound) else { continue };
+                let mut cursor = bound.walk();
+                let types: Vec<String> = bound.named_children(&mut cursor).map(|ty| ctx.java_type(ty)).filter(|ty| !ty.is_empty()).collect();
+                ctx.java_type_vars.push((ctx.text(*name), types.join("&"), outer.end_byte()));
             }
         }
         // Fields give argument hints everywhere in their class, before their declaration too.
@@ -13042,7 +13082,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             ) {
                 let scope = ctx.parent_of(node).and_then(|p| ctx.parent_of(p));
                 ctx.note_java_local(ctx.text(nn).trim(), ctx.text(tn), 0, node, scope);
-                ctx.bind_local(ctx.text(nn).trim(), java_type_name(ctx.text(tn)));
+                ctx.bind_local(ctx.text(nn).trim(), ctx.java_type(tn));
             }
         }
         (Language::Java, "formal_parameter" | "enhanced_for_statement") => {
@@ -13050,7 +13090,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 node.child_by_field_id(ctx.ids.f_type),
                 node.child_by_field_id(ctx.ids.f_name),
             ) {
-                let ty = java_type_name(ctx.text(tn));
+                let ty = ctx.java_type(tn);
                 let var = ctx.text(nn).trim();
                 let scope = if ctx.kind_of(node) == "formal_parameter" {
                     ctx.parent_of(node).and_then(|p| ctx.parent_of(p))
@@ -13074,7 +13114,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     }
                 } else if raw_ty.is_empty() && ck != "modifiers" {
                     raw_ty = ctx.text(ch);
-                    ty = java_type_name(raw_ty);
+                    ty = ctx.java_type(ch);
                 }
             }
             let scope = ctx.parent_of(node).and_then(|p| ctx.parent_of(p));
@@ -13094,7 +13134,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         (Language::Java, "instanceof_expression") => {
             if let (Some(ty), Some(name)) = (node.child_by_field_id(ctx.ids.f_right), node.child_by_field_id(ctx.ids.f_name)) {
-                ctx.bind_local(ctx.text(name).trim(), java_type_name(ctx.text(ty)));
+                ctx.bind_local(ctx.text(name).trim(), ctx.java_type(ty));
             }
         }
         (Language::Java, "catch_formal_parameter") => {
@@ -17479,6 +17519,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         loaded_imports: Vec::new(),
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
+        java_type_vars: Vec::new(),
         cpp_objects: FastMap::default(),
         binding_lines: FastMap::default(),
         same_type_lines: Vec::new(),

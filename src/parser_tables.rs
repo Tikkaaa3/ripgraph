@@ -341,6 +341,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 | "class_body"
                 | "interface_body"
                 | "enum_body_declarations"
+                | "type_parameters"
                 | "enhanced_for_statement"
                 | "catch_formal_parameter"
                 | "lambda_expression"
@@ -395,7 +396,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             )
             | (
                 Language::Java,
-                "field_declaration" | "constant_declaration" | "enum_constant" | "record_declaration"
+                "field_declaration" | "constant_declaration" | "enum_constant" | "record_declaration" | "type_parameters"
             )
             | (
                 Language::CSharp,

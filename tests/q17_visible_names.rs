@@ -785,3 +785,36 @@ fn a_cpp_base_with_a_small_letter_is_built() {
     assert_eq!(go("struct row : buffer {\n  row() : buffer(1) {}\n};\n"), ["a.cpp:buffer", "a.cpp:buffer::buffer"]);
     assert_eq!(go("struct row {\n  int buffer;\n  row() : buffer(1) {}\n};\n"), Vec::<String>::new());
 }
+
+/// A variable of the type `T extends A & B` has the members of both. What `T` extends counts only where
+/// `T` is that variable: a class that extends `Base<Sub>` has a `Sub` there.
+#[test]
+fn a_java_type_variable_has_the_type_it_extends() {
+    let classes = [
+        ("p/A.java", "package p;\npublic class A { public void one() {} public void both() {} }\n"),
+        ("p/B.java", "package p;\npublic interface B { void two(); void both(); }\n"),
+        ("p/Other.java", "package p;\npublic class Other { public void one() {} public void two() {} public void three() {} }\n"),
+        ("p/Base.java", "package p;\npublic class Base<M extends A> { protected M held; void go() { held.one(); } }\n"),
+    ];
+    let go = |text: &str, callee: &str| {
+        let text = format!("package p;\nclass Go {text}\n");
+        let mut files = classes.to_vec();
+        files.push(("p/Go.java", &text));
+        link(&files, "p/Go.java", callee)
+    };
+    // A parameter, a local and a field, with a variable of the method or of the class.
+    assert_eq!(go("{ <FutureT extends A> void go(FutureT f) { f.one(); } }", "one").0, ["p/A.java:A::one"]);
+    assert_eq!(go("{ <T extends A & B> void go(T f) { f.two(); } }", "two").0, ["p/B.java:B::two"]);
+    assert_eq!(go("{ <T extends A & B, S extends T> void go(S f) { f.two(); } }", "two").0, ["p/B.java:B::two"]);
+    assert_eq!(go("<HeldT extends A & B> { HeldT f; void go() { f.two(); } }", "two").0, ["p/B.java:B::two"]);
+    assert_eq!(go("<HeldT extends A> { HeldT make() { return null; } void go() { HeldT f = make(); f.one(); } }", "one").0, ["p/A.java:A::one"]);
+    assert_eq!(go("<HeldT extends A> { class In { HeldT f; void go() { f.one(); } } }", "one").0, ["p/A.java:A::one"]);
+    // Neither has it.
+    assert_eq!(go("{ <T extends A & B> void go(T f) { f.three(); } }", "three").0, Vec::<String>::new());
+    // The variable of another method, and a class with its name.
+    assert_eq!(go("{ <T extends A> void a(T f) {} <T extends B> void go(T f) { f.both(); } }", "both").0, ["p/B.java:B::both"]);
+    assert_eq!(go("{ <Other extends A> void go(Other f) { f.one(); } }", "one").0, ["p/A.java:A::one"]);
+    // `held` is a `Other` here, which is no `A&B`, and `Go` has no variable `M`.
+    assert_ne!(go("extends Base<Other> { void go() { held.one(); } }", "one").1, CallResult::Outside);
+    assert_eq!(link(&classes, "p/Base.java", "one").0, ["p/A.java:A::one"]);
+}
