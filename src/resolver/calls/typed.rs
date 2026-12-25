@@ -486,8 +486,15 @@ fn receiver_type<'a>(
     {
         None
     } else {
+        // C++ `file::dup(fd)`: the class, not a field of that name.
+        let cpp_scope = || {
+            let is_scope = src_file.language == Language::Cpp && cx.recv_is_scope;
+            found.type_from_receiver.set(is_scope);
+            is_scope.then(|| (recv_tail.to_string(), TySource::Hierarchy))
+        };
         closure_ty
             .clone()
+            .or_else(cpp_scope)
             .or_else(swift_type)
             .or_else(member_type)
             .or_else(|| cx.csharp_receiver_type(&recv_raw, barrel_cache))

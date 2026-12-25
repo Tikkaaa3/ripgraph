@@ -1977,3 +1977,12 @@ fn a_rust_module_without_a_file_is_no_other_crate() {
     ];
     assert_eq!(link(&files, "src/used.rs", "line"), ["src/gen/moved.rs:Values::line"]);
 }
+
+#[test]
+fn a_cpp_scope_is_the_class_and_not_a_field_of_that_name() {
+    let os = "namespace fmt {\nclass file {\n public:\n  static file dup(int fd);\n  int read(int n);\n};\n}\n";
+    let used = "#include \"os.h\"\nstruct Other { int dup(int fd) { return fd; } };\nstruct Part { Other file; };\nusing fmt::file;\nint run(int fd, Part part) {\n  file copy = file::dup(fd);\n  part.file.dup(fd);\n  return copy.read(1);\n}\n";
+    let files = [("os.h", os), ("os.cc", "#include \"os.h\"\nnamespace fmt {\nfile file::dup(int fd) { return file(); }\nint file::read(int n) { return n; }\n}\n"), ("use.cc", used)];
+    let to: Vec<_> = links(&files, "use.cc", "dup").into_iter().flat_map(|(to, _)| to).collect();
+    assert_eq!(to, ["os.cc:fmt::file::dup", "use.cc:Other::dup"]);
+}
