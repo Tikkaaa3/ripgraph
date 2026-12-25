@@ -327,24 +327,6 @@ impl<'a> Repo<'a> {
         }
         false
     }
-
-    /// Whether `class` is `base` or has it above.
-    fn is_below(&self, class: i64, base: i64) -> bool {
-        let mut seen = vec![class];
-        let mut at = 0;
-        while let Some(&id) = seen.get(at) {
-            if id == base {
-                return true;
-            }
-            at += 1;
-            for &above in self.resolved_bases_by_sym_id.get(&id).into_iter().flatten() {
-                if !seen.contains(&above) {
-                    seen.push(above);
-                }
-            }
-        }
-        false
-    }
 }
 
 /// The types each file imports from a library.

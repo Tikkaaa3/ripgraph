@@ -72,6 +72,26 @@ pub(super) fn prefer_caller_tree<T>(cands: &mut Vec<T>, caller_path: &str, paths
     if cands.len() < 2 || paths.len() != cands.len() {
         return;
     }
+    let mut keep = vec![true; paths.len()];
+    if paths.len() <= 8 {
+        keep_nearest_copies(caller_path, paths, &(0..paths.len()).collect::<Vec<_>>(), &mut keep);
+    } else {
+        // Copies have the same file name.
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::default();
+        for (i, path) in paths.iter().enumerate() {
+            by_name.entry(path.rsplit_once('/').map_or(*path, |(_, name)| name)).or_default().push(i);
+        }
+        for same in by_name.values().filter(|same| same.len() > 1) {
+            keep_nearest_copies(caller_path, paths, same, &mut keep);
+        }
+    }
+    let mut k = keep.iter();
+    cands.retain(|_| *k.next().unwrap_or(&true));
+}
+
+/// `prefer_caller_tree` for the paths with these numbers.
+fn keep_nearest_copies(caller_path: &str, all: &[&str], numbers: &[usize], keep: &mut [bool]) {
+    let paths: Vec<&str> = numbers.iter().map(|&i| all[i]).collect();
     // `a` ends with `/{b}`, tested without building the string (this runs for every pair).
     let under = |a: &str, b: &str| {
         a.len() > b.len() && a.ends_with(b) && a.as_bytes()[a.len() - b.len() - 1] == b'/'
@@ -102,10 +122,9 @@ pub(super) fn prefer_caller_tree<T>(cands: &mut Vec<T>, caller_path: &str, paths
     let better = |j: usize, i: usize| {
         depth[j] > depth[i] || (depth[j] == depth[i] && java[i].is_some() && paths[j].len() < paths[i].len())
     };
-    let keep: Vec<bool> =
-        (0..paths.len()).map(|i| !(0..paths.len()).any(|j| better(j, i) && copies(i, j))).collect();
-    let mut k = keep.iter();
-    cands.retain(|_| *k.next().unwrap_or(&true));
+    for (i, &number) in numbers.iter().enumerate() {
+        keep[number] = !(0..paths.len()).any(|j| better(j, i) && copies(i, j));
+    }
 }
 
 /// The platforms that a Kotlin source set is built for, one bit each: JVM and Android 1, JS 2, Wasm in
@@ -242,28 +261,39 @@ pub(super) fn kotlin_defaults_of_base(symbols: &mut [ResolverSymbol], supertypes
         let min = declared.entry((class, s.name(), s.arity_max)).or_insert(s.arity_min);
         *min = s.arity_min.min(*min);
     }
-    let fewest = |s: &ResolverSymbol| {
-        let mut above = vec![class_of(s)?];
+    // The classes are matched by name, and a repo can have a thousand with one name (`A`).
+    for all in bases.values_mut() {
+        all.sort_unstable();
+        all.dedup();
+    }
+    let known: HashSet<(&str, u8)> = declared.keys().map(|(_, name, count)| (*name, *count)).collect();
+    let fewest = |class: &str, name: &str, count: u8| {
         let mut min = None;
-        let mut at = 0;
-        while at < above.len() {
-            for base in bases.get(above[at]).into_iter().flatten() {
-                if !above.contains(base) {
+        let mut seen: HashSet<&str> = HashSet::from_iter([class]);
+        let mut above = vec![class];
+        while let Some(class) = above.pop() {
+            for &base in bases.get(class).into_iter().flatten() {
+                if seen.insert(base) {
+                    min = min.into_iter().chain(declared.get(&(base, name, count)).copied()).min();
                     above.push(base);
                 }
             }
-            let own = declared.get(&(above[at], s.name(), s.arity_max)).filter(|_| at > 0).copied();
-            min = min.into_iter().chain(own).min();
-            at += 1;
         }
-        Some(min.unwrap_or(0))
+        min.unwrap_or(0)
     };
-    let lower: Vec<(usize, u8)> = symbols
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| is_member(s) && s.is_kt_override())
-        .filter_map(|(i, s)| fewest(s).filter(|min| *min < s.arity_min).map(|min| (i, min)))
-        .collect();
+    let mut lower: Vec<(usize, u8)> = Vec::new();
+    let mut found: HashMap<(&str, &str, u8), u8> = HashMap::default();
+    for (i, s) in symbols.iter().enumerate().filter(|(_, s)| is_member(s) && s.is_kt_override() && s.arity_min > 0) {
+        let Some(class) = class_of(s) else { continue };
+        let (name, count) = (s.name(), s.arity_max);
+        let min = match known.contains(&(name, count)) {
+            true => *found.entry((class, name, count)).or_insert_with(|| fewest(class, name, count)),
+            false => 0,
+        };
+        if min < s.arity_min {
+            lower.push((i, min));
+        }
+    }
     for (i, min) in lower {
         symbols[i].arity_min = min;
     }

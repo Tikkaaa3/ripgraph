@@ -1531,8 +1531,9 @@ impl<'a> Call<'_, 'a> {
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|s| s.file_id != *file_id && fits(s) && file.extension_visible(s))
+                .filter(|s| s.file_id != *file_id && fits(s))
                 .filter(|s| class.is_none() || s.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| owner == scope))
+                .filter(|s| file.extension_visible(s))
                 .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| languages_compatible(src_file.language, f.language)))
                 .collect();
             if !elsewhere.is_empty() && few(&elsewhere) {

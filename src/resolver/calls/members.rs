@@ -154,15 +154,58 @@ fn another_class_has(cx: &Call, found: &Found) -> bool {
     };
     let linked: Vec<i64> =
         found.resolved.iter().filter_map(|(d, _, _)| class_of(d)).chain(found.dispatch_class_id).collect();
+    let mut relatives = Relatives::default();
     repo.syms_by_name.get(callee_name.as_str()).into_iter().flatten().any(|m| {
         m.kind == SymbolKind::Method
             // A copy of the class in another source tree has the same name.
             && !found.resolved.iter().any(|(d, _, _)| d.qualified_name() == m.qualified_name())
             && repo.file_by_id.get(&m.file_id).is_some_and(|f| languages_compatible(src_file.language, f.language))
-            && class_of(m).is_none_or(|class| {
-                !linked.iter().any(|&other| repo.is_below(class, other) || repo.is_below(other, class))
-            })
+            && class_of(m).is_none_or(|class| !relatives.has(repo, &linked, class))
     })
+}
+
+/// The classes above and below some others. Each search ends at a class that is known to be one.
+#[derive(Default)]
+struct Relatives {
+    above: Option<HashSet<i64>>,
+    below: HashSet<i64>,
+    path: Vec<i64>,
+}
+
+impl Relatives {
+    fn has(&mut self, repo: &Repo, of: &[i64], class: i64) -> bool {
+        let bases = |id: &i64| repo.resolved_bases_by_sym_id.get(id).into_iter().flatten();
+        let (below, path) = (&mut self.below, &mut self.path);
+        let above = self.above.get_or_insert_with(|| {
+            below.extend(of);
+            let mut above: HashSet<i64> = of.iter().copied().collect();
+            path.clear();
+            path.extend(of);
+            while let Some(id) = path.pop() {
+                path.extend(bases(&id).filter(|base| above.insert(**base)));
+            }
+            above
+        });
+        if above.contains(&class) {
+            return true;
+        }
+        path.clear();
+        path.push(class);
+        let mut at = 0;
+        while let Some(&id) = path.get(at) {
+            if below.contains(&id) {
+                below.insert(class);
+                return true;
+            }
+            at += 1;
+            for base in bases(&id) {
+                if !path.contains(base) {
+                    path.push(*base);
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Whether this rule gave one of the links. By `same_file_method` and `imported_file_method` nothing

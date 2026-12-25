@@ -57,6 +57,8 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // Prefer exact `dispatch_class_id` traversal over `resolved_subs_by_sym_id` so
             // same-named test classes (`Model`) never inherit subclasses from unrelated files.
             let mut found_for_base: Vec<&ResolverSymbol> = Vec::new();
+            // More than ten are too many. Java leaves out copies first.
+            let is_open = |found: &[&ResolverSymbol]| found.len() <= 10 || src_file.language == Language::Java;
             // C++: the name of a class in a namespace is not the one a subclass gives.
             let owner_id = || {
                 let inside = || sym_by_file_qname.get(&(dst.file_id, base_owner)).map(|class| class.id);
@@ -72,7 +74,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 let mut visited_ids: HashSet<i64> = HashSet::new();
                 visited_ids.insert(root_cls_id);
                 let mut at = 0;
-                while let Some(&(cur_id, depth)) = classes.get(at) {
+                while let Some(&(cur_id, depth)) = classes.get(at).filter(|_| is_open(&found_for_base)) {
                     at += 1;
                     if depth >= 4 {
                         continue;
@@ -113,22 +115,22 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 if !subclasses_by_base.contains_key(root_type) {
                     continue;
                 }
-                let mut visited_subs: HashSet<String> = HashSet::new();
-                let mut sub_q: std::collections::VecDeque<(String, usize)> =
+                let mut visited_subs: HashSet<&str> = HashSet::new();
+                let mut sub_q: std::collections::VecDeque<(&str, usize)> =
                     std::collections::VecDeque::new();
-                visited_subs.insert(root_type.to_string());
-                sub_q.push_back((root_type.to_string(), 0));
-                while let Some((cur, depth)) = sub_q.pop_front() {
+                visited_subs.insert(root_type);
+                sub_q.push_back((root_type, 0));
+                while let Some((cur, depth)) = sub_q.pop_front().filter(|_| is_open(&found_for_base)) {
                     if depth >= 4 {
                         continue;
                     }
-                    if let Some(subs) = subclasses_by_base.get(cur.as_str()) {
-                        for sub in subs {
-                            if !visited_subs.insert(sub.to_string()) {
+                    if let Some(subs) = subclasses_by_base.get(cur) {
+                        for &sub in subs {
+                            if !visited_subs.insert(sub) {
                                 continue;
                             }
                             if let Some(ov_list) =
-                                syms_by_type_method.get(&(*sub, dst.name()))
+                                syms_by_type_method.get(&(sub, dst.name()))
                             {
                                 for ov in ov_list {
                                     if existing_ids.contains(&ov.id)
@@ -149,7 +151,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                                     found_for_base.push(*ov);
                                 }
                             }
-                            sub_q.push_back((sub.to_string(), depth + 1));
+                            sub_q.push_back((sub, depth + 1));
                         }
                     }
                 }

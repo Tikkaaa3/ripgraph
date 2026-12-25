@@ -20,7 +20,8 @@ impl<'a> Call<'_, 'a> {
         // not say which constructors the `actual` one has.
         if hits.is_empty() || hits.iter().any(|s| is_actual(s)) {
             let mut all = self.kotlin_fitting(|_| true);
-            all.retain(|s| hits.is_empty() || hits.iter().any(|h| h.id == s.id || is_actual(h) && h.same_params(s) && s.is_kt_expect()));
+            let ids: HashSet<i64> = hits.iter().map(|h| h.id).collect();
+            all.retain(|s| ids.is_empty() || ids.contains(&s.id) || s.is_kt_expect() && hits.iter().any(|h| is_actual(h) && h.same_params(s)));
             hits = all;
         }
         hits
@@ -229,8 +230,8 @@ impl<'a> Call<'_, 'a> {
             return;
         }
         // Modules that do not know each other can use the same names in the same package.
-        let module = kotlin_module(&src_file.path);
-        let is_near = |s: &ResolverSymbol| kotlin_module(repo.path_of(s)) == module;
+        let module = repo.kotlin.modules.get(&src_file.id);
+        let is_near = |s: &ResolverSymbol| repo.kotlin.modules.get(&s.file_id) == module;
         let near: Vec<&ResolverSymbol> = hits.iter().copied().filter(|s| is_near(s)).collect();
         if !near.is_empty() {
             hits.retain(|s| is_near(s) || !near.iter().any(|n| n.same_params(s)));
@@ -311,6 +312,8 @@ pub(in crate::resolver) struct KotlinScope<'a> {
     pub(in crate::resolver) named: &'a HashMap<(i64, usize), Vec<Box<str>>>,
     /// The platforms of the files whose path says them, Java files too (`kotlin_platforms`).
     pub(in crate::resolver) platforms: &'a HashMap<i64, u8>,
+    /// The number of the module of each Kotlin and Java file (`kotlin_module`).
+    pub(in crate::resolver) modules: &'a HashMap<i64, u32>,
 }
 
 impl KotlinScope<'_> {

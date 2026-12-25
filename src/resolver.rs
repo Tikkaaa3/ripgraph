@@ -2548,9 +2548,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut swift_targets = HashMap::new();
     let mut targets: HashMap<_, Vec<i64>> = HashMap::new();
     let mut kotlin_platforms_of_file = HashMap::new();
+    let mut kotlin_module_of_file: HashMap<i64, u32> = HashMap::new();
     if files.iter().any(|f| f.language == Language::Kotlin) {
         let jvm = files.iter().filter(|f| f.language.is_jvm());
-        kotlin_platforms_of_file.extend(jvm.filter_map(|f| Some((f.id, kotlin_platforms(&f.path)?))));
+        kotlin_platforms_of_file.extend(jvm.clone().filter_map(|f| Some((f.id, kotlin_platforms(&f.path)?))));
+        let mut numbers: HashMap<&str, u32> = HashMap::new();
+        kotlin_module_of_file.extend(jvm.map(|f| {
+            let next = numbers.len() as u32;
+            (f.id, *numbers.entry(kotlin_module(&f.path)).or_insert(next))
+        }));
     }
     for f in &files {
         match f.language {
@@ -2815,7 +2821,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         kotlin_package: &kotlin_package,
     };
     let kotlin =
-        KotlinScope { package: &kotlin_package, ids: &package_ids, star_packages: &kotlin_star_pkgs, named: &kotlin_named_imports, platforms: &kotlin_platforms_of_file };
+        KotlinScope { package: &kotlin_package, ids: &package_ids, star_packages: &kotlin_star_pkgs, named: &kotlin_named_imports, platforms: &kotlin_platforms_of_file, modules: &kotlin_module_of_file };
     // A library's base (`java.io.Reader`) must not lead to the repo class of that name.
     let library_base = |fid: i64, base: &str| {
         file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))
