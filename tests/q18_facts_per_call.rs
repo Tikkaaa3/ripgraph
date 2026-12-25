@@ -2484,3 +2484,17 @@ fn a_kotlin_lambda_gets_what_its_function_hands_over() {
     assert_eq!(found[..12], wanted);
     assert_eq!(found[12..], ["", ""]);
 }
+
+/// Kotlin: a `typealias` has the members of the type that it stands for.
+#[test]
+fn a_kotlin_typealias_is_the_type_it_stands_for() {
+    let server = "package server\nopen class ApplicationCall { fun reply() {} }\nclass Other { fun reply() {} }\ntypealias PipelineCall = ApplicationCall\ntypealias Mixed = ApplicationCall\ntypealias Later = () -> Unit\nfun onCall(block: (PipelineCall) -> Unit) {}\nfun current(): PipelineCall = TODO()\nfun PipelineCall.close(): PipelineCall = this\n";
+    let more = "package more\nclass Mixed { fun reply() {} }\n";
+    let used = "package server\nclass Page(val call: PipelineCall) {\n    fun show(given: PipelineCall, mixed: Mixed) {\n        call.reply()\n        given.reply()\n        current().reply()\n        onCall { made -> made.reply() }\n        mixed.reply()\n        given.close().reply()\n    }\n}\nclass Own : PipelineCall() {\n    fun show() { this.reply() }\n}\n";
+    let files = [("Server.kt", server), ("More.kt", more), ("Use.kt", used)];
+    let found: Vec<_> = links(&files, "Use.kt", "reply").into_iter().map(|(to, _)| to.join(",")).collect();
+    let call = "Server.kt:ApplicationCall::reply";
+    assert_eq!(found[..4], [call; 4]);
+    assert_eq!(found[5..], [call; 2]);
+    assert_eq!(links(&files, "Use.kt", "close")[0].0, ["Server.kt:PipelineCall::close"]);
+}

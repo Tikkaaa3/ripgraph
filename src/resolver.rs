@@ -898,6 +898,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     timer.mark("resolver_configs", &[]);
     let py_locals = PyLocals::new(&symbols, &files);
 
+    let is_member = |s: &&ResolverSymbol| {
+        !(s.is_type_checking()
+            || s.is_nested_local()
+            || (s.kind.is_non_callable_member() && !(s.kind == SymbolKind::Property && s.name().ends_with('='))))
+    };
+
     // R-c: build file maps and heavy symbol maps in parallel (one sequential pass per map
     // so first-wins / last-wins semantics remain identical to the single-threaded loop).
     let (
@@ -1061,12 +1067,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             }))
                         },
                         || {
-                            SymsByTypeMethod::build(symbols.iter().filter(|s| {
-                                !(s.is_type_checking()
-                                    || s.is_nested_local()
-                                    || (s.kind.is_non_callable_member()
-                                        && !(s.kind == SymbolKind::Property && s.name().ends_with('='))))
-                            }))
+                            SymsByTypeMethod::build(symbols.iter().filter(is_member), HashMap::new())
                         },
                     )
                 },
@@ -1109,8 +1110,29 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             names.push(short_type_name(owner));
         }
     }
+    // Kotlin `typealias Call = ApplicationCall`, unless the name has another meaning too.
+    let is_kotlin = |fid: &i64| file_by_id.get(fid).is_some_and(|f| f.language == Language::Kotlin);
+    let mut kotlin_aliases: HashMap<&str, &str> = HashMap::new();
+    for (_, alias, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_kotlin(&f.0) && !known_class_names.contains(f.1.as_str())) {
+        let known = kotlin_aliases.entry(alias).or_insert(ty);
+        if *known != ty {
+            *known = alias;
+        }
+    }
+    let mut syms_by_type_method = syms_by_type_method;
+    if !kotlin_aliases.is_empty() {
+        // `fun Call.reply()` is a member of `ApplicationCall`.
+        drop(syms_by_type_method);
+        syms_by_type_method = SymsByTypeMethod::build(symbols.iter().filter(is_member), kotlin_aliases.clone());
+    }
+    let kotlin_type = |fid: &i64, ty: &'_ str| kotlin_aliases.get(ty).copied().filter(|_| is_kotlin(fid));
     // `extension Store: Client.Delegate` with `typealias Delegate = ClientDelegate` in `Client`.
     let mut raw_supertypes = raw_supertypes;
+    for (_, _, base) in raw_supertypes.iter_mut().filter(|row| !kotlin_aliases.is_empty() && is_kotlin(&row.0)) {
+        if let Some(ty) = kotlin_aliases.get(base.as_str()) {
+            *base = ty.to_string();
+        }
+    }
     for (_, class, base) in raw_supertypes.iter_mut().filter(|row| !swift_aliases.is_empty() && is_swift(&row.0)) {
         for _ in 0..3 {
             let outer = base.rsplit_once_cc().map(|(outer, _)| short_type_name(outer));
@@ -1131,6 +1153,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let same_type = |a: &str, b: &str| a == b || (a.contains("::") != b.contains("::") && short_type_name(a) == short_type_name(b));
     for (fid, owner, fname, fty) in &raw_field_types {
         let fty = if fty.contains("::") && is_swift(fid) { calls::swift_plain(fty, &known_class_names, &swift_aliases) } else { fty };
+        let fty = kotlin_type(fid, fty).unwrap_or(fty);
         if fname == "=" {
             if file_by_id.get(fid).is_some_and(|f| f.language.is_c()) {
                 cpp_names.add(*fid, owner, fty);
@@ -1152,7 +1175,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             ruby_alias_names.insert(new);
         }
         if let Some(on) = owner.strip_prefix(crate::parser::KOTLIN_LAMBDA) {
-            kotlin_lambda_gets.entry(fname.as_str()).or_default().push((*fid, short_type_name(on), fty));
+            let on = short_type_name(on);
+            kotlin_lambda_gets.entry(fname.as_str()).or_default().push((*fid, kotlin_type(fid, on).unwrap_or(on), fty));
             continue;
         }
         if owner == "@klr:" {
@@ -3530,6 +3554,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if rty.contains("::") && is_swift(file_id) {
             rty = calls::swift_plain(rty, &known_class_names, &swift_aliases);
         }
+        rty = kotlin_type(file_id, rty).unwrap_or(rty);
         // `CargoResult<Package`: `type CargoResult<T> = Result<T, ..>`.
         if let Some((alias, held)) = rty.split_once('<').filter(|(alias, _)| alias.ends_with("Result")) {
             rty = if known_class_names.contains(alias) { alias } else { held };
@@ -3562,6 +3587,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .or_else(|| qname.rsplit_once('.'))
         {
             let owner_short = owner.rsplit_cc().next().unwrap_or(owner);
+            let owner_short = kotlin_type(file_id, owner_short).unwrap_or(owner_short);
             if !owner_short.is_empty() {
                 let key = (owner_short, name);
                 match fn_return_type_by_owner.get(&key) {
@@ -3599,8 +3625,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let owner = short_type_name(owner);
         // `const make = () => new Store()` in another function, or in the callback of `describe()`.
         // Kotlin: `fun String.store() = Store(this)`.
-        let is_kotlin = file_by_id.get(&file_id).is_some_and(|f| f.language == Language::Kotlin);
-        let owner = if is_kotlin || known_class_names.contains(owner) { owner } else { "" };
+        let owner = if is_kotlin(&file_id) || known_class_names.contains(owner) { owner } else { "" };
         if let Some(path) = ty.strip_prefix(crate::parser::VALUE_PATH).or(ty.starts_with(crate::parser::GIVEN_TYPE).then_some(ty)) {
             let key = (owner, name);
             if owner.is_empty() {
@@ -3798,6 +3823,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         kotlin_lambda_recv: &kotlin_lambda_recv,
         kotlin_lambda_recv_by_file: &kotlin_lambda_recv_by_file,
         kotlin_lambda_gets: &kotlin_lambda_gets,
+        kotlin_aliases: &kotlin_aliases,
         declared: &declared,
         php_functions: &php_functions,
         rust_mod_reexports: &rust_mod_reexports,

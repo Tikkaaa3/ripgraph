@@ -3971,6 +3971,13 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     ctx.swift_params.push((sym.start_line, sig.to_stored()));
                 }
             }
+            if ctx.language == Language::Kotlin && kind == "type_alias" {
+                let ty = node.named_child(node.named_child_count() as u32 - 1).filter(|ty| ctx.kind_of(*ty) == "user_type");
+                let of = ty.map(|ty| clean_kotlin_swift_type_name(ctx.text(ty)));
+                if let Some(of) = of.filter(|of| !of.is_empty() && *of != name) {
+                    ctx.field_types.push((name.clone(), "=".to_string(), of));
+                }
+            }
             // Kotlin `fun Route.param(name: String, build: Route.() -> Unit)`: calls in the
             // trailing lambda of `param(..) { }` have an implicit `Route` receiver.
             if ctx.language == Language::Kotlin && kind == "function_declaration" {

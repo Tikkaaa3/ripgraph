@@ -7,7 +7,7 @@
 //! first symbol, groups are ranges of one shared pointer array, and lookups return the same
 //! slices and references as before, in the same insertion order.
 
-use crate::model::StrCc as _;
+use crate::model::{FastMap as HashMap, StrCc as _};
 use crate::store::ResolverSymbol;
 use hashbrown::HashTable;
 use std::hash::{BuildHasher, Hash};
@@ -185,20 +185,28 @@ impl<'a> SymsByFileName<'a> {
     }
 }
 
+fn plain_key<'k>(aliases: &HashMap<&'k str, &'k str>, (ty, name): (&'k str, &'k str)) -> (&'k str, &'k str) {
+    let of = if aliases.is_empty() { None } else { aliases.get(ty) };
+    (of.copied().unwrap_or(ty), name)
+}
+
 /// Symbols by [`type_method_key`] of their qualified name; symbols without one are skipped.
-pub(crate) struct SymsByTypeMethod<'a>(Groups<'a>);
+/// Other names of a type (`typealias`) stand for the type.
+pub(crate) struct SymsByTypeMethod<'a>(Groups<'a>, HashMap<&'a str, &'a str>);
 
 impl<'a> SymsByTypeMethod<'a> {
-    pub(crate) fn build(syms: impl Iterator<Item = Sym<'a>>) -> Self {
-        SymsByTypeMethod(Groups::build(
+    pub(crate) fn build(syms: impl Iterator<Item = Sym<'a>>, aliases: HashMap<&'a str, &'a str>) -> Self {
+        let groups = Groups::build(
             syms.filter(|s| type_method_key(&s.qualified_name()).is_some()),
-            |s| type_method_key(&s.qualified_name()),
-        ))
+            |s| type_method_key(&s.qualified_name()).map(|key| plain_key(&aliases, key)),
+        );
+        SymsByTypeMethod(groups, aliases)
     }
     #[inline]
     pub(crate) fn get(&self, key: &(&str, &str)) -> Option<&[Sym<'a>]> {
         // Keys are hashed as `Option<(&str, &str)>` at build time.
-        self.0.find(hash_of(&Some(*key)), |s| type_method_key(&s.qualified_name()) == Some(*key))
+        let key = Some(plain_key(&self.1, *key));
+        self.0.find(hash_of(&key), |s| type_method_key(&s.qualified_name()).map(|key| plain_key(&self.1, key)) == key)
     }
     #[inline]
     pub(crate) fn contains_key(&self, key: &(&str, &str)) -> bool {

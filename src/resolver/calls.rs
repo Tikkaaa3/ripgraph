@@ -123,6 +123,7 @@ pub(super) struct Repo<'a> {
     pub(super) kotlin_lambda_recv: &'a HashMap<&'a str, Vec<&'a str>>,
     pub(super) kotlin_lambda_recv_by_file: &'a HashMap<(i64, &'a str), Vec<&'a str>>,
     pub(super) kotlin_lambda_gets: &'a HashMap<&'a str, Vec<(i64, &'a str, &'a str)>>,
+    pub(super) kotlin_aliases: &'a HashMap<&'a str, &'a str>,
     // C#, PHP
     pub(super) declared: &'a DeclaredPackages,
     pub(super) php_functions: &'a PhpFunctions,
@@ -1187,9 +1188,12 @@ impl<'c, 'a> Call<'c, 'a> {
     /// `x.foo()` resolves exactly as it did before destructured names were recorded.
     pub(super) fn lookup_recv_bind(&self, var: &str) -> Option<&'c str> {
         let ty = self.recv_bind_on(self.line, var)?;
-        let &Repo { known_class_names, swift_aliases, .. } = self.file.repo;
-        let is_swift = self.file.src_file.language == Language::Swift;
-        Some(if is_swift { swift_plain(ty, known_class_names, swift_aliases) } else { ty })
+        let &Repo { known_class_names, swift_aliases, kotlin_aliases, .. } = self.file.repo;
+        Some(match self.file.src_file.language {
+            Language::Swift => swift_plain(ty, known_class_names, swift_aliases),
+            Language::Kotlin => kotlin_aliases.get(ty).copied().unwrap_or(ty),
+            _ => ty,
+        })
     }
 
     /// `lookup_recv_bind` as if the call were on `line`.
