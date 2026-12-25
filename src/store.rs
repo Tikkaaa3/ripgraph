@@ -9484,7 +9484,9 @@ fn prepare_file_content_tokens(raw: &str) -> String {
         return String::new();
     }
     let mut out = String::with_capacity(raw.len().min(32_768));
-    let mut counts: crate::model::FastMap<String, u8> =
+    // By the hash of the word: two words with one hash would only share the limit.
+    let hasher = crate::model::FastBuildHasher::default();
+    let mut counts: crate::model::FastMap<u64, u8> =
         crate::model::FastMap::with_capacity_and_hasher(256, Default::default());
     let mut scratch = String::with_capacity(64);
     for_each_word(raw, |c| c == b'_' || c == b'-', |unit| {
@@ -9500,14 +9502,11 @@ fn prepare_file_content_tokens(raw: &str) -> String {
         } else {
             trimmed
         };
-        if let Some(entry) = counts.get_mut(key) {
-            if *entry >= 3 {
-                return;
-            }
-            *entry += 1;
-        } else {
-            counts.insert(key.to_string(), 1);
+        let count = counts.entry(std::hash::BuildHasher::hash_one(&hasher, key)).or_insert(0);
+        if *count >= 3 {
+            return;
         }
+        *count += 1;
         if trimmed.contains('-') {
             for sub in trimmed.split('-') {
                 if !sub.is_empty() {

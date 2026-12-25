@@ -191,14 +191,15 @@ impl<'a> Repo<'a> {
         fits: impl Fn(&ResolverSymbol) -> bool,
     ) -> Vec<&'a ResolverSymbol> {
         let &Repo { methods_by_class_id, resolved_bases_by_sym_id, .. } = self;
-        let mut visited: HashSet<i64> = HashSet::new();
-        let mut queue: std::collections::VecDeque<(i64, usize)> =
-            std::collections::VecDeque::new();
-        visited.insert(start_cls_id);
-        queue.push_back((start_cls_id, 0));
         let mut found: Vec<&ResolverSymbol> = Vec::new();
+        if !resolved_bases_by_sym_id.contains_key(&start_cls_id) {
+            return found;
+        }
+        let mut classes: Vec<(i64, usize)> = vec![(start_cls_id, 0)];
+        let mut at = 0;
         let mut found_depth: Option<usize> = None;
-        while let Some((cur_id, depth)) = queue.pop_front() {
+        while let Some(&(cur_id, depth)) = classes.get(at) {
+            at += 1;
             if let Some(fd) = found_depth {
                 if depth >= fd {
                     break;
@@ -209,7 +210,7 @@ impl<'a> Repo<'a> {
             }
             if let Some(bases) = resolved_bases_by_sym_id.get(&cur_id) {
                 for &base_id in bases {
-                    if !visited.insert(base_id) {
+                    if classes.iter().any(|(id, _)| *id == base_id) {
                         continue;
                     }
                     if let Some(mlist) =
@@ -222,9 +223,7 @@ impl<'a> Repo<'a> {
                             }
                         }
                     }
-                    if found_depth.is_none() {
-                        queue.push_back((base_id, depth + 1));
-                    }
+                    classes.push((base_id, depth + 1));
                 }
             }
         }
@@ -299,20 +298,25 @@ impl<'a> Repo<'a> {
     }
 
     fn finds_member(&self, class: i64, name: &str, lang: Language, or_abstract: bool) -> bool {
+        let has_it = |id: i64| {
+            let Some(sym) = self.sym_by_id.get(&id) else { return false };
+            let is_abstract = or_abstract && matches!(sym.kind, SymbolKind::Interface | SymbolKind::Trait);
+            self.methods_by_class_id.contains_key(&(id, name))
+                || (is_abstract && (lang == Language::Go || (lang == Language::Rust && id == class)))
+                || (lang != Language::Java
+                    && (self.field_type_by_owner.contains_key(&(sym.name(), name))
+                        || self.syms_by_file_name.get(&(sym.file_id, name)).into_iter().flatten().any(|member| {
+                            member.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| *owner == *sym.qualified_name())
+                        })))
+        };
+        if !self.resolved_bases_by_sym_id.contains_key(&class) {
+            return has_it(class);
+        }
         let mut seen = vec![class];
         let mut at = 0;
         while let Some(&id) = seen.get(at) {
             at += 1;
-            let Some(sym) = self.sym_by_id.get(&id) else { continue };
-            let is_abstract = or_abstract && matches!(sym.kind, SymbolKind::Interface | SymbolKind::Trait);
-            if self.methods_by_class_id.contains_key(&(id, name))
-                || (is_abstract && (lang == Language::Go || (lang == Language::Rust && id == class)))
-                || (lang != Language::Java
-                    && (self.field_type_by_owner.contains_key(&(sym.name(), name))
-                        || self.sym_by_file_qname
-                            .get(&(sym.file_id, format!("{}::{name}", sym.qualified_name()).as_str()))
-                            .is_some()))
-            {
+            if has_it(id) {
                 return true;
             }
             for &base in self.resolved_bases_by_sym_id.get(&id).into_iter().flatten() {

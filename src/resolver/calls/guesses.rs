@@ -16,7 +16,6 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     //   - target is `exported` (blocks cross-file private `Zones::when` from GPUI `.when()`)
     //   - distinctive domain name (`snake_case` >= 7 chars OR any name >= 10 chars, blocking
     //     short fluent/builder methods like `.when()`, `.child()`, `.flex()`, `.focus()`, `.clear()`)
-    let callee_lower = callee_name.to_ascii_lowercase();
     let is_dot_instance_call = receiver
         .as_deref()
         .map(|r| {
@@ -41,7 +40,7 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         && (!is_dot_instance_call || dot_name_is_distinctive)
         && callee_name.len() >= 4
         && !ignored_calls.contains(callee_name.as_str())
-        && !ignored_calls.contains(callee_lower.as_str())
+        && !ignored_calls.contains(callee_name.to_ascii_lowercase().as_str())
     {
         if let Some(all_hits) = syms_by_name.get(callee_name.as_str()) {
             let code_hits: Vec<&ResolverSymbol> = all_hits

@@ -65,12 +65,15 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             let by_owner = src_file.language.is_c() && found.dispatch_type.is_none();
             let root = found.dispatch_class_id.or_else(|| by_owner.then(owner_id).flatten());
             if let Some(root_cls_id) = root {
+                if !resolved_subs_by_sym_id.contains_key(&root_cls_id) {
+                    continue;
+                }
+                let mut classes: Vec<(i64, usize)> = vec![(root_cls_id, 0)];
                 let mut visited_ids: HashSet<i64> = HashSet::new();
-                let mut id_q: std::collections::VecDeque<(i64, usize)> =
-                    std::collections::VecDeque::new();
                 visited_ids.insert(root_cls_id);
-                id_q.push_back((root_cls_id, 0));
-                while let Some((cur_id, depth)) = id_q.pop_front() {
+                let mut at = 0;
+                while let Some(&(cur_id, depth)) = classes.get(at) {
+                    at += 1;
                     if depth >= 4 {
                         continue;
                     }
@@ -101,7 +104,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                                     found_for_base.push(*ov);
                                 }
                             }
-                            id_q.push_back((sub_id, depth + 1));
+                            classes.push((sub_id, depth + 1));
                         }
                     }
                 }

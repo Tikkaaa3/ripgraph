@@ -9,6 +9,7 @@ use crate::parser_tables::{
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -2120,10 +2121,10 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     #[inline]
     fn push_local_binding(&mut self, scope: String, var: String, ty: String) {
         let idx = self.local_bindings.len();
-        self.local_binding_index
-            .entry(scope.clone())
-            .or_default()
-            .insert(var.clone(), idx);
+        match self.local_binding_index.get_mut(&scope) {
+            Some(names) => names.insert(var.clone(), idx),
+            None => self.local_binding_index.entry(scope.clone()).or_default().insert(var.clone(), idx),
+        };
         self.local_bindings.push((scope, var, ty));
     }
 
@@ -2378,7 +2379,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 return;
             }
             self.split_binding(at);
-            self.local_bindings[at].2.push_str(&on_lines(lines, ty));
+            push_on_lines(&mut self.local_bindings[at].2, lines, ty);
         } else if !ty.is_empty() {
             let name = name_hash(var);
             let untyped = self.untyped_locals.iter().filter(|(other, of, _)| *other == name && *of == function);
@@ -2528,9 +2529,9 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             if known == ty && from <= lines.0 && lines.1 <= to {
                 return;
             }
-            *known = format!("{NEXT_BINDING}{from}-{to}:{known}");
+            *known = on_lines((from, to), known);
         }
-        known.push_str(&format!("{NEXT_BINDING}{}-{}:{ty}", lines.0, lines.1));
+        push_on_lines(known, lines, ty);
     }
 
     /// `csharp_type_name`, for the type that a `using Group = Emby.SyncPlay.Group;` of the file stands for.
@@ -5359,7 +5360,7 @@ fn extract_symbol<'a, 't>(
                         .collect();
                     sym.qualified_name = if owner_clean.is_empty() {
                         if ns_prefix.is_empty() {
-                            meth_clean
+                            meth_clean.into_owned()
                         } else {
                             format!("{}::{}", ns_prefix.join("::"), meth_clean)
                         }
@@ -8835,7 +8836,7 @@ fn csharp_value<'a, 't>(mut value: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> String
     }
     let on = |mark: &str, inner: Option<Node<'t>>| {
         let inner = inner.map_or_else(unknown, |inner| csharp_value(inner, ctx));
-        if inner == "@local" { inner } else { format!("{mark}{inner}") }
+        if inner == "@local" { inner } else { [mark, &inner].concat() }
     };
     let row = value.start_position().row + 1;
     match ctx.kind_of(value) {
@@ -9157,10 +9158,10 @@ fn is_c_primitive_type(s: &str) -> bool {
     )
 }
 
-fn strip_cpp_template_args(raw: &str) -> String {
+fn strip_cpp_template_args(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
     if trimmed.starts_with("operator") || !trimmed.contains('<') {
-        return trimmed.to_string();
+        return Cow::Borrowed(trimmed);
     }
     let mut out = String::with_capacity(trimmed.len());
     let mut depth = 0i32;
@@ -9185,7 +9186,7 @@ fn strip_cpp_template_args(raw: &str) -> String {
         }
         i += 1;
     }
-    out.trim().to_string()
+    Cow::Owned(out.trim().to_string())
 }
 
 fn clean_cpp_type_name(raw: &str) -> String {
@@ -9336,7 +9337,7 @@ fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
             let name = node
                 .child_by_field_id(ctx.ids.f_name)
                 .and_then(|n| extract_c_declarator_name(n, ctx))
-                .unwrap_or_else(|| strip_cpp_template_args(ctx.text(node)));
+                .unwrap_or_else(|| strip_cpp_template_args(ctx.text(node)).into_owned());
             if scope.is_empty() {
                 (!name.is_empty()).then_some(name)
             } else if name.is_empty() {
@@ -11949,8 +11950,17 @@ pub(crate) const JS_LIKELY: &str = "@like:";
 const WHOLE_FUNCTION: (usize, usize) = (1, u32::MAX as usize);
 
 /// One of the types that `type_on_line` picks from.
-fn on_lines((from, to): (usize, usize), ty: &str) -> String {
-    format!("{NEXT_BINDING}{from}-{to}:{ty}")
+fn on_lines(lines: (usize, usize), ty: &str) -> String {
+    let mut types = String::new();
+    push_on_lines(&mut types, lines, ty);
+    types
+}
+
+/// `on_lines` behind the other types of the name.
+fn push_on_lines(types: &mut String, (from, to): (usize, usize), ty: &str) {
+    use std::fmt::Write;
+    types.reserve(ty.len() + NEXT_BINDING.len_utf8() + 14);
+    let _ = write!(types, "{NEXT_BINDING}{from}-{to}:{ty}");
 }
 
 /// The name that `delegate?.items.first` starts with.
@@ -14468,7 +14478,7 @@ fn extract_call<'a, 't>(
                 }
                 // Moq: `mock.Setup(ds => ds.GetFilePaths(...))` calls the mocked type's member.
                 if matches!(
-                    callee.as_str(),
+                    callee.as_ref(),
                     "Setup" | "SetupGet" | "SetupSet" | "SetupSequence" | "Verify" | "VerifyGet" | "VerifySet"
                 ) {
                     if let Some(ty) = recv.as_deref().and_then(|r| ctx.cs_mock_types.get(r)).cloned() {
@@ -14493,7 +14503,7 @@ fn extract_call<'a, 't>(
                     ctx.calls.push(ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
                         receiver: recv,
-                        callee_name: callee,
+                        callee_name: callee.into_owned(),
                         line: call_line,
                         arg_count,
                         labels,
@@ -18093,6 +18103,27 @@ fn collapse_whitespace(raw: &str) -> String {
 /// Single-pass equivalent of `truncate_str(&raw.split_whitespace().take(max_words).collect::<Vec<_>>().join(" "), max_chars)`.
 fn collapse_and_truncate(raw: &str, max_words: usize, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(2).min(4096)));
+    if raw.is_ascii() {
+        let is_space = |c: u8| matches!(c, b' ' | b'\t'..=b'\r');
+        let mut rest = raw;
+        for _ in 0..max_words {
+            let Some(from) = rest.bytes().position(|c| !is_space(c)) else { break };
+            rest = &rest[from..];
+            let (word, after) = rest.split_at(rest.bytes().position(is_space).unwrap_or(rest.len()));
+            rest = after;
+            let gap = !out.is_empty() as usize;
+            if out.len() + gap + word.len() > max_chars {
+                out.push_str(&" "[..gap.min(max_chars - out.len())]);
+                out.push_str(&word[..max_chars - out.len()]);
+                out.pop();
+                out.push('…');
+                break;
+            }
+            out.push_str(&" "[..gap]);
+            out.push_str(word);
+        }
+        return out;
+    }
     let mut chars = 0usize;
     let mut truncated = false;
     for (wi, word) in raw.split_whitespace().take(max_words).enumerate() {
@@ -18121,13 +18152,11 @@ fn collapse_and_truncate(raw: &str, max_words: usize, max_chars: usize) -> Strin
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
+    if s.len() <= max_chars || s.char_indices().nth(max_chars).is_none() {
+        return s.to_string();
     }
+    let kept = s.char_indices().nth(max_chars.saturating_sub(1)).map_or(s, |(end, _)| &s[..end]);
+    [kept, "…"].concat()
 }
 
 /// Whether a Rust `match` / `if` / block value has an arm or branch whose value is the bare
@@ -18165,5 +18194,20 @@ fn rust_value_yields_var(node: Node, var: &str, ctx: &ExtractCtx, depth: usize) 
             count > 0 && node.named_child((count - 1) as u32).is_some_and(yields)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    #[test]
+    fn a_signature_is_cut_the_same_way_with_and_without_other_letters() {
+        for raw in ["", "  ", "ab  cd\n\tef", " a b c d e f", "abcdefghij", "abcde fghij", "abcd efgh ij", "ab é cd", "éàü abcdef"] {
+            for (words, chars) in [(3, 100), (100, 5), (100, 4), (2, 6), (100, 9), (0, 9)] {
+                let joined = raw.split_whitespace().take(words).collect::<Vec<_>>().join(" ");
+                assert_eq!(collapse_and_truncate(raw, words, chars), truncate_str(&joined, chars), "{raw:?} {words} {chars}");
+            }
+        }
     }
 }

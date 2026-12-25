@@ -219,9 +219,9 @@ fn receiver_type<'a>(
     let caller_owner = owner_caller
         .rsplit_once_cc()
         .or_else(|| owner_caller.rsplit_once('.'))
-        .map(|(o, _)| o.to_string());
+        .map(|(o, _)| o);
 
-    let caller_owner_ref = caller_owner.as_deref();
+    let caller_owner_ref = caller_owner;
     let resolve_fn_ret = |fname: &str| -> Option<(String, TySource)> {
         recv_types.ret(caller_owner_ref, fname).map(|(t, s)| (t.to_string(), s))
     };
@@ -810,7 +810,7 @@ fn class_of<'a>(
     let &Call { file, ref caller_qname, ref closure_ty, .. } = cx;
     let &File { repo, src_file, file_id, file_imports, file_imp_binds, .. } = file;
     let &Repo {
-        file_by_id, sym_by_id, sym_by_file_qname, syms_by_name, syms_by_file_name,
+        file_by_id, sym_by_id, syms_by_name, syms_by_file_name,
         star_imported_files, barrel_star, barrel_named,
         ..
     } = repo;
@@ -837,12 +837,10 @@ fn class_of<'a>(
         lex_cls = java_nested_class(outer, clean_type, src_file, file_imports, &syms_by_name, &file_by_id);
     }
     if lex_cls.is_none() && caller_qname != "<module>" {
-        let fn_cls_qname = format!("{}::{}", caller_qname, clean_type);
-        if let Some(c) = sym_by_file_qname.get(&(*file_id, fn_cls_qname.as_str())) {
-            if repo.is_class_like(c) {
-                lex_cls = Some(*c);
-            }
-        }
+        let in_file = syms_by_file_name.get(&(*file_id, clean_type)).into_iter().flatten().copied();
+        lex_cls = in_file.filter(|c| repo.is_class_like(c)).find(|c| {
+            c.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| *owner == **caller_qname)
+        });
     }
     if lex_cls.is_none() {
         if let Some(list) = syms_by_file_name.get(&(*file_id, clean_type)) {
@@ -1555,26 +1553,24 @@ fn csharp_extension_of<'a>(
     {
         // With how many type arguments, where that is known.
         let mut ext_targets: Vec<(&str, Option<u8>)> = vec![(clean_type, found.type_args)];
-        if let Some(cls) = lex_cls {
-            let mut seen_ids: HashSet<i64> = HashSet::new();
-            let mut q: std::collections::VecDeque<(i64, usize)> =
-                std::collections::VecDeque::new();
-            seen_ids.insert(cls.id);
-            q.push_back((cls.id, 0));
-            while let Some((cid, d)) = q.pop_front() {
+        if let Some(cls) = lex_cls.filter(|cls| resolved_bases_by_sym_id.contains_key(&cls.id)) {
+            let mut classes: Vec<(i64, usize)> = vec![(cls.id, 0)];
+            let mut at = 0;
+            while let Some(&(cid, d)) = classes.get(at) {
+                at += 1;
                 if d >= 4 {
                     continue;
                 }
                 if let Some(bases) = resolved_bases_by_sym_id.get(&cid) {
                     for &bid in bases {
-                        if seen_ids.insert(bid) {
+                        if !classes.iter().any(|(id, _)| *id == bid) {
                             if let Some(bs) = sym_by_id.get(&bid) {
                                 let base = (bs.name(), Some(bs.type_param_count()));
                                 if !ext_targets.contains(&base) {
                                     ext_targets.push(base);
                                 }
                             }
-                            q.push_back((bid, d + 1));
+                            classes.push((bid, d + 1));
                         }
                     }
                 }
