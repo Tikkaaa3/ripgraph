@@ -2768,6 +2768,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     drop(imports_work);
     drop(mod_resolve_cache);
     drop(py_sub_resolve_cache);
+    let package_ids: HashMap<Box<str>, usize> = package_ids.into_iter().map(|(name, id)| (name.into(), id)).collect();
     drop(raw_imports);
     // Module caches borrow the target import rows. Deferred rows use the same
     // uncached resolution fallback, and are evaluated at most once per file.
@@ -2814,7 +2815,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         kotlin_package: &kotlin_package,
     };
     let kotlin =
-        KotlinScope { package: &kotlin_package, star_packages: &kotlin_star_pkgs, named: &kotlin_named_imports, platforms: &kotlin_platforms_of_file };
+        KotlinScope { package: &kotlin_package, ids: &package_ids, star_packages: &kotlin_star_pkgs, named: &kotlin_named_imports, platforms: &kotlin_platforms_of_file };
     // A library's base (`java.io.Reader`) must not lead to the repo class of that name.
     let library_base = |fid: i64, base: &str| {
         file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))

@@ -25,6 +25,7 @@ pub(super) use cpp::CppNames;
 use cpp::*;
 use guesses::*;
 pub(super) use kotlin::KotlinScope;
+use kotlin::on_kotlin_package;
 use members::*;
 use operators::*;
 use overrides::*;

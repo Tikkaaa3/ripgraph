@@ -73,6 +73,9 @@ pub(super) fn on_receiver<'a>(
     if let Some(ended) = on_cpp_namespace(cx, receiver, found) {
         return ended;
     }
+    if let Some(ended) = on_kotlin_package(cx, receiver.recv_raw.0, found) {
+        return ended;
+    }
     on_own_class(cx, receiver, found);
     if let Some(result) = outside_import(cx, receiver, found) {
         return Some(result);

@@ -2181,3 +2181,18 @@ fn a_kotlin_call_of_a_name_in_backticks_is_a_call() {
     assert_eq!(runs.len(), 2);
     assert!(runs.iter().all(|(to, _)| *to == ["Suite.kt:Suite::it runs"]));
 }
+
+/// Kotlin: a name with its whole package is that one, whatever is nearer.
+#[test]
+fn a_kotlin_name_with_its_package_is_the_one_of_that_package() {
+    let util = "package io.app.util\ninternal fun start() {}\nclass Buffer(val size: Int)\n";
+    let tests = "package io.app.tests\nfun start() = io.app.util.start()\nclass Timer {\n    fun cancel() {}\n}\nfun use() {\n    io.app.util.Buffer(1)\n    java.util.Timer()\n    kotlinx.io.Buffer()\n    java.util.Timer.cancel()\n}\n";
+    let chain = "package io.app.tests\nclass Holder(val io: Io)\nclass Io(val app: App)\nclass App {\n    fun start() {}\n}\nfun run(io: Io) {\n    io.app.start()\n}\n";
+    let files = [("src/Util.kt", util), ("src/Tests.kt", tests), ("src/Chain.kt", chain)];
+    let to = |name: &str| vec![name.to_string()];
+    assert_eq!(links(&files, "src/Tests.kt", "start"), [(to("src/Util.kt:start"), CallResult::Linked)]);
+    assert_eq!(links(&files, "src/Tests.kt", "Buffer"), [(to("src/Util.kt:Buffer"), CallResult::Linked), (vec![], CallResult::Outside)]);
+    assert_eq!(links(&files, "src/Tests.kt", "Timer"), [(vec![], CallResult::Outside)]);
+    assert_eq!(links(&files, "src/Tests.kt", "cancel"), [(vec![], CallResult::Outside)]);
+    assert_eq!(links(&files, "src/Chain.kt", "start"), [(to("src/Chain.kt:App::start"), CallResult::Linked)]);
+}

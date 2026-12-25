@@ -193,10 +193,61 @@ impl<'a> Call<'_, 'a> {
     }
 }
 
+/// Kotlin: `io.ktor.util.start()`, where the receiver is a package, or a type with its package. `None` when
+/// it is none of these, or a type of the repo, else what ends the search, if it found no link.
+pub(super) fn on_kotlin_package<'a>(cx: &Call<'_, 'a>, written: &str, found: &mut Found<'a>) -> Option<Option<CallResult>> {
+    let &File { repo, src_file, file_id, .. } = cx.file;
+    if src_file.language != Language::Kotlin || !written.starts_with(|c: char| c.is_ascii_lowercase()) || written.contains(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_'))) {
+        return None;
+    }
+    let mut parts = written.split('.');
+    let root = parts.next()?;
+    let is_field = repo.field_types_by_name.get(root).is_some_and(|all| all.iter().any(|(id, _)| id == file_id));
+    if is_field || cx.nearest_recv_local(cx.line, root).is_some() {
+        return None;
+    }
+    let is_type = |part: &str| part.starts_with(|c: char| c.is_ascii_uppercase());
+    let callee = cx.callee_name.as_str();
+    let ty = written.split('.').find(|part| is_type(part));
+    if ty.is_none() {
+        if let Some(package) = repo.kotlin.ids.get(written) {
+            let is_in = |s: &ResolverSymbol| repo.kotlin.package.get(&s.file_id) == Some(package) && s.qualified_name() == callee;
+            let is_seen = |s: &ResolverSymbol| !cx.closed_here(s) && Some(s.id) != cx.src_sym_id && repo.kotlin.reaches(*file_id, s);
+            let mut hits: Vec<&ResolverSymbol> = repo.syms_by_name.get(callee).into_iter().flatten().copied().filter(|s| is_in(s) && is_seen(s)).collect();
+            hits.retain(|s| match s.kind {
+                SymbolKind::Function => !s.is_kt_ext() && cx.arg_count.is_none_or(|k| s.matches_arity(k)),
+                _ => repo.is_class_like(s),
+            });
+            cx.kotlin_own_module(&mut hits);
+            if hits.is_empty() || !few(&hits) {
+                return None;
+            }
+            let (weight, rule) = if at_most(1, &hits) { (0.9, "kotlin_visible_fn") } else { (0.6, "overload_ambiguous") };
+            found.resolved.extend(hits.into_iter().map(|s| (s, weight, rule)));
+            return Some(None);
+        }
+    }
+    // `X::class.java.name` ends in names that look like a package: `java.util.Timer()` has a type too.
+    let ty = ty.or(Some(callee).filter(|name| is_type(name)));
+    let is_library = match ty {
+        Some(_) => matches!(root, "java" | "javax" | "kotlin" | "kotlinx" | "android" | "androidx" | "org" | "com" | "io" | "net") && parts.next().is_some_and(|part| !is_type(part)),
+        None => matches!(root, "kotlin" | "kotlinx"),
+    };
+    let package = written.split('.').take_while(|part| !is_type(part)).collect::<Vec<_>>().join(".");
+    let has_package = |s: &ResolverSymbol| {
+        repo.kotlin.ids.get(package.as_str()).is_some_and(|id| repo.kotlin.package.get(&s.file_id) == Some(id))
+            || repo.path_of(s).replace('/', ".").contains(&format!("{package}."))
+    };
+    let is_here = |name: &str| repo.syms_by_name.get(name).into_iter().flatten().any(|s| has_package(s));
+    (is_library && !is_here(ty.unwrap_or(callee))).then_some(Some(CallResult::Outside))
+}
+
 /// Kotlin: the package of each file, and what the files import from the packages of the repo.
 #[derive(Clone, Copy)]
 pub(in crate::resolver) struct KotlinScope<'a> {
     pub(in crate::resolver) package: &'a HashMap<i64, usize>,
+    /// The number of each package.
+    pub(in crate::resolver) ids: &'a HashMap<Box<str>, usize>,
     /// The packages imported with `.*`.
     pub(in crate::resolver) star_packages: &'a HashMap<i64, Vec<usize>>,
     /// The names imported one by one, by file and package.
