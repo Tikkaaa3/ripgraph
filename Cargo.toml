@@ -22,6 +22,7 @@ clap = { version = "4", features = ["derive"] }
 foldhash = "0.2"
 hashbrown = { version = "0.17", default-features = false }
 ignore = "0.4"
+memchr = "2"
 rayon = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

@@ -114,7 +114,7 @@ pub(crate) fn read_without(text: &str, tree: Tree, annotations: Vec<Range<usize>
 pub(crate) fn misread_annotations(text: &str, tree: &Tree) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     for keyword in ["class ", "interface ", "object ", "fun "] {
-        for (at, _) in text.match_indices(keyword) {
+        for at in memchr::memmem::find_iter(text.as_bytes(), keyword) {
             let line = text[..at].rfind('\n').map_or(0, |n| n + 1);
             let above = text[..line].trim_end().lines().next_back().unwrap_or("").trim_start();
             if !text[line..at].contains('@') && !above.starts_with(['@', ')']) {

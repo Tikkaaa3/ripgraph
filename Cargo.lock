@@ -793,6 +793,7 @@ dependencies = [
  "hashbrown",
  "ignore",
  "lz4_flex",
+ "memchr",
  "rayon",
  "rusqlite",
  "serde",

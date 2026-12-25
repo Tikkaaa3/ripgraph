@@ -389,24 +389,26 @@ pub fn parse_file_with_bytes_detailed_with_cpp(
 /// Syntax that the Swift and Kotlin grammars cannot read, after which they lose the types around it.
 /// Blanked like [`ts_blank_typeof_import_type_args`]: every byte stays where it was.
 fn blank_unread_syntax(language: Language, src: &str) -> Option<String> {
+    use memchr::memmem::find_iter;
     let b = src.as_bytes();
     let mut out: Option<Vec<u8>> = None;
     if language == Language::Swift {
         // A line of a `"""` text that goes on (`\\` at its end), in a file with Windows line ends.
-        for (at, _) in src.match_indices("\\\r\n") {
+        for at in find_iter(b, "\\\r\n") {
             out.get_or_insert_with(|| b.to_vec())[at..at + 2].copy_from_slice(b" \\");
         }
         // `done(.success(()))`
-        for (at, _) in src.match_indices("(())") {
+        for at in find_iter(b, "(())") {
             if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
                 out.get_or_insert_with(|| b.to_vec())[at + 1..at + 3].fill(b' ');
             }
         }
-        for (at, word) in src.match_indices("nonisolated(unsafe)") {
+        let word = "nonisolated(unsafe)";
+        for at in find_iter(b, word) {
             out.get_or_insert_with(|| b.to_vec())[at..at + word.len()].fill(b' ');
         }
         // `for module in try plan.modules {`
-        for (at, _) in src.match_indices(" in try ") {
+        for at in find_iter(b, " in try ") {
             let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
             if src[line..at].trim_start().starts_with("for ") {
                 out.get_or_insert_with(|| b.to_vec())[at + 4..at + 7].fill(b' ');
@@ -414,11 +416,12 @@ fn blank_unread_syntax(language: Language, src: &str) -> Option<String> {
         }
     } else {
         // `class Text` / `internal actual constructor(..) : Base() {`, on a line of its own.
-        for (at, _) in src.match_indices("actual constructor(") {
+        for at in find_iter(b, "actual constructor(") {
             out.get_or_insert_with(|| b.to_vec())[at..at + "actual".len()].fill(b' ');
         }
         // `val load = suspend { .. }`
-        for (at, word) in src.match_indices("suspend") {
+        let word = "suspend";
+        for at in find_iter(b, word) {
             let before = src[..at].trim_end();
             if src[at + word.len()..].trim_start_matches([' ', '\t']).starts_with('{')
                 && (before.ends_with(['=', '(', ',', '{', '>', ':']) || before.ends_with("return"))
@@ -428,7 +431,8 @@ fn blank_unread_syntax(language: Language, src: &str) -> Option<String> {
         }
         // A condition in a `when`: `is Text if ok(it) -> ..`, `else if ok(it) -> ..`. The condition
         // stays, as if the line were `ok(it) -> ..`.
-        for (at, word) in src.match_indices(" if ") {
+        let word = " if ";
+        for at in find_iter(b, word) {
             let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
             let rest = src[at + word.len()..].lines().next().unwrap_or("");
             let start = line + src[line..].len() - src[line..].trim_start().len();
@@ -442,7 +446,8 @@ fn blank_unread_syntax(language: Language, src: &str) -> Option<String> {
         }
         // `context(scope: Scope)` in front of a declaration or a function type (`f: context(Scope)
         // () -> Unit`), not a call `context(scope)`.
-        for (at, word) in src.match_indices("context(") {
+        let word = "context(";
+        for at in find_iter(b, word) {
             let from = at + word.len();
             let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
             let before = src[line..at].trim_end();
