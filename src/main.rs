@@ -355,7 +355,7 @@ enum Commands {
         /// Only show symbols with 0 production callers
         #[arg(long)]
         unused: bool,
-        /// Include test symbols in results
+        /// Include test symbols in results, and order by the callers in tests as well
         #[arg(long)]
         include_tests: bool,
         /// Maximum results to return (default 50; 0 = unlimited)

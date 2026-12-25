@@ -8311,9 +8311,8 @@ impl GraphStore {
             sql.push_str(&format!(" AND {prod_expr} <= ?"));
             bind_vals.push(rusqlite::types::Value::Integer(max_c as i64));
         }
-        sql.push_str(
-            " ORDER BY prod_callers DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC",
-        );
+        sql.push_str(if filter.include_tests { " ORDER BY prod_callers + test_callers" } else { " ORDER BY prod_callers" });
+        sql.push_str(" DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC");
         if filter.limit > 0 && name_l.is_none() {
             sql.push_str(" LIMIT ?");
             bind_vals.push(rusqlite::types::Value::Integer(filter.limit as i64));
@@ -8349,7 +8348,7 @@ impl GraphStore {
             items.sort_by(|a, b| {
                 crate::graph::find_name_sort_key(&a.symbol, nl, name_orig)
                     .cmp(&crate::graph::find_name_sort_key(&b.symbol, nl, name_orig))
-                    .then_with(|| b.prod_callers.cmp(&a.prod_callers))
+                    .then_with(|| b.callers(filter.include_tests).cmp(&a.callers(filter.include_tests)))
                     .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
                     .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
                     .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))

@@ -318,6 +318,13 @@ pub struct FindResultItem {
     pub test_callers: usize,
 }
 
+impl FindResultItem {
+    /// What the answers are ordered by: with the tests, their calls count as well.
+    pub(crate) fn callers(&self, include_tests: bool) -> usize {
+        self.prod_callers + if include_tests { self.test_callers } else { 0 }
+    }
+}
+
 /// Names a Louvain cluster lists as `top_symbols`.
 pub(crate) const CLUSTER_TOP_SYMBOLS: usize = 6;
 
@@ -6325,7 +6332,7 @@ impl CodeGraph {
                 _ => std::cmp::Ordering::Equal,
             };
             name_ord
-                .then_with(|| b.prod_callers.cmp(&a.prod_callers))
+                .then_with(|| b.callers(filter.include_tests).cmp(&a.callers(filter.include_tests)))
                 .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
                 .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
                 .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))

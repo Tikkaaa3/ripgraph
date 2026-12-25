@@ -219,3 +219,23 @@ fn callees_list_every_line_that_calls_one() {
     let text=pack_impact_result(dir.path(),&report,"none",4000,OutputFormat::Markdown,true,ripgraph::model::ImpactDirection::Callees);
     assert!(text.contains("(2, 2 direct)") && text.contains("a.go:run:L6,8 -> a.go:size"),"{text}");
 }
+
+/// `find --include-tests` orders by the callers in tests as well, and without them by the others alone.
+#[test]
+fn find_orders_by_the_callers_that_it_was_asked_for() {
+    let dir=fixture(&[
+        ("core.ts","export function core_a() {}\nexport function core_b() {}\n"),
+        ("use.ts","import { core_a } from './core';\nexport function one() { core_a(); }\nexport function two() { core_a(); }\n"),
+        ("core.test.ts","import { core_b } from './core';\nfunction t1() { core_b(); }\nfunction t2() { core_b(); }\nfunction t3() { core_b(); }\n"),
+    ]);
+    index_repo(dir.path(),0,true).unwrap();
+    for name in [None,Some("core_")] {
+        let first=|include_tests| {
+            let f=ripgraph::graph::FindFilter{kind:None,path_prefix:None,name_contains:name,exported_only:false,unused_only:false,min_callers:None,max_callers:None,include_tests,limit:1};
+            let answer=ripgraph::run_find(dir.path(),&f,ripgraph::packer::OutputFormat::Json,false).unwrap();
+            let value:serde_json::Value=serde_json::from_str(&answer).unwrap();
+            value["items"][0]["symbol"]["name"].as_str().unwrap().to_string()
+        };
+        assert_eq!((first(false),first(true)),("core_a".to_string(),"core_b".to_string()));
+    }
+}
