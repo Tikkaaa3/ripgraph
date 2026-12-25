@@ -37,6 +37,7 @@ irm https://raw.githubusercontent.com/Tikkaaa3/ripgraph/main/install.ps1 | iex
 ```bash
 cargo install --locked ripgraph
 ```
+On Linux with GCC 15 or newer, run it as `CFLAGS=-fjump-tables cargo install --locked ripgraph`: without the flag, GCC makes C, C++, Kotlin, Ruby and Swift files up to three times slower to parse.
 
 ### 2. Wire up your repo & AI coding agents in one command
 

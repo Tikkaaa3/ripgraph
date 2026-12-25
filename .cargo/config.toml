@@ -6,3 +6,12 @@
 [env]
 CC_SHELL_ESCAPED_FLAGS = "1"
 CFLAGS = "\"-DTSCharacterRange=const TSCharacterRange\""
+# The large generated parsers (C, C++, Kotlin, Ruby, Swift) switch the optimizer off for GCC with
+# a pragma. From GCC 15 on that also switches off jump tables, so the lexer compares its state
+# with hundreds of others for each character: a full index takes up to twice the instructions.
+# The flag on the command line holds under the pragma. Older GCC and Clang do the same without it.
+CFLAGS_x86_64_unknown_linux_gnu = "-fjump-tables"
+CFLAGS_aarch64_unknown_linux_gnu = "-fjump-tables"
+CFLAGS_x86_64_unknown_linux_musl = "-fjump-tables"
+CFLAGS_aarch64_unknown_linux_musl = "-fjump-tables"
+CFLAGS_x86_64_pc_windows_gnu = "-fjump-tables"
