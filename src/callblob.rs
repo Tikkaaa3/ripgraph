@@ -139,6 +139,14 @@ fn read_line_and_arity(
     Ok((line, arg_count, labels))
 }
 
+/// The receiver without the path to its value, and the path (`RECEIVER_PATH`).
+pub(crate) fn split_receiver(receiver: &str) -> (&str, Option<&str>) {
+    match receiver.split_once(crate::parser::RECEIVER_PATH) {
+        Some((name, path)) => (name, Some(path)),
+        None => (receiver, None),
+    }
+}
+
 fn parse_string_table<'a>(blob: &'a [u8], pos: &mut usize) -> Result<(u8, Vec<&'a str>)> {
     if blob.is_empty() {
         return Ok((FORMAT_VERSION, Vec::new()));
@@ -178,7 +186,9 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
         if recv != 0 {
             let value = strings.get(recv - 1).ok_or_else(|| anyhow::anyhow!("invalid receiver id"))?;
             // Swift `self.provider.container()`, Go `tt.policy`: the type depends on each name.
-            if value.contains('.') && value.split(['.', '(']).any(|name| names.contains(name)) {
+            // So does that of `store\u{1f}self.app.store`.
+            let steps = ['.', '(', ':', '?', crate::parser::RECEIVER_PATH];
+            if value.contains(['.', crate::parser::RECEIVER_PATH]) && value.split(steps).any(|name| names.contains(name)) {
                 return Ok(true);
             }
             // C# `@value:@each:@of:12:options.Retry`
@@ -368,7 +378,7 @@ pub fn decode(
             let r = *strings.get(recv_plus1 - 1).ok_or_else(|| {
                 anyhow::anyhow!("invalid receiver_sid {} in call blob", recv_plus1 - 1)
             })?;
-            Some(r.to_string())
+            Some(split_receiver(r).0.to_string())
         };
         let callee = *strings
             .get(callee_sid)
@@ -429,7 +439,7 @@ pub fn visit_matching_callees(
             let r = *strings.get(recv_plus1 - 1).ok_or_else(|| {
                 anyhow::anyhow!("invalid receiver_sid {} in call blob", recv_plus1 - 1)
             })?;
-            Some(r)
+            Some(split_receiver(r).0)
         };
         visit(index, (caller, recv, callee, line, args, labels.and_then(|l| strings.get(l).copied())));
     }

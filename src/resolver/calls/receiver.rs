@@ -344,7 +344,9 @@ fn outside_import<'a>(
         && !found.is_self_recv_call
         && src_file.language == Language::Python
     {
-        let first_seg = recv_raw.trim().split('.').next().unwrap_or("");
+        // `unittest.TextTestRunner().run()`
+        let made = cx.path.and_then(|path| path.strip_suffix("()")).filter(|path| !path.contains('(') && recv_tail.starts_with(|c: char| c.is_ascii_uppercase()));
+        let first_seg = made.unwrap_or(recv_raw.trim()).split('.').next().unwrap_or("");
         let is_py_ext = py_external_bindings
             .get(file_id)
             .map(|s| s.contains(first_seg) || s.contains(recv_tail))

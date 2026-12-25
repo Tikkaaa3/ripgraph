@@ -24,8 +24,10 @@ fn coverage(files: &[(&str, &str)], spec: &str) -> String {
 #[test]
 fn a_receiver_without_a_type_leaves_the_answer_open() {
     let lib = "pub struct Color;\nimpl Color {\n    pub fn describe_flag(&self) {}\n}\npub struct Size;\nimpl Size {\n    pub fn describe_flag(&self) {}\n}\n";
-    let untyped = ("src/lib.rs", "mod flags;\npub fn show(all: Vec<flags::Size>) {\n    for f in all.iter() { f.describe_flag(); }\n}\n");
+    let untyped = ("src/lib.rs", "mod flags;\npub fn show() {\n    for f in other::all() { f.describe_flag(); }\n}\n");
     assert_eq!(coverage(&[("src/flags.rs", lib), untyped], "src/flags.rs:3"), "partial");
+    let listed = ("src/lib.rs", "mod flags;\npub fn show(all: Vec<flags::Size>) {\n    for f in all.iter() { f.describe_flag(); }\n}\n");
+    assert_eq!(coverage(&[("src/flags.rs", lib), listed], "src/flags.rs:3"), "exact");
     let typed = ("src/lib.rs", "mod flags;\npub fn show(f: &flags::Size) {\n    f.describe_flag();\n}\n");
     assert_eq!(coverage(&[("src/flags.rs", lib), typed], "src/flags.rs:3"), "exact");
 }

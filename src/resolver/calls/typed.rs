@@ -48,7 +48,12 @@ pub(super) fn on_type<'a>(
     let java_outer =
         type_name.rsplit_once_cc().map(|(o, _)| o).filter(|_| src_file.language == Language::Java);
     found.type_is_declared = ty_src == TySource::Hierarchy;
-    found.type_by_name = ty_src == TySource::Guess || cx.recv_of_another && !found.type_from_receiver.get();
+    let by_member_name = src_file.language.is_js()
+        && cx.is_on_other_object()
+        && !cx.path.is_some_and(|path| path.ends_with("()"))
+        && !found.type_by_path.get()
+        && !found.type_from_receiver.get();
+    found.type_by_name = ty_src == TySource::Guess || by_member_name;
     let php_qualified = src_file.language == Language::Php && type_name.contains('\\');
     let ty = if php_qualified {
         type_name.rsplit('\\').next().unwrap_or(&type_name)
@@ -228,14 +233,17 @@ fn receiver_type<'a>(
     // Nor is the field of a Go value (`tt.policy.M()`).
     let is_go_field = src_file.language == Language::Go && recv_raw.contains('.');
     let is_swift_path = src_file.language == Language::Swift && (cx.swift_value.is_some() || recv_raw.contains('.'));
-    let raw_local_bind = if recv_is_call || cx.recv_is_scope || is_go_field || is_swift_path { None } else { cx.lookup_recv_bind(recv_tail) };
-    let untyped_local = !recv_raw.contains('.')
+    // Nor is the member of a value: `self.store.load()` with a local `store`.
+    let is_member = cx.path.is_some();
+    let raw_local_bind = if recv_is_call || is_member || cx.recv_is_scope || is_go_field || is_swift_path { None } else { cx.lookup_recv_bind(recv_tail) };
+    let is_untyped_rust = src_file.language == Language::Rust && !is_member && !recv_is_call && cx.is_untyped_local(recv_tail);
+    let untyped_local = is_untyped_rust || !recv_raw.contains('.')
         && raw_local_bind.as_deref().is_some_and(|b| match src_file.language {
-            Language::Rust => b == "@local" || b.starts_with("@chain:"),
+            Language::Rust => b == "@local" || b.starts_with(crate::parser::VALUE_PATH),
             Language::Cpp | Language::Swift | Language::CSharp => b.starts_with('@'),
             _ => false,
         });
-    let is_unknown = !recv_raw.contains('.') && !recv_is_call && raw_local_bind.is_none_or(|b| b == "@local");
+    let is_unknown = !recv_raw.contains('.') && !recv_is_call && !is_member && raw_local_bind.is_none_or(|b| b == "@local");
     let type_elsewhere = || cx.type_elsewhere(recv_tail).filter(|_| is_unknown).map(|ty| (ty.to_string(), TySource::Guess));
     found.recv_member_root = raw_local_bind
         .as_deref()
@@ -273,18 +281,19 @@ fn receiver_type<'a>(
         {
             None
         }
-        Some(s) if s.starts_with(crate::parser::SWIFT_PATH) => {
-            let path = &s[crate::parser::SWIFT_PATH.len()..];
-            cx.swift_path_type(path, caller_owner_ref, 0).map(|ty| (ty, TySource::Hierarchy))
+        Some(s) if s.starts_with(crate::parser::VALUE_PATH) => {
+            let path = &s[crate::parser::VALUE_PATH.len()..];
+            if src_file.language == Language::Swift {
+                cx.swift_path_type(path, caller_owner_ref, 0).map(|ty| (ty, TySource::Hierarchy))
+            } else {
+                cx.value_type(path, caller_owner_ref)
+            }
         }
         Some(s) if s.starts_with(crate::parser::JS_LIKELY) => {
             Some((s[crate::parser::JS_LIKELY.len()..].to_string(), TySource::Guess))
         }
         Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
         Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
-        Some(s) if s.starts_with("@chain:") => {
-            recv_types.chain(&s["@chain:".len()..]).map(|t| (t.to_string(), TySource::Hierarchy))
-        }
         Some(s) if s.starts_with(crate::parser::GO_VALUE) => cx.go_bound_type(s, caller_owner_ref, callee_name.as_str()),
         Some(s) if src_file.language == Language::Cpp => {
             cx.cpp_bound_type(s, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
@@ -309,9 +318,9 @@ fn receiver_type<'a>(
     {
         let mut segs = recv_raw.split('.');
         let first = segs.next().unwrap_or("");
-        let first_bind = cx.lookup_recv_bind(first);
+        let first_bind = if is_member { None } else { cx.lookup_recv_bind(first) };
         let swift_path = first_bind.filter(|_| src_file.language == Language::Swift);
-        let swift_path = swift_path.and_then(|b| b.strip_prefix(crate::parser::SWIFT_PATH));
+        let swift_path = swift_path.and_then(|b| b.strip_prefix(crate::parser::VALUE_PATH));
         let swift_type = swift_path.and_then(|path| cx.swift_path_type(path, caller_owner_ref, 0));
         let mut cur_ty: Option<(String, TySource)> = first_bind
             .and_then(|b| {
@@ -427,6 +436,18 @@ fn receiver_type<'a>(
         None
     };
 
+    // `self.app.store.load()`
+    let member_type = || {
+        let path = cx.path?;
+        let ty = match src_file.language {
+            Language::Go => return cx.go_bound_type(path, caller_owner_ref, callee_name.as_str()),
+            Language::Rust | Language::Python => cx.path_type(path, caller_owner_ref, 0)?,
+            language if language.is_js() => cx.path_type(path, caller_owner_ref, 0)?,
+            _ => return None,
+        };
+        found.type_by_path.set(true);
+        Some((ty, TySource::Hierarchy))
+    };
     let swift_type = || {
         let is_value = is_swift_path || !recv_raw.starts_with(|c: char| c.is_ascii_uppercase());
         if src_file.language != Language::Swift || !is_value || raw_local_bind.is_some() {
@@ -446,6 +467,7 @@ fn receiver_type<'a>(
         closure_ty
             .clone()
             .or_else(swift_type)
+            .or_else(member_type)
             .or_else(|| cx.csharp_receiver_type(&recv_raw, barrel_cache))
             .or(java_csharp_chain_type)
             // Go `tt.policy.M()`
@@ -492,7 +514,7 @@ fn receiver_type<'a>(
                 // type; a same-named field (`self.ignore` for `let ignore = match
                 // self.ignore {..}`) is no evidence of it. A C++ `auto` local often has the name of
                 // a field of its type (`auto& chainman = node.chainman`).
-                if untyped_local && !matches!(src_file.language, Language::Cpp | Language::Swift) {
+                if untyped_local && !matches!(src_file.language, Language::Cpp | Language::Swift | Language::Rust) {
                     return None;
                 }
                 if untyped_local || src_file.language == Language::Cpp && cx.made_receiver.is_some() {
@@ -511,19 +533,33 @@ fn receiver_type<'a>(
                     && recv_is_call
                     && recv_raw.contains('.')
                     && recv_raw.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
-                let tail_owner = if java_instance_chain { None } else { caller_owner_ref };
+                let is_other = java_instance_chain || cx.is_on_other_object();
+                let tail_owner = if is_other { None } else { caller_owner_ref };
                 let made = cx.made_receiver.filter(|_| src_file.language != Language::CSharp);
                 if let Some(ty) = made.and_then(|made| cx.type_of_call(made, barrel_cache)) {
                     return Some((ty, TySource::Hierarchy));
                 }
-                recv_types
-                    .receiver(
-                        tail_owner,
-                        recv_tail,
-                        recv_is_call
-                            && (src_file.language == Language::Php || src_file.language == Language::Rust)
-                            && recv_fn_call.is_none(),
-                    )
+                let is_result = recv_is_call
+                    && (src_file.language == Language::Php || src_file.language == Language::Rust)
+                    && recv_fn_call.is_none()
+                    || cx.path.is_some_and(|path| path.ends_with("()"));
+                // A member of the caller's class or a local with the name of this member.
+                let of_other_owner = || {
+                    let own = recv_types.receiver(caller_owner_ref, recv_tail, is_result).map(|(ty, _)| ty);
+                    let local = || cx.lookup_recv_bind(recv_tail).filter(|ty| !ty.starts_with('@') && !is_result);
+                    own.filter(|_| is_member && is_other).or_else(|| local().filter(|_| is_member)).map(|ty| (ty, TySource::Guess))
+                };
+                // `parent.id.child()`: the only `id` elsewhere is a `str`, and the one of this class has a `child()`.
+                let has_it = |ty: &str| {
+                    let class = ty.split('<').next().unwrap_or(ty).rsplit_cc().next().unwrap_or(ty);
+                    let above = supertypes_by_class.get(class).into_iter().flatten().copied();
+                    above.chain([class]).any(|class| syms_by_type_method.contains_key(&(class, callee_name.as_str())))
+                };
+                let by_name = recv_types.receiver(tail_owner, recv_tail, is_result);
+                by_name
+                    .filter(|(ty, src)| !is_member || *src != TySource::Guess || has_it(ty))
+                    .or_else(of_other_owner)
+                    .or(by_name)
                     // A Java call result (`BoundedInputStream.builder().m()`) typed as a
                     // library type by a same-named field of another class
                     // (`StringBuilderWriter.builder`) when repo methods carry the name.
@@ -565,7 +601,7 @@ fn receiver_type<'a>(
                     && !supertypes_by_class.contains_key(short))
             })
             .or_else(|| {
-                let named: Option<String> = if recv_is_call {
+                let named: Option<String> = if recv_is_call || cx.path.is_some_and(|path| path.ends_with("()")) {
                     None
                 } else if recv_tail
                     .chars()
@@ -674,7 +710,7 @@ impl<'c, 'a> Call<'c, 'a> {
             Some(name) => self.swift_result(name, owner, true)?,
             None if is_type(first) => first.to_string(),
             None => match self.lookup_recv_bind(first) {
-                Some(ty) => match ty.strip_prefix(crate::parser::SWIFT_PATH) {
+                Some(ty) => match ty.strip_prefix(crate::parser::VALUE_PATH) {
                     Some(path) if depth < 4 => self.swift_path_type(path, owner, depth + 1)?,
                     _ if ty.starts_with('@') => return None,
                     _ => ty.to_string(),

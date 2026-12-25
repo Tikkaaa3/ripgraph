@@ -2318,7 +2318,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
 
     /// `let path = path ?? home` keeps the type.
     fn bind_swift_local(&mut self, name: &str, ty: String, value: Option<Node<'t>>) {
-        let keeps_type = ty.strip_prefix(SWIFT_PATH) == Some(name) || ty.is_empty() && value.is_some_and(|value| is_value_of(self.text(value), name));
+        let keeps_type = ty.strip_prefix(VALUE_PATH) == Some(name) || ty.is_empty() && value.is_some_and(|value| is_value_of(self.text(value), name));
         if !keeps_type {
             self.bind_local(name, ty);
         }
@@ -5570,12 +5570,12 @@ fn swift_value_type(value: Node, ctx: &ExtractCtx) -> Option<String> {
     let path = swift_path(value, ctx)?;
     match swift_made_type(&path) {
         Some(ty) => Some(swift_type_name(ty)).filter(|ty| !ty.is_empty()),
-        None => Some(format!("{SWIFT_PATH}{path}")),
+        None => Some(format!("{VALUE_PATH}{path}")),
     }
 }
 
-/// A Swift local with the path to its value (`self.provider.container()`) as its type.
-pub(crate) const SWIFT_PATH: &str = "@path:";
+/// A local with the path to its value (`self.provider.container()`) as its type.
+pub(crate) const VALUE_PATH: &str = "@path:";
 
 /// Swift: a value of the type `Foo.Type` is the type `Foo` itself.
 fn without_metatype(raw: &str) -> &str {
@@ -5933,7 +5933,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
                     None => format!("{recv}()"),
                 }
             } else {
-                recv
+                with_own_path(recv, recv_raw)
             };
             if is_ident(callee) {
                 ctx.calls.push(ParsedCall {
@@ -10621,6 +10621,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
     let relevant = matches!(
         (ctx.language, kind),
         (Language::Rust | Language::Go | Language::C | Language::Cpp, "field_declaration")
+            | (Language::Rust, "type_item")
             | (
                 Language::TypeScript | Language::Tsx | Language::JavaScript,
                 "public_field_definition"
@@ -10669,14 +10670,18 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 node.child_by_field_id(ctx.ids.f_type),
             ) {
                 let fname = ctx.text(n).trim();
-                let raw = ctx.text(t);
-                let fty = match without_ref_lifetimes(raw) {
-                    Some(plain) => clean_type_name(&plain),
-                    None => clean_type_name(raw),
-                };
+                let fty = rust_local_type(ctx.text(t), ctx);
                 if is_ident(fname) && !fty.is_empty() {
                     ctx.field_types.push((owner, fname.to_string(), fty));
                 }
+            }
+        }
+        // `impl Iterator for Parents { type Item = Ignore; }`
+        (Language::Rust, "type_item") => {
+            let is_item = node.child_by_field_id(ctx.ids.f_name).is_some_and(|name| ctx.text(name) == "Item");
+            let ty = node.child_by_field_id(ctx.ids.f_type).filter(|_| is_item).map(|ty| rust_local_type(ctx.text(ty), ctx));
+            if let Some(ty) = ty.filter(|ty| !ty.is_empty()) {
+                ctx.field_types.push((owner, RUST_ITEM.to_string(), ty));
             }
         }
         // Go struct field: `store *Store` or `a, b *Handler`
@@ -10776,10 +10781,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) else {
                 return;
             };
-            let ann_ty = node
-                .child_by_field_id(ctx.ids.f_type)
-                .map(|t| clean_type_name(ctx.text(t)))
-                .filter(|t| !t.is_empty());
+            let ann_ty = node.child_by_field_id(ctx.ids.f_type).and_then(|ty| python_type(ty, ctx));
             let rhs_node = node.child_by_field_id(ctx.ids.f_right);
             let rhs_ctor = rhs_node.and_then(|rhs| extract_py_ctor_type(rhs, ctx));
             let is_alias_ann = |t: &str| {
@@ -11144,6 +11146,15 @@ fn extract_js_rhs_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
         }
     }
     None
+}
+
+/// The type in an annotation. `x: Final = Store()` and `x: Any` say nothing of it.
+fn python_type(annotation: Node, ctx: &ExtractCtx) -> Option<String> {
+    Some(clean_type_name(ctx.text(annotation))).filter(|ty| !ty.is_empty() && !is_no_python_type(ty))
+}
+
+fn is_no_python_type(name: &str) -> bool {
+    matches!(name, "Any" | "Final" | "ClassVar")
 }
 
 fn extract_py_ctor_type(val: Node, ctx: &ExtractCtx) -> Option<String> {
@@ -12429,6 +12440,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         }
                     }
                 }
+                if ctx.language == Language::Python && is_no_python_type(&ty) {
+                    return;
+                }
                 ctx.bind_local(var, ty);
             }
         }
@@ -12459,10 +12473,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             if !is_ident(var) {
                 return;
             }
-            let ann_ty = node
-                .child_by_field_id(ctx.ids.f_type)
-                .map(|ty| clean_type_name(ctx.text(ty)))
-                .filter(|t| !t.is_empty());
+            let ann_ty = node.child_by_field_id(ctx.ids.f_type).and_then(|ty| python_type(ty, ctx));
             let rhs_ty = node
                 .child_by_field_id(ctx.ids.f_right)
                 .and_then(|rhs| extract_py_rhs_binding(rhs, ctx));
@@ -12481,27 +12492,40 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // Rust `let svc: AuthService = ...`, `let svc = crate::AuthService::new()`,
         // `let Ok(svc) = Arc::new(AuthService::open(&p))`, `let svc = AuthService { ... }`
-        (Language::Rust, "for_expression") => {
-            if let Some(pattern) = node.child_by_field_id(ctx.ids.f_pattern) {
-                ctx.bind_rust_pattern(pattern);
+        (Language::Rust, "closure_parameters") => {
+            let ty = rust_closure_value(node, ctx);
+            let mut cursor = node.walk();
+            let patterns: Vec<Node> = node.named_children(&mut cursor).collect();
+            for pattern in patterns {
+                match ctx.kind_of(pattern) {
+                    "parameter" => ctx.bind_rust_pattern(pattern),
+                    _ => bind_rust_value(pattern, ty.clone(), ctx),
+                }
             }
         }
-        (Language::Rust, "closure_parameters") => ctx.bind_rust_pattern(node),
+        (Language::Rust, "for_expression") => {
+            if let Some(pattern) = node.child_by_field_id(ctx.ids.f_pattern) {
+                let list = node.child_by_field_id(ctx.ids.f_value);
+                let element = list.and_then(|list| value_path(list, ctx)).and_then(|path| path_binding(path + ".iter().next()", ctx));
+                bind_rust_value(pattern, element, ctx);
+            }
+        }
         // `match x { Some(x) => .. }`
         (Language::Rust, "match_pattern") => {
             let Some(pattern) = node.named_child(0) else { return };
             let matched = ctx.ancestors.iter().rev().find(|(outer, ..)| ctx.kind_of(*outer) == "match_expression");
             let value = matched.and_then(|(outer, ..)| outer.child_by_field_id(ctx.ids.f_value));
-            let of = value.and_then(|value| rust_same_value(value, ctx));
-            if of.is_none_or(|of| rust_unwrapped(ctx.text(pattern)) != of) {
-                ctx.bind_rust_pattern(pattern);
-            }
+            let ty = value.and_then(|value| value_type(value, ctx));
+            bind_rust_value(pattern, ty, ctx);
         }
         (Language::Rust, "let_declaration" | "let_condition") => {
             if let Some(pat) = node.child_by_field_id(ctx.ids.f_pattern) {
                 let var = rust_unwrapped(ctx.text(pat));
                 if !is_ident(var) {
-                    ctx.bind_rust_pattern(pat);
+                    let written = node.child_by_field_id(ctx.ids.f_type).map(|ty| rust_local_type(ctx.text(ty), ctx));
+                    let value = node.child_by_field_id(ctx.ids.f_value);
+                    let ty = written.filter(|ty| !ty.is_empty()).or_else(|| value.and_then(|value| value_type(value, ctx)));
+                    bind_rust_value(pat, ty, ctx);
                     return;
                 }
                 if let Some(ty) = node.child_by_field_id(ctx.ids.f_type) {
@@ -12512,13 +12536,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     }
                 }
                 if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
-                    // `let writer = writer.clone();`, `let bar = self.progress.borrow_mut();`
-                    if let Some(of) = rust_same_value(val, ctx) {
-                        let ty = if is_ident(of) { ctx.lookup_local_type(of) } else { Some(format!("@field:{}", of.rsplit('.').next().unwrap_or(of))) };
-                        if let Some(ty) = ty {
-                            ctx.bind_local(var, ty);
-                            return;
-                        }
+                    if let Some(ty) = value_type(val, ctx) {
+                        ctx.bind_local(var, ty);
+                        return;
                     }
                     // A `match`, `if`, block, loop or closure value has the type of its arms or
                     // body, not of the first path in its text (`match self.ignore {
@@ -12528,8 +12548,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         // `Execs`, so the declared return type types the name.
                         let ret = val
                             .child_by_field_id(ctx.ids.f_return_type)
-                            .map(|t| clean_type_name(ctx.text(t)))
+                            .map(|t| rust_local_type(ctx.text(t), ctx))
                             .filter(|t| !t.is_empty());
+                        let ret = ret.or_else(|| rust_arm_type(val.child_by_field_id(ctx.ids.f_body)?, ctx, 1));
                         ctx.bind_local(var, ret.unwrap_or_else(|| "@local".to_string()));
                         return;
                     }
@@ -12551,91 +12572,6 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                             && rust_value_yields_var(val, var, ctx, 0);
                         if !keeps_type {
                             ctx.bind_local(var, "@local".to_string());
-                        }
-                        return;
-                    }
-                    // `let ctx = ContextBuilder::new().env("A").build();` is what `build` returns.
-                    if let Some(chain) = rust_call_chain(val, ctx) {
-                        ctx.bind_local(var, format!("@chain:{chain}"));
-                        return;
-                    }
-                    let vtxt = ctx.text(val).trim();
-                    // Unwrap smart-pointer / wrapper constructors (`Arc::new(Writer::open(...))`, `Box::new(...)`)
-                    let mut expr = vtxt;
-                    for wrapper in [
-                        "Arc::new(",
-                        "Rc::new(",
-                        "Box::new(",
-                        "Mutex::new(",
-                        "RwLock::new(",
-                        "RefCell::new(",
-                        "Cell::new(",
-                        "Some(",
-                        "Ok(",
-                    ] {
-                        if let Some(inner) = expr.strip_prefix(wrapper) {
-                            expr = inner.trim();
-                        }
-                    }
-                    // Extract type from qualified constructor (`app_core::Writer::open(...)` -> `Writer`)
-                    // or struct literal (`app_core::Writer { ... }` -> `Writer`)
-                    let head_before_call = expr.split('(').next().unwrap_or(expr).trim();
-                    if head_before_call.contains("::") {
-                        let type_seg = head_before_call
-                            .rsplit_cc()
-                            .skip(1)
-                            .find_map(|seg| {
-                                let t = clean_type_name(seg);
-                                if t.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
-                                    && !matches!(
-                                        t.as_str(),
-                                        "Arc"
-                                            | "Rc"
-                                            | "Box"
-                                            | "Mutex"
-                                            | "RwLock"
-                                            | "RefCell"
-                                            | "Cell"
-                                            | "Option"
-                                            | "Result"
-                                            | "Vec"
-                                            | "String"
-                                            | "PathBuf"
-                                    )
-                                {
-                                    Some(t)
-                                } else {
-                                    None
-                                }
-                            });
-                        if let Some(t) = type_seg {
-                            ctx.bind_local(var, t);
-                            return;
-                        }
-                    } else if expr.contains('{') && !expr.contains('(') {
-                        let before_brace = expr.split('{').next().unwrap_or("").trim();
-                        let t = clean_type_name(before_brace);
-                        if t.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
-                            ctx.bind_local(var, t);
-                            return;
-                        }
-                    }
-                    // Deferred return-type / field-type binding for `let r = self.record()?;` or `let r = &req.payload;`
-                    let has_call = vtxt.contains('(');
-                    let cleaned = clean_receiver(vtxt);
-                    let tail = cleaned
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or(&cleaned)
-                        .rsplit_cc()
-                        .next()
-                        .unwrap_or(&cleaned)
-                        .trim();
-                    if is_ident(tail) && tail != "self" {
-                        if has_call {
-                            ctx.bind_local(var, format!("@ret:{}", tail));
-                        } else {
-                            ctx.bind_local(var, format!("@field:{}", tail));
                         }
                         return;
                     }
@@ -13940,7 +13876,7 @@ fn extract_call<'a, 't>(
                     if clean == "parent" && ctx.text(n).trim() != "parent" {
                         return "this.parent".to_string();
                     }
-                    clean
+                    with_own_path(clean, ctx.text(n))
                 })
                 .filter(|s| !s.is_empty());
             if let Some(callee) = name {
@@ -14300,7 +14236,8 @@ fn extract_call<'a, 't>(
             });
             if let Some(callee) = name {
                 if !is_noise_call_with_recv(ctx.language, callee, obj.as_deref()) {
-                    let obj = if obj_is_call { obj.map(|o| format!("{o}()")) } else { obj };
+                    let written = node.child_by_field_id(ctx.ids.f_object).map_or("", |n| ctx.text(n));
+                    let obj = if obj_is_call { obj.map(|o| format!("{o}()")) } else { obj.map(|o| with_own_path(o, written)) };
                     // A bare call inside `new T() { .. }` may be one of `T`'s methods.
                     // Not one in the constructor arguments (`new T(size()) { .. }`).
                     let obj = obj.or_else(|| {
@@ -14792,6 +14729,7 @@ fn extract_call<'a, 't>(
         Some(r) if ctx.language == Language::Rust && is_rust_method_call_result(raw) => Some(r + "()"),
         r => r,
     };
+    let recv_clean = recv_clean.map(|r| with_path(r, called_on(fn_node, ctx), ctx));
     ctx.calls.push(ParsedCall {
         caller_qualified_name: ctx.current_caller(),
         receiver: recv_clean,
@@ -14831,7 +14769,212 @@ fn called_on<'t>(function: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t
     match ctx.kind_of(member) {
         "field_expression" => member.child_by_field_id(ctx.ids.f_value),
         "member_expression" | "attribute" => member.child_by_field_id(ctx.ids.f_object),
+        "selector_expression" => member.child_by_field_id(ctx.ids.f_operand),
         _ => None,
+    }
+}
+
+/// Between the last name of a receiver and the path to its value: `store\u{1f}self.app.store`. Nothing
+/// follows when a step of the path has no name.
+pub(crate) const RECEIVER_PATH: char = '\u{1f}';
+
+/// The field that names what an iterator gives: `type Item = Ignore;`.
+pub(crate) const RUST_ITEM: &str = "@item";
+
+/// The receiver with the path to its value (`RECEIVER_PATH`), unless it is just a name.
+fn with_path(receiver: String, on: Option<Node>, ctx: &ExtractCtx) -> String {
+    let is_known = matches!(ctx.language, Language::Rust | Language::Python | Language::Go) || ctx.language.is_js();
+    if !is_known || receiver.starts_with(['@', '"']) || receiver == "super" {
+        return receiver;
+    }
+    match on.and_then(|on| receiver_path(on, ctx)) {
+        Some(path) => {
+            // `new App().store` is not `App`. `new App().setPath()` mostly is.
+            let last = path.rsplit_once('.').map(|(_, last)| last).filter(|last| ctx.language.is_js() && !last.ends_with("()"));
+            format!("{}{RECEIVER_PATH}{path}", last.unwrap_or(&receiver))
+        }
+        None => receiver,
+    }
+}
+
+fn receiver_path(on: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut at = on;
+    loop {
+        at = match ctx.kind_of(at) {
+            "parenthesized_expression" | "await" | "await_expression" | "non_null_expression" | "try_expression"
+            | "reference_expression" | "unary_expression" => at.named_child(at.named_child_count().checked_sub(1)? as u32)?,
+            "attribute" | "member_expression" | "field_expression" => return Some(value_path(at, ctx).unwrap_or_default()),
+            "index_expression" | "struct_expression" if ctx.language == Language::Rust => return Some(value_path(at, ctx).unwrap_or_default()),
+            "call" | "call_expression" => {
+                let function = at.child_by_field_id(ctx.ids.f_function)?;
+                if ctx.language == Language::Go {
+                    return go_value(at, ctx).filter(|path| path.starts_with(GO_VALUE));
+                }
+                match (called_on(function, ctx), ctx.kind_of(function)) {
+                    // `x.unwrap().run()` is a call on `x`.
+                    (Some(value), _) if ctx.language == Language::Rust && called_name(function, ctx).is_some_and(rust_step_is_same_value) => value,
+                    (None, "scoped_identifier" | "generic_function") => return None,
+                    _ => return Some(value_path(at, ctx).unwrap_or_default()),
+                }
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// The name of the member behind `function` in a call: `b` in `a.b()`.
+fn called_name<'a, 't>(function: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<&'a str> {
+    let member = match ctx.kind_of(function) {
+        "generic_function" => function.child_by_field_id(ctx.ids.f_function)?,
+        _ => function,
+    };
+    let name = match ctx.kind_of(member) {
+        "field_expression" => member.child_by_field_id(ctx.ids.f_field)?,
+        "member_expression" => member.child_by_field_id(ctx.ids.f_property)?,
+        "attribute" => member.child_by_field_id(ctx.ids.f_attribute)?,
+        _ => return None,
+    };
+    let is_part = |name: &str| ctx.language == Language::Rust && name.bytes().all(|b| b.is_ascii_digit());
+    Some(ctx.text(name).trim().trim_start_matches('#')).filter(|name| is_ident(name) || is_part(name))
+}
+
+/// The path to a value, step by step: `self.app.store()`. `None` when a step has no name.
+fn value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut steps: Vec<String> = Vec::new();
+    let mut at = value;
+    for _ in 0..80 {
+        // `project().file(..).file(..).file(..)`: a third one gives the same as the second.
+        if let [.., a, b, c] = steps.as_slice() {
+            if a == b && b == c {
+                steps.pop();
+            }
+        }
+        if steps.len() > 9 {
+            return None;
+        }
+        at = match ctx.kind_of(at) {
+            "identifier" | "self" | "this" => {
+                steps.push(ctx.text(at).trim().to_string());
+                break;
+            }
+            "parenthesized_expression" | "await" | "await_expression" | "non_null_expression" | "try_expression"
+            | "reference_expression" => at.named_child(at.named_child_count().checked_sub(1)? as u32)?,
+            "unary_expression" if ctx.language == Language::Rust => at.named_child(0)?,
+            // `list[0]` is an element, `list[1..]` a list.
+            "index_expression" if ctx.language == Language::Rust => {
+                if at.named_child(1).is_some_and(|index| ctx.kind_of(index) != "range_expression") {
+                    steps.push("[]".to_string());
+                }
+                at.named_child(0)?
+            }
+            "struct_expression" | "type_cast_expression" => {
+                let ty = at.child_by_field_id(if ctx.kind_of(at) == "struct_expression" { ctx.ids.f_name } else { ctx.ids.f_type })?;
+                // `Message::Fixing { .. }` is a `Message`.
+                let is_case = |path: &str| path.rsplit("::").next().is_some_and(|name| name.starts_with(|c: char| c.is_ascii_uppercase()));
+                let written = ctx.text(ty);
+                let ty = written.rsplit_once("::").map(|(path, _)| path).filter(|path| is_case(path)).unwrap_or(written);
+                let ty = rust_local_type(ty, ctx);
+                if ty.is_empty() {
+                    return None;
+                }
+                steps.push(format!("={ty}"));
+                break;
+            }
+            "attribute" | "member_expression" | "field_expression" => {
+                steps.push(called_name(at, ctx)?.to_string());
+                called_on(at, ctx)?
+            }
+            // `new Matrix3()` is what a call of the class gives.
+            "new_expression" => {
+                let class = at.child_by_field_id(ctx.ids.f_constructor).filter(|class| ctx.kind_of(*class) == "identifier")?;
+                steps.push(format!("{}()", ctx.text(class)));
+                break;
+            }
+            "call" | "call_expression" => {
+                let mut function = at.child_by_field_id(ctx.ids.f_function)?;
+                if let Some(on) = called_on(function, ctx) {
+                    let name = called_name(function, ctx)?;
+                    // `err.downcast_ref::<GitError>()`
+                    let given = function.child_by_field_name("type_arguments").filter(|_| {
+                        ctx.language == Language::Rust && matches!(name, "downcast_ref" | "downcast_mut" | "downcast" | "parse" | "collect")
+                    });
+                    if let Some(given) = given {
+                        let ty = rust_local_type(ctx.text(given.named_child(0)?), ctx);
+                        if ty.is_empty() {
+                            return None;
+                        }
+                        steps.push(format!("={ty}"));
+                        break;
+                    }
+                    steps.push(format!("{name}()"));
+                    on
+                } else {
+                    if ctx.kind_of(function) == "generic_function" {
+                        function = function.child_by_field_id(ctx.ids.f_function)?;
+                    }
+                    let name = ctx.text(function).trim();
+                    if !matches!(ctx.kind_of(function), "identifier" | "scoped_identifier") || !name.split("::").all(is_ident) {
+                        return None;
+                    }
+                    if ctx.language == Language::Rust && rust_wraps(name) {
+                        at = at.child_by_field_id(ctx.ids.f_arguments)?.named_child(0)?;
+                        continue;
+                    }
+                    steps.push(format!("{name}()"));
+                    break;
+                }
+            }
+            _ => return None,
+        };
+    }
+    steps.reverse();
+    let path = steps.join(".");
+    (path.len() <= 120).then_some(path)
+}
+
+/// `receiver_path` in the arguments of a macro, where the parser has no syntax tree.
+fn rust_path_in_text(on: &str) -> Option<String> {
+    let mut path = String::new();
+    let mut depth = 0;
+    for c in on.trim_start_matches(['&', '*', '!']).chars() {
+        match c {
+            '(' | '[' | '{' => {
+                depth += 1;
+                if depth == 1 {
+                    path.push_str(if c == '[' { "." } else { "" });
+                    path.push(c);
+                }
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    path.push(c);
+                }
+            }
+            '?' => {}
+            _ if depth > 0 || c.is_whitespace() => {}
+            _ => path.push(c),
+        }
+    }
+    while let Some(before) = path.strip_suffix("()").and_then(|path| path.rsplit_once('.')).filter(|(_, step)| rust_step_is_same_value(step)) {
+        path = before.0.to_string();
+    }
+    if !path.contains(['.', '(']) {
+        return None;
+    }
+    let is_step = |step: &str| step == "[]" || step.strip_suffix("()").unwrap_or(step).split("::").all(is_ident);
+    Some(if path.split('.').all(is_step) && path.len() <= 120 { path } else { String::new() })
+}
+
+/// `this.store` and `this.app.store` with `this`, which the receiver leaves out (`RECEIVER_PATH`).
+fn with_own_path(receiver: String, written: &str) -> String {
+    let member = written.trim().trim_start_matches('$').strip_prefix("this").map(|rest| rest.trim_start_matches(['-', '>', '.', '?', '!']));
+    let is_path = || receiver.split('.').all(is_ident);
+    match member {
+        Some(member) if member == receiver && is_path() || member.replace("->", ".") == receiver && is_path() => {
+            format!("{receiver}{RECEIVER_PATH}this.{receiver}")
+        }
+        _ => receiver,
     }
 }
 
@@ -14986,12 +15129,18 @@ fn rust_macro_receiver(tokens: &[Node], i: usize, ctx: &ExtractCtx) -> (Option<S
         return (Some(format!("{LITERAL_RECEIVER}str")), None);
     }
     let raw = &ctx.source[tokens[from].start_byte()..tokens[i].end_byte()];
-    let recv = clean_receiver(raw.rsplit_once('.').map_or("", |(on, _)| on));
+    let on = raw.rsplit_once('.').map_or("", |(on, _)| on);
+    let recv = clean_receiver(on);
     if recv.is_empty() {
         return lost();
     }
     let is_call = is_rust_method_call_result(raw);
-    (Some(if is_call { recv + "()" } else { recv }), on_call.filter(|_| is_call))
+    let recv = if is_call { recv + "()" } else { recv };
+    let recv = match rust_path_in_text(on).filter(|path| is_call || !path.contains("::")) {
+        Some(path) => format!("{recv}{RECEIVER_PATH}{path}"),
+        None => recv,
+    };
+    (Some(recv), on_call.filter(|_| is_call))
 }
 
 fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
@@ -16721,53 +16870,6 @@ fn strip_trailing_call_args(mut s: &str) -> &str {
     }
 }
 
-/// Whether the receiver of the Rust call `callee` (`me.manifest().contents`) is the result of a
-/// method call, looking through `?`, `.unwrap()` and the like as `clean_receiver` does.
-/// `Type::start.next.last` for `a::Type::start(..).next(..)?.last(..)`, without the steps that keep
-/// the type (`unwrap()`). `None` when no such step is left, or the chain starts another way.
-fn rust_call_chain(value: Node, ctx: &ExtractCtx) -> Option<String> {
-    let mut steps: Vec<&str> = Vec::new();
-    let mut cur = value;
-    loop {
-        match ctx.kind_of(cur) {
-            "try_expression" | "await_expression" | "parenthesized_expression" | "reference_expression" => {
-                cur = cur.named_child(cur.named_child_count().checked_sub(1)? as u32)?;
-            }
-            "call_expression" => {
-                let function = cur.child_by_field_id(ctx.ids.f_function)?;
-                let function = match ctx.kind_of(function) {
-                    "generic_function" => function.child_by_field_id(ctx.ids.f_function)?,
-                    _ => function,
-                };
-                match ctx.kind_of(function) {
-                    "field_expression" => {
-                        let step = ctx.text(function.child_by_field_id(ctx.ids.f_field)?).trim();
-                        if !rust_step_keeps_type(step) {
-                            steps.push(step);
-                        }
-                        cur = function.child_by_field_id(ctx.ids.f_value)?;
-                    }
-                    "scoped_identifier" => {
-                        let start = ctx.text(function.child_by_field_id(ctx.ids.f_name)?).trim();
-                        let ty = clean_type_name(ctx.text(function.child_by_field_id(ctx.ids.f_path)?));
-                        if steps.is_empty() || !ty.starts_with(|c: char| c.is_ascii_uppercase()) || !is_ident(&ty) {
-                            return None;
-                        }
-                        let mut chain = format!("{ty}::{start}");
-                        for step in steps.iter().rev() {
-                            chain.push('.');
-                            chain.push_str(step);
-                        }
-                        return Some(chain);
-                    }
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        }
-    }
-}
-
 /// `x` for `Some(x)`, `Ok(mut x)` and `x`.
 fn rust_unwrapped(pattern: &str) -> &str {
     let pattern = pattern.trim();
@@ -16777,37 +16879,143 @@ fn rust_unwrapped(pattern: &str) -> &str {
 
 /// The name of a type that a Rust variable is declared with. `Self` is the type of the `impl`.
 fn rust_local_type(raw: &str, ctx: &ExtractCtx) -> String {
-    let plain = without_ref_lifetimes(raw);
-    let ty = clean_type_name(plain.as_deref().unwrap_or(raw));
-    if ty == "Self" { ctx.scope_stack.last().cloned().unwrap_or(ty) } else { ty }
+    let ty = crate::rust_types::type_name(raw);
+    match (ty.strip_suffix("Self"), ctx.scope_stack.last()) {
+        (Some(held_by), Some(class)) if held_by.is_empty() || held_by.ends_with('<') => format!("{held_by}{class}"),
+        _ => ty,
+    }
 }
 
-/// The local or field whose type the value has: `x` for `&x`, `x.clone()` and `x.as_ref().unwrap()`,
-/// `self.x` for `self.x.borrow()`.
-fn rust_same_value<'a, 't>(value: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<&'a str> {
-    let mut cur = value;
-    loop {
-        cur = match ctx.kind_of(cur) {
-            "identifier" | "field_expression" => return Some(ctx.text(cur)).filter(|of| of.split('.').all(is_ident)),
-            "try_expression" | "await_expression" | "parenthesized_expression" | "reference_expression" | "unary_expression" => {
-                cur.named_child(cur.named_child_count().checked_sub(1)? as u32)?
-            }
-            "call_expression" => {
-                let function = cur.child_by_field_id(ctx.ids.f_function).filter(|function| ctx.kind_of(*function) == "field_expression")?;
-                let step = ctx.text(function.child_by_field_id(ctx.ids.f_field)?);
-                if !rust_step_keeps_type(step) && !matches!(step, "to_owned" | "cloned" | "take" | "as_deref" | "as_deref_mut") {
-                    return None;
-                }
-                function.child_by_field_id(ctx.ids.f_value)?
-            }
-            _ => return None,
-        };
+/// Rust: the variable of `x`, `&x` or `Some(x)` has the type `ty`. Of the others in a pattern nothing is known.
+fn bind_rust_value<'t>(pattern: Node<'t>, ty: Option<String>, ctx: &mut ExtractCtx<'_, 't>) {
+    let var = rust_unwrapped(ctx.text(pattern).trim_start_matches('&'));
+    if is_ident(var) && var.starts_with(|c: char| c.is_ascii_lowercase()) {
+        ctx.bind_local(var, ty.unwrap_or_default());
+        return;
     }
+    let mut tuple = pattern;
+    while matches!(ctx.kind_of(tuple), "match_pattern" | "reference_pattern") || rust_unwrapped(ctx.text(tuple)).len() < ctx.text(tuple).len() {
+        let Some(inner) = tuple.named_child_count().checked_sub(1).and_then(|last| tuple.named_child(last as u32)) else { break };
+        tuple = inner;
+    }
+    if let ("tuple_pattern", Some(ty)) = (ctx.kind_of(tuple), ty) {
+        let mut cursor = tuple.walk();
+        let parts: Vec<Node> = tuple.children(&mut cursor).collect();
+        let mut at = Some(0);
+        for part in parts {
+            match ctx.kind_of(part) {
+                "," => at = at.map(|at| at + 1),
+                // `(first, .., last)`
+                "remaining_field_pattern" => at = None,
+                _ if !part.is_named() => {}
+                _ => {
+                    let path = at.map(|at| match ty.strip_prefix(VALUE_PATH) {
+                        Some(path) => format!("{VALUE_PATH}{path}.{at}"),
+                        None => format!("{VALUE_PATH}={ty}.{at}"),
+                    });
+                    bind_rust_value(part, path, ctx);
+                }
+            }
+        }
+    } else {
+        ctx.bind_rust_pattern(pattern);
+    }
+}
+
+/// Rust: the type of what `.map(..)` and the like give to their closure.
+fn rust_closure_value(parameters: Node, ctx: &ExtractCtx) -> Option<String> {
+    let closure = parameters.parent()?;
+    let call = closure.parent()?.parent().filter(|call| ctx.kind_of(*call) == "call_expression")?;
+    let function = call.child_by_field_id(ctx.ids.f_function)?;
+    let name = called_name(function, ctx).filter(|name| crate::rust_types::gives_to_closure(name))?;
+    path_binding(format!("{}.{name}(|)", value_path(called_on(function, ctx)?, ctx)?), ctx)
+}
+
+/// What a local with this value has for a type: a type, or the path to the value (`VALUE_PATH`).
+fn value_type(value: Node, ctx: &ExtractCtx) -> Option<String> {
+    match ctx.language {
+        Language::Rust => rust_arm_type(value, ctx, 0),
+        _ => path_binding(value_path(value, ctx)?, ctx),
+    }
+}
+
+/// Rust: every arm of an `if` or a `match` has the same type, so one of a known type is enough.
+fn rust_arm_type(value: Node, ctx: &ExtractCtx, depth: usize) -> Option<String> {
+    let of = |arm: Node| if depth < 4 { rust_arm_type(arm, ctx, depth + 1) } else { None };
+    fn last(block: Node<'_>) -> Option<Node<'_>> {
+        block.named_child(block.named_child_count().checked_sub(1)? as u32)
+    }
+    match ctx.kind_of(value) {
+        "if_expression" => {
+            let then = value.child_by_field_id(ctx.ids.f_consequence).and_then(of);
+            then.or_else(|| of(last(value.child_by_field_id(ctx.ids.f_alternative)?)?))
+        }
+        "block" => last(value).and_then(of),
+        "unsafe_block" => last(value).and_then(of),
+        "match_expression" => {
+            let matched = value.child_by_field_id(ctx.ids.f_value)?;
+            let body = value.child_by_field_id(ctx.ids.f_body)?;
+            let mut cursor = body.walk();
+            let arms: Vec<Node> = body.named_children(&mut cursor).filter(|arm| ctx.kind_of(*arm) == "match_arm").collect();
+            arms.into_iter().find_map(|arm| {
+                let gives = arm.child_by_field_id(ctx.ids.f_value)?;
+                // `Some(shell) => shell`
+                let pattern = arm.child_by_field_id(ctx.ids.f_pattern).map_or("", |pattern| ctx.text(pattern));
+                let is_same = rust_unwrapped(pattern) == ctx.text(gives).trim();
+                of(if is_same { matched } else { gives })
+            })
+        }
+        kind => {
+            let path = value_path(value, ctx)?;
+            // Not a variable of the arm, which is not known yet. `None` has no name for its type.
+            let first = path.split('.').next()?;
+            let is_name = is_ident(first) && first != "self";
+            let is_known = !is_name || (depth == 0 || ctx.lookup_local_type(first).is_some()) && kind != "scoped_identifier";
+            let is_constant = first.starts_with(|c: char| c.is_ascii_uppercase()) && is_name;
+            path_binding(path, ctx).filter(|_| is_known && !is_constant)
+        }
+    }
+}
+
+fn path_binding(path: String, ctx: &ExtractCtx) -> Option<String> {
+    let (first, steps) = path.split_once('.').unwrap_or((&path, ""));
+    if let (Some(ty), "") = (first.strip_prefix('='), steps) {
+        return Some(ty.to_string());
+    }
+    let is_variable = is_ident(first) && !matches!(first, "self" | "this" | "cls");
+    // It can be the variable that is declared here: `let writer = writer.clone();`
+    let start = match ctx.lookup_local_type(first).filter(|_| is_variable) {
+        None => first.to_string(),
+        Some(ty) if ty.is_empty() => return None,
+        Some(ty) if steps.is_empty() => return Some(ty),
+        Some(ty) => match ty.strip_prefix(VALUE_PATH) {
+            Some(path) => path.to_string(),
+            None if ty.starts_with('@') => return None,
+            None => format!("={ty}"),
+        },
+    };
+    let path = if steps.is_empty() { start } else { format!("{start}.{steps}") };
+    (path.len() <= 160).then(|| format!("{VALUE_PATH}{path}"))
+}
+
+/// `Arc::new(writer)`, `Some(writer)`: the value is a `writer` as far as a call on it goes.
+fn rust_wraps(function: &str) -> bool {
+    let short = function.strip_prefix("std::").map_or(function, |path| path.split_once("::").map_or(path, |(_, short)| short));
+    matches!(
+        short,
+        "Some" | "Ok" | "Arc::new" | "Rc::new" | "Box::new" | "Mutex::new" | "RwLock::new" | "RefCell::new" | "Cell::new" | "Arc::clone"
+            | "Rc::clone" | "Cow::Borrowed" | "Cow::Owned"
+    )
+}
+
+/// Methods that `clean_receiver` leaves out: `x.unwrap().run()` is a call on `x`.
+fn rust_step_is_same_value(name: &str) -> bool {
+    matches!(name, "unwrap" | "expect" | "clone" | "as_ref" | "as_mut")
 }
 
 /// Methods of `Result`, `Option`, a guard or any value that give the same type, as far as a call on
 /// it goes.
-fn rust_step_keeps_type(name: &str) -> bool {
+pub(crate) fn rust_step_keeps_type(name: &str) -> bool {
     matches!(
         name,
         "unwrap"
@@ -16825,6 +17033,23 @@ fn rust_step_keeps_type(name: &str) -> bool {
             | "borrow"
             | "borrow_mut"
             | "lock"
+            | "take"
+            | "replace"
+            | "cloned"
+            | "copied"
+            | "to_owned"
+            | "as_deref"
+            | "as_deref_mut"
+            | "filter"
+            | "or"
+            | "or_else"
+            | "ok_or"
+            | "ok_or_else"
+            | "inspect"
+            | "inspect_err"
+            | "insert"
+            | "get_or_insert"
+            | "get_or_insert_with"
     )
 }
 
@@ -16910,17 +17135,6 @@ fn clean_receiver(raw: &str) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or("")
         .to_string()
-}
-
-/// `&'a mut Searcher` without its lifetimes: `&mut Searcher`. `None` when there is none.
-fn without_ref_lifetimes(ty: &str) -> Option<String> {
-    let mut rest = ty;
-    let mut out = String::new();
-    while let Some(i) = rest.find("&'") {
-        out.push_str(&rest[..i + 1]);
-        rest = rest[i + 2..].trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
-    }
-    (!out.is_empty()).then(|| out + rest)
 }
 
 /// The type in `&'a mut T`, or what kind of type it is when it has no name.

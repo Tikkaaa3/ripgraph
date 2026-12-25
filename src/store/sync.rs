@@ -308,9 +308,6 @@ impl GraphStore {
                         // `@go:Case.list.[]`, and any of them on some lines only.
                         || hint.contains('@')
                             && hint.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|name| types.contains(name))
-                        || hint
-                            .strip_prefix("@chain:")
-                            .is_some_and(|c| c.split([':', '.']).any(|name| types.contains(name)))
                 }
             };
             let mut stmt = self.conn.prepare("SELECT file_id, type_hint FROM bindings")?;

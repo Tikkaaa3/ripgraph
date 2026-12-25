@@ -20,6 +20,7 @@ mod java_overload;
 pub mod parser;
 pub(crate) mod parser_tables;
 pub mod reranker;
+mod rust_types;
 pub mod resolver;
 pub mod setup;
 mod skipped;

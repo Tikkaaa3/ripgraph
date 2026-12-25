@@ -446,19 +446,6 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
             .or_else(|| self.by_name(cands))
     }
 
-    /// The type at the end of `Type::start.next.last`: what `last` returns on what `next` returns.
-    pub(super) fn chain(&self, chain: &'a str) -> Option<&'a str> {
-        let returned = |owner: &str, name: &str| {
-            let cands = self.fn_return_types_by_name.get(name);
-            self.in_hierarchy(self.fn_return_type_by_owner, self.fn_return_owner_conflicts, cands, owner, name)
-        };
-        let (start, steps) = chain.split_once('.')?;
-        let (class, start) = start.split_once("::")?;
-        // A function whose return type is not known builds its own type.
-        let first = returned(class, start).unwrap_or(class);
-        steps.split('.').try_fold(first, |ty, step| returned(ty, step))
-    }
-
     pub(super) fn ret(&self, owner: Option<&str>, name: &str) -> Option<(&'a str, TySource)> {
         let cands = self.fn_return_types_by_name.get(name);
         owner
@@ -466,7 +453,14 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
                 self.in_hierarchy(self.fn_return_type_by_owner, self.fn_return_owner_conflicts, cands, o, name)
             })
             .map(|t| (t, TySource::Hierarchy))
-            .or_else(|| self.by_name(cands))
+            .or_else(|| match self.language {
+                // `root()` gives a `PathBuf` in most classes, and a `Shell` in the one that is of interest here.
+                Language::Rust => {
+                    let own: Vec<_> = cands?.iter().filter(|(_, ty)| !crate::rust_types::is_library_type(ty)).copied().collect();
+                    self.by_name(Some(&own))
+                }
+                _ => self.by_name(cands),
+            })
     }
 
     /// The type of a receiver named `name`: a property (`$this->compiler`) or a method's return
@@ -611,6 +605,9 @@ pub(super) fn resolve_in_ancestors<'a>(
 /// `public getRecord(): Promise<ItemRecord>` -> `Some("ItemRecord")`).
 pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
     let trimmed_sig = sig.trim();
+    if trimmed_sig.contains("fn ") && trimmed_sig.contains("->") {
+        return crate::rust_types::returned_type(trimmed_sig);
+    }
     let is_go_sig = trimmed_sig.starts_with("func ");
     let is_py_sig = trimmed_sig.starts_with("def ") || trimmed_sig.contains(" def ");
     let raw_ret = if let Some(after_func) = trimmed_sig.strip_prefix("func ") {

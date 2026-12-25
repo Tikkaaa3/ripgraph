@@ -18,6 +18,8 @@ pub(super) struct Found<'a> {
     /// The unknown type may be something of the repo after all (see `names_library_type`).
     pub(super) external_type_unproven: bool,
     pub(super) type_from_receiver: std::cell::Cell<bool>,
+    /// Every step of the path to the receiver has a known type.
+    pub(super) type_by_path: std::cell::Cell<bool>,
     /// Java same-arity overloads of the receiver's class (at most three), linked as ambiguous
     /// when no other tier resolves the call.
     pub(super) java_overloads: Vec<&'a ResolverSymbol>,

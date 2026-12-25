@@ -1638,3 +1638,123 @@ fn a_sync_follows_the_steps_to_the_type_of_a_go_local() {
     ripgraph::sync_files(tmp.path(), &[]).unwrap();
     assert_eq!(found(), ["b/b.go:Two::Go"]);
 }
+
+/// The class whose `load()` each line of `from` calls. `?`: only guessed, `-`: no link.
+fn loaded(files: &[(&str, &str)], from: &str) -> Vec<String> {
+    let class = |(targets, result): (Vec<String>, CallResult)| match targets.as_slice() {
+        [target] if result == CallResult::Linked => target.split([':']).nth(1).unwrap().to_string(),
+        [] => "-".to_string(),
+        _ => "?".to_string(),
+    };
+    links(files, from, "load").into_iter().map(class).collect()
+}
+
+const PY_STORES: &str = "class Store:\n    def load(self): ...\nclass Other:\n    def load(self): ...\nclass App:\n    store: Store\n    def first(self) -> Store: ...\ndef make() -> App: ...\n";
+
+#[test]
+fn a_python_member_has_the_type_that_each_step_to_it_gives() {
+    let run = |fields: &str, line: &str| {
+        let used = format!(
+            "import unittest\nfrom typing import Any, Final\nfrom stores import App, Other, Store, make\nclass Box:\n    def __init__(self, app: App, given):\n        {fields}\n    def run(self, store: Other, box: \"Box\", x: Any):\n        {line}\n"
+        );
+        loaded(&[("use.py", &used), ("stores.py", PY_STORES)], "use.py").remove(0)
+    };
+    let app = "self.app = app";
+    for (line, class) in [
+        // The parameter `store` is another value than the member `store`.
+        ("self.app.store.load()", "Store"),
+        ("store.load()", "Other"),
+        ("self.app.first().load()", "Store"),
+        ("make().store.load()", "Store"),
+        ("make().first().load()", "Store"),
+        ("box.app.store.load()", "Store"),
+        ("unittest.TextTestRunner(1).load()", "-"),
+        ("x.load()", "?"),
+    ] {
+        assert_eq!(run(app, line), class, "{line}");
+    }
+    // `Final` and `Any` say nothing of the type.
+    assert_eq!(run("self.app: Final = Store()", "self.app.load()"), "Store");
+    assert_eq!(run("self.app: Final = given", "self.app.load()"), "?");
+    assert_eq!(run("self.app: Any = given", "self.app.load()"), "?");
+}
+
+#[test]
+fn a_python_name_for_a_class_makes_one_of_it() {
+    let used = "from stores import Store\ndef run():\n    Alias = Store\n    Small = Store[int]\n    Small().load()\n";
+    assert_eq!(loaded(&[("use.py", used), ("stores.py", PY_STORES)], "use.py"), ["Store"]);
+}
+
+#[test]
+fn a_js_member_has_the_type_that_each_step_to_it_gives() {
+    let stores = "export class Store { load() {} }\nexport class Other { load() {} }\nexport class App {\n  store: Store = new Store();\n  first(): Store { return this.store }\n}\nexport function make(): App { return new App(); }\n";
+    let run = |line: &str| {
+        let used = format!("import {{ App, Other, Store, make }} from './stores';\nexport class Box {{\n  app: App;\n  run(store: Other) {{\n    {line}\n  }}\n}}\n");
+        loaded(&[("use.ts", &used), ("stores.ts", stores)], "use.ts").remove(0)
+    };
+    for (line, class) in [
+        ("this.app.store.load();", "Store"),
+        ("store.load();", "Other"),
+        ("this.app.first().load();", "Store"),
+        ("make().store.load();", "Store"),
+        ("new App().store.load();", "Store"),
+    ] {
+        assert_eq!(run(line), class, "{line}");
+    }
+}
+
+const RUST_STORES: &str = "pub struct Store;\nimpl Store { pub fn load(&self) {} }\npub struct Other;\nimpl Other { pub fn load(&self) {} }\npub struct App { pub store: Store, pub cell: RefCell<Option<Store>>, pub list: Vec<Store>, pub by: HashMap<String, Store>, pub pair: (Other, Store) }\nimpl App {\n    pub fn new() -> Self { todo!() }\n    pub fn first(&self) -> CargoResult<&Store> { todo!() }\n    pub fn both(&self) -> (Other, Store) { todo!() }\n    pub fn all(&self) -> impl Iterator<Item = &Store> + '_ { self.list.iter() }\n    pub fn walk(&self) -> Walk { Walk }\n}\npub struct Walk;\nimpl Iterator for Walk {\n    type Item = Store;\n    fn next(&mut self) -> Option<Store> { None }\n}\npub fn make() -> App { App::new() }\n";
+
+fn rust_loaded(line: &str) -> Vec<String> {
+    let used = format!("mod stores;\nuse stores::{{make, App, Other, Store}};\npub struct Held {{ pub app: App }}\nimpl Held {{\n    pub fn run(&self, store: Other, app: Option<&App>) {{\n        {line}\n    }}\n}}\n");
+    loaded(&[("src/lib.rs", &used), ("src/stores.rs", RUST_STORES)], "src/lib.rs")
+}
+
+#[test]
+fn a_rust_member_has_the_type_that_each_step_to_it_gives() {
+    for (line, class) in [
+        ("self.app.store.load();", "Store"),
+        ("store.load();", "Other"),
+        ("make().store.load();", "Store"),
+        ("App::new().store.load();", "Store"),
+        ("assert!(self.app.store.load());", "Store"),
+        ("self.app.first()?.load();", "Store"),
+        ("app.unwrap().store.load();", "Store"),
+        // What a cell, a list, a map and a tuple hold.
+        ("self.app.cell.borrow().as_ref().unwrap().load();", "Store"),
+        ("self.app.list[0].load();", "Store"),
+        ("self.app.list.first().unwrap().load();", "Store"),
+        ("self.app.by.get(\"a\").unwrap().load();", "Store"),
+        ("self.app.pair.1.load();", "Store"),
+        ("self.app.both().0.load();", "Other"),
+        // The list itself has no such method.
+        ("self.app.list.load();", "-"),
+    ] {
+        assert_eq!(rust_loaded(line), [class], "{line}");
+    }
+}
+
+#[test]
+fn a_rust_local_has_the_type_of_its_value() {
+    for (line, class) in [
+        ("let store = &self.app.store;\nstore.load();", "Store"),
+        ("let store = make().store.clone();\nstore.load();", "Store"),
+        ("let (_, store) = self.app.both();\nstore.load();", "Store"),
+        ("let store = if ready() { self.app.first()? } else { return };\nstore.load();", "Store"),
+        ("if let Some(app) = app { app.store.load(); }", "Store"),
+        ("match self.app.first() { Ok(store) => store.load(), Err(_) => {} }", "Store"),
+        ("let (.., store) = self.app.both();\nstore.load();", "?"),
+        ("for store in &self.app.list { store.load(); }", "Store"),
+        ("for (_, store) in self.app.by.iter() { store.load(); }", "Store"),
+        ("for store in self.app.all() { store.load(); }", "Store"),
+        ("for store in self.app.walk() { store.load(); }", "Store"),
+        ("self.app.list.iter().for_each(|store| store.load());", "Store"),
+        ("self.app.walk().filter(|store| store.load()).count();", "Store"),
+    ] {
+        assert_eq!(rust_loaded(line), [class], "{line}");
+    }
+    // After the closure the name is the parameter again.
+    assert_eq!(rust_loaded("self.app.list.iter().map(|store| store.load()).count();\n        store.load();"), ["Store", "Other"]);
+    // Nothing says what `other::get()` gives, and a field of that name is no evidence.
+    assert_eq!(rust_loaded("let gone = other::get(); gone.load();"), ["?"]);
+}

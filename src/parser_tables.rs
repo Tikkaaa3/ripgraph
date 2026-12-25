@@ -378,6 +378,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
     let is_field_type = matches!(
         (language, kind),
         (Language::Rust | Language::Go | Language::C | Language::Cpp, "field_declaration")
+            | (Language::Rust, "type_item")
             | (
                 Language::TypeScript | Language::Tsx | Language::JavaScript,
                 "public_field_definition"

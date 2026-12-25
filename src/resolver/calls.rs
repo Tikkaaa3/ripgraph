@@ -17,6 +17,7 @@ mod paths;
 mod receiver;
 mod references;
 mod typed;
+mod values;
 use bare::*;
 use construct::*;
 pub(super) use cpp::CppNames;
@@ -659,14 +660,14 @@ pub(super) struct Call<'c, 'a> {
     fn_local_binds: Option<&'c HashMap<&'c str, &'c str>>,
     rb_new_ns: Option<&'c str>,
     recv_is_call: bool,
+    /// The path to a receiver that is not just a name: `self.app.store`. Empty when a step has no name.
+    path: Option<&'c str>,
     /// Rust and C++: the number of the call whose result is the receiver.
     made_receiver: Option<usize>,
     /// Swift: the path to the receiver when there is a call in it.
     swift_value: Option<&'c str>,
     /// C#: a receiver without a name, `(await a.Load()).Run()`.
     csharp_value: Option<&'c str>,
-    /// JS and TS `a.b.m()`: the receiver `b` is a property of another object than `this`.
-    recv_of_another: bool,
     /// C++ `outputs[i].Amount()`: how many `[i]` there are.
     recv_elements: usize,
     /// C++ `fmt::format()`: the receiver is a namespace or a type.
@@ -687,6 +688,9 @@ impl<'c, 'a> Call<'c, 'a> {
     /// Call number `number` of the file.
     fn new(file: &'c File<'c, 'a>, raw: crate::callblob::BorrowedCall<'c>, number: usize) -> Self {
         let (caller_qname_s, receiver_s, callee_name_s, line_val, arg_count, call_labels) = raw;
+        let (plain_receiver, path) = receiver_s.map(crate::callblob::split_receiver).unzip();
+        let receiver_s = plain_receiver;
+        let path = path.flatten();
         let &File { repo, src_file, file_id, file_fn_scopes, .. } = file;
         let &Repo { sym_by_file_qname, syms_by_name, syms_by_file_name, swift_sigs, swift_props, .. } = repo;
         let caller_qname = &StrRef(caller_qname_s);
@@ -847,22 +851,14 @@ impl<'c, 'a> Call<'c, 'a> {
         // The parser records `a.b().c()` as `c` and then `b`.
         let made_receiver = file.calls.as_ref().filter(|_| recv_is_call).and_then(|calls| {
             let (caller, _, callee, made_on, ..) = calls.get(number + 1)?;
-            let mut made_by = raw.1?.strip_suffix("()")?;
+            let mut made_by = plain_receiver?.strip_suffix("()")?;
             if src_file.language == Language::CSharp {
                 made_by = made_by.rsplit('.').next().unwrap_or(made_by);
             }
             (caller == caller_qname_s && made_by == callee && made_on <= line_val).then_some(number + 1)
         });
-        // The parser records `a.b.m()` as `m` on `b` and then the property `b` of `a`.
-        let recv_of_another = src_file.language.is_js()
-            && file.calls.as_ref().and_then(|calls| calls.get(number + 1)).is_some_and(|(caller, on, name, ..)| {
-                caller == caller_qname_s
-                    && raw.1 == Some(name)
-                    && on.and_then(|on| on.strip_prefix("@prop:")).is_some_and(|on| on != "this")
-            });
         Call {
             file,
-            recv_of_another,
             caller_qname: *caller_qname,
             receiver,
             callee_name: *callee_name,
@@ -877,6 +873,7 @@ impl<'c, 'a> Call<'c, 'a> {
             fn_local_binds,
             rb_new_ns,
             recv_is_call,
+            path,
             made_receiver,
             swift_value,
             csharp_value,
@@ -986,6 +983,15 @@ impl<'c, 'a> Call<'c, 'a> {
         types.pick(&params, &hints)
     }
 
+    /// The receiver is a member of another object than the caller's own: `a.store` or `self.app.store`,
+    /// not `self.store`.
+    pub(super) fn is_on_other_object(&self) -> bool {
+        self.path.is_some_and(|path| match path.split_once('.') {
+            Some(("self" | "this" | "cls", member)) => member.contains('.'),
+            _ => true,
+        })
+    }
+
     /// The receiver names a type: `Type.m()`, `T::m()`.
     pub(super) fn names_type(&self) -> bool {
         self.recv_new_obj.is_none() && !self.recv_literal && self.receiver
@@ -1062,6 +1068,11 @@ impl<'c, 'a> Call<'c, 'a> {
             }
         }
         self.js_block_bind(self.line, var)
+    }
+
+    /// Whether the call is where a local of that name holds, of which only the name is known.
+    pub(super) fn is_untyped_local(&self, var: &str) -> bool {
+        self.nearest_recv_local(self.line, var) == Some(crate::parser::UNTYPED_LOCAL)
     }
 
     /// `lookup_local_bind` without the variables of the whole file.
@@ -1239,8 +1250,7 @@ pub(super) fn resolve_file<'a>(
         header_globals: Default::default(),
         cpp_names: Default::default(),
         conditional_defs: Default::default(),
-        calls: (matches!(src_file.language, Language::Rust | Language::Cpp | Language::CSharp) || src_file.language.is_js())
-            .then(|| calls.by_number()),
+        calls: matches!(src_file.language, Language::Rust | Language::Cpp | Language::CSharp).then(|| calls.by_number()),
         calls_by_line: Default::default(),
         call_types: Default::default(),
         waiting: Default::default(),

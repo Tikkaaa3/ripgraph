@@ -3439,6 +3439,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if rty.contains("::") && is_swift(file_id) {
             rty = calls::swift_plain(rty, &known_class_names, &swift_aliases);
         }
+        // `CargoResult<Package`: `type CargoResult<T> = Result<T, ..>`.
+        if let Some((alias, held)) = rty.split_once('<').filter(|(alias, _)| alias.ends_with("Result")) {
+            rty = if known_class_names.contains(alias) { alias } else { held };
+        }
         if rty == "Self" {
             if let Some((owner, _)) = qname
                 .rsplit_once_cc()
