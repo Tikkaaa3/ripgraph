@@ -2040,3 +2040,44 @@ fn a_cpp_overload_of_the_file_is_not_the_only_one() {
     assert_eq!(of("helper.cpp", "HexStr"), [(vec!["helper.cpp:HexStr".to_owned()], CallResult::Capped)]);
     assert_eq!(of("alone.cpp", "HexStr"), [(vec!["alone.cpp:HexStr".to_owned()], CallResult::Linked)]);
 }
+
+/// C++: `Box a(1);`, `Box b{x, 2};` and `Box{1, x}` call the constructor. So does `Box c(x);` where
+/// `x` is a variable; without one it declares a function.
+#[test]
+fn a_cpp_object_is_made_without_new() {
+    let header = "class Box {\n public:\n  Box(int a);\n  Box(int a, int b);\n};\nstruct Plain { int a; int b; };\nenum class Kind { One, Two };\nint count(int n);\n";
+    let source = "#include \"box.h\"\nBox::Box(int a) {}\nBox::Box(int a, int b) {}\nint count(int n) { return n; }\n";
+    let used = "#include \"box.h\"\nusing Crate = Box;\nBox make(Plain);\nvoid run(const int& x, int* z) {\n  Box a(1);\n  Box b{x, 2};\n  Box c(x);\n  Box d();\n  Box e(int);\n  Box f(Plain);\n  Box g = Box(1);\n  Box h(1), i{x, 2};\n  auto j = Box{1, x};\n  Box k(count(x));\n  Plain l{1, 2};\n  Crate m(1, 2);\n  Kind n{Kind::One};\n  for (int o = 0; o < 3; o++) {\n    Box p(o);\n  }\n  Box q(late);\n  int late = 1;\n}\n";
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("box.h", header), ("box.cpp", source), ("use.cpp", used)]);
+    let symbols = store.all_symbols().unwrap();
+    let lines = symbols.iter().map(|s| (s.id, (s.qualified_name.clone(), s.start_line))).collect::<std::collections::HashMap<_, _>>();
+    let edges = store.all_edges().unwrap();
+    let at = |line: usize| {
+        let to = edges.iter().filter(|e| e.line == Some(line) && e.kind == ripgraph::model::EdgeKind::Calls);
+        let mut to: Vec<_> = to.filter_map(|e| lines.get(&e.dst_symbol_id?)).map(|(name, line)| format!("{name}:{line}")).collect();
+        to.sort();
+        to.join(" ")
+    };
+    let (one, two) = ("Box:1 Box::Box:2", "Box:1 Box::Box:3");
+    for (line, made) in [(5, one), (6, two), (7, one), (11, one), (13, two), (16, two), (19, one)] {
+        assert_eq!(at(line), made, "line {line}");
+    }
+    assert_eq!(at(12), "Box:1 Box::Box:2 Box::Box:3");
+    assert_eq!(at(14), "Box:1 Box::Box:2 count:4");
+    assert_eq!(at(15), "Plain:6");
+    assert_eq!(at(17), "Kind:7");
+    // Functions, and a name that is no variable yet.
+    for line in [3, 8, 9, 10, 21] {
+        assert_eq!(at(line), "", "line {line}");
+    }
+}
+
+/// A class with many constructors that fit: none is linked, and each knows of the call.
+#[test]
+fn a_cpp_class_with_many_constructors_keeps_the_call_open() {
+    let made: String = ('A'..='G').map(|ty| format!("  Any({ty} value) {{}}\n")).collect();
+    let header = format!("class Any {{\n public:\n{made}}};\n");
+    let calls = links(&[("any.h", &header), ("use.cpp", "#include \"any.h\"\nvoid run(int x) {\n  Any a(x);\n}\n")], "use.cpp", "Any");
+    assert_eq!(calls, [(vec!["any.h:Any".to_owned()], CallResult::Capped)]);
+}

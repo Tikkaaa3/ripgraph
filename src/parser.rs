@@ -13506,6 +13506,104 @@ fn cpp_receiver<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>, depth: usize) 
     clean_receiver(ctx.text(node).trim())
 }
 
+/// The type node, the name node and the arguments of a C++ object that is made without `new`:
+/// `Box box(1);`, `Box box{x, 2};`, `Box{x, 2}`.
+fn cpp_made_object<'t>(node: Node<'t>, kind: &str, ctx: &ExtractCtx<'_, 't>) -> Option<(Node<'t>, Node<'t>, Node<'t>)> {
+    if kind == "compound_literal_expression" {
+        let ty = node.child_by_field_id(ctx.ids.f_type)?;
+        return Some((ty, ty, node.child_by_field_id(ctx.ids.f_value)?));
+    }
+    let declaration = ctx.parent_of(node).filter(|outer| ctx.kind_of(*outer) == "declaration")?;
+    let ty = declaration.child_by_field_id(ctx.ids.f_type)?;
+    let name = node.child_by_field_id(ctx.ids.f_declarator).filter(|name| ctx.kind_of(*name) == "identifier")?;
+    if kind == "init_declarator" {
+        let args = node.child_by_field_id(ctx.ids.f_value)?;
+        let is_list = matches!(ctx.kind_of(args), "argument_list" | "initializer_list");
+        let is_value = args.prev_sibling().is_some_and(|before| ctx.kind_of(before) == "=");
+        return (is_list && !is_value).then_some((ty, name, args));
+    }
+    // `Box box(x);` reads like a function that takes an `x`. In a function, where `x` is a variable,
+    // it makes a `Box`.
+    let block = ctx.parent_of(declaration)?;
+    let args = node.child_by_field_id(ctx.ids.f_parameters)?;
+    let makes = matches!(ctx.kind_of(block), "compound_statement" | "case_statement") && names_a_variable(args, ctx);
+    makes.then_some((ty, name, args))
+}
+
+/// `(x)`, `(count(x), y)`: parameters without a name, one of them a variable.
+fn names_a_variable<'t>(params: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
+    let mut cursor = params.walk();
+    let mut params = params.named_children(&mut cursor);
+    params.any(|param| {
+        let Some(ty) = param.child_by_field_id(ctx.ids.f_type) else { return false };
+        match param.child_by_field_id(ctx.ids.f_declarator) {
+            None => ctx.kind_of(ty) == "type_identifier" && is_cpp_variable(ty, ctx),
+            Some(inner) => {
+                ctx.kind_of(inner) == "abstract_function_declarator"
+                    && inner.child_by_field_id(ctx.ids.f_parameters).is_some_and(|inner| names_a_variable(inner, ctx))
+            }
+        }
+    })
+}
+
+/// Whether the function declares a variable of that name before it: also one of type `int`, which is
+/// no binding.
+fn is_cpp_variable<'t>(name: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
+    let text = ctx.text(name);
+    let names_it = |decl: Node<'t>| {
+        let Some(field) = std::num::NonZeroU16::new(ctx.ids.f_declarator) else { return false };
+        let mut cursor = decl.walk();
+        let mut names = decl.children_by_field_id(field, &mut cursor);
+        names.any(|of| {
+            let of = if ctx.kind_of(of) == "init_declarator" { of.child_by_field_id(ctx.ids.f_declarator) } else { Some(of) };
+            of.and_then(|of| extract_c_declarator_name(of, ctx)).as_deref() == Some(text)
+        })
+    };
+    let mut inner = name;
+    while let Some(outer) = ctx.parent_of(inner) {
+        let head = match ctx.kind_of(outer) {
+            "function_definition" | "lambda_expression" => outer.child_by_field_id(ctx.ids.f_declarator),
+            "for_range_loop" if names_it(outer) => return true,
+            _ => Some(outer),
+        };
+        if let Some(list) = head.map(|head| head.child_by_field_id(ctx.ids.f_parameters).unwrap_or(head)) {
+            let mut cursor = list.walk();
+            let mut before = list.named_children(&mut cursor).take_while(|child| child.start_byte() < inner.start_byte());
+            if before.any(|child| {
+                matches!(ctx.kind_of(child), "declaration" | "parameter_declaration" | "optional_parameter_declaration") && names_it(child)
+            }) {
+                return true;
+            }
+        }
+        if ctx.kind_of(outer) == "function_definition" {
+            return false;
+        }
+        inner = outer;
+    }
+    false
+}
+
+/// `count(x)` in `Box box(count(x));`, which is written like a parameter.
+fn calls_in_cpp_params<'t>(params: Node<'t>, ctx: &mut ExtractCtx<'_, 't>) {
+    let mut cursor = params.walk();
+    for param in params.named_children(&mut cursor) {
+        let given = param.child_by_field_id(ctx.ids.f_declarator).and_then(|inner| inner.child_by_field_id(ctx.ids.f_parameters));
+        let (Some(called), Some(given)) = (param.child_by_field_id(ctx.ids.f_type), given) else { continue };
+        let target = extract_cpp_call_target(called, ctx);
+        if let Some((receiver, callee_name)) = target.filter(|(_, name)| is_ident(name) && !is_cpp_keyword(name)) {
+            ctx.calls.push(ParsedCall {
+                caller_qualified_name: ctx.current_caller(),
+                receiver,
+                callee_name,
+                line: called.start_position().row + 1,
+                arg_count: Some(given.named_child_count().min(254) as u8),
+                labels: None,
+            });
+        }
+        calls_in_cpp_params(given, ctx);
+    }
+}
+
 fn extract_call<'a, 't>(
     node: Node<'t>,
     kind: &str,
@@ -13548,6 +13646,26 @@ fn extract_call<'a, 't>(
                         labels: None,
                     });
                 }
+            }
+            return;
+        }
+        (Language::Cpp, "init_declarator" | "compound_literal_expression" | "function_declarator") => {
+            let Some((ty, name, args)) = cpp_made_object(node, kind, ctx) else { return };
+            let class = ctx.cpp_type(ctx.text(ty), node);
+            if is_ident(&class) && !is_cpp_keyword(&class) {
+                let mut cursor = args.walk();
+                let given = args.named_children(&mut cursor).filter(|arg| ctx.kind_of(*arg) != "comment").count();
+                ctx.calls.push(ParsedCall {
+                    caller_qualified_name: ctx.current_caller(),
+                    receiver: Some("@new".to_string()),
+                    callee_name: class,
+                    line: name.start_position().row + 1,
+                    arg_count: Some(given.min(254) as u8),
+                    labels: None,
+                });
+            }
+            if kind == "function_declarator" {
+                calls_in_cpp_params(args, ctx);
             }
             return;
         }

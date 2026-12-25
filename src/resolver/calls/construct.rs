@@ -33,6 +33,8 @@ pub(super) fn link_new(
         methods_by_class_id, ts_external_bindings, field_type_by_owner,
         ..
     } = repo;
+    let aliased = file.cpp_class_of_alias(callee_name);
+    let callee_name = &aliased.as_deref().map_or(StrRef(callee_name.as_str()), StrRef);
     // C++: `X() : Count(1)` sets the field `Count` of `X`, next to a class of that name.
     if src_file.language == Language::Cpp {
         let class = owner_caller.rsplit_once_cc().map_or("", |(class, _)| class.rsplit_cc().next().unwrap_or(class));
@@ -146,7 +148,7 @@ pub(super) fn link_new(
     let is_ctor_target = |s: &&ResolverSymbol| {
         in_rb_ns(s)
             && (matches!(s.kind, SymbolKind::Class | SymbolKind::Struct)
-            || (src_file.language == Language::Swift && s.kind == SymbolKind::Enum)
+            || (matches!(src_file.language, Language::Swift | Language::Cpp) && s.kind == SymbolKind::Enum)
             || (matches!(
                 src_file.language,
                 Language::JavaScript
@@ -170,6 +172,7 @@ pub(super) fn link_new(
     };
     let mut class_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
     let mut ctor_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
+    let mut left_out = false;
 
     if src_file.language == Language::Kotlin {
         let mut hits = cx.kotlin_in_scope();
@@ -470,8 +473,10 @@ pub(super) fn link_new(
                     methods_by_class_id.get(&(cls.id, cm)).cloned().unwrap_or_default();
                 made.retain(|s| Some(s.id) != src_sym_id);
                 cx.cpp_overloads(&mut made);
-                if made.len() <= 3 {
+                if made.len() <= cpp::MOST_CONSTRUCTORS {
                     ctor_hits.extend(made.into_iter().map(|s| (s, w, reason)));
+                } else {
+                    left_out = true;
                 }
                 continue;
             }
@@ -536,6 +541,10 @@ pub(super) fn link_new(
             line: Some(*line),
             detail: Cow::Borrowed(reason),
         });
+    }
+    if left_out {
+        results.set(CallResult::Capped);
+        return;
     }
     let declared = known_class_names.contains(callee_name.as_str());
     let imported = ts_external_bindings.get(file_id).is_some_and(|names| names.contains(callee_name.as_str()));

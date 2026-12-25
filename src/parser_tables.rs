@@ -430,7 +430,10 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 | Language::C
                 | Language::Cpp,
             "call_expression"
-        ) | (Language::Cpp, "new_expression" | "field_initializer")
+        ) | (
+            Language::Cpp,
+            "new_expression" | "field_initializer" | "init_declarator" | "compound_literal_expression" | "function_declarator"
+        )
             | (Language::Python, "call")
             | (Language::Ruby, "call" | "identifier")
             | (

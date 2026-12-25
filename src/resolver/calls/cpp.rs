@@ -4,6 +4,7 @@ use super::*;
 
 /// More functions that the arguments leave open say nothing about the one that is called.
 const MOST_OVERLOADS: usize = 16;
+pub(super) const MOST_CONSTRUCTORS: usize = 6;
 
 /// What `emplace` gives on a map or a set: `first` is an iterator, `second` no object.
 const INSERTED: &str = "std::inserted<";
@@ -383,7 +384,10 @@ impl<'a> Call<'_, 'a> {
             let mut made: Vec<&ResolverSymbol> =
                 methods_by_class_id.get(&(class.id, class.name())).cloned().unwrap_or_default();
             self.cpp_overloads(&mut made);
-            made.truncate(if made.len() > 3 { 0 } else { 3 });
+            if made.len() > MOST_CONSTRUCTORS {
+                found.overrides_left_out = true;
+                continue;
+            }
             found.resolved.extend(made.into_iter().map(|m| (m, weight, reason)));
         }
     }
@@ -438,6 +442,26 @@ impl<'a> File<'_, 'a> {
     /// What a name stands for that is not the one of a class.
     fn cpp_name_for(&self, name: &str) -> Option<&'a str> {
         self.cpp_name(name)?.filter(|_| !self.repo.known_class_names.contains(name))
+    }
+}
+
+impl File<'_, '_> {
+    /// `using Checker = SignatureChecker<Tx>;` for a class of the repo: `Checker checker(tx)` makes a
+    /// `SignatureChecker`.
+    pub(super) fn cpp_class_of_alias(&self, name: &str) -> Option<String> {
+        if self.src_file.language != Language::Cpp {
+            return None;
+        }
+        let mut ty = self.cpp_name_for(name)?;
+        for _ in 0..4 {
+            let class = ty.split('<').next().unwrap_or(ty);
+            let class = class.rsplit_cc().next().unwrap_or(class);
+            if self.repo.known_class_names.contains(class) && !ty.starts_with("std::") {
+                return Some(class.to_string());
+            }
+            ty = self.cpp_name_for(class)?;
+        }
+        None
     }
 }
 
