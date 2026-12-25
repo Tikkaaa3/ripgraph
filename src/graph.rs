@@ -3893,7 +3893,7 @@ impl CodeGraph {
                 // A constructor shares its type's name (C#, Java, C++), and a name means the type:
                 // the type replaces its constructors.
                 let first = Self::type_of_constructor(first, &hits).unwrap_or(first);
-                // Overloads: every definition of that name in the same file, in line order. A
+                // Overloads: every definition of that name in the same file. A
                 // `file:name` spec without a type also takes same-name members of other types
                 // there (two `validate` methods in one file): the spec cannot tell them apart.
                 let short_in_file = Self::split_path_and_sym(spec).and_then(|(_, sym)| {
@@ -3913,6 +3913,8 @@ impl CodeGraph {
                     .collect();
                 same.sort_by_key(|s| (s.start_line, s.end_line));
                 same.dedup_by_key(|s| (s.start_line, s.end_line));
+                // As for a bare name: a function comes before a field or variable of its name.
+                same.sort_by_key(|s| s.kind.is_non_callable_member());
                 for sym in same {
                     out.push(ResolvedSlice {
                         label: spec.to_string(),

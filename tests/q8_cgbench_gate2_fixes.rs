@@ -110,6 +110,18 @@ fn slice_returns_overloads_and_same_name_members_in_mixed_batches() {
     }
 }
 
+/// `slice file:name`: the functions of that name come before a variable of it.
+#[test]
+fn slice_shows_a_function_before_a_variable_of_its_name() {
+    let tmp = TempDir::new().unwrap();
+    let text = "struct Build {\n    var output: String = \"\"\n\n    func output(for name: String) -> String {\n        return name\n    }\n}\n";
+    write_file(&tmp, "Sources/Lib/Build.swift", text);
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let out = slice(&tmp, &["Sources/Lib/Build.swift:output"]);
+    let at = |lines: &str| out.find(&format!("\"lines\": \"{lines}\"")).unwrap_or_else(|| panic!("{lines}\n{out}"));
+    assert!(at("4-6") < at("2-2"), "{out}");
+}
+
 #[test]
 fn slice_bare_name_prefers_the_called_definition() {
     let tmp = TempDir::new().unwrap();
