@@ -1759,6 +1759,100 @@ fn a_rust_local_has_the_type_of_its_value() {
     assert_eq!(rust_loaded("let gone = other::get(); gone.load();"), ["?"]);
 }
 
+/// Functions without a declared type: what they give is what they return.
+const JS_STORES: &str = "export class Store {\n  constructor() { this.next = null }\n  load() {}\n  copy(other) { return this }\n  clone() { return new this.constructor().copy(this) }\n}\nexport class Shop extends Store { sell() {} }\nexport class Other { load() {} }\nexport class App {\n  constructor() { this.store = new Store(); this.other = new Other() }\n  first() { return this.store }\n  maybe(is) { if (is) return this.store; return null }\n  either(is) { if (is) return this.store; return this.other }\n  inside(list) { list.map(function (it) { return it }); return this.store }\n  later() { return new Promise(done => done(new Store())) }\n}\nexport function make() { return new App() }\nexport const makeOne = () => new App()\n";
+
+fn js_loaded(line: &str) -> Vec<String> {
+    let used = format!("import {{ App, Other, Shop, Store, make, makeOne }} from './stores.js'\nexport async function run(given) {{\n  {line}\n}}\n");
+    loaded(&[("use.js", &used), ("stores.js", JS_STORES)], "use.js")
+}
+
+#[test]
+fn a_js_value_has_the_type_that_a_function_returns() {
+    for (line, class) in [
+        ("make().first().load()", "Store"),
+        ("makeOne().first().load()", "Store"),
+        ("const app = make()\n  app.first().load()", "Store"),
+        ("const store = make().first()\n  store.load()", "Store"),
+        ("new App().maybe(1).load()", "Store"),
+        ("new App().inside([]).load()", "Store"),
+        ("new Store().clone().copy(1).load()", "Store"),
+        // Two types, and a value that comes later: not known.
+        ("new App().either(1).load()", "?"),
+        ("const it = await new App().later()\n  it.load()", "?"),
+        ("const store = given.first(1, 2)\n  given.load()", "?"),
+    ] {
+        assert_eq!(js_loaded(line), [class], "{line}");
+    }
+    // `this` is what the function is called on.
+    let used = "import { Shop } from './stores.js'\nexport function run(copy) {\n  copy = new Shop().clone()\n  copy.sell()\n  new Shop().clone().sell()\n}\n";
+    let to = links(&[("use.js", used), ("stores.js", JS_STORES), ("other.js", "export class Far { sell() {} }\n")], "use.js", "sell");
+    assert_eq!(to[1], (vec!["stores.js:Shop::sell".to_string()], CallResult::Linked));
+}
+
+#[test]
+fn a_ts_call_gives_the_type_that_it_names() {
+    let app = "export interface Type<T> { new (...args: any[]): T }\nexport class Base { load() {} }\nexport class Store { load() {} }\nexport class Module {}\nexport class App {\n  get<TIn = any, TOut = TIn>(token: Type<TIn> | string): TOut { return null }\n  static create<T extends Base>(module: any): Promise<T> { return null }\n}\n";
+    let run = |line: &str| {
+        let used = format!("import {{ App, Base, Module, Store }} from './app';\nexport async function run(app: App) {{\n  {line}\n}}\n");
+        loaded(&[("use.ts", &used), ("app.ts", app)], "use.ts").remove(0)
+    };
+    for (line, class) in [
+        ("app.get(Store).load();", "Store"),
+        ("app.get<Store>('store').load();", "Store"),
+        ("const store = app.get(Store);\n  store.load();", "Store"),
+        ("const store = app.get<Store>('store');\n  store.load();", "Store"),
+        // The module that is given says nothing of the type.
+        ("const made = await App.create(Module);\n  made.load();", "Base"),
+        ("const made = await App.create<Store>(Module);\n  made.load();", "Store"),
+        ("const store = app.get('store');\n  store.load();", "?"),
+    ] {
+        assert_eq!(run(line), class, "{line}");
+    }
+}
+
+#[test]
+fn an_element_of_a_js_list_is_no_list() {
+    let store = "export class Store { load() {} }\n";
+    let used = "import { Store } from './store.js'\nexport class App {\n  constructor() { this.stores = new Array(3) }\n  run() {\n    const stores = this.stores\n    stores[0].load()\n    this.stores[1].load()\n    stores.load()\n    const first = stores[0]\n    first.load()\n  }\n}\n";
+    let results: Vec<_> = links(&[("use.js", used), ("store.js", store)], "use.js", "load").into_iter().map(|(_, result)| result).collect();
+    assert_ne!(results[0], CallResult::Outside);
+    assert_ne!(results[1], CallResult::Outside);
+    assert_eq!(results[2], CallResult::Outside);
+    assert_ne!(results[3], CallResult::Outside);
+    let typed = "import { Other, Store } from './store';\nexport class App {\n  stores: Store[] = [];\n  run() {\n    const stores = this.stores;\n    stores[0].load();\n    const first = this.stores[0];\n    first.load();\n  }\n}\n";
+    let store = "export class Store { load() {} }\nexport class Other { load() {} }\n";
+    assert_eq!(loaded(&[("use.ts", typed), ("store.ts", store)], "use.ts"), ["Store", "Store"]);
+}
+
+#[test]
+fn a_python_value_has_the_type_that_a_function_returns() {
+    let stores = "class Store:\n    def load(self): ...\n    def copy(self):\n        obj = Empty()\n        obj.__class__ = self.__class__\n        return obj\nclass Empty:\n    pass\nclass Shop(Store):\n    def sell(self): ...\nclass Other:\n    def load(self): ...\nclass App:\n    def __init__(self):\n        self.store = Store()\n        self.other = Other()\n    def first(self):\n        return self.store\n    @property\n    def prop(self):\n        return self.store\n    @classmethod\n    def new(cls):\n        return cls()\n    def either(self, x):\n        if x:\n            return self.store\n        return self.other\ndef make():\n    app = App()\n    return app\ndef unknown(x):\n    return x.store\n";
+    let run = |line: &str| {
+        let used = format!("import stores\nfrom stores import App, Other, Shop, Store, make, unknown\ndef run(given):\n    {line}\n");
+        loaded(&[("use.py", &used), ("stores.py", stores)], "use.py").remove(0)
+    };
+    for (line, class) in [
+        ("make().first().load()", "Store"),
+        ("make().prop.load()", "Store"),
+        ("app = make()\n    app.store.load()", "Store"),
+        ("store = make().first()\n    store.load()", "Store"),
+        ("store = App.new().first()\n    store.load()", "Store"),
+        ("store = stores.make().first()\n    store.load()", "Store"),
+        ("Shop().copy().load()", "Store"),
+        ("it = App().either(1)\n    it.load()", "?"),
+        ("it = unknown(given)\n    it.load()", "?"),
+    ] {
+        assert_eq!(run(line), class, "{line}");
+    }
+}
+
+#[test]
+fn a_python_function_that_an_if_replaces_is_still_used() {
+    let text = "class Xml:\n    def add(self, name): ...\ndef load(config):\n    pass\ndef outer(xml: Xml, on):\n    def record(name): ...\n    if on:\n        record = xml.add\n    record(1)\n";
+    assert_eq!(link(&[("a.py", text)], "a.py", "record"), ["a.py:outer::record"]);
+}
+
 #[test]
 fn an_inner_java_class_sees_the_fields_around_it() {
     let stores = "package a;\npublic class Stores {\n  static class Store { void load() {} }\n  static class Other { void load() {} }\n}\n";
@@ -1768,4 +1862,35 @@ fn an_inner_java_class_sees_the_fields_around_it() {
     assert_eq!(links(&files, "a/Use.java", "load").into_iter().map(|(to, _)| to).collect::<Vec<_>>()[2], ["a/Stores.java:Stores::Other::load"]);
     let inner = &links(&files, "a/Use.java", "load")[0];
     assert_eq!(*inner, (vec!["a/Stores.java:Stores::Store::load".to_string()], CallResult::Linked));
+}
+
+/// Sync: a function that another one returns gives another type now.
+#[test]
+fn a_sync_follows_what_a_function_returns() {
+    let copy = |class: &str| format!("import {{ Other }} from './other.js'\nexport class Store {{\n  copy() {{ return new {class}() }}\n  clone() {{ return this.copy() }}\n  load() {{}}\n}}\n");
+    let other = "export class Other { load() {} }\n";
+    let app = "import { Store } from './store.js'\nexport class App {\n  constructor() { this.store = new Store() }\n  first() { return this.store.clone() }\n}\n";
+    let used = "import { App } from './app.js'\nexport function run() {\n  const store = new App().first()\n  store.load()\n}\n";
+    let tmp = TempDir::new().unwrap();
+    drop(index(tmp.path(), &[("app.js", app), ("other.js", other), ("store.js", &copy("Store")), ("use.js", used)]));
+    let found = || links_in(&GraphStore::open(tmp.path()).unwrap(), "use.js", "load").swap_remove(0).0;
+    assert_eq!(found(), ["store.js:Store::load"]);
+    fs::write(tmp.path().join("store.js"), copy("Other")).unwrap();
+    ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(found(), ["other.js:Other::load"]);
+}
+
+/// Sync: an iterator gives another type now.
+#[test]
+fn a_sync_follows_the_items_of_a_rust_iterator() {
+    let walk = |item: &str| format!("use crate::stores::{{Other, Store}};\npub struct Walk;\nimpl Iterator for Walk {{\n    type Item = {item};\n    fn next(&mut self) -> Option<Self::Item> {{ None }}\n}}\n");
+    let stores = "pub struct Store;\nimpl Store { pub fn load(&self) {} }\npub struct Other;\nimpl Other { pub fn load(&self) {} }\n";
+    let used = "mod stores;\nmod walk;\nuse walk::Walk;\npub fn run(walk: Walk) {\n    for store in walk {\n        store.load();\n    }\n}\n";
+    let tmp = TempDir::new().unwrap();
+    drop(index(tmp.path(), &[("src/lib.rs", used), ("src/stores.rs", stores), ("src/walk.rs", &walk("Store"))]));
+    let found = || links_in(&GraphStore::open(tmp.path()).unwrap(), "src/lib.rs", "load").swap_remove(0).0;
+    assert_eq!(found(), ["src/stores.rs:Store::load"]);
+    fs::write(tmp.path().join("src/walk.rs"), walk("Other")).unwrap();
+    ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(found(), ["src/stores.rs:Other::load"]);
 }

@@ -67,6 +67,8 @@ pub(super) struct Repo<'a> {
     pub(super) go_fields: &'a HashMap<(&'a str, &'a str), Vec<(i64, &'a str)>>,
     pub(super) field_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) fn_return_type_by_owner: &'a HashMap<(&'a str, &'a str), &'a str>,
+    /// JS, Python: the path to what a method returns, from its class on: `this.copy()`.
+    pub(super) fn_return_paths: &'a HashMap<(&'a str, &'a str), &'a str>,
     pub(super) fn_return_owner_conflicts: &'a HashSet<(&'a str, &'a str)>,
     pub(super) fn_return_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) free_fn_return_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
@@ -662,6 +664,8 @@ pub(super) struct Call<'c, 'a> {
     recv_is_call: bool,
     /// The path to a receiver that is not just a name: `self.app.store`. Empty when a step has no name.
     path: Option<&'c str>,
+    /// JS: the receiver is an element of it: `mixers[0].run()`.
+    is_element: bool,
     /// Rust and C++: the number of the call whose result is the receiver.
     made_receiver: Option<usize>,
     /// Swift: the path to the receiver when there is a call in it.
@@ -692,6 +696,13 @@ impl<'c, 'a> Call<'c, 'a> {
         let receiver_s = plain_receiver;
         let path = path.flatten();
         let &File { repo, src_file, file_id, file_fn_scopes, .. } = file;
+        // `mixers[0].run()`: the path is the one of the list.
+        let list = path.filter(|_| src_file.language.is_js()).and_then(|path| path.strip_suffix("[]"));
+        let is_element = list.is_some();
+        let path = match list.map(|list| list.trim_end_matches('.')) {
+            Some(list) => Some(list).filter(|list| list.is_empty() || list.contains('.')),
+            None => path,
+        };
         let &Repo { sym_by_file_qname, syms_by_name, syms_by_file_name, swift_sigs, swift_props, .. } = repo;
         let caller_qname = &StrRef(caller_qname_s);
         // PHP marks `$this->x()` receivers as `x()`: a call result, typed only by `x`'s
@@ -874,6 +885,7 @@ impl<'c, 'a> Call<'c, 'a> {
             rb_new_ns,
             recv_is_call,
             path,
+            is_element,
             made_receiver,
             swift_value,
             csharp_value,

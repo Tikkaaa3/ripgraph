@@ -79,6 +79,11 @@ pub(super) fn without_receiver<'a>(
         {
             return Some(cx.file.outside(&[callee_name.as_str()]));
         }
+        // `const toHalfFloat = DataUtils.toHalfFloat;`
+        let is_imported_member = |tag: &str| {
+            let path = &tag[crate::parser::VALUE_PATH.len()..];
+            path.split_once('.').is_some_and(|(on, name)| name == callee_name.as_str() && file_imp_binds.is_some_and(|binds| binds.get(on).is_some()))
+        };
         if let Some(local_tag) = cx.lookup_local_bind(callee_name) {
             if let Some(target_q) = local_tag.strip_prefix("@fn:") {
                 if let Some(dst) = sym_by_file_qname.get(&(*file_id, target_q)) {
@@ -91,6 +96,7 @@ pub(super) fn without_receiver<'a>(
                     return Some(CallResult::LocalValue);
                 }
             } else if local_tag == "@local"
+                || local_tag.starts_with(crate::parser::VALUE_PATH) && cx.is_fn_scope_bound(callee_name) && !is_imported_member(local_tag)
                 || local_tag.starts_with(crate::parser::JS_LIKELY)
                 || local_tag == crate::parser::TS_PATTERN_LOCAL_TAG
                 || local_tag.starts_with("@obj")

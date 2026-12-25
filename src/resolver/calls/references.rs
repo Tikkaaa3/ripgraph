@@ -164,7 +164,7 @@ pub(super) fn link_property_read(
     results: &mut CallResults,
 ) {
     let &Call { file, ref callee_name, ref line, src_sym_id, src_is_test, owner_caller, .. } = cx;
-    let &File { repo, src_file, file_id, file_imports, ref recv_types, .. } = file;
+    let &File { repo, src_file, file_id, file_imports, .. } = file;
     let &Repo {
         file_by_id, syms_by_name, syms_by_file_name, syms_by_type_method, supertypes_by_class,
         class_bases, py_property_ids, py_property_names, py_plain_attr_names,
@@ -222,12 +222,6 @@ pub(super) fn link_property_read(
             }
         }
     } else {
-        let resolve_fn_ret = |fname: &str| -> Option<String> {
-            recv_types.ret(caller_owner.as_deref(), fname).map(|(t, _)| t.to_string())
-        };
-        let resolve_field_ty = |fname: &str| -> Option<String> {
-            recv_types.field(caller_owner.as_deref(), fname).map(|(t, _)| t.to_string())
-        };
         let raw_local_bind = cx.lookup_recv_bind(prop_tail);
         if raw_local_bind
             .as_deref()
@@ -237,16 +231,7 @@ pub(super) fn link_property_read(
             results.set(CallResult::Reference);
             return;
         }
-        let resolved_local_bind = match raw_local_bind {
-            Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
-            Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
-            Some(s) if s == "@local" || s.starts_with("@fn:") || s.starts_with(crate::parser::GO_VALUE) => None,
-            other => other.map(str::to_string),
-        };
-        let inferred_type = resolved_local_bind
-            .or_else(|| resolve_field_ty(prop_tail))
-            .or_else(|| resolve_fn_ret(prop_tail));
-        if let Some(type_name) = inferred_type {
+        if let Some((type_name, is_guess)) = property_owner(cx, prop_tail, caller_owner.as_deref()) {
             let clean_type = type_name
                 .split('<')
                 .next()
@@ -297,7 +282,7 @@ pub(super) fn link_property_read(
                     .map(|c| c.is_ascii_uppercase())
                     .unwrap_or(false)
             {
-                prop_known_external = true;
+                prop_known_external = !is_guess;
             }
         }
         // Fallback for untyped receivers: NEVER guess by name alone when `self.<attr> = ...`
@@ -410,6 +395,23 @@ pub(super) fn link_property_read(
 }
 
 /// Setter writes (`@prop_set:<recv>`), as `link_property_read`.
+/// The type of `name` in `name.property`, and whether it is a guess.
+fn property_owner(cx: &Call, name: &str, owner: Option<&str>) -> Option<(String, bool)> {
+    let types = &cx.file.recv_types;
+    let named = |found: Option<(&str, TySource)>| found.map(|(ty, src)| (ty.to_string(), src == TySource::Guess));
+    let bound = match cx.lookup_recv_bind(name) {
+        Some(bound) if bound.starts_with("@ret:") => named(types.ret(owner, &bound[5..])),
+        Some(bound) if bound.starts_with("@field:") => named(types.field(owner, &bound[7..])),
+        Some(bound) if bound.starts_with(crate::parser::VALUE_PATH) => {
+            let found = cx.value_type(&bound[crate::parser::VALUE_PATH.len()..], owner);
+            found.map(|(ty, src)| (ty, src != TySource::Hierarchy))
+        }
+        Some(bound) if bound == "@local" || bound.starts_with("@fn:") || bound.starts_with(crate::parser::GO_VALUE) => None,
+        other => other.map(|ty| (ty.to_string(), false)),
+    };
+    bound.or_else(|| named(types.field(owner, name))).or_else(|| named(types.ret(owner, name)))
+}
+
 pub(super) fn link_property_write(
     cx: &Call,
     set_recv_raw: &str,
@@ -417,7 +419,7 @@ pub(super) fn link_property_write(
     results: &mut CallResults,
 ) {
     let &Call { file, ref callee_name, ref line, src_sym_id, src_is_test, owner_caller, .. } = cx;
-    let &File { repo, src_file, file_id, file_imports, ref recv_types, .. } = file;
+    let &File { repo, src_file, file_id, file_imports, .. } = file;
     let &Repo {
         file_by_id, syms_by_type_method, supertypes_by_class, class_bases, py_setter_ids,
         py_setter_names,
@@ -471,23 +473,7 @@ pub(super) fn link_property_write(
             }
         }
     } else {
-        let resolve_fn_ret = |fname: &str| -> Option<String> {
-            recv_types.ret(caller_owner.as_deref(), fname).map(|(t, _)| t.to_string())
-        };
-        let resolve_field_ty = |fname: &str| -> Option<String> {
-            recv_types.field(caller_owner.as_deref(), fname).map(|(t, _)| t.to_string())
-        };
-        let raw_local_bind = cx.lookup_local_bind(set_tail);
-        let resolved_local_bind = match raw_local_bind {
-            Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
-            Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
-            Some(s) if s.starts_with('@') => None,
-            other => other.map(str::to_string),
-        };
-        let inferred_type = resolved_local_bind
-            .or_else(|| resolve_field_ty(set_tail))
-            .or_else(|| resolve_fn_ret(set_tail));
-        if let Some(type_name) = inferred_type {
+        if let Some((type_name, _)) = property_owner(cx, set_tail, caller_owner.as_deref()) {
             let clean_type = type_name
                 .split('<')
                 .next()

@@ -965,6 +965,7 @@ fn parse_file_from_bytes_inner(
         cs_type_aliases: HashMap::new(),
         cs_mock_lambdas: Vec::new(),
         returned_idents: FastSet::default(),
+        returned: FastMap::default(),
         local_obj_return_idents: FastMap::default(),
         ts_method_last_idx: FastMap::default(),
         ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),
@@ -1226,6 +1227,13 @@ fn parse_file_from_bytes_inner(
     if !ctx.loaded_imports.is_empty() {
         add_loaded_imports(std::mem::take(&mut ctx.loaded_imports), &ctx.symbols, &mut ctx.imports);
     }
+
+    let mut returned: Vec<(String, String)> = ctx.returned.drain().filter_map(|(function, ty)| Some((function, ty?))).collect();
+    returned.sort_unstable();
+    ctx.field_types.extend(returned.into_iter().map(|(function, ty)| {
+        let (owner, name) = function.rsplit_once_cc().unwrap_or(("", &function));
+        (owner.to_string(), format!("{RETURNED}{name}"), ty)
+    }));
 
     ParseOutcome::Parsed(ParsedFile {
         rel_path: rel_path.to_string(),
@@ -1984,6 +1992,8 @@ struct ExtractCtx<'a, 't> {
     /// inside the range calls the mocked type.
     cs_mock_lambdas: Vec<(usize, usize, String, String)>,
     returned_idents: FastSet<(String, String)>,
+    /// JS, Python: what the `return` statements of a function without a declared type give.
+    returned: FastMap<String, Option<String>>,
     local_obj_return_idents: FastMap<(String, String), Vec<String>>,
     ts_method_last_idx: FastMap<String, usize>,
     ts_class_body_methods: std::cell::RefCell<FastMap<usize, FastSet<String>>>,
@@ -11287,12 +11297,7 @@ fn extract_py_rhs_binding(val: Node, ctx: &ExtractCtx) -> Option<String> {
             });
     }
     if ctx.kind_of(inner) == "attribute" {
-        let raw = ctx.text(inner).trim();
-        if let Some(attr) = raw.strip_prefix("self.") {
-            if is_ident(attr) {
-                return Some(format!("@field:{}", attr));
-            }
-        }
+        return value_type(inner, ctx);
     }
     if ctx.kind_of(inner) == "identifier" {
         let ident = ctx.text(inner).trim();
@@ -11356,7 +11361,7 @@ fn extract_py_rhs_binding(val: Node, ctx: &ExtractCtx) -> Option<String> {
                     | "object"
             )
         {
-            return Some(format!("@ret:{}", tail));
+            return value_type(inner, ctx).or_else(|| Some(format!("@ret:{}", tail)));
         }
     }
     None
@@ -12152,6 +12157,13 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         }
                     }
                 }
+                // `const app = createApp()`, `const { app } = this;`
+                if !ts_is_module_load_value(val, ctx) && matches!(ctx.kind_of(val), "call_expression" | "member_expression" | "subscript_expression" | "await_expression") {
+                    if let Some(ty) = value_type(val, ctx) {
+                        ctx.bind_local(var_name, ty);
+                        return;
+                    }
+                }
                 // `const current = first`
                 if let Some(ty) = (ctx.kind_of(val) == "identifier").then(|| ctx.lookup_local_type(ctx.text(val))).flatten() {
                     if !ty.starts_with('@') && ctx.js_block_lines().is_some() | !ctx.active_fn_stack.is_empty() {
@@ -12369,6 +12381,13 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     }
                 }
             }
+            let body = node.child_by_field_id(ctx.ids.f_body).filter(|body| ctx.kind_of(*body) != "statement_block");
+            if body.is_some() {
+                record_returned(body, ctx);
+            }
+        }
+        (Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Python, "return_statement") => {
+            record_returned(node.named_child(0), ctx);
         }
         // Python untyped default parameter (`def __init__(self, highlighter=ReprHighlighter())`)
         (Language::Python, "default_parameter") => {
@@ -12466,6 +12485,17 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) else {
                 return;
             };
+            // `obj = Empty(); obj.__class__ = self.__class__`
+            if let Some(var) = ctx.text(lhs).strip_suffix(".__class__").filter(|var| is_ident(var) && *var != "self") {
+                let class = node.child_by_field_id(ctx.ids.f_right).map_or("", |class| ctx.text(class));
+                let name = class.rsplit('.').next().unwrap_or(class);
+                if class == "self.__class__" {
+                    ctx.bind_local(var, format!("{VALUE_PATH}self"));
+                } else if is_ident(name) && name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    ctx.bind_local(var, name.to_string());
+                }
+                return;
+            }
             if ctx.kind_of(lhs) != "identifier" {
                 return;
             }
@@ -12474,6 +12504,15 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 return;
             }
             let ann_ty = node.child_by_field_id(ctx.ids.f_type).and_then(|ty| python_type(ty, ctx));
+            // `def record(..)` and then, in an `if`, `record = xml.add`: it can be either.
+            let function = ctx.active_fn_stack.last();
+            let is_function = function.is_some_and(|function| {
+                let of_function = |s: &&ParsedSymbol| s.qualified_name.strip_prefix(function.as_str()).is_some_and(|rest| rest.starts_with("::"));
+                ctx.symbols.iter().rev().take_while(of_function).any(|s| s.name == var && s.qualified_name.len() == function.len() + 2 + var.len())
+            });
+            if is_function {
+                return;
+            }
             let rhs_ty = node
                 .child_by_field_id(ctx.ids.f_right)
                 .and_then(|rhs| extract_py_rhs_binding(rhs, ctx));
@@ -14778,6 +14817,71 @@ fn called_on<'t>(function: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t
 /// follows when a step of the path has no name.
 pub(crate) const RECEIVER_PATH: char = '\u{1f}';
 
+/// JS, Python: a field `@ret:clone` holds the type that `clone()` returns, where only its body tells.
+pub(crate) const RETURNED: &str = "@ret:";
+
+/// `return new Store()`, `return this`: what the function around it gives.
+fn record_returned<'t>(value: Option<Node<'t>>, ctx: &mut ExtractCtx<'_, 't>) {
+    let is_fn = |kind: &str| {
+        matches!(
+            kind,
+            "arrow_function" | "function_expression" | "generator_function" | "function_declaration" | "generator_function_declaration"
+                | "method_definition" | "function_definition" | "lambda"
+        )
+    };
+    let Some(&(fn_id, _)) = ctx.fn_nodes.last() else { return };
+    // The one of a closure is none of the indexed function around it.
+    let mut function = None;
+    for &(outer, ..) in ctx.ancestors.iter().rev() {
+        if is_fn(ctx.kind_of(outer)) && function.replace(outer).is_some() {
+            return;
+        }
+        if outer.id() == fn_id {
+            break;
+        }
+    }
+    let is_open = function.is_some_and(|function| function.child_by_field_id(ctx.ids.f_return_type).is_none());
+    let Some(value) = value.filter(|value| is_open && !matches!(ctx.kind_of(*value), "null" | "undefined" | "none")) else { return };
+    let ty = value_type(value, ctx).and_then(|ty| match ty.strip_prefix(VALUE_PATH) {
+        // Any other start means something in this file only.
+        Some(path) => {
+            let first = path.split('.').next().unwrap_or(path);
+            match first.strip_suffix("()") {
+                Some("cls") => Some(format!("{VALUE_PATH}self{}", &path[first.len()..])),
+                Some(class) if first.len() == path.len() && class.starts_with(|c: char| c.is_ascii_uppercase()) => Some(class.to_string()),
+                _ => (matches!(first, "this" | "self" | "cls") || first.starts_with('=')).then_some(ty),
+            }
+        }
+        None => (!ty.starts_with('@')).then_some(ty),
+    });
+    // What it gives is not known.
+    let ty = ty.filter(|ty| ty != "Promise");
+    let all = ctx.returned.entry(ctx.active_fn_stack.last().cloned().unwrap_or_default()).or_insert_with(|| ty.clone());
+    if *all != ty {
+        *all = None;
+    }
+}
+
+/// What a TypeScript function gives that returns a type parameter, with the bound of that parameter:
+/// `create<T extends App>(module: any): Promise<T>`. With `=` for `:` the first argument tells it
+/// too: `get<T>(token: Type<T>): T`.
+pub(crate) const GIVEN_TYPE: &str = "@given";
+
+/// The type that a call names: `Store` for `app.get<Store>(..)`, `:Store` for `app.get(Store)`.
+fn js_given_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
+    if !ctx.language.is_js() {
+        return None;
+    }
+    let types = call.child_by_field_name("type_arguments");
+    let given = match types {
+        Some(types) => types.named_child(0)?,
+        None => call.child_by_field_id(ctx.ids.f_arguments)?.named_child(0).filter(|first| ctx.kind_of(*first) == "identifier")?,
+    };
+    let name = ctx.text(given).split('<').next()?.trim();
+    let is_type = is_ident(name) && name.starts_with(|c: char| c.is_ascii_uppercase());
+    is_type.then(|| format!("{}{name}", if types.is_some() { "" } else { ":" }))
+}
+
 /// The field that names what an iterator gives: `type Item = Ignore;`.
 pub(crate) const RUST_ITEM: &str = "@item";
 
@@ -14790,7 +14894,7 @@ fn with_path(receiver: String, on: Option<Node>, ctx: &ExtractCtx) -> String {
     match on.and_then(|on| receiver_path(on, ctx)) {
         Some(path) => {
             // `new App().store` is not `App`. `new App().setPath()` mostly is.
-            let last = path.rsplit_once('.').map(|(_, last)| last).filter(|last| ctx.language.is_js() && !last.ends_with("()"));
+            let last = path.rsplit_once('.').map(|(_, last)| last).filter(|last| ctx.language.is_js() && !last.ends_with([')', ']']) && !last.starts_with('@'));
             format!("{}{RECEIVER_PATH}{path}", last.unwrap_or(&receiver))
         }
         None => receiver,
@@ -14805,6 +14909,7 @@ fn receiver_path(on: Node, ctx: &ExtractCtx) -> Option<String> {
             | "reference_expression" | "unary_expression" => at.named_child(at.named_child_count().checked_sub(1)? as u32)?,
             "attribute" | "member_expression" | "field_expression" => return Some(value_path(at, ctx).unwrap_or_default()),
             "index_expression" | "struct_expression" if ctx.language == Language::Rust => return Some(value_path(at, ctx).unwrap_or_default()),
+            "subscript_expression" => return Some(value_path(at, ctx).unwrap_or_else(|| "[]".to_string())),
             "call" | "call_expression" => {
                 let function = at.child_by_field_id(ctx.ids.f_function)?;
                 if ctx.language == Language::Go {
@@ -14867,6 +14972,11 @@ fn value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
                 }
                 at.named_child(0)?
             }
+            // `mixers[0]` is no `Array`.
+            "subscript_expression" if ctx.language.is_js() => {
+                steps.push("[]".to_string());
+                at.named_child(0)?
+            }
             "struct_expression" | "type_cast_expression" => {
                 let ty = at.child_by_field_id(if ctx.kind_of(at) == "struct_expression" { ctx.ids.f_name } else { ctx.ids.f_type })?;
                 // `Message::Fixing { .. }` is a `Message`.
@@ -14886,12 +14996,22 @@ fn value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
             }
             // `new Matrix3()` is what a call of the class gives.
             "new_expression" => {
-                let class = at.child_by_field_id(ctx.ids.f_constructor).filter(|class| ctx.kind_of(*class) == "identifier")?;
-                steps.push(format!("{}()", ctx.text(class)));
+                let class = at.child_by_field_id(ctx.ids.f_constructor)?;
+                steps.push(match ctx.text(class) {
+                    "this.constructor" => "this".to_string(),
+                    // It has the members of any other value.
+                    "Proxy" => return None,
+                    name if ctx.kind_of(class) == "identifier" => format!("{name}()"),
+                    _ => return None,
+                });
                 break;
             }
             "call" | "call_expression" => {
                 let mut function = at.child_by_field_id(ctx.ids.f_function)?;
+                // TypeScript: `await app.get<Store>()` is read as `(await app.get)<Store>()`.
+                if ctx.kind_of(function) == "await_expression" {
+                    function = function.named_child(0)?;
+                }
                 if let Some(on) = called_on(function, ctx) {
                     let name = called_name(function, ctx)?;
                     // `err.downcast_ref::<GitError>()`
@@ -14905,6 +15025,9 @@ fn value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
                         }
                         steps.push(format!("={ty}"));
                         break;
+                    }
+                    if let Some(given) = js_given_type(at, ctx) {
+                        steps.push(format!("@{given}"));
                     }
                     steps.push(format!("{name}()"));
                     on
@@ -16789,6 +16912,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         cs_type_aliases: HashMap::new(),
         cs_mock_lambdas: Vec::new(),
         returned_idents: FastSet::default(),
+        returned: FastMap::default(),
         local_obj_return_idents: FastMap::default(),
         ts_method_last_idx: FastMap::default(),
         ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),

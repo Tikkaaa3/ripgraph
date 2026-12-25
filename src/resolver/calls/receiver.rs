@@ -86,8 +86,15 @@ pub(super) fn on_receiver<'a>(
     if let Some(result) = on_swift_module(cx, receiver, found, barrel_cache) {
         return Some(result);
     }
-    on_imported_name(cx, receiver, found, barrel_cache);
-    on_static_member(cx, receiver, found);
+    // `new App().first().load()` is no call on `App`, nor `app.store.load()` one on a module `store`.
+    // For `makeLogger().info()` the import has the function, and what is in it.
+    let has_steps = |path: &&str| path.contains('.') && has_paths(cx.file.src_file.language);
+    let steps = cx.path.filter(|_| found.resolved.is_empty()).filter(has_steps);
+    let owner = cx.owner_caller.rsplit_once_cc().map(|(owner, _)| owner);
+    if steps.and_then(|path| cx.path_type(path, owner, 0)).is_none() {
+        on_imported_name(cx, receiver, found, barrel_cache);
+        on_static_member(cx, receiver, found);
+    }
     if found.resolved.is_empty() {
         on_type(cx, receiver, found, barrel_cache);
     }
@@ -106,6 +113,11 @@ pub(super) fn on_receiver<'a>(
         }
     }
     None
+}
+
+/// The languages whose receivers have the path to their value.
+fn has_paths(language: Language) -> bool {
+    language.is_js() || matches!(language, Language::Python | Language::Rust)
 }
 
 /// Ruby: `x.name = v`.

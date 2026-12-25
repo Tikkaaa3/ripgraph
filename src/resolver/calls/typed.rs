@@ -243,11 +243,16 @@ fn receiver_type<'a>(
             Language::Cpp | Language::Swift | Language::CSharp => b.starts_with('@'),
             _ => false,
         });
-    let is_unknown = !recv_raw.contains('.') && !recv_is_call && !is_member && raw_local_bind.is_none_or(|b| b == "@local");
+    let is_unknown = !recv_raw.contains('.') && !recv_is_call && !is_member && raw_local_bind.is_none_or(|b| b == "@local" || src_file.language.is_js() && b.starts_with(crate::parser::VALUE_PATH));
+    let is_path = src_file.language.is_js() && raw_local_bind.as_deref().is_some_and(|b| b.starts_with(crate::parser::VALUE_PATH));
     let type_elsewhere = || cx.type_elsewhere(recv_tail).filter(|_| is_unknown).map(|ty| (ty.to_string(), TySource::Guess));
     found.recv_member_root = raw_local_bind
         .as_deref()
-        .and_then(|s| s.strip_prefix("@member:"))
+        // `const env = server.environments.ssr` with a `server: Server`
+        .and_then(|s| s.strip_prefix("@member:").or_else(|| {
+            let (root, steps) = s.strip_prefix(crate::parser::VALUE_PATH)?.strip_prefix('=')?.split_once('.')?;
+            (src_file.language.is_js() && !steps.contains('(')).then_some(root)
+        }))
         .map(str::to_string);
 
     // Local object literal (`const mock = { ping: () => 5 }; mock.ping()` or
@@ -286,7 +291,10 @@ fn receiver_type<'a>(
             if src_file.language == Language::Swift {
                 cx.swift_path_type(path, caller_owner_ref, 0).map(|ty| (ty, TySource::Hierarchy))
             } else {
-                cx.value_type(path, caller_owner_ref)
+                // A guess that has no such member is a wrong one, and hides what the other rules find.
+                let has_it = |class: &str| syms_by_type_method.contains_key(&(class, callee_name.as_str()));
+                let is_likely = |ty: &str| src_file.language == Language::Rust || has_it(ty) || recv_types.above(ty).iter().any(|class| has_it(class));
+                cx.value_type(path, caller_owner_ref).filter(|(ty, src)| *src == TySource::Hierarchy || is_likely(ty))
             }
         }
         Some(s) if s.starts_with(crate::parser::JS_LIKELY) => {
@@ -478,8 +486,9 @@ fn receiver_type<'a>(
                 }
                 cx.cpp_type_of(&recv_raw, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
             })
-            .or(resolved_local_bind)
+            .or_else(|| resolved_local_bind.clone().filter(|(_, src)| !is_path || *src == TySource::Hierarchy))
             .or_else(|| if src_file.language.is_js() { type_elsewhere() } else { None })
+            .or_else(|| resolved_local_bind.filter(|_| is_path))
             .or_else(|| {
                 // `gArgs.GetArg()`, `Params().GetConsensus()`: a prototype has the type its
                 // function returns.
@@ -641,7 +650,9 @@ fn receiver_type<'a>(
             })
     };
 
-    let inferred_type = if go_elem_recv {
+    let inferred_type = if cx.is_element {
+        inferred_type.and_then(|found| cx.element_type(found))
+    } else if go_elem_recv {
         inferred_type.map(|(ty, src)| {
             let short = ty.trim_start_matches('*');
             let short = short.rsplit('.').next().unwrap_or(short);

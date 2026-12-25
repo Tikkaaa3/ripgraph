@@ -616,6 +616,33 @@ pub(super) fn resolve_in_ancestors<'a>(
     Vec::new()
 }
 
+/// `GIVEN_TYPE` with the bound for `create<T extends App>(module: any): Promise<T>`, where `ty` is `T`.
+fn given_type(sig: &str, ty: &str) -> Option<String> {
+    let (head, params) = sig.split_once('(')?;
+    let (_, types) = head.trim_end().strip_suffix('>')?.split_once('<')?;
+    let name = |param: &str| param.split_whitespace().next().unwrap_or("").to_string();
+    let types = crate::swift_args::top_level_split(types, b',');
+    let find = |ty: &str| types.iter().position(|param| name(param) == ty);
+    let mut at = find(ty)?;
+    let default = |at: usize| types[at].split_once(" = ").map(|(_, default)| default.trim());
+    // `get<TInput = any, TResult = TInput>(token: Type<TInput>): TResult`
+    if let Some(same) = default(at).and_then(find) {
+        at = same;
+    }
+    let bound = types[at].split_once(" extends ").map(|(_, bound)| bound).or(default(at)).unwrap_or("");
+    let bound: String = bound.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    let is_class = bound.starts_with(|c: char| c.is_ascii_uppercase()) && bound != "Array" && find(&bound).is_none();
+    let mut depth = 0i32;
+    let end = params.find(|c: char| {
+        depth += i32::from(matches!(c, '(' | '<' | '[' | '{')) - i32::from(matches!(c, ')' | '>' | ']' | '}'));
+        depth < 0 || c == ',' && depth == 0
+    });
+    let first = &params[..end.unwrap_or(params.len())];
+    let is_named = first.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == name(types[at]));
+    // The type arguments of a call are taken as the first one only.
+    (at == 0).then(|| format!("{}{}{}", crate::parser::GIVEN_TYPE, if is_named { '=' } else { ':' }, if is_class { &bound } else { "" }))
+}
+
 /// Extract the primary named return type from a Rust/Python/TS/Go function or method signature
 /// (e.g. `pub fn record(&self) -> &ItemRecord` -> `Some("ItemRecord")`,
 /// `func NewServer(cfg *Config) (*Server, error)` -> `Some("Server")`,
@@ -804,6 +831,9 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
         .unwrap_or(no_generics)
         .trim();
 
+    if let Some(open) = if is_go_sig || is_py_sig { None } else { given_type(trimmed_sig, leaf) } {
+        return Some(open);
+    }
     let valid_first = leaf
         .chars()
         .next()

@@ -1065,6 +1065,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // The cases of Swift enums, with the last name of the enum.
     let mut swift_cases: HashSet<(&str, &str)> = HashSet::new();
     let mut go_outside_tests: HashSet<i64> = HashSet::new();
+    // What a function gives by its `return` statements: file, class, function, type or path.
+    let mut returned: Vec<(i64, &str, &str, &str)> = Vec::new();
     let is_swift = |fid: &i64| file_by_id.get(fid).is_some_and(|f| f.language == Language::Swift);
     for (fid, owner, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_swift(&f.0)) {
         swift_aliases.entry(short_type_name(owner)).or_default().push((*fid, owner, ty));
@@ -1106,6 +1108,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if owner == crate::parser::GO_OUTSIDE_TEST {
             go_outside_tests.insert(*fid);
+            continue;
+        }
+        if let Some(function) = fname.strip_prefix(crate::parser::RETURNED) {
+            returned.push((*fid, owner.as_str(), function, fty));
             continue;
         }
         if let Some(new) = fname.strip_prefix("@alias:") {
@@ -3436,6 +3442,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     for fr in &fn_returns {
         let (file_id, name, qname) = (&fr.file_id, fr.name(), fr.qualified_name());
         let mut rty = fr.return_type();
+        if rty.starts_with(crate::parser::GIVEN_TYPE) {
+            if let Some((owner, _)) = qname.rsplit_once_cc().filter(|_| file_by_id.get(file_id).is_some_and(|f| f.language.is_js())) {
+                returned.push((*file_id, owner, name, rty));
+            }
+            continue;
+        }
         if rty.contains("::") && is_swift(file_id) {
             rty = calls::swift_plain(rty, &known_class_names, &swift_aliases);
         }
@@ -3494,6 +3506,33 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 entry.push((*file_id, rty));
             }
         }
+    }
+
+    // `clone() { return new this.constructor().copy(this) }` gives what the steps of the path give.
+    let mut fn_return_paths: HashMap<(&str, &str), &str> = HashMap::new();
+    for (file_id, owner, name, ty) in returned {
+        let owner = short_type_name(owner);
+        // `const make = () => new Store()` in another function, or in the callback of `describe()`.
+        let owner = if known_class_names.contains(owner) { owner } else { "" };
+        if let Some(path) = ty.strip_prefix(crate::parser::VALUE_PATH).or(ty.starts_with(crate::parser::GIVEN_TYPE).then_some(ty)) {
+            let key = (owner, name);
+            if owner.is_empty() {
+                continue;
+            }
+            if fn_return_type_by_owner.contains_key(&key) || fn_return_paths.insert(key, path).is_some_and(|other| other != path) {
+                fn_return_owner_conflicts.insert(key);
+            }
+            continue;
+        }
+        if owner.is_empty() {
+            free_fn_return_types_by_name.entry(name).or_default().push((file_id, ty));
+        } else {
+            let key = (owner, name);
+            if fn_return_paths.contains_key(&key) || fn_return_type_by_owner.insert(key, ty).is_some_and(|other| other != ty) {
+                fn_return_owner_conflicts.insert(key);
+            }
+        }
+        fn_return_types_by_name.entry(name).or_default().push((file_id, ty));
     }
 
     let mut subclasses_by_base: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -3631,6 +3670,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         field_types_by_name: &field_types_by_name,
         go_fields: &go_fields,
         fn_return_type_by_owner: &fn_return_type_by_owner,
+        fn_return_paths: &fn_return_paths,
         fn_return_owner_conflicts: &fn_return_owner_conflicts,
         fn_return_types_by_name: &fn_return_types_by_name,
         free_fn_return_types_by_name: &free_fn_return_types_by_name,

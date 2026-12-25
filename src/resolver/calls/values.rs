@@ -1,12 +1,21 @@
 //! JS, Python and Rust: the type of a value, step by step: `self.app.store()`.
 
 use super::*;
+use crate::parser::GIVEN_TYPE;
+
+/// `App` for `create<T extends App>(): T` when the call does not name a type.
+fn given_or_bound(ty: String) -> Option<String> {
+    match ty.strip_prefix(GIVEN_TYPE) {
+        Some(open) => open.get(1..).filter(|bound| !bound.is_empty()).map(str::to_string),
+        None => Some(ty),
+    }
+}
 
 impl<'c, 'a> Call<'c, 'a> {
     /// The type at the end of a path that the parser wrote down. Only when every step is proven.
     pub(super) fn path_type(&self, path: &str, owner: Option<&str>, depth: usize) -> Option<String> {
         let &File { repo, src_file, .. } = self.file;
-        let mut steps = path.split('.');
+        let mut steps = path.split('.').peekable();
         let first = steps.next().filter(|first| !first.is_empty())?;
         let is_class = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase()) && repo.known_class_names.contains(name);
         let mut ty = match first.strip_suffix("()") {
@@ -15,7 +24,10 @@ impl<'c, 'a> Call<'c, 'a> {
             None => match self.lookup_recv_bind(first) {
                 Some(bound) => self.bound_type(bound, owner, depth)?,
                 None if is_class(first) => first.to_string(),
-                None => self.imported_variable(first)?,
+                None => match self.imported_module(first) {
+                    Some(module) => self.module_member(module, steps.next()?)?,
+                    None => self.imported_variable(first)?,
+                },
             },
             Some(name) => match name.rsplit_once("::") {
                 Some((path, name)) => self.path_result(path, name, owner)?,
@@ -35,25 +47,53 @@ impl<'c, 'a> Call<'c, 'a> {
             },
         };
         for step in steps {
-            ty = self.step_type(&ty, step)?;
+            ty = match (ty.strip_prefix(GIVEN_TYPE), step.strip_prefix('@')) {
+                (Some(open), Some(given)) => match given.strip_prefix(':') {
+                    None => given.to_string(),
+                    Some(class) if open.starts_with('=') => class.to_string(),
+                    Some(_) => ty,
+                },
+                (None, Some(_)) => ty,
+                (_, None) => self.step_type(&given_or_bound(ty)?, step, depth)?,
+            };
         }
-        Some(ty)
+        given_or_bound(ty)
+    }
+
+    /// JS: `mixers[0]` has the type written for `mixers: Mixer[]`. For `mixer[name]` it is one of a
+    /// member, so this is not proven.
+    pub(super) fn element_type(&self, (list, src): (String, TySource)) -> Option<(String, TySource)> {
+        let is_list = list.ends_with("Array") || matches!(list.as_str(), "Map" | "Set" | "WeakMap" | "Object" | "Record" | "Promise");
+        let is_repo = self.file.repo.known_class_names.contains(list.as_str());
+        (!is_list).then(|| (list, if is_repo && src == TySource::Hierarchy { TySource::Scoped } else { src }))
     }
 
     /// `path_type`, or what the last step gives on any type that has it.
     pub(super) fn value_type(&self, path: &str, owner: Option<&str>) -> Option<(String, TySource)> {
+        if let Some(list) = path.strip_suffix(".[]").filter(|_| self.file.src_file.language.is_js()) {
+            return self.element_type(self.value_type(list, owner)?);
+        }
         if let Some(ty) = self.path_type(path, owner, 1) {
             return Some((ty, TySource::Hierarchy));
         }
         let types = &self.file.recv_types;
+        if let (Language::Python, Some(name)) = (self.file.src_file.language, path.strip_suffix("()").filter(|name| !name.contains('.'))) {
+            return types.ret(None, name).map(|(ty, src)| (ty.to_string(), src));
+        }
         let is_rust = self.file.src_file.language == Language::Rust;
-        let mut steps = path.rsplit('.').skip_while(|step| is_rust && step.strip_suffix("()").is_some_and(crate::parser::rust_step_keeps_type));
+        let is_js = self.file.src_file.language.is_js();
+        let mut steps = path.rsplit('.').skip_while(|step| step.starts_with('@') || is_rust && step.strip_suffix("()").is_some_and(crate::parser::rust_step_keeps_type));
         let last = steps.next().filter(|_| steps.next().is_some())?;
         if is_rust && crate::rust_types::is_common_step(last.trim_end_matches("()")) || last.ends_with("(|)") {
             return None;
         }
-        let given = last.strip_suffix("()").map_or_else(|| types.field(None, last), |name| types.ret(None, name));
-        given.map(|(ty, src)| (ty.to_string(), src))
+        // `get()` is a method of a `Map` too.
+        if is_js && last.strip_suffix("()").is_some_and(|name| self.file.repo.ignored_names.get(&self.file.src_file.language).is_some_and(|names| names.contains(name))) {
+            return None;
+        }
+        // A property is a function to the parser.
+        let given = last.strip_suffix("()").map_or_else(|| types.receiver(None, last, false), |name| types.ret(None, name));
+        given.filter(|(ty, _)| !is_js || self.file.repo.known_class_names.contains(ty)).map(|(ty, src)| (ty.to_string(), src))
     }
 
     /// Rust: what `Shell::new()` or `shell::load()` gives.
@@ -72,7 +112,7 @@ impl<'c, 'a> Call<'c, 'a> {
         let class = if last == "Self" { owner? } else { last };
         let short = class.rsplit_cc().next().unwrap_or(class);
         // A function whose return type is not known makes one of its own type.
-        self.step_type(class, &format!("{name}()"))
+        self.step_type(class, &format!("{name}()"), 0)
             .or_else(|| (!repo.fn_return_owner_conflicts.contains(&(short, name))).then(|| class.to_string()))
     }
 
@@ -93,14 +133,24 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     /// The type of a member of `class`: of the field `store`, or of what `store()` gives.
-    fn step_type(&self, class: &str, step: &str) -> Option<String> {
+    fn step_type(&self, class: &str, step: &str, depth: usize) -> Option<String> {
         let &File { repo, src_file, ref recv_types, .. } = self.file;
         let &Repo { field_owner_conflicts, fn_return_owner_conflicts, .. } = repo;
         let short = class.rsplit_cc().next().unwrap_or(class);
         let sure = |(ty, src): (&str, TySource)| (src == TySource::Hierarchy).then(|| ty.to_string());
         let result = |name: &str| {
             let is_sure = !fn_return_owner_conflicts.contains(&(short, name));
-            recv_types.ret(Some(class), name).filter(|_| is_sure).and_then(sure)
+            let own = repo.fn_return_paths.get(&(short, name)).filter(|_| is_sure);
+            if let Some(path) = own {
+                return self.returned_by_path(path, class, depth);
+            }
+            let given = recv_types.ret(Some(class), name).filter(|_| is_sure).and_then(sure);
+            given.or_else(|| {
+                let above = recv_types.above(class);
+                let is_sure = |class: &str| !fn_return_owner_conflicts.contains(&(class, name));
+                let path = above.iter().filter(|class| is_sure(class)).find_map(|class| repo.fn_return_paths.get(&(*class, name)))?;
+                self.returned_by_path(path, class, depth)
+            })
         };
         if let Some(name) = step.strip_suffix("(|)") {
             let items = self.items_of(class, name);
@@ -122,9 +172,19 @@ impl<'c, 'a> Call<'c, 'a> {
             }
             Some(name) => result(name),
             // A property is a function to the parser.
+            None if step == "[]" => None,
+            None if step == "constructor" && src_file.language.is_js() => Some(class.to_string()),
             None if field_owner_conflicts.contains(&(short, step)) => None,
             None => recv_types.field(Some(class), step).and_then(sure).or_else(|| result(step)),
         }
+    }
+
+    /// What a method of `class` gives that returns `path`: `this.copy()`.
+    fn returned_by_path(&self, path: &str, class: &str, depth: usize) -> Option<String> {
+        if path.starts_with(GIVEN_TYPE) {
+            return Some(path.to_string());
+        }
+        if depth < 4 { self.path_type(path, Some(class), depth + 1) } else { None }
     }
 
     /// Rust: what the iterator `class` gives, as `Iterator<Ignore`. `None` when `class` has its own `step()`.
@@ -155,6 +215,26 @@ impl<'c, 'a> Call<'c, 'a> {
         let mut types = returned.iter().filter(|(file, _)| is_file(*file)).map(|(_, ty)| *ty);
         let first = types.next()?;
         types.all(|ty| ty == first).then(|| first.to_string())
+    }
+
+    /// The file behind the name of a module: `import store`, `import * as store from './store'`.
+    fn imported_module(&self, name: &str) -> Option<i64> {
+        let (file, original) = self.file.file_imp_binds?.get(name)?;
+        original.is_none().then_some(file)
+    }
+
+    /// The type of `Store()`, `make()` or `app` in the file `module`.
+    fn module_member(&self, module: i64, step: &str) -> Option<String> {
+        let &File { repo, .. } = self.file;
+        let name = step.trim_end_matches("()");
+        let is_class = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Class);
+        if repo.syms_by_file_name.get(&(module, name)).is_some_and(|all| all.iter().any(|s| is_class(&s))) {
+            return Some(name.to_string());
+        }
+        if step.ends_with("()") {
+            return self.function_result_in(name, &|file| file == module);
+        }
+        repo.module_bindings.get(&module)?.get(name).filter(|ty| !ty.starts_with('@')).map(|ty| ty.to_string())
     }
 
     /// The type of a variable of another file: `import { app } from './app'`.

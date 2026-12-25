@@ -40,7 +40,7 @@ pub struct SwiftSig {
     pub bits: u8,
 }
 
-fn top_level_split(s: &str, sep: u8) -> Vec<&str> {
+pub(crate) fn top_level_split(s: &str, sep: u8) -> Vec<&str> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -50,7 +50,7 @@ fn top_level_split(s: &str, sep: u8) -> Vec<&str> {
         match b[i] {
             b'(' | b'[' | b'{' | b'<' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
-            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b'>' if i > 0 && matches!(b[i - 1], b'-' | b'=') => {}
             b'>' => depth -= 1,
             b'"' => {
                 // Skip string literals in default values.

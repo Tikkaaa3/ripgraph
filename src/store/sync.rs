@@ -12,6 +12,8 @@ pub(crate) struct SyncInputs {
     aliases: HashMap<String, Vec<(i64, String)>>,
     /// The default arguments that C++ prototypes give, by the name of the function.
     defaults: HashMap<String, Vec<(i64, String, String)>>,
+    /// What Rust iterators give, by their name.
+    items: HashMap<String, Vec<(i64, String)>>,
     routes: HashSet<(i64, String)>,
     supertypes: Vec<(String, String)>,
     /// What each file with such a class imports: the base has the meaning that this gives its name.
@@ -105,7 +107,11 @@ impl GraphStore {
                         inputs.defaults.entry(last_segment(&owner).to_owned()).or_default().push((file, owner, ty));
                         continue;
                     }
-                    let field = field.trim_start_lit(crate::parser::CPP_CLASS_LIKE_FIELD).to_owned();
+                    if field == crate::parser::RUST_ITEM {
+                        inputs.items.entry(last_segment(&owner).to_owned()).or_default().push((file, ty));
+                        continue;
+                    }
+                    let field = field.trim_start_lit(crate::parser::CPP_CLASS_LIKE_FIELD).trim_start_lit(crate::parser::RETURNED).to_owned();
                     inputs.receiver_types.entry(field).or_default().push((file, owner, ty));
                 }
                 for (var, ty) in decoded.module_bindings {
@@ -169,6 +175,8 @@ impl GraphStore {
         }
         classes.extend(rebased.iter().cloned());
         classes.extend(changed_keys(&old.imports, &new.imports));
+        // `for ig in ignore.parents()` names neither the iterator nor what it gives.
+        classes.extend(changed_keys(&old.items, &new.items));
         // A constructor is called by the name of its type, or of a type that inherits it.
         let built: HashSet<String> = changed_defs()
             .filter_map(|d| d.qualified_name.rsplit_once_cc())
@@ -285,6 +293,16 @@ impl GraphStore {
         if !classes.is_empty() {
             types.extend(self.members_of_type(&classes)?);
             types.extend(classes.iter().cloned());
+        }
+        // `clone()` returns `this.copy()`, and `copy()` gives another type now.
+        let mut found: HashSet<String> = types.iter().cloned().collect();
+        for _ in 0..4 {
+            if found.is_empty() {
+                break;
+            }
+            let more = self.functions_returning(&found)?;
+            found = more.into_iter().filter(|name| !types.contains(name)).collect();
+            types.extend(found.iter().cloned());
         }
         if !types.is_empty() {
             let types: HashSet<_> = types.iter().map(String::as_str).collect();
@@ -420,6 +438,24 @@ impl GraphStore {
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             out.extend(resblob::members_of_type(row.get_ref(0)?.as_blob()?, |t| names_any(t, classes))?);
+        }
+        Ok(out)
+    }
+
+    /// JS, Python: functions that return the member `names` of something: `return this.copy()`.
+    fn functions_returning(&self, names: &HashSet<String>) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        if !self.has_resolver_inputs()? {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT r.blob FROM resolver_inputs r JOIN files f ON f.id=r.file_id WHERE f.language IN ('python','javascript','typescript','tsx')",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let is_path = |ty: &str| ty.starts_with(crate::parser::VALUE_PATH) && names_any(ty, names);
+            let found = resblob::members_of_type(row.get_ref(0)?.as_blob()?, is_path)?;
+            out.extend(found.into_iter().filter_map(|name| Some(name.strip_prefix(crate::parser::RETURNED)?.to_owned())));
         }
         Ok(out)
     }

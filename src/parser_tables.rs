@@ -293,7 +293,8 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "optional_parameter"
             | "catch_clause"
             | "for_in_statement"
-            | "arrow_function",
+            | "arrow_function"
+            | "return_statement",
         ) => true,
         (
             Language::JavaScript,
@@ -306,11 +307,12 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "formal_parameters"
             | "catch_clause"
             | "for_in_statement"
-            | "arrow_function",
+            | "arrow_function"
+            | "return_statement",
         ) => true,
         (
             Language::Python,
-            "default_parameter" | "typed_default_parameter" | "as_pattern" | "assignment",
+            "default_parameter" | "typed_default_parameter" | "as_pattern" | "assignment" | "return_statement",
         ) => true,
         (
             Language::Rust,
