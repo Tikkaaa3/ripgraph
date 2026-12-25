@@ -6084,6 +6084,19 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
     }
 }
 
+/// Whether a property has the name of the constructor parameter: `class Zip(sink: Sink) { val sink = Buffered(sink) }`.
+fn kotlin_property_hides(parameter: Node, name: &str, ctx: &ExtractCtx) -> bool {
+    let class = parameter.parent().and_then(|list| list.parent()).and_then(|constructor| constructor.parent());
+    let mut cursor = parameter.walk();
+    let is_property = parameter.children(&mut cursor).any(|part| matches!(ctx.text(part), "val" | "var"));
+    let Some(class) = class.filter(|_| !is_property) else { return false };
+    let mut cursor = class.walk();
+    let Some(body) = class.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "class_body") else { return false };
+    let mut cursor = body.walk();
+    let mut properties = body.named_children(&mut cursor).filter(|part| ctx.kind_of(*part) == "property_declaration");
+    properties.any(|property| extract_kotlin_prop_name_and_type(property, ctx).is_some_and(|(of, _)| of == name))
+}
+
 /// The lambdas around a Kotlin value and the path to it (`with_kotlin_lambdas`).
 pub(crate) fn lambdas_and_path(path: &str) -> (&str, &str) {
     path.strip_prefix('{').and_then(|path| path.split_once('}')).unwrap_or(("", path))
@@ -11881,7 +11894,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
         (Language::Kotlin, "class_parameter") => {
             if ctx.active_fn_stack.is_empty() {
                 if let Some((pname, pty)) = extract_kotlin_param_name_and_type(node, ctx) {
-                    if !pty.is_empty() {
+                    if !pty.is_empty() && !kotlin_property_hides(node, &pname, ctx) {
                         ctx.field_types.push((owner, pname, pty));
                     }
                 }
@@ -13843,7 +13856,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         (Language::Kotlin, "when_entry" | "is_expression") if ctx.is_among_locals() => narrow_kotlin_type(node, ctx),
         (Language::Kotlin, "class_parameter") => {
-            if let Some((pname, pty)) = extract_kotlin_param_name_and_type(node, ctx) {
+            if let Some((pname, pty)) = extract_kotlin_param_name_and_type(node, ctx).filter(|(name, _)| !kotlin_property_hides(node, name, ctx)) {
                 ctx.bind_in_block(ctx.current_caller(), &pname, &pty);
             }
         }

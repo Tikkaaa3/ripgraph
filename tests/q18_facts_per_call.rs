@@ -2878,3 +2878,14 @@ fn a_kotlin_lambda_runs_on_the_class_of_the_whole_name() {
     assert_eq!(links(&files, "Use.kt", "scheme"), [(vec!["Auth.kt:Token::Config::scheme".to_string()], CallResult::Linked)]);
     assert_eq!(links(&files, "Use.kt", "ignore"), [(vec!["Text.kt:TextConfig::ignore".to_string()], CallResult::Guessed)]);
 }
+
+/// Kotlin: `sink` in `class Zip(sink: Sink) { val sink = Buffered(sink) }` is the property, also in `init { .. }`.
+#[test]
+fn a_kotlin_property_hides_the_parameter_that_it_is_made_of() {
+    let io = "package io\ninterface Sink { fun close() }\nclass Buffer { fun put(a: Int) {} }\nclass Other { fun put(a: Int) {} }\nclass Buffered(val from: Sink) {\n    val buffer: Buffer = Buffer()\n    fun close() {}\n}\n";
+    let zip = "package io\nclass Zip(sink: Sink, val last: Sink) {\n    private val sink = Buffered(sink)\n    init {\n        this.sink.buffer.apply { put(1) }\n    }\n    fun end() {\n        sink.close()\n        last.close()\n    }\n}\n";
+    let files = [("Io.kt", io), ("Zip.kt", zip)];
+    let to = |callee: &str| links(&files, "Zip.kt", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("close"), ["Io.kt:Buffered::close", "Io.kt:Sink::close"]);
+    assert_eq!(to("put"), ["Io.kt:Buffer::put"]);
+}
