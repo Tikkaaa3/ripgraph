@@ -1134,9 +1134,10 @@ impl<'c, 'a> Call<'c, 'a> {
         self.nearest_fn_local(var).filter(|ty| crate::parser::says_type(ty))
     }
 
-    /// JS: a variable of a closure or block that is in no indexed function, `describe('..', () => { .. })`.
+    /// JS, Kotlin: a variable of a closure or block that is in no indexed function, `describe('..', () => { .. })`.
     fn js_block_bind(&self, line: usize, var: &str) -> Option<&'c str> {
-        let scopes = self.file.file_fn_scopes.filter(|_| self.file.src_file.language.is_js())?;
+        let language = self.file.src_file.language;
+        let scopes = self.file.file_fn_scopes.filter(|_| language.is_js() || language == Language::Kotlin)?;
         self.type_on(line, scopes.get(crate::parser::CPP_LOOSE_BLOCK)?.get(var)?)
     }
 

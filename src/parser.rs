@@ -2309,7 +2309,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                         | "lambda_parameters" | "lambda_parameter" | "for_statement" | "catch_block"
                 )
             });
-            if types.is_empty() && !is_short && !self.repeated_fns.contains(&scope) {
+            if types.is_empty() && !is_short && scope != CPP_LOOSE_BLOCK && !self.repeated_fns.contains(&scope) {
                 self.binding_lines.insert(self.local_bindings.len(), lines);
                 types.push_str(ty);
             } else {
@@ -2352,9 +2352,10 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     }
 
     fn bind_local(&mut self, var: &str, ty: String) {
-        if self.language.binds_in_blocks() && !self.active_fn_stack.is_empty() {
+        if self.language.binds_in_blocks() && self.is_among_locals() {
             if is_ident(var) && var != "_" {
-                self.bind_in_block(self.current_caller(), var, &ty);
+                let scope = if self.active_fn_stack.is_empty() { CPP_LOOSE_BLOCK.to_string() } else { self.current_caller() };
+                self.bind_in_block(scope, var, &ty);
             }
         } else if is_ident(var) && !ty.is_empty() {
             if self.language.is_js() {
@@ -2363,6 +2364,17 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             let scope = self.current_caller();
             self.push_local_binding(scope, var.to_string(), ty);
         }
+    }
+
+    /// The node of the walk is in a function. Kotlin: or in a lambda outside of all functions,
+    /// `val PipeTest by testSuite { val pipe = Pipe(4) }`.
+    fn is_among_locals(&self) -> bool {
+        let is_loose = || {
+            let around = self.ancestors.iter().rev().skip(1).map(|(node, ..)| self.kind_of(*node));
+            let mut around = around.skip_while(|kind| !matches!(*kind, "lambda_literal" | "anonymous_function" | "class_body" | "enum_class_body"));
+            matches!(around.next(), Some("lambda_literal" | "anonymous_function"))
+        };
+        !self.active_fn_stack.is_empty() || self.language == Language::Kotlin && is_loose()
     }
 
     /// `let path = path ?? home` keeps the type.
@@ -13013,7 +13025,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // Kotlin local properties (`val x: Type`, `val x = Type(...)`) and class parameters
         (Language::Kotlin, "property_declaration") => {
-            if !ctx.active_fn_stack.is_empty() {
+            if ctx.is_among_locals() {
                 if let Some((pname, pty)) = extract_kotlin_prop_name_and_type(node, ctx) {
                     // `val path = path ?: return` keeps the type.
                     let value = node.named_child(node.named_child_count().saturating_sub(1) as u32);
@@ -13025,8 +13037,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
-        (Language::Kotlin, "lambda_parameters" | "for_statement") if !ctx.active_fn_stack.is_empty() => bind_kotlin_names(node, ctx),
-        (Language::Kotlin, "catch_block") if !ctx.active_fn_stack.is_empty() => {
+        (Language::Kotlin, "lambda_parameters" | "for_statement") if ctx.is_among_locals() => bind_kotlin_names(node, ctx),
+        (Language::Kotlin, "catch_block") if ctx.is_among_locals() => {
             if let Some((name, ty)) = extract_kotlin_param_name_and_type(node, ctx) {
                 ctx.bind_local(&name, ty);
             }

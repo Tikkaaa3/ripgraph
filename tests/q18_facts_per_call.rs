@@ -2196,3 +2196,14 @@ fn a_kotlin_name_with_its_package_is_the_one_of_that_package() {
     assert_eq!(links(&files, "src/Tests.kt", "cancel"), [(vec![], CallResult::Outside)]);
     assert_eq!(links(&files, "src/Chain.kt", "start"), [(to("src/Chain.kt:App::start"), CallResult::Linked)]);
 }
+
+/// Kotlin: a local of a lambda that is in no function holds to the end of that lambda.
+#[test]
+fn a_kotlin_local_of_a_loose_lambda_has_its_type() {
+    let base = "package a\nclass Pipe(val size: Int) {\n    fun shut() {}\n}\nclass Door {\n    fun shut() {}\n}\nfun suite(body: () -> Unit) {}\n";
+    let used = "package a\nval pipeTest by suite {\n    test(\"one\") {\n        val it1 = Pipe(4)\n        it1.shut()\n    }\n    test(\"two\") {\n        val it1 = Door()\n        it1.shut()\n    }\n    other.forEach { door: Door -> door.shut() }\n}\nclass Holder {\n    val it1 = make()\n    val all = suite { it1.shut() }\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "shut");
+    let to = |name: &str| (vec![format!("Base.kt:{name}::shut")], CallResult::Linked);
+    assert_eq!(found[..3], [to("Pipe"), to("Door"), to("Door")]);
+    assert_ne!(found[3].1, CallResult::Linked);
+}
