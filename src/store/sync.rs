@@ -322,7 +322,8 @@ impl GraphStore {
                 }
             }
             let hint_changed = |hint: &str| match hint.strip_prefix("@ret:").or_else(|| hint.strip_prefix("@field:")) {
-                Some(name) => types.contains(name),
+                // Go: `store/Open` for `store.Open()`.
+                Some(name) => types.contains(name.rsplit('/').next().unwrap_or(name)),
                 None => {
                     names_any(hint, &classes)
                         // C++: `@made:12:GetTip`, `@of:12:block.header`, Swift: `@path:self.get()`, Go:

@@ -400,7 +400,7 @@ fn property_owner(cx: &Call, name: &str, owner: Option<&str>) -> Option<(String,
     let types = &cx.file.recv_types;
     let named = |found: Option<(&str, TySource)>| found.map(|(ty, src)| (ty.to_string(), src == TySource::Guess));
     let bound = match cx.lookup_recv_bind(name) {
-        Some(bound) if bound.starts_with("@ret:") => named(types.ret(owner, &bound[5..])),
+        Some(bound) if bound.starts_with("@ret:") => named(types.ret(owner, bound[5..].rsplit('/').next().unwrap_or_default())),
         Some(bound) if bound.starts_with("@field:") => named(types.field(owner, &bound[7..])),
         Some(bound) if bound.starts_with(crate::parser::VALUE_PATH) => {
             let found = cx.value_type(&bound[crate::parser::VALUE_PATH.len()..], owner);

@@ -10636,8 +10636,9 @@ fn go_value(value: Node, ctx: &ExtractCtx) -> Option<String> {
                 "selector_expression" => {
                     let of = function.child_by_field_id(ctx.ids.f_operand)?;
                     let name = ctx.text(function.child_by_field_id(ctx.ids.f_field)?);
+                    // `store.Open()`, mostly of a package: `store/Open`.
                     if ctx.kind_of(of) == "identifier" && known(ctx.text(of)).is_none() {
-                        return Some(format!("@ret:{name}"));
+                        return Some(format!("@ret:{}/{name}", ctx.text(of)));
                     }
                     go_step(go_value(of, ctx)?, &format!("{name}()"))
                 }

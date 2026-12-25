@@ -2129,3 +2129,14 @@ fn a_python_class_that_a_package_exports_gives_its_type() {
     let (widget, of_crate) = (vec!["lib/forms/widgets.py:Widget::render".to_owned()], vec!["lib/forms/boxes.py:Crate::render".to_owned()]);
     assert_eq!(found, [widget.clone(), of_crate.clone(), of_crate, widget, vec![]]);
 }
+
+/// Go: `Open()` is the function of the own package, `store.Open()` the one of that package.
+#[test]
+fn a_go_function_gives_the_type_of_its_package() {
+    let agent = "package agent\n\ntype DB struct {\n\tseries *stripes\n}\n\ntype stripes struct{}\n\ntype memSeries struct{}\n\nfunc Open() (*DB, error) { return nil, nil }\n\nfunc (s *stripes) Get(id int) *memSeries { return nil }\n\nfunc (m *memSeries) Name() string { return \"\" }\n";
+    let store = "package store\n\ntype Log struct{}\n\ntype stripes struct{}\n\ntype headSeries struct{}\n\nfunc Open() (*Log, error) { return nil, nil }\n\nfunc (l *Log) Name() string { return \"\" }\n\nfunc (s *stripes) Get(id int) *headSeries { return nil }\n\nfunc (h *headSeries) Name() string { return \"\" }\n";
+    let used = "package agent\n\nimport \"example.com/app/store\"\n\nfunc run() {\n\tdb, _ := Open()\n\tfor i := range 3 {\n\t\ts := db.series.Get(i)\n\t\ts.Name()\n\t}\n\tlog, _ := store.Open()\n\tlog.Name()\n}\n";
+    let files = [("go.mod", "module example.com/app\n"), ("agent/db.go", agent), ("store/log.go", store), ("agent/use.go", used)];
+    let found = links(&files, "agent/use.go", "Name").into_iter().map(|(to, _)| to).collect::<Vec<_>>();
+    assert_eq!(found, [["agent/db.go:memSeries::Name"], ["store/log.go:Log::Name"]]);
+}

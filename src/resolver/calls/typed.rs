@@ -300,9 +300,11 @@ fn receiver_type<'a>(
         Some(s) if s.starts_with(crate::parser::JS_LIKELY) => {
             Some((s[crate::parser::JS_LIKELY.len()..].to_string(), TySource::Guess))
         }
+        Some(s) if src_file.language == Language::Go && (s.starts_with("@ret:") || s.starts_with(crate::parser::GO_VALUE)) => {
+            cx.go_bound_type(s, caller_owner_ref, callee_name.as_str())
+        }
         Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
         Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
-        Some(s) if s.starts_with(crate::parser::GO_VALUE) => cx.go_bound_type(s, caller_owner_ref, callee_name.as_str()),
         Some(s) if src_file.language == Language::Cpp => {
             cx.cpp_bound_type(s, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
         }

@@ -36,7 +36,7 @@ impl<'c, 'a> Call<'c, 'a> {
         let types = &self.file.recv_types;
         let own = |(ty, src): (&str, TySource)| (ty.to_string(), src);
         if let Some(name) = bound.strip_prefix("@ret:") {
-            return types.ret(owner, name).map(own);
+            return self.go_result(name, owner);
         }
         if let Some(name) = bound.strip_prefix("@field:") {
             return types.field(owner, name).map(own);
@@ -54,12 +54,39 @@ impl<'c, 'a> Call<'c, 'a> {
         let mut steps = value.split('.');
         let first = steps.next()?;
         let ty = match (first.strip_suffix("()"), first.strip_prefix('?')) {
-            (Some(name), _) => types.ret(owner, name).map(own),
+            (Some(name), _) => self.go_result(name, owner),
             (_, Some(name)) => types.field(owner, name).map(own),
             _ => Some((first.to_string(), TySource::Hierarchy)),
         };
         let ty = ty?;
         self.go_walk(ty, steps, next).or_else(by_name)
+    }
+
+    /// What `Open()` gives, or `store.Open()` as `store/Open`.
+    fn go_result(&self, name: &str, owner: Option<&str>) -> Option<(String, TySource)> {
+        let (package, name) = name.split_once('/').map_or((None, name), |(package, name)| (Some(package), name));
+        let of_package = self.go_result_of(self.file.repo.free_fn_return_types_by_name, package, name);
+        of_package.map(|ty| (ty, TySource::Hierarchy))
+            .or_else(|| self.file.recv_types.ret(owner, name).map(|(ty, src)| (ty.to_string(), src)))
+    }
+
+    /// The one type that the functions of that name in `package` give, or in the own package.
+    fn go_result_of(&self, results: &HashMap<&str, Vec<(i64, &str)>>, package: Option<&str>, name: &str) -> Option<String> {
+        let &File { repo, src_file, file_id, file_imports, .. } = self.file;
+        let results = results.get(name)?;
+        let folder = parent_dir(&src_file.path);
+        let is_own = |file: &i64| {
+            file == file_id
+                || file_imports.is_some_and(|imports| imports.contains(file))
+                    && repo.file_by_id.get(file).is_some_and(|file| parent_dir(&file.path) == folder)
+        };
+        let files = match package {
+            Some(package) => Some(repo.go_pkg_import_bindings.get(file_id)?.get(package)?),
+            None => None,
+        };
+        let mut types = results.iter().filter(|(file, _)| files.map_or_else(|| is_own(file), |files| files.contains(file))).map(|(_, ty)| *ty);
+        let first = types.next()?;
+        types.all(|ty| ty == first).then(|| first.to_string())
     }
 
     fn go_walk<'p>(&self, start: (String, TySource), steps: impl Iterator<Item = &'p str>, next: &str) -> Option<(String, TySource)> {
@@ -71,7 +98,8 @@ impl<'c, 'a> Call<'c, 'a> {
                 _ if step == "[]" => self.go_element(class, steps.peek().copied().unwrap_or(next)).to_string(),
                 Some(name) => {
                     if self.file.repo.fn_return_owner_conflicts.contains(&(class, name)) {
-                        return None;
+                        ty = self.go_result_of(self.file.repo.fn_return_types_by_name, None, name)?;
+                        continue;
                     }
                     let given = self.file.recv_types.ret(Some(class), name);
                     given.filter(|(_, src)| *src == TySource::Hierarchy)?.0.to_string()
