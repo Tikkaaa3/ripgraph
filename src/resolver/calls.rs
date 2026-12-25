@@ -74,6 +74,7 @@ pub(super) struct Repo<'a> {
     pub(super) fn_return_paths: &'a HashMap<(&'a str, &'a str), &'a str>,
     pub(super) fn_return_owner_conflicts: &'a HashSet<(&'a str, &'a str)>,
     pub(super) fn_return_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
+    pub(super) kotlin_properties: &'a HashSet<&'a str>,
     pub(super) free_fn_return_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) returns_receiver: &'a HashSet<(&'a str, &'a str)>,
     // Imports
@@ -1284,6 +1285,7 @@ pub(super) fn resolve_file<'a>(
         fn_return_type_by_owner: &fn_return_type_by_owner,
         fn_return_owner_conflicts: &fn_return_owner_conflicts,
         fn_return_types_by_name: &fn_return_types_by_name,
+        kotlin_properties: &repo.kotlin_properties,
         class_bases: &class_bases,
         file_id: *file_id,
         file_imports,

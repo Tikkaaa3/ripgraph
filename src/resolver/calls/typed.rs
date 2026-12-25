@@ -576,6 +576,7 @@ fn receiver_type<'a>(
                 let is_result = recv_is_call
                     && (src_file.language == Language::Php || src_file.language == Language::Rust)
                     && recv_fn_call.is_none()
+                    || recv_is_call && src_file.language == Language::Kotlin
                     || cx.path.is_some_and(|path| path.ends_with("()"));
                 // A member of the caller's class or a local with the name of this member.
                 let of_other_owner = || {

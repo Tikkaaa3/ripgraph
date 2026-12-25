@@ -3483,6 +3483,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut returns_receiver: HashSet<(&str, &str)> = HashSet::new();
     // Return types of free functions only (no owner): `redirect()->route()` in PHP.
     let mut free_fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
+    // Kotlin: the properties outside of all classes, which stand among the functions here.
+    let mut kotlin_properties: HashSet<&str> = HashSet::new();
     for fr in &fn_returns {
         let (file_id, name, qname) = (&fr.file_id, fr.name(), fr.qualified_name());
         let mut rty = fr.return_type();
@@ -3538,6 +3540,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         fn_return_type_by_owner.insert(key, rty);
                     }
                 }
+            }
+        }
+        if name == qname && file_by_id.get(file_id).is_some_and(|f| f.language == Language::Kotlin) {
+            let is_function = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Function | SymbolKind::Method);
+            if sym_by_file_qname.get(&(*file_id, qname)).filter(|s| is_function(s)).is_none() {
+                kotlin_properties.insert(name);
             }
         }
         let entry = fn_return_types_by_name.entry(name).or_default();
@@ -3717,6 +3725,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         fn_return_paths: &fn_return_paths,
         fn_return_owner_conflicts: &fn_return_owner_conflicts,
         fn_return_types_by_name: &fn_return_types_by_name,
+        kotlin_properties: &kotlin_properties,
         free_fn_return_types_by_name: &free_fn_return_types_by_name,
         returns_receiver: &returns_receiver,
         imported_files: &imported_files,

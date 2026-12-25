@@ -286,6 +286,8 @@ pub(super) struct RecvTypes<'m, 'a> {
     pub(super) fn_return_type_by_owner: &'m HashMap<(&'a str, &'a str), &'a str>,
     pub(super) fn_return_owner_conflicts: &'m HashSet<(&'a str, &'a str)>,
     pub(super) fn_return_types_by_name: &'m HashMap<&'a str, Vec<(i64, &'a str)>>,
+    /// Kotlin: the names among them that are properties outside of all classes.
+    pub(super) kotlin_properties: &'m HashSet<&'a str>,
     /// Supertypes per class definition, by short name: `(file, qualified name, bases)`.
     pub(super) class_bases: &'m HashMap<&'a str, Vec<(i64, &'a str, Vec<&'a str>)>>,
     pub(super) file_id: i64,
@@ -497,11 +499,12 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
 
     /// The type of a receiver named `name`: a property (`$this->compiler`) or a method's return
     /// value. A receiver marked as a call (`$this->compiler()`) is never a property; an unmarked
-    /// one may still be a call (`$a->b()->c()`). Types on the caller's class and its ancestors
+    /// one may still be a call (`$a->b()->c()`), but not in Kotlin. Types on the caller's class and its ancestors
     /// win over file-scoped names, which win over repo-wide guesses; at a tie the property wins.
     pub(super) fn receiver(&self, owner: Option<&str>, name: &str, is_call: bool) -> Option<(&'a str, TySource)> {
         let field = if is_call { None } else { self.field(owner, name) };
-        let ret = self.ret(owner, name);
+        let is_value = self.language == Language::Kotlin && !is_call && !self.kotlin_properties.contains(name);
+        let ret = if is_value { None } else { self.ret(owner, name) };
         match (field, ret) {
             (Some(f), Some(r)) => Some(if r.1 == TySource::Hierarchy && f.1 != TySource::Hierarchy
                 || r.1 == TySource::Scoped && f.1 == TySource::Guess

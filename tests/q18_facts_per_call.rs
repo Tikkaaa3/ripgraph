@@ -2216,3 +2216,14 @@ fn a_kotlin_function_with_a_value_gives_the_type_that_it_declares() {
     let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "open");
     assert_eq!(found, [(vec!["Base.kt:Zip::open".to_string()], CallResult::Linked)]);
 }
+
+/// Kotlin: `it` or `body` is a value, whatever a function of that name returns.
+#[test]
+fn a_kotlin_name_does_not_stand_for_a_function() {
+    let base = "package a\nclass Zip {\n    fun open() {}\n}\nclass Door {\n    fun open() {}\n}\nclass Maker {\n    fun body(): Zip = Zip()\n}\nval pool: Door = Door()\n";
+    let used = "package a\nfun use(maker: Maker) {\n    run { body -> body.open() }\n    pool.open()\n    maker.body().open()\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "open");
+    assert!(found[0].0.is_empty());
+    assert_eq!(found[1].0, ["Base.kt:Door::open"]);
+    assert_eq!(found[2].0, ["Base.kt:Zip::open"]);
+}
