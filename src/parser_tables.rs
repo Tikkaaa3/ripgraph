@@ -532,6 +532,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "decorator"
             | "call"
             | "return_statement"
+            | "yield"
             | "assignment"
             | "pair"
             | "list"

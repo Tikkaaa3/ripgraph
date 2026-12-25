@@ -141,7 +141,7 @@ impl<'a> OpenCalls<'a> {
             CallResult::Linked | CallResult::Reference | CallResult::LocalValue => return false,
             CallResult::Outside | CallResult::LibraryMember if !self.any_receiver => return false,
             CallResult::NoMember if !self.any_receiver && members_are_declared(from.language) => return false,
-            CallResult::NotVisible if receiver.is_empty() && scope_is_known(from.language) => return false,
+            CallResult::NotVisible if receiver.is_empty() && scope_is_known(from.language) && !self.is_handed_out() => return false,
             _ => {}
         }
         if !from.language.can_call(self.file.language) {
@@ -159,6 +159,11 @@ impl<'a> OpenCalls<'a> {
             return false;
         }
         self.fits(receiver, &call.callee, from.language) && self.takes(call.args)
+    }
+
+    /// A Python function in a function that returns it: `check = self.make_check()`, then `check()`.
+    fn is_handed_out(&self) -> bool {
+        self.file.language == Language::Python && self.target.signature.starts_with("@escaping ")
     }
 
     /// The parts of the visibility rules that need only the two paths.

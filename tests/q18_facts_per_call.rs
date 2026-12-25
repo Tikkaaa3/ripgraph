@@ -2511,3 +2511,22 @@ fn a_kotlin_name_in_a_lambda_belongs_to_what_the_lambda_runs_on() {
     assert_eq!(found[..12], run);
     assert_eq!(found[12..], ["Other", "Other", "Other", "Client"].map(of));
 }
+
+/// Python: a function in a function that other code gets keeps its name there: returned, or in an object.
+#[test]
+fn a_python_function_that_another_one_returns_can_be_called() {
+    let used = "from types import SimpleNamespace\n\n\nclass Tests:\n    def checker(self, loader):\n        def check(path):\n            self.show()\n\n        return check\n\n    def opened(self):\n        def look(path):\n            pass\n\n        yield look\n\n    def make(self):\n        def make(name):\n            pass\n\n        return make\n\n    def show(self):\n        pass\n\n    def test_one(self, make):\n        check = self.checker(1)\n        check(1)\n        with self.opened() as look:\n            look(1)\n        make(1)\n\n    def test_two(self, form):\n        def keep():\n            self.show()\n\n        def save_all():\n            pass\n\n        form.save_all = save_all\n        run(keep)\n        for check in form.checks:\n            check(2)\n\n    def test_three(self, form):\n        form.save_all()\n        form.keep()\n        check = form.other()\n        check(3)\n\n\ndef scorer():\n    def rank(x):\n        pass\n\n    def low(x):\n        return rank(x)\n\n    return SimpleNamespace(rank=rank)\n\n\nsc = scorer()\n";
+    // The first of some is where the function is handed out.
+    let more = "import used\n\n\ndef test_rank():\n    used.sc.rank(1)\n    used.sc.low(1)\n";
+    let files = [("used.py", used), ("test_more.py", more)];
+    let to = |file: &str, callee: &str| links(&files, file, callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("used.py", "check"), ["used.py:Tests::checker::check", "used.py:Tests::checker::check", "", ""]);
+    assert_eq!(to("used.py", "look"), ["used.py:Tests::opened::look"]);
+    assert_eq!(to("used.py", "make"), ["used.py:Tests::make::make"; 2]);
+    assert_eq!(to("used.py", "show"), ["used.py:Tests::show"; 2]);
+    assert_eq!(to("used.py", "save_all"), ["used.py:Tests::test_two::save_all"; 3]);
+    assert_eq!(to("used.py", "keep"), ["used.py:Tests::test_two::keep", ""]);
+    assert_eq!(to("used.py", "rank"), ["used.py:scorer::rank"; 2]);
+    assert_eq!(to("test_more.py", "rank"), ["used.py:scorer::rank"]);
+    assert_eq!(to("test_more.py", "low"), [""]);
+}

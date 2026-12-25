@@ -975,6 +975,7 @@ fn parse_file_from_bytes_inner(
         cs_type_aliases: HashMap::new(),
         cs_mock_lambdas: Vec::new(),
         returned_idents: FastSet::default(),
+        py_inner: FastSet::default(),
         returned: FastMap::default(),
         local_obj_return_idents: FastMap::default(),
         ts_method_last_idx: FastMap::default(),
@@ -1018,8 +1019,10 @@ fn parse_file_from_bytes_inner(
     // via import/member tiers (never global tiers) without violating strict lexical isolation of
     // non-escaping `@nested ` locals.
     if !ctx.returned_idents.is_empty() {
+        let is_python = ctx.language == Language::Python;
         for s in &mut ctx.symbols {
-            if let Some(rest) = s.signature.strip_prefix("@nested ") {
+            let rest = s.signature.strip_prefix("@nested ");
+            if let Some(rest) = rest.or((is_python && s.kind == SymbolKind::Function).then_some(s.signature.as_str())) {
                 if let Some((owner_q, _)) = s.qualified_name.rsplit_once_cc() {
                     if ctx.returned_idents.contains(&(owner_q.to_string(), s.name.clone())) {
                         s.signature = format!("@escaping {}", rest);
@@ -2013,6 +2016,8 @@ struct ExtractCtx<'a, 't> {
     /// inside the range calls the mocked type.
     cs_mock_lambdas: Vec<(usize, usize, String, String)>,
     returned_idents: FastSet<(String, String)>,
+    /// Python: the names of the functions in functions so far.
+    py_inner: FastSet<String>,
     /// JS, Python: what the `return` statements of a function without a declared type give.
     returned: FastMap<String, Option<String>>,
     local_obj_return_idents: FastMap<(String, String), Vec<String>>,
@@ -3769,6 +3774,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     kind,
                     "call"
                         | "return_statement"
+                        | "yield"
                         | "assignment"
                         | "pair"
                         | "list"
@@ -3780,6 +3786,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 )
             {
                 extract_py_value_ref(node, kind, ctx, &mut cursor);
+                if !ctx.py_inner.is_empty() {
+                    note_py_handed_out(node, kind, ctx);
+                }
             }
             }
         }
@@ -3931,6 +3940,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             && has_alternate_prototype(node, &name, ctx)
         {
             ctx.push_local_binding("<module>".into(), name.clone(), "@conditional_extern".into());
+        }
+        if ctx.language == Language::Python && sym.kind == SymbolKind::Function && qname.len() > name.len() {
+            ctx.py_inner.insert(name.clone());
         }
         let is_nested_sym = sym.signature.starts_with("@nested ");
         if is_nested_sym {
@@ -17261,6 +17273,72 @@ fn extract_py_value_ref<'a, 't>(
     }
 }
 
+/// Python: a function in a function that other code gets, returned (`return check`) or in an object
+/// under its own name (`form.save_m2m = save_m2m`, `Scorer(rank=rank)`).
+fn note_py_handed_out(node: Node, kind: &str, ctx: &mut ExtractCtx) {
+    let mut names = Vec::new();
+    match kind {
+        "return_statement" | "yield" => {
+            if let Some(value) = node.named_child(0) {
+                py_values_in(value, ctx, &mut names);
+            }
+        }
+        "assignment" => {
+            let left = node.child_by_field_id(ctx.ids.f_left).filter(|left| ctx.kind_of(*left) == "attribute");
+            let value = node.child_by_field_id(ctx.ids.f_right).map_or("", |right| ctx.text(right));
+            if left.is_some_and(|left| ctx.text(left).rsplit('.').next() == Some(value)) {
+                names.push(value);
+            }
+        }
+        "call" => {
+            let callee = node.child_by_field_id(ctx.ids.f_function).map_or("", |callee| ctx.text(callee));
+            let builds = callee.rsplit('.').next().is_some_and(|name| name.starts_with(|c: char| c.is_uppercase()));
+            let Some(args) = node.child_by_field_id(ctx.ids.f_arguments).filter(|_| builds || callee == "setattr") else { return };
+            let text = |part: Option<Node>| part.map_or("", |part| ctx.text(part));
+            if callee == "setattr" {
+                let value = text(args.named_child(2));
+                names.extend((text(args.named_child(1)).trim_matches(['"', '\'']) == value).then_some(value));
+            }
+            let mut cursor = args.walk();
+            let named = args.named_children(&mut cursor).filter(|arg| builds && ctx.kind_of(*arg) == "keyword_argument");
+            names.extend(named.filter_map(|arg| {
+                let value = text(arg.child_by_field_id(ctx.ids.f_value));
+                (text(arg.child_by_field_id(ctx.ids.f_name)) == value).then_some(value)
+            }));
+        }
+        _ => {}
+    }
+    names.retain(|name| ctx.py_inner.contains(*name));
+    if !names.is_empty() {
+        let owner = ctx.current_caller();
+        ctx.returned_idents.extend(names.into_iter().map(|name| (owner.clone(), name.to_string())));
+    }
+}
+
+/// The names in a Python expression whose values are part of what it gives.
+fn py_values_in<'a>(node: Node, ctx: &ExtractCtx<'a, '_>, out: &mut Vec<&'a str>) {
+    match ctx.kind_of(node) {
+        "identifier" => out.push(ctx.text(node)),
+        "attribute" | "subscript" | "lambda" | "comparison_operator" | "string" | "yield" => {}
+        "keyword_argument" => {
+            if let Some(value) = node.child_by_field_id(ctx.ids.f_value) {
+                py_values_in(value, ctx, out);
+            }
+        }
+        // `return functools.wraps(view)(inner)`
+        "call" => {
+            if let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) {
+                py_values_in(args, ctx, out);
+            }
+        }
+        _ => {
+            for part in node.named_children(&mut node.walk()) {
+                py_values_in(part, ctx, out);
+            }
+        }
+    }
+}
+
 fn extract_py_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'a, 't>) {
     let line = node.start_position().row + 1;
     match kind {
@@ -17885,6 +17963,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         cs_type_aliases: HashMap::new(),
         cs_mock_lambdas: Vec::new(),
         returned_idents: FastSet::default(),
+        py_inner: FastSet::default(),
         returned: FastMap::default(),
         local_obj_return_idents: FastMap::default(),
         ts_method_last_idx: FastMap::default(),

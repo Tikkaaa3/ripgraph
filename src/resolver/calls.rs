@@ -861,7 +861,9 @@ impl<'c, 'a> Call<'c, 'a> {
         let owner_caller: &str = {
             let mut cur = caller_qname.as_str();
             while let Some(sym) = sym_by_file_qname.get(&(*file_id, cur)).copied() {
-                if !sym.is_nested_local() {
+                // Python: the `self` of a function in a method is that of the method.
+                let is_python_local = sym.kind == SymbolKind::Function && repo.py_locals.contains(sym);
+                if !sym.is_nested_local() && !is_python_local {
                     break;
                 }
                 if let Some((parent, _)) = cur.rsplit_once_cc() {

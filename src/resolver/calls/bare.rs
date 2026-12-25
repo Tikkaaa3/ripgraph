@@ -38,6 +38,12 @@ pub(super) fn without_receiver<'a>(
         }
         return None;
     }
+    if src_file.language == Language::Python {
+        if let Some(function) = cx.python_handed_out() {
+            found.resolved.push((function, 0.88, "escaping_fn"));
+            return None;
+        }
+    }
     // Unqualified call `callee_name(...)`
     // 0: Skip Rust unqualified calls explicitly imported from stdlib/external crates
     // (e.g. `use std::fs::remove_file; remove_file(p);`) unless defined in the same file
@@ -695,7 +701,7 @@ pub(super) fn without_receiver<'a>(
                 }
             }
         }
-        if found.resolved.is_empty() {
+        if found.resolved.is_empty() && src_file.language != Language::Python {
             if let Some(list) = escaping_by_file_name.get(&(*file_id, callee_name.as_str()))
             {
                 let esc_hits: Vec<&ResolverSymbol> = list
@@ -836,7 +842,7 @@ pub(super) fn without_receiver<'a>(
                 imp_hits = cx.cpp_visible();
                 cx.cpp_overloads(&mut imp_hits);
             }
-            if imp_hits.is_empty() {
+            if imp_hits.is_empty() && src_file.language != Language::Python {
                 for dst_fid in imps {
                     if let Some(list) =
                         escaping_by_file_name.get(&(*dst_fid, callee_name.as_str()))
@@ -1449,6 +1455,23 @@ pub(super) fn kotlin_extensions<'a>(
 }
 
 impl<'a> Call<'_, 'a> {
+    /// The function that another one gives, called by its name: `check = self.checker()`, then
+    /// `check(1)`. Also in a test that gets it from the fixture `make`, a method that returns its `make`.
+    pub(super) fn python_handed_out(&self) -> Option<&'a ResolverSymbol> {
+        let &File { repo, file_id, .. } = self.file;
+        let given = self.lookup_local_bind(&self.callee_name).map(|ty| ty.strip_prefix(crate::parser::RETURNED).unwrap_or(ty));
+        let maker = given.map_or(self.callee_name.as_str(), |ty| ty.strip_suffix("()").unwrap_or(ty).rsplit(['.', ':']).next().unwrap_or(ty));
+        let mut found = Vec::new();
+        for file in [*file_id].iter().chain(self.file.imports_by_path().into_iter().flatten().filter(|_| given.is_some())) {
+            found.extend(repo.escaping_by_file_name.get(&(*file, self.callee_name.as_str())).into_iter().flatten().filter(|function| {
+                let around = function.qualified_name().rsplit_once_cc().map_or("", |(around, _)| around);
+                around.rsplit_cc().next() == Some(maker) && (given.is_some() || around.len() > maker.len())
+            }));
+        }
+        found.dedup_by_key(|function: &mut &ResolverSymbol| function.id);
+        (found.len() == 1).then(|| found[0])
+    }
+
     /// The PHP functions of that name in a namespace, or outside every namespace.
     fn php_functions_of(&self, namespace: Option<&str>, name: &str) -> Vec<&'a ResolverSymbol> {
         let &Repo { syms_by_name, file_by_id, declared, .. } = self.file.repo;
