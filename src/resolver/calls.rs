@@ -12,6 +12,7 @@ use csharp::{csharp_known_args, csharp_sure};
 mod guesses;
 mod kotlin;
 mod members;
+mod operators;
 mod overrides;
 mod paths;
 mod receiver;
@@ -25,6 +26,7 @@ use cpp::*;
 use guesses::*;
 pub(super) use kotlin::KotlinScope;
 use members::*;
+use operators::*;
 use overrides::*;
 use paths::*;
 use receiver::*;
@@ -79,6 +81,8 @@ pub(super) struct Repo<'a> {
     pub(super) includes: &'a HashMap<i64, Vec<i64>>,
     /// C/C++: `policy.cpp` defines what `policy.h` declares.
     pub(super) header_of_source: &'a crate::graph::IdMap<i64>,
+    /// C++: the words in the parameters of the operators that are no members.
+    pub(super) cpp_operator_params: &'a HashMap<i64, Vec<String>>,
     pub(super) star_imported_files: &'a HashMap<i64, Vec<i64>>,
     pub(super) import_bindings: &'a HashMap<i64, ImportBinds>,
     pub(super) module_bindings: &'a HashMap<i64, StrMap>,
@@ -1311,6 +1315,8 @@ pub(super) fn resolve_file<'a>(
         let kind = call.receiver.map_or("", |r| r.as_str());
         if kind == "@new" {
             link_new(&call, barrel_cache, &mut edges, &mut results);
+        } else if let Some(operands) = kind.strip_prefix("@op:") {
+            link_operator(&call, operands, barrel_cache, &mut edges, &mut results);
         } else if kind == "@super_ctor" {
             link_super_ctor(&call, &mut edges, &mut results);
         } else if let Some(hint) = kind.strip_prefix("@implicit") {

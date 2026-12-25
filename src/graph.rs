@@ -50,7 +50,7 @@ impl CodeGraph {
 }
 
 /// An operator function: its uses (`a < b`, `x[i]`, `f(x)` on a value, `x { }`) are not calls in
-/// the syntax tree, so the index never records them.
+/// the syntax tree, so the index records none, or in C++ some of them.
 fn is_operator_function(target: &Symbol, lang: crate::model::Language) -> bool {
     use crate::model::Language as L;
     if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method) {
@@ -2881,10 +2881,9 @@ impl CodeGraph {
         let name_only_callers = name_only_caller_keys.len();
         // Uses of an operator (`a < b`, `x[i]`, `x { }`) are not calls in the syntax tree and are
         // never recorded, so an empty or short caller list for one cannot be called complete.
-        let operator_target = self
-            .files
-            .get(&target.file_id)
-            .is_some_and(|f| is_operator_function(&target, f.language));
+        // Of C++, those on a variable that the function declares are.
+        let target_file = self.files.get(&target.file_id);
+        let operator_target = target_file.is_some_and(|f| is_operator_function(&target, f.language));
         // A skipped file that calls this name may hold callers nobody can list, unless only the
         // target's own file can call it.
         let skipped_callers = if open_calls.as_ref().is_some_and(|open| open.own_file_only()) {
@@ -2893,7 +2892,9 @@ impl CodeGraph {
             &self.skipped_callers[..]
         };
         let coverage_note = if operator_target {
-            "operator uses are not indexed".to_string()
+            let is_cpp = target_file.is_some_and(|f| f.language == crate::model::Language::Cpp);
+            let what = if is_cpp { "operator uses are indexed only on local variables and parameters" } else { "operator uses are not indexed" };
+            what.to_string()
         } else if let Some(first) = skipped_callers.first() {
             let more = match skipped_callers.len() - 1 {
                 0 => String::new(),

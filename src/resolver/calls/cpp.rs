@@ -304,12 +304,16 @@ impl<'a> Call<'_, 'a> {
     /// headers, and those a header declares and the source file of the same name defines
     /// (`policy.cpp` for `policy.h`). In path order.
     pub(super) fn cpp_visible(&self) -> Vec<&'a ResolverSymbol> {
-        let &Call { file, ref callee_name, src_sym_id, .. } = self;
+        self.cpp_visible_named(self.callee_name.as_str())
+    }
+
+    pub(super) fn cpp_visible_named(&self, name: &str) -> Vec<&'a ResolverSymbol> {
+        let &Call { file, src_sym_id, .. } = self;
         let &File { repo, file_id, file_imports, .. } = file;
         let &Repo { file_by_id, syms_by_name, header_of_source, path_rank, cpp_class_of, .. } = repo;
         let sees = |id: &i64| id == file_id || file_imports.is_some_and(|set| set.contains(id));
         let mut hits: Vec<&ResolverSymbol> = syms_by_name
-            .get(callee_name.as_str())
+            .get(name)
             .into_iter()
             .flatten()
             .copied()

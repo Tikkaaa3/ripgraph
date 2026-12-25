@@ -2081,3 +2081,35 @@ fn a_cpp_class_with_many_constructors_keeps_the_call_open() {
     let calls = links(&[("any.h", &header), ("use.cpp", "#include \"any.h\"\nvoid run(int x) {\n  Any a(x);\n}\n")], "use.cpp", "Any");
     assert_eq!(calls, [(vec!["any.h:Any".to_owned()], CallResult::Capped)]);
 }
+
+/// C++: `a + b`, `a[i]`, `os << a`, `!a` and `a(b)` call the operator of the class of a variable.
+#[test]
+fn a_cpp_operator_on_an_object_is_a_call() {
+    let header = "#include <ostream>\nclass Fee {\n public:\n  Fee& operator+=(const Fee& o);\n  int operator[](int i) const;\n  bool operator()(const Fee& a, const Fee& b) const;\n  Fee operator-() const;\n  Fee& operator++();\n  Fee operator++(int);\n  Fee& operator=(const Fee& o);\n};\nFee operator+(const Fee& a, const Fee& b);\nFee operator+(const Other& a, const Other& b);\nstd::ostream& operator <<(std::ostream& os, const Fee& f);\nstruct Big : Fee {};\n";
+    let source = "#include \"fee.h\"\nFee& Fee::operator+=(const Fee& o) { return *this; }\nint Fee::operator[](int i) const { return 1; }\nbool Fee::operator()(const Fee& a, const Fee& b) const { return true; }\nFee Fee::operator-() const { return *this; }\nFee& Fee::operator++() { return *this; }\nFee Fee::operator++(int) { return *this; }\nFee& Fee::operator=(const Fee& o) { return *this; }\nbool operator==(const Fee& a, const Fee& b) { return true; }\nFee operator+(const Fee& a, const Fee& b) { return a; }\nFee operator+(const Other& a, const Other& b) { return {}; }\nstd::ostream& operator<<(std::ostream& os, const Fee& f) { return os; }\n";
+    let used = "#include \"fee.h\"\nvoid run(const Fee& a, Fee b, Fee* p, Fee** pp, int i, std::ostream& os, Big big) {\n  a + b;\n  b += a;\n  a[1];\n  a(b, *p);\n  -a;\n  ++b;\n  b++;\n  b = a;\n  a != b;\n  os << \"x\" << a << i;\n  *p + a;\n  big += a;\n  i + 1;\n  p + 1;\n  p[1];\n  p == &b;\n  *pp = nullptr;\n  big = {};\n  a && b;\n}\n";
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("fee.h", header), ("fee.cpp", source), ("use.cpp", used)]);
+    let symbols = store.all_symbols().unwrap();
+    let names = symbols.iter().map(|s| (s.id, format!("{}:{}", s.qualified_name, s.start_line))).collect::<std::collections::HashMap<_, _>>();
+    let used_in = store.all_files().unwrap().into_iter().find(|f| f.path == "use.cpp").unwrap().id;
+    let edges = store.all_edges().unwrap();
+    let calls = edges.iter().filter(|e| e.src_file_id == used_in && e.kind == ripgraph::model::EdgeKind::Calls);
+    let mut at: Vec<(usize, &str)> = calls.filter_map(|e| Some((e.line?, names.get(&e.dst_symbol_id?)?.as_str()))).collect();
+    at.sort();
+    let expected = [
+        (3, "operator+:10"),
+        (4, "Fee::operator+=:2"),
+        (5, "Fee::operator[]:3"),
+        (6, "Fee::operator():4"),
+        (7, "Fee::operator-:5"),
+        (8, "Fee::operator++:6"),
+        (9, "Fee::operator++:7"),
+        (10, "Fee::operator=:8"),
+        (11, "operator==:9"),
+        (12, "operator<<:12"),
+        (13, "operator+:10"),
+        (14, "Fee::operator+=:2"),
+    ];
+    assert_eq!(at, expected);
+}

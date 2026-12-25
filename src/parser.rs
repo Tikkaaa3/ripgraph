@@ -931,6 +931,7 @@ fn parse_file_from_bytes_inner(
         loaded_imports: Vec::new(),
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
+        cpp_objects: FastMap::default(),
         binding_lines: FastMap::default(),
         same_type_lines: Vec::new(),
         untyped_locals: Vec::new(),
@@ -1942,6 +1943,9 @@ struct ExtractCtx<'a, 't> {
     java_locals: Vec<(&'a str, Option<String>, usize)>,
     /// C++: the parameters of the templates around, each with the byte its template ends at.
     cpp_template_params: Vec<(&'a str, usize)>,
+    /// C++: the variables of a class of the repo declared last by that name, and whether each is an object
+    /// or a pointer to one.
+    cpp_objects: FastMap<String, bool>,
     /// The first and the last line on which a binding holds, by its number.
     binding_lines: FastMap<usize, (usize, usize)>,
     /// The lines of the other variables that have the name and the type of a binding.
@@ -9144,6 +9148,9 @@ fn extract_c_declarator_name(node: Node, ctx: &ExtractCtx) -> Option<String> {
     match ctx.kind_of(node) {
         "identifier" | "field_identifier" | "destructor_name" | "operator_name" | "operator_cast" => {
             let s = collapse_whitespace(ctx.text(node).trim());
+            // `operator <<` is `operator<<`.
+            let sign = s.strip_prefix("operator ").filter(|sign| sign.starts_with(|c: char| c.is_ascii_punctuation() && !matches!(c, '"' | '_' | ':')));
+            let s = sign.map_or_else(|| s.clone(), |sign| format!("operator{sign}"));
             (!s.is_empty()).then_some(s)
         }
         "qualified_identifier" => {
@@ -13227,6 +13234,11 @@ fn bind_c_declarator<'a, 't>(node: Node<'t>, ty_node: Node<'t>, decl_node: Node<
             ty.push_str("@local");
         }
         ctx.bind_on_lines(&var_name, &ty, node);
+        let is_class = !ty.is_empty() && !ty.starts_with('@') && !ty.starts_with("std::");
+        match var_node.filter(|_| is_class).and_then(|name| cpp_object_declarator(name, ctx)) {
+            Some(is_object) => ctx.cpp_objects.insert(var_name, is_object),
+            None => ctx.cpp_objects.remove(&var_name),
+        };
     } else if !ty.is_empty() {
         ctx.bind_local(&var_name, ty);
     }
@@ -13537,7 +13549,7 @@ fn names_a_variable<'t>(params: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
     params.any(|param| {
         let Some(ty) = param.child_by_field_id(ctx.ids.f_type) else { return false };
         match param.child_by_field_id(ctx.ids.f_declarator) {
-            None => ctx.kind_of(ty) == "type_identifier" && is_cpp_variable(ty, ctx),
+            None => ctx.kind_of(ty) == "type_identifier" && cpp_variable(ty, ctx).is_some(),
             Some(inner) => {
                 ctx.kind_of(inner) == "abstract_function_declarator"
                     && inner.child_by_field_id(ctx.ids.f_parameters).is_some_and(|inner| names_a_variable(inner, ctx))
@@ -13546,41 +13558,118 @@ fn names_a_variable<'t>(params: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
     })
 }
 
-/// Whether the function declares a variable of that name before it: also one of type `int`, which is
-/// no binding.
-fn is_cpp_variable<'t>(name: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
+/// The declaration of a name in the function before it, with its declarator there: also of an `int`,
+/// which is no binding.
+fn cpp_variable<'t>(name: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<(Node<'t>, Node<'t>)> {
     let text = ctx.text(name);
     let names_it = |decl: Node<'t>| {
-        let Some(field) = std::num::NonZeroU16::new(ctx.ids.f_declarator) else { return false };
+        let field = std::num::NonZeroU16::new(ctx.ids.f_declarator)?;
         let mut cursor = decl.walk();
         let mut names = decl.children_by_field_id(field, &mut cursor);
-        names.any(|of| {
-            let of = if ctx.kind_of(of) == "init_declarator" { of.child_by_field_id(ctx.ids.f_declarator) } else { Some(of) };
-            of.and_then(|of| extract_c_declarator_name(of, ctx)).as_deref() == Some(text)
+        names.find_map(|of| {
+            let of = if ctx.kind_of(of) == "init_declarator" { of.child_by_field_id(ctx.ids.f_declarator)? } else { of };
+            (extract_c_declarator_name(of, ctx)? == text).then_some((decl, of))
         })
     };
     let mut inner = name;
     while let Some(outer) = ctx.parent_of(inner) {
         let head = match ctx.kind_of(outer) {
             "function_definition" | "lambda_expression" => outer.child_by_field_id(ctx.ids.f_declarator),
-            "for_range_loop" if names_it(outer) => return true,
+            "for_range_loop" => {
+                if let Some(found) = names_it(outer) {
+                    return Some(found);
+                }
+                None
+            }
             _ => Some(outer),
         };
         if let Some(list) = head.map(|head| head.child_by_field_id(ctx.ids.f_parameters).unwrap_or(head)) {
             let mut cursor = list.walk();
-            let mut before = list.named_children(&mut cursor).take_while(|child| child.start_byte() < inner.start_byte());
-            if before.any(|child| {
-                matches!(ctx.kind_of(child), "declaration" | "parameter_declaration" | "optional_parameter_declaration") && names_it(child)
-            }) {
-                return true;
+            let before = list.named_children(&mut cursor).take_while(|child| child.start_byte() < inner.start_byte());
+            let is_declaration = |child: &Node<'t>| {
+                matches!(ctx.kind_of(*child), "declaration" | "parameter_declaration" | "optional_parameter_declaration")
+            };
+            // The last one is the nearest.
+            if let Some(found) = before.filter(is_declaration).filter_map(names_it).last() {
+                return Some(found);
             }
         }
         if ctx.kind_of(outer) == "function_definition" {
-            return false;
+            return None;
         }
         inner = outer;
     }
-    false
+    None
+}
+
+/// What an operand of a C++ operator is, when it can be an object: a variable that the function
+/// declares with a class (`fee`, `*fee` of a pointer), or an object that is made here (`=CScript`).
+fn cpp_operand<'t>(node: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<String> {
+    let (name, through) = match ctx.kind_of(node) {
+        "parenthesized_expression" => return cpp_operand(node.named_child(0)?, ctx),
+        "compound_literal_expression" => {
+            let ty = ctx.cpp_type(ctx.text(node.child_by_field_id(ctx.ids.f_type)?), node);
+            return is_ident(&ty).then(|| format!("={ty}"));
+        }
+        "identifier" => (node, false),
+        "pointer_expression" if ctx.text(node).starts_with('*') => {
+            (node.child_by_field_id(ctx.ids.f_argument).filter(|of| ctx.kind_of(*of) == "identifier")?, true)
+        }
+        _ => return None,
+    };
+    let name = ctx.text(name);
+    let is_object = *ctx.cpp_objects.get(name)? != through;
+    (is_object && ctx.lookup_local_type(name).is_some_and(|ty| !ty.is_empty() && !ty.starts_with('@'))).then(|| name.to_string())
+}
+
+/// Whether a declarator is an object (`fee`, `&fee`) or a pointer to one (`*fee`), not a list, a
+/// function or a pointer to a pointer.
+fn cpp_object_declarator<'t>(mut declarator: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<bool> {
+    if ctx.kind_of(declarator) == "reference_declarator" {
+        declarator = declarator.named_child(0)?;
+    }
+    let pointed = declarator.child_by_field_id(ctx.ids.f_declarator).filter(|_| ctx.kind_of(declarator) == "pointer_declarator");
+    (ctx.kind_of(pointed.unwrap_or(declarator)) == "identifier").then_some(pointed.is_none())
+}
+
+/// `fee + other`, `rows[i]`, `!fee` where an operand is an object: a call of `operator+` on
+/// `@op:fee|other`.
+fn extract_cpp_operator<'t>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'_, 't>) {
+    let child = |id| node.child_by_field_id(id);
+    let sign = child(ctx.ids.f_operator).map_or("[]", |sign| ctx.text(sign));
+    if matches!(sign, "&&" | "||" | "&") && kind != "binary_expression" || matches!(sign, "&&" | "||") {
+        return;
+    }
+    let (mut left, right, count) = match kind {
+        "binary_expression" | "assignment_expression" => (child(ctx.ids.f_left), child(ctx.ids.f_right), 1),
+        "subscript_expression" => (child(ctx.ids.f_argument), None, 1),
+        // `a++` has a second parameter that nothing uses.
+        "update_expression" => {
+            let of = child(ctx.ids.f_argument);
+            (of, None, u8::from(of.is_some_and(|of| of.start_byte() == node.start_byte())))
+        }
+        _ => (child(ctx.ids.f_argument), None, 0),
+    };
+    // `stream << a << b` gives the stream again.
+    if matches!(sign, "<<" | ">>") {
+        while let Some(of) = left.filter(|of| ctx.kind_of(*of) == "binary_expression") {
+            left = of.child_by_field_id(ctx.ids.f_left);
+        }
+    }
+    let left = left.and_then(|of| cpp_operand(of, ctx));
+    let right = right.and_then(|of| cpp_operand(of, ctx));
+    if left.is_none() && right.is_none() {
+        return;
+    }
+    let row = child(ctx.ids.f_operator).unwrap_or(node).start_position().row;
+    ctx.calls.push(ParsedCall {
+        caller_qualified_name: ctx.current_caller(),
+        receiver: Some(format!("@op:{}|{}", left.unwrap_or_default(), right.unwrap_or_default())),
+        callee_name: format!("operator{sign}"),
+        line: row + 1,
+        arg_count: Some(count),
+        labels: None,
+    });
 }
 
 /// `count(x)` in `Box box(count(x));`, which is written like a parameter.
@@ -13611,6 +13700,14 @@ fn extract_call<'a, 't>(
     cursor: &mut tree_sitter::TreeCursor<'t>,
 ) {
     let fallback_line = node.start_position().row + 1;
+    if ctx.language == Language::Cpp
+        && matches!(
+            kind,
+            "binary_expression" | "assignment_expression" | "subscript_expression" | "unary_expression" | "update_expression"
+        )
+    {
+        return extract_cpp_operator(node, kind, ctx);
+    }
     let arg_count = count_call_args(node, ctx);
 
     let fn_node = match (ctx.language, kind) {
@@ -13677,6 +13774,19 @@ fn extract_call<'a, 't>(
                         && !is_cpp_keyword(&callee)
                         && !is_noise_call_with_recv(ctx.language, &callee, recv.as_deref())
                     {
+                        // `less(a, b)` on an object.
+                        if ctx.language == Language::Cpp && recv.is_none() && ctx.kind_of(fn_node) == "identifier" {
+                            if let Some(object) = cpp_operand(fn_node, ctx) {
+                                ctx.calls.push(ParsedCall {
+                                    caller_qualified_name: ctx.current_caller(),
+                                    receiver: Some(format!("@op:{object}|")),
+                                    callee_name: "operator()".to_string(),
+                                    line: call_line,
+                                    arg_count,
+                                    labels: None,
+                                });
+                            }
+                        }
                         let labels = cpp_given_type(fn_node, &callee, ctx);
                         ctx.calls.push(ParsedCall {
                             caller_qualified_name: ctx.current_caller(),
@@ -17027,6 +17137,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         loaded_imports: Vec::new(),
         java_locals: Vec::new(),
         cpp_template_params: Vec::new(),
+        cpp_objects: FastMap::default(),
         binding_lines: FastMap::default(),
         same_type_lines: Vec::new(),
         untyped_locals: Vec::new(),

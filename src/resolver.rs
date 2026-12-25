@@ -2598,6 +2598,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .collect()
         }
     };
+    let cpp_operator_params: HashMap<i64, Vec<String>> = {
+        let free = symbols.iter().filter(|s| s.name().starts_with("operator") && s.kind == SymbolKind::Function);
+        let ids: Vec<i64> = free.filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Cpp)).map(|s| s.id).collect();
+        let words = |sig: String| {
+            let params = sig.split_once("operator").and_then(|(_, rest)| rest.trim_start_matches("()").split_once('(')).map_or("", |(_, params)| params);
+            params.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect()
+        };
+        reader.signatures_for_ids(&ids)?.into_iter().map(|(id, sig)| (id, words(sig))).collect()
+    };
     // Ruby attribute readers and writers (`attr_reader :options`) by file and qualified name: a
     // receiverless `options` in the class's methods calls the reader (the caller maps skip
     // properties).
@@ -3709,6 +3718,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         imported_files: &imported_files,
         includes: &includes,
         header_of_source: &header_of_source,
+        cpp_operator_params: &cpp_operator_params,
         star_imported_files: &star_imported_files,
         import_bindings: &import_bindings,
         module_bindings: &module_bindings,

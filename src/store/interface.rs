@@ -456,9 +456,21 @@ pub(crate) fn parse_param_arity(lang: Language, kind: SymbolKind, sig: &str) -> 
     let sig = match lang {
         Language::Kotlin => kotlin_function(sig).map_or(sig, |(_, from_name)| from_name),
         Language::CSharp => after_csharp_tuple(sig),
+        Language::Cpp => after_cpp_operator(sig),
         _ => sig,
     };
     count_params(sig)
+}
+
+/// `(int a)` of `bool operator()(int a)` and of `bool operator<(int a)`, whose names have brackets.
+fn after_cpp_operator(sig: &str) -> &str {
+    let Some((_, sign)) = sig.split_once("operator") else { return sig };
+    let sign = sign.trim_start();
+    let params = sign.strip_prefix("()").unwrap_or(sign);
+    match params.find('(') {
+        Some(open) if sign.starts_with(|c: char| c.is_ascii_punctuation() && c != '_' && c != '"') => &params[open..],
+        _ => sig,
+    }
 }
 
 /// The same of the constructor in the header of a Kotlin class, and `SYM_FLAG_KT_PRIVATE_CONSTRUCTOR`
