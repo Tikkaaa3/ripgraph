@@ -198,3 +198,19 @@ fn a_go_package_with_the_name_of_a_field_closes_the_call() {
     // A field of a type of the library can hold it.
     assert_eq!(answer("policy.New().Current.Rules()"), "partial");
 }
+
+#[test]
+fn a_swift_helper_for_tuples_may_take_a_value() {
+    let helper = "func XCTAssertPairs<T, U>(_ lhs: (T, U), _ rhs: (T, U)) {}\nfunc XCTAssertPairs(_ all: [(name: String, size: Int)], _ sizes: [String: Int]) {}\n";
+    let answer = |call: &str, line: &str| {
+        let user = format!("import XCTest\n\nfunc testIt(a: A, b: B) {{\n    {call}\n}}\n");
+        coverage(&[("Sources/App/Help.swift", helper), ("Sources/App/Use.swift", user.as_str())], &format!("Sources/App/Help.swift:{line}"))
+    };
+    // Nothing shows whether `a.x` is a tuple.
+    assert_eq!(answer("XCTAssertPairs(a.x, b.x)", "1"), "partial");
+    assert_eq!(answer("XCTAssertPairs(a.x, b.x)", "2"), "partial");
+    // Literals are none.
+    assert_eq!(answer("XCTAssertPairs(a.x, 2)", "1"), "exact");
+    assert_eq!(answer("XCTAssertPairs([\"a\", \"b\"], a.x)", "2"), "exact");
+    assert_eq!(answer("XCTAssertPairs([(\"a\", 1)], [\"a\": 1])", "2"), "exact");
+}

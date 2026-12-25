@@ -527,8 +527,9 @@ pub struct ParsedCall {
     pub arg_count: Option<u8>,
     /// Swift only: the call's argument shape, one comma-separated item per argument in order.
     /// Each item is the argument label (`_` when unlabeled, `{` for an unlabeled trailing
-    /// closure) plus an optional `:` and shape code (`t` tuple literal, `c` closure, `a` array or
-    /// dictionary literal, `s` string literal, `l` other literal). A leading `^` marks a call
+    /// closure) plus an optional `:` and shape code (`t` tuple literal, `c` closure, `a` array
+    /// literal, `e` a dictionary literal or an array whose elements are no tuples, `s` string
+    /// literal, `l` other literal). A leading `^` marks a call
     /// written under `await`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Box<str>>,

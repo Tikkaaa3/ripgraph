@@ -470,7 +470,13 @@ pub(super) fn link_new(
     // overloads must fit the arguments.
     if let (Language::Swift, Some(call)) = (src_file.language, call_labels) {
         if class_hits.iter().any(|(s, _, _)| swift_sigs.contains_key(&s.id)) {
+            let may_fit = class_hits.iter().any(|(s, _, _)| swift_sigs.get(&s.id).is_some_and(|sig| crate::swift_args::may_fit(sig, call)));
             swift_pick_overloads(&mut class_hits, call, &swift_sigs, &swift_targets);
+            // `XCTAssertEqual(a, b)` with an own overload for tuples: most likely the library's.
+            if class_hits.is_empty() && may_fit {
+                results.set(CallResult::OutsideGuess);
+                return;
+            }
         }
     }
     // Look up explicit constructor method on each resolved class (or up its superclass chain)

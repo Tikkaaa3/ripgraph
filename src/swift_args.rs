@@ -500,29 +500,29 @@ impl SwiftSig {
 /// A tuple parameter (or a collection of tuples) needs a tuple (or collection) literal: a
 /// plain value of unknown type is taken to be no tuple. Swift values are rarely tuples, and a
 /// same-named library function usually takes the call instead: `XCTAssertEqual(a, b)` is
-/// XCTest's, not a repo helper taking `(T, U)` pairs.
-fn shape_fits(flags: u8, shape: Option<u8>, labeled: bool) -> bool {
+/// XCTest's, not a repo helper taking `(T, U)` pairs. With `unknown_fits` such a value may be one.
+fn shape_fits(flags: u8, shape: Option<u8>, labeled: bool, unknown_fits: bool) -> bool {
     // An unlabeled tuple parameter needs a tuple literal (an array literal for an array of
     // tuples): XCTest's `XCTAssertEqual(a, b)` is not a repo helper over tuples. A label is
     // evidence enough (`log(changes: changes)` for `changes: [(A, B)]`).
     if flags & P_TUPLE != 0 && !labeled {
         let want = if flags & P_COLLECTION != 0 { b'a' } else { b't' };
-        return shape == Some(want);
+        return shape == Some(want) || unknown_fits && shape.is_none();
     }
     let Some(shape) = shape else {
         return true;
     };
     if flags & P_FUNC != 0 {
-        return !matches!(shape, b'l' | b's' | b'a' | b't');
+        return !matches!(shape, b'l' | b's' | b'a' | b'e' | b't');
     }
     if is_closure_shape(shape) && flags & P_STRING != 0 {
         return false;
     }
     if flags & P_COLLECTION != 0 {
-        return shape == b'a';
+        return matches!(shape, b'a' | b'e');
     }
     if flags & P_STRING != 0 {
-        return !matches!(shape, b'a' | b't');
+        return !matches!(shape, b'a' | b'e' | b't');
     }
     true
 }
@@ -541,6 +541,15 @@ pub fn fits(sig: &SwiftSig, call: &str) -> bool {
 /// literal passed to a non-string parameter. Swift prefers the overload that needs fewer of both (`init()` over
 /// `init(emptyFiles: String...)`, `f(_ a:)` over `f(_ a:, b: Int = 0)`).
 pub fn fit_cost(sig: SigRef<'_>, call: &str) -> Option<u32> {
+    bind(sig, call, false)
+}
+
+/// Whether the call could bind if its values of unknown type are tuples (see `shape_fits`).
+pub fn may_fit(sig: SigRef<'_>, call: &str) -> bool {
+    bind(sig, call, true).is_some()
+}
+
+fn bind(sig: SigRef<'_>, call: &str, unknown_fits: bool) -> Option<u32> {
     let call = call.strip_prefix('^').unwrap_or(call);
     let truncated = sig.bits & S_TRUNCATED != 0;
     let enc = sig.enc.split('|').next().unwrap_or("");
@@ -598,7 +607,7 @@ pub fn fit_cost(sig: SigRef<'_>, call: &str) -> Option<u32> {
                     return truncated.then_some(cost);
                 };
                 if plabel == label {
-                    if !shape_fits(flags, shape, label != "_") {
+                    if !shape_fits(flags, shape, label != "_", unknown_fits) {
                         return None;
                     }
                     if shape == Some(b's') && flags & P_STRING == 0 {
@@ -715,6 +724,11 @@ mod tests {
         let pairs = "public func XCTAssertEqual<T: CustomStringConvertible>( _ assignment: [(container: T, version: Version)], _ expected: [T: Version], file: StaticString = #file, line: UInt = #line)";
         assert!(!fit(pairs, "_,_"));
         assert!(fit(pairs, "_:a,_:a"));
+        assert!(fit(pairs, "_:a,_:e"));
+        assert!(!fit(pairs, "_:e,_"));
+        // Values of unknown type may still be tuples; literals are not.
+        assert!(may_fit(parse(pairs).unwrap().as_ref(), "_,_"));
+        assert!(!may_fit(parse(s).unwrap().as_ref(), "_,_:l"));
     }
 
     #[test]

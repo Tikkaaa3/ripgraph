@@ -6673,8 +6673,8 @@ fn swift_param_list(node: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
 }
 
 /// Shape code of a Swift argument value (see `ParsedCall::labels`): `t` tuple literal, `c`
-/// closure, `a` array or dictionary literal, `s` string literal, `l` other literal, or none
-/// (a value of unknown type).
+/// closure, `a` array literal, `e` a dictionary literal or an array whose elements are no tuples,
+/// `s` string literal, `l` other literal, or none (a value of unknown type).
 fn swift_arg_shape(value: Node, ctx: &ExtractCtx) -> Option<char> {
     match ctx.kind_of(value) {
         "tuple_expression" => (value.named_child_count() >= 2).then_some('t'),
@@ -6682,7 +6682,12 @@ fn swift_arg_shape(value: Node, ctx: &ExtractCtx) -> Option<char> {
         "line_string_literal" | "multi_line_string_literal" | "raw_string_literal" => Some('s'),
         "integer_literal" | "real_literal" | "hex_literal" | "oct_literal" | "bin_literal"
         | "boolean_literal" => Some('l'),
-        "array_literal" | "dictionary_literal" => Some('a'),
+        "dictionary_literal" => Some('e'),
+        "array_literal" => {
+            let first = value.named_child(0).map(|first| (ctx.kind_of(first), swift_arg_shape(first, ctx)));
+            let no_tuples = first.is_some_and(|(kind, shape)| kind == "prefix_expression" || shape.is_some_and(|s| s != 't'));
+            Some(if no_tuples { 'e' } else { 'a' })
+        }
         _ => None,
     }
 }
