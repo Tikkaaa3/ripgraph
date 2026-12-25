@@ -22,8 +22,10 @@ pub(super) fn link_type_ref(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &
         )
     };
     let mut type_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
+    let locals = repo.py_locals.seen_from(&cx.caller_qname, *file_id, callee_name).into_iter();
+    type_hits.extend(locals.filter(|s| is_type_sym(s) && Some(s.id) != src_sym_id).map(|s| (s, 0.92, "same_file_type_ref")));
     // 1. Explicit imported symbol binding
-    if let Some(binds) = file_imp_binds {
+    if let Some(binds) = file_imp_binds.filter(|_| type_hits.is_empty()) {
         if let Some((dst_fid, orig_name)) = binds.get(callee_name.as_str()) {
             let target_name = orig_name.as_deref().unwrap_or(callee_name);
             if let Some(list) = syms_by_file_name.get(&(dst_fid, target_name)) {
@@ -741,6 +743,7 @@ pub(super) fn link_value(
         // Bare value reference (`setTimeout(useLater, 10)`, `{ value: drainBuffer }`,
         // `onClick={handleToggleExpand}`): resolve `@fn:` nested locals lexically, and
         // skip other local parameter/variable shadows.
+        let locals = repo.py_locals.seen_from(caller_qname, *file_id, callee_name);
         match cx.lookup_fn_local(callee_name) {
             Some(ref tag) if tag.starts_with("@fn:") => {
                 let target_q = &tag[4..];
@@ -824,6 +827,9 @@ pub(super) fn link_value(
                 }
             }
             Some(_) => {}
+            None if !locals.is_empty() => {
+                val_hits.extend(locals.into_iter().filter(|s| !s.spans(*line)).map(|s| (s, 0.78, "ts_value_ref")));
+            }
             None => {
                 if let Some((dst_fid, orig_name)) =
                     file_imp_binds.and_then(|m| m.get(callee_name.as_str()))

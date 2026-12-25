@@ -21,6 +21,7 @@ mod class_members;
 mod config;
 mod facts;
 mod modules;
+mod py_locals;
 mod types;
 use calls::*;
 use class_members::*;
@@ -28,6 +29,7 @@ use config::*;
 use facts::*;
 pub(crate) use facts::is_cpp_pointer_class;
 use modules::*;
+use py_locals::*;
 use types::*;
 pub use config::config_fingerprint;
 pub(crate) use config::{config_scan, config_scan_from_persisted, invalidate_config_scan, seed_config_scan};
@@ -894,6 +896,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         ignored_names.entry(f.language).or_insert_with(|| common_names(f.language));
     }
     timer.mark("resolver_configs", &[]);
+    let py_locals = PyLocals::new(&symbols, &files);
 
     // R-c: build file maps and heavy symbol maps in parallel (one sequential pass per map
     // so first-wins / last-wins semantics remain identical to the single-threaded loop).
@@ -1042,6 +1045,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             SymsByFileName::build(symbols.iter().filter(|s| {
                                 !(s.is_type_checking()
                                     || s.is_nested_local()
+                                    || py_locals.contains(s)
                                     || s.kind.is_non_callable_member())
                             }))
                         },
@@ -2826,7 +2830,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let library_base = |fid: i64, base: &str| {
         file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))
     };
-    let mut methods_by_class_id = ClassMembers::new(&symbols, &syms_by_file_name, &file_by_id, &declared);
+    let mut methods_by_class_id = ClassMembers::new(&symbols, &syms_by_file_name, &file_by_id, &declared, &py_locals);
     // C++: members defined outside their class (`uint256 CBlockHeader::GetHash() const` in
     // `block.cpp`), with the name of the class.
     let mut outside: Vec<(&ResolverSymbol, &str)> = Vec::new();
@@ -3030,8 +3034,22 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         }
                     }
                 }
+                // `class Meta(PriceForm.Meta)` with a `PriceForm` of the file has no other `Meta`.
+                if scoped_chosen.is_empty() && src_file_opt.is_some_and(|f| f.language == Language::Python) {
+                    let local = py_locals.class_seen_from(sym_qname, src_line.unwrap_or(0), *file_id, ns_part);
+                    let outer = local.or_else(|| sym_by_file_qname.get(&(*file_id, ns_part)).copied());
+                    if let Some(outer) = outer.filter(|s| is_class_like(s)) {
+                        let inner = format!("{}::{cls_part}", outer.qualified_name());
+                        scoped_chosen.extend(sym_by_file_qname.get(&(*file_id, inner.as_str())).filter(|s| is_class_like(s)));
+                        if scoped_chosen.is_empty() {
+                            continue;
+                        }
+                    }
+                }
             } else {
-                if let Some((enclosing_prefix, _)) = sym_qname.rsplit_once_cc() {
+                let local = py_locals.class_seen_from(sym_qname, src_line.unwrap_or(0), *file_id, short_sup);
+                scoped_chosen.extend(local.filter(|s| s.qualified_name() != sym_qname));
+                if let Some((enclosing_prefix, _)) = sym_qname.rsplit_once_cc().filter(|_| scoped_chosen.is_empty()) {
                     let fn_base_qname = format!("{}::{}", enclosing_prefix, short_sup);
                     if let Some(dst) = sym_by_file_qname.get(&(*file_id, fn_base_qname.as_str())) {
                         if Some(dst.id) != src_sym_id && is_class_like(dst) {
@@ -3232,6 +3250,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .copied()
                     .filter(|s| {
                         is_class_like(s)
+                            && !py_locals.contains(s)
                             && match (src_file_opt, file_by_id.get(&s.file_id)) {
                                 (Some(sf), Some(df)) => {
                                     languages_compatible(sf.language, df.language)
@@ -3287,7 +3306,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             } else {
                 (Vec::new(), 0.72)
             };
-            for dst in chosen {
+            let twins = src_sym.and_then(|s| py_locals.twins().get(&(s.file_id, s.qualified_name())));
+            let same = twins.map_or_else(|| vec![(src_sym_id, src_line)], |all| all.iter().map(|s| (Some(s.id), Some(s.start_line as usize))).collect());
+            for (dst, &(src_sym_id, src_line)) in chosen.iter().flat_map(|dst| same.iter().map(move |src| (*dst, src))) {
                 if Some(dst.id) == src_sym_id {
                     continue;
                 }
@@ -3704,6 +3725,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         sym_by_file_qname: &sym_by_file_qname,
         syms_by_name: &syms_by_name,
         syms_by_file_name: &syms_by_file_name,
+        py_locals: &py_locals,
         escaping_by_file_name: &escaping_by_file_name,
         nested_by_file: &nested_by_file,
         syms_by_type_method: &syms_by_type_method,

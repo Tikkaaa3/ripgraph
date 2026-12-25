@@ -28,6 +28,16 @@ pub(super) fn without_receiver<'a>(
     if src_file.language == Language::Cpp {
         cx.cpp_own_members(found);
     }
+    // Python: a function or class of the function around the call hides every other one.
+    let locals = repo.py_locals.seen_from(caller_qname, *file_id, callee_name);
+    if !locals.is_empty() {
+        let others = locals.iter().filter(|s| Some(s.id) != src_sym_id);
+        found.resolved.extend(others.map(|s| (*s, 0.92, "same_file")));
+        if found.resolved.is_empty() {
+            found.resolved.push((locals[0], 0.95, "recursive"));
+        }
+        return None;
+    }
     // Unqualified call `callee_name(...)`
     // 0: Skip Rust unqualified calls explicitly imported from stdlib/external crates
     // (e.g. `use std::fs::remove_file; remove_file(p);`) unless defined in the same file

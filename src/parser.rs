@@ -2111,6 +2111,21 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             .unwrap_or_else(|| "<module>".to_string())
     }
 
+    /// Python: the name of a class in a function, or of a member of one: that of the function, then the
+    /// classes in it (`Tests::test_save::PriceForm::clean`).
+    fn py_local_name(&self, name: &str, node: Node<'t>) -> String {
+        let function = self.fn_nodes.last().map(|(function, _)| *function);
+        let around = self.ancestors.iter().rev().map(|(around, ..)| *around).filter(|around| around.id() != node.id());
+        let classes = around.take_while(|around| Some(around.id()) != function).filter(|n| self.kind_of(*n) == "class_definition").count();
+        let inner = self.scope_stack.len().saturating_sub(classes);
+        let mut full = self.current_caller();
+        for part in self.scope_stack[inner..].iter().map(String::as_str).chain([name]) {
+            full.push_str("::");
+            full.push_str(part);
+        }
+        full
+    }
+
     /// Swift call sites: a call in a type body outside any function (a property initializer,
     /// a property wrapper `@Option(...)`) belongs to the type, so the type lists it as a callee.
     fn swift_caller(&self) -> String {
@@ -5042,9 +5057,7 @@ fn extract_symbol<'a, 't>(
                         sym.qualified_name = format!("{}::{}", enclosing_fn, name);
                     }
                 } else if enclosing_def_kind == "class_definition" && !ctx.active_fn_stack.is_empty() {
-                    if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
-                        sym.qualified_name = format!("{}::{}", enclosing_fn, sym.qualified_name);
-                    }
+                    sym.qualified_name = ctx.py_local_name(name, node);
                 }
                 Some((sym, false, true))
             }
@@ -5089,8 +5102,8 @@ fn extract_symbol<'a, 't>(
                 );
                 // Qualify classes defined inside functions (e.g. `def test_x(): class Model(BaseModel):`)
                 // so multiple test functions defining `class Model(BaseModel)` don't collide!
-                if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
-                    sym.qualified_name = format!("{}::{}", enclosing_fn, name);
+                if is_nested_cls {
+                    sym.qualified_name = ctx.py_local_name(name, node);
                 }
                 Some((sym, true, false))
             }

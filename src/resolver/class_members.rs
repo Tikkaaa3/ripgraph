@@ -68,7 +68,7 @@ impl PartialClasses {
 pub(super) struct ClassMembers<'a> {
     by_class: HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
     partial: PartialClasses,
-    /// C#: `Policy` and `Policy<TResult>` in one file.
+    /// C#: `Policy` and `Policy<TResult>` in one file. Python: see `PyLocals::twins`.
     twins: HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>>,
 }
 
@@ -78,8 +78,9 @@ impl<'a> ClassMembers<'a> {
         syms_by_file_name: &SymsByFileName<'a>,
         file_by_id: &HashMap<i64, &FileRecord>,
         declared: &DeclaredPackages,
+        py_locals: &PyLocals<'a>,
     ) -> Self {
-        let mut twins: HashMap<(i64, &'a str), Vec<&'a ResolverSymbol>> = HashMap::new();
+        let mut twins = py_locals.twins().clone();
         for class in symbols.iter().filter(|s| s.type_param_count() > 0 && is_class_like(file_by_id, s)) {
             let same_name = syms_by_file_name.get(&(class.file_id, class.name())).into_iter().flatten().copied();
             let same_name: Vec<_> = same_name

@@ -874,9 +874,10 @@ fn class_of<'a>(
     }
     if lex_cls.is_none() && caller_qname != "<module>" {
         let in_file = syms_by_file_name.get(&(*file_id, clean_type)).into_iter().flatten().copied();
-        lex_cls = in_file.filter(|c| repo.is_class_like(c)).find(|c| {
+        let local = repo.py_locals.class_seen_from(caller_qname, cx.line, *file_id, clean_type);
+        lex_cls = local.or_else(|| in_file.filter(|c| repo.is_class_like(c)).filter(|c| {
             c.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| *owner == **caller_qname)
-        });
+        }).last());
     }
     if lex_cls.is_none() {
         if let Some(list) = syms_by_file_name.get(&(*file_id, clean_type)) {

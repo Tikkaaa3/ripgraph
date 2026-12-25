@@ -42,6 +42,7 @@ pub(super) struct Repo<'a> {
     pub(super) sym_by_file_qname: &'a SymByFileQname<'a>,
     pub(super) syms_by_name: &'a SymsByName<'a>,
     pub(super) syms_by_file_name: &'a SymsByFileName<'a>,
+    pub(super) py_locals: &'a PyLocals<'a>,
     pub(super) escaping_by_file_name: &'a SymsByFileName<'a>,
     pub(super) nested_by_file: &'a SymsByFile<'a>,
     pub(super) syms_by_type_method: &'a SymsByTypeMethod<'a>,
@@ -261,6 +262,7 @@ impl<'a> Repo<'a> {
     fn hidden_from_global(&self, src: &FileRecord, s: &ResolverSymbol) -> bool {
         self.invisible_to_ts_caller(src, s)
             || (s.file_private && s.file_id != src.id)
+            || self.py_locals.contains(s)
             || (src.language.is_js() && s.file_id != src.id
                 && s.is_test_nested())
             || (src.language == Language::Ruby && s.file_id != src.id && self.in_ruby_test_block(s))

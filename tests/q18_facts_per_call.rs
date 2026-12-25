@@ -2409,3 +2409,28 @@ fn walk(door: &Door) {
     assert_eq!(both.len(), 2, "{both:?}");
     assert_eq!((versions(9), versions(11)), (both.clone(), both));
 }
+
+/// Python: the name of a class or function in a function holds only there, and hides others.
+#[test]
+fn a_python_name_in_a_function_holds_only_there() {
+    let base = "class Form:\n    def save(self):\n        pass\n\n    def clean(self):\n        pass\n";
+    let used = "from base import Form\n\n\ndef helper(x):\n    pass\n\n\nclass Tests:\n    def test_one(self):\n        class Price(Form):\n            def clean(self):\n                self.save()\n\n        def helper(x):\n            pass\n\n        helper(1)\n        form = Price()\n        form.clean()\n        form.save()\n\n    def test_two(self):\n        class Price(Form):\n            pass\n\n        helper(2)\n        form = Price()\n        form.clean()\n\n    def test_three(self):\n        helper(3)\n        form = Price()\n";
+    let files = [("base.py", base), ("test_use.py", used)];
+    let to = |callee: &str| links(&files, "test_use.py", callee).into_iter().map(|(to, _)| to).collect::<Vec<_>>();
+    assert_eq!(to("helper"), [vec!["test_use.py:Tests::test_one::helper"], vec!["test_use.py:helper"], vec!["test_use.py:helper"]]);
+    assert_eq!(to("Price"), [vec!["test_use.py:Tests::test_one::Price"], vec!["test_use.py:Tests::test_two::Price"], vec![]]);
+    assert_eq!(to("clean"), [vec!["test_use.py:Tests::test_one::Price::clean"], vec!["base.py:Form::clean"]]);
+    assert_eq!(to("save"), [vec!["base.py:Form::save"], vec!["base.py:Form::save"]]);
+}
+
+/// Python: a class that a function defines twice. Each has its own members, and both have the bases.
+#[test]
+fn a_python_class_that_a_function_defines_twice() {
+    let used = "class Base:\n    def check(self):\n        pass\n\n\nclass Tests:\n    def test_steps(self):\n        class Admin(Base):\n            def one(self):\n                pass\n\n        ma = Admin()\n        ma.check()\n        ma.one()\n\n        class Admin(Base):\n            def one(self):\n                pass\n\n            def check(self):\n                pass\n\n        ma = Admin()\n        ma.check()\n        ma.one()\n";
+    let files = [("test_use.py", used)];
+    let found = links(&files, "test_use.py", "check");
+    assert_eq!(found[0].0, ["test_use.py:Base::check"]);
+    assert_eq!(found[1].0, ["test_use.py:Tests::test_steps::Admin::check"]);
+    let found = links(&files, "test_use.py", "one");
+    assert!(found.iter().all(|(to, _)| *to == ["test_use.py:Tests::test_steps::Admin::one"]), "{found:?}");
+}
