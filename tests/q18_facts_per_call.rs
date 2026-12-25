@@ -2471,3 +2471,16 @@ fn a_kotlin_call_on_a_chain_has_the_type_of_the_whole_chain() {
     let (client, page, reply) = ("Client.kt:Client::show", "Client.kt:Page::show", "Client.kt:Reply::show");
     assert_eq!(found[..8], [reply, page, client, page, reply, page, page, ""]);
 }
+
+/// Kotlin: a lambda gets what the function says that takes it, and `let` and `use` hand over what they are called on.
+#[test]
+fn a_kotlin_lambda_gets_what_its_function_hands_over() {
+    let client = "class Page { fun show() {} }\nclass Reply { fun show() {} }\nclass Call { fun show() {} }\nclass Request {\n    fun <T> send(block: suspend (reply: Reply) -> T): T = TODO()\n    fun both(name: String, block: (Page, Reply) -> Unit) {}\n    fun show() {}\n}\nclass Other {\n    fun send(block: (Page) -> Unit) {}\n    fun show() {}\n}\nfun <T : Any, R> T.keep(block: (T) -> R): R = TODO()\nfun Request.onCall(block: (Call) -> Unit) {}\nfun start(block: (Request) -> Unit) {}\nfun quiet(block: () -> Unit) {}\n";
+    let used = "fun run(request: Request, other: Other) {\n    request.send { reply -> reply.show() }\n    other.send { page -> page.show() }\n    request.both(\"a\") { page, reply ->\n        page.show()\n        reply.show()\n    }\n    request.onCall { it.show() }\n    start { made -> made.show() }\n    start {\n        it.show()\n        other.send { it.show() }\n        it.show()\n    }\n    request.let { it.show() }\n    other.keep { kept -> kept.show() }\n    request.send { reply: Page -> reply.show() }\n    quiet { it.show() }\n    unknown { it.show() }\n}\n";
+    let files = [("Client.kt", client), ("Run.kt", used)];
+    let found: Vec<_> = links(&files, "Run.kt", "show").into_iter().map(|(to, _)| to.join(",")).collect();
+    let of = |class: &str| format!("Client.kt:{class}::show");
+    let wanted = ["Reply", "Page", "Page", "Reply", "Call", "Request", "Request", "Page", "Request", "Request", "Other", "Page"].map(of);
+    assert_eq!(found[..12], wanted);
+    assert_eq!(found[12..], ["", ""]);
+}

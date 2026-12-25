@@ -122,6 +122,7 @@ pub(super) struct Repo<'a> {
     pub(super) kotlin: KotlinScope<'a>,
     pub(super) kotlin_lambda_recv: &'a HashMap<&'a str, Vec<&'a str>>,
     pub(super) kotlin_lambda_recv_by_file: &'a HashMap<(i64, &'a str), Vec<&'a str>>,
+    pub(super) kotlin_lambda_gets: &'a HashMap<&'a str, Vec<(i64, &'a str, &'a str)>>,
     // C#, PHP
     pub(super) declared: &'a DeclaredPackages,
     pub(super) php_functions: &'a PhpFunctions,

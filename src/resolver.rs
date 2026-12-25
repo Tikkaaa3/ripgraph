@@ -1088,6 +1088,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut kotlin_lambda_recv: HashMap<&str, Vec<&str>> = HashMap::new();
     // The same per declaring file, for the functions a call resolved to.
     let mut kotlin_lambda_recv_by_file: HashMap<(i64, &str), Vec<&str>> = HashMap::new();
+    // Kotlin functions that take a lambda last: name -> file, the type they are called on, what the lambda gets.
+    let mut kotlin_lambda_gets: HashMap<&str, Vec<(i64, &str, &str)>> = HashMap::new();
     // Ruby `alias new old` names (pseudo-fields `@alias:<new>`), checked before a lookup.
     let mut ruby_alias_names: HashSet<&str> = HashSet::new();
     let mut cpp_names = CppNames::default();
@@ -1148,6 +1150,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if let Some(new) = fname.strip_prefix("@alias:") {
             ruby_alias_names.insert(new);
+        }
+        if let Some(on) = owner.strip_prefix(crate::parser::KOTLIN_LAMBDA) {
+            kotlin_lambda_gets.entry(fname.as_str()).or_default().push((*fid, short_type_name(on), fty));
+            continue;
         }
         if owner == "@klr:" {
             let v = kotlin_lambda_recv.entry(fname.as_str()).or_default();
@@ -3791,6 +3797,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         kotlin,
         kotlin_lambda_recv: &kotlin_lambda_recv,
         kotlin_lambda_recv_by_file: &kotlin_lambda_recv_by_file,
+        kotlin_lambda_gets: &kotlin_lambda_gets,
         declared: &declared,
         php_functions: &php_functions,
         rust_mod_reexports: &rust_mod_reexports,

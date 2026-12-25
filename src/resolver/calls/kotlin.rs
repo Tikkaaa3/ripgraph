@@ -174,6 +174,7 @@ impl<'a> Call<'_, 'a> {
         let first = steps.next()?;
         let mut ty = match call_step(first) {
             Some((name, given)) => filled(sure(recv_types.ret(owner, name)).or_else(|| self.kotlin_top_level_type(name))?, given)?,
+            None if first.ends_with(')') => self.kotlin_lambda_type(None, owner, first)?.to_string(),
             None if first == "this" => owner?.to_string(),
             None if first.starts_with(|c: char| c.is_ascii_uppercase()) => first.to_string(),
             None => match self.lookup_recv_bind(first) {
@@ -188,6 +189,10 @@ impl<'a> Call<'_, 'a> {
         for step in steps {
             let class = ty.split('<').next()?.rsplit(['.', ':']).next()?;
             let next = match call_step(step) {
+                None if step.ends_with(')') => match self.kotlin_lambda_type(Some(class), None, step)? {
+                    "^" => None,
+                    handed => Some(handed.to_string()),
+                },
                 Some((name, given)) => {
                     let key = (class, name);
                     let own = fn_return_type_by_owner.get(&key).filter(|_| !fn_return_owner_conflicts.contains(&key));
@@ -215,6 +220,28 @@ impl<'a> Call<'_, 'a> {
             }
         }
         Some(ty)
+    }
+
+    /// What the lambda gets in `send(0)` or `send(it)`, where `send` is called on the type `on`.
+    fn kotlin_lambda_type(&self, on: Option<&str>, owner: Option<&str>, step: &str) -> Option<&'a str> {
+        let (name, index) = step.strip_suffix(')')?.split_once('(')?;
+        let all = self.file.repo.kotlin_lambda_gets.get(name)?;
+        let is_below = |class: &str, other: &str| class.rsplit([':', '.']).next() == Some(other) || self.file.recv_types.above(class).contains(&other);
+        let fits = |of: &str, file: i64| match on {
+            Some(class) => is_below(class, of),
+            None => owner.is_some_and(|owner| is_below(owner, of)) || self.file.kotlin_fn_visible(file, name),
+        };
+        let handed = handed_to_lambda(all.iter().filter(|(file, of, _)| fits(of, *file)).map(|(.., types)| *types), index);
+        // `fun <T> T.use(block: (T) -> R)`
+        let of_any = || handed_to_lambda(all.iter().filter(|(_, of, _)| *of == "*").map(|(.., types)| *types), index);
+        handed.or_else(|| on.and_then(|_| of_any())).filter(|ty| on.is_some() || *ty != "^")
+    }
+
+    /// `kotlin_lambda_type` where nothing tells which function of the name is called.
+    pub(super) fn kotlin_lambda_guess(&self, step: &str) -> Option<&'a str> {
+        let (name, index) = step.strip_suffix(')')?.split_once('(')?;
+        let all = self.file.repo.kotlin_lambda_gets.get(name)?;
+        handed_to_lambda(all.iter().map(|(.., types)| *types), index).filter(|ty| *ty != "^")
     }
 
     /// `Page` for a path that ends in `read<Page>()`, when no `read` says that it gives something else.
@@ -409,6 +436,16 @@ impl KotlinScope<'_> {
             self.star_packages.get(&from)?.contains(package?).then_some(2)
         }
     }
+}
+
+/// The type at `index` that all these functions hand to their lambda. `it` is the only one.
+fn handed_to_lambda<'a>(all: impl Iterator<Item = &'a str>, index: &str) -> Option<&'a str> {
+    let mut all = all.map(|types| match index.parse() {
+        Ok(index) => types.split(',').nth(index),
+        Err(_) => Some(types).filter(|types| !types.contains(',')),
+    });
+    let first = all.next()?.filter(|ty| *ty != "?")?;
+    all.all(|ty| ty == Some(first)).then_some(first)
 }
 
 /// The name of a step that is a call, and its only type argument: `read` and `Page` of `read<Page>()`.

@@ -941,6 +941,7 @@ fn parse_file_from_bytes_inner(
         cpp_objects: FastMap::default(),
         binding_lines: FastMap::default(),
         same_type_lines: Vec::new(),
+        kotlin_its: FastSet::default(),
         untyped_locals: Vec::new(),
         cpp_plain_globals: Default::default(),
         in_interface_depth: 0,
@@ -1962,6 +1963,8 @@ struct ExtractCtx<'a, 't> {
     binding_lines: FastMap<usize, (usize, usize)>,
     /// The lines of the other variables that have the name and the type of a binding.
     same_type_lines: Vec<(usize, (usize, usize))>,
+    /// Kotlin: the lambdas whose `it` has its type.
+    kotlin_its: FastSet<usize>,
     /// The locals without a known type: the hash of the name, the node of the function, the lines.
     untyped_locals: Vec<(u64, usize, (usize, usize))>,
     /// C++: the variables and functions of the file that have the type `int`.
@@ -2408,7 +2411,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             let untyped = self.untyped_locals.iter().filter(|(other, of, _)| *other == name && *of == function);
             let mut types: String = untyped.map(|(.., lines)| on_lines(*lines, self.untyped())).collect();
             // `try (Reader reader = ..)`: elsewhere the name is mostly something else.
-            let is_short = self.ancestors.last().is_some_and(|(node, ..)| {
+            let is_short = self.language == Language::Kotlin && var == "it" || self.ancestors.last().is_some_and(|(node, ..)| {
                 matches!(
                     self.kind_of(*node),
                     "resource" | "instanceof_expression" | "range_clause" | "type_case" | "let_condition" | "match_pattern"
@@ -3973,6 +3976,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             if ctx.language == Language::Kotlin && kind == "function_declaration" {
                 if let Some(ty) = kotlin_last_param_lambda_receiver(&sym.signature) {
                     ctx.field_types.push(("@klr:".to_string(), name.to_string(), ty.to_string()));
+                }
+                if let Some((on, types)) = kotlin_lambda_gets(node, &qname, ctx) {
+                    ctx.field_types.push((format!("{KOTLIN_LAMBDA}{on}"), name.to_string(), types));
                 }
                 if let Some(ty) = kotlin_made_type(node, ctx).filter(|_| !is_nested_sym) {
                     let owner = qname.rsplit_once_cc().map_or("", |(owner, _)| owner);
@@ -6088,6 +6094,106 @@ fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
     (path.len() < 200).then_some(path)
 }
 
+/// Before the type that a function is called on, for what it hands to the lambda in its last parameter.
+pub(crate) const KOTLIN_LAMBDA: &str = "@klp:";
+
+/// `Request` and `Reply,?` for `fun <T> Request.send(block: suspend (reply: Reply, T) -> Unit)`: a Kotlin function,
+/// and what the lambda gets that it takes last. `^` is what the function is called on, `*` stands for any type.
+fn kotlin_lambda_gets(function: Node, qname: &str, ctx: &ExtractCtx) -> Option<(String, String)> {
+    let mut cursor = function.walk();
+    let parts: Vec<Node> = function.named_children(&mut cursor).collect();
+    let is_type = |part: &Node| matches!(ctx.kind_of(*part), "user_type" | "nullable_type" | "parenthesized_type");
+    let given = parts.iter().position(|part| ctx.kind_of(*part) == "function_value_parameters")?;
+    let mut cursor = parts[given].walk();
+    let last = parts[given].named_children(&mut cursor).filter(|part| ctx.kind_of(*part) == "parameter").last()?;
+    let mut ty = last.named_child(last.named_child_count() as u32 - 1)?;
+    while matches!(ctx.kind_of(ty), "nullable_type" | "parenthesized_type") {
+        ty = ty.named_child(0)?;
+    }
+    let mut cursor = ty.walk();
+    let takes = Some(ty).filter(|ty| ctx.kind_of(*ty) == "function_type");
+    let takes = takes?.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "function_type_parameters")?;
+    let plain = |node: Node| ctx.text(node).trim().trim_end_matches('?');
+    let extended = parts[..given].iter().find(|part| is_type(part)).map(|part| plain(*part));
+    // A type variable of the function or of a class around it, with the type it is below.
+    let variables = |of: Node| {
+        let mut cursor = of.walk();
+        let list = of.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "type_parameters");
+        let mut cursor = list.unwrap_or(of).walk();
+        let all: Vec<_> = list.into_iter().flat_map(|list| list.named_children(&mut cursor).collect::<Vec<_>>()).collect();
+        all.into_iter().map(|one| ctx.text(one).split_once(':').map_or((ctx.text(one), ""), |(name, above)| (name, above)))
+            .map(|(name, above)| (name.trim().rsplit(' ').next().unwrap_or(""), above.trim())).collect::<Vec<_>>()
+    };
+    let around = ctx.ancestors.iter().rev().map(|(node, ..)| *node).take(12).filter(|node| ctx.kind_of(*node) == "class_declaration");
+    let variables: Vec<(&str, &str)> = variables(function).into_iter().chain(around.flat_map(variables)).collect();
+    let mut cursor = takes.walk();
+    let types: Vec<String> = takes
+        .named_children(&mut cursor)
+        .map(|part| {
+            let ty = if ctx.kind_of(part) == "parameter" { part.named_child(part.named_child_count() as u32 - 1).unwrap_or(part) } else { part };
+            let ty = plain(ty);
+            if extended == Some(ty) {
+                return "^".to_string();
+            }
+            let ty = variables.iter().find(|(name, _)| *name == ty).map_or(ty, |(_, above)| *above);
+            Some(clean_kotlin_swift_type_name(ty)).filter(|ty| !ty.is_empty()).unwrap_or_else(|| "?".to_string())
+        })
+        .collect();
+    let on = match extended {
+        Some(ty) if variables.iter().any(|(name, _)| *name == ty) => "*",
+        _ => qname.rsplit_once_cc().map_or("", |(owner, _)| owner),
+    };
+    (!types.is_empty()).then(|| (on.to_string(), types.join(",")))
+}
+
+/// The path to what a Kotlin lambda gets: `request.send(0)` for `reply` in `request.send { reply -> .. }`, `request` for
+/// `it` in `request.let { it.close() }`. The lambda is number `at` in the ancestors.
+fn kotlin_lambda_path(ctx: &ExtractCtx, at: usize, index: &str) -> Option<String> {
+    let called = kotlin_lambda_callee(ctx, at)?;
+    let is_step = ctx.kind_of(called) == "navigation_expression";
+    let name = if is_step { called.named_child(called.named_child_count() as u32 - 1)? } else { called };
+    let name = Some(unquoted(ctx.text(name).trim())).filter(|name| is_ident(name))?;
+    let on = called.named_child(0).filter(|_| is_step).map(|on| kotlin_value_path(on, ctx));
+    match (name, on) {
+        ("let" | "also" | "use" | "takeIf" | "takeUnless", Some(on)) => on,
+        (_, Some(Some(on))) => Some(format!("{on}.{name}({index})")),
+        // What it is called on is not known.
+        (_, Some(None)) => Some(format!("?.{name}({index})")),
+        (_, None) => Some(format!("{name}({index})")),
+    }
+}
+
+/// `it` in a Kotlin lambda that names no parameter.
+fn bind_kotlin_it(ctx: &mut ExtractCtx) {
+    let mut lambda = None;
+    for (at, &(node, ..)) in ctx.ancestors.iter().enumerate().rev() {
+        match ctx.kind_of(node) {
+            "function_declaration" | "class_body" | "anonymous_function" => return,
+            "lambda_literal" => {
+                let named = node.named_child(0).filter(|first| ctx.kind_of(*first) == "lambda_parameters");
+                match named.map(|named| ctx.text(named)) {
+                    None => {
+                        lambda = Some((at, node));
+                        break;
+                    }
+                    Some(names) if names.split([',', ':']).any(|name| name.trim() == "it") => return,
+                    Some(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some((at, node)) = lambda.filter(|(_, node)| ctx.kotlin_its.insert(node.id())) else { return };
+    let lines = (node.start_position().row + 1, node.end_position().row + 1);
+    let ty = kotlin_lambda_path(ctx, at, "it").map_or(String::new(), |path| format!("{VALUE_PATH}{path}"));
+    let scope = if ctx.active_fn_stack.is_empty() { CPP_LOOSE_BLOCK.to_string() } else { ctx.current_caller() };
+    // Two lambdas on one line: `all.map { it.name() }.filter { it.any() }`.
+    let known = ctx.local_binding_index.get(&scope).and_then(|names| names.get("it"));
+    let is_shared = known.is_some_and(|known| ctx.local_bindings[*known].2.contains(&on_lines(lines, "")));
+    let ty = if is_shared { ctx.untyped().to_string() } else { ty };
+    ctx.bind_on_these(scope, "it", &ty, lines, false);
+}
+
 /// `Codec` for `fun codec(key: Key = newKey()) = Codec(key)`, a Kotlin function that declares no type.
 fn kotlin_made_type(function: Node, ctx: &ExtractCtx) -> Option<String> {
     let mut cursor = function.walk();
@@ -6257,6 +6363,9 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
                 _ => with_own_path(recv, recv_raw),
             };
             if let Some(callee) = declared_name(callee) {
+                if first_name(ctx.text(target_n)) == Some("it") {
+                    bind_kotlin_it(ctx);
+                }
                 ctx.calls.push(ParsedCall {
                     caller_qualified_name: ctx.current_caller(),
                     receiver: Some(if recv.is_empty() { LOST_RECEIVER.to_string() } else { recv }),
@@ -6338,27 +6447,9 @@ fn kotlin_enclosing_lambda_callees(ctx: &ExtractCtx) -> Option<String> {
         if matches!(k, "function_declaration" | "class_body" | "property_declaration" | "secondary_constructor" | "anonymous_initializer") {
             break;
         }
-        if k != "lambda_literal" || ctx.kind_of(anc[i - 1].0) != "annotated_lambda" {
-            continue;
-        }
-        // `call_expression > annotated_lambda`, or with a `call_suffix` between them.
-        let call = if ctx.kind_of(anc[i - 2].0) == "call_suffix" { anc[i - 3].0 } else { anc[i - 2].0 };
-        if ctx.kind_of(call) != "call_expression" {
-            continue;
-        }
-        let Some(mut f) = call.named_child(0) else {
+        let Some(f) = Some(k).filter(|k| *k == "lambda_literal").and_then(|_| kotlin_lambda_callee(ctx, i)) else {
             continue;
         };
-        // `r.param("x") { }`: the arguments form an inner call.
-        for _ in 0..3 {
-            if ctx.kind_of(f) != "call_expression" {
-                break;
-            }
-            match f.named_child(0) {
-                Some(g) => f = g,
-                None => break,
-            }
-        }
         let name_node = if ctx.kind_of(f) == "navigation_expression" {
             let mut cur = f.walk();
             let last = f.named_children(&mut cur).last();
@@ -6378,6 +6469,25 @@ fn kotlin_enclosing_lambda_callees(ctx: &ExtractCtx) -> Option<String> {
         found += 1;
     }
     (found > 0).then_some(out)
+}
+
+/// `r.param` for the lambda of `r.param("x") { .. }`, which is number `at` in the ancestors.
+fn kotlin_lambda_callee<'t>(ctx: &ExtractCtx<'_, 't>, at: usize) -> Option<Node<'t>> {
+    let anc = &ctx.ancestors;
+    let around = |up: usize| at.checked_sub(up).map(|at| anc[at].0);
+    around(1).filter(|node| ctx.kind_of(*node) == "annotated_lambda")?;
+    // `call_expression > annotated_lambda`, or with a `call_suffix` between them.
+    let call = around(2)?;
+    let call = if ctx.kind_of(call) == "call_suffix" { around(3)? } else { call };
+    let mut called = Some(call).filter(|call| ctx.kind_of(*call) == "call_expression")?.named_child(0)?;
+    // `r.param("x") { }`: the arguments form an inner call.
+    for _ in 0..3 {
+        if ctx.kind_of(called) != "call_expression" {
+            break;
+        }
+        called = called.named_child(0)?;
+    }
+    Some(called)
 }
 
 /// The receiver type `X` of a Kotlin function's last parameter when it is a function type with
@@ -13389,7 +13499,20 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
-        (Language::Kotlin, "lambda_parameters" | "for_statement") if ctx.is_among_locals() => bind_kotlin_names(node, ctx),
+        (Language::Kotlin, "for_statement") if ctx.is_among_locals() => bind_kotlin_names(node, ctx),
+        (Language::Kotlin, "lambda_parameters") if ctx.is_among_locals() => {
+            let mut cursor = node.walk();
+            let names = node.named_children(&mut cursor).filter(|part| matches!(ctx.kind_of(*part), "variable_declaration" | "multi_variable_declaration"));
+            for (index, part) in names.collect::<Vec<_>>().into_iter().enumerate() {
+                if ctx.kind_of(part) == "multi_variable_declaration" {
+                    bind_kotlin_names(part, ctx);
+                } else if let Some((name, ty)) = extract_kotlin_param_name_and_type(part, ctx) {
+                    let path = || kotlin_lambda_path(ctx, ctx.ancestors.len().checked_sub(2)?, &index.to_string());
+                    let path = Some(()).filter(|_| ty.is_empty() && part.named_child_count() == 1).and_then(|_| path());
+                    ctx.bind_local(&name, path.map_or(ty, |path| format!("{VALUE_PATH}{path}")));
+                }
+            }
+        }
         (Language::Kotlin, "catch_block") if ctx.is_among_locals() => {
             if let Some((name, ty)) = extract_kotlin_param_name_and_type(node, ctx) {
                 ctx.bind_local(&name, ty);
@@ -17629,6 +17752,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         cpp_objects: FastMap::default(),
         binding_lines: FastMap::default(),
         same_type_lines: Vec::new(),
+        kotlin_its: FastSet::default(),
         untyped_locals: Vec::new(),
         cpp_plain_globals: Default::default(),
         in_interface_depth: 0,

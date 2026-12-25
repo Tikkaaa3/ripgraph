@@ -84,6 +84,7 @@ impl<'c, 'a> Call<'c, 'a> {
             let proven = self.kotlin_path_type(path, owner, 0).map(|ty| (ty, TySource::Hierarchy));
             let last = path.rsplit('.').next()?;
             let by_name = || match super::kotlin::call_step(last) {
+                _ if last.ends_with(')') && !last.ends_with("()") => self.kotlin_lambda_guess(last).map(|ty| (ty, TySource::Guess)),
                 Some((name, _)) => self.kotlin_given_type(path).map(|ty| (ty, TySource::Guess)).or_else(|| types.ret(None, name)),
                 None => types.receiver(None, last, false),
             };
