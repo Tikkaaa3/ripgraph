@@ -616,8 +616,13 @@ fn scan_file_for_macros_and_fns(
                     || ["const", "noexcept", "override", "final"]
                         .iter()
                         .any(|word| head.rsplit(|c: char| !c.is_alphanumeric()).next() == Some(word));
+                // `int count GUARDED_BY(mutex){0}; // text`: the parameters of a function are types.
+                let given = &trimmed[paren_pos + 1..];
+                let given = given.split(')').next().unwrap_or(given).trim();
+                let is_one_word = !given.is_empty() && given != "void" && !given.contains(|c: char| c.is_whitespace() || c == ',');
                 if cand.len() >= 3
                     && !goes_on
+                    && !is_one_word
                     && cand.bytes().any(|c| c.is_ascii_uppercase())
                     && !is_cpp_keyword_name(cand)
                     && !trimmed[paren_pos..].trim_end().ends_with(';')
