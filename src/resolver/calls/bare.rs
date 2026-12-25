@@ -190,7 +190,10 @@ pub(super) fn without_receiver<'a>(
                 if let Some(list) =
                     syms_by_file_name.get(&(dst_fid, target_name))
                 {
-                    for dst in list {
+                    // `import web.Hash.Companion.sha` is not the `sha` of a `Sum` in the same file.
+                    let is_named = |s: &ResolverSymbol| repo.kotlin.level(*file_id, s) == Some(0);
+                    let has_named = src_file.language == Language::Kotlin && list.iter().any(|s| is_named(s));
+                    for dst in list.iter().filter(|s| !has_named || is_named(s)) {
                         if matches!(
                             src_file.language,
                             Language::Rust
@@ -677,6 +680,10 @@ pub(super) fn without_receiver<'a>(
                 if src_file.language == Language::CSharp && dst.qualified_name() != dst.name() {
                     continue;
                 }
+                // Kotlin: nor is it a member of another class.
+                if src_file.language == Language::Kotlin && dst.kind == SymbolKind::Method && repo.kotlin.level(*file_id, dst).is_none() {
+                    continue;
+                }
                 found.resolved.push((*dst, 0.92, "same_file"));
             }
             if let Some(sh) = self_hit {
@@ -836,6 +843,10 @@ pub(super) fn without_receiver<'a>(
                         imp_hits.push(*dst);
                     }
                 }
+            }
+            if src_file.language == Language::Kotlin {
+                // Nor does one of Kotlin, unless the member itself is imported. An extension is called on something.
+                imp_hits.retain(|s| !s.is_kt_ext() && (s.kind != SymbolKind::Method || repo.kotlin.level(*file_id, s).is_some()));
             }
             // A bare C++ call never means a member of a class that is not around it.
             if src_file.language == Language::Cpp {
@@ -1165,7 +1176,7 @@ pub(super) fn kotlin_extensions<'a>(
     } = cx;
     let &File { repo, src_file, file_id, .. } = file;
     let &Repo {
-        file_by_id, syms_by_name, syms_by_type_method, known_class_names, supertypes_by_class,
+        file_by_id, syms_by_name, known_class_names, supertypes_by_class,
         free_fn_return_types_by_name, kotlin_lambda_recv, kotlin_lambda_recv_by_file, library_types,
         ..
     } = repo;
@@ -1179,11 +1190,26 @@ pub(super) fn kotlin_extensions<'a>(
     let mut lam_types: Vec<&str> = Vec::new();
     let mut inner_types: Vec<&str> = Vec::new();
     let mut inner_own: Vec<&str> = Vec::new();
-    for (level, c) in kt_lambdas.into_iter().flat_map(|l| l.split(',')).enumerate() {
+    // `configure: C.() -> Unit` of the function that is called: another `install` may say what `C` is, or not.
+    let mut inner_is_open = false;
+    let own_this = kt_lambdas.into_iter().flat_map(lambdas_from).filter(|(lambda, _)| !cx.kotlin_runs_on_nothing(lambda));
+    for (level, (c, around)) in own_this.enumerate() {
+        // `pipe.apply { .. }`
+        let on_value = Some(c).filter(|c| c.contains('/')).and_then(|c| cx.kotlin_runs_on(c, around, cx.kotlin_owner(), 0));
+        if let Some(ty) = on_value.and_then(|ty| known_class_names.get(short_class(&ty)).copied()) {
+            lam_types.push(ty);
+            if level == 0 {
+                inner_own.push(ty);
+            }
+            continue;
+        }
+        let c = c.rsplit('/').next().unwrap_or(c);
         // Those of the functions the enclosing call resolved to; all same-named ones when it
         // did not resolve or they declare none.
         let mut own: Vec<&str> = Vec::new();
+        let mut is_open = false;
         for fid in kt_last_resolved.get(c).into_iter().flatten() {
+            is_open |= repo.kotlin_lambda_fns.get(c).into_iter().flatten().any(|f| f.file == *fid && f.runs_on == "?");
             for t in kotlin_lambda_recv_by_file.get(&(*fid, c)).into_iter().flatten() {
                 if !own.contains(t) {
                     own.push(t);
@@ -1197,6 +1223,7 @@ pub(super) fn kotlin_extensions<'a>(
             }
         }
         if level == 0 {
+            inner_is_open = is_open && own.is_empty();
             inner_own = own;
             inner_types.extend(all.iter().copied());
         }
@@ -1286,28 +1313,7 @@ pub(super) fn kotlin_extensions<'a>(
         if !inner_types.is_empty() {
             let mut members: Vec<&ResolverSymbol> = Vec::new();
             for t in &inner_types {
-                // A nested receiver (`Parameters.Builder`) is looked up by its last segment
-                // and must match the member's whole owner.
-                let (key_t, full) = match t.rsplit_once('.') {
-                    Some((_, last)) => (last, Some(t.replace('.', "::"))),
-                    None => (*t, None),
-                };
-                for s in syms_by_type_method.get(&(key_t, callee_name.as_str())).into_iter().flatten() {
-                    if let Some(full) = &full {
-                        let owner = s.qualified_name().rsplit_once_cc().map_or("", |(o, _)| o);
-                        if !(owner == full || owner.strip_suffix(full.as_str()).is_some_and(|p| p.ends_with("::"))) {
-                            continue;
-                        }
-                    }
-                    if !s.is_kt_ext()
-                        && Some(s.id) != src_sym_id
-                        && cx.fits_args(s)
-                        && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
-                        && !members.iter().any(|m| m.id == s.id)
-                    {
-                        members.push(*s);
-                    }
-                }
+                members.extend(cx.kotlin_members_of(t).into_iter().filter(|s| !inner_is_open || cx.file.extension_visible(s)));
                 if !members.is_empty() {
                     break;
                 }
@@ -1454,14 +1460,20 @@ pub(super) fn kotlin_extensions<'a>(
         }
         // `install(CallId) { generate { .. } }`: the lambda runs on what the plugin says, and only one class that the
         // file has in reach has the member.
-        if found.resolved.is_empty() && kt_lambdas.is_some() && !plain_fn && !file.ignored_calls.contains(callee_name.as_str()) {
+        if found.resolved.is_empty() && !plain_fn && !file.ignored_calls.contains(callee_name.as_str()) && cx.is_in_unknown_lambda() {
             let is_open = |s: &&ResolverSymbol| s.kind == SymbolKind::Method && s.exported && !s.is_kt_ext() && Some(s.id) != src_sym_id;
             let is_kotlin = |s: &&ResolverSymbol| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin && (src_is_test || !f.is_test));
             let mut members: Vec<&ResolverSymbol> = all.into_iter().flatten().copied().filter(|s| is_open(s) && cx.fits_args(s)).collect();
             members.retain(|s| is_kotlin(s) && cx.file.extension_visible(s));
+            // Those of this file come first, then those of the files it imports.
+            let is_imported = |s: &ResolverSymbol| cx.file.imports_by_path().is_some_and(|files| files.contains(&s.file_id));
+            let nearest = members.iter().map(|s| if s.file_id == *file_id { 0 } else { 2 - u8::from(is_imported(s)) }).min();
+            members.retain(|s| nearest == Some(if s.file_id == *file_id { 0 } else { 2 - u8::from(is_imported(s)) }));
             cx.kotlin_closest(&mut members, |s| s);
             let has_extension = || all.into_iter().flatten().any(|s| s.is_kt_ext() && cx.fits_args(s) && cx.file.extension_visible(s));
-            if at_most(1, &members) && !has_extension() {
+            // The client and the server have a `CallIdConfig`.
+            let is_one_name = members.iter().all(|s| owner(s) == owner(members[0]));
+            if is_one_name && few(&members) && !has_extension() {
                 found.resolved.extend(members.into_iter().map(|dst| (dst, 0.6, "kotlin_lambda_guess")));
             }
         }
@@ -1564,8 +1576,13 @@ impl<'a> Call<'_, 'a> {
         if repo.syms_by_name.get(callee_name.as_str()).is_none() {
             return Vec::new();
         }
+        let in_lambda = self.kotlin_members_in_lambda();
+        if !in_lambda.is_empty() {
+            return in_lambda.into_iter().map(|s| (s, 0.93, "kotlin_lambda_member")).collect();
+        }
         let in_file = syms_by_file_name.get(&(*file_id, callee_name.as_str()));
-        let mut scope = owner_caller;
+        let mut class_around = self.kotlin_class_around();
+        let mut scope = if owner_caller == "<module>" { class_around.take().unwrap_or(owner_caller) } else { owner_caller };
         loop {
             let mut own: Vec<_> = in_file
                 .into_iter()
@@ -1579,13 +1596,10 @@ impl<'a> Call<'_, 'a> {
                 return own;
             }
             let short = scope.rsplit_cc().next().unwrap_or(scope);
-            let class = sym_by_file_qname.get(&(*file_id, scope));
-            let inherited = class.map_or(Vec::new(), |class| repo.resolve_method_in_base_ids(class.id, callee_name, &fits));
-            let inherited: Vec<_> =
-                inherited.into_iter().filter(|s| fits(s)).map(|s| (s, 0.93, "inherited_self_method")).collect();
-            if !inherited.is_empty() {
-                return inherited;
-            }
+            let class = sym_by_file_qname.get(&(*file_id, scope)).copied();
+            // `fun Page.show()` in a file that has no `Page`.
+            let elsewhere_class = || Some(short).filter(|_| src_file.language == Language::Kotlin).and_then(|name| self.kotlin_class_with_bases(name));
+            let any_class = class.or_else(elsewhere_class);
             // An extension of the type, or the type itself, in another file.
             let mut elsewhere: Vec<&ResolverSymbol> = syms_by_type_method
                 .get(&(short, callee_name.as_str()))
@@ -1598,17 +1612,25 @@ impl<'a> Call<'_, 'a> {
                 .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| languages_compatible(src_file.language, f.language)))
                 .collect();
             self.kotlin_closest(&mut elsewhere, |s| s);
+            if class.is_some() || elsewhere.iter().all(|s| s.is_kt_ext()) {
+                let inherited = any_class.map_or(Vec::new(), |class| repo.resolve_method_in_base_ids(class.id, callee_name, &fits));
+                let inherited: Vec<_> =
+                    inherited.into_iter().filter(|s| fits(s)).map(|s| (s, 0.93, "inherited_self_method")).collect();
+                if !inherited.is_empty() {
+                    return inherited;
+                }
+            }
             if !elsewhere.is_empty() && few(&elsewhere) {
                 return elsewhere.into_iter().map(|s| (s, 0.94, "split_impl_self_method")).collect();
             }
-            let of_bases = match class {
+            let of_bases = match any_class {
                 Some(class) if src_file.language == Language::Kotlin => self.kotlin_extensions_of_bases(class),
                 _ => Vec::new(),
             };
             if !of_bases.is_empty() {
                 return of_bases.into_iter().map(|s| (s, 0.93, "inherited_self_method")).collect();
             }
-            scope = scope.rsplit_once_cc().map_or("", |(around, _)| around);
+            scope = scope.rsplit_once_cc().map(|(around, _)| around).or_else(|| class_around.take()).unwrap_or("");
         }
     }
 }

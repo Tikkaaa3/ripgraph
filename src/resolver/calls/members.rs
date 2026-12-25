@@ -256,7 +256,7 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
         CallResult::Outside
     } else if let Some(ty) = found.dispatch_type.as_deref() {
         if known_class_names.contains(ty) { CallResult::UnclearType } else { CallResult::OutsideGuess }
-    } else if receiver.is_some() || kt_infix || kt_lambdas.is_some() {
+    } else if receiver.is_some() || kt_infix || kt_lambdas.into_iter().flat_map(lambdas_from).any(|(lambda, _)| !lambda.ends_with("/this")) {
         CallResult::NoType
     } else if src_file.language.is_c() && repo.has_c_function(callee_name.as_str()) {
         // The linker finds it wherever it is: one of the versions for several systems.

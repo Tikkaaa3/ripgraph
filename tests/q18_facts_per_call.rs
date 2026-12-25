@@ -2791,3 +2791,79 @@ fn a_kotlin_value_has_the_type_that_its_value_and_the_next_member_show() {
     assert_eq!(to("ignite"), ["Io.kt:Engine::ignite"]);
     assert_eq!(to("cool"), [""]);
 }
+
+/// Kotlin: a plain call in an extension means a member of the type, also of one that it inherits from in another file,
+/// or another extension of them. `fun <S : Page> S.show()` is one of `Page`.
+#[test]
+fn a_kotlin_extension_calls_the_members_of_its_type_by_their_name() {
+    let page = "package web\nopen class Header {\n    fun part(name: String) {}\n    fun close() {}\n}\nclass Page : Header() {\n    fun show() {}\n}\nclass Other {\n    fun part(name: String) {}\n    fun close() {}\n    fun stray() {}\n}\nfun Header.charset() {}\nfun Other.charset() {}\n";
+    let used = "package app\nimport web.*\nfun Page.render() {\n    part(\"a\")\n    close()\n    charset()\n    show()\n    stray()\n}\nfun <P : Page> P.print() { show() }\nfun run(page: Page) { page.print() }\n";
+    let files = [("web/Page.kt", page), ("app/Use.kt", used)];
+    let to = |callee: &str| links(&files, "app/Use.kt", callee).into_iter().map(|(to, result)| (to.join(","), result == CallResult::Linked)).collect::<Vec<_>>();
+    let sure = |name: &str| (format!("web/Page.kt:{name}"), true);
+    assert_eq!(to("part"), [sure("Header::part")]);
+    assert_eq!(to("close"), [sure("Header::close")]);
+    assert_eq!(to("charset"), [sure("Header::charset")]);
+    assert_eq!(to("show"), [sure("Page::show"), sure("Page::show")]);
+    assert_eq!(to("print"), [("app/Use.kt:Page::print".to_string(), true)]);
+    // No member of another class is meant, the only one of its name or not.
+    assert!(!to("stray")[0].1);
+}
+
+/// Kotlin: `import web.Hash.Companion.sha` brings a member of the companion, which a plain call then means.
+#[test]
+fn a_kotlin_member_that_is_imported_is_called_by_its_name() {
+    let hash = "package web\nclass Hash {\n    companion object {\n        fun sha(text: String) {}\n        fun md(text: String) {}\n    }\n}\nclass Sum {\n    companion object { fun sha(text: String) {} }\n}\n";
+    let used = "package app\nimport web.Hash.Companion.sha\nimport web.Sum\nfun run() { sha(\"a\") }\n";
+    assert_eq!(links(&[("Hash.kt", hash), ("Use.kt", used)], "Use.kt", "sha"), [(vec!["Hash.kt:Hash::sha".to_string()], CallResult::Linked)]);
+}
+
+/// Kotlin: `this` in `when (this) { is Text -> .. }` is a `Text`, and in the value of a property it is an object of the
+/// class around it or of the type that the property extends. An extension in a class sees the class too.
+#[test]
+fn a_kotlin_check_and_a_property_say_what_this_is() {
+    let body = "package web\nopen class Body {\n    class Text : Body() {\n        fun read() {}\n        fun size() {}\n    }\n    class File : Body() {\n        fun read() {}\n        fun size() {}\n    }\n}\nclass Copy { fun read() {}\n fun size() {}\n fun head() {} }\nopen class Site { fun head() {} }\n";
+    let used = concat!(
+        "package app\nimport web.*\nfun Body.load() {\n    when (this) {\n        is Body.Text -> read()\n        is Body.File -> launch { read() }\n    }\n",
+        "    if (this is Body.Text) { size() } else { size() }\n}\n",
+        "class Home : Site() {\n    val top = head()\n    val low get() = head()\n    init { head() }\n    val String.title get() = head()\n    fun show() {}\n    fun String.print() { show() }\n}\n",
+        "val Home.first get() = show()\n",
+    );
+    let files = [("Body.kt", body), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, result)| if result == CallResult::Linked { to.join(",") } else { "?".to_string() }).collect::<Vec<_>>();
+    assert_eq!(to("read"), ["Body.kt:Body::Text::read", "Body.kt:Body::File::read"]);
+    assert_eq!(to("size"), ["Body.kt:Body::Text::size", "?"]);
+    assert_eq!(to("head")[..3], ["Body.kt:Site::head", "Body.kt:Site::head", "Body.kt:Site::head"]);
+    assert_eq!(to("show"), ["Use.kt:Home::show", "Use.kt:Home::show"]);
+}
+
+/// Kotlin: a plain call in a lambda means a member of what the lambda runs on before one of the class around it. The
+/// signature of `build: Site.() -> Unit = {}` is cut at the brace. `forEach` runs on nothing.
+#[test]
+fn a_kotlin_call_in_a_lambda_is_on_what_the_lambda_runs_on() {
+    let site = "package web\nclass Site {\n    fun add(name: String) {}\n    fun drop(name: String) {}\n}\nclass Pipe { fun flush() {}\n fun close() {} }\nfun site(name: String, build: Site.() -> Unit = {}) {}\nfun plain(block: () -> Unit) {}\n";
+    let used = concat!(
+        "package app\nimport web.*\nclass SiteTest {\n    fun add(name: String) {}\n    fun flush() {}\n",
+        "    fun run(names: List<String>, pipe: Pipe) {\n        site(\"a\") { add(\"b\") }\n        site(\"a\") {\n            val made = drop(\"b\")\n            names.forEach { drop(it) }\n        }\n",
+        "        plain { add(\"b\") }\n        add(\"b\")\n        pipe.apply { flush() }\n        with(pipe) { flush() }\n        pipe.let { flush() }\n    }\n}\n",
+    );
+    let files = [("Site.kt", site), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, result)| if result == CallResult::Linked { to.join(",") } else { "?".to_string() }).collect::<Vec<_>>();
+    assert_eq!(to("add"), ["Site.kt:Site::add", "Use.kt:SiteTest::add", "Use.kt:SiteTest::add"]);
+    assert_eq!(to("drop"), ["Site.kt:Site::drop", "Site.kt:Site::drop"]);
+    assert_eq!(to("flush"), ["Site.kt:Pipe::flush", "Site.kt:Pipe::flush", "Use.kt:SiteTest::flush"]);
+}
+
+/// Kotlin: `Token.Config` is not the `Config` of another class, and what the lambda of another `install` runs on is no
+/// type for this one when the file does not import it.
+#[test]
+fn a_kotlin_lambda_runs_on_the_class_of_the_whole_name() {
+    let token = "package auth\nclass Token {\n    class Config {\n        fun scheme(name: String) {}\n    }\n}\nclass Basic {\n    class Config {\n        fun scheme(name: String) {}\n    }\n}\nfun token(build: Token.Config.() -> Unit) {}\n";
+    let host = "package host\ninterface Plugin<C>\nfun <C> install(plugin: Plugin<C>, configure: C.() -> Unit = {}) {}\n";
+    let json = "package json\nclass JsonConfig { fun ignore(name: String) {} }\nclass Json { fun install(name: String, configure: JsonConfig.() -> Unit = {}) {} }\n";
+    let text = "package text\nimport host.*\nclass TextConfig { fun ignore(name: String) {} }\nobject Text : Plugin<TextConfig>\n";
+    let used = "package app\nimport auth.*\nimport host.*\nimport text.*\nfun run() {\n    token { scheme(\"a\") }\n    install(Text) { ignore(\"a\") }\n}\n";
+    let files = [("Auth.kt", token), ("Host.kt", host), ("Json.kt", json), ("Text.kt", text), ("Use.kt", used)];
+    assert_eq!(links(&files, "Use.kt", "scheme"), [(vec!["Auth.kt:Token::Config::scheme".to_string()], CallResult::Linked)]);
+    assert_eq!(links(&files, "Use.kt", "ignore"), [(vec!["Text.kt:TextConfig::ignore".to_string()], CallResult::Guessed)]);
+}

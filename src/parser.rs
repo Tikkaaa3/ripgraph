@@ -6168,7 +6168,12 @@ fn kotlin_function_type(ty: Node, extended: Option<&str>, variables: &[(&str, &s
         Some(clean_kotlin_swift_type_name(ty)).filter(|ty| !ty.is_empty()).unwrap_or_else(|| "?".to_string())
     };
     let given = parts.iter().position(|part| ctx.kind_of(*part) == "function_type_parameters")?;
-    let runs_on = parts[..given].iter().find(|part| ctx.kind_of(**part) != "type_modifiers").map_or(String::new(), |ty| name(*ty));
+    let runs_on = parts[..given].iter().find(|part| ctx.kind_of(**part) != "type_modifiers").map_or(String::new(), |ty| {
+        // Many classes have a `Config`: `Token.Config` stays whole.
+        let whole = ctx.text(*ty).split('<').next().unwrap_or("").rsplit(' ').next().unwrap_or("");
+        let is_whole = whole.contains('.') && whole.split('.').all(|part| is_ident(part) && part.starts_with(|c: char| c.is_ascii_uppercase()));
+        if is_whole { whole.to_string() } else { name(*ty) }
+    });
     let mut cursor = parts[given].walk();
     let gets = parts[given].named_children(&mut cursor).map(|part| {
         name(if ctx.kind_of(part) == "parameter" { part.named_child(part.named_child_count() as u32 - 1).unwrap_or(part) } else { part })
@@ -6525,7 +6530,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
         let receiver = if is_ctor {
             Some("@new".to_string())
         } else {
-            kotlin_enclosing_lambda_callees(ctx).map(|c| format!("@kl:{c}"))
+            kotlin_implicit_receivers(ctx).map(|c| format!("@kl:{c}"))
         };
         ctx.calls.push(ParsedCall {
             caller_qualified_name: ctx.current_caller(),
@@ -6642,21 +6647,42 @@ fn plain_kotlin_text<'a, 't>(value: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> std::
     plain.into()
 }
 
-/// The callees whose trailing lambdas enclose the current Kotlin call, innermost first, at most
-/// two (`routing { param("x") { get { } } }` gives `param,routing` for `get`). Stops at the
-/// enclosing declaration.
-fn kotlin_enclosing_lambda_callees(ctx: &ExtractCtx) -> Option<String> {
+/// What the current Kotlin call can be on without saying it, innermost first: the callees of at most two trailing
+/// lambdas around it (`routing { param("x") { get { } } }` gives `param,routing` for `get`), and `?` for any other
+/// lambda. `pipe.apply { .. }` runs on the `pipe`: `pipe/apply`. `Page/this` when `this` is a `Page`, by a check or by
+/// the class around a property or an extension. Stops at the declaration around it.
+fn kotlin_implicit_receivers(ctx: &ExtractCtx) -> Option<String> {
     let anc = &ctx.ancestors;
     let mut out = String::new();
+    let add = |out: &mut String, on: &str| {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(on);
+    };
     let mut found = 0;
     let mut i = anc.len().saturating_sub(1);
-    while i >= 4 && found < 2 {
+    let mut of_property = None;
+    while i >= 1 && found < 2 {
         i -= 1;
         let k = ctx.kind_of(anc[i].0);
-        if matches!(k, "function_declaration" | "class_body" | "property_declaration" | "secondary_constructor" | "anonymous_initializer") {
+        if k == "property_declaration" {
+            of_property = anc[i].0.named_child(0).filter(|ty| matches!(ctx.kind_of(*ty), "user_type" | "nullable_type"));
+        }
+        if matches!(k, "function_declaration" | "class_body" | "secondary_constructor" | "anonymous_initializer") {
             break;
         }
-        let Some(f) = Some(k).filter(|k| *k == "lambda_literal").and_then(|_| kotlin_lambda_callee(ctx, i)) else {
+        if matches!(k, "when_entry" | "if_expression") {
+            if let Some(class) = kotlin_checked_this(ctx, i) {
+                add(&mut out, &format!("{class}/this"));
+            }
+        }
+        if k != "lambda_literal" {
+            continue;
+        }
+        let Some(f) = kotlin_lambda_callee(ctx, i) else {
+            add(&mut out, "?");
+            found += 1;
             continue;
         };
         let name_node = if ctx.kind_of(f) == "navigation_expression" {
@@ -6671,13 +6697,40 @@ fn kotlin_enclosing_lambda_callees(ctx: &ExtractCtx) -> Option<String> {
         if !is_ident(name) {
             continue;
         }
-        if found > 0 {
-            out.push(',');
-        }
-        out.push_str(name);
+        let on_value = Some(name).filter(|name| matches!(*name, "apply" | "run" | "with")).and_then(|_| kotlin_lambda_call(ctx, i));
+        add(&mut out, on_value.as_deref().filter(|call| !call.starts_with('?')).unwrap_or(name));
         found += 1;
     }
-    (found > 0).then_some(out)
+    let extended = of_property.filter(|_| ctx.active_fn_stack.is_empty()).map(|ty| clean_kotlin_swift_type_name(ctx.text(ty)));
+    if !ctx.scope_stack.is_empty() || extended.is_some() {
+        let class = extended.filter(|ty| !ty.is_empty()).unwrap_or_else(|| ctx.scope_stack.join("::"));
+        let is_of_class = |function: &String| function.strip_prefix(class.as_str()).is_some_and(|name| name.starts_with("::"));
+        if !class.is_empty() && !ctx.active_fn_stack.last().is_some_and(is_of_class) {
+            add(&mut out, &format!("{class}/this"));
+        }
+    }
+    Some(out).filter(|out| !out.is_empty())
+}
+
+/// `Page` in `when (this) { is Page -> .. }` and in `if (this is Page) { .. }`. The branch is number `at` in the ancestors.
+fn kotlin_checked_this<'s>(ctx: &ExtractCtx<'s, '_>, at: usize) -> Option<&'s str> {
+    let anc = &ctx.ancestors;
+    let (node, inner) = (anc[at].0, anc.get(at + 1)?.0);
+    let is_this = |node: Node| ctx.kind_of(node) == "this_expression" && ctx.text(node).trim() == "this";
+    let check = node.named_child(0).filter(|check| check.id() != inner.id())?;
+    let ty = if ctx.kind_of(node) == "when_entry" {
+        let subject = anc[at.checked_sub(1)?].0.named_child(0).filter(|subject| ctx.kind_of(*subject) == "when_subject")?;
+        let only = node.named_child(1).is_some_and(|next| ctx.kind_of(next) != "type_test");
+        subject.named_child(0).filter(|subject| only && is_this(*subject))?;
+        ctx.text(check).trim().strip_prefix("is ")?
+    } else {
+        // Not in the `else` branch.
+        node.named_child(1).filter(|then| then.id() == inner.id())?;
+        let on = check.named_child(0).filter(|on| ctx.kind_of(check) == "is_expression" && is_this(*on))?;
+        ctx.text(check)[on.end_byte() - check.start_byte()..].trim().strip_prefix("is ")?
+    };
+    let name = ty.split('<').next()?.rsplit('.').next()?.trim();
+    is_ident(name).then_some(name)
 }
 
 /// `r.param` for the lambda of `r.param("x") { .. }`, which is number `at` in the ancestors.
@@ -6740,7 +6793,8 @@ pub(crate) fn kotlin_last_param_lambda_receiver(sig: &str) -> Option<&str> {
             _ => {}
         }
     }
-    let close = close?;
+    // The signature of `fun site(build: Site.() -> Unit = {}) { .. }` ends at the first brace.
+    let close = close.or_else(|| sig.trim_end().ends_with('=').then_some(sig.len()))?;
     let mut last = sig[last_start..close].trim();
     // A trailing comma (`configure: T.() -> Unit,\n)`) leaves an empty last parameter.
     if last.is_empty() && last_start > open + 1 {

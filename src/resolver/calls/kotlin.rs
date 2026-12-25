@@ -96,6 +96,15 @@ impl<'a> Call<'_, 'a> {
         }
     }
 
+    /// The class that says what a type inherits: of one that each platform has the `expect` one.
+    pub(super) fn kotlin_class_with_bases(&self, name: &str) -> Option<&'a ResolverSymbol> {
+        self.kotlin_class_named(name).or_else(|| {
+            let all = self.kotlin_nearest(name, |s| self.file.repo.is_class_like(s));
+            let expected = all.iter().copied().find(|s| s.is_kt_expect())?;
+            all.iter().all(|s| s.is_kt_actual() || s.id == expected.id).then_some(expected)
+        })
+    }
+
     /// The extension functions of a class, or those of its nearest base: `fun Source.skip()` for a `Buffer : Source`.
     pub(super) fn kotlin_extensions_for(&self, class: &ResolverSymbol) -> Vec<&'a ResolverSymbol> {
         let own = self.kotlin_extensions_of(&[class.id]);
@@ -240,7 +249,7 @@ impl<'a> Call<'_, 'a> {
         let mut count = 0;
         for (lambda, around) in lambdas_from(lambdas) {
             if let Some(class) = self.kotlin_runs_on(lambda, around, owner, depth + 1) {
-                return Some(class);
+                return Some(short_class(&class).to_string());
             }
             // A function of a library, or the parser left out the lambdas further out.
             let all = self.file.repo.kotlin_lambda_fns.get(lambda.rsplit('/').next()?)?;
@@ -257,6 +266,36 @@ impl<'a> Call<'_, 'a> {
         let values = self.file.repo.kotlin_values.get(&(short_class(class), name))?;
         let [(file, path)] = values.as_slice() else { return None };
         (file == self.file.file_id && depth < 4).then(|| self.kotlin_path_type(path, Some(class), depth + 1, next))?
+    }
+
+    /// The class around the call.
+    pub(super) fn kotlin_owner(&self) -> Option<&str> {
+        self.owner_caller.rsplit_once_cc().map(|(owner, _)| owner).or_else(|| self.kotlin_class_of_value())
+    }
+
+    /// The class around the value of a property and around an `init { .. }`, or the type that the property extends.
+    fn kotlin_class_of_value(&self) -> Option<&str> {
+        self.kotlin_class_around().filter(|_| self.owner_caller == "<module>")
+    }
+
+    /// What `this` is besides an object of the class in the name of the function: `fun Page.show()` in a `class Site`.
+    pub(super) fn kotlin_class_around(&self) -> Option<&str> {
+        self.kt_lambdas?.rsplit(',').next()?.strip_suffix("/this")
+    }
+
+    /// Whether `this` is in the lambda what it is around it: `all.forEach { .. }`.
+    pub(super) fn kotlin_runs_on_nothing(&self, lambda: &str) -> bool {
+        let name = lambda.rsplit('/').next().unwrap_or(lambda);
+        matches!(name, "let" | "also" | "use" | "takeIf" | "takeUnless" | "forEach" | "map" | "repeat")
+            || self.file.repo.kotlin_lambda_fns.get(name).is_some_and(|all| all.iter().all(|f| f.runs_on.is_empty()))
+    }
+
+    /// A lambda is around the call of which nobody knows what it runs on.
+    pub(super) fn is_in_unknown_lambda(&self) -> bool {
+        self.kt_lambdas.into_iter().flat_map(lambdas_from).any(|(lambda, around)| {
+            let is_known = lambda.ends_with("/this") || self.kotlin_runs_on_nothing(lambda);
+            !is_known && self.kotlin_runs_on(lambda, around, self.kotlin_owner(), 0).is_none()
+        })
     }
 
     /// Whether the type has a member or an extension `name`.
@@ -386,7 +425,7 @@ impl<'a> Call<'_, 'a> {
     }
 
     /// The type that the lambda of `client/get` runs on, where the lambdas `around` are around the call.
-    fn kotlin_runs_on(&self, lambda: &str, around: &str, owner: Option<&str>, depth: usize) -> Option<String> {
+    pub(super) fn kotlin_runs_on(&self, lambda: &str, around: &str, owner: Option<&str>, depth: usize) -> Option<String> {
         if depth > 4 {
             return None;
         }
@@ -403,9 +442,14 @@ impl<'a> Call<'_, 'a> {
         };
         let on_class = |class: &str| all.iter().filter(|f| self.kotlin_is_below(class, f.on)).collect::<Vec<_>>();
         if let Some(on) = on {
-            let path = format!("{{{around}}}{}", on.replace('/', "."));
+            let mut path = on.replace('/', ".");
+            // A local comes before what the lambdas around it run on.
+            let first = path.split('.').next().unwrap_or("");
+            if !around.is_empty() && (self.lookup_recv_bind(first).is_none() || self.lookup_file_bind(first).is_some()) {
+                path = format!("{{{around}}}{path}");
+            }
             let class = self.kotlin_path_type(&path, owner, depth + 1, None)?;
-            if matches!(name, "apply" | "run" | "with") {
+            if matches!(name, "apply" | "run" | "with" | "this") {
                 return Some(class);
             }
             let mut fitting = on_class(short_class(&class));
@@ -427,6 +471,36 @@ impl<'a> Call<'_, 'a> {
         }
         let seen: Vec<_> = all.iter().filter(|f| !f.is_member && self.file.kotlin_fn_visible(f.file, name)).collect();
         pick(&seen, None)
+    }
+
+    /// The members that the call can mean in the lambdas around it, by the first of them that runs on something, when that
+    /// is known: `pipe.apply { flush() }`.
+    pub(super) fn kotlin_members_in_lambda(&self) -> Vec<&'a ResolverSymbol> {
+        let own_this = self.kt_lambdas.into_iter().flat_map(lambdas_from);
+        let Some((lambda, around)) = own_this.filter(|(lambda, _)| !self.kotlin_runs_on_nothing(lambda)).next() else { return Vec::new() };
+        let Some(class) = self.kotlin_runs_on(lambda, around, self.kotlin_owner(), 0) else { return Vec::new() };
+        let mut members = self.kotlin_members_of(&class);
+        if members.is_empty() {
+            let class = self.kotlin_class_with_bases(short_class(&class));
+            let above = class.map(|class| self.file.repo.resolve_method_in_base_ids(class.id, &self.callee_name, |s| self.fits_args(s)));
+            members.extend(above.into_iter().flatten().filter(|s| self.fits_args(s)));
+        }
+        members.retain(|s| self.file.extension_visible(s));
+        self.kotlin_closest(&mut members, |s| s);
+        if few(&members) { members } else { Vec::new() }
+    }
+
+    /// The members that take the arguments of the type `ty`. All of `Parameters.Builder` has to fit the owner of one.
+    pub(super) fn kotlin_members_of(&self, ty: &str) -> Vec<&'a ResolverSymbol> {
+        let &Repo { file_by_id, syms_by_type_method, .. } = self.file.repo;
+        let full = ty.split('<').next().unwrap_or(ty).replace('.', "::");
+        let is_of_it = |s: &ResolverSymbol| {
+            let owner = s.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner);
+            !full.contains("::") || owner.strip_suffix(full.as_str()).is_some_and(|around| around.is_empty() || around.ends_with("::"))
+        };
+        let is_kotlin = |s: &ResolverSymbol| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin);
+        let named = syms_by_type_method.get(&(short_class(&full), self.callee_name.as_str())).into_iter().flatten().copied();
+        named.filter(|s| !s.is_kt_ext() && Some(s.id) != self.src_sym_id && self.fits_args(s) && is_kotlin(s) && is_of_it(s)).collect()
     }
 
     fn kotlin_is_below(&self, class: &str, other: &str) -> bool {
@@ -658,7 +732,8 @@ impl KotlinScope<'_> {
                 let package = self.package.get(&s.file_id)?;
                 let names = self.named.get(&(from, *package))?;
                 let level = |n: &str| match n.rsplit_once_cc()? {
-                    (class, _) if class != owner => None,
+                    // `import okio.ByteString.Companion.of`
+                    (class, _) if class != owner && class.strip_suffix("::Companion") != Some(owner) => None,
                     (_, "*") => Some(2),
                     (_, name) => (name == s.name()).then_some(0),
                 };
@@ -705,7 +780,7 @@ pub(in crate::resolver) struct KotlinLambdaFn<'a> {
 }
 
 /// Each of the lambdas, with those around it.
-fn lambdas_from(lambdas: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(super) fn lambdas_from(lambdas: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut rest = lambdas;
     std::iter::from_fn(move || {
         let (lambda, around) = rest.split_once(',').unwrap_or((rest, ""));
@@ -715,7 +790,7 @@ fn lambdas_from(lambdas: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 /// `Page` for `site.Page<T>`.
-fn short_class(ty: &str) -> &str {
+pub(super) fn short_class(ty: &str) -> &str {
     let plain = ty.split('<').next().unwrap_or(ty);
     plain.rsplit(['.', ':']).next().unwrap_or(plain)
 }
