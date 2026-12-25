@@ -2,12 +2,97 @@
 
 use super::*;
 
+/// The overrides of one method, until there are too many.
+#[derive(Default)]
+struct Overrides<'a> {
+    methods: Vec<&'a ResolverSymbol>,
+    /// Java: the names of their files. A call reaches one copy of a class, so only overrides in files
+    /// of other names count.
+    files: Vec<&'a str>,
+    /// How many are not Java.
+    others: usize,
+    most: usize,
+}
+
+impl<'a> Overrides<'a> {
+    /// Whether there is room for more.
+    fn add(&mut self, method: &'a ResolverSymbol, java_path: Option<&'a str>) -> bool {
+        self.methods.push(method);
+        match java_path.map(|path| path.rsplit_once('/').map_or(path, |(_, name)| name)) {
+            Some(name) if !self.files.contains(&name) => self.files.push(name),
+            Some(_) => {}
+            None => self.others += 1,
+        }
+        !self.is_full()
+    }
+
+    fn is_full(&self) -> bool {
+        self.files.len().max(self.others) > self.most
+    }
+}
+
+/// The classes below a type by their names, up to four levels down and the nearest first.
+pub(super) struct ClassesBelow<'a> {
+    names: Vec<&'a str>,
+    places: HashMap<&'a str, u32>,
+}
+
+impl<'a> ClassesBelow<'a> {
+    fn new(root: &'a str, subclasses_by_base: &HashMap<&'a str, Vec<&'a str>>) -> Self {
+        let mut names = vec![root];
+        let mut places: HashMap<&str, u32> = HashMap::default();
+        places.insert(root, 0);
+        let mut at = 0;
+        for _ in 0..4 {
+            let end = names.len();
+            while at < end {
+                for &sub in subclasses_by_base.get(names[at]).into_iter().flatten() {
+                    if !places.contains_key(sub) {
+                        places.insert(sub, names.len() as u32);
+                        names.push(sub);
+                    }
+                }
+                at += 1;
+            }
+        }
+        ClassesBelow { names, places }
+    }
+
+    fn names(&self) -> &[&'a str] {
+        &self.names[1..]
+    }
+
+    fn len(&self) -> usize {
+        self.names().len()
+    }
+
+    fn place(&self, class: &str) -> Option<u32> {
+        self.places.get(class).copied().filter(|&place| place > 0)
+    }
+}
+
+/// `ClassesBelow` for each type that a call asked for.
+#[derive(Default)]
+pub(in crate::resolver) struct SubclassesBelow<'a>(std::sync::RwLock<HashMap<&'a str, std::sync::Arc<ClassesBelow<'a>>>>);
+
+impl<'a> SubclassesBelow<'a> {
+    fn of(&self, root: &str, subclasses_by_base: &HashMap<&'a str, Vec<&'a str>>) -> Option<std::sync::Arc<ClassesBelow<'a>>> {
+        let (&root, _) = subclasses_by_base.get_key_value(root)?;
+        if let Some(known) = self.0.read().unwrap_or_else(|e| e.into_inner()).get(root) {
+            return Some(known.clone());
+        }
+        let below = std::sync::Arc::new(ClassesBelow::new(root, subclasses_by_base));
+        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(root, below.clone());
+        Some(below)
+    }
+}
+
 /// The overrides in subclasses that a call of a base method can reach.
 pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let &Call { file, src_sym_id, src_is_test, anon_super, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo {
-        file_by_id, syms_by_type_method, methods_by_class_id, subclasses_by_base,
+        file_by_id, syms_by_name, syms_by_type_method, methods_by_class_id, subclasses_by_base,
         resolved_subs_by_sym_id, java_overload_params, cpp_class_of, sym_by_file_qname,
         ..
     } = repo;
@@ -56,9 +141,19 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // overrides in subclasses of `T` ONLY — never sibling subclasses of `T`'s base!
             // Prefer exact `dispatch_class_id` traversal over `resolved_subs_by_sym_id` so
             // same-named test classes (`Model`) never inherit subclasses from unrelated files.
-            let mut found_for_base: Vec<&ResolverSymbol> = Vec::new();
-            // More than ten are too many. Java leaves out copies first.
-            let is_open = |found: &[&ResolverSymbol]| found.len() <= 10 || src_file.language == Language::Java;
+            let mut below = Overrides { most: 10, ..Default::default() };
+            let mut add = |ov: &'a ResolverSymbol| {
+                if existing_ids.contains(&ov.id) || Some(ov.id) == src_sym_id || other_overload(dst, ov) {
+                    return true;
+                }
+                let Some(df) = file_by_id.get(&ov.file_id) else {
+                    return true;
+                };
+                if !languages_compatible(src_file.language, df.language) || (!src_is_test && (ov.is_test || df.is_test)) {
+                    return true;
+                }
+                below.add(ov, (src_file.language == Language::Java).then_some(df.path.as_str()))
+            };
             // C++: the name of a class in a namespace is not the one a subclass gives.
             let owner_id = || {
                 let inside = || sym_by_file_qname.get(&(dst.file_id, base_owner)).map(|class| class.id);
@@ -74,98 +169,61 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 let mut visited_ids: HashSet<i64> = HashSet::new();
                 visited_ids.insert(root_cls_id);
                 let mut at = 0;
-                while let Some(&(cur_id, depth)) = classes.get(at).filter(|_| is_open(&found_for_base)) {
+                'walk: while let Some(&(cur_id, depth)) = classes.get(at) {
                     at += 1;
                     if depth >= 4 {
                         continue;
                     }
-                    if let Some(subs) = resolved_subs_by_sym_id.get(&cur_id) {
-                        for &sub_id in subs {
-                            if !visited_ids.insert(sub_id) {
-                                continue;
-                            }
-                            if let Some(ov_list) =
-                                methods_by_class_id.get(&(sub_id, dst.name()))
-                            {
-                                for ov in ov_list {
-                                    if existing_ids.contains(&ov.id)
-                                        || Some(ov.id) == src_sym_id
-                                        || other_overload(dst, ov)
-                                    {
-                                        continue;
-                                    }
-                                    let Some(df) = file_by_id.get(&ov.file_id) else {
-                                        continue;
-                                    };
-                                    if !languages_compatible(src_file.language, df.language) {
-                                        continue;
-                                    }
-                                    if !src_is_test && (ov.is_test || df.is_test) {
-                                        continue;
-                                    }
-                                    found_for_base.push(*ov);
-                                }
-                            }
-                            classes.push((sub_id, depth + 1));
+                    for &sub_id in resolved_subs_by_sym_id.get(&cur_id).into_iter().flatten() {
+                        if !visited_ids.insert(sub_id) {
+                            continue;
                         }
+                        let own = methods_by_class_id.get(&(sub_id, dst.name())).into_iter().flatten();
+                        if !own.copied().all(&mut add) {
+                            break 'walk;
+                        }
+                        classes.push((sub_id, depth + 1));
                     }
                 }
             } else {
                 let root_type = found.dispatch_type.as_deref().unwrap_or(base_owner);
-                if !subclasses_by_base.contains_key(root_type) {
+                let Some(classes) = repo.subclasses_below.of(root_type, subclasses_by_base) else {
                     continue;
-                }
-                let mut visited_subs: HashSet<&str> = HashSet::new();
-                let mut sub_q: std::collections::VecDeque<(&str, usize)> =
-                    std::collections::VecDeque::new();
-                visited_subs.insert(root_type);
-                sub_q.push_back((root_type, 0));
-                while let Some((cur, depth)) = sub_q.pop_front().filter(|_| is_open(&found_for_base)) {
-                    if depth >= 4 {
-                        continue;
-                    }
-                    if let Some(subs) = subclasses_by_base.get(cur) {
-                        for &sub in subs {
-                            if !visited_subs.insert(sub) {
-                                continue;
-                            }
-                            if let Some(ov_list) =
-                                syms_by_type_method.get(&(sub, dst.name()))
-                            {
-                                for ov in ov_list {
-                                    if existing_ids.contains(&ov.id)
-                                        || Some(ov.id) == src_sym_id
-                                        || other_overload(dst, ov)
-                                    {
-                                        continue;
-                                    }
-                                    let Some(df) = file_by_id.get(&ov.file_id) else {
-                                        continue;
-                                    };
-                                    if !languages_compatible(src_file.language, df.language) {
-                                        continue;
-                                    }
-                                    if !src_is_test && (ov.is_test || df.is_test) {
-                                        continue;
-                                    }
-                                    found_for_base.push(*ov);
-                                }
-                            }
-                            sub_q.push_back((sub, depth + 1));
-                        }
-                    }
+                };
+                // A test class has thousands of subclasses, and few of them have a method of the name.
+                // A Ruby `name=` is only known by its class.
+                let named = syms_by_name.get(dst.name()).unwrap_or_default();
+                if named.len() < classes.len() && !dst.name().ends_with('=') {
+                    let mut own: Vec<(u32, &ResolverSymbol)> = named
+                        .iter()
+                        .filter_map(|m| {
+                            let (owner, _) = crate::symindex::type_method_key(m.qualified_name())?;
+                            Some((classes.place(owner)?, *m))
+                        })
+                        .collect();
+                    own.sort_by_key(|(place, _)| *place);
+                    own.into_iter().all(|(_, m)| add(m));
+                } else {
+                    let own = |class: &&'a str| syms_by_type_method.get(&(*class, dst.name())).unwrap_or_default();
+                    classes.names().iter().flat_map(own).copied().all(add);
                 }
             }
+            if below.is_full() {
+                found.overrides_left_out = true;
+                continue;
+            }
+            let mut found_for_base = below.methods;
             if src_file.language == Language::Java {
                 let paths: Vec<&str> = found_for_base.iter().map(|m| repo.path_of(m)).collect();
                 prefer_caller_tree(&mut found_for_base, &src_file.path, &paths);
             }
-            found.overrides_left_out |= found_for_base.len() > 10;
-            if !found_for_base.is_empty() && found_for_base.len() <= 10 {
-                for ov in found_for_base {
-                    if existing_ids.insert(ov.id) {
-                        poly_overrides.push(ov);
-                    }
+            if found_for_base.len() > 10 {
+                found.overrides_left_out = true;
+                continue;
+            }
+            for ov in found_for_base {
+                if existing_ids.insert(ov.id) {
+                    poly_overrides.push(ov);
                 }
             }
         }

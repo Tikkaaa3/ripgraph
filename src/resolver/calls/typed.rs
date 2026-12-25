@@ -421,15 +421,15 @@ fn receiver_type<'a>(
                 if src_file.language == Language::Java && chain_cls.is_none() {
                     if let Some((t, _)) = &cur_ty {
                         let nested = format!("{owner_short}::{t}");
-                        let mut hits: Vec<&ResolverSymbol> = syms_by_name
-                            .get(t.as_str())
+                        // Thousands of classes have the name `Builder`, but not in this one.
+                        let mut hits: Vec<&ResolverSymbol> = syms_by_type_method
+                            .get(&(&owner_short, t))
                             .into_iter()
                             .flatten()
                             .copied()
                             .filter(|c| {
-                                repo.is_class_like(c)
-                                    && (c.qualified_name() == nested
-                                        || c.qualified_name().ends_with(&format!("::{nested}")))
+                                let outer = c.qualified_name().strip_suffix(nested.as_str());
+                                repo.is_class_like(c) && outer.is_some_and(|outer| outer.is_empty() || outer.ends_with("::"))
                             })
                             .collect();
                         let paths: Vec<&str> = hits

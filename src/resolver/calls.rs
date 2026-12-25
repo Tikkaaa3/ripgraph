@@ -29,6 +29,7 @@ use kotlin::on_kotlin_package;
 use members::*;
 use operators::*;
 use overrides::*;
+pub(super) use overrides::SubclassesBelow;
 use paths::*;
 use receiver::*;
 use references::*;
@@ -59,6 +60,7 @@ pub(super) struct Repo<'a> {
     // Classes
     pub(super) supertypes_by_class: &'a HashMap<&'a str, Vec<&'a str>>,
     pub(super) subclasses_by_base: &'a HashMap<&'a str, Vec<&'a str>>,
+    pub(super) subclasses_below: SubclassesBelow<'a>,
     pub(super) class_bases: &'a HashMap<&'a str, Vec<(i64, &'a str, Vec<&'a str>)>>,
     pub(super) resolved_bases_by_sym_id: &'a HashMap<i64, Vec<i64>>,
     pub(super) resolved_subs_by_sym_id: &'a HashMap<i64, Vec<i64>>,

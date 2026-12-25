@@ -3719,6 +3719,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         ignored_names: &ignored_names,
         supertypes_by_class: &supertypes_by_class,
         subclasses_by_base: &subclasses_by_base,
+        subclasses_below: SubclassesBelow::default(),
         class_bases: &class_bases,
         resolved_bases_by_sym_id: &resolved_bases_by_sym_id,
         resolved_subs_by_sym_id: &resolved_subs_by_sym_id,
