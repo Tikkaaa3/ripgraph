@@ -6198,7 +6198,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
         let mut cur = first.walk();
         let parts: Vec<Node> = first.named_children(&mut cur).collect();
         if parts.len() >= 2 {
-            let target_n = parts[0];
+            let target_n = plain_kotlin_value(parts[0], ctx);
             let suffix_n = parts[parts.len() - 1];
             let callee = ctx
                 .text(suffix_n)
@@ -6207,7 +6207,8 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
                 .trim_start_lit("?.")
                 .trim();
             let call_line = suffix_n.start_position().row + 1;
-            let recv_raw = ctx.text(target_n).trim();
+            let recv_raw = plain_kotlin_text(target_n, ctx);
+            let recv_raw = recv_raw.trim();
             let recv = if matches!(recv_raw, "this" | "super") {
                 recv_raw.to_string()
             } else if let Some(literal) = literal_receiver(target_n, ctx) {
@@ -6229,7 +6230,8 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
                     .filter(|n| ctx.kind_of(*n) == "navigation_expression")
                     .and_then(|nav| nav.named_child(0))
                     .map(|t| {
-                        let raw = ctx.text(t).trim();
+                        let raw = plain_kotlin_text(t, ctx);
+                        let raw = raw.trim();
                         if matches!(raw, "this" | "super") { raw.to_string() } else { clean_java_csharp_receiver(raw) }
                     })
                     .filter(|r| !r.is_empty() && r.split('.').all(is_ident));
@@ -6269,6 +6271,43 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
             labels: None,
         });
     }
+}
+
+/// `Pipe()` for `Pipe().apply { .. }`, which gives what it is called on, and for `(Pipe()!!)`.
+fn plain_kotlin_value<'t>(value: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Node<'t> {
+    let Some(first) = value.named_child(0) else { return value };
+    let is_plain = |inner: &Node| matches!(ctx.kind_of(*inner), "identifier" | "call_expression" | "navigation_expression");
+    let inner = match ctx.kind_of(value) {
+        "parenthesized_expression" => Some(plain_kotlin_value(first, ctx)).filter(is_plain),
+        "unary_expression" if ctx.text(value).ends_with("!!") => Some(first),
+        "call_expression" if ctx.kind_of(first) == "navigation_expression" && first.named_child_count() == 2 => {
+            let gives_it = first.named_child(1).is_some_and(|name| matches!(ctx.text(name), "apply" | "also" | "takeIf" | "takeUnless"));
+            let has_lambda = value.named_child(1).is_some_and(|given| ctx.kind_of(given) == "annotated_lambda");
+            first.named_child(0).filter(|_| gives_it && has_lambda)
+        }
+        _ => None,
+    };
+    inner.map_or(value, |inner| plain_kotlin_value(inner, ctx))
+}
+
+/// The text of a value without the lambdas and type arguments of its calls: `client.get("/")` for
+/// `client.get<Page>("/") { accept(Json) }`, and `make()` for `make { .. }`.
+fn plain_kotlin_text<'a, 't>(value: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> std::borrow::Cow<'a, str> {
+    let value = plain_kotlin_value(value, ctx);
+    let text = ctx.text(value);
+    let kind = ctx.kind_of(value);
+    let first = value.named_child(0).filter(|_| text.contains(['{', '<', '!']) && matches!(kind, "navigation_expression" | "call_expression"));
+    let Some(first) = first else { return text.into() };
+    let mut plain = plain_kotlin_text(first, ctx).into_owned();
+    if kind == "navigation_expression" {
+        plain.push_str(&ctx.source[first.end_byte()..value.end_byte()]);
+        return plain.into();
+    }
+    let mut cursor = value.walk();
+    let given = value.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "value_arguments");
+    // `make(1) { .. }` is a call of `make(1)`.
+    plain.push_str(given.map_or(if ctx.kind_of(first) == "call_expression" { "" } else { "()" }, |given| ctx.text(given)));
+    plain.into()
 }
 
 /// The callees whose trailing lambdas enclose the current Kotlin call, innermost first, at most

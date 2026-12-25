@@ -2448,3 +2448,15 @@ fn a_kotlin_function_that_makes_a_value_gives_its_type() {
     assert_eq!(found[..4], [made.clone(), made.clone(), made, vec!["Codec.kt:Pipe::encode".to_string()]]);
     assert!(found[4].len() != 1, "{found:?}");
 }
+
+/// Kotlin: the lambda of a call is no part of what the next call is made on.
+#[test]
+fn a_kotlin_call_behind_a_lambda_is_on_the_call_that_takes_it() {
+    let client = "class Reply {\n    fun body() {}\n    fun trim(): Reply = this\n}\nclass Client {\n    fun get(path: String, build: () -> Unit = {}): Reply = Reply()\n    fun open(build: () -> Unit): Reply = Reply()\n    fun <T> wrap(from: T, build: (T) -> T): Reply = Reply()\n    fun other(): Client? = this\n    fun body() {}\n}\nclass Page {\n    fun body() {}\n    fun mark(): Page = this\n}\n";
+    let used = "fun run(client: Client, page: Page) {\n    client.get(\"/a\") { page.mark() }.body()\n    client.open { page.mark() }.body()\n    client.apply { page.mark() }.body()\n    client.open {\n        page.mark()\n    }.trim().body()\n    client.get(\"{\") { page.mark() }?.body()\n    page.mark().body()\n    client.wrap<Page>(page) { it }.body()\n    (client.other()!!).body()\n    page.takeIf { client.isOpen(it) }?.body()\n}\n";
+    let files = [("Client.kt", client), ("Run.kt", used)];
+    let found: Vec<_> = links(&files, "Run.kt", "body").into_iter().map(|(to, _)| to.join(",")).collect();
+    let reply = "Client.kt:Reply::body";
+    let (client, page) = ("Client.kt:Client::body", "Client.kt:Page::body");
+    assert_eq!(found, [reply, reply, client, reply, reply, page, reply, client, page]);
+}
