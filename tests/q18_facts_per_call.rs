@@ -2665,3 +2665,50 @@ fn a_kotlin_call_means_a_function_before_a_property() {
     assert_eq!(to("flush"), ["Source.kt:Source::flush"]);
     assert_eq!(to("close"), ["Source.kt:Buffered::close,Source.kt:Real::close"]);
 }
+
+/// Kotlin: a method of an object sees the locals of the function around it, also in a lambda.
+#[test]
+fn a_kotlin_object_sees_the_locals_of_the_function_around_it() {
+    let source = "package io\ninterface Source { fun read() }\ninterface Sink { fun read() }\nfun <T> limited(block: () -> T): T = block()\nclass Slow {\n    fun source(from: Source): Source {\n        return object : Source {\n            override fun read() {\n                limited { from.read() }\n            }\n        }\n    }\n    fun sink(from: Sink): Sink {\n        return object : Sink {\n            override fun read() {\n                limited { from.read() }\n            }\n        }\n    }\n}\n";
+    let found: Vec<_> = links(&[("Slow.kt", source)], "Slow.kt", "read").into_iter().map(|(to, _)| to.join(",")).collect();
+    assert_eq!(found, ["Slow.kt:Source::read", "Slow.kt:Sink::read"]);
+}
+
+/// Kotlin: `pipe.source` has the type that the `Pipe` in scope gives it, not the class of that name in a test.
+#[test]
+fn a_kotlin_property_is_that_of_the_class_in_scope() {
+    let pipe = "package io\ninterface Source { fun read() }\nclass Buffered { fun read() {} }\nclass Pipe(size: Long) {\n    val source: Source = object : Source { override fun read() {} }\n}\n";
+    let factory = "package io\nclass FactoryTest {\n    class Pipe(var source: Buffered)\n    fun make(pipe: Pipe) { pipe.source.read() }\n}\n";
+    let used = "package io\nclass PipeTest {\n    fun test() {\n        val pipe = Pipe(6)\n        val source = pipe.source\n        source.read()\n    }\n}\n";
+    let files = [("src/Pipe.kt", pipe), ("src/test/FactoryTest.kt", factory), ("src/test/PipeTest.kt", used)];
+    assert_eq!(link(&files, "src/test/PipeTest.kt", "read"), ["src/Pipe.kt:Source::read"]);
+    assert_eq!(link(&files, "src/test/FactoryTest.kt", "read"), ["src/Pipe.kt:Buffered::read"]);
+}
+
+/// Kotlin: a property without a written type has the type of its value, and overloads that give different types are
+/// told apart by the member that is called next. Two classes with a member of the name prove nothing.
+#[test]
+fn a_kotlin_value_has_the_type_that_its_value_and_the_next_member_show() {
+    let util = "package io.util\nimport io.*\nobject Util {\n    fun randomSource(size: Int): Source = Buffer()\n}\n";
+    let io = concat!(
+        "package io\ninterface Source { fun read() }\ninterface Sink { fun read() }\nclass Bytes { fun read() {} }\n",
+        "class Buffer {\n    fun read() {}\n    fun write(from: Bytes): Buffer = this\n    fun write(from: Bytes, start: Int, end: Int): Bytes = from\n    fun flush() {}\n}\n",
+        "class Engine { fun ignite() {}\n fun cool() {} }\nclass Turbine { fun brake() {}\n fun cool() {} }\n",
+        "class Machine { val drive: Engine = Engine() }\nclass Plant { val drive: Turbine = Turbine() }\n",
+        "fun <T> limited(block: () -> T): T = block()\nfun other(): Sink? = null\n",
+    );
+    let used = concat!(
+        "package app\nimport io.*\nimport io.util.Util.randomSource\nclass Reader(private val machines: Machines) {\n",
+        "    private val source = randomSource(4)\n    private val sink = missing(4)\n",
+        "    fun values() {\n        source.read()\n        sink.read()\n    }\n",
+        "    fun overloads(from: Bytes) {\n        Buffer().write(from).flush()\n        Buffer().write(from).read()\n        val made = Buffer().write(from)\n        made.flush()\n    }\n",
+        "    fun likely() {\n        machines.first().drive.ignite()\n        machines.first().drive.cool()\n    }\n",
+        "    fun locals() {\n        limited {\n            val source = other()\n            source.read()\n        }\n        limited { source.read() }\n    }\n}\n",
+    );
+    let files = [("Util.kt", util), ("Io.kt", io), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("read"), ["Io.kt:Source::read", "", "", "Io.kt:Sink::read", "Io.kt:Source::read"]);
+    assert_eq!(to("flush"), ["Io.kt:Buffer::flush", "Io.kt:Buffer::flush"]);
+    assert_eq!(to("ignite"), ["Io.kt:Engine::ignite"]);
+    assert_eq!(to("cool"), [""]);
+}

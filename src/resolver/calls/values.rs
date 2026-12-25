@@ -81,14 +81,15 @@ impl<'c, 'a> Call<'c, 'a> {
         }
         let types = &self.file.recv_types;
         if self.file.src_file.language == Language::Kotlin {
-            let proven = self.kotlin_path_type(path, owner, 0).map(|ty| (ty, TySource::Hierarchy));
+            let proven = self.kotlin_path_type(path, owner, 0, Some(self.callee_name.as_str())).map(|ty| (ty, TySource::Hierarchy));
             let last = crate::parser::lambdas_and_path(path).1.rsplit('.').next()?;
             let by_name = || match super::kotlin::call_step(last) {
                 _ if last.ends_with(')') && !last.ends_with("()") => self.kotlin_lambda_guess(last).map(|ty| (ty, TySource::Guess)),
                 Some((name, _)) => self.kotlin_given_type(path).map(|ty| (ty, TySource::Guess)).or_else(|| types.ret(None, name)),
                 None => types.receiver(None, last, false),
             };
-            return proven.or_else(|| by_name().map(|(ty, src)| (ty.to_string(), src)));
+            let likely = || self.kotlin_likely_type(last).map(|ty| (ty, TySource::Guess));
+            return proven.or_else(|| by_name().map(|(ty, src)| (ty.to_string(), src))).or_else(likely);
         }
         if let Some(ty) = self.path_type(path, owner, 1) {
             return Some((ty, TySource::Hierarchy));

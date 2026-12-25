@@ -1159,6 +1159,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
     }
     // `Signing::Checks` and `Checks` are one type.
+    let mut kotlin_values: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
     let same_type = |a: &str, b: &str| a == b || (a.contains("::") != b.contains("::") && short_type_name(a) == short_type_name(b));
     for (fid, owner, fname, fty) in &raw_field_types {
         let fty = if fty.contains("::") && is_swift(fid) { calls::swift_plain(fty, &known_class_names, &swift_aliases) } else { fty };
@@ -1182,6 +1183,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if let Some(new) = fname.strip_prefix("@alias:") {
             ruby_alias_names.insert(new);
+        }
+        if let Some(name) = fname.strip_prefix(crate::parser::KOTLIN_VALUE) {
+            kotlin_values.entry((owner.as_str(), name)).or_default().push((*fid, fty));
+            continue;
         }
         if let Some(on) = owner.strip_prefix(crate::parser::KOTLIN_LAMBDA) {
             let ty = short_type_name(on.trim_start_matches('+'));
@@ -3560,6 +3565,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     let mut fn_return_type_by_owner: HashMap<(&str, &str), &str> = HashMap::new();
     let mut fn_return_owner_conflicts: HashSet<(&str, &str)> = HashSet::new();
+    // Kotlin: what the overloads of a method give, when that is not the same.
+    let mut kotlin_overloads: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
     // Java, Kotlin: methods that return the type they are called on (`B setFile(..)` of
     // `AbstractBuilder<T, B extends AbstractBuilder<T, B>>`), by owner and name.
     let mut returns_receiver: HashSet<(&str, &str)> = HashSet::new();
@@ -3617,6 +3624,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 let key = (owner_short, name);
                 match fn_return_type_by_owner.get(&key) {
                     Some(prev) if *prev != rty && !(is_swift(file_id) && same_type(prev, rty)) => {
+                        if is_kotlin(file_id) {
+                            let types = kotlin_overloads.entry(key).or_insert_with(|| vec![*prev]);
+                            if !types.contains(&rty) {
+                                types.push(rty);
+                            }
+                        }
                         fn_return_owner_conflicts.insert(key);
                     }
                     Some(_) => {}
@@ -3810,6 +3823,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         go_fields: &go_fields,
         fn_return_type_by_owner: &fn_return_type_by_owner,
         fn_return_paths: &fn_return_paths,
+        kotlin_values: &kotlin_values,
+        kotlin_overloads: &kotlin_overloads,
         fn_return_owner_conflicts: &fn_return_owner_conflicts,
         fn_return_types_by_name: &fn_return_types_by_name,
         kotlin_properties: &kotlin_properties,

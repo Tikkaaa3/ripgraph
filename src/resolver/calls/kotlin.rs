@@ -173,39 +173,110 @@ impl<'a> Call<'_, 'a> {
         repo.kotlin.nearest(src_file, name, can_be, syms_by_name)
     }
 
-    /// The type at the end of the path to a Kotlin value, when each step to it is known.
-    pub(super) fn kotlin_path_type(&self, path: &str, owner: Option<&str>, depth: usize) -> Option<String> {
+    /// The type at the end of the path to a Kotlin value, when each step to it is known. `next` is the member that it
+    /// is asked for.
+    pub(super) fn kotlin_path_type(&self, path: &str, owner: Option<&str>, depth: usize, next: Option<&str>) -> Option<String> {
         let recv_types = &self.file.recv_types;
         let sure = |found: Option<(&str, TySource)>| found.filter(|(_, src)| *src == TySource::Hierarchy).map(|(ty, _)| ty.to_string());
         let (lambdas, steps) = crate::parser::lambdas_and_path(path);
-        let mut steps = steps.split('.');
+        let mut steps = steps.split('.').peekable();
         let first = steps.next()?;
         let of_lambda = || self.kotlin_lambda_member(lambdas, first, owner, depth);
+        let after = steps.peek().copied().or(next);
         let mut ty = match call_step(first) {
             Some((name, given)) => of_lambda().or_else(|| self.kotlin_filled(sure(recv_types.ret(owner, name)).or_else(|| self.kotlin_top_level_type(name))?, given))?,
             None if first.ends_with(')') => self.kotlin_lambda_type(None, owner, first)?.to_string(),
-            None if first == "this" => owner?.to_string(),
+            None if first == "this" => self.kotlin_this(lambdas, owner, depth)?,
             None if first.starts_with(|c: char| c.is_ascii_uppercase()) => first.to_string(),
-            None => of_lambda().or_else(|| self.kotlin_name_type(first, path, owner, depth))?,
+            None => of_lambda().or_else(|| self.kotlin_name_type(first, path, owner, depth, after))?,
         };
-        for step in steps {
-            if let Some(next) = self.kotlin_step(short_class(&ty), step)? {
+        while let Some(step) = steps.next() {
+            if let Some(next) = self.kotlin_step(short_class(&ty), step, depth, steps.peek().copied().or(next))? {
                 ty = next;
             }
         }
         Some(ty)
     }
 
+    /// What `this` is in the lambdas around it: what the nearest one runs on that runs on something, or an object of the
+    /// class `owner`.
+    fn kotlin_this(&self, lambdas: &str, owner: Option<&str>, depth: usize) -> Option<String> {
+        let mut count = 0;
+        for (lambda, around) in lambdas_from(lambdas) {
+            if let Some(class) = self.kotlin_runs_on(lambda, around, owner, depth + 1) {
+                return Some(class);
+            }
+            // A function of a library, or the parser left out the lambdas further out.
+            let all = self.file.repo.kotlin_lambda_fns.get(lambda.rsplit('/').next()?)?;
+            count += 1;
+            if count == 3 || !all.iter().all(|f| f.runs_on.is_empty()) {
+                return None;
+            }
+        }
+        owner.map(str::to_string)
+    }
+
+    /// The type of the property `name` of `class` by the path to its value. The names in it are those of its file.
+    pub(super) fn kotlin_property_value(&self, class: &str, name: &str, depth: usize, next: Option<&str>) -> Option<String> {
+        let values = self.file.repo.kotlin_values.get(&(short_class(class), name))?;
+        let [(file, path)] = values.as_slice() else { return None };
+        (file == self.file.file_id && depth < 4).then(|| self.kotlin_path_type(path, Some(class), depth + 1, next))?
+    }
+
+    /// Whether the type has a member or an extension `name`.
+    fn kotlin_has(&self, ty: &str, name: &str) -> bool {
+        let &Repo { syms_by_type_method, field_type_by_owner, .. } = self.file.repo;
+        let name = call_step(name).map_or(name, |(name, _)| name);
+        let has_it = |class: &str| syms_by_type_method.contains_key(&(class, name)) || field_type_by_owner.contains_key(&(class, name));
+        has_it(short_class(ty)) || self.file.recv_types.above(ty).iter().any(|class| has_it(class))
+    }
+
+    /// The only one of these types that has a member `name`.
+    fn kotlin_one_with<'t>(&self, types: impl Iterator<Item = &'t str>, name: &str) -> Option<&'t str> {
+        let mut types = types.filter(|ty| self.kotlin_has(ty, name));
+        let first = types.next()?;
+        types.all(|ty| ty == first).then_some(first)
+    }
+
+    /// The type that a value of the name `last` mostly has, which nothing proves: of all that a member of that name
+    /// gives elsewhere the only one with the called member, or the type named like it (`outputStream.sink()`).
+    pub(super) fn kotlin_likely_type(&self, last: &str) -> Option<String> {
+        let &Repo { fn_return_types_by_name, field_types_by_name, syms_by_type_method, .. } = self.file.repo;
+        let callee = self.callee_name.as_str();
+        if self.file.ignored_calls.contains(callee) {
+            return None;
+        }
+        // A type of a library may have any member.
+        let one_of = |all: Option<&'a Vec<(i64, &'a str)>>| {
+            let types = || all.into_iter().flatten().map(|(_, ty)| *ty);
+            let is_known = types().all(|ty| self.file.repo.known_class_names.contains(short_class(ty)) || self.kotlin_has(ty, callee));
+            self.kotlin_one_with(types().filter(|_| is_known), callee).map(str::to_string)
+        };
+        if let Some((name, _)) = call_step(last) {
+            return one_of(fn_return_types_by_name.get(name));
+        }
+        if let Some(ty) = one_of(field_types_by_name.get(last)) {
+            return Some(ty);
+        }
+        let mut letters = last.chars();
+        let named: String = letters.next()?.to_uppercase().chain(letters).collect();
+        let hits = syms_by_type_method.get(&(named.as_str(), callee)).into_iter().flatten();
+        let is_there = hits.into_iter().any(|s| self.takes(s) && (!s.is_kt_ext() || self.file.extension_visible(s)));
+        is_there.then_some(named)
+    }
+
     /// The type of a local, of a property of the class `owner` or of one outside of all classes.
-    fn kotlin_name_type(&self, name: &str, path: &str, owner: Option<&str>, depth: usize) -> Option<String> {
+    fn kotlin_name_type(&self, name: &str, path: &str, owner: Option<&str>, depth: usize, next: Option<&str>) -> Option<String> {
         let sure = |found: Option<(&str, TySource)>| found.filter(|(_, src)| *src == TySource::Hierarchy).map(|(ty, _)| ty.to_string());
         match if path.starts_with('{') { self.lookup_file_bind(name) } else { self.lookup_recv_bind(name) } {
             Some(bound) => match bound.strip_prefix(crate::parser::VALUE_PATH) {
                 // `val path = path.parent()`
-                Some(other) => (other != path && depth < 4).then(|| self.kotlin_path_type(other, owner, depth + 1))?,
+                Some(other) => (other != path && depth < 4).then(|| self.kotlin_path_type(other, owner, depth + 1, next))?,
                 None => Some(bound).filter(|bound| !bound.starts_with('@')).map(str::to_string),
             },
-            None => sure(self.file.recv_types.field(owner, name)).or_else(|| self.kotlin_top_level_type(name)),
+            None => sure(self.file.recv_types.field(owner, name))
+                .or_else(|| self.kotlin_property_value(owner?, name, depth, next))
+                .or_else(|| self.kotlin_top_level_type(name)),
         }
     }
 
@@ -215,7 +286,7 @@ impl<'a> Call<'_, 'a> {
     }
 
     /// What a member of the type `class` gives, by its step in the path. `Some(None)`: the type itself.
-    fn kotlin_step(&self, class: &str, step: &str) -> Option<Option<String>> {
+    fn kotlin_step(&self, class: &str, step: &str, depth: usize, next: Option<&str>) -> Option<Option<String>> {
         let &File { repo, ref recv_types, .. } = self.file;
         let &Repo { fn_return_type_by_owner, fn_return_owner_conflicts, field_type_by_owner, field_owner_conflicts, .. } = repo;
         match call_step(step) {
@@ -225,6 +296,10 @@ impl<'a> Call<'_, 'a> {
             },
             Some((name, given)) => {
                 let key = (class, name);
+                // `Buffer().write(bytes)` gives a `Buffer`, `write(bytes, 0, 4)` a number.
+                if let Some(types) = repo.kotlin_overloads.get(&key) {
+                    return self.kotlin_one_with(types.iter().copied(), next?).map(|ty| Some(ty.to_string()));
+                }
                 let own = fn_return_type_by_owner.get(&key).filter(|_| !fn_return_owner_conflicts.contains(&key));
                 let next = match own {
                     Some(ty) => Some(*ty),
@@ -240,10 +315,29 @@ impl<'a> Call<'_, 'a> {
                 if let Some(own) = field_type_by_owner.get(&key).filter(|_| !field_owner_conflicts.contains(&key)) {
                     return Some(Some(own.to_string()));
                 }
-                let (above, _) = recv_types.field(Some(class), step).filter(|(_, src)| *src == TySource::Hierarchy)?;
+                // `class Pipe` is also a class in a test, with a `source` of another type.
+                if let Some(ty) = self.kotlin_type_in_file(class, repo.field_types_by_name.get(step)) {
+                    return Some(Some(ty.to_string()));
+                }
+                let Some((above, _)) = recv_types.field(Some(class), step).filter(|(_, src)| *src == TySource::Hierarchy) else {
+                    return self.kotlin_property_value(class, step, depth, next).map(Some);
+                };
                 Some(Some(repo.known_class_names.get(above)?.to_string()))
             }
         }
+    }
+
+    /// The only type that the file of the class gives a member, by all types that the member has. Several classes have the
+    /// name, and here it means one of them.
+    fn kotlin_type_in_file(&self, class: &str, types: Option<&'a Vec<(i64, &'a str)>>) -> Option<&'a str> {
+        let mut classes = self.kotlin_nearest(class, |s| self.file.repo.is_class_like(s));
+        if classes.len() > 1 {
+            classes.retain(|class| !class.qualified_name().contains("::"));
+        }
+        let [class] = classes[..] else { return None };
+        let mut types = types?.iter().filter(|(file, _)| *file == class.file_id).map(|(_, ty)| *ty);
+        let first = types.next()?;
+        types.all(|ty| ty == first).then_some(first)
     }
 
     /// What `call` or `call()` gives in the lambdas around it, when what one of them runs on has it and that is a type
@@ -251,7 +345,7 @@ impl<'a> Call<'_, 'a> {
     pub(super) fn kotlin_lambda_member(&self, lambdas: &str, step: &str, owner: Option<&str>, depth: usize) -> Option<String> {
         lambdas_from(lambdas).find_map(|(lambda, around)| {
             let class = self.kotlin_runs_on(lambda, around, owner, depth + 1)?;
-            self.kotlin_step(short_class(&class), step)?.filter(|ty| self.file.repo.known_class_names.contains(short_class(ty)))
+            self.kotlin_step(short_class(&class), step, depth, None)?.filter(|ty| self.file.repo.known_class_names.contains(short_class(ty)))
         })
     }
 
@@ -274,7 +368,7 @@ impl<'a> Call<'_, 'a> {
         let on_class = |class: &str| all.iter().filter(|f| self.kotlin_is_below(class, f.on)).collect::<Vec<_>>();
         if let Some(on) = on {
             let path = format!("{{{around}}}{}", on.replace('/', "."));
-            let class = self.kotlin_path_type(&path, owner, depth + 1)?;
+            let class = self.kotlin_path_type(&path, owner, depth + 1, None)?;
             if matches!(name, "apply" | "run" | "with") {
                 return Some(class);
             }
@@ -349,13 +443,11 @@ impl<'a> Call<'_, 'a> {
         Some(self.file.repo.kotlin_aliases.get(ty).copied().unwrap_or(ty))
     }
 
-    /// `Page` for a path that ends in `read<Page>()`, when no `read` says that it gives something else.
+    /// `Page` for a path that ends in `read<Page>()`. A `read` that gives something else has no type parameters, or
+    /// the called member shows it.
     pub(super) fn kotlin_given_type(&self, path: &str) -> Option<&'a str> {
-        let (name, given) = call_step(crate::parser::lambdas_and_path(path).1.rsplit('.').next()?)?;
-        let repo = self.file.repo;
-        let given = repo.known_class_names.get(given?).copied();
-        let mut known = repo.fn_return_types_by_name.get(name).into_iter().flatten();
-        given.filter(|_| known.all(|(_, ty)| self.is_type_variable(ty)))
+        let (_, given) = call_step(crate::parser::lambdas_and_path(path).1.rsplit('.').next()?)?;
+        self.file.repo.known_class_names.get(given?).copied()
     }
 
     fn is_type_variable(&self, ty: &str) -> bool {
@@ -365,10 +457,20 @@ impl<'a> Call<'_, 'a> {
     /// What a function or property outside of all classes gives that the file sees, when all of that name
     /// give the same.
     fn kotlin_top_level_type(&self, name: &str) -> Option<String> {
-        let all = self.file.repo.free_fn_return_types_by_name.get(name)?;
-        let mut seen = all.iter().filter(|(id, _)| self.file.kotlin_fn_visible(*id, name)).map(|(_, ty)| *ty);
-        let first = seen.next()?;
-        seen.all(|ty| ty == first).then(|| first.to_string())
+        let &File { repo, file_id, .. } = self.file;
+        if let Some(all) = repo.free_fn_return_types_by_name.get(name) {
+            let mut seen = all.iter().filter(|(id, _)| self.file.kotlin_fn_visible(*id, name)).map(|(_, ty)| *ty);
+            if let Some(first) = seen.next() {
+                return seen.all(|ty| ty == first).then(|| first.to_string());
+            }
+        }
+        // `import okio.TestUtil.randomSource`
+        let members = repo.syms_by_name.get(name).into_iter().flatten().filter(|s| s.kind == SymbolKind::Method && !s.is_kt_ext());
+        let mut owners = members.filter(|s| repo.kotlin.level(*file_id, s).is_some()).filter_map(|s| s.qualified_name().rsplit_once_cc());
+        let (owner, _) = owners.next()?;
+        let key = (owner.rsplit_cc().next()?, name);
+        let is_sure = owners.all(|(other, _)| other == owner) && !repo.fn_return_owner_conflicts.contains(&key);
+        repo.fn_return_type_by_owner.get(&key).filter(|_| is_sure).map(|ty| ty.to_string())
     }
 
     /// Leaves out what only tests have, and what a declaration of the caller's own module hides.

@@ -75,6 +75,11 @@ pub(super) struct Repo<'a> {
     pub(super) fn_return_type_by_owner: &'a HashMap<(&'a str, &'a str), &'a str>,
     /// JS, Python: the path to what a method returns, from its class on: `this.copy()`.
     pub(super) fn_return_paths: &'a HashMap<(&'a str, &'a str), &'a str>,
+    /// The paths to the values of the Kotlin properties without a written type, by class and name.
+    pub(super) kotlin_values: &'a HashMap<(&'a str, &'a str), Vec<(i64, &'a str)>>,
+    /// What the overloads of a Kotlin method give, where that differs.
+    pub(super) kotlin_overloads: &'a HashMap<(&'a str, &'a str), Vec<&'a str>>,
+    /// Of the functions that share a name.
     pub(super) fn_return_owner_conflicts: &'a HashSet<(&'a str, &'a str)>,
     pub(super) fn_return_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) kotlin_properties: &'a HashSet<&'a str>,

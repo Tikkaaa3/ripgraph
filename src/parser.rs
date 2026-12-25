@@ -6139,6 +6139,9 @@ fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
     (path.len() < 200).then_some(path)
 }
 
+/// Before the name of a Kotlin property without a written type, for the path to its value.
+pub(crate) const KOTLIN_VALUE: &str = "@is:";
+
 /// Before the type that a function is called on, for what it hands to the lambda in its last parameter.
 pub(crate) const KOTLIN_LAMBDA: &str = "@klp:";
 
@@ -6225,13 +6228,24 @@ fn is_kotlin_basic_type(name: &str) -> bool {
 /// `at` of the ancestors, the nearest first. The name of a local that is declared before has none.
 fn with_kotlin_lambdas(path: String, ctx: &ExtractCtx, at: usize) -> String {
     let first = &path[..path.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(path.len())];
-    if matches!(first, "this" | "it") || !first.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+    if first == "it" || !first.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
         return path;
     }
-    let is_local = |scope: &str| ctx.local_binding_index.get(scope).is_some_and(|names| names.contains_key(first));
+    // Another lambda may have a local of that name.
+    let line = ctx.ancestors.last().map_or(0, |(node, ..)| node.start_position().row + 1);
+    let is_local = |scope: &str| {
+        let Some(&at) = ctx.local_binding_index.get(scope).and_then(|names| names.get(first)) else { return false };
+        let is_in = |&(from, to): &(usize, usize)| from <= line && line <= to;
+        match ctx.binding_lines.get(&at) {
+            Some(lines) => is_in(lines) || ctx.same_type_lines.iter().any(|(of, lines)| *of == at && is_in(lines)),
+            None => type_on_line(&ctx.local_bindings[at].2, line).is_some(),
+        }
+    };
     let caller = ctx.current_caller();
     let around = std::iter::successors(Some(caller.as_str()), |scope| scope.rsplit_once_cc().map(|(around, _)| around));
-    if is_local(CPP_LOOSE_BLOCK) || around.into_iter().any(is_local) {
+    // The methods of an object see the locals of the function around it.
+    let is_outer = || ctx.active_fn_stack.iter().any(|function| is_local(function));
+    if first != "this" && (is_local(CPP_LOOSE_BLOCK) || is_outer()) || around.into_iter().any(is_local) {
         return path;
     }
     let mut lambdas: Vec<String> = Vec::new();
@@ -11732,6 +11746,13 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 if let Some((pname, pty)) = extract_kotlin_prop_name_and_type(node, ctx) {
                     if !pty.is_empty() {
                         ctx.field_types.push((owner, pname, pty));
+                    } else {
+                        // `private val source = randomSource(4)`
+                        let value = node.named_child(node.named_child_count().saturating_sub(1) as u32);
+                        let path = value.and_then(|value| kotlin_value_path(value, ctx)).filter(|path| path.contains(['.', '(']));
+                        if let Some(path) = path {
+                            ctx.field_types.push((owner, format!("{KOTLIN_VALUE}{pname}"), path));
+                        }
                     }
                 }
             }

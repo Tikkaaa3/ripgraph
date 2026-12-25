@@ -264,6 +264,7 @@ fn receiver_type<'a>(
     } else {
         cx.lookup_recv_bind(recv_tail)
     };
+    let is_local = raw_local_bind.is_some();
     let is_untyped_rust = src_file.language == Language::Rust && !is_member && !recv_is_call && cx.is_untyped_local(recv_tail);
     let untyped_local = is_untyped_rust || !recv_raw.contains('.')
         && raw_local_bind.as_deref().is_some_and(|b| match src_file.language {
@@ -489,7 +490,7 @@ fn receiver_type<'a>(
             Language::Kotlin => {
                 let has_it = |ty: &str| syms_by_type_method.contains_key(&(ty, callee_name.as_str()));
                 let guess = || cx.kotlin_given_type(path).filter(|ty| has_it(ty)).map(|ty| (ty.to_string(), TySource::Guess));
-                return cx.kotlin_path_type(path, caller_owner_ref, 0).map(|ty| (ty, TySource::Hierarchy)).or_else(guess);
+                return cx.kotlin_path_type(path, caller_owner_ref, 0, Some(callee_name.as_str())).map(|ty| (ty, TySource::Hierarchy)).or_else(guess);
             }
             _ => return None,
         };
@@ -539,6 +540,13 @@ fn receiver_type<'a>(
             .or_else(member_type)
             .or(csharp_type)
             .or(java_csharp_chain_type)
+            .or_else(|| {
+                // `Buffer().write(bytes).flush()`, where the `write`s give different types.
+                let is_chain = src_file.language == Language::Kotlin && recv_is_call && recv_raw.contains('.');
+                let path = is_chain.then(|| format!("{recv_raw}()"))?;
+                let ty = cx.kotlin_path_type(&path, caller_owner_ref, 0, Some(callee_name.as_str()))?;
+                Some((ty, TySource::Hierarchy))
+            })
             // Go `tt.policy.M()`
             .or_else(|| is_go_field.then(|| cx.go_path_type(&recv_raw, caller_owner_ref)).flatten())
             .or_else(|| {
@@ -552,6 +560,11 @@ fn receiver_type<'a>(
                 Some((cx.kotlin_lambda_member(lambdas, name, caller_owner_ref, 0)?, TySource::Hierarchy))
             })
             .or_else(|| resolved_local_bind.clone().filter(|(_, src)| !is_path || *src == TySource::Hierarchy))
+            .or_else(|| {
+                // `private val source = randomSource(4)`
+                let is_property = src_file.language == Language::Kotlin && !recv_is_call && !recv_raw.contains('.') && !is_local;
+                cx.kotlin_property_value(caller_owner_ref.filter(|_| is_property)?, recv_tail, 0, Some(callee_name.as_str())).map(|ty| (ty, TySource::Hierarchy))
+            })
             .or_else(|| if src_file.language.is_js() { type_elsewhere() } else { None })
             .or_else(|| resolved_local_bind.filter(|_| is_path))
             .or_else(|| {
@@ -657,6 +670,11 @@ fn receiver_type<'a>(
                     })
             })
             .or_else(|| if src_file.language.is_js() { None } else { type_elsewhere() })
+            .or_else(|| {
+                let is_value = src_file.language == Language::Kotlin && recv_raw.starts_with(|c: char| c.is_ascii_lowercase());
+                let last = cx.path.map(|path| crate::parser::lambdas_and_path(path).1).and_then(|path| path.rsplit('.').next());
+                cx.kotlin_likely_type(Some(last.unwrap_or(recv_tail)).filter(|_| is_value)?).map(|ty| (ty, TySource::Guess))
+            })
             .map(|(ty, src)| match src_file.language {
                 Language::Java => (cx.java_bound_with(&ty, callee_name.as_str()).to_string(), src),
                 _ => (ty, src),
