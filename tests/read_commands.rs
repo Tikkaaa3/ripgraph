@@ -290,3 +290,65 @@ fn q10_cmd_cache_populates_and_invalidates_on_sync_and_file_roles() {
     assert_ne!(map_before, map_after);
     assert!(map_after.contains("gamma"));
 }
+
+fn impact(root: &Path, name: &str, format: OutputFormat) -> String {
+    ripgraph::run_impact(root, name, None, 2, 40, 3000, ClassifierBackend::None, format, false).unwrap()
+}
+
+#[test]
+fn an_empty_answer_that_is_not_proven_says_that_callers_are_unknown() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "a.py", "class Box:\n    def seal(self):\n        return 1\n\n\ndef lonely():\n    return 2\n");
+    write_file(root, "b.py", "def run(it):\n    return it.seal()\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+
+    let out = impact(root, "Box.seal", OutputFormat::Xml);
+    assert!(out.contains("callers=\"unknown\"") && out.contains("prod_hop1=\"0\""), "{out}");
+    let (said, sites) = (out.find("No caller was proven").unwrap(), out.find("b.py: L2").unwrap());
+    assert!(said < sites && sites < out.find("<target").unwrap_or(usize::MAX), "{out}");
+    assert_eq!(out.matches("<unresolved_same_name").count(), 1, "{out}");
+    assert!(impact(root, "Box.seal", OutputFormat::Markdown).contains("callers: unknown"));
+    assert!(impact(root, "Box.seal", OutputFormat::Json).contains("\"callers\": \"unknown\""));
+
+    // Nothing else can call it: the empty answer is a result.
+    for format in [OutputFormat::Xml, OutputFormat::Markdown, OutputFormat::Json] {
+        let out = impact(root, "lonely", format);
+        assert!(out.contains("exact") && !out.contains("unknown") && !out.contains("No caller was proven"), "{out}");
+    }
+}
+
+#[test]
+fn every_other_definition_of_a_name_is_counted() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for i in 0..12 {
+        write_file(root, &format!("m{i:02}.py"), &format!("class C{i}:\n    def seal(self):\n        return {i}\n"));
+    }
+    for i in 0..5 {
+        write_file(root, &format!("n{i}.py"), &format!("class D{i}:\n    def close(self):\n        return {i}\n"));
+    }
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let out = impact(root, "seal", OutputFormat::Xml);
+    assert!(out.contains("+3 more in 3 files: "), "{out}");
+    assert!(!impact(root, "close", OutputFormat::Xml).contains(" more in "));
+}
+
+#[test]
+fn the_exact_spelling_of_a_name_comes_first() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "docs/guide.md", "# get\n\nText.\n");
+    write_file(root, "src/a.py", "class Get:\n    pass\n\n\ndef one():\n    Get()\n\n\ndef two():\n    Get()\n");
+    write_file(root, "tests/test_a.py", "def get():\n    return 1\n\n\ndef test_get():\n    assert get() == 1\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let slice = |name: &str| {
+        ripgraph::run_slice(root, &[name.to_string()], 3000, OutputFormat::Xml, false).unwrap()
+    };
+    assert!(impact(root, "get", OutputFormat::Xml).contains("target=\"tests/test_a.py:get\""));
+    assert!(slice("get").contains("def get()"), "{}", slice("get"));
+    assert!(impact(root, "Get", OutputFormat::Xml).contains("target=\"src/a.py:Get\""));
+    assert!(slice("Get").contains("class Get"), "{}", slice("Get"));
+    // No symbol is spelled like this: both are candidates and the one with production callers wins.
+    assert!(impact(root, "GET", OutputFormat::Xml).contains("target=\"src/a.py:Get\""));
+}

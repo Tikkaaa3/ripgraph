@@ -894,6 +894,9 @@ pub struct ImpactReport {
     pub other_matches: Vec<Symbol>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_match_counts: Vec<(usize, usize)>,
+    /// How many further symbols of the name each file has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_matches: Vec<(String, usize)>,
     pub hop1_callers: Vec<ImpactCaller>,
     pub prod_hop1_count: usize,
     pub test_hop1_count: usize,
@@ -915,6 +918,13 @@ pub struct ImpactReport {
     pub forward_hop1: usize,
     pub tests: Vec<Symbol>,
     pub cochange_files: Vec<(String, f64)>,
+}
+
+impl ImpactReport {
+    /// No caller is linked, and the index cannot say that there is none.
+    pub fn callers_unknown(&self) -> bool {
+        self.coverage == "partial" && self.prod_hop1_count == 0 && self.test_hop1_count == 0 && self.hop1_truncated == 0
+    }
 }
 
 /// Reverse searches for `::` and literal trims without the Two-Way searcher that a `&str`

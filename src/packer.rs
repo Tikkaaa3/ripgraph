@@ -612,6 +612,77 @@ pub fn pack_query_result(
     }
 }
 
+/// The calls of that name that no link explains, so that an answer has no blind spot. When the
+/// classifier ran, each site says `[likely 0.94]` or `[unlikely 0.42]`.
+fn open_call_sites(report: &ImpactReport, format: OutputFormat, room: usize) -> String {
+    let total_unres: usize = report
+        .unresolved_same_name
+        .iter()
+        .map(|(_, ls)| ls.len())
+        .sum();
+    let verdict_map: HashMap<(&str, usize), (bool, f64)> = report
+        .unresolved_verdicts
+        .iter()
+        .map(|v| ((v.file_path.as_str(), v.line), (v.likely_match, v.score)))
+        .collect();
+    let likely_cnt = report
+        .unresolved_verdicts
+        .iter()
+        .filter(|v| v.likely_match)
+        .count();
+    let note_attr = if !verdict_map.is_empty() {
+        format!(
+            "Laya disambiguated {} likely match(es) out of {} untyped calls to '{}'",
+            likely_cnt, total_unres, report.target.name
+        )
+    } else {
+        format!(
+            "calls to '{}' with dynamically/untyped receiver; inspect if relevant",
+            report.target.name
+        )
+    };
+    let mut sec = if format == OutputFormat::Xml {
+        format!(
+            "<unresolved_same_name count=\"{}\" note=\"{}\">\n",
+            total_unres,
+            xml_escape_attr(&note_attr)
+        )
+    } else {
+        format!(
+            "### Unresolved Same-Name Calls (`{}` · {} sites)\n",
+            report.target.name, total_unres
+        )
+    };
+    for (path, lines) in report.unresolved_same_name.iter().take(20) {
+        let ls: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                if let Some(&(likely, sc)) = verdict_map.get(&(path.as_str(), *l)) {
+                    format!(
+                        "L{} [{} {:.2}]",
+                        l,
+                        if likely { "likely" } else { "unlikely" },
+                        sc
+                    )
+                } else {
+                    format!("L{}", l)
+                }
+            })
+            .collect();
+        let row = format!("  {}: {}\n", path, ls.join(", "));
+        if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > room {
+            break;
+        }
+        sec.push_str(&row);
+    }
+    if format == OutputFormat::Xml {
+        sec.push_str("</unresolved_same_name>\n\n");
+    } else {
+        sec.push('\n');
+    }
+    sec
+}
+
 pub fn pack_impact_result(
     repo_root: &Path,
     report: &ImpactReport,
@@ -623,18 +694,37 @@ pub fn pack_impact_result(
 ) -> String {
     let budget = budget_tokens.max(400);
     if format == OutputFormat::Json {
-        return serde_json::to_string_pretty(&json!({
+        let mut answer = json!({
             "classifier": classifier_used,
             "budget_tokens": budget,
             "report": report,
-        }))
-        .unwrap_or_default();
+        });
+        if direction != ImpactDirection::Callees && report.callers_unknown() {
+            answer["callers"] = json!("unknown");
+        }
+        return serde_json::to_string_pretty(&answer).unwrap_or_default();
     }
 
     let reserve = 90usize;
     let hard_limit = budget.saturating_sub(reserve);
     let mut body = String::new();
     let mut used = 0usize;
+    let show_callers = direction != ImpactDirection::Callees;
+    let callers_unknown = show_callers && report.callers_unknown();
+    if callers_unknown {
+        // `prod_hop1="0"` reads like a result.
+        let sites: usize = report.unresolved_same_name.iter().map(|(_, lines)| lines.len()).sum();
+        let mut sec = match (sites, report.coverage_note.as_str()) {
+            (0, "") => "No caller was proven, which is not the same as no callers.\n\n".to_string(),
+            (0, note) => format!("No caller was proven, which is not the same as no callers: {note}.\n\n"),
+            _ => format!("No caller was proven, which is not the same as no callers. Possible call sites ({sites}):\n\n"),
+        };
+        if sites > 0 {
+            sec.push_str(&open_call_sites(report, format, hard_limit / 3));
+        }
+        used += estimate_tokens(&sec);
+        body.push_str(&sec);
+    }
 
     // 1. Hop 0: Target code slice (compact class skeleton for large OOP classes > 65 lines)
     let target_slice = extract_symbol_slice(repo_root, &report.target, 75, 65, 42);
@@ -752,6 +842,12 @@ pub fn pack_impact_result(
                 display_signature(&m.signature)
             ));
         }
+        if !report.more_matches.is_empty() {
+            let more: usize = report.more_matches.iter().map(|(_, count)| count).sum();
+            let files: Vec<String> = report.more_matches.iter().take(6).map(|(path, count)| format!("{path} ({count})")).collect();
+            let rest = if report.more_matches.len() > 6 { ", .." } else { "" };
+            sec.push_str(&format!("  +{more} more in {} files: {}{rest}\n", report.more_matches.len(), files.join(", ")));
+        }
         if format == OutputFormat::Xml {
             sec.push_str("</other_matches>\n\n");
         } else {
@@ -764,7 +860,6 @@ pub fn pack_impact_result(
         }
     }
 
-    let show_callers = direction != ImpactDirection::Callees;
     let show_forward_chains = direction != ImpactDirection::Callers;
 
     // 1c. Exhaustive `<all_caller_files>` grouped by enclosing function + definition line range.
@@ -1104,75 +1199,9 @@ pub fn pack_impact_result(
         }
     }
 
-    // 1d. Honest deterministic diagnostic: if any raw AST calls to `target.name` could not be
-    // statically typed, list them explicitly so the agent has zero blind spots.
-    // When Laya disambiguation ran, annotate each site with `[likely 0.94]` or `[unlikely 0.42]`.
-    if show_callers && !report.unresolved_same_name.is_empty() {
-        let total_unres: usize = report
-            .unresolved_same_name
-            .iter()
-            .map(|(_, ls)| ls.len())
-            .sum();
-        let verdict_map: HashMap<(&str, usize), (bool, f64)> = report
-            .unresolved_verdicts
-            .iter()
-            .map(|v| ((v.file_path.as_str(), v.line), (v.likely_match, v.score)))
-            .collect();
-        let likely_cnt = report
-            .unresolved_verdicts
-            .iter()
-            .filter(|v| v.likely_match)
-            .count();
-        let note_attr = if !verdict_map.is_empty() {
-            format!(
-                "Laya disambiguated {} likely match(es) out of {} untyped calls to '{}'",
-                likely_cnt, total_unres, report.target.name
-            )
-        } else {
-            format!(
-                "calls to '{}' with dynamically/untyped receiver; inspect if relevant",
-                report.target.name
-            )
-        };
-        let mut sec = if format == OutputFormat::Xml {
-            format!(
-                "<unresolved_same_name count=\"{}\" note=\"{}\">\n",
-                total_unres,
-                xml_escape_attr(&note_attr)
-            )
-        } else {
-            format!(
-                "### Unresolved Same-Name Calls (`{}` · {} sites)\n",
-                report.target.name, total_unres
-            )
-        };
-        for (path, lines) in report.unresolved_same_name.iter().take(20) {
-            let ls: Vec<String> = lines
-                .iter()
-                .map(|l| {
-                    if let Some(&(likely, sc)) = verdict_map.get(&(path.as_str(), *l)) {
-                        format!(
-                            "L{} [{} {:.2}]",
-                            l,
-                            if likely { "likely" } else { "unlikely" },
-                            sc
-                        )
-                    } else {
-                        format!("L{}", l)
-                    }
-                })
-                .collect();
-            let row = format!("  {}: {}\n", path, ls.join(", "));
-            if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
-                break;
-            }
-            sec.push_str(&row);
-        }
-        if format == OutputFormat::Xml {
-            sec.push_str("</unresolved_same_name>\n\n");
-        } else {
-            sec.push('\n');
-        }
+    // 1d. The open call sites, unless the answer starts with them.
+    if show_callers && !callers_unknown && !report.unresolved_same_name.is_empty() {
+        let sec = open_call_sites(report, format, hard_limit.saturating_sub(used));
         let st = estimate_tokens(&sec);
         if used + st <= hard_limit {
             used += st;
@@ -1564,7 +1593,7 @@ pub fn pack_impact_result(
     };
     if format == OutputFormat::Xml {
         format!(
-            "<impact_pack target=\"{}:{}\" coverage=\"{}\"{} name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
+            "<impact_pack target=\"{}:{}\" coverage=\"{}\"{}{} name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
             xml_escape_attr(&report.target.file_path),
             xml_escape_attr(&report.target.qualified_name),
             xml_escape_attr(&report.coverage),
@@ -1573,6 +1602,7 @@ pub fn pack_impact_result(
             } else {
                 format!(" coverage_note=\"{}\"", xml_escape_attr(&report.coverage_note))
             },
+            if callers_unknown { " callers=\"unknown\"" } else { "" },
             report.name_only_callers,
             xml_escape_attr(classifier_used),
             report.prod_hop1_count,
@@ -1593,7 +1623,7 @@ pub fn pack_impact_result(
             ""
         };
         format!(
-            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {}{} · name_only_callers: {}\n\n{}",
+            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {}{}{} · name_only_callers: {}\n\n{}",
             report.target.file_path,
             report.target.qualified_name,
             report.prod_hop1_count,
@@ -1608,6 +1638,7 @@ pub fn pack_impact_result(
             } else {
                 format!(" ({})", report.coverage_note)
             },
+            if callers_unknown { " · callers: unknown" } else { "" },
             report.name_only_callers,
             body
         )

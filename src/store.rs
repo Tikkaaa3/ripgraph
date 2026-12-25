@@ -6248,17 +6248,8 @@ impl GraphStore {
             }
             pre_scored.push((rank, prod_in_deg, total_in_deg, s));
         }
-        // Same rule as `CodeGraph::find_target_symbols`: a field, property or variable never masks
-        // a function, method or type of the same bare name.
         if path_filter.is_none() && !sym_query_norm.contains('.') {
-            let named_callable = pre_scored.iter().any(|e| {
-                e.3.kind.is_callable_or_type() && e.3.name.eq_ignore_ascii_case(&sym_query_norm)
-            });
-            if named_callable {
-                for e in pre_scored.iter_mut().filter(|e| e.3.kind.is_non_callable_member()) {
-                    e.0 -= 60;
-                }
-            }
+            crate::graph::rank_bare_name(&orig_sym_query, &mut pre_scored, |e| (&mut e.0, &e.3));
         }
 
         if pre_scored.is_empty() {
@@ -6313,6 +6304,7 @@ impl GraphStore {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
+                .then_with(|| crate::graph::depth_of(&a.4).cmp(&crate::graph::depth_of(&b.4)))
                 .then_with(|| {
                     if has_path_filter {
                         a.4.file_path.len().cmp(&b.4.file_path.len())

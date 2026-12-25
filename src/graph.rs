@@ -41,6 +41,34 @@ fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
         && src.qualified_name.as_bytes()[ancestor.qualified_name.len()..].starts_with(b"::")
 }
 
+/// Ranks the symbols that a bare name can mean. One with the exact spelling comes before one that
+/// differs in upper and lower case, tests included, and a function, method or type before a field,
+/// property, variable or heading of that name (`$env` on some class).
+pub(crate) fn rank_bare_name<'s, T>(query: &str, found: &mut [T], rank: impl for<'t> Fn(&'t mut T) -> (&'t mut i32, &'t Symbol) + 's) {
+    let mut exact = false;
+    let mut callable = false;
+    for e in found.iter_mut() {
+        let (_, s) = rank(e);
+        if s.kind.is_callable_or_type() {
+            exact |= s.name == query;
+            callable |= s.name.eq_ignore_ascii_case(query);
+        }
+    }
+    for e in found.iter_mut().filter(|_| callable) {
+        let (rank, s) = rank(e);
+        if s.kind.is_non_callable_member() || s.kind == SymbolKind::Heading {
+            *rank -= 60;
+        } else if exact && s.name != query {
+            *rank -= 40;
+        }
+    }
+}
+
+/// How deep in classes and namespaces a symbol is declared.
+pub(crate) fn depth_of(s: &Symbol) -> usize {
+    s.qualified_name.matches("::").count()
+}
+
 impl CodeGraph {
     /// Python narrows a receiver at run time (`isinstance(report, SubtestReport)`), so an
     /// override linked at a call site is as likely a callee as the declared type's method.
@@ -2273,17 +2301,8 @@ impl CodeGraph {
                 .unwrap_or(0);
             scored.push((rank, prod_in_deg, prod_file_in, total_in_deg, s));
         }
-        // A bare name means a function, method or type when one has it: a field, property or
-        // variable of that name (`$env` on some class) then ranks below all of them, tests included.
         if path_filter.is_none() && !sym_query_norm.contains('.') {
-            let named_callable = scored.iter().any(|e| {
-                e.4.kind.is_callable_or_type() && e.4.name.eq_ignore_ascii_case(&sym_query_norm)
-            });
-            if named_callable {
-                for e in scored.iter_mut().filter(|e| e.4.kind.is_non_callable_member()) {
-                    e.0 -= 60;
-                }
-            }
+            rank_bare_name(&orig_sym_query, &mut scored, |e| (&mut e.0, e.4));
         }
 
         let has_path_filter = path_filter.is_some();
@@ -2293,6 +2312,7 @@ impl CodeGraph {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
+                .then_with(|| depth_of(a.4).cmp(&depth_of(b.4)))
                 .then_with(|| {
                     if has_path_filter {
                         a.4.file_path.len().cmp(&b.4.file_path.len())
@@ -2405,13 +2425,16 @@ impl CodeGraph {
             );
         };
         let target_canon = canonical_ident(&target.name);
-        let other_matches: Vec<Symbol> = matches
-            .iter()
-            .skip(1)
-            .filter(|s| canonical_ident(&s.name) == target_canon && s.id != target.id)
-            .take(8)
-            .cloned()
-            .collect();
+        let mut others = matches.iter().skip(1).filter(|s| canonical_ident(&s.name) == target_canon && s.id != target.id);
+        let other_matches: Vec<Symbol> = others.by_ref().take(8).cloned().collect();
+        let mut more_matches: Vec<(String, usize)> = Vec::new();
+        for s in others {
+            match more_matches.iter_mut().find(|(path, _)| *path == s.file_path) {
+                Some((_, count)) => *count += 1,
+                None => more_matches.push((s.file_path.clone(), 1)),
+            }
+        }
+        more_matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let other_match_counts: Vec<(usize, usize)> = other_matches
             .iter()
             .map(|s| {
@@ -3583,6 +3606,7 @@ impl CodeGraph {
             related_types,
             other_matches,
             other_match_counts,
+            more_matches,
             hop1_callers,
             prod_hop1_count,
             test_hop1_count,
