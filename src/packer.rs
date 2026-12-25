@@ -31,6 +31,24 @@ pub fn estimate_tokens(text: &str) -> usize {
     ((text.len() as f64) / 3.8).ceil() as usize
 }
 
+/// The chains of one callee, one for each line that calls it, as one: `a.rs:f:L3,9 -> b.rs:g (L1-2)`.
+fn with_all_call_lines(chains: &[String]) -> Vec<String> {
+    let mut merged: Vec<(&str, String, &str)> = Vec::new();
+    let mut seen: HashMap<(&str, &str), usize> = HashMap::new();
+    for chain in chains {
+        let (from, to) = chain.split_once(" -> ").unwrap_or((chain, ""));
+        let (from, line) = from.rsplit_once(":L").unwrap_or((from, ""));
+        match seen.get(&(from, to)) {
+            Some(&at) => merged[at].1 += &format!(",{line}"),
+            None => {
+                seen.insert((from, to), merged.len());
+                merged.push((from, line.to_string(), to));
+            }
+        }
+    }
+    merged.into_iter().map(|(from, lines, to)| format!("{from}:L{lines} -> {to}")).collect()
+}
+
 fn xml_escape_attr(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -1491,21 +1509,22 @@ pub fn pack_impact_result(
 
     // 5. Multi-hop forward call chains (when `--direction callees|both`) + direct forward dependencies
     if show_forward_chains && !report.forward_chains.is_empty() {
+        let chains = with_all_call_lines(&report.forward_chains);
         let mut sec = if format == OutputFormat::Xml {
             format!(
                 "<forward_call_chains count=\"{}\" hop1=\"{}\">\n",
-                report.forward_chains.len(),
+                chains.len(),
                 report.forward_hop1
             )
         } else {
             format!(
                 "### Multi-Hop Forward Call Chains ({}, {} direct)\n",
-                report.forward_chains.len(),
+                chains.len(),
                 report.forward_hop1
             )
         };
         let mut shown = 0usize;
-        for ch in &report.forward_chains {
+        for ch in &chains {
             let line = format!("  {}\n", ch);
             if used + estimate_tokens(&sec) + estimate_tokens(&line) + 40 > hard_limit {
                 break;
@@ -1513,11 +1532,11 @@ pub fn pack_impact_result(
             sec.push_str(&line);
             shown += 1;
         }
-        if shown < report.forward_chains.len() {
+        if shown < chains.len() {
             let cut_hop1 = report.forward_hop1.saturating_sub(shown);
             sec.push_str(&format!(
                 "  ... (+{} more, {} of them direct callees; raise --budget to list them)\n",
-                report.forward_chains.len() - shown,
+                chains.len() - shown,
                 cut_hop1
             ));
         }

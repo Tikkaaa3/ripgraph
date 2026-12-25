@@ -929,7 +929,7 @@ pub struct ImpactReport {
     pub forward_deps: Vec<Symbol>,
     /// Multi-hop production forward call chains (Hop 1..depth via `sym_out`) for `--direction callees|both`.
     pub forward_chains: Vec<String>,
-    /// Direct (Hop 1) callees in `forward_chains`.
+    /// Direct (Hop 1) callees in `forward_chains`, which has a chain for each line that calls one.
     #[serde(default)]
     pub forward_hop1: usize,
     pub tests: Vec<Symbol>,

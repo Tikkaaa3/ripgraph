@@ -201,3 +201,21 @@ fn sql_dead_code_skips_outline_members_like_the_graph() {
     assert!(names(&sql).iter().any(|n|n.ends_with("unusedHelper")));
     assert_eq!(names(&sql),names(&mem));
 }
+
+#[test]
+fn callees_list_every_line_that_calls_one() {
+    let dir=fixture(&[("a.go","package a\n\nfunc size() int { return 1 }\nfunc deep() int { return size() }\nfunc run() int {\n\tx := size()\n\ty := deep()\n\treturn x + y + size()\n}\n")]);
+    index_repo(dir.path(),0,true).unwrap();
+    let store=GraphStore::open(dir.path()).unwrap();
+    let graph=ripgraph::graph::CodeGraph::build(store.all_files().unwrap(),store.all_symbols().unwrap(),store.all_edges().unwrap());
+    let report=graph.compute_impact("a.go:run",2).unwrap();
+    assert_eq!(report.forward_chains,[
+        "[hop1] a.go:run:L6 -> a.go:size (L3-3)",
+        "[hop1] a.go:run:L7 -> a.go:deep (L4-4)",
+        "[hop1] a.go:run:L8 -> a.go:size (L3-3)",
+    ]);
+    assert_eq!((report.forward_hop1,report.forward_deps.len()),(2,2));
+    use ripgraph::packer::{pack_impact_result,OutputFormat};
+    let text=pack_impact_result(dir.path(),&report,"none",4000,OutputFormat::Markdown,true,ripgraph::model::ImpactDirection::Callees);
+    assert!(text.contains("(2, 2 direct)") && text.contains("a.go:run:L6,8 -> a.go:size"),"{text}");
+}

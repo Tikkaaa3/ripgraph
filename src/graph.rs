@@ -3669,7 +3669,9 @@ impl CodeGraph {
                         let Some(dst_sid) = e.dst_symbol_id else {
                             continue;
                         };
-                        if visited_fwd.contains(&dst_sid) {
+                        // A direct callee that another part of a type calls too is listed there as well.
+                        let is_known = if hop == 1 { fwd_srcs.contains(&dst_sid) } else { visited_fwd.contains(&dst_sid) };
+                        if is_known {
                             continue;
                         }
                         let Some(dst_sym) = self.symbols.get(&dst_sid) else {
@@ -3698,7 +3700,9 @@ impl CodeGraph {
                         .filter(|(_, line, dst)| sites.insert((*line, dst.id)))
                         .take(if hop == 1 { usize::MAX } else { 6 })
                     {
-                        if !visited_fwd.insert(dst_sym.id) {
+                        // Every line with a call of a direct callee, each deeper one once.
+                        let is_new = visited_fwd.insert(dst_sym.id);
+                        if !is_new && hop > 1 {
                             continue;
                         }
                         let next_chain = format!(
@@ -3711,13 +3715,13 @@ impl CodeGraph {
                             dst_sym.end_line
                         );
                         if hop == 1 {
-                            forward_hop1 += 1;
+                            forward_hop1 += usize::from(is_new);
                             forward_chains.push(format!("[hop{}] {}", hop, next_chain));
                         } else if deeper_lines < 22 {
                             deeper_lines += 1;
                             forward_chains.push(format!("[hop{}] {}", hop, next_chain));
                         }
-                        if next_frontier.len() < 12 {
+                        if is_new && next_frontier.len() < 12 {
                             next_frontier.push((
                                 dst_sym.id,
                                 format!("{}:{}", dst_sym.file_path, dst_sym.qualified_name),
