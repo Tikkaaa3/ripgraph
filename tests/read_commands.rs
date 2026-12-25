@@ -352,3 +352,83 @@ fn the_exact_spelling_of_a_name_comes_first() {
     // No symbol is spelled like this: both are candidates and the one with production callers wins.
     assert!(impact(root, "GET", OutputFormat::Xml).contains("target=\"src/a.py:Get\""));
 }
+
+#[test]
+fn a_constant_whose_value_calls_the_target_is_the_caller() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "src/factory.ts", "export class Factory {\n  make() {\n    return 1;\n  }\n}\n");
+    write_file(root, "src/shared.ts", "import { Factory } from './factory';\n\nexport const f = new Factory();\nnew Factory();\n");
+    write_file(root, "src/use.ts", "import { f } from './shared';\nexport function run() {\n  return f.make();\n}\n");
+    write_file(root, "tests/use.spec.ts", "import { f } from '../src/shared';\nit('runs', () => {\n  f.make();\n});\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+
+    let out = impact(root, "Factory", OutputFormat::Xml);
+    // The call outside every constant is one of the file.
+    assert!(out.contains("    f (L3-3): L3\n") && out.contains("    <module>: L4\n"), "{out}");
+    assert!(out.contains("src/shared.ts:f (L3)\n    imported by 1 file: src/use.ts\n    imported by 1 test file: tests/use.spec.ts\n"), "{out}");
+    assert!(impact(root, "Factory", OutputFormat::Markdown).contains("imported by 1 test file: tests/use.spec.ts"));
+
+    // The loader of the part of the graph and the whole graph agree.
+    let store = GraphStore::open(root).unwrap();
+    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    for name in ["Factory", "f", "make"] {
+        let part = store.load_impact_subgraph(name, 2, ripgraph::model::ImpactDirection::Callers).unwrap();
+        let (part, whole) = (part.compute_impact(name, 2).unwrap(), whole.compute_impact(name, 2).unwrap());
+        let text = |v: serde_json::Value| normalize_ids(&v.to_string());
+        for (a, b) in [
+            (serde_json::to_value(&part.all_hop1_files), serde_json::to_value(&whole.all_hop1_files)),
+            (serde_json::to_value(&part.constant_users), serde_json::to_value(&whole.constant_users)),
+            (serde_json::to_value(&part.hop2_callers), serde_json::to_value(&whole.hop2_callers)),
+        ] {
+            assert_eq!(text(a.unwrap()), text(b.unwrap()), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_path_through_proven_links_comes_before_one_through_a_guess() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    // Only the name says that `it.finish()` is `Deep.finish`.
+    write_file(root, "a_guess.py", "def alpha(it):\n    return it.finish_all()\n");
+    write_file(root, "b_known.py", "from deep import Deep\n\n\ndef omega():\n    return Deep().finish_all()\n");
+    write_file(root, "deep.py", "class Deep:\n    def finish_all(self):\n        return 1\n");
+    write_file(root, "start.py", "from a_guess import alpha\nfrom b_known import omega\n\n\ndef origin(x):\n    alpha(x)\n    omega()\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let out = ripgraph::run_path(root, "origin", "finish_all", 4, OutputFormat::Xml, false).unwrap();
+    assert!(out.find("b_known.py:omega").unwrap() < out.find("a_guess.py:alpha").unwrap(), "{out}");
+    let store = GraphStore::open(root).unwrap();
+    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    let (_, _, paths) = whole.find_shortest_paths("origin", "finish_all", 4).unwrap();
+    let through: Vec<&str> = paths.iter().map(|p| p[1].0.name.as_str()).collect();
+    assert_eq!(through, ["omega", "alpha"]);
+}
+
+#[test]
+fn find_says_how_many_uses_are_calls() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "a.ts", "export class Base {}\nexport function one() {\n  return new Base();\n}\n");
+    write_file(root, "b.ts", "import { Base } from './a';\nexport class Child extends Base {}\nexport function two() {\n  return new Base();\n}\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let filter = FindFilter {
+        kind: None,
+        path_prefix: None,
+        name_contains: Some("Base"),
+        min_callers: None,
+        max_callers: None,
+        exported_only: false,
+        unused_only: false,
+        include_tests: false,
+        limit: 5,
+    };
+    let out: serde_json::Value =
+        serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
+    let base = &out["items"][0];
+    assert_eq!((base["prod_callers"].as_u64(), base["prod_calls"].as_u64()), (Some(4), Some(2)), "{out}");
+    let store = GraphStore::open(root).unwrap();
+    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    let found = whole.find_symbols_filtered(&filter);
+    assert_eq!((found[0].prod_callers, found[0].prod_calls), (4, 2));
+}

@@ -297,6 +297,11 @@ impl SymbolKind {
         )
     }
 
+    /// A symbol with a value: a constant, variable, field or property.
+    pub fn has_value(&self) -> bool {
+        self.is_non_callable_member() || *self == SymbolKind::Constant
+    }
+
     #[inline]
     pub fn is_callable_or_type(&self) -> bool {
         matches!(
@@ -766,6 +771,14 @@ pub struct GraphEdge {
     pub detail: Cow<'static, str>,
 }
 
+impl GraphEdge {
+    /// A call or reference to a symbol from outside every function.
+    pub(crate) fn may_be_in_value(&self) -> bool {
+        let of_code = matches!(self.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::TestOf);
+        of_code && self.src_symbol_id.is_none() && self.dst_symbol_id.is_some() && self.line.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RankedSymbol {
     pub symbol: Symbol,
@@ -906,6 +919,8 @@ pub struct ImpactReport {
     pub all_hop1_files: Vec<CallerFileSummary>,
     pub hop2_callers: Vec<ImpactCaller>,
     pub hop2_truncated: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constant_users: Vec<ConstantUsers>,
     pub hop3_callers: Vec<ImpactCaller>,
     pub deeper_count: usize,
     /// Compact 1-line Hop-4 production entry-point paths when the Hop-4 frontier is small (`1..=10`).
@@ -918,6 +933,17 @@ pub struct ImpactReport {
     pub forward_hop1: usize,
     pub tests: Vec<Symbol>,
     pub cochange_files: Vec<(String, f64)>,
+}
+
+/// The files that import a constant whose value calls the `impact` target. What they do with it is
+/// no call of the target, but it depends on it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConstantUsers {
+    pub constant: String,
+    pub file_path: String,
+    pub line: usize,
+    pub prod_files: Vec<String>,
+    pub test_files: Vec<String>,
 }
 
 impl ImpactReport {

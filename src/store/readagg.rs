@@ -693,6 +693,41 @@ fn is_nested_descendant_fields(
     rest.starts_with("::")
 }
 
+/// How many of the production uses that `prod_direct` counts are calls.
+pub(crate) fn prod_calls(conn: &Connection, sids: &[i64]) -> Result<FastMap<i64, usize>> {
+    let mut calls: FastMap<i64, usize> = FastMap::default();
+    for chunk in sids.chunks(400) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT ds.id, ds.file_id, ds.qualified_name, ss.file_id, ss.signature, ss.qualified_name
+             FROM edges e
+             JOIN files sf ON sf.id = e.src_file_id
+             JOIN symbols ds ON ds.id = e.dst_symbol_id
+             LEFT JOIN symbols ss ON ss.id = e.src_symbol_id
+             WHERE e.dst_symbol_id IN ({}) AND e.kind = {} AND e.src_symbol_id IS NOT e.dst_symbol_id
+               AND sf.is_test = 0 AND COALESCE(ss.is_test, 0) = 0",
+            vec!["?"; chunk.len()].join(","),
+            EdgeKind::Calls.as_code()
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let nested = match r.get::<_, Option<i64>>(3)? {
+                Some(file) => is_nested_descendant_fields(
+                    file,
+                    r.get_ref(4)?.as_str()?,
+                    r.get_ref(5)?.as_str()?,
+                    r.get(1)?,
+                    r.get_ref(2)?.as_str()?,
+                ),
+                None => false,
+            };
+            if !nested {
+                *calls.entry(r.get(0)?).or_default() += 1;
+            }
+        }
+    }
+    Ok(calls)
+}
+
 /// Incrementally recompute `symbol_caller_stats` for a bounded set of affected `dst_symbol_id`s.
 pub(crate) fn recompute_symbol_caller_stats(
     tx: &Connection,

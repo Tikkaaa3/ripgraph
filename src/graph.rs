@@ -1,20 +1,93 @@
 use crate::callblob::RawCall;
 use crate::model::StrCc as _;
 use crate::model::{
-    CallerFileSummary, CallerFunctionGroup, EdgeKind, FileRecord, GraphEdge, ImpactCaller,
+    CallerFileSummary, CallerFunctionGroup, ConstantUsers, EdgeKind, FileRecord, GraphEdge, ImpactCaller,
     ImpactReport, RankedSymbol, Symbol, SymbolKind,
 };
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 
-#[inline]
 /// Edge details produced by the bare-name global tiers: the link rests on a name match alone.
+pub(crate) const NAME_ONLY_DETAILS: [&str; 6] = [
+    "unique_global",
+    "low_conf_global",
+    "py_property_unique_global",
+    "overload_ambiguous",
+    "one_of_constructors",
+    "csharp_ext_other_type",
+];
+
+#[inline]
 pub fn is_name_only_detail(detail: &str) -> bool {
-    matches!(
-        detail,
-        "unique_global" | "low_conf_global" | "py_property_unique_global" | "overload_ambiguous" | "one_of_constructors"
-            | "csharp_ext_other_type"
-    )
+    NAME_ONLY_DETAILS.contains(&detail)
+}
+
+/// A link of the `path` search: the symbol it leads to, whether it is a guess, and its line.
+pub(crate) type PathLink = (i64, bool, Option<usize>);
+
+/// Leaves one link to each symbol: a proven one if there is one, then the first line.
+pub(crate) fn one_link_each(links: &mut Vec<PathLink>) {
+    links.sort_unstable();
+    links.dedup_by_key(|l| l.0);
+}
+
+/// Up to three of the shortest paths from `from` to `to`. Of two equally long ones, that with fewer
+/// guessed links comes first, then the one that stays in the directory (`guava/` or
+/// `android/guava/`). `left` says how many links the target is away.
+pub(crate) fn first_paths<'s>(
+    from: i64,
+    to: i64,
+    left: &crate::model::FastMap<i64, usize>,
+    links: impl Fn(i64) -> Vec<PathLink>,
+    symbol: impl Fn(i64) -> Option<&'s Symbol>,
+) -> Vec<Vec<(i64, Option<usize>)>> {
+    let Some(&hops) = left.get(&from) else {
+        return Vec::new();
+    };
+    // The symbols of the shortest paths by their distance, then the fewest guesses from each.
+    let mut layers: Vec<Vec<(i64, Vec<PathLink>)>> = Vec::new();
+    let mut next = vec![from];
+    let mut seen: HashSet<i64> = HashSet::from([from]);
+    for hop in 0..hops {
+        let mut layer = Vec::new();
+        for id in std::mem::take(&mut next) {
+            let mut nearer = links(id);
+            nearer.retain(|l| left.get(&l.0) == Some(&(hops - hop - 1)));
+            one_link_each(&mut nearer);
+            next.extend(nearer.iter().map(|l| l.0).filter(|id| seen.insert(*id)));
+            layer.push((id, nearer));
+        }
+        layers.push(layer);
+    }
+    let path_of = |id: i64| symbol(id).map_or("", |s| s.file_path.as_str());
+    let mut guesses: HashMap<i64, usize> = HashMap::from([(to, 0)]);
+    let mut ways: HashMap<i64, Vec<PathLink>> = HashMap::new();
+    for (id, mut nearer) in layers.into_iter().rev().flatten() {
+        nearer.retain(|l| guesses.contains_key(&l.0));
+        nearer.sort_by_cached_key(|&(next, guess, line)| {
+            let path = path_of(next);
+            let near = |other: i64| std::cmp::Reverse(shared_dir_prefix_depth(path, path_of(other)));
+            let key = symbol(next).map(|s| (s.file_path.clone(), s.start_line, s.qualified_name.clone()));
+            (guesses[&next] + usize::from(guess), near(id), near(to), key, line)
+        });
+        if let Some(&(next, guess, _)) = nearer.first() {
+            guesses.insert(id, guesses[&next] + usize::from(guess));
+        }
+        ways.insert(id, nearer);
+    }
+    let mut found = Vec::new();
+    let mut open = vec![vec![(from, None)]];
+    while let Some(path) = open.pop().filter(|_| found.len() < 3) {
+        let id = path[path.len() - 1].0;
+        if id == to {
+            found.push(path);
+            continue;
+        }
+        for &(next, _, line) in ways.get(&id).into_iter().flatten().rev() {
+            open.push([path.as_slice(), &[(next, line)]].concat());
+        }
+    }
+    found
 }
 
 /// Count matching leading directory segments between two repo-relative file paths
@@ -61,6 +134,33 @@ pub(crate) fn rank_bare_name<'s, T>(query: &str, found: &mut [T], rank: impl for
         } else if exact && s.name != query {
             *rank -= 40;
         }
+    }
+}
+
+/// The constant, variable, field or property whose value the line is in, by `(id, kind, first line,
+/// last line)` of the symbols of the file. None when a function or class is closer, or when two
+/// share the line.
+pub(crate) fn value_at(symbols: impl Iterator<Item = (i64, SymbolKind, usize, usize)>, line: usize) -> Option<i64> {
+    let mut closest: Option<(usize, Option<i64>)> = None;
+    for (id, kind, first, last) in symbols.filter(|s| s.2 <= line && line <= s.3) {
+        let lines = last - first;
+        match &mut closest {
+            Some((of, _)) if *of < lines => {}
+            Some((of, found)) if *of == lines => *found = None,
+            _ => closest = Some((lines, kind.has_value().then_some(id))),
+        }
+    }
+    closest?.1
+}
+
+/// The symbols of `value_at` by file and line, for the edges that a part of the graph has.
+#[derive(Default)]
+pub(crate) struct ValueLines(pub crate::model::FastMap<(i64, usize), i64>);
+
+impl ValueLines {
+    pub(crate) fn caller_of(&self, e: &GraphEdge) -> Option<i64> {
+        let value = || self.0.get(&(e.src_file_id, e.line?)).copied().filter(|v| Some(*v) != e.dst_symbol_id);
+        e.src_symbol_id.or_else(|| if e.may_be_in_value() { value() } else { None })
     }
 }
 
@@ -210,7 +310,10 @@ pub struct FindFilter<'a> {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FindResultItem {
     pub symbol: Symbol,
+    /// Every use: calls, references, subclasses and, of a type or constant, imports.
     pub prod_callers: usize,
+    /// The calls among them.
+    pub prod_calls: usize,
     pub test_callers: usize,
 }
 
@@ -235,6 +338,8 @@ pub struct CodeGraph {
     pub module_files: HashSet<i64>,
     /// See `OpenCalls::any_receiver`; set by the lazy subgraph loader.
     pub any_receiver: Option<bool>,
+    /// The values around the calls, set by the lazy subgraph loader, which leaves out most symbols.
+    values: Option<ValueLines>,
     /// Files the index skipped that call something named like the `impact` target.
     pub skipped_callers: Vec<String>,
 }
@@ -312,8 +417,28 @@ impl CodeGraph {
             raw_calls_by_callee: HashMap::new(),
             module_files: HashSet::new(),
             any_receiver: None,
+            values: None,
             skipped_callers: Vec::new(),
         }
+    }
+
+    /// The symbol that makes the call or reference. One in a value (`export const f = new Factory()`)
+    /// has no function around it: the constant makes it.
+    fn caller_of(&self, e: &GraphEdge) -> Option<i64> {
+        if let Some(values) = &self.values {
+            return values.caller_of(e);
+        }
+        if !e.may_be_in_value() {
+            return e.src_symbol_id;
+        }
+        let symbols = self.symbols_by_file.get(&e.src_file_id)?.iter().filter_map(|id| self.symbols.get(id));
+        let value = value_at(symbols.map(|s| (s.id, s.kind, s.start_line, s.end_line)), e.line?);
+        value.filter(|v| Some(*v) != e.dst_symbol_id)
+    }
+
+    pub(crate) fn with_values(mut self, values: ValueLines) -> Self {
+        self.values = Some(values);
+        self
     }
 
     pub fn with_module_files(mut self, files: HashSet<i64>) -> Self {
@@ -2488,7 +2613,7 @@ impl CodeGraph {
                     .iter()
                     .filter_map(|&eidx| {
                         let e = &self.edges[eidx];
-                        if !is_self_or_nested_desc(e.src_symbol_id)
+                        if !is_self_or_nested_desc(self.caller_of(e))
                             && matches!(
                                 e.kind,
                                 EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
@@ -2562,19 +2687,20 @@ impl CodeGraph {
         {
             for &eidx in eidxs {
                 let e = &self.edges[eidx];
+                let caller = self.caller_of(e);
                 // A recursive call is a real call site of the target: list it (the target as its
                 // own hop-1 caller) but never expand it to deeper hops or count it as a test.
-                let is_recursive = e.src_symbol_id == Some(target.id)
+                let is_recursive = caller == Some(target.id)
                     && matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
                     && !target.is_test;
-                if is_self_or_nested_desc(e.src_symbol_id) && !is_recursive {
+                if is_self_or_nested_desc(caller) && !is_recursive {
                     continue;
                 }
                 let src_file = match self.files.get(&e.src_file_id) {
                     Some(f) => f,
                     None => continue,
                 };
-                let src_sym = e.src_symbol_id.and_then(|id| self.symbols.get(&id)).cloned();
+                let src_sym = caller.and_then(|id| self.symbols.get(&id)).cloned();
                 let caller_is_test =
                     src_file.is_test || src_sym.as_ref().map(|s| s.is_test).unwrap_or(false);
 
@@ -2632,7 +2758,7 @@ impl CodeGraph {
                     .line
                     .or_else(|| src_sym.as_ref().map(|s| s.start_line))
                     .unwrap_or(1);
-                let key = (e.src_symbol_id, src_file.id, line);
+                let key = (caller, src_file.id, line);
                 if !hop1_seen.insert(key) {
                     continue;
                 }
@@ -2644,7 +2770,7 @@ impl CodeGraph {
                 let name_only = matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
                     && is_name_only_detail(&e.detail);
                 if name_only {
-                    name_only_caller_keys.insert((src_file.id, e.src_symbol_id));
+                    name_only_caller_keys.insert((src_file.id, caller));
                 }
                 if count_as_direct_consumer {
                     let (qname, def_lines) = match &src_sym {
@@ -2956,8 +3082,8 @@ impl CodeGraph {
             prod_in_edges.sort_by(|&a_idx, &b_idx| {
                 let ea = &self.edges[a_idx];
                 let eb = &self.edges[b_idx];
-                let sa = ea.src_symbol_id.and_then(|id| self.symbols.get(&id));
-                let sb = eb.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                let sa = self.caller_of(ea).and_then(|id| self.symbols.get(&id));
+                let sb = self.caller_of(eb).and_then(|id| self.symbols.get(&id));
                 let fa_seen = sa
                     .map(|s| seen_files.contains(&s.file_id))
                     .unwrap_or(true);
@@ -2990,7 +3116,7 @@ impl CodeGraph {
 
             if prod_in_edges.len() <= cap {
                 for &eidx in prod_in_edges.iter() {
-                    if let Some(sid) = self.edges[eidx].src_symbol_id {
+                    if let Some(sid) = self.caller_of(&self.edges[eidx]) {
                         if let Some(s) = self.symbols.get(&sid) {
                             seen_files.insert(s.file_id);
                         }
@@ -3006,8 +3132,8 @@ impl CodeGraph {
                 if selected.len() >= cap {
                     break;
                 }
-                let fid = self.edges[eidx]
-                    .src_symbol_id
+                let fid = self
+                    .caller_of(&self.edges[eidx])
                     .and_then(|id| self.symbols.get(&id))
                     .map(|s| s.file_id);
                 if let Some(f) = fid {
@@ -3049,7 +3175,7 @@ impl CodeGraph {
                         if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
                             return false;
                         }
-                        let Some(h2_sid) = e.src_symbol_id else {
+                        let Some(h2_sid) = self.caller_of(e) else {
                             return false;
                         };
                         if h2_sid == target.id
@@ -3080,7 +3206,9 @@ impl CodeGraph {
                 // Diversify Hop-2 across Hop-1 symbols: when a target has multiple distinct Hop-1
                 // prod callers, cap each Hop-1 symbol to at most 4 Hop-2 callers (or 3 for >20 fan-in)
                 // so a single popular helper like `reverse` never crowds out HTTP/exception/middleware chains!
-                let multi_h1 = hop1_sym_ids.len() >= 3;
+                // Constants are seldom reached by more than an import, so they don't count.
+                let is_function = |id: &&i64| self.symbols.get(id).is_some_and(|s| !s.kind.has_value());
+                let multi_h1 = hop1_sym_ids.iter().filter(is_function).nth(2).is_some();
                 let edge_cap = if prod_in_edges.len() > 20 {
                     3
                 } else if multi_h1 {
@@ -3096,7 +3224,7 @@ impl CodeGraph {
                 );
                 for eidx in kept_edges {
                     let e = &self.edges[eidx];
-                    let Some(h2_sid) = e.src_symbol_id else {
+                    let Some(h2_sid) = self.caller_of(e) else {
                         continue;
                     };
                     let Some(h2_sym) = self.symbols.get(&h2_sid) else {
@@ -3136,6 +3264,34 @@ impl CodeGraph {
                 .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
         });
 
+        let mut constant_users: Vec<ConstantUsers> = Vec::new();
+        for h1 in hop1_callers.iter().take(if max_depth >= 2 { 24 } else { 0 }) {
+            let Some(constant) = h1.symbol.as_ref().filter(|s| s.kind.has_value() && !is_caller_test(h1)) else {
+                continue;
+            };
+            if constant_users.iter().any(|u| u.constant == constant.qualified_name && u.file_path == constant.file_path) {
+                continue;
+            }
+            let edges = self.sym_in.get(&constant.id).map_or(&[][..], |v| v);
+            let imports = edges.iter().map(|&i| &self.edges[i]).filter(|e| e.kind == EdgeKind::Imports);
+            let files: std::collections::BTreeMap<&str, bool> = imports
+                .filter(|e| e.src_file_id != constant.file_id)
+                .filter_map(|e| self.files.get(&e.src_file_id))
+                .map(|f| (f.path.as_str(), f.is_test))
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            let those = |tests: bool| files.iter().filter(|f| *f.1 == tests).map(|f| f.0.to_string()).collect();
+            constant_users.push(ConstantUsers {
+                constant: constant.qualified_name.clone(),
+                file_path: constant.file_path.clone(),
+                line: h1.line,
+                prod_files: those(false),
+                test_files: those(true),
+            });
+        }
+
         // 3. Hop-3 entry-point callers (compact 1-line chains when max_depth >= 3)
         let mut hop3_callers: Vec<ImpactCaller> = Vec::new();
         let mut hop3_sym_ids: HashSet<i64> = HashSet::new();
@@ -3159,7 +3315,7 @@ impl CodeGraph {
                         if !matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) {
                             return false;
                         }
-                        let Some(h3_sid) = e.src_symbol_id else {
+                        let Some(h3_sid) = self.caller_of(e) else {
                             return false;
                         };
                         if h3_sid == target.id
@@ -3200,7 +3356,7 @@ impl CodeGraph {
                         break;
                     }
                     let e = &self.edges[eidx];
-                    let Some(h3_sid) = e.src_symbol_id else {
+                    let Some(h3_sid) = self.caller_of(e) else {
                         continue;
                     };
                     let Some(h3_sym) = self.symbols.get(&h3_sid) else {
@@ -3308,7 +3464,7 @@ impl CodeGraph {
                 for &eidx in in_edges {
                     let e = &self.edges[eidx];
                     if matches!(e.kind, EdgeKind::Calls | EdgeKind::Inherits) {
-                        if let Some(src_sid) = e.src_symbol_id {
+                        if let Some(src_sid) = self.caller_of(e) {
                             if src_sid != target.id
                                 && !hop1_sym_ids.contains(&src_sid)
                                 && !hop2_sym_ids.contains(&src_sid)
@@ -3614,6 +3770,7 @@ impl CodeGraph {
             all_hop1_files,
             hop2_callers,
             hop2_truncated: 0,
+            constant_users,
             hop3_callers,
             deeper_count: deeper_syms.len(),
             deeper_entry_points,
@@ -4024,97 +4181,28 @@ impl CodeGraph {
                     Vec::new()
                 };
             }
-            let mut queue: std::collections::VecDeque<Vec<(i64, Option<usize>)>> =
-                std::collections::VecDeque::new();
-            queue.push_back(vec![(src_id, None)]);
-            let mut best_len: Option<usize> = None;
-            let mut found: Vec<Vec<(i64, Option<usize>)>> = Vec::new();
-            let mut visited_depth: HashMap<i64, usize> = HashMap::new();
-            visited_depth.insert(src_id, 0);
-
-            while let Some(path) = queue.pop_front() {
-                let cur_hops = path.len() - 1;
-                if let Some(bl) = best_len {
-                    if cur_hops >= bl {
-                        continue;
-                    }
-                }
-                if cur_hops >= limit {
-                    continue;
-                }
-                let cur_id = path.last().unwrap().0;
-                if let Some(out_edges) = self.sym_out.get(&cur_id) {
-                    let mut nexts: Vec<(i64, Option<usize>)> = Vec::new();
-                    for &eidx in out_edges {
-                        let e = &self.edges[eidx];
-                        if !matches!(
-                            e.kind,
-                            EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                        ) || e.detail.as_ref() == "nested_def"
-                        {
-                            continue;
-                        }
-                        let Some(dst) = e.dst_symbol_id else {
-                            continue;
-                        };
-                        if path.iter().any(|(id, _)| *id == dst) {
-                            continue;
-                        }
-                        nexts.push((dst, e.line));
-                    }
-                    // Keep the earliest call site per destination before the three-path cap.
-                    // Prefer neighbors sharing a longer directory prefix with the current node and
-                    // destination so monorepos (e.g. `guava/` vs `android/guava/`) stay in-tree
-                    // instead of drifting toward alphabetically earlier paths.
-                    let cur_path = self
-                        .symbols
-                        .get(&cur_id)
-                        .map(|s| s.file_path.as_str())
-                        .unwrap_or("");
-                    let dst_goal_path = self
-                        .symbols
-                        .get(&dst_id)
-                        .map(|s| s.file_path.as_str())
-                        .unwrap_or("");
-                    nexts.sort_by_key(|(id, ln)| (*id, *ln));
-                    nexts.dedup_by_key(|(id, _)| *id);
-                    nexts.sort_by_key(|(id, ln)| {
-                        let s = self.symbols.get(id);
-                        let p = s.map(|sym| sym.file_path.as_str()).unwrap_or("");
-                        (
-                            std::cmp::Reverse(shared_dir_prefix_depth(p, cur_path)),
-                            std::cmp::Reverse(shared_dir_prefix_depth(p, dst_goal_path)),
-                            s.map(Symbol::content_key),
-                            *ln,
-                        )
-                    });
-
-                    for (dst, line) in nexts {
-                        let next_hops = cur_hops + 1;
-                        if dst == dst_id {
-                            let mut full = path.clone();
-                            full.push((dst, line));
-                            best_len = Some(next_hops);
-                            found.push(full);
-                            if found.len() >= 3 {
-                                break;
-                            }
-                            continue;
-                        }
-                        let prev_d = visited_depth.get(&dst).copied().unwrap_or(usize::MAX);
-                        if next_hops <= prev_d {
-                            visited_depth.insert(dst, next_hops);
-                            let mut next_path = path.clone();
-                            next_path.push((dst, line));
-                            queue.push_back(next_path);
-                        }
-                    }
-                    if found.len() >= 3 {
-                        break;
+            let on_path = |e: &&GraphEdge| {
+                matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) && e.detail != "nested_def"
+            };
+            let edges = |of: &IdMap<Vec<usize>>, id: i64| -> Vec<&GraphEdge> {
+                of.get(&id).into_iter().flatten().map(|&i| &self.edges[i]).filter(on_path).collect()
+            };
+            let mut left: crate::model::FastMap<i64, usize> = [(dst_id, 0)].into_iter().collect();
+            let mut front = vec![dst_id];
+            for hops in 1..=limit {
+                let into = std::mem::take(&mut front).into_iter().flat_map(|id| edges(&self.sym_in, id));
+                for id in into.filter_map(|e| e.src_symbol_id) {
+                    if let std::collections::hash_map::Entry::Vacant(at) = left.entry(id) {
+                        at.insert(hops);
+                        front.push(id);
                     }
                 }
             }
-            found
+            let links = |id: i64| -> Vec<PathLink> {
+                let to = |e: &GraphEdge| Some((e.dst_symbol_id?, is_name_only_detail(&e.detail), e.line));
+                edges(&self.sym_out, id).into_iter().filter_map(to).collect()
+            };
+            first_paths(src_id, dst_id, &left, links, |id| self.symbols.get(&id))
         };
 
         // 1. Try top-ranked pair first; if connected, return immediately
@@ -5634,6 +5722,19 @@ impl CodeGraph {
         (prod, test, test_files)
     }
 
+    /// The production calls that `symbol_caller_counts` counts.
+    fn prod_calls(&self, s: &Symbol) -> usize {
+        let edges = self.sym_in.get(&s.id).into_iter().flatten().map(|&i| &self.edges[i]);
+        let calls = edges.filter(|e| e.kind == EdgeKind::Calls && e.src_symbol_id != Some(s.id));
+        calls
+            .filter(|e| {
+                let caller = e.src_symbol_id.and_then(|id| self.symbols.get(&id));
+                !self.files.get(&e.src_file_id).is_some_and(|f| f.is_test)
+                    && !caller.is_some_and(|c| c.is_test || is_nested_descendant_of(c, s))
+            })
+            .count()
+    }
+
     /// Audit unreferenced (`unused`) vs `test_only` code symbols, automatically excluding common
     /// entrypoints (`main`, trait/dunder methods, route targets, and optionally `pub`/exported APIs).
     pub fn find_dead_symbols(
@@ -6202,6 +6303,7 @@ impl CodeGraph {
             items.push(FindResultItem {
                 symbol: s.clone(),
                 prod_callers,
+                prod_calls: self.prod_calls(s),
                 test_callers,
             });
         }

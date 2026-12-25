@@ -3736,6 +3736,11 @@ pub fn run_diff_with_options(
                     .filter(|f| f.is_test)
                     .map(|f| f.file_path.clone())
                     .collect();
+                for file in rep.constant_users.iter().flat_map(|u| &u.test_files) {
+                    if !test_files.contains(file) {
+                        test_files.push(file.clone());
+                    }
+                }
                 for ts in &rep.tests {
                     if !test_files.contains(&ts.file_path) {
                         test_files.push(ts.file_path.clone());
@@ -5712,7 +5717,7 @@ pub fn run_find(
         for it in &items {
             let s = &it.symbol;
             out.push_str(&format!(
-                "  <symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" kind=\"{}\" exported=\"{}\" prod_callers=\"{}\" test_callers=\"{}\">{}</symbol>\n",
+                "  <symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" kind=\"{}\" exported=\"{}\" prod_callers=\"{}\" prod_calls=\"{}\" test_callers=\"{}\">{}</symbol>\n",
                 s.file_path,
                 s.start_line,
                 s.end_line,
@@ -5720,6 +5725,7 @@ pub fn run_find(
                 s.kind.as_str(),
                 s.exported,
                 it.prod_callers,
+                it.prod_calls,
                 it.test_callers,
                 s.signature
             ));
@@ -5733,13 +5739,14 @@ pub fn run_find(
         for it in &items {
             let s = &it.symbol;
             out.push_str(&format!(
-                "- `{}:L{}-{}` **`{}`** ({} · prod callers: {}, test callers: {})\n",
+                "- `{}:L{}-{}` **`{}`** ({} · prod callers: {}, calls among them: {}, test callers: {})\n",
                 s.file_path,
                 s.start_line,
                 s.end_line,
                 s.qualified_name,
                 s.kind.as_str(),
                 it.prod_callers,
+                it.prod_calls,
                 it.test_callers
             ));
         }

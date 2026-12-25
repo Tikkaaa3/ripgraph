@@ -1,5 +1,6 @@
 use crate::call_result::CallResult;
 use crate::callblob::RawCall;
+use crate::graph::PathLink;
 use crate::model::StrCc as _;
 use crate::model::{EdgeKind, FileRecord, GraphEdge, Language, ParsedFile, Symbol, SymbolKind};
 use anyhow::{Context, Result};
@@ -6357,16 +6358,24 @@ impl GraphStore {
             )
             .optional()?;
 
+        let name_only: Vec<String> = self
+            .conn
+            .prepare(&format!("SELECT id FROM edge_details WHERE text IN ('{}')", crate::graph::NAME_ONLY_DETAILS.join("','")))?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .map(|id| id.map(|id| id.to_string()))
+            .collect::<rusqlite::Result<_>>()?;
+        let name_only = name_only.join(",");
+
         let limit = max_hops.clamp(1, 10);
-        let mut out_cache: crate::model::FastMap<i64, Vec<(i64, Option<usize>)>> =
+        let mut out_cache: crate::model::FastMap<i64, Vec<PathLink>> =
             crate::model::FastMap::default();
         let mut in_cache: crate::model::FastMap<i64, Vec<i64>> =
             crate::model::FastMap::default();
 
-        // Batch-fetch outgoing (Calls|References|Inherits) symbol neighbors, deduped to earliest line,
+        // Batch-fetch outgoing (Calls|References|Inherits) symbol neighbors, one link to each,
         // skipping `nested_def` lexical nesting edges.
         let load_out_batch = |nodes: &[i64],
-                              cache: &mut crate::model::FastMap<i64, Vec<(i64, Option<usize>)>>|
+                              cache: &mut crate::model::FastMap<i64, Vec<PathLink>>|
          -> Result<()> {
             let missing: Vec<i64> = nodes
                 .iter()
@@ -6386,12 +6395,12 @@ impl GraphStore {
                     None => String::new(),
                 };
                 let sql = format!(
-                    "SELECT src_symbol_id, dst_symbol_id, line
+                    "SELECT src_symbol_id, dst_symbol_id, line, detail_id IN ({name_only})
                      FROM edges
                      WHERE src_symbol_id IN ({})
                        AND kind IN (0, 4, 5)
-                       AND dst_symbol_id IS NOT NULL{}",
-                    ph, nested_clause
+                       AND dst_symbol_id IS NOT NULL{nested_clause}",
+                    ph
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -6399,13 +6408,12 @@ impl GraphStore {
                     let src: i64 = r.get(0)?;
                     let dst: i64 = r.get(1)?;
                     let ln = r.get::<_, Option<i64>>(2)?.map(|x| x as usize);
-                    cache.entry(src).or_default().push((dst, ln));
+                    cache.entry(src).or_default().push((dst, r.get(3)?, ln));
                 }
             }
             for &id in &missing {
                 if let Some(list) = cache.get_mut(&id) {
-                    list.sort_unstable_by_key(|&(dst, ln)| (dst, ln));
-                    list.dedup_by_key(|&mut (dst, _)| dst);
+                    crate::graph::one_link_each(list);
                 }
             }
             Ok(())
@@ -6466,7 +6474,7 @@ impl GraphStore {
         let solve_pair = |src_id: i64,
                           dst_id: i64,
                           max_d: usize,
-                          out_cache: &mut crate::model::FastMap<i64, Vec<(i64, Option<usize>)>>,
+                          out_cache: &mut crate::model::FastMap<i64, Vec<PathLink>>,
                           in_cache: &mut crate::model::FastMap<i64, Vec<i64>>,
                           sym_cache: &mut crate::model::FastMap<i64, Symbol>|
          -> Result<Vec<Vec<(i64, Option<usize>)>>> {
@@ -6504,7 +6512,7 @@ impl GraphStore {
                     let mut next_front = Vec::new();
                     for u in fwd_front {
                         if let Some(nbrs) = out_cache.get(&u) {
-                            for &(v, _) in nbrs {
+                            for &(v, _, _) in nbrs {
                                 if let Some(&db) = bwd_dist.get(&v) {
                                     let cand = next_d + db;
                                     if cand <= max_d && best_d.map_or(true, |cur| cand < cur) {
@@ -6583,7 +6591,7 @@ impl GraphStore {
                 let mut next_layer = Vec::new();
                 for u in layer {
                     if let Some(nbrs) = out_cache.get(&u) {
-                        for &(v, _) in nbrs {
+                        for &(v, _, _) in nbrs {
                             if bwd_dist.get(&v).copied() == Some(shortest - (d + 1))
                                 && dag_nodes.insert(v)
                             {
@@ -6606,48 +6614,9 @@ impl GraphStore {
                 }
             }
 
-            // Step 4: Exact forward BFS over the shortest-path DAG in `Symbol::content_key` order
-            // emitting the exact same first 3 shortest paths as `CodeGraph::find_shortest_paths`.
-            let mut queue: std::collections::VecDeque<Vec<(i64, Option<usize>)>> =
-                std::collections::VecDeque::new();
-            queue.push_back(vec![(src_id, None)]);
-            let mut found: Vec<Vec<(i64, Option<usize>)>> = Vec::new();
-            while let Some(path) = queue.pop_front() {
-                let cur_hops = path.len() - 1;
-                if cur_hops >= shortest {
-                    continue;
-                }
-                let cur_id = path.last().unwrap().0;
-                let need_rem = shortest - (cur_hops + 1);
-                let mut nexts: Vec<(i64, Option<usize>)> = out_cache
-                    .get(&cur_id)
-                    .map(|list| {
-                        list.iter()
-                            .copied()
-                            .filter(|&(v, _)| {
-                                bwd_dist.get(&v).copied() == Some(need_rem)
-                                    && !path.iter().any(|&(id, _)| id == v)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                nexts.sort_by_key(|(id, ln)| (sym_cache.get(id).map(Symbol::content_key), *ln));
-                for (dst, line) in nexts {
-                    if dst == dst_id {
-                        let mut full = path.clone();
-                        full.push((dst, line));
-                        found.push(full);
-                        if found.len() >= 3 {
-                            return Ok(found);
-                        }
-                    } else {
-                        let mut next_path = path.clone();
-                        next_path.push((dst, line));
-                        queue.push_back(next_path);
-                    }
-                }
-            }
-            Ok(found)
+            // Step 4: The first three of them.
+            let links = |id: i64| out_cache.get(&id).cloned().unwrap_or_default();
+            Ok(crate::graph::first_paths(src_id, dst_id, &bwd_dist, links, |id| sym_cache.get(&id)))
         };
 
         // 1. Try top-ranked pair first; if connected, return immediately.
@@ -7644,6 +7613,10 @@ impl GraphStore {
             push_unique_edges(&mut all_edges, &mut seen_edges, used);
         }
 
+        let mut values = crate::graph::ValueLines::default();
+        let to_target = all_edges.iter().filter(|e| e.dst_symbol_id == Some(target.id));
+        self.load_values(to_target, &mut values, &mut sym_map, file_cache)?;
+
         // Step B: Expand ONLY `target`'s bounded multi-hop neighborhood in SQLite!
         let eff_depth = max_depth.clamp(1, 3);
         let mut visited_up: HashSet<i64> = HashSet::new();
@@ -7669,7 +7642,7 @@ impl GraphStore {
                     EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
                 )
             {
-                if let Some(src_sid) = e.src_symbol_id {
+                if let Some(src_sid) = values.caller_of(e) {
                     let src_sym = sym_map.get(&src_sid);
                     if let Some(ss) = src_sym {
                         if ss.file_id == target.file_id
@@ -7730,6 +7703,15 @@ impl GraphStore {
             }
         }
 
+        // The files that import a constant among the callers.
+        if eff_depth >= 2 {
+            let constants: Vec<i64> =
+                frontier.iter().copied().filter(|id| sym_map.get(id).is_some_and(|s| s.kind.has_value())).collect();
+            let imports = EdgeKind::Imports.as_code().to_string();
+            let users = self.edges_by_id_col("dst_symbol_id", &constants, Some(&imports))?;
+            push_unique_edges(&mut all_edges, &mut seen_edges, users);
+        }
+
         // Upstream BFS for Hop 2..=eff_depth and Deeper frontier (Hop eff_depth + 1)
         let up_kinds = "0, 4, 5";
         let deeper_kinds = "0, 4";
@@ -7743,6 +7725,7 @@ impl GraphStore {
                 up_kinds
             };
             let hop_edges = self.edges_by_id_col("dst_symbol_id", &frontier, Some(kf))?;
+            self.load_values(hop_edges.iter(), &mut values, &mut sym_map, file_cache)?;
             let mut missing_sids: Vec<i64> = Vec::new();
             let mut missing_fids: Vec<i64> = Vec::new();
             for e in &hop_edges {
@@ -7770,7 +7753,7 @@ impl GraphStore {
                 (i64, bool, std::cmp::Reverse<usize>, String, usize, String, i64),
             > = crate::model::FastMap::default();
             for e in &hop_edges {
-                if let Some(src_sid) = e.src_symbol_id {
+                if let Some(src_sid) = values.caller_of(e) {
                     if visited_up.contains(&src_sid) {
                         continue;
                     }
@@ -7896,6 +7879,7 @@ impl GraphStore {
                 declared.iter().filter(|e| e.detail == "kt_actual").filter_map(|e| e.dst_symbol_id).collect();
             if !expects.is_empty() {
                 let callers = self.edges_by_id_col("dst_symbol_id", &expects, Some(up_kinds))?;
+                self.load_values(callers.iter(), &mut values, &mut sym_map, file_cache)?;
                 push_unique_edges(&mut all_edges, &mut seen_edges, declared);
                 push_unique_edges(&mut all_edges, &mut seen_edges, callers);
             }
@@ -8047,7 +8031,44 @@ impl GraphStore {
             .with_raw_calls(raw_calls)
             .with_skipped_callers(skipped_callers)
             .with_module_files(module_files)
-            .with_any_receiver(any_receiver))
+            .with_any_receiver(any_receiver)
+            .with_values(values))
+    }
+
+    /// Finds the constants that edges without a caller are in the value of.
+    fn load_values<'e>(
+        &self,
+        edges: impl Iterator<Item = &'e GraphEdge>,
+        values: &mut crate::graph::ValueLines,
+        sym_map: &mut HashMap<i64, Symbol>,
+        file_cache: Option<&HashMap<i64, FileRecord>>,
+    ) -> Result<()> {
+        let mut by_file: HashMap<i64, Vec<usize>> = HashMap::new();
+        for e in edges.filter(|e| e.may_be_in_value()) {
+            by_file.entry(e.src_file_id).or_default().extend(e.line);
+        }
+        let mut found: Vec<i64> = Vec::new();
+        let mut stmt = self.conn.prepare("SELECT id, kind, start_line, end_line FROM symbols WHERE file_id = ?1")?;
+        for (file, lines) in by_file {
+            let rows = stmt.query_map([file], |r| {
+                let kind = SymbolKind::from_str(r.get_ref(1)?.as_str()?);
+                Ok((r.get(0)?, kind, r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as usize))
+            })?;
+            let symbols: Vec<(i64, SymbolKind, usize, usize)> = rows.collect::<rusqlite::Result<_>>()?;
+            for line in lines {
+                if let Some(value) = crate::graph::value_at(symbols.iter().copied(), line) {
+                    values.0.insert((file, line), value);
+                    found.push(value);
+                }
+            }
+        }
+        found.retain(|id| !sym_map.contains_key(id));
+        found.sort_unstable();
+        found.dedup();
+        for s in self.symbols_by_ids_slim(&found, file_cache)? {
+            sym_map.insert(s.id, s);
+        }
+        Ok(())
     }
 
     /// See `OpenCalls::any_receiver`.
@@ -8318,6 +8339,7 @@ impl GraphStore {
                     is_test: r.get::<_, i64>(10)? != 0,
                 },
                 prod_callers: r.get::<_, i64>(11)? as usize,
+                prod_calls: 0,
                 test_callers: r.get::<_, i64>(12)? as usize,
             });
         }
@@ -8335,6 +8357,11 @@ impl GraphStore {
             if filter.limit > 0 {
                 items.truncate(filter.limit);
             }
+        }
+        let ids: Vec<i64> = items.iter().map(|i| i.symbol.id).collect();
+        let calls = readagg::prod_calls(&self.conn, &ids)?;
+        for item in &mut items {
+            item.prod_calls = calls.get(&item.symbol.id).copied().unwrap_or(0);
         }
         Ok(items)
     }

@@ -1392,6 +1392,32 @@ pub fn pack_impact_result(
         }
     }
 
+    // 3b. The files that import a constant among the callers
+    if show_callers && !report.constant_users.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            format!("<constant_users constants=\"{}\" note=\"files that import a constant whose value calls the target\">\n", report.constant_users.len())
+        } else {
+            format!("### Files That Import a Constant Whose Value Calls the Target ({})\n", report.constant_users.len())
+        };
+        let list = |files: &[String], what: &str| {
+            let more = files.len().saturating_sub(8);
+            let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+            let names = files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+            if files.is_empty() { String::new() } else { format!("    imported by {} {what}{}: {names}{more}\n", files.len(), if files.len() == 1 { "" } else { "s" }) }
+        };
+        for u in &report.constant_users {
+            let (prod, test) = (list(&u.prod_files, "file"), list(&u.test_files, "test file"));
+            let row = format!("  {}:{} (L{})\n{prod}{test}", u.file_path, u.constant, u.line);
+            if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
+                break;
+            }
+            sec.push_str(&row);
+        }
+        sec.push_str(if format == OutputFormat::Xml { "</constant_users>\n\n" } else { "\n" });
+        used += estimate_tokens(&sec);
+        body.push_str(&sec);
+    }
+
     // 4. Hop 3: Entry-point callers (compact 1-line paths; suppress empty tag on --depth <= 2)
     if show_callers && !report.hop3_callers.is_empty() {
         let mut sec = if format == OutputFormat::Xml {
