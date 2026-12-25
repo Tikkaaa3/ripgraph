@@ -1082,9 +1082,7 @@ fn in_other_files<'a>(
 
 /// A member of an interface: the classes that implement it.
 pub(super) fn in_implementations<'a>(cx: &Call<'_, 'a>, cls: &ResolverSymbol, found: &mut Found<'a>) {
-    let &Call { file, ref callee_name, src_sym_id, src_is_test, .. } = cx;
-    let &File { repo, src_file, .. } = file;
-    let &Repo { file_by_id, methods_by_class_id, resolved_subs_by_sym_id, .. } = repo;
+    let src_file = cx.file.src_file;
     // For TypeScript/JS interfaces (`private readonly routesResolver: Resolver`),
     // interfaces don't have concrete `method_definition` bodies: dispatch to
     // implementing classes (`RoutesResolver implements Resolver`) via `resolved_subs_by_sym_id`!
@@ -1094,53 +1092,79 @@ pub(super) fn in_implementations<'a>(cx: &Call<'_, 'a>, cls: &ResolverSymbol, fo
     // A class of C++ without the member anywhere, but classes below it have it: a pure virtual one.
     let abstract_cpp = src_file.language == Language::Cpp && matches!(cls.kind, SymbolKind::Class | SymbolKind::Struct);
     if found.resolved.is_empty() && (cls.kind == SymbolKind::Interface || abstract_cpp) && !java_static {
-        let mut visited_ids: HashSet<i64> = HashSet::new();
-        let mut id_q: std::collections::VecDeque<(i64, usize)> =
-            std::collections::VecDeque::new();
-        visited_ids.insert(cls.id);
-        id_q.push_back((cls.id, 0));
-        let mut impl_hits: Vec<&ResolverSymbol> = Vec::new();
-        while let Some((cur_id, depth)) = id_q.pop_front() {
-            if depth >= 4 {
-                continue;
-            }
-            if let Some(subs) = resolved_subs_by_sym_id.get(&cur_id) {
-                for &sub_id in subs {
-                    if !visited_ids.insert(sub_id) {
-                        continue;
-                    }
-                    if let Some(mlist) =
-                        methods_by_class_id.get(&(sub_id, callee_name.as_str()))
-                    {
-                        for dst in mlist {
-                            if Some(dst.id) == src_sym_id {
-                                continue;
-                            }
-                            let dst_ok = file_by_id
-                                .get(&dst.file_id)
-                                .map(|df| {
-                                    languages_compatible(
-                                        src_file.language,
-                                        df.language,
-                                    ) && (src_is_test
-                                        || (!dst.is_test && !df.is_test))
-                                })
-                                .unwrap_or(false);
-                            if dst_ok
-                                && !impl_hits.iter().any(|h| h.id == dst.id)
-                            {
-                                impl_hits.push(*dst);
-                            }
-                        }
-                    }
-                    id_q.push_back((sub_id, depth + 1));
-                }
-            }
-        }
-        if !impl_hits.is_empty() && impl_hits.len() <= 6 {
+        let mut impl_hits = members_below(cx, cls.id, false);
+        impl_hits.retain(|dst| cx.sees(dst));
+        if impl_hits.len() <= 6 {
             for dst in impl_hits.into_iter().filter(|dst| cx.takes(dst)) {
                 found.resolved.push((dst, 0.86, "interface_impl_method"));
             }
+        }
+    }
+}
+
+/// The members of that name in the classes below `class`, or that these have from another base.
+fn members_below<'a>(cx: &Call<'_, 'a>, class: i64, or_inherited: bool) -> Vec<&'a ResolverSymbol> {
+    let &Call { file, ref callee_name, src_sym_id, .. } = cx;
+    let &File { repo, src_file, .. } = file;
+    let mut members: Vec<&ResolverSymbol> = Vec::new();
+    let mut classes = vec![(class, 0)];
+    let mut at = 0;
+    while let Some(&(above, depth)) = classes.get(at) {
+        at += 1;
+        for &below in repo.resolved_subs_by_sym_id.get(&above).into_iter().flatten().filter(|_| depth < 4) {
+            if classes.iter().any(|(seen, _)| *seen == below) {
+                continue;
+            }
+            classes.push((below, depth + 1));
+            let own = repo.methods_by_class_id.get(&(below, callee_name.as_str())).cloned();
+            let named = own.or_else(|| or_inherited.then(|| repo.resolve_method_in_base_ids(below, callee_name, |_| true)));
+            for dst in named.into_iter().flatten().filter(|dst| Some(dst.id) != src_sym_id) {
+                let fits = repo.file_by_id.get(&dst.file_id).is_some_and(|file| languages_compatible(src_file.language, file.language));
+                if fits && !members.iter().any(|seen| seen.id == dst.id) {
+                    members.push(dst);
+                }
+            }
+        }
+    }
+    members
+}
+
+/// Python, JS, PHP, Ruby: `self.on_open()` in a class that does not have it. The classes below it do,
+/// or another base of theirs.
+pub(super) fn on_self_below<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
+    let language = cx.file.src_file.language;
+    let is_dynamic = matches!(language, Language::Python | Language::Php | Language::Ruby) || language.is_js();
+    let Some(class) = found.dispatch_class_id.filter(|_| is_dynamic && found.resolved.is_empty() && found.is_self_recv_call && found.super_of.is_none()) else {
+        return;
+    };
+    if cx.file.repo.has_member(class, cx.callee_name.as_str(), language) {
+        return;
+    }
+    let mut members = members_below(cx, class, true);
+    found.member_is_below = !members.is_empty();
+    members.retain(|dst| cx.sees(dst));
+    found.overrides_left_out = members.len() > 6;
+    if members.len() <= 6 {
+        found.resolved.extend(members.into_iter().map(|dst| (dst, 0.78, "self_method_below")));
+    }
+}
+
+/// Rust: a member of the type that the receiver points to: `impl Deref for Unit { type Target = UnitInner; }`.
+pub(super) fn behind_pointer<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
+    let repo = cx.file.repo;
+    let Some(class) = found.dispatch_class_id.filter(|_| found.resolved.is_empty()).and_then(|id| repo.sym_by_id.get(&id)) else {
+        return;
+    };
+    if repo.has_member(class.id, cx.callee_name.as_str(), Language::Rust) {
+        return;
+    }
+    for &to in cx.file.recv_types.above(class.name()).iter() {
+        let near = repo.syms_by_file_name.get(&(class.file_id, to)).into_iter().flatten().copied().find(|s| repo.is_class_like(s));
+        let Some(to) = near.or_else(|| cx.file.only_class_named(to)) else { return };
+        let members = repo.methods_by_class_id.get(&(to.id, cx.callee_name.as_str())).into_iter().flatten();
+        found.resolved.extend(members.filter(|m| !cx.closed_here(m)).map(|m| (*m, 0.92, "typed_recv_inherited")));
+        if !found.resolved.is_empty() {
+            return;
         }
     }
 }

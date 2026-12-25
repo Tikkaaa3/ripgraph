@@ -12,7 +12,7 @@ pub(crate) struct SyncInputs {
     aliases: HashMap<String, Vec<(i64, String)>>,
     /// The default arguments that C++ prototypes give, by the name of the function.
     defaults: HashMap<String, Vec<(i64, String, String)>>,
-    /// What Rust iterators give, by their name.
+    /// What Rust iterators give, and smart pointers point to, by their name.
     items: HashMap<String, Vec<(i64, String)>>,
     routes: HashSet<(i64, String)>,
     supertypes: Vec<(String, String)>,
@@ -107,7 +107,7 @@ impl GraphStore {
                         inputs.defaults.entry(last_segment(&owner).to_owned()).or_default().push((file, owner, ty));
                         continue;
                     }
-                    if field == crate::parser::RUST_ITEM {
+                    if matches!(field.as_str(), crate::parser::RUST_ITEM | crate::parser::RUST_DEREF) {
                         inputs.items.entry(last_segment(&owner).to_owned()).or_default().push((file, ty));
                         continue;
                     }
@@ -197,6 +197,9 @@ impl GraphStore {
             bases.extend(aliases);
             if !rebased.is_empty() {
                 affected.extend(self.file_ids_of_classes_below(&rebased)?);
+                // `self.on_open()` in a class can mean a member that the ones below it get from elsewhere.
+                let above = reach(&rebased, bases.iter().map(|(class, base)| (class, base)));
+                affected.extend(self.file_ids_of_open_classes(&above)?);
                 rebased.extend(reach(&rebased, bases.iter().map(|(class, base)| (base, class))));
                 affected.extend(self.file_ids_of_partial_classes(&rebased)?);
             }
@@ -387,6 +390,22 @@ impl GraphStore {
         let below = reach(names, rows.iter().map(|(_, class, base)| (base, class)));
         let is_below = |base: &String| names.contains(base) || below.contains(base);
         Ok(rows.iter().filter(|(_, _, base)| is_below(base)).map(|(file, _, _)| *file).collect())
+    }
+
+    /// The files with a class of one of these names, in a language where a class can call members on
+    /// itself that only a class below it has.
+    fn file_ids_of_open_classes(&self, names: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.file_id FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 COLLATE NOCASE AND s.kind IN ('class', 'trait', 'module', 'interface')
+             AND f.language IN ('python', 'ruby', 'php', 'javascript', 'typescript', 'tsx')",
+        )?;
+        let mut out = Vec::new();
+        for name in names {
+            let ids = stmt.query_map([name], |r| r.get(0))?;
+            out.extend(ids.collect::<rusqlite::Result<Vec<i64>>>()?);
+        }
+        Ok(out)
     }
 
     /// The files with a part of a C# `partial` class with one of these names.

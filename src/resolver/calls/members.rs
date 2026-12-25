@@ -46,6 +46,8 @@ pub(super) struct Found<'a> {
     pub(super) member_missing: bool,
     /// The class of a `super.save()`.
     pub(super) super_of: Option<i64>,
+    /// The class of a call on `self` does not have the member, but classes below it do.
+    pub(super) member_is_below: bool,
     /// More overrides, or C# extension methods that fit, than are linked.
     pub(super) overrides_left_out: bool,
 }
@@ -79,6 +81,10 @@ pub(super) fn link_call<'c>(
             return;
         }
     }
+    on_self_below(cx, &mut found);
+    if language == Language::Rust {
+        behind_pointer(cx, &mut found);
+    }
     by_unique_name(cx, &mut found);
     drop_library_names(cx, &mut found);
     if language == Language::Cpp {
@@ -104,6 +110,8 @@ pub(super) fn link_call<'c>(
         results.set(why_no_link(cx, &found));
     } else if found.overrides_left_out {
         results.set(CallResult::Capped);
+    } else if found.member_is_below {
+        results.set(CallResult::Guessed);
     } else if found.member_missing && !(is_go_interface(cx, &found) && !another_class_has(cx, &found))
         || language == Language::Cpp && (is_by(&found, "same_file_method") || is_by(&found, "imported_file_method"))
         || (found.type_by_name || language.is_js() && is_by(&found, "imported_file_method")) && another_class_has_it(cx, &found)
@@ -170,6 +178,8 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
     let &Repo { known_class_names, resolved_bases_by_sym_id, library_below, .. } = repo;
     if found.overrides_left_out {
         CallResult::Capped
+    } else if found.member_is_below {
+        CallResult::MemberUnclear
     } else if found.local_object {
         CallResult::LocalValue
     } else if found.external_type_is_guess || found.external_type_unproven {

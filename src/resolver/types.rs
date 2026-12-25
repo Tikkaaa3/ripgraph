@@ -380,9 +380,24 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
                 }
             }
         }
+        // Rust: a `Unit` has the members of the `UnitInner` that it points to.
+        let mut pointer = short;
+        while let Some(to) = self.points_to(pointer).filter(|to| !list.contains(to) && *to != short) {
+            list.push(to);
+            pointer = to;
+        }
         let list: std::rc::Rc<[&'a str]> = list.into();
         self.anc_cache.borrow_mut().insert(owner.to_string(), list.clone());
         list
+    }
+
+    /// Rust: the `Target` of `impl Deref for Unit`.
+    pub(super) fn points_to(&self, class: &str) -> Option<&'a str> {
+        let key = (class, crate::parser::RUST_DEREF);
+        if self.language != Language::Rust || self.field_owner_conflicts.contains(&key) {
+            return None;
+        }
+        self.field_type_by_owner.get(&key).copied()
     }
 
     /// Supertypes of the class `short`, when it names one class: the caller's own (`qname` in

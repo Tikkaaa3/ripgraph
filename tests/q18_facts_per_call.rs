@@ -1907,3 +1907,73 @@ fn a_sync_follows_the_items_of_a_rust_iterator() {
     ripgraph::sync_files(tmp.path(), &[]).unwrap();
     assert_eq!(found(), ["src/stores.rs:Other::load"]);
 }
+
+#[test]
+fn a_call_on_self_reaches_a_member_of_the_classes_below() {
+    let base = "import asyncio\nclass Conn(asyncio.Protocol):\n    def made(self):\n        self.on_open()\n    def done(self):\n        self.close()\n    def on_done(self): ...\n";
+    let below = "from base import Conn\nclass Events:\n    def on_open(self): ...\nclass Peer(Events, Conn):\n    pass\nclass Node(Conn):\n    def on_open(self): ...\nclass Other:\n    def on_open(self): ...\n    def close(self): ...\n";
+    let files = [("base.py", base), ("below.py", below)];
+    let (mut to, result) = links(&files, "base.py", "on_open").remove(0);
+    to.sort();
+    assert_eq!((to, result), (vec!["below.py:Events::on_open".to_string(), "below.py:Node::on_open".to_string()], CallResult::Guessed));
+    // No class below has it: it is a member of the library base.
+    assert_eq!(links(&files, "base.py", "close"), [(vec![], CallResult::LibraryMember)]);
+    let php = "<?php\ntrait Counts {\n    public function total() { return $this->rows(); }\n}\nclass Table {\n    use Counts;\n    public function rows() { return 1; }\n}\nclass Far {\n    public function rows() { return 2; }\n}\n";
+    assert_eq!(link(&[("a.php", php)], "a.php", "rows"), ["a.php:Table::rows"]);
+}
+
+const RUST_UNIT: &str = "use std::ops::Deref;\nuse crate::target::Target;\npub struct Inner { pub target: Target }\nimpl Inner {\n    pub fn load(&self) {}\n    pub fn own(&self) {}\n}\npub struct Unit { inner: Inner }\nimpl Deref for Unit {\n    type Target = Inner;\n    fn deref(&self) -> &Inner { &self.inner }\n}\nimpl Unit {\n    pub fn all(&self) { self.load(); }\n    pub fn own(&self) {}\n}\n";
+const RUST_TARGET: &str = "pub struct Target;\nimpl Target { pub fn load(&self) {} }\npub struct Far;\nimpl Far { pub fn load(&self) {} }\n";
+
+#[test]
+fn a_rust_value_has_the_members_of_what_it_points_to() {
+    let used = "mod target;\nmod unit;\nuse unit::Unit;\npub fn run(unit: &Unit) {\n    unit.load();\n    unit.target.load();\n    unit.own();\n}\n";
+    let files = [("src/lib.rs", used), ("src/unit.rs", RUST_UNIT), ("src/target.rs", RUST_TARGET)];
+    let to = |file: &str, name: &str| links(&files, file, name).into_iter().flat_map(|(to, _)| to).collect::<Vec<_>>();
+    assert_eq!(to("src/lib.rs", "load"), ["src/unit.rs:Inner::load", "src/target.rs:Target::load"]);
+    assert_eq!(to("src/unit.rs", "load"), ["src/unit.rs:Inner::load"]);
+    assert_eq!(to("src/lib.rs", "own"), ["src/unit.rs:Unit::own"]);
+}
+
+/// Sync: a value points to another type now.
+#[test]
+fn a_sync_follows_what_a_rust_value_points_to() {
+    let used = "mod target;\nmod unit;\nuse unit::Unit;\npub fn run(unit: &Unit) {\n    unit.load();\n}\n";
+    let tmp = TempDir::new().unwrap();
+    drop(index(tmp.path(), &[("src/lib.rs", used), ("src/unit.rs", RUST_UNIT), ("src/target.rs", RUST_TARGET)]));
+    let found = || links_in(&GraphStore::open(tmp.path()).unwrap(), "src/lib.rs", "load").swap_remove(0).0;
+    assert_eq!(found(), ["src/unit.rs:Inner::load"]);
+    fs::write(tmp.path().join("src/unit.rs"), RUST_UNIT.replace("type Target = Inner;", "type Target = Target;")).unwrap();
+    ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(found(), ["src/target.rs:Target::load"]);
+}
+
+/// Sync: a new class below has the member that the class calls on itself.
+#[test]
+fn a_sync_sees_a_new_class_below_with_the_member() {
+    let base = "class Conn:\n    def made(self):\n        self.on_open()\n";
+    let below = "from base import Conn\nclass Peer(Conn):\n    pass\n";
+    let tmp = TempDir::new().unwrap();
+    drop(index(tmp.path(), &[("base.py", base), ("below.py", below), ("events.py", "class Events:\n    def on_open(self): ...\n")]));
+    let found = || links_in(&GraphStore::open(tmp.path()).unwrap(), "base.py", "on_open").swap_remove(0).0;
+    assert_eq!(found(), Vec::<String>::new());
+    let with_events = "from base import Conn\nfrom events import Events\nclass Peer(Events, Conn):\n    pass\n";
+    fs::write(tmp.path().join("below.py"), with_events).unwrap();
+    ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(found(), ["events.py:Events::on_open"]);
+    fs::write(tmp.path().join("below.py"), below).unwrap();
+    ripgraph::sync_files(tmp.path(), &[]).unwrap();
+    assert_eq!(found(), Vec::<String>::new());
+}
+
+/// `mod values;` without its file (another build makes it) is no other crate.
+#[test]
+fn a_rust_module_without_a_file_is_no_other_crate() {
+    let values = "pub struct Values;\nimpl Values {\n    pub fn new(n: u8) -> Values { Values }\n    pub fn line(self) -> Values { self }\n}\n";
+    let files = [
+        ("src/lib.rs", "mod used;\nmod values;\n"),
+        ("src/used.rs", "use crate::{values::{self}};\npub fn run() {\n    values::Values::new(1).line();\n}\n"),
+        ("src/gen/moved.rs", values),
+    ];
+    assert_eq!(link(&files, "src/used.rs", "line"), ["src/gen/moved.rs:Values::line"]);
+}

@@ -1927,7 +1927,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             .split("::")
                             .next()
                             .unwrap_or("");
+                        // A `mod util;` whose file is not here is no other crate either.
                         let is_local_root = matches!(first_seg, "crate" | "self" | "super")
+                            || is_rust_mod_decl
                             || rust_crates.contains_key(first_seg);
                         if !is_local_root && !first_seg.is_empty() {
                             let local_sym = alias

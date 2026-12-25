@@ -10686,12 +10686,16 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 }
             }
         }
-        // `impl Iterator for Parents { type Item = Ignore; }`
+        // `impl Iterator for Parents { type Item = Ignore; }`, `impl Deref for Unit { type Target = UnitInner; }`
         (Language::Rust, "type_item") => {
-            let is_item = node.child_by_field_id(ctx.ids.f_name).is_some_and(|name| ctx.text(name) == "Item");
-            let ty = node.child_by_field_id(ctx.ids.f_type).filter(|_| is_item).map(|ty| rust_local_type(ctx.text(ty), ctx));
+            let row = match node.child_by_field_id(ctx.ids.f_name).map(|name| ctx.text(name)) {
+                Some("Item") => RUST_ITEM,
+                Some("Target") => RUST_DEREF,
+                _ => return,
+            };
+            let ty = node.child_by_field_id(ctx.ids.f_type).map(|ty| rust_local_type(ctx.text(ty), ctx));
             if let Some(ty) = ty.filter(|ty| !ty.is_empty()) {
-                ctx.field_types.push((owner, RUST_ITEM.to_string(), ty));
+                ctx.field_types.push((owner, row.to_string(), ty));
             }
         }
         // Go struct field: `store *Store` or `a, b *Handler`
@@ -14884,6 +14888,9 @@ fn js_given_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
 
 /// The field that names what an iterator gives: `type Item = Ignore;`.
 pub(crate) const RUST_ITEM: &str = "@item";
+
+/// The field that names the type whose members a value has too: `type Target = UnitInner;`.
+pub(crate) const RUST_DEREF: &str = "@deref";
 
 /// The receiver with the path to its value (`RECEIVER_PATH`), unless it is just a name.
 fn with_path(receiver: String, on: Option<Node>, ctx: &ExtractCtx) -> String {

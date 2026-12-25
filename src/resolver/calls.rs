@@ -1026,6 +1026,11 @@ impl<'c, 'a> Call<'c, 'a> {
         .unwrap_or(false)
     }
 
+    /// Code that is no test does not call one.
+    pub(super) fn sees(&self, dst: &ResolverSymbol) -> bool {
+        self.src_is_test || !dst.is_test && self.file.repo.file_by_id.get(&dst.file_id).is_some_and(|file| !file.is_test)
+    }
+
     /// Whether a function takes the arguments of the call, in a language that picks one of several
     /// functions by them.
     pub(super) fn takes(&self, dst: &ResolverSymbol) -> bool {
