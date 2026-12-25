@@ -2530,3 +2530,12 @@ fn a_python_function_that_another_one_returns_can_be_called() {
     assert_eq!(to("test_more.py", "rank"), ["used.py:scorer::rank"]);
     assert_eq!(to("test_more.py", "low"), [""]);
 }
+
+/// C++: `Box box(file);` makes a `Box` also when `file` is declared between `#if` and `#endif`.
+#[test]
+fn a_cpp_object_is_made_from_a_variable_of_an_if_branch() {
+    let used = "#include \"box.h\"\nBox open(int fd) {\n#if defined(WINDOWS) && defined(POSIX)\n  File* file = ::fdopen(fd);\n#else\n  File* file = CALL(fdopen(fd));\n#endif\n  Box box(file);\n  Box other(File);\n  return box;\n}\n";
+    let files = [("box.h", "struct File {};\nclass Box {\n public:\n  explicit Box(File* f) {}\n};\n"), ("use.cc", used)];
+    let found: Vec<_> = links(&files, "use.cc", "Box").into_iter().map(|(to, _)| to.join(",")).collect();
+    assert_eq!(found, ["box.h:Box,box.h:Box::Box"]);
+}

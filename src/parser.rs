@@ -14225,13 +14225,7 @@ fn cpp_variable<'t>(name: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<(Node<'t
             _ => Some(outer),
         };
         if let Some(list) = head.map(|head| head.child_by_field_id(ctx.ids.f_parameters).unwrap_or(head)) {
-            let mut cursor = list.walk();
-            let before = list.named_children(&mut cursor).take_while(|child| child.start_byte() < inner.start_byte());
-            let is_declaration = |child: &Node<'t>| {
-                matches!(ctx.kind_of(*child), "declaration" | "parameter_declaration" | "optional_parameter_declaration")
-            };
-            // The last one is the nearest.
-            if let Some(found) = before.filter(is_declaration).filter_map(names_it).last() {
+            if let Some(found) = last_cpp_declaration(list, inner.start_byte(), &names_it, ctx) {
                 return Some(found);
             }
         }
@@ -14241,6 +14235,18 @@ fn cpp_variable<'t>(name: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<(Node<'t
         inner = outer;
     }
     None
+}
+
+/// The last declaration in `list` before the byte `end` that `names_it` takes: the nearest one. Also
+/// one between `#if` and `#endif`.
+fn last_cpp_declaration<'t, F>(list: Node<'t>, end: usize, names_it: &impl Fn(Node<'t>) -> Option<F>, ctx: &ExtractCtx<'_, 't>) -> Option<F> {
+    let mut cursor = list.walk();
+    let before = list.named_children(&mut cursor).take_while(|child| child.start_byte() < end);
+    before.filter_map(|child| match ctx.kind_of(child) {
+        "declaration" | "parameter_declaration" | "optional_parameter_declaration" => names_it(child),
+        "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" => last_cpp_declaration(child, end, names_it, ctx),
+        _ => None,
+    }).last()
 }
 
 /// What an operand of a C++ operator is, when it can be an object: a variable that the function
