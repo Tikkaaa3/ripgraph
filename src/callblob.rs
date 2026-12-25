@@ -187,7 +187,7 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
             let value = strings.get(recv - 1).ok_or_else(|| anyhow::anyhow!("invalid receiver id"))?;
             // Swift `self.provider.container()`, Go `tt.policy`: the type depends on each name.
             // So does that of `store\u{1f}self.app.store`.
-            let steps = ['.', '(', ':', '?', crate::parser::RECEIVER_PATH];
+            let steps = ['.', '(', ':', '?', '<', '>', crate::parser::RECEIVER_PATH];
             if value.contains(['.', crate::parser::RECEIVER_PATH]) && value.split(steps).any(|name| names.contains(name)) {
                 return Ok(true);
             }

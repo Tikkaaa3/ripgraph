@@ -6039,7 +6039,7 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
 }
 
 /// The steps to a Kotlin value: `Pipe` for `okio.Pipe(4) { .. }` and `Pipe(4).apply { .. }`,
-/// `PipeBuilder.build()` for `PipeBuilder("a").build()`, `pipe.sink.buffer()`, `open()`.
+/// `PipeBuilder.build()` for `PipeBuilder("a").build()`, `pipe.sink.buffer()`, `open()`, `read<Page>()`.
 fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
     let is_type = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase());
     let path = match ctx.kind_of(value) {
@@ -6072,7 +6072,15 @@ fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
                 "apply" | "also" if !on.is_empty() => on.to_string(),
                 "let" | "run" | "use" | "with" if ctx.kind_of(value.named_child(value.named_child_count() as u32 - 1)?) == "annotated_lambda" => return None,
                 _ if is_type(name) => name.to_string(),
-                _ => format!("{path}()"),
+                _ => {
+                    let mut cursor = value.walk();
+                    let given = value.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "type_arguments");
+                    let given = given.filter(|given| given.named_child_count() == 1).map(|given| clean_kotlin_swift_type_name(ctx.text(given).trim_matches(['<', '>'])));
+                    match given.filter(|ty| is_type(ty)) {
+                        Some(ty) => format!("{path}<{ty}>()"),
+                        None => format!("{path}()"),
+                    }
+                }
             }
         }
         _ => return None,
@@ -6240,7 +6248,13 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
                     None => format!("{recv}()"),
                 }
             } else {
-                with_own_path(recv, recv_raw)
+                recv
+            };
+            // `client.open().first.run()` is on `open.first` here.
+            let path = kotlin_value_path(target_n, ctx).filter(|path| *path != recv && !recv.is_empty() && path.contains(['.', '<']));
+            let recv = match path {
+                Some(path) if !recv.starts_with('@') => format!("{recv}{RECEIVER_PATH}{path}"),
+                _ => with_own_path(recv, recv_raw),
             };
             if let Some(callee) = declared_name(callee) {
                 ctx.calls.push(ParsedCall {

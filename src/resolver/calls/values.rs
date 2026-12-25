@@ -83,7 +83,10 @@ impl<'c, 'a> Call<'c, 'a> {
         if self.file.src_file.language == Language::Kotlin {
             let proven = self.kotlin_path_type(path, owner, 0).map(|ty| (ty, TySource::Hierarchy));
             let last = path.rsplit('.').next()?;
-            let by_name = || last.strip_suffix("()").map_or_else(|| types.receiver(None, last, false), |name| types.ret(None, name));
+            let by_name = || match super::kotlin::call_step(last) {
+                Some((name, _)) => self.kotlin_given_type(path).map(|ty| (ty, TySource::Guess)).or_else(|| types.ret(None, name)),
+                None => types.receiver(None, last, false),
+            };
             return proven.or_else(|| by_name().map(|(ty, src)| (ty.to_string(), src)));
         }
         if let Some(ty) = self.path_type(path, owner, 1) {

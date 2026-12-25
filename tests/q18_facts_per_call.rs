@@ -2460,3 +2460,14 @@ fn a_kotlin_call_behind_a_lambda_is_on_the_call_that_takes_it() {
     let (client, page) = ("Client.kt:Client::body", "Client.kt:Page::body");
     assert_eq!(found, [reply, reply, client, reply, reply, page, reply, client, page]);
 }
+
+/// Kotlin: a call on the result of several steps, each of which is known.
+#[test]
+fn a_kotlin_call_on_a_chain_has_the_type_of_the_whole_chain() {
+    let client = "class Page {\n    fun show() {}\n    fun next(): Page = this\n}\nclass Reply {\n    val page = Page()\n    fun next(): Reply = this\n    fun <T> read(): T = TODO()\n    fun show() {}\n}\nclass Client {\n    fun open(path: String): Reply = Reply()\n    fun next(): Client = this\n    fun <T> check(name: String): Reply = Reply()\n    fun show() {}\n}\n";
+    let used = "fun run(client: Client, other: Lost) {\n    client.open(\"a\").next().show()\n    client.next().open(\"a\").page.next().show()\n    client.next().next().show()\n    client.open(\"a\").read<Page>().show()\n    client.next().check<Page>(\"a\").show()\n    val page = client.open(\"a\").read<Page>()\n    page.show()\n    lost<Page>().show()\n    other.a().b().show()\n}\n";
+    let files = [("Client.kt", client), ("Run.kt", used)];
+    let found: Vec<_> = links(&files, "Run.kt", "show").into_iter().map(|(to, _)| to.join(",")).collect();
+    let (client, page, reply) = ("Client.kt:Client::show", "Client.kt:Page::show", "Client.kt:Reply::show");
+    assert_eq!(found[..8], [reply, page, client, page, reply, page, page, ""]);
+}

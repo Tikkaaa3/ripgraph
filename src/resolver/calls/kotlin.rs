@@ -168,10 +168,12 @@ impl<'a> Call<'_, 'a> {
         let &File { repo, ref recv_types, .. } = self.file;
         let &Repo { fn_return_type_by_owner, fn_return_owner_conflicts, field_type_by_owner, field_owner_conflicts, .. } = repo;
         let sure = |found: Option<(&str, TySource)>| found.filter(|(_, src)| *src == TySource::Hierarchy).map(|(ty, _)| ty.to_string());
+        // `T` of `fun <T> read(): T` is what the call gives for it: `read<Page>()`.
+        let filled = |ty: String, given: Option<&str>| if self.is_type_variable(&ty) { given.map(str::to_string) } else { Some(ty) };
         let mut steps = path.split('.');
         let first = steps.next()?;
-        let mut ty = match first.strip_suffix("()") {
-            Some(name) => sure(recv_types.ret(owner, name)).or_else(|| self.kotlin_top_level_type(name))?,
+        let mut ty = match call_step(first) {
+            Some((name, given)) => filled(sure(recv_types.ret(owner, name)).or_else(|| self.kotlin_top_level_type(name))?, given)?,
             None if first == "this" => owner?.to_string(),
             None if first.starts_with(|c: char| c.is_ascii_uppercase()) => first.to_string(),
             None => match self.lookup_recv_bind(first) {
@@ -185,13 +187,17 @@ impl<'a> Call<'_, 'a> {
         };
         for step in steps {
             let class = ty.split('<').next()?.rsplit(['.', ':']).next()?;
-            let next = match step.strip_suffix("()") {
-                Some(name) => {
+            let next = match call_step(step) {
+                Some((name, given)) => {
                     let key = (class, name);
                     let own = fn_return_type_by_owner.get(&key).filter(|_| !fn_return_owner_conflicts.contains(&key));
-                    match own {
+                    let next = match own {
                         Some(ty) => Some(*ty),
                         None => self.file.inherited_return(self.file.only_class_named(class)?, name)?,
+                    };
+                    match next {
+                        Some(next) => Some(filled(next.to_string(), given)?),
+                        None => None,
                     }
                 }
                 None => {
@@ -201,14 +207,27 @@ impl<'a> Call<'_, 'a> {
                     Some(own.or_else(|| {
                         let ty = above()?;
                         repo.known_class_names.get(ty.as_str()).copied()
-                    })?)
+                    })?.to_string())
                 }
             };
             if let Some(next) = next {
-                ty = next.to_string();
+                ty = next;
             }
         }
         Some(ty)
+    }
+
+    /// `Page` for a path that ends in `read<Page>()`, when no `read` says that it gives something else.
+    pub(super) fn kotlin_given_type(&self, path: &str) -> Option<&'a str> {
+        let (name, given) = call_step(path.rsplit('.').next()?)?;
+        let repo = self.file.repo;
+        let given = repo.known_class_names.get(given?).copied();
+        let mut known = repo.fn_return_types_by_name.get(name).into_iter().flatten();
+        given.filter(|_| known.all(|(_, ty)| self.is_type_variable(ty)))
+    }
+
+    fn is_type_variable(&self, ty: &str) -> bool {
+        ty.len() <= 2 && ty.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) && !self.file.repo.known_class_names.contains(ty)
     }
 
     /// What a function or property outside of all classes gives that the file sees, when all of that name
@@ -390,4 +409,10 @@ impl KotlinScope<'_> {
             self.star_packages.get(&from)?.contains(package?).then_some(2)
         }
     }
+}
+
+/// The name of a step that is a call, and its only type argument: `read` and `Page` of `read<Page>()`.
+pub(super) fn call_step(step: &str) -> Option<(&str, Option<&str>)> {
+    let step = step.strip_suffix("()")?;
+    Some(step.split_once('<').map_or((step, None), |(name, given)| (name, given.strip_suffix('>'))))
 }

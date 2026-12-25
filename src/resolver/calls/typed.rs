@@ -462,6 +462,11 @@ fn receiver_type<'a>(
             Language::Go => return cx.go_bound_type(path, caller_owner_ref, callee_name.as_str()),
             Language::Rust | Language::Python => cx.path_type(path, caller_owner_ref, 0)?,
             language if language.is_js() => cx.path_type(path, caller_owner_ref, 0)?,
+            Language::Kotlin => {
+                let has_it = |ty: &str| syms_by_type_method.contains_key(&(ty, callee_name.as_str()));
+                let guess = || cx.kotlin_given_type(path).filter(|ty| has_it(ty)).map(|ty| (ty.to_string(), TySource::Guess));
+                return cx.kotlin_path_type(path, caller_owner_ref, 0).map(|ty| (ty, TySource::Hierarchy)).or_else(guess);
+            }
             _ => return None,
         };
         found.type_by_path.set(true);
