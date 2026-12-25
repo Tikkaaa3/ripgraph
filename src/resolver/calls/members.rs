@@ -50,6 +50,8 @@ pub(super) struct Found<'a> {
     pub(super) member_is_below: bool,
     /// More overrides, or C# extension methods that fit, than are linked.
     pub(super) overrides_left_out: bool,
+    /// Go: the receiver is an interface of the repo. Which types have its methods is not known.
+    pub(super) on_go_interface: bool,
 }
 
 /// Links a call by name, on a receiver or without one: `x.m()`, `T::m()`, `m()`.

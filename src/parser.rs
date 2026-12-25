@@ -11008,6 +11008,43 @@ pub(crate) fn go_variable_type(raw: &str) -> String {
     }
 }
 
+/// `go_type` of a variable, with the package of the type: `caddyhttp/Handler` for `caddyhttp.Handler`.
+/// The own package may have a `Handler` too.
+fn go_type_in_package(ty: Node, ctx: &ExtractCtx) -> String {
+    let name = go_type(ty, ctx);
+    let mut cur = ty;
+    loop {
+        cur = match ctx.kind_of(cur) {
+            "qualified_type" => {
+                let package = cur.child_by_field_name("package").map_or("", |package| ctx.text(package));
+                return if name.is_empty() || package.is_empty() { name } else { format!("{package}/{name}") };
+            }
+            "slice_type" | "array_type" | "implicit_length_array_type" => match cur.child_by_field_name("element") {
+                Some(element) => element,
+                None => return name,
+            },
+            "map_type" => match cur.child_by_field_id(ctx.ids.f_value) {
+                Some(value) => value,
+                None => return name,
+            },
+            "generic_type" => match cur.child_by_field_id(ctx.ids.f_type) {
+                Some(ty) => ty,
+                None => return name,
+            },
+            "pointer_type" | "parenthesized_type" => match cur.named_child(0) {
+                Some(ty) => ty,
+                None => return name,
+            },
+            _ => return name,
+        };
+    }
+}
+
+/// The name of a Go type without its package (`go_type_in_package`).
+pub(crate) fn go_type_leaf(ty: &str) -> &str {
+    ty.trim_start_matches('*').rsplit(['.', '/']).next().unwrap_or("")
+}
+
 fn clean_go_type_name(raw: &str) -> String {
     let s = raw
         .trim()
@@ -11181,7 +11218,7 @@ fn go_value(value: Node, ctx: &ExtractCtx) -> Option<String> {
                     None => Some(format!("@ret:{}", function.rsplit('.').next().unwrap_or(function))),
                 };
             }
-            some(go_type(ty, ctx))
+            some(go_type_in_package(ty, ctx))
         }
         "index_expression" => go_step(go_value(value.child_by_field_id(ctx.ids.f_operand)?, ctx)?, "[]"),
         "selector_expression" => {
@@ -11201,7 +11238,7 @@ fn go_value(value: Node, ctx: &ExtractCtx) -> Option<String> {
             let first = value.child_by_field_id(ctx.ids.f_arguments).and_then(|arguments| arguments.named_child(0));
             match ctx.kind_of(function) {
                 "identifier" => match ctx.text(function) {
-                    "new" | "make" => some(go_type(first?, ctx)),
+                    "new" | "make" => some(go_type_in_package(first?, ctx)),
                     "append" => go_value(first?, ctx),
                     name => Some(format!("@ret:{name}")),
                 },
@@ -13277,7 +13314,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 return;
             }
             if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
-                let fty = go_type(t, ctx);
+                let fty = go_type_in_package(t, ctx);
                 if let Some(fid) = std::num::NonZeroU16::new(ctx.ids.f_name) {
                     let mut cursor = node.walk();
                     for ch in node.children_by_field_id(fid, &mut cursor) {
@@ -13288,7 +13325,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         }
         // Go `var srv *Server` or `var srv = NewServer()`
         (Language::Go, "var_spec") => {
-            let declared = node.child_by_field_id(ctx.ids.f_type).map(|ty| go_type(ty, ctx)).filter(|ty| !ty.is_empty());
+            let declared = node.child_by_field_id(ctx.ids.f_type).map(|ty| go_type_in_package(ty, ctx)).filter(|ty| !ty.is_empty());
             let mut cursor = node.walk();
             let names: Vec<Node> = node.children_by_field_name("name", &mut cursor).filter(|name| ctx.kind_of(*name) == "identifier").collect();
             for (at, name) in names.into_iter().enumerate() {
@@ -13317,7 +13354,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             let mut cursor = node.walk();
             let types = std::num::NonZeroU16::new(ctx.ids.f_type).filter(|_| kind == "type_case");
             let types: Vec<Node> = types.map_or(Vec::new(), |field| node.children_by_field_id(field, &mut cursor).collect());
-            let ty = if let [ty] = types.as_slice() { go_type(*ty, ctx) } else { String::new() };
+            let ty = if let [ty] = types.as_slice() { go_type_in_package(*ty, ctx) } else { String::new() };
             ctx.bind_local(ctx.text(name).trim(), ty);
         }
         // Go short var declaration: `srv := NewServer()`, `cfg := &Config{}`, `db, err := Open()`
@@ -15921,7 +15958,8 @@ fn receiver_path(on: Node, ctx: &ExtractCtx) -> Option<String> {
             "call" | "call_expression" => {
                 let function = at.child_by_field_id(ctx.ids.f_function)?;
                 if ctx.language == Language::Go {
-                    return go_value(at, ctx).filter(|path| path.starts_with(GO_VALUE));
+                    // `web.Open().Show()` too: another package may have an `Open`.
+                    return go_value(at, ctx).filter(|path| path.starts_with(GO_VALUE) || path.contains('/'));
                 }
                 match (called_on(function, ctx), ctx.kind_of(function)) {
                     // `x.unwrap().run()` is a call on `x`.
@@ -16553,19 +16591,25 @@ fn is_ignored_rust_type_ref(name: &str) -> bool {
 }
 
 fn emit_rust_type_ref(name: &str, line: usize, ctx: &mut ExtractCtx) {
+    emit_type_ref(name, None, line, ctx);
+}
+
+/// `package`: that of a Go type (`caddyhttp.Handler`), as the labels of the call.
+fn emit_type_ref(name: &str, package: Option<&str>, line: usize, ctx: &mut ExtractCtx) {
     let clean = name.split('<').next().unwrap_or(name).trim();
     if !is_ident(clean) || is_ignored_rust_type_ref(clean) {
         return;
     }
     let caller = ctx.current_caller();
-    if ctx.seen_type_refs.insert((caller.clone(), clean.to_string(), line)) {
+    let full = package.map_or_else(|| clean.to_string(), |package| format!("{package}/{clean}"));
+    if ctx.seen_type_refs.insert((caller.clone(), full, line)) {
         ctx.calls.push(ParsedCall {
             caller_qualified_name: caller,
             receiver: Some("@type".to_string()),
             callee_name: clean.to_string(),
             line,
             arg_count: None,
-            labels: None,
+            labels: package.map(Into::into),
         });
     }
 }
@@ -17713,13 +17757,15 @@ fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
                     return;
                 }
             }
-            emit_rust_type_ref(ctx.text(node).trim(), line, ctx);
+            let of = ctx.parent_of(node).filter(|of| ctx.kind_of(*of) == "qualified_type");
+            let package = of.and_then(|of| of.child_by_field_name("package")).map(|package| ctx.text(package));
+            emit_type_ref(ctx.text(node).trim(), package, line, ctx);
         }
         "composite_literal" => {
             if let Some(ty) = node.child_by_field_id(ctx.ids.f_type) {
                 let raw = ctx.text(ty).trim();
-                let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
-                emit_rust_type_ref(leaf, line, ctx);
+                let (package, leaf) = raw.rsplit_once('.').map_or((None, raw), |(package, leaf)| (Some(package), leaf));
+                emit_type_ref(leaf.trim(), package.filter(|package| is_ident(package)), line, ctx);
             }
         }
         // `type RouteList []Route` / `[N]Route` / `map[K]Route`: the element type, as the

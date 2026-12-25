@@ -22,6 +22,17 @@ pub(super) fn link_type_ref(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &
         )
     };
     let mut type_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
+    // Go: `caddyhttp.Handler` is the one of that package, whatever the own one has.
+    if let Some(package) = cx.call_labels.filter(|_| src_file.language == Language::Go) {
+        if repo.go_external_pkg_bindings.get(file_id).is_some_and(|names| names.contains(package)) {
+            results.set(CallResult::Reference);
+            return;
+        }
+        for file in repo.go_pkg_import_bindings.get(file_id).and_then(|m| m.get(package)).into_iter().flatten() {
+            let types = syms_by_file_name.get(&(*file, callee_name.as_str())).into_iter().flatten();
+            type_hits.extend(types.filter(|s| is_type_sym(s)).map(|s| (*s, 0.88, "imported_file_type_ref")));
+        }
+    }
     let locals = repo.py_locals.seen_from(&cx.caller_qname, *file_id, callee_name).into_iter();
     type_hits.extend(locals.filter(|s| is_type_sym(s) && Some(s.id) != src_sym_id).map(|s| (s, 0.92, "same_file_type_ref")));
     // 1. Explicit imported symbol binding
@@ -409,6 +420,7 @@ fn property_owner(cx: &Call, name: &str, owner: Option<&str>) -> Option<(String,
             found.map(|(ty, src)| (ty, src != TySource::Hierarchy))
         }
         Some(bound) if bound == "@local" || bound.starts_with("@fn:") || bound.starts_with(crate::parser::GO_VALUE) => None,
+        Some(bound) if cx.file.src_file.language == Language::Go => Some((crate::parser::go_type_leaf(bound).to_string(), false)),
         other => other.map(|ty| (ty.to_string(), false)),
     };
     bound.or_else(|| named(types.field(owner, name))).or_else(|| named(types.ret(owner, name)))
@@ -672,6 +684,7 @@ pub(super) fn link_value(
             }
         } else if let Some(ty) = cx.lookup_recv_bind(val_tail)
             .filter(|t| !t.starts_with('@'))
+            .map(|ty| if src_file.language == Language::Go { crate::parser::go_type_leaf(ty) } else { ty })
             .or_else(|| {
                 caller_owner
                     .as_ref()

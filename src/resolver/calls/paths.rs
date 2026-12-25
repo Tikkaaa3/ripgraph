@@ -237,7 +237,7 @@ pub(super) fn on_go_package<'a>(
         let shadowed_local = local_type.is_some();
         // `labels := labels.New()`: the package before that line.
         let is_method_of_local = local_type.is_some_and(|ty| {
-            let class = ty.trim_start_matches('*').rsplit('.').next().unwrap_or("");
+            let class = crate::parser::go_type_leaf(ty);
             repo.syms_by_type_method.contains_key(&(class, callee_name.as_str()))
         });
         if !shadowed_local

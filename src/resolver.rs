@@ -2897,6 +2897,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 methods_by_class_id.add(cls.id, s);
             } else if s.kind == SymbolKind::Method && includes.contains_key(&s.file_id) {
                 outside.push((s, owner_qname));
+            } else if s.kind == SymbolKind::Method {
+                // Go: the struct is in another file of the package.
+                let folder = |s: &ResolverSymbol| file_by_id.get(&s.file_id).filter(|f| f.language == Language::Go).map(|f| parent_dir(&f.path));
+                let Some(here) = folder(s) else { continue };
+                let mut classes = syms_by_name.get(owner_qname).into_iter().flatten().filter(|c| is_class_like(c) && folder(c) == Some(here));
+                if let (Some(class), None) = (classes.next(), classes.next()) {
+                    methods_by_class_id.add(class.id, s);
+                }
             }
         }
     }

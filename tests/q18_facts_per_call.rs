@@ -2566,3 +2566,76 @@ fn a_cpp_pure_virtual_method_is_a_method() {
     // The type of `make()` is not known, and one method and what overrides it have the name.
     assert_eq!(to("measure_all"), ["shape.h:Circle::measure_all,shape.h:Shape::measure_all"]);
 }
+
+/// Go: a type with its package is the one of that package, though the own package or another one has the name too.
+#[test]
+fn a_go_type_is_that_of_its_package() {
+    let files = [
+        ("go.mod", "module example.com/app\n"),
+        ("web/web.go", "package web\n\ntype Handler interface { ServeHTTP(n int) error }\n\ntype Table struct{}\n\nfunc (t *Table) Show() {}\n\nfunc Open() *Table { return nil }\n"),
+        ("agent/table.go", "package agent\n\ntype Table struct{}\n\nfunc (t *Table) Show() {}\n"),
+        ("store/store.go", "package store\n\nimport \"example.com/app/web\"\n\ntype Store struct {\n\t*web.Table\n}\n\nfunc New() *Store { return nil }\n"),
+        ("push/push.go", concat!(
+            "package push\n\nimport (\n\t\"net/http\"\n\t\"example.com/app/agent\"\n\t\"example.com/app/store\"\n\t\"example.com/app/web\"\n)\n\n",
+            "type Handler struct{}\ntype Table struct{}\n\nfunc (t *Table) Show() {}\n\n",
+            "func (h Handler) ServeHTTP(n int, next web.Handler) error { return next.ServeHTTP(n) }\n",
+            "func (h Handler) Flush(next http.Handler) { next.Flush() }\n",
+            "func run(a *web.Table, b []*agent.Table, c Table) {\n\ta.Show()\n\tb[0].Show()\n\tc.Show()\n\tweb.Open().Show()\n\td := web.Open()\n\td.Show()\n\te := &agent.Table{}\n\te.Show()\n\tstore.New().Show()\n}\n",
+        )),
+    ];
+    let none: Vec<String> = Vec::new();
+    let to = |callee: &str| links(&files, "push/push.go", callee).into_iter().map(|(to, _)| to).collect::<Vec<_>>();
+    let (web, agent, own) = ("web/web.go:Table::Show", "agent/table.go:Table::Show", "push/push.go:Table::Show");
+    assert_eq!(to("Show"), [web, agent, own, web, web, agent, web].map(|to| vec![to.to_string()]));
+    assert_eq!(to("ServeHTTP"), [none.clone()]);
+    assert_eq!(to("Flush"), [none]);
+}
+
+/// Go: `type Kind uint8` has methods, and is not the struct of that name elsewhere.
+#[test]
+fn a_go_type_of_a_number_has_its_methods() {
+    let files = [
+        ("go.mod", "module example.com/app\n"),
+        ("rec/rec.go", "package rec\n\ntype Kind uint8\n\nfunc (k Kind) String() string { return \"\" }\n\ntype Decoder struct{}\n\nfunc (d *Decoder) Kind() Kind { return 1 }\n"),
+        ("other/other_test.go", "package other\n\ntype Kind struct{}\n\ntype Show struct{}\n\nfunc (s Show) String() string { return \"\" }\n"),
+        ("cmd/cmd.go", "package cmd\n\nimport \"example.com/app/rec\"\n\nfunc run(dec rec.Decoder, kind rec.Kind) {\n\tdec.Kind().String()\n\tkind.String()\n}\n"),
+    ];
+    let to = |callee: &str| links(&files, "cmd/cmd.go", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("String"), ["rec/rec.go:Kind::String", "rec/rec.go:Kind::String"]);
+}
+
+/// Go: the only method of a name is a guess for a call on an interface of the repo, but not with two of them.
+#[test]
+fn a_go_interface_leads_to_the_only_method_of_that_name() {
+    let files = [
+        ("go.mod", "module example.com/app\n"),
+        ("conf/conf.go", "package conf\n\ntype Adapter interface {\n\tAdapt(n int)\n\tLoad(n int)\n}\n\nfunc Get() Adapter { return nil }\n"),
+        ("file/file.go", "package file\n\ntype Adapter struct{}\n\nfunc (a Adapter) Adapt(n int) {}\nfunc (a Adapter) Load(n int) {}\n"),
+        ("json/json.go", "package json\n\ntype Reader struct{}\n\nfunc (r Reader) Load(n int) {}\n"),
+        ("cmd/cmd.go", "package cmd\n\nimport \"example.com/app/conf\"\n\nfunc run(some conf.Adapter) {\n\tsome.Adapt(1)\n\tsome.Load(1)\n\tother := conf.Get()\n\tother.Adapt(1)\n}\n"),
+    ];
+    let to = |callee: &str| links(&files, "cmd/cmd.go", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("Adapt"), ["file/file.go:Adapter::Adapt", "file/file.go:Adapter::Adapt"]);
+    assert_eq!(to("Load"), [""]);
+}
+
+/// Go: a type in a signature or a literal is the one of its package too.
+#[test]
+fn a_go_type_reference_is_that_of_its_package() {
+    let files = [
+        ("go.mod", "module example.com/app\n"),
+        ("web/web.go", "package web\n\ntype Handler interface { ServeHTTP(n int) error }\n\ntype Table struct{}\n"),
+        ("push/push.go", concat!(
+            "package push\n\nimport (\n\t\"net/http\"\n\t\"example.com/app/web\"\n)\n\n",
+            "type Handler struct{}\ntype Table struct{}\n\n",
+            "func one(next web.Handler) {}\n",
+            "func two(next http.Handler) {}\n",
+            "func three(next Handler) {}\n",
+            "func four() any { return web.Table{} }\n",
+            "func five() any { return Table{} }\n",
+        )),
+    ];
+    let to = |callee: &str| links(&files, "push/push.go", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("Handler"), ["web/web.go:Handler", "", "push/push.go:Handler"]);
+    assert_eq!(to("Table"), ["web/web.go:Table", "push/push.go:Table"]);
+}

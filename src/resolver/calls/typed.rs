@@ -31,6 +31,24 @@ pub(super) fn on_type<'a>(
             chain_cls = Some(class);
         }
     }
+    let mut go_class = None;
+    if src_file.language == Language::Go {
+        let Ok(class) = cx.go_class(&type_name) else {
+            // `next http.Handler`: a library's, though the repo has a type of that name.
+            found.has_known_external_type = true;
+            return;
+        };
+        type_name = crate::parser::go_type_leaf(&type_name).to_string();
+        // Which types have the methods of an interface is not known, and one that happens to have its
+        // name is none of them.
+        let is_interface = class.is_some_and(|class| class.kind == SymbolKind::Interface && class.file_id != *file_id);
+        if is_interface {
+            found.dispatch_type = Some(type_name);
+            found.on_go_interface = true;
+            return;
+        }
+        go_class = class;
+    }
     if src_file.language == Language::Cpp {
         // Two files use the name for different types.
         if file.cpp_name(&type_name) == Some(None) {
@@ -90,7 +108,7 @@ pub(super) fn on_type<'a>(
         }
     }
     found.dispatch_type = Some(clean_type.clone());
-    let mut lex_cls = class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache);
+    let mut lex_cls = go_class.or_else(|| class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache));
     if src_file.language == Language::CSharp && found.type_from_receiver.get() {
         // `User.GetUserId()`: a property named like a class that has no such member.
         let named = cx.csharp_class_named(&clean_type, cx.type_args.1);
@@ -706,8 +724,7 @@ fn receiver_type<'a>(
         inferred_type.and_then(|found| cx.element_type(found))
     } else if go_elem_recv {
         inferred_type.map(|(ty, src)| {
-            let short = ty.trim_start_matches('*');
-            let short = short.rsplit('.').next().unwrap_or(short);
+            let short = crate::parser::go_type_leaf(&ty);
             let element = cx.go_element(short, callee_name.as_str());
             (if element == short { ty } else { element.to_string() }, src)
         })

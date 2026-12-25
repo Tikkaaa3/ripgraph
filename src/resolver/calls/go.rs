@@ -1,7 +1,7 @@
 //! Go: the type of a value, field by field and call by call.
 
 use super::*;
-use crate::parser::GO_VALUE;
+use crate::parser::{go_type_leaf, GO_VALUE};
 
 impl<'c, 'a> Call<'c, 'a> {
     /// The type of `tt.policy` or `routes[].handler` where the call is: from the variable, or from
@@ -24,10 +24,32 @@ impl<'c, 'a> Call<'c, 'a> {
                 let files = repo.go_pkg_import_bindings.get(file_id)?.get(first)?;
                 let var = steps.next()?;
                 let ty = files.iter().find_map(|file| repo.module_bindings.get(file)?.get(var)).filter(|ty| !ty.starts_with('@'))?;
-                (ty.to_string(), TySource::Hierarchy)
+                (go_type_leaf(ty).to_string(), TySource::Hierarchy)
             }
         };
         self.go_walk(ty, steps, self.callee_name.as_str())
+    }
+
+    /// The type `caddyhttp/Handler` where the call is: its class, or `Err` when it is one of a library.
+    /// Without a package, the one class of that name.
+    pub(super) fn go_class(&self, ty: &str) -> Result<Option<&'a ResolverSymbol>, ()> {
+        let &File { repo, file_id, .. } = self.file;
+        let name = go_type_leaf(ty);
+        let is_type = |s: &ResolverSymbol| repo.is_class_like(s) || s.kind == SymbolKind::TypeAlias;
+        let is_go = |s: &&ResolverSymbol| is_type(s) && repo.file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Go);
+        let mut classes: Vec<&ResolverSymbol> = repo.syms_by_name.get(name).into_iter().flatten().copied().filter(is_go).collect();
+        if let Some((package, _)) = ty.split_once('/') {
+            match repo.go_pkg_import_bindings.get(file_id).and_then(|m| m.get(package)) {
+                Some(files) => classes.retain(|class| files.contains(&class.file_id)),
+                None if !classes.is_empty() && repo.go_external_pkg_bindings.get(file_id).is_some_and(|m| m.contains(package)) => return Err(()),
+                None => {}
+            }
+        }
+        // One of another package's tests is not to be seen here.
+        let folder = parent_dir(&self.file.src_file.path);
+        classes.retain(|class| repo.file_by_id.get(&class.file_id).is_none_or(|f| !f.is_test || parent_dir(&f.path) == folder));
+        // `type Kind uint8` has methods too, but no class symbol: the rules by name find them.
+        Ok(if let [class] = classes.as_slice() { Some(*class).filter(|class| repo.is_class_like(class)) } else { None })
     }
 
     /// The type that the parser found for a variable, or the steps to it (`go_value`). `next` is the member
@@ -66,6 +88,11 @@ impl<'c, 'a> Call<'c, 'a> {
     fn go_result(&self, name: &str, owner: Option<&str>) -> Option<(String, TySource)> {
         let (package, name) = name.split_once('/').map_or((None, name), |(package, name)| (Some(package), name));
         let of_package = self.go_result_of(self.file.repo.free_fn_return_types_by_name, package, name);
+        // `*DB` of `tsdb.Open()` is `tsdb/DB`.
+        let of_package = of_package.map(|ty| match package.map(|package| format!("{package}/{ty}")) {
+            Some(full) if matches!(self.go_class(&full), Ok(Some(_))) => full,
+            _ => ty,
+        });
         of_package.map(|ty| (ty, TySource::Hierarchy))
             .or_else(|| self.file.recv_types.ret(owner, name).map(|(ty, src)| (ty.to_string(), src)))
     }
@@ -93,7 +120,7 @@ impl<'c, 'a> Call<'c, 'a> {
         let (mut ty, src) = start;
         let mut steps = steps.peekable();
         while let Some(step) = steps.next() {
-            let class = ty.trim_start_matches('*').rsplit('.').next().unwrap_or("");
+            let class = go_type_leaf(&ty);
             ty = match step.strip_suffix("()") {
                 _ if step == "[]" => self.go_element(class, steps.peek().copied().unwrap_or(next)).to_string(),
                 Some(name) => {

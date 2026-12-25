@@ -31,7 +31,7 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let is_rust_module = src_file.language == Language::Rust
         && receiver.is_some_and(|on| crate::parser::is_rust_module_path(on.0));
     let dot_name_is_distinctive =
-        (callee_name.contains('_') && callee_name.len() >= 7) || callee_name.len() >= 10;
+        (callee_name.contains('_') && callee_name.len() >= 7) || callee_name.len() >= 10 || found.on_go_interface;
     if found.resolved.is_empty()
         && !kt_infix
         && !found.is_self_recv_call
