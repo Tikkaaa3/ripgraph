@@ -1157,9 +1157,9 @@ pub(super) fn kotlin_extensions<'a>(
     cx: &Call<'_, 'a>,
     kt_last_resolved: &HashMap<&str, Vec<i64>>,
     found: &mut Found<'a>,
-) {
+) -> Option<CallResult> {
     let &Call {
-        file, ref callee_name, receiver, arg_count, src_sym_id, src_is_test, owner_caller,
+        file, ref callee_name, receiver, src_sym_id, src_is_test, owner_caller,
         kt_infix, kt_lambdas,
         ..
     } = cx;
@@ -1170,7 +1170,7 @@ pub(super) fn kotlin_extensions<'a>(
         ..
     } = repo;
     if src_file.language != Language::Kotlin || found.resolved.is_empty() && syms_by_name.get(callee_name.as_str()).is_none() {
-        return;
+        return None;
     }
     // Kotlin: receivers of the enclosing DSL lambdas (`param("x") { get { } }`: `Route`)
     // and their supertypes.
@@ -1301,7 +1301,7 @@ pub(super) fn kotlin_extensions<'a>(
                     }
                     if !s.is_kt_ext()
                         && Some(s.id) != src_sym_id
-                        && arg_count.is_none_or(|k| s.matches_arity(k))
+                        && cx.fits_args(s)
                         && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
                         && !members.iter().any(|m| m.id == s.id)
                     {
@@ -1312,12 +1312,16 @@ pub(super) fn kotlin_extensions<'a>(
                     break;
                 }
             }
+            cx.kotlin_closest(&mut members, |s| s);
             if members.len() == 1 {
                 found.resolved.push((members[0], 0.8, "kotlin_lambda_member"));
             } else if few(&members) {
                 for dst in members {
                     found.resolved.push((dst, 0.7, "kotlin_lambda_member"));
                 }
+            } else {
+                // No extension of another type is meant.
+                return Some(CallResult::Capped);
             }
         }
         let all = syms_by_name.get(callee_name.as_str());
@@ -1329,7 +1333,7 @@ pub(super) fn kotlin_extensions<'a>(
                     && !s.is_kt_ext()
                     && Some(s.id) != src_sym_id
                     && !cx.closed_here(s)
-                    && arg_count.is_none_or(|k| s.matches_arity(k))
+                    && cx.fits_args(s)
                     && cx.file.kotlin_fn_visible(s.file_id, callee_name.as_str())
                     && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
             });
@@ -1356,7 +1360,7 @@ pub(super) fn kotlin_extensions<'a>(
                 .filter(|s| {
                     s.is_kt_ext()
                         && Some(s.id) != src_sym_id
-                        && arg_count.is_none_or(|k| s.matches_arity(k))
+                        && cx.fits_args(s)
                         && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
                         && match (hint, ext_ty(s)) {
                             (None, _) => true,
@@ -1368,8 +1372,10 @@ pub(super) fn kotlin_extensions<'a>(
                 })
                 .collect()
         };
-        if hits.iter().any(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e))) {
-            hits.retain(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e)));
+        // Those of the innermost lambda come first.
+        let around = [&inner_types, &lam_types].into_iter().find(|types| hits.iter().any(|s| ext_ty(s).is_some_and(|e| types.contains(&e))));
+        if let Some(types) = around {
+            hits.retain(|s| ext_ty(s).is_some_and(|e| types.contains(&e)));
         } else if plain_fn {
             // An extension of an implicit lambda receiver wins over a top-level function;
             // any other extension does not.
@@ -1397,8 +1403,9 @@ pub(super) fn kotlin_extensions<'a>(
             hits.retain(|d| !d.is_test && !file_by_id.get(&d.file_id).is_some_and(|f| f.is_test));
         }
         // Extensions of different types while the receiver's type is unknown
-        // (`x.buffer()` on `Source` or `Sink`): any pick is a guess, so none is linked.
-        if hint.is_none() && hits.len() > 1 && !hits.iter().any(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e))) {
+        // (`x.buffer()` on `Source` or `Sink`): any pick is a guess, so none is linked. Nor when the arguments fit those
+        // of one type: `x.get("a")` can be the member of a library.
+        if hint.is_none() && !hits.is_empty() && !hits.iter().any(|s| ext_ty(s).is_some_and(|e| lam_types.contains(&e))) {
             // A builtin-type extension (`fun Int.f()`) is a `Function` without its type.
             let first = owner(hits[0]);
             if hits.iter().any(|s| owner(s) != first || s.kind == SymbolKind::Function) {
@@ -1430,14 +1437,29 @@ pub(super) fn kotlin_extensions<'a>(
         let is_open = |t: &str| !matches!(t, "ByteArray" | "CharArray" | "IntArray" | "LongArray" | "Array" | "Regex" | "StringBuilder");
         if hits.is_empty() && found.resolved.is_empty() && library.is_some_and(is_open) {
             // The type may be below that of an extension: no proof that the call leaves the repo.
-            let mut others = all.into_iter().flatten().filter(|s| s.is_kt_ext() && arg_count.is_none_or(|k| s.matches_arity(k)));
+            let mut others = all.into_iter().flatten().filter(|s| s.is_kt_ext() && cx.fits_args(s));
             found.external_type_unproven |= others.any(|s| ext_ty(s).is_some_and(|e| !known_class_names.contains(e)) && cx.file.extension_visible(s));
         }
+        cx.kotlin_closest(&mut hits, |s| s);
         if hits.len() == 1 {
             found.resolved.push((hits[0], 0.7, "kotlin_ext"));
         } else if few(&hits) {
-            for dst in hits {
-                found.resolved.push((dst, 0.6, "kotlin_ext"));
+            // What the lambda runs on is not clear when they are of different types.
+            let is_one_type = hits.iter().all(|s| owner(s) == owner(hits[0]));
+            let rule = if is_one_type { "kotlin_ext" } else { "overload_ambiguous" };
+            found.resolved.extend(hits.into_iter().map(|dst| (dst, 0.6, rule)));
+        }
+        // `install(CallId) { generate { .. } }`: the lambda runs on what the plugin says, and only one class that the
+        // file has in reach has the member.
+        if found.resolved.is_empty() && kt_lambdas.is_some() && !plain_fn && !file.ignored_calls.contains(callee_name.as_str()) {
+            let is_open = |s: &&ResolverSymbol| s.kind == SymbolKind::Method && s.exported && !s.is_kt_ext() && Some(s.id) != src_sym_id;
+            let is_kotlin = |s: &&ResolverSymbol| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin && (src_is_test || !f.is_test));
+            let mut members: Vec<&ResolverSymbol> = all.into_iter().flatten().copied().filter(|s| is_open(s) && cx.fits_args(s)).collect();
+            members.retain(|s| is_kotlin(s) && cx.file.extension_visible(s));
+            cx.kotlin_closest(&mut members, |s| s);
+            let has_extension = || all.into_iter().flatten().any(|s| s.is_kt_ext() && cx.fits_args(s) && cx.file.extension_visible(s));
+            if at_most(1, &members) && !has_extension() {
+                found.resolved.extend(members.into_iter().map(|dst| (dst, 0.6, "kotlin_lambda_guess")));
             }
         }
     }
@@ -1453,6 +1475,7 @@ pub(super) fn kotlin_extensions<'a>(
             found.resolved.retain(|(d, _, _)| owner_of(d));
         }
     }
+    None
 }
 
 impl<'a> Call<'_, 'a> {
@@ -1524,7 +1547,7 @@ impl<'a> Call<'_, 'a> {
     /// member of the caller's type, its own or inherited, then one of the types around it, then a
     /// function of the file. An overload that the arguments do not fit is none of these.
     fn nearest_members(&self) -> Vec<(&'a ResolverSymbol, f64, &'static str)> {
-        let &Call { file, ref callee_name, arg_count, call_labels, src_sym_id, owner_caller, .. } = self;
+        let &Call { file, ref callee_name, call_labels, src_sym_id, owner_caller, .. } = self;
         let &File { repo, src_file, file_id, .. } = file;
         let &Repo { file_by_id, sym_by_file_qname, syms_by_file_name, syms_by_type_method, swift_sigs, .. } = repo;
         let fits = |s: &ResolverSymbol| match (src_file.language, call_labels) {
@@ -1532,7 +1555,7 @@ impl<'a> Call<'_, 'a> {
                 swift_sigs.get(&s.id).is_none_or(|sig| crate::swift_args::fit_cost(sig, call).is_some())
             }
             (Language::Swift, None) => true,
-            _ => arg_count.is_none_or(|k| s.matches_arity(k)),
+            _ => self.fits_args(s),
         };
         // `println()`: nothing in the repo has the name.
         if repo.syms_by_name.get(callee_name.as_str()).is_none() {
@@ -1541,13 +1564,14 @@ impl<'a> Call<'_, 'a> {
         let in_file = syms_by_file_name.get(&(*file_id, callee_name.as_str()));
         let mut scope = owner_caller;
         loop {
-            let own: Vec<_> = in_file
+            let mut own: Vec<_> = in_file
                 .into_iter()
                 .flatten()
                 .copied()
                 .filter(|s| s.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner) == scope && fits(s))
                 .map(|s| (s, 0.95, if Some(s.id) == src_sym_id { "recursive" } else { "same_file" }))
                 .collect();
+            self.kotlin_closest(&mut own, |(s, ..)| s);
             if !own.is_empty() || scope.is_empty() {
                 return own;
             }
@@ -1560,7 +1584,7 @@ impl<'a> Call<'_, 'a> {
                 return inherited;
             }
             // An extension of the type, or the type itself, in another file.
-            let elsewhere: Vec<&ResolverSymbol> = syms_by_type_method
+            let mut elsewhere: Vec<&ResolverSymbol> = syms_by_type_method
                 .get(&(short, callee_name.as_str()))
                 .into_iter()
                 .flatten()
@@ -1570,6 +1594,7 @@ impl<'a> Call<'_, 'a> {
                 .filter(|s| file.extension_visible(s))
                 .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| languages_compatible(src_file.language, f.language)))
                 .collect();
+            self.kotlin_closest(&mut elsewhere, |s| s);
             if !elsewhere.is_empty() && few(&elsewhere) {
                 return elsewhere.into_iter().map(|s| (s, 0.94, "split_impl_self_method")).collect();
             }

@@ -287,6 +287,7 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         }
         found.resolved.extend(extra);
     }
+    cx.kotlin_closest(&mut found.resolved, |(dst, ..)| dst);
     // The overrides and `actual` declarations added above can be private too.
     found.resolved.retain(|(dst, _, _)| !cx.closed_here(dst));
 

@@ -80,6 +80,7 @@ pub(super) struct Repo<'a> {
     /// What the overloads of a Kotlin method give, where that differs.
     pub(super) kotlin_overloads: &'a HashMap<(&'a str, &'a str), Vec<&'a str>>,
     /// Of the functions that share a name.
+    pub(super) kotlin_params: &'a HashMap<i64, crate::kotlin_overload::KotlinParams>,
     pub(super) fn_return_owner_conflicts: &'a HashSet<(&'a str, &'a str)>,
     pub(super) fn_return_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) kotlin_properties: &'a HashSet<&'a str>,
@@ -1085,7 +1086,12 @@ impl<'c, 'a> Call<'c, 'a> {
     /// functions by them.
     pub(super) fn takes(&self, dst: &ResolverSymbol) -> bool {
         !picks_by_arg_count(self.file.src_file.language)
-            || self.arg_count.is_none_or(|k| dst.matches_arity(k)) && self.takes_types(dst)
+            || self.fits_args(dst) && self.takes_types(dst)
+    }
+
+    /// Whether the number of the arguments and, in Kotlin, what they show of their types fit the parameters.
+    pub(super) fn fits_args(&self, dst: &ResolverSymbol) -> bool {
+        self.arg_count.is_none_or(|k| dst.matches_arity(k)) && self.kotlin_fit(dst).is_none_or(|fit| fit.is_some())
     }
 
     /// The same for a C# extension method, whose first parameter is the receiver.

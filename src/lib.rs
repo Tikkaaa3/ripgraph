@@ -17,6 +17,7 @@ pub mod packer;
 #[cfg(windows)]
 mod loopback;
 mod java_overload;
+mod kotlin_overload;
 pub mod parser;
 pub(crate) mod parser_tables;
 pub mod reranker;

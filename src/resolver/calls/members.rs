@@ -76,7 +76,10 @@ pub(super) fn link_call<'c>(
     }
     ruby_class_body_self(cx, &mut found);
     python_callable_instance(cx, &mut found, barrel_cache);
-    kotlin_extensions(cx, kt_last_resolved, &mut found);
+    if let Some(result) = kotlin_extensions(cx, kt_last_resolved, &mut found) {
+        results.set(result);
+        return;
+    }
     if language == Language::Kotlin && found.resolved.is_empty() && cx.receiver.is_none() && !cx.kt_infix {
         if let Some(result) = cx.kotlin_scope_links(&mut found) {
             results.set(result);

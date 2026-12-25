@@ -2665,6 +2665,24 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .collect()
         }
     };
+    // Kotlin: the parameters of the functions that share a name.
+    let mut kotlin_params: HashMap<i64, crate::kotlin_overload::KotlinParams> = HashMap::default();
+    if !kotlin_package.is_empty() {
+        let is_kotlin = |s: &ResolverSymbol| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin);
+        let takes_any = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && s.arity_max > 0;
+        let mut named: Vec<(&str, i64)> = symbols.iter().filter(takes_any).filter(|s| is_kotlin(s)).map(|s| (s.name(), s.id)).collect();
+        named.sort_unstable();
+        let mut aliases = crate::kotlin_overload::KotlinAliases::default();
+        let named_types: Vec<i64> = symbols.iter().filter(|s| s.kind == SymbolKind::TypeAlias && is_kotlin(s)).map(|s| s.id).collect();
+        for (_, signature) in reader.signatures_for_ids(&named_types)? {
+            aliases.add(&signature);
+        }
+        let ids: Vec<i64> = named.chunk_by(|a, b| a.0 == b.0).filter(|same| same.len() > 1).flatten().map(|(_, id)| *id).collect();
+        for some in ids.chunks(4000) {
+            let signatures = reader.signatures_for_ids(some)?.into_iter();
+            kotlin_params.extend(signatures.filter_map(|(id, sig)| Some((id, crate::kotlin_overload::KotlinParams::of(&sig, &aliases)?))));
+        }
+    }
     let cpp_operator_params: HashMap<i64, Vec<String>> = {
         let free = symbols.iter().filter(|s| s.name().starts_with("operator") && s.kind == SymbolKind::Function);
         let ids: Vec<i64> = free.filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Cpp)).map(|s| s.id).collect();
@@ -3825,6 +3843,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         fn_return_paths: &fn_return_paths,
         kotlin_values: &kotlin_values,
         kotlin_overloads: &kotlin_overloads,
+        kotlin_params: &kotlin_params,
         fn_return_owner_conflicts: &fn_return_owner_conflicts,
         fn_return_types_by_name: &fn_return_types_by_name,
         kotlin_properties: &kotlin_properties,

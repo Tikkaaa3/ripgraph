@@ -6514,7 +6514,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
                     callee_name: callee.to_string(),
                     line: call_line,
                     arg_count,
-                    labels: None,
+                    labels: kotlin_args(node, ctx),
                 });
             }
         }
@@ -6533,9 +6533,76 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
             callee_name: callee.to_string(),
             line: first.start_position().row + 1,
             arg_count,
-            labels: None,
+            labels: kotlin_args(node, ctx),
         });
     }
+}
+
+/// The arguments of a Kotlin call that show their type or have a name, for `kotlin_overload`.
+fn kotlin_args<'t>(call: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Box<str>> {
+    let mut args = String::from(crate::kotlin_overload::KOTLIN_ARGS);
+    let mut shows = false;
+    let mut add = |name: Option<&str>, value: Option<Node<'t>>| {
+        let shown = value.and_then(|value| match ctx.kind_of(value) {
+            "call_expression" => made_kotlin_class(value, ctx),
+            "lambda_literal" => Some(crate::kotlin_overload::lambda_shape(false, named_parameters(value, ctx))),
+            "annotated_lambda" => {
+                let lambda = value.named_child(value.named_child_count().saturating_sub(1) as u32)?;
+                Some(crate::kotlin_overload::lambda_shape(true, named_parameters(lambda, ctx)))
+            }
+            _ => None,
+        });
+        let shape = shown.as_deref().unwrap_or_else(|| value.map_or("?", |value| crate::kotlin_overload::shape(ctx.kind_of(value), ctx.text(value))));
+        shows |= name.is_some() || shape != "?";
+        if !args.ends_with(':') {
+            args.push(',');
+        }
+        if let Some(name) = name {
+            args.push_str(name);
+            args.push('=');
+        }
+        args.push_str(shape);
+    };
+    // `get("/a") { }` is a call around `get("/a")`.
+    let outer = ctx.parent_of(call).filter(|outer| ctx.kind_of(*outer) == "call_expression" && outer.named_child(0) == Some(call));
+    for part in [Some(call), outer].into_iter().flatten() {
+        let mut cur = part.walk();
+        for given in part.named_children(&mut cur) {
+            match ctx.kind_of(given) {
+                "annotated_lambda" => add(None, Some(given)),
+                "value_arguments" => {
+                    let mut cur = given.walk();
+                    for arg in given.named_children(&mut cur).filter(|arg| ctx.kind_of(*arg) == "value_argument") {
+                        let last = arg.named_child(arg.named_child_count().saturating_sub(1) as u32);
+                        let name = arg.named_child(0).filter(|_| arg.named_child_count() > 1 && ctx.text(arg).contains('='));
+                        add(name.filter(|name| ctx.kind_of(*name) == "identifier").map(|name| ctx.text(name)), last);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    shows.then(|| args.into())
+}
+
+/// How many parameters a Kotlin lambda names: two for `{ (a, b), c -> .. }`.
+fn named_parameters(lambda: Node, ctx: &ExtractCtx) -> usize {
+    let first = lambda.named_child(0).filter(|first| ctx.kind_of(*first) == "lambda_parameters");
+    first.map_or(0, |names| {
+        let mut cursor = names.walk();
+        let found = names.named_children(&mut cursor).filter(|name| ctx.kind_of(*name).ends_with("variable_declaration")).count();
+        found
+    })
+}
+
+/// The class that `Url("..")`, `web.Url("..")` or `Provider(1) { .. }` makes one of.
+fn made_kotlin_class(call: Node, ctx: &ExtractCtx) -> Option<String> {
+    let mut called = call.named_child(0)?;
+    if ctx.kind_of(called) == "call_expression" {
+        called = called.named_child(0)?;
+    }
+    let is_name = matches!(ctx.kind_of(called), "identifier" | "navigation_expression");
+    crate::kotlin_overload::made(ctx.text(called)).filter(|_| is_name)
 }
 
 /// `Pipe()` for `Pipe().apply { .. }`, which gives what it is called on, and for `(Pipe()!!)`.

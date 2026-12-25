@@ -1114,7 +1114,7 @@ fn in_other_files<'a>(
     clean_type: &str,
     found: &mut Found<'a>,
 ) {
-    let &Call { file, ref callee_name, arg_count, .. } = cx;
+    let &Call { file, ref callee_name, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo { file_by_id, syms_by_type_method, rust_ws, .. } = repo;
     // Allow split-file `impl Type` / Go package / C++ header+source / C# partial / Ruby / Kotlin / Swift extension methods
@@ -1136,7 +1136,7 @@ fn in_other_files<'a>(
                         .map(|f| f.path.as_str())
                         .unwrap_or("");
                     cx.file.extension_visible(s)
-                        && arg_count.map_or(true, |k| s.matches_arity(k))
+                        && cx.fits_args(s)
                         && cx.takes_types(s)
                         && (s.file_id == cls.file_id
                             || (src_file.language == Language::Rust
@@ -1170,6 +1170,7 @@ fn in_other_files<'a>(
             if src_file.language == Language::Kotlin && same_scope.iter().any(|s| s.file_private) {
                 same_scope.retain(|s| s.file_private);
             }
+            cx.kotlin_closest(&mut same_scope, |s| s);
             if !same_scope.is_empty() && few(&same_scope) {
                 for dst in same_scope {
                     found.resolved.push((*dst, 0.94, "typed_recv_scoped"));

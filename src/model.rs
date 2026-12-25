@@ -530,7 +530,7 @@ pub struct ParsedCall {
     /// closure) plus an optional `:` and shape code (`t` tuple literal, `c` closure, `a` array
     /// literal, `e` a dictionary literal or an array whose elements are no tuples, `s` string
     /// literal, `l` other literal). A leading `^` marks a call
-    /// written under `await`.
+    /// written under `await`. In Kotlin they start with `@kargs:`, see `kotlin_overload`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Box<str>>,
 }

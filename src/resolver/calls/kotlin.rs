@@ -1,6 +1,7 @@
 //! Kotlin: what a name without a receiver means.
 
 use super::*;
+use crate::kotlin_overload::TypeIs;
 
 impl<'a> Call<'_, 'a> {
     /// The functions and classes that the name of the call means, by the first of: declared in a class
@@ -51,7 +52,7 @@ impl<'a> Call<'_, 'a> {
     }
 
     fn kotlin_fitting(&self, class_fits: impl Fn(&ResolverSymbol) -> bool) -> Vec<&'a ResolverSymbol> {
-        let &Call { file, ref callee_name, arg_count, owner_caller, .. } = self;
+        let &Call { file, ref callee_name, owner_caller, .. } = self;
         let &File { repo, file_id, .. } = file;
         let &Repo { syms_by_file_name, .. } = repo;
         let name = callee_name.as_str();
@@ -59,7 +60,7 @@ impl<'a> Call<'_, 'a> {
             // `Listener { .. }` makes one of a `fun interface Listener`.
             SymbolKind::Interface => true,
             SymbolKind::Class | SymbolKind::Struct => class_fits(s),
-            SymbolKind::Function => !s.is_kt_ext() && arg_count.is_none_or(|k| s.matches_arity(k)),
+            SymbolKind::Function => !s.is_kt_ext() && self.fits_args(s),
             _ => false,
         };
         let mut hits: Vec<&ResolverSymbol> = Vec::new();
@@ -77,6 +78,7 @@ impl<'a> Call<'_, 'a> {
             hits.retain(|s| s.kind != SymbolKind::Interface);
         }
         self.kotlin_own_module(&mut hits);
+        self.kotlin_closest(&mut hits, |s| s);
         hits
     }
 
@@ -139,6 +141,7 @@ impl<'a> Call<'_, 'a> {
                 }
             }
         }
+        self.kotlin_closest(&mut hits, |s| s);
         hits
     }
 
@@ -161,6 +164,39 @@ impl<'a> Call<'_, 'a> {
         if few(&extensions) {
             found.resolved.extend(extensions.into_iter().map(|s| (s, 0.4, "overload_ambiguous")));
         }
+    }
+
+    /// How many arguments show the type that the parameter has: `Some(None)` when one cannot be given for it, and
+    /// `None` when nothing is known.
+    pub(super) fn kotlin_fit(&self, dst: &ResolverSymbol) -> Option<Option<usize>> {
+        let args = self.call_labels?.strip_prefix(crate::kotlin_overload::KOTLIN_ARGS)?;
+        let &Repo { kotlin_params, syms_by_name, library_types, .. } = self.file.repo;
+        let what = |ty: &str| {
+            let named = || syms_by_name.get(ty).into_iter().flatten();
+            // `E` of a `class Queue<E>` can be anything.
+            if crate::java_overload::is_type_var(ty) || named().any(|s| s.kind == SymbolKind::TypeAlias) {
+                TypeIs::Unknown
+            } else if named().any(|s| s.kind == SymbolKind::Interface) || library_types.library_names.contains(&(dst.file_id, ty)) {
+                TypeIs::Interface
+            } else if named().any(|s| self.file.repo.is_class_like(s)) {
+                TypeIs::Class
+            } else {
+                TypeIs::Unknown
+            }
+        };
+        Some(kotlin_params.get(&dst.id)?.fitting(args, what))
+    }
+
+    /// Of overloads that all take the arguments, those that have the types which these show: `post(url: String)` and
+    /// not `post(url: T)` for `post("/users")`.
+    pub(super) fn kotlin_closest<S>(&self, hits: &mut Vec<S>, symbol: impl Fn(&S) -> &ResolverSymbol) {
+        if hits.len() < 2 || self.call_labels.is_none() {
+            return;
+        }
+        let fits: Vec<Option<usize>> = hits.iter().map(|hit| self.kotlin_fit(symbol(hit)).flatten()).collect();
+        let Some(best) = fits.iter().flatten().max().copied().filter(|best| *best > 0) else { return };
+        let mut fits = fits.into_iter();
+        hits.retain(|_| fits.next().flatten().is_none_or(|fit| fit == best));
     }
 
     /// The declarations of a name outside of the classes around the call that are nearest to the file.
@@ -526,7 +562,7 @@ pub(super) fn on_kotlin_package<'a>(cx: &Call<'_, 'a>, written: &str, found: &mu
             let is_seen = |s: &ResolverSymbol| !cx.closed_here(s) && Some(s.id) != cx.src_sym_id && repo.kotlin.reaches(*file_id, s);
             let mut hits: Vec<&ResolverSymbol> = repo.syms_by_name.get(callee).into_iter().flatten().copied().filter(|s| is_in(s) && is_seen(s)).collect();
             hits.retain(|s| match s.kind {
-                SymbolKind::Function => !s.is_kt_ext() && cx.arg_count.is_none_or(|k| s.matches_arity(k)),
+                SymbolKind::Function => !s.is_kt_ext() && cx.fits_args(s),
                 _ => repo.is_class_like(s),
             });
             cx.kotlin_own_module(&mut hits);

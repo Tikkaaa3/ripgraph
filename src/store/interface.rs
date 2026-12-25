@@ -54,6 +54,11 @@ fn kotlin_function(sig: &str) -> Option<(Option<&str>, &str)> {
     Some(((name > 0).then(|| &rest[..name - 1]), &rest[name..]))
 }
 
+/// The signature of a Kotlin function from its name on.
+pub(crate) fn kotlin_from_name(sig: &str) -> Option<&str> {
+    Some(kotlin_function(sig)?.1)
+}
+
 /// The type that a Kotlin function declares: `Pipe` of `fun open(at: Int = now()): Pipe? = make(at)`. `None`
 /// when `sig` is no Kotlin function, and an empty type when it declares none.
 pub(crate) fn kotlin_declared_return(sig: &str) -> Option<&str> {

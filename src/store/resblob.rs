@@ -419,10 +419,10 @@ pub(crate) fn encode_with_fingerprints(
         public_h.update(&(val.len() as u64).to_le_bytes());
         public_h.update(val.as_bytes());
     }
-    // Java overloads are told apart by parameter types, read from the stored signatures.
-    if pf.language == Language::Java {
+    // Java and Kotlin overloads are told apart by parameter types, read from the stored signatures.
+    if pf.language.is_jvm() {
         for (s, header) in pf.symbols.iter().zip(&headers) {
-            if s.kind == SymbolKind::Method {
+            if matches!(s.kind, SymbolKind::Method | SymbolKind::Function) {
                 public_h.update(&(header.len() as u64).to_le_bytes());
                 public_h.update(header.as_bytes());
             }

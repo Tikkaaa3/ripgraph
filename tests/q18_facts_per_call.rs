@@ -727,7 +727,7 @@ fn common_kotlin_code_does_not_see_what_only_one_platform_has() {
             "package p\nactual fun make(a: Int): Int = a\nfun Store.start(a: Any): Int = 0\n\
              class JvmStore : Store {\n  override fun put(a: Int) {}\n}\n",
         ),
-        ("m/jvm/src/p/UseJvm.kt", "package p\nfun useJvm(store: Store) {\n  store.start(1)\n}\n"),
+        ("m/jvm/src/p/UseJvm.kt", "package p\nfun useJvm(store: Store, a: Int) {\n  store.start(a)\n}\n"),
     ];
     let (common, jvm) = ("m/common/src/p/Common.kt", "m/jvm/src/p/Jvm.kt");
     assert_eq!(link(&files, files[0].0, "start"), [format!("{common}:Store::start")]);
@@ -921,13 +921,14 @@ fn a_kotlin_extension_next_to_a_member_can_be_the_one_that_is_meant() {
     let files = [
         ("p/Request.kt", "package p\nopen class Request {\n  fun url(block: () -> Unit) {}\n  fun close() {}\n}\nfun Request.close() {}\n"),
         ("p/Text.kt", "package p\nfun Request.url(text: String) {}\nfun Request.stop(why: String) {}\n"),
-        ("p/Use.kt", "package p\nfun use(r: Request) {\n  r.url(\"a\")\n  r.close()\n}\n"),
+        ("p/Use.kt", "package p\nfun use(r: Request, given: String) {\n  r.url(given)\n  r.close()\n}\nfun text(r: Request) {\n  r.url(\"a\")\n  r.url { r.close() }\n}\n"),
         ("p/Post.kt", "package p\nclass Post : Request() {\n  fun send() {\n    stop(\"a\")\n  }\n}\n"),
     ];
     let both = vec!["p/Request.kt:Request::url".to_string(), "p/Text.kt:Request::url".to_string()];
-    assert_eq!(links(&files, "p/Use.kt", "url"), [(both, CallResult::Guessed)]);
+    let one = |file: &str| (vec![format!("p/{file}.kt:Request::url")], CallResult::Linked);
+    assert_eq!(links(&files, "p/Use.kt", "url"), [(both, CallResult::Guessed), one("Text"), one("Request")]);
     // Without parameters both take the same: it is the member.
-    assert_eq!(links(&files, "p/Use.kt", "close"), [(vec!["p/Request.kt:Request::close".to_string()], CallResult::Linked)]);
+    assert_eq!(links(&files, "p/Use.kt", "close")[0], (vec!["p/Request.kt:Request::close".to_string()], CallResult::Linked));
     // A class calls the extensions of its bases by their name alone.
     assert_eq!(links(&files, "p/Post.kt", "stop"), [(vec!["p/Text.kt:Request::stop".to_string()], CallResult::Linked)]);
 }
@@ -2653,6 +2654,28 @@ fn a_kotlin_extension_has_its_name_and_the_bound_of_its_type() {
     assert_eq!(to("drain"), [(vec!["Sink.kt:Sink::drain".to_string()], CallResult::Linked)]);
 }
 
+/// Kotlin: `post("/users")` means the overload that takes a text, and `post { .. }` the one that takes a function.
+#[test]
+fn a_kotlin_overload_is_the_one_that_takes_what_the_arguments_show() {
+    let text = "package web\nclass Client\nclass Url\nclass Builder\ninterface Named\nfun Client.post(url: String, block: Builder.() -> Unit = {}) {}\n";
+    let files = [
+        ("Text.kt", text),
+        ("Address.kt", "package web\nfun Client.post(url: Url, block: Builder.() -> Unit = {}) {}\n"),
+        ("Built.kt", "package web\nfun Client.post(builder: Builder) {}\n"),
+        ("Block.kt", "package web\nfun Client.post(block: Builder.() -> Unit) {}\n"),
+        ("Item.kt", "package web\nfun <T> Client.post(item: T, block: Builder.() -> Unit = {}) {}\n"),
+        ("Queue.kt", "package web\nclass E\ntypealias Name = String\nclass Queue<E> {\n    fun add(item: E) {}\n    fun add(item: E, at: Int) {}\n}\nfun load(name: Name) {}\n"),
+        ("Number.kt", "package web\nfun load(id: Int) {}\n"),
+        ("Use.kt", "package web\nfun run(client: Client, url: Url, queue: Queue<String>, name: Name) {\n    client.post(\"/users\") { url.toString() }\n    client.post(\"/users\")\n    client.post { url.toString() }\n    client.post(builder = made(url))\n    client.post(item = url)\n    client.post(name)\n    client.post(web.Url())\n    client.post(Other(1))\n    queue.add(\"a\")\n    load(\"a\")\n    load(1)\n    load(name)\n}\n"),
+    ];
+    let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    let post = |file: &str| format!("{file}.kt:Client::post");
+    // Nothing is known of a plain name, and too many take one argument. A class can be below another one, but no text.
+    assert_eq!(to("post"), [post("Text"), post("Text"), post("Block"), post("Built"), post("Item"), String::new(), post("Address"), format!("{},{},{}", post("Address"), post("Built"), post("Item"))]);
+    assert_eq!(to("add"), ["Queue.kt:Queue::add"]);
+    assert_eq!(to("load"), ["Queue.kt:load", "Number.kt:load", "Number.kt:load,Queue.kt:load"]);
+}
+
 /// Kotlin: `source.buffer()` calls the function and not the property `source.buffer`. An extension has no overrides.
 /// The syntax tree has no name for this one: the type is `Source.buffer`.
 #[test]
@@ -2664,6 +2687,17 @@ fn a_kotlin_call_means_a_function_before_a_property() {
     assert_eq!(to("buffer"), ["Source.kt:Source::buffer", "Source.kt:Source::buffer", "Source.kt:Real::buffer"]);
     assert_eq!(to("flush"), ["Source.kt:Source::flush"]);
     assert_eq!(to("close"), ["Source.kt:Buffered::close,Source.kt:Real::close"]);
+}
+
+/// Kotlin: a class with many functions of a name that take the arguments: no extension of another class is meant.
+#[test]
+fn a_kotlin_lambda_on_a_class_with_many_overloads_means_none_of_another_class() {
+    let form = "package form\nclass Provider\nclass Form {\n    fun add(key: String, value: String) {}\n    fun add(key: String, value: Int) {}\n    fun add(key: String, value: Long) {}\n    fun add(key: String, value: Provider) {}\n    fun add(key: String, value: List<String>) {}\n}\nfun form(build: Form.() -> Unit) {}\n";
+    let other = "package form\nclass Values\nfun Values.add(key: String, value: Values) {}\n";
+    let used = "package form\nfun run(some: Provider) {\n    form {\n        add(\"a\", some)\n        add(\"a\", Provider())\n        add(\"a\", \"b\")\n    }\n}\n";
+    let found = links(&[("Form.kt", form), ("Values.kt", other), ("Use.kt", used)], "Use.kt", "add");
+    let one = |to: usize| (vec!["Form.kt:Form::add".to_string(); to], CallResult::Linked);
+    assert_eq!(found, [(Vec::new(), CallResult::Capped), one(1), one(1)]);
 }
 
 /// Kotlin: a method of an object sees the locals of the function around it, also in a lambda.
