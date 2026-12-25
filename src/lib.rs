@@ -2960,13 +2960,9 @@ pub fn run_impact_stream<W: std::io::Write>(
 
         let t_pack = Instant::now();
         if format == OutputFormat::Json {
-            let line = serde_json::to_string(&serde_json::json!({
-                "query": q,
-                "classifier": clf_used,
-                "budget_tokens": eff_budget,
-                "report": report,
-            }))?;
-            writeln!(writer, "{}", line)?;
+            let mut answer = packer::impact_json(&report, &clf_used, eff_budget, direction);
+            answer["query"] = serde_json::json!(q);
+            writeln!(writer, "{}", answer)?;
         } else {
             let packed = packer::pack_impact_result(
                 repo_root,

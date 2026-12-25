@@ -683,6 +683,19 @@ fn open_call_sites(report: &ImpactReport, format: OutputFormat, room: usize) -> 
     sec
 }
 
+/// The JSON answer of `impact`, the same for one name and for each name of `--stdin`.
+pub(crate) fn impact_json(report: &ImpactReport, classifier_used: &str, budget: usize, direction: ImpactDirection) -> serde_json::Value {
+    let mut answer = json!({
+        "classifier": classifier_used,
+        "budget_tokens": budget,
+        "report": report,
+    });
+    if direction != ImpactDirection::Callees && report.callers_unknown() {
+        answer["callers"] = json!("unknown");
+    }
+    answer
+}
+
 pub fn pack_impact_result(
     repo_root: &Path,
     report: &ImpactReport,
@@ -694,15 +707,7 @@ pub fn pack_impact_result(
 ) -> String {
     let budget = budget_tokens.max(400);
     if format == OutputFormat::Json {
-        let mut answer = json!({
-            "classifier": classifier_used,
-            "budget_tokens": budget,
-            "report": report,
-        });
-        if direction != ImpactDirection::Callees && report.callers_unknown() {
-            answer["callers"] = json!("unknown");
-        }
-        return serde_json::to_string_pretty(&answer).unwrap_or_default();
+        return serde_json::to_string_pretty(&impact_json(report, classifier_used, budget, direction)).unwrap_or_default();
     }
 
     let reserve = 90usize;

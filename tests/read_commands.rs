@@ -310,6 +310,14 @@ fn an_empty_answer_that_is_not_proven_says_that_callers_are_unknown() {
     assert_eq!(out.matches("<unresolved_same_name").count(), 1, "{out}");
     assert!(impact(root, "Box.seal", OutputFormat::Markdown).contains("callers: unknown"));
     assert!(impact(root, "Box.seal", OutputFormat::Json).contains("\"callers\": \"unknown\""));
+    // One JSON line for each name of `--stdin` says the same.
+    let mut lines = Vec::new();
+    let names = ["Box.seal".to_string(), "lonely".to_string()];
+    let (none, json, callers) = (ClassifierBackend::None, OutputFormat::Json, ripgraph::model::ImpactDirection::Callers);
+    ripgraph::run_impact_stream(root, &names, None, 2, 40, 3000, none, json, false, false, callers, &mut lines).unwrap();
+    let lines: Vec<serde_json::Value> = String::from_utf8(lines).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!((&lines[0]["callers"], &lines[0]["query"]), (&serde_json::json!("unknown"), &serde_json::json!("Box.seal")));
+    assert!(lines[1].get("callers").is_none() && lines[1]["report"]["coverage"] == "exact", "{}", lines[1]);
 
     // Nothing else can call it: the empty answer is a result.
     for format in [OutputFormat::Xml, OutputFormat::Markdown, OutputFormat::Json] {
