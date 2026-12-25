@@ -5909,7 +5909,7 @@ fn extract_kotlin_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(S
     }
 }
 
-fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut ExtractCtx<'a, 't>) {
+fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut ExtractCtx<'a, 't>) {
     let Some(first) = node.named_child(0) else {
         return;
     };
@@ -5967,7 +5967,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
                     receiver: Some(if recv.is_empty() { LOST_RECEIVER.to_string() } else { recv }),
                     callee_name: callee.to_string(),
                     line: call_line,
-                    arg_count: count_call_args(node, ctx),
+                    arg_count,
                     labels: None,
                 });
             }
@@ -5990,11 +5990,9 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut E
             receiver,
             callee_name: callee.to_string(),
             line: first.start_position().row + 1,
-            arg_count: count_call_args(node, ctx),
+            arg_count,
             labels: None,
         });
-    } else {
-        let _ = fallback_line;
     }
 }
 
@@ -13372,6 +13370,16 @@ fn callee_name_row<'a, 't>(mut node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> usiz
     node.start_position().row + 1
 }
 
+/// The named nodes of a list without the comments between them.
+fn count_listed(list: Node, ctx: &ExtractCtx) -> usize {
+    let count = list.named_child_count();
+    if count == 0 || memchr::memchr(b'/', ctx.text(list).as_bytes()).is_none() {
+        return count;
+    }
+    let mut cur = list.walk();
+    list.named_children(&mut cur).filter(|ch| !matches!(ctx.kind_of(ch), "comment" | "line_comment" | "block_comment")).count()
+}
+
 fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<u8> {
     // Kotlin: value arguments plus a trailing lambda (`get { }`, `foo(a) { }`).
     if ctx.language == Language::Kotlin {
@@ -13382,10 +13390,7 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
         let mut cur = call_node.walk();
         for ch in call_node.named_children(&mut cur) {
             match ctx.kind_of(ch) {
-                "value_arguments" => {
-                    let mut ac = ch.walk();
-                    n += ch.named_children(&mut ac).filter(|a| ctx.kind_of(*a) == "value_argument").count();
-                }
+                "value_arguments" => n += count_listed(ch, ctx),
                 "annotated_lambda" => n += 1,
                 _ => {}
             }
@@ -13413,13 +13418,7 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
             .find(|ch| matches!(ctx.kind_of(*ch), "argument_list" | "arguments"));
         found
     })?;
-    let mut n = args.named_child_count();
-    // Comments between them are nodes too.
-    if n > 0 && memchr::memchr(b'/', ctx.text(args).as_bytes()).is_some() {
-        let mut cur = args.walk();
-        n -= args.named_children(&mut cur).filter(|ch| matches!(ctx.kind_of(ch), "comment" | "line_comment" | "block_comment")).count();
-    }
-    Some(n.min(254) as u8)
+    Some(count_listed(args, ctx).min(254) as u8)
 }
 
 fn extract_cpp_call_target<'a, 't>(
@@ -14605,7 +14604,7 @@ fn extract_call<'a, 't>(
             return;
         }
         (Language::Kotlin, "call_expression") => {
-            extract_kotlin_call(node, fallback_line, ctx);
+            extract_kotlin_call(node, arg_count, ctx);
             return;
         }
         (Language::Kotlin, "callable_reference") => {
