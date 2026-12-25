@@ -2652,3 +2652,16 @@ fn a_kotlin_extension_has_its_name_and_the_bound_of_its_type() {
     assert!(to("buffer")[0].0.contains(&"Source.kt:Source::buffer".to_string()));
     assert_eq!(to("drain"), [(vec!["Sink.kt:Sink::drain".to_string()], CallResult::Linked)]);
 }
+
+/// Kotlin: `source.buffer()` calls the function and not the property `source.buffer`. An extension has no overrides.
+/// The syntax tree has no name for this one: the type is `Source.buffer`.
+#[test]
+fn a_kotlin_call_means_a_function_before_a_property() {
+    let source = "package io\nclass Buffer { fun buffer(): Buffer = this }\ninterface Source\nopen class Buffered : Source {\n    val buffer: Buffer = Buffer()\n    open fun close() {}\n}\nclass Real : Buffered() {\n    fun buffer(): Buffer = Buffer()\n    fun flush() {}\n    override fun close() {}\n}\nfun Source.buffer(): Buffered = Buffered()\nfun Source.flush() {}\n";
+    let used = "package io\nfun run(source: Source, buffered: Buffered, real: Real) {\n    source.buffer()\n    buffered.buffer()\n    real.buffer()\n    source.flush()\n    buffered.close()\n}\n";
+    let files = [("Source.kt", source), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("buffer"), ["Source.kt:Source::buffer", "Source.kt:Source::buffer", "Source.kt:Real::buffer"]);
+    assert_eq!(to("flush"), ["Source.kt:Source::flush"]);
+    assert_eq!(to("close"), ["Source.kt:Buffered::close,Source.kt:Real::close"]);
+}

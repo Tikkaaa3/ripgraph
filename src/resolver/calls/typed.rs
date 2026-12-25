@@ -1073,7 +1073,7 @@ pub(super) fn in_class<'a>(
         }
     }
     if found.resolved.is_empty() && src_file.language == Language::Kotlin {
-        let extensions = cx.kotlin_extensions_of_bases(cls);
+        let extensions = cx.kotlin_extensions_for(cls);
         found.resolved.extend(extensions.into_iter().map(|dst| (dst, 0.92, "typed_recv_inherited")));
     }
     in_implementations(cx, cls, found);

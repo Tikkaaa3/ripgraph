@@ -202,7 +202,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
             // a method (`#[cfg(windows)]`).
             if found.resolved.is_empty() && matches!(
                 src_file.language,
-                Language::Java | Language::CSharp | Language::Cpp | Language::Swift | Language::Rust
+                Language::Java | Language::Kotlin | Language::CSharp | Language::Cpp | Language::Swift | Language::Rust
             ) {
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
                     for dst in list {
@@ -210,6 +210,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                             || dst.qualified_name() == candidate_qname_dot)
                             && (src_file.language == Language::Swift
                                 || cx.takes(dst))
+                            && !dst.is_kt_ext()
                         {
                             found.resolved.push((*dst, 0.96, "self_method"));
                         }

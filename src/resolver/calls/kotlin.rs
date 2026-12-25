@@ -94,7 +94,17 @@ impl<'a> Call<'_, 'a> {
         }
     }
 
-    /// The extension functions of the nearest base of a class: `fun Source.skip()` for a `Buffer : Source`.
+    /// The extension functions of a class, or those of its nearest base: `fun Source.skip()` for a `Buffer : Source`.
+    pub(super) fn kotlin_extensions_for(&self, class: &ResolverSymbol) -> Vec<&'a ResolverSymbol> {
+        let own = self.kotlin_extensions_of(&[class.id]);
+        match few(&own) {
+            _ if own.is_empty() => self.kotlin_extensions_of_bases(class),
+            true => own,
+            false => Vec::new(),
+        }
+    }
+
+    /// Those of the nearest base of a class.
     pub(super) fn kotlin_extensions_of_bases(&self, class: &ResolverSymbol) -> Vec<&'a ResolverSymbol> {
         let &File { repo, .. } = self.file;
         let &Repo { resolved_bases_by_sym_id, .. } = repo;

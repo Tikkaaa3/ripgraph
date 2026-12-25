@@ -114,7 +114,9 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             let by_name = src_file.language.is_c() && matches!(*reason, "imported_file_method" | "same_file_method" | "unique_global");
             // A Java static method (`ImmutableMultiset.copyOf`) is hidden by a subclass's
             // same-signature one, never overridden.
+            // Nor does a Kotlin extension function have overrides.
             if dst.kind != SymbolKind::Method
+                || dst.is_kt_ext()
                 || anon_super.is_some()
                 || (dst.is_static() && src_file.language == Language::Java)
                 || !by_name && !matches!(
@@ -145,7 +147,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // same-named test classes (`Model`) never inherit subclasses from unrelated files.
             let mut below = Overrides { most: 10, ..Default::default() };
             let mut add = |ov: &'a ResolverSymbol| {
-                if existing_ids.contains(&ov.id) || Some(ov.id) == src_sym_id || other_overload(dst, ov) {
+                if existing_ids.contains(&ov.id) || Some(ov.id) == src_sym_id || ov.is_kt_ext() || other_overload(dst, ov) {
                     return true;
                 }
                 let Some(df) = file_by_id.get(&ov.file_id) else {
