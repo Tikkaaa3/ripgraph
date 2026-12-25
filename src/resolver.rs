@@ -1089,8 +1089,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut kotlin_lambda_recv: HashMap<&str, Vec<&str>> = HashMap::new();
     // The same per declaring file, for the functions a call resolved to.
     let mut kotlin_lambda_recv_by_file: HashMap<(i64, &str), Vec<&str>> = HashMap::new();
-    // Kotlin functions that take a lambda last: name -> file, the type they are called on, what the lambda gets.
-    let mut kotlin_lambda_gets: HashMap<&str, Vec<(i64, &str, &str)>> = HashMap::new();
+    // Kotlin functions that take a lambda last: name -> file, the type they are called on, what the lambda gets,
+    // and whether they are members of the type.
+    let mut kotlin_lambda_gets: HashMap<&str, Vec<(i64, &str, &str, bool)>> = HashMap::new();
     // Ruby `alias new old` names (pseudo-fields `@alias:<new>`), checked before a lookup.
     let mut ruby_alias_names: HashSet<&str> = HashSet::new();
     let mut cpp_names = CppNames::default();
@@ -1175,8 +1176,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             ruby_alias_names.insert(new);
         }
         if let Some(on) = owner.strip_prefix(crate::parser::KOTLIN_LAMBDA) {
-            let on = short_type_name(on);
-            kotlin_lambda_gets.entry(fname.as_str()).or_default().push((*fid, kotlin_type(fid, on).unwrap_or(on), fty));
+            let ty = short_type_name(on.trim_start_matches('+'));
+            let is_member = !on.is_empty() && !on.starts_with(['+', '*']);
+            kotlin_lambda_gets.entry(fname.as_str()).or_default().push((*fid, kotlin_type(fid, ty).unwrap_or(ty), fty, is_member));
             continue;
         }
         if owner == "@klr:" {

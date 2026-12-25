@@ -6104,8 +6104,9 @@ fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
 /// Before the type that a function is called on, for what it hands to the lambda in its last parameter.
 pub(crate) const KOTLIN_LAMBDA: &str = "@klp:";
 
-/// `Request` and `Reply,?` for `fun <T> Request.send(block: suspend (reply: Reply, T) -> Unit)`: a Kotlin function,
-/// and what the lambda gets that it takes last. `^` is what the function is called on, `*` stands for any type.
+/// `+Request` and `Reply,?` for `fun <T> Request.send(block: suspend (reply: Reply, T) -> Unit)`: a Kotlin function,
+/// and what the lambda gets that it takes last. `+` stands before the type of an extension, `*` for any type, and
+/// `^` for what the function is called on.
 fn kotlin_lambda_gets(function: Node, qname: &str, ctx: &ExtractCtx) -> Option<(String, String)> {
     let mut cursor = function.walk();
     let parts: Vec<Node> = function.named_children(&mut cursor).collect();
@@ -6146,11 +6147,13 @@ fn kotlin_lambda_gets(function: Node, qname: &str, ctx: &ExtractCtx) -> Option<(
             Some(clean_kotlin_swift_type_name(ty)).filter(|ty| !ty.is_empty()).unwrap_or_else(|| "?".to_string())
         })
         .collect();
+    let owner = qname.rsplit_once_cc().map_or("", |(owner, _)| owner);
     let on = match extended {
-        Some(ty) if variables.iter().any(|(name, _)| *name == ty) => "*",
-        _ => qname.rsplit_once_cc().map_or("", |(owner, _)| owner),
+        Some(ty) if variables.iter().any(|(name, _)| *name == ty) => "*".to_string(),
+        Some(_) => format!("+{owner}"),
+        None => owner.to_string(),
     };
-    (!types.is_empty()).then(|| (on.to_string(), types.join(",")))
+    (!types.is_empty()).then(|| (on, types.join(",")))
 }
 
 /// The path to what a Kotlin lambda gets: `request.send(0)` for `reply` in `request.send { reply -> .. }`, `request` for

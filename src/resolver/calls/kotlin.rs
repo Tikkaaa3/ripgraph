@@ -227,13 +227,14 @@ impl<'a> Call<'_, 'a> {
         let (name, index) = step.strip_suffix(')')?.split_once('(')?;
         let all = self.file.repo.kotlin_lambda_gets.get(name)?;
         let is_below = |class: &str, other: &str| class.rsplit([':', '.']).next() == Some(other) || self.file.recv_types.above(class).contains(&other);
-        let fits = |of: &str, file: i64| match on {
+        let fits = |of: &str, file: i64, is_member: bool| match on {
             Some(class) => is_below(class, of),
-            None => owner.is_some_and(|owner| is_below(owner, of)) || self.file.kotlin_fn_visible(file, name),
+            None => owner.is_some_and(|owner| is_below(owner, of)) || !is_member && self.file.kotlin_fn_visible(file, name),
         };
-        let handed = handed_to_lambda(all.iter().filter(|(file, of, _)| fits(of, *file)).map(|(.., types)| *types), index);
+        let fitting = all.iter().filter(|(file, of, _, is_member)| fits(of, *file, *is_member));
+        let handed = handed_to_lambda(fitting.map(|(_, _, types, _)| *types), index);
         // `fun <T> T.use(block: (T) -> R)`
-        let of_any = || handed_to_lambda(all.iter().filter(|(_, of, _)| *of == "*").map(|(.., types)| *types), index);
+        let of_any = || handed_to_lambda(all.iter().filter(|(_, of, ..)| *of == "*").map(|(_, _, types, _)| *types), index);
         let ty = handed.or_else(|| on.and_then(|_| of_any())).filter(|ty| on.is_some() || *ty != "^")?;
         Some(self.file.repo.kotlin_aliases.get(ty).copied().unwrap_or(ty))
     }
@@ -242,7 +243,7 @@ impl<'a> Call<'_, 'a> {
     pub(super) fn kotlin_lambda_guess(&self, step: &str) -> Option<&'a str> {
         let (name, index) = step.strip_suffix(')')?.split_once('(')?;
         let all = self.file.repo.kotlin_lambda_gets.get(name)?;
-        let ty = handed_to_lambda(all.iter().map(|(.., types)| *types), index).filter(|ty| *ty != "^")?;
+        let ty = handed_to_lambda(all.iter().map(|(_, _, types, _)| *types), index).filter(|ty| *ty != "^")?;
         Some(self.file.repo.kotlin_aliases.get(ty).copied().unwrap_or(ty))
     }
 
