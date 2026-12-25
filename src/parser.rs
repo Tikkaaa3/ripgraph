@@ -2183,7 +2183,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 from = inner_fns.iter().find(|outer| outer.node == f.outer_node);
             }
             let Some(ty) = found.filter(|ty| !ty.is_empty()) else { continue };
-            if let Some(first) = ty.strip_prefix(VALUE_PATH).and_then(first_name) {
+            if let Some(first) = ty.strip_prefix(VALUE_PATH).and_then(|path| first_name(lambdas_and_path(path).1)) {
                 wanted.push((at, first.to_string(), line));
             }
             let ty = on_lines(inner.lines, &ty);
@@ -3972,8 +3972,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
             }
             if ctx.language == Language::Kotlin && kind == "type_alias" {
-                let ty = node.named_child(node.named_child_count() as u32 - 1).filter(|ty| ctx.kind_of(*ty) == "user_type");
-                let of = ty.map(|ty| clean_kotlin_swift_type_name(ctx.text(ty)));
+                let ty = node.named_child(node.named_child_count() as u32 - 1);
+                let of = ty.and_then(|ty| match ctx.kind_of(ty) {
+                    "user_type" => Some(clean_kotlin_swift_type_name(ctx.text(ty))),
+                    _ => kotlin_function_type(ty, None, &kotlin_type_variables(node, ctx), ctx).map(|of| format!("{KOTLIN_FUNCTION_TYPE}{of}")),
+                });
                 if let Some(of) = of.filter(|of| !of.is_empty() && *of != name) {
                     ctx.field_types.push((name.clone(), "=".to_string(), of));
                 }
@@ -6051,6 +6054,11 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
     }
 }
 
+/// The lambdas around a Kotlin value and the path to it (`with_kotlin_lambdas`).
+pub(crate) fn lambdas_and_path(path: &str) -> (&str, &str) {
+    path.strip_prefix('{').and_then(|path| path.split_once('}')).unwrap_or(("", path))
+}
+
 /// The steps to a Kotlin value: `Pipe` for `okio.Pipe(4) { .. }` and `Pipe(4).apply { .. }`,
 /// `PipeBuilder.build()` for `PipeBuilder("a").build()`, `pipe.sink.buffer()`, `open()`, `read<Page>()`.
 fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
@@ -6104,9 +6112,50 @@ fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
 /// Before the type that a function is called on, for what it hands to the lambda in its last parameter.
 pub(crate) const KOTLIN_LAMBDA: &str = "@klp:";
 
-/// `+Request` and `Reply,?` for `fun <T> Request.send(block: suspend (reply: Reply, T) -> Unit)`: a Kotlin function,
-/// and what the lambda gets that it takes last. `+` stands before the type of an extension, `*` for any type, and
-/// `^` for what the function is called on.
+/// Before what a Kotlin `typealias` of a function type says (`kotlin_function_type`).
+pub(crate) const KOTLIN_FUNCTION_TYPE: &str = "|";
+
+/// `Context|Reply,?` for `suspend Context.(reply: Reply, T) -> Unit`: what a lambda of that Kotlin type runs on, and
+/// what it gets. `^` stands for the type `extended`.
+fn kotlin_function_type(ty: Node, extended: Option<&str>, variables: &[(&str, &str)], ctx: &ExtractCtx) -> Option<String> {
+    let mut ty = ty;
+    while matches!(ctx.kind_of(ty), "nullable_type" | "parenthesized_type") {
+        ty = ty.named_child(0)?;
+    }
+    let mut cursor = ty.walk();
+    let parts: Vec<Node> = Some(ty).filter(|ty| ctx.kind_of(*ty) == "function_type")?.named_children(&mut cursor).collect();
+    let name = |ty: Node| {
+        // `suspend Context`
+        let modifiers = ty.named_child(0).filter(|part| ctx.kind_of(*part) == "type_modifiers");
+        let ty = ctx.source[modifiers.map_or(ty.start_byte(), |part| part.end_byte())..ty.end_byte()].trim().trim_end_matches('?');
+        if extended == Some(ty) {
+            return "^".to_string();
+        }
+        let ty = variables.iter().find(|(name, _)| *name == ty).map_or(ty, |(_, above)| *above);
+        Some(clean_kotlin_swift_type_name(ty)).filter(|ty| !ty.is_empty()).unwrap_or_else(|| "?".to_string())
+    };
+    let given = parts.iter().position(|part| ctx.kind_of(*part) == "function_type_parameters")?;
+    let runs_on = parts[..given].iter().find(|part| ctx.kind_of(**part) != "type_modifiers").map_or(String::new(), |ty| name(*ty));
+    let mut cursor = parts[given].walk();
+    let gets = parts[given].named_children(&mut cursor).map(|part| {
+        name(if ctx.kind_of(part) == "parameter" { part.named_child(part.named_child_count() as u32 - 1).unwrap_or(part) } else { part })
+    });
+    let gets = gets.collect::<Vec<_>>().join(",");
+    (runs_on.len() + gets.len() > 0).then(|| format!("{runs_on}|{gets}"))
+}
+
+/// The type variables that a Kotlin declaration has of its own, each with the type it is below.
+fn kotlin_type_variables<'a>(of: Node, ctx: &ExtractCtx<'a, '_>) -> Vec<(&'a str, &'a str)> {
+    let mut cursor = of.walk();
+    let Some(list) = of.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "type_parameters") else { return Vec::new() };
+    let mut cursor = list.walk();
+    let parts = list.named_children(&mut cursor).map(|one| ctx.text(one).split_once(':').unwrap_or((ctx.text(one), "")));
+    parts.map(|(name, above)| (name.trim().rsplit(' ').next().unwrap_or(""), above.trim())).collect()
+}
+
+/// `+Request` and `|Reply,?` for `fun <T> Request.send(block: suspend (reply: Reply, T) -> Unit)`: a Kotlin function,
+/// and the lambda that it takes last (`kotlin_function_type`), or `=Handler` when that may be a `typealias`. `+` stands
+/// before the type of an extension, `*` for any type.
 fn kotlin_lambda_gets(function: Node, qname: &str, ctx: &ExtractCtx) -> Option<(String, String)> {
     let mut cursor = function.walk();
     let parts: Vec<Node> = function.named_children(&mut cursor).collect();
@@ -6114,46 +6163,81 @@ fn kotlin_lambda_gets(function: Node, qname: &str, ctx: &ExtractCtx) -> Option<(
     let given = parts.iter().position(|part| ctx.kind_of(*part) == "function_value_parameters")?;
     let mut cursor = parts[given].walk();
     let last = parts[given].named_children(&mut cursor).filter(|part| ctx.kind_of(*part) == "parameter").last()?;
-    let mut ty = last.named_child(last.named_child_count() as u32 - 1)?;
-    while matches!(ctx.kind_of(ty), "nullable_type" | "parenthesized_type") {
-        ty = ty.named_child(0)?;
-    }
-    let mut cursor = ty.walk();
-    let takes = Some(ty).filter(|ty| ctx.kind_of(*ty) == "function_type");
-    let takes = takes?.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "function_type_parameters")?;
-    let plain = |node: Node| ctx.text(node).trim().trim_end_matches('?');
-    let extended = parts[..given].iter().find(|part| is_type(part)).map(|part| plain(*part));
-    // A type variable of the function or of a class around it, with the type it is below.
-    let variables = |of: Node| {
-        let mut cursor = of.walk();
-        let list = of.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "type_parameters");
-        let mut cursor = list.unwrap_or(of).walk();
-        let all: Vec<_> = list.into_iter().flat_map(|list| list.named_children(&mut cursor).collect::<Vec<_>>()).collect();
-        all.into_iter().map(|one| ctx.text(one).split_once(':').map_or((ctx.text(one), ""), |(name, above)| (name, above)))
-            .map(|(name, above)| (name.trim().rsplit(' ').next().unwrap_or(""), above.trim())).collect::<Vec<_>>()
-    };
+    let ty = last.named_child(last.named_child_count() as u32 - 1)?;
+    let extended = parts[..given].iter().find(|part| is_type(part)).map(|part| ctx.text(*part).trim().trim_end_matches('?'));
     let around = ctx.ancestors.iter().rev().map(|(node, ..)| *node).take(12).filter(|node| ctx.kind_of(*node) == "class_declaration");
-    let variables: Vec<(&str, &str)> = variables(function).into_iter().chain(around.flat_map(variables)).collect();
-    let mut cursor = takes.walk();
-    let types: Vec<String> = takes
-        .named_children(&mut cursor)
-        .map(|part| {
-            let ty = if ctx.kind_of(part) == "parameter" { part.named_child(part.named_child_count() as u32 - 1).unwrap_or(part) } else { part };
-            let ty = plain(ty);
-            if extended == Some(ty) {
-                return "^".to_string();
-            }
-            let ty = variables.iter().find(|(name, _)| *name == ty).map_or(ty, |(_, above)| *above);
-            Some(clean_kotlin_swift_type_name(ty)).filter(|ty| !ty.is_empty()).unwrap_or_else(|| "?".to_string())
-        })
-        .collect();
+    let own = kotlin_type_variables(function, ctx);
+    let variables: Vec<(&str, &str)> = own.into_iter().chain(around.flat_map(|class| kotlin_type_variables(class, ctx))).collect();
+    let alias = || {
+        let name = Some(ctx.text(ty).trim().trim_end_matches('?').split('<').next()?).filter(|name| is_ident(name) && !is_kotlin_basic_type(name))?;
+        (!variables.iter().any(|(variable, _)| *variable == name)).then(|| format!("={name}"))
+    };
+    let takes = kotlin_function_type(ty, extended, &variables, ctx).or_else(alias)?;
     let owner = qname.rsplit_once_cc().map_or("", |(owner, _)| owner);
     let on = match extended {
         Some(ty) if variables.iter().any(|(name, _)| *name == ty) => "*".to_string(),
         Some(_) => format!("+{owner}"),
         None => owner.to_string(),
     };
-    (!types.is_empty()).then(|| (on, types.join(",")))
+    Some((on, takes))
+}
+
+fn is_kotlin_basic_type(name: &str) -> bool {
+    matches!(
+        name,
+        "String" | "Int" | "Long" | "Short" | "Byte" | "Boolean" | "Char" | "Float" | "Double" | "Any" | "Unit" | "CharSequence" | "Throwable"
+            | "ByteArray" | "CharArray" | "IntArray" | "Array" | "List" | "Map" | "Set" | "Collection" | "Iterable" | "Sequence"
+    )
+}
+
+/// The path to a Kotlin value with the lambdas around it in front: `{get,app/routing}call` for `call` in
+/// `app.routing { get { call.reply() } }`, as `call` may belong to what one of them runs on. The lambdas are below number
+/// `at` of the ancestors, the nearest first. The name of a local that is declared before has none.
+fn with_kotlin_lambdas(path: String, ctx: &ExtractCtx, at: usize) -> String {
+    let first = &path[..path.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(path.len())];
+    if matches!(first, "this" | "it") || !first.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+        return path;
+    }
+    let is_local = |scope: &str| ctx.local_binding_index.get(scope).is_some_and(|names| names.contains_key(first));
+    let caller = ctx.current_caller();
+    let around = std::iter::successors(Some(caller.as_str()), |scope| scope.rsplit_once_cc().map(|(around, _)| around));
+    if is_local(CPP_LOOSE_BLOCK) || around.into_iter().any(is_local) {
+        return path;
+    }
+    let mut lambdas: Vec<String> = Vec::new();
+    for at in (0..at.min(ctx.ancestors.len())).rev() {
+        match ctx.kind_of(ctx.ancestors[at].0) {
+            "function_declaration" | "class_body" | "secondary_constructor" | "anonymous_initializer" => break,
+            "lambda_literal" => lambdas.extend(kotlin_lambda_call(ctx, at)),
+            _ => {}
+        }
+        if lambdas.len() == 3 {
+            break;
+        }
+    }
+    if lambdas.is_empty() { path } else { format!("{{{}}}{path}", lambdas.join(",")) }
+}
+
+/// `client/get` for the lambda of `client.get("/") { .. }`, which is number `at` in the ancestors, and `call/with` for that of
+/// `with(call) { .. }`. None for one that runs on what the code around it runs on.
+fn kotlin_lambda_call(ctx: &ExtractCtx, at: usize) -> Option<String> {
+    let called = kotlin_lambda_callee(ctx, at)?;
+    let is_step = ctx.kind_of(called) == "navigation_expression";
+    let name = if is_step { called.named_child(called.named_child_count() as u32 - 1)? } else { called };
+    let name = Some(unquoted(ctx.text(name).trim())).filter(|name| is_ident(name))?;
+    let on = match name {
+        "let" | "also" | "use" | "takeIf" | "takeUnless" | "forEach" | "map" | "repeat" => return None,
+        "with" if !is_step => {
+            let call = called.parent()?;
+            let mut cursor = call.walk();
+            let given = call.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "value_arguments")?;
+            kotlin_value_path(given.named_child(0)?.named_child(0)?, ctx)
+        }
+        _ if !is_step => return Some(name.to_string()),
+        _ => kotlin_value_path(called.named_child(0)?, ctx),
+    };
+    let on = on.filter(|on| on.len() <= 60).map_or("?".to_string(), |on| on.replace('.', "/"));
+    Some(format!("{on}/{name}"))
 }
 
 /// The path to what a Kotlin lambda gets: `request.send(0)` for `reply` in `request.send { reply -> .. }`, `request` for
@@ -6165,8 +6249,8 @@ fn kotlin_lambda_path(ctx: &ExtractCtx, at: usize, index: &str) -> Option<String
     let name = Some(unquoted(ctx.text(name).trim())).filter(|name| is_ident(name))?;
     let on = called.named_child(0).filter(|_| is_step).map(|on| kotlin_value_path(on, ctx));
     match (name, on) {
-        ("let" | "also" | "use" | "takeIf" | "takeUnless", Some(on)) => on,
-        (_, Some(Some(on))) => Some(format!("{on}.{name}({index})")),
+        ("let" | "also" | "use" | "takeIf" | "takeUnless", Some(on)) => on.map(|on| with_kotlin_lambdas(on, ctx, at)),
+        (_, Some(Some(on))) => Some(with_kotlin_lambdas(format!("{on}.{name}({index})"), ctx, at)),
         // What it is called on is not known.
         (_, Some(None)) => Some(format!("?.{name}({index})")),
         (_, None) => Some(format!("{name}({index})")),
@@ -6367,7 +6451,11 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
                 recv
             };
             // `client.open().first.run()` is on `open.first` here.
-            let path = kotlin_value_path(target_n, ctx).filter(|path| *path != recv && !recv.is_empty() && path.contains(['.', '<']));
+            let path = kotlin_value_path(target_n, ctx).filter(|_| !recv.is_empty()).and_then(|path| {
+                let is_plain = path == recv || !path.contains(['.', '<']);
+                let path = with_kotlin_lambdas(path, ctx, ctx.ancestors.len().saturating_sub(1));
+                (!is_plain || path.starts_with('{')).then_some(path)
+            });
             let recv = match path {
                 Some(path) if !recv.starts_with('@') => format!("{recv}{RECEIVER_PATH}{path}"),
                 _ => with_own_path(recv, recv_raw),
@@ -13502,6 +13590,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     if !pty.is_empty() || !value.is_some_and(|value| is_value_of(ctx.text(value), &pname)) {
                         let path = value.filter(|value| pty.is_empty() && ctx.kind_of(*value) != "variable_declaration");
                         let path = path.and_then(|value| kotlin_value_path(value, ctx));
+                        let path = path.map(|path| with_kotlin_lambdas(path, ctx, ctx.ancestors.len().saturating_sub(1)));
                         ctx.bind_local(&pname, path.map_or(pty, |path| format!("{VALUE_PATH}{path}")));
                     }
                 } else {

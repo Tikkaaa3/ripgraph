@@ -24,7 +24,7 @@ use construct::*;
 pub(super) use cpp::CppNames;
 use cpp::*;
 use guesses::*;
-pub(super) use kotlin::KotlinScope;
+pub(super) use kotlin::{KotlinLambdaFn, KotlinScope};
 use kotlin::on_kotlin_package;
 use members::*;
 use operators::*;
@@ -122,7 +122,7 @@ pub(super) struct Repo<'a> {
     pub(super) kotlin: KotlinScope<'a>,
     pub(super) kotlin_lambda_recv: &'a HashMap<&'a str, Vec<&'a str>>,
     pub(super) kotlin_lambda_recv_by_file: &'a HashMap<(i64, &'a str), Vec<&'a str>>,
-    pub(super) kotlin_lambda_gets: &'a HashMap<&'a str, Vec<(i64, &'a str, &'a str, bool)>>,
+    pub(super) kotlin_lambda_fns: &'a HashMap<&'a str, Vec<KotlinLambdaFn<'a>>>,
     pub(super) kotlin_aliases: &'a HashMap<&'a str, &'a str>,
     // C#, PHP
     pub(super) declared: &'a DeclaredPackages,
@@ -689,6 +689,8 @@ pub(super) struct Call<'c, 'a> {
     recv_literal: bool,
     kt_infix: bool,
     kt_lambdas: Option<&'c str>,
+    /// Kotlin: a receiver that is just a name, with the lambdas around it: `{get,routing}call`.
+    kt_value: Option<&'c str>,
     java_anon: Option<&'c str>,
     rb_self_only: bool,
     anon_super: Option<&'c str>,
@@ -710,6 +712,8 @@ impl<'c, 'a> Call<'c, 'a> {
             Some(list) => Some(list).filter(|list| list.is_empty() || list.contains('.')),
             None => path,
         };
+        let kt_value = path.filter(|path| path.starts_with('{') && !crate::parser::lambdas_and_path(path).1.contains(['.', '(']));
+        let path = path.filter(|_| kt_value.is_none());
         let &Repo { sym_by_file_qname, syms_by_name, syms_by_file_name, swift_sigs, swift_props, .. } = repo;
         let caller_qname = &StrRef(caller_qname_s);
         // PHP marks `$this->x()` receivers as `x()`: a call result, typed only by `x`'s
@@ -910,6 +914,7 @@ impl<'c, 'a> Call<'c, 'a> {
             recv_literal: literal.is_some(),
             kt_infix,
             kt_lambdas,
+            kt_value,
             java_anon,
             rb_self_only,
             anon_super,
@@ -1187,13 +1192,22 @@ impl<'c, 'a> Call<'c, 'a> {
     /// to enclosing scopes), so
     /// `x.foo()` resolves exactly as it did before destructured names were recorded.
     pub(super) fn lookup_recv_bind(&self, var: &str) -> Option<&'c str> {
-        let ty = self.recv_bind_on(self.line, var)?;
+        Some(self.plain_bind(self.recv_bind_on(self.line, var)?))
+    }
+
+    /// Kotlin: `lookup_recv_bind` for a name with lambdas around it, which is no local that is declared before.
+    pub(super) fn lookup_file_bind(&self, var: &str) -> Option<&'c str> {
+        let ty = self.file.mod_local_binds?.get(var).and_then(|ty| self.type_here(ty))?;
+        crate::parser::says_type(ty).then(|| self.plain_bind(ty))
+    }
+
+    fn plain_bind(&self, ty: &'c str) -> &'c str {
         let &Repo { known_class_names, swift_aliases, kotlin_aliases, .. } = self.file.repo;
-        Some(match self.file.src_file.language {
+        match self.file.src_file.language {
             Language::Swift => swift_plain(ty, known_class_names, swift_aliases),
             Language::Kotlin => kotlin_aliases.get(ty).copied().unwrap_or(ty),
             _ => ty,
-        })
+        }
     }
 
     /// `lookup_recv_bind` as if the call were on `line`.

@@ -1089,9 +1089,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut kotlin_lambda_recv: HashMap<&str, Vec<&str>> = HashMap::new();
     // The same per declaring file, for the functions a call resolved to.
     let mut kotlin_lambda_recv_by_file: HashMap<(i64, &str), Vec<&str>> = HashMap::new();
-    // Kotlin functions that take a lambda last: name -> file, the type they are called on, what the lambda gets,
-    // and whether they are members of the type.
-    let mut kotlin_lambda_gets: HashMap<&str, Vec<(i64, &str, &str, bool)>> = HashMap::new();
+    // Kotlin functions that take a lambda last, by name.
+    let mut kotlin_lambda_fns: HashMap<&str, Vec<calls::KotlinLambdaFn>> = HashMap::new();
     // Ruby `alias new old` names (pseudo-fields `@alias:<new>`), checked before a lookup.
     let mut ruby_alias_names: HashSet<&str> = HashSet::new();
     let mut cpp_names = CppNames::default();
@@ -1114,7 +1113,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Kotlin `typealias Call = ApplicationCall`, unless the name has another meaning too.
     let is_kotlin = |fid: &i64| file_by_id.get(fid).is_some_and(|f| f.language == Language::Kotlin);
     let mut kotlin_aliases: HashMap<&str, &str> = HashMap::new();
+    // `typealias Handler = suspend Context.() -> Unit`
+    let mut kotlin_fn_types: HashMap<&str, &str> = HashMap::new();
     for (_, alias, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_kotlin(&f.0) && !known_class_names.contains(f.1.as_str())) {
+        if let Some(ty) = ty.strip_prefix(crate::parser::KOTLIN_FUNCTION_TYPE) {
+            let known = kotlin_fn_types.entry(alias).or_insert(ty);
+            if *known != ty {
+                *known = "";
+            }
+            continue;
+        }
         let known = kotlin_aliases.entry(alias).or_insert(ty);
         if *known != ty {
             *known = alias;
@@ -1177,8 +1185,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if let Some(on) = owner.strip_prefix(crate::parser::KOTLIN_LAMBDA) {
             let ty = short_type_name(on.trim_start_matches('+'));
-            let is_member = !on.is_empty() && !on.starts_with(['+', '*']);
-            kotlin_lambda_gets.entry(fname.as_str()).or_default().push((*fid, kotlin_type(fid, ty).unwrap_or(ty), fty, is_member));
+            let takes = fty.strip_prefix('=').map_or(Some(fty), |alias| kotlin_fn_types.get(alias).copied());
+            let Some((runs_on, gets)) = takes.and_then(|takes| takes.split_once('|')) else { continue };
+            kotlin_lambda_fns.entry(fname.as_str()).or_default().push(calls::KotlinLambdaFn {
+                file: *fid,
+                on: kotlin_type(fid, ty).unwrap_or(ty),
+                is_member: !on.is_empty() && !on.starts_with(['+', '*']),
+                runs_on: kotlin_type(fid, runs_on).unwrap_or(runs_on),
+                gets,
+            });
             continue;
         }
         if owner == "@klr:" {
@@ -3824,7 +3839,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         kotlin,
         kotlin_lambda_recv: &kotlin_lambda_recv,
         kotlin_lambda_recv_by_file: &kotlin_lambda_recv_by_file,
-        kotlin_lambda_gets: &kotlin_lambda_gets,
+        kotlin_lambda_fns: &kotlin_lambda_fns,
         kotlin_aliases: &kotlin_aliases,
         declared: &declared,
         php_functions: &php_functions,

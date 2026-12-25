@@ -239,7 +239,13 @@ fn receiver_type<'a>(
     let is_swift_path = src_file.language == Language::Swift && (cx.swift_value.is_some() || recv_raw.contains('.'));
     // Nor is the member of a value: `self.store.load()` with a local `store`.
     let is_member = cx.path.is_some();
-    let raw_local_bind = if recv_is_call || is_member || cx.recv_is_scope || is_go_field || is_swift_path { None } else { cx.lookup_recv_bind(recv_tail) };
+    let raw_local_bind = if recv_is_call || is_member || cx.recv_is_scope || is_go_field || is_swift_path {
+        None
+    } else if cx.kt_value.is_some() {
+        cx.lookup_file_bind(recv_tail)
+    } else {
+        cx.lookup_recv_bind(recv_tail)
+    };
     let is_untyped_rust = src_file.language == Language::Rust && !is_member && !recv_is_call && cx.is_untyped_local(recv_tail);
     let untyped_local = is_untyped_rust || !recv_raw.contains('.')
         && raw_local_bind.as_deref().is_some_and(|b| match src_file.language {
@@ -522,6 +528,10 @@ fn receiver_type<'a>(
                     return None;
                 }
                 cx.cpp_type_of(&recv_raw, barrel_cache).map(|ty| (ty, TySource::Hierarchy))
+            })
+            .or_else(|| {
+                let (lambdas, name) = crate::parser::lambdas_and_path(cx.kt_value?);
+                Some((cx.kotlin_lambda_member(lambdas, name, caller_owner_ref, 0)?, TySource::Hierarchy))
             })
             .or_else(|| resolved_local_bind.clone().filter(|(_, src)| !is_path || *src == TySource::Hierarchy))
             .or_else(|| if src_file.language.is_js() { type_elsewhere() } else { None })

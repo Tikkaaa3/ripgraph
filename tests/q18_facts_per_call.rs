@@ -2498,3 +2498,16 @@ fn a_kotlin_typealias_is_the_type_it_stands_for() {
     assert_eq!(found[5..], [call; 2]);
     assert_eq!(links(&files, "Use.kt", "close")[0].0, ["Server.kt:PipelineCall::close"]);
 }
+
+/// Kotlin: a name in a lambda is a property of what the lambda runs on, when that has one.
+#[test]
+fn a_kotlin_name_in_a_lambda_belongs_to_what_the_lambda_runs_on() {
+    let host = "package host\nclass Client {\n    fun send() {}\n    fun open(): Reply = Reply()\n}\nclass Reply { fun send() {} }\nclass Call { fun send() {} }\nclass Other { fun send() {} }\ninterface Provider { val client: Client }\nclass Builder : Provider {\n    override val client by lazy { Client() }\n    fun make(): Client = client\n}\nclass Context(val call: Call)\nopen class Route\nclass Routing : Route()\nclass Docs { class Routing }\nclass Request(val config: Settings) {\n    val call: Other = Other()\n}\nclass Plugin<Settings>(val config: Settings)\ntypealias Handler = suspend Context.() -> Unit\nfun Route.get(path: String, body: Handler) {}\nfun Client.get(path: String, block: Request.() -> Unit) {}\nfun Builder.routing(block: Routing.() -> Unit) {}\nfun host(block: suspend Builder.() -> Unit) {}\nfun plugin(block: Plugin<Client>.() -> Unit) {}\nfun quiet(block: () -> Unit) {}\n";
+    let used = "package host\nclass Use(val call: Other, val config: Client) {\n    fun run(builder: Builder) = host {\n        client.send()\n        quiet { client.send() }\n        client.open().send()\n        make().send()\n        val made = client\n        made.send()\n        routing {\n            get(\"/\") { call.send() }\n            get(\"/\") {\n                client.send()\n            }\n        }\n        client.get(\"/\") { call.send() }\n        call.send()\n        builder.apply { client.send() }\n        with(builder) { client.send() }\n        val call = client.open()\n        call.send()\n    }\n    fun other(client: Other) = host {\n        client.send()\n        call.send()\n        quiet { call.send() }\n        plugin { config.send() }\n    }\n}\n";
+    let files = [("Host.kt", host), ("Use.kt", used)];
+    let found: Vec<_> = links(&files, "Use.kt", "send").into_iter().map(|(to, _)| to.join(",")).collect();
+    let of = |class: &str| format!("Host.kt:{class}::send");
+    let run = ["Client", "Client", "Reply", "Client", "Client", "Call", "Client", "Other", "Other", "Client", "Client", "Reply"].map(of);
+    assert_eq!(found[..12], run);
+    assert_eq!(found[12..], ["Other", "Other", "Other", "Client"].map(of));
+}
