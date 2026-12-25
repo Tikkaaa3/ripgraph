@@ -54,6 +54,19 @@ fn kotlin_function(sig: &str) -> Option<(Option<&str>, &str)> {
     Some(((name > 0).then(|| &rest[..name - 1]), &rest[name..]))
 }
 
+/// The type that a Kotlin function declares: `Pipe` of `fun open(at: Int = now()): Pipe? = make(at)`. `None`
+/// when `sig` is no Kotlin function, and an empty type when it declares none.
+pub(crate) fn kotlin_declared_return(sig: &str) -> Option<&str> {
+    let (_, from_name) = kotlin_function(sig)?;
+    let mut depth = 0i32;
+    let close = from_name.char_indices().find(|(_, c)| {
+        depth += (*c == '(') as i32 - (*c == ')') as i32;
+        *c == ')' && depth == 0
+    });
+    let declared = close.and_then(|(at, _)| from_name[at + 1..].trim_start().strip_prefix(':')).unwrap_or("");
+    Some(declared.split(['=', '{']).next().unwrap_or("").trim().trim_end_matches('?'))
+}
+
 /// `static R Method(this T x, ..)` in C#.
 pub(crate) fn is_csharp_extension(sig: &str) -> bool {
     sig.split_once('(').is_some_and(|(_, params)| params.trim_start().starts_with("this "))

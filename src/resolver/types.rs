@@ -731,6 +731,8 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
             .trim_start_matches('*')
             .trim_start_lit("[]")
             .trim()
+    } else if let Some(declared) = crate::store::interface::kotlin_declared_return(trimmed_sig) {
+        declared
     } else if let Some(paren_end) = trimmed_sig.rfind(')') {
         let after = trimmed_sig[paren_end + 1..].trim();
         if let Some(rest) = after.strip_prefix("->") {

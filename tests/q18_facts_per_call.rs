@@ -2207,3 +2207,12 @@ fn a_kotlin_local_of_a_loose_lambda_has_its_type() {
     assert_eq!(found[..3], [to("Pipe"), to("Door"), to("Door")]);
     assert_ne!(found[3].1, CallResult::Linked);
 }
+
+/// Kotlin: `fun make(): Zip = load()` gives a `Zip`.
+#[test]
+fn a_kotlin_function_with_a_value_gives_the_type_that_it_declares() {
+    let base = "package a\nclass Zip {\n    fun open() {}\n    fun next(at: Int = first(1)): Zip? = find(at)\n}\nclass Door {\n    fun open() {}\n}\nfun load(name: String): Zip = Zip()\n";
+    let used = "package a\nfun use(zip: Zip) {\n    zip.next(2)?.open()\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "open");
+    assert_eq!(found, [(vec!["Base.kt:Zip::open".to_string()], CallResult::Linked)]);
+}
