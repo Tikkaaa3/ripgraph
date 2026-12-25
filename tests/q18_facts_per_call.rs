@@ -2169,3 +2169,15 @@ fn a_kotlin_property_that_is_an_object_types_what_follows() {
     let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "clear");
     assert_eq!(found, vec![(vec!["Base.kt:Timeout::clear".to_string()], CallResult::Linked); 2]);
 }
+
+/// Kotlin: a name in backticks can be a sentence, also where it is called.
+#[test]
+fn a_kotlin_call_of_a_name_in_backticks_is_a_call() {
+    let suite = "package a\nopen class Suite {\n    open fun `keeps the length`() {}\n    fun `it runs`(times: Int) {}\n}\n";
+    let used = "package a\nclass Use : Suite() {\n    override fun `keeps the length`() {\n        super.`keeps the length`()\n        `it runs`(2)\n        check { this.`it runs`(3) }\n    }\n}\n";
+    let files = [("Suite.kt", suite), ("Use.kt", used)];
+    assert_eq!(links(&files, "Use.kt", "keeps the length"), [(vec!["Suite.kt:Suite::keeps the length".to_string()], CallResult::Linked)]);
+    let runs = links(&files, "Use.kt", "it runs");
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|(to, _)| *to == ["Suite.kt:Suite::it runs"]));
+}

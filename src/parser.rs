@@ -5962,7 +5962,6 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
                 .trim_start_matches('.')
                 .trim_start_lit("?.")
                 .trim();
-            let callee = unquoted(callee);
             let call_line = suffix_n.start_position().row + 1;
             let recv_raw = ctx.text(target_n).trim();
             let recv = if matches!(recv_raw, "this" | "super") {
@@ -5997,7 +5996,7 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
             } else {
                 with_own_path(recv, recv_raw)
             };
-            if is_ident(callee) {
+            if let Some(callee) = declared_name(callee) {
                 ctx.calls.push(ParsedCall {
                     caller_qualified_name: ctx.current_caller(),
                     receiver: Some(if recv.is_empty() { LOST_RECEIVER.to_string() } else { recv }),
@@ -6010,12 +6009,8 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
         }
         return;
     }
-    let callee = unquoted(ctx.text(first).trim());
-    if is_ident(callee) {
-        let is_ctor = callee
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_uppercase());
+    if let Some(callee) = declared_name(ctx.text(first)) {
+        let is_ctor = is_ident(callee) && callee.starts_with(|c: char| c.is_ascii_uppercase());
         let receiver = if is_ctor {
             Some("@new".to_string())
         } else {
@@ -17674,11 +17669,11 @@ fn unquoted(name: &str) -> &str {
     name.strip_prefix('`').and_then(|n| n.strip_suffix('`')).unwrap_or(name)
 }
 
-/// The name of a Kotlin or Swift declaration. One in backticks can be a sentence: a test.
+/// The name of a Kotlin or Swift declaration, or of a Kotlin call. One in backticks can be a sentence: a test.
 fn declared_name(text: &str) -> Option<&str> {
     let text = text.trim();
     let name = unquoted(text);
-    (is_ident(name) || name.len() < text.len() && !name.trim().is_empty() && !name.contains("::")).then_some(name)
+    (is_ident(name) || name.len() < text.len() && !name.trim().is_empty() && !name.contains("::") && !name.contains('`')).then_some(name)
 }
 
 fn is_ident(s: &str) -> bool {
