@@ -162,6 +162,63 @@ impl<'a> Call<'_, 'a> {
         repo.kotlin.nearest(src_file, name, can_be, syms_by_name)
     }
 
+    /// The type at the end of the path to a Kotlin value, when each step to it is known.
+    pub(super) fn kotlin_path_type(&self, path: &str, owner: Option<&str>, depth: usize) -> Option<String> {
+        let &File { repo, ref recv_types, .. } = self.file;
+        let &Repo { fn_return_type_by_owner, fn_return_owner_conflicts, field_type_by_owner, field_owner_conflicts, .. } = repo;
+        let sure = |found: Option<(&str, TySource)>| found.filter(|(_, src)| *src == TySource::Hierarchy).map(|(ty, _)| ty.to_string());
+        let mut steps = path.split('.');
+        let first = steps.next()?;
+        let mut ty = match first.strip_suffix("()") {
+            Some(name) => sure(recv_types.ret(owner, name)).or_else(|| self.kotlin_top_level_type(name))?,
+            None if first == "this" => owner?.to_string(),
+            None if first.starts_with(|c: char| c.is_ascii_uppercase()) => first.to_string(),
+            None => match self.lookup_recv_bind(first) {
+                Some(bound) => match bound.strip_prefix(crate::parser::VALUE_PATH) {
+                    // `val path = path.parent()`
+                    Some(other) => (other != path && depth < 4).then(|| self.kotlin_path_type(other, owner, depth + 1))??,
+                    None => Some(bound).filter(|bound| !bound.starts_with('@'))?.to_string(),
+                },
+                None => sure(recv_types.field(owner, first)).or_else(|| self.kotlin_top_level_type(first))?,
+            },
+        };
+        for step in steps {
+            let class = ty.split('<').next()?.rsplit(['.', ':']).next()?;
+            let next = match step.strip_suffix("()") {
+                Some(name) => {
+                    let key = (class, name);
+                    let own = fn_return_type_by_owner.get(&key).filter(|_| !fn_return_owner_conflicts.contains(&key));
+                    match own {
+                        Some(ty) => Some(*ty),
+                        None => self.file.inherited_return(self.file.only_class_named(class)?, name)?,
+                    }
+                }
+                None => {
+                    let key = (class, step);
+                    let own = field_type_by_owner.get(&key).filter(|_| !field_owner_conflicts.contains(&key)).copied();
+                    let above = || sure(recv_types.field(Some(class), step));
+                    Some(own.or_else(|| {
+                        let ty = above()?;
+                        repo.known_class_names.get(ty.as_str()).copied()
+                    })?)
+                }
+            };
+            if let Some(next) = next {
+                ty = next.to_string();
+            }
+        }
+        Some(ty)
+    }
+
+    /// What a function or property outside of all classes gives that the file sees, when all of that name
+    /// give the same.
+    fn kotlin_top_level_type(&self, name: &str) -> Option<String> {
+        let all = self.file.repo.free_fn_return_types_by_name.get(name)?;
+        let mut seen = all.iter().filter(|(id, _)| self.file.kotlin_fn_visible(*id, name)).map(|(_, ty)| *ty);
+        let first = seen.next()?;
+        seen.all(|ty| ty == first).then(|| first.to_string())
+    }
+
     /// Leaves out what only tests have, and what a declaration of the caller's own module hides.
     fn kotlin_own_module(&self, hits: &mut Vec<&ResolverSymbol>) {
         let &File { repo, src_file, .. } = self.file;

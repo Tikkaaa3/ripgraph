@@ -338,6 +338,8 @@ fn receiver_type<'a>(
             .and_then(|b| {
                 if swift_type.is_some() {
                     swift_type.clone().map(|ty| (ty, TySource::Hierarchy))
+                } else if let Some(path) = b.strip_prefix(crate::parser::VALUE_PATH).filter(|_| src_file.language == Language::Kotlin) {
+                    cx.value_type(path, caller_owner_ref)
                 } else if b.starts_with('@') {
                     None
                 } else {

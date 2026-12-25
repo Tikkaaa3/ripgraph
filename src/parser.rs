@@ -5901,13 +5901,9 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
                     ty = clean_kotlin_swift_type_name(ctx.text(vch));
                 }
             }
-        } else if ck == "call_expression" && ty.is_empty() {
-            if let Some(first) = ch.named_child(0) {
-                let cand = clean_kotlin_swift_type_name(ctx.text(first));
-                if cand.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                    ty = cand;
-                }
-            }
+        } else if ty.is_empty() && matches!(ck, "call_expression" | "as_expression") {
+            let made = kotlin_value_path(ch, ctx).filter(|path| path.starts_with(|c: char| c.is_ascii_uppercase()));
+            ty = made.filter(|path| !path.contains('.')).unwrap_or_default();
         } else if ck == "object_literal" && ty.is_empty() {
             // `val timeout = object : AsyncTimeout() { .. }`
             if let [only] = extract_kotlin_supertypes(ch, ctx).as_slice() {
@@ -5920,6 +5916,48 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
     } else {
         None
     }
+}
+
+/// The steps to a Kotlin value: `Pipe` for `okio.Pipe(4) { .. }` and `Pipe(4).apply { .. }`,
+/// `PipeBuilder.build()` for `PipeBuilder("a").build()`, `pipe.sink.buffer()`, `open()`.
+fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
+    let is_type = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase());
+    let path = match ctx.kind_of(value) {
+        "identifier" => Some(unquoted(ctx.text(value).trim())).filter(|name| is_ident(name))?.to_string(),
+        "this_expression" => Some(ctx.text(value).trim()).filter(|this| *this == "this")?.to_string(),
+        "parenthesized_expression" => kotlin_value_path(value.named_child(0)?, ctx)?,
+        "unary_expression" if ctx.text(value).ends_with("!!") => kotlin_value_path(value.named_child(0)?, ctx)?,
+        "binary_expression" => {
+            // `find(name) ?: return null`
+            let (left, right) = (value.named_child(0)?, value.named_child(1)?);
+            matches!(ctx.kind_of(right), "return_expression" | "throw_expression").then_some(())?;
+            kotlin_value_path(left, ctx)?
+        }
+        "as_expression" => {
+            let ty = clean_kotlin_swift_type_name(ctx.text(value.named_child(1)?));
+            Some(ty).filter(|ty| is_type(ty))?
+        }
+        "navigation_expression" => {
+            let step = unquoted(ctx.text(value.named_child(1)?).trim());
+            let on = kotlin_value_path(value.named_child(0)?, ctx)?;
+            is_ident(step).then(|| format!("{on}.{step}"))?
+        }
+        "call_expression" => {
+            let called = value.named_child(0)?;
+            let path = kotlin_value_path(called, ctx)?;
+            let (on, name) = path.rsplit_once('.').unwrap_or(("", &path));
+            match name {
+                // The call around the arguments of `make(1) { .. }`.
+                _ if ctx.kind_of(called) == "call_expression" => path,
+                "apply" | "also" if !on.is_empty() => on.to_string(),
+                "let" | "run" | "use" | "with" if ctx.kind_of(value.named_child(value.named_child_count() as u32 - 1)?) == "annotated_lambda" => return None,
+                _ if is_type(name) => name.to_string(),
+                _ => format!("{path}()"),
+            }
+        }
+        _ => return None,
+    };
+    (path.len() < 200).then_some(path)
 }
 
 /// `(a, b)`, `a: Foo, b ->`, `for (a in list)`
@@ -11139,7 +11177,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
         }
         // Kotlin class properties & primary constructor `val`/`var` properties
         (Language::Kotlin, "property_declaration") => {
-            if ctx.active_fn_stack.is_empty() {
+            if !ctx.is_among_locals() {
                 if let Some((pname, pty)) = extract_kotlin_prop_name_and_type(node, ctx) {
                     if !pty.is_empty() {
                         ctx.field_types.push((owner, pname, pty));
@@ -13030,7 +13068,9 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     // `val path = path ?: return` keeps the type.
                     let value = node.named_child(node.named_child_count().saturating_sub(1) as u32);
                     if !pty.is_empty() || !value.is_some_and(|value| is_value_of(ctx.text(value), &pname)) {
-                        ctx.bind_local(&pname, pty);
+                        let path = value.filter(|value| pty.is_empty() && ctx.kind_of(*value) != "variable_declaration");
+                        let path = path.and_then(|value| kotlin_value_path(value, ctx));
+                        ctx.bind_local(&pname, path.map_or(pty, |path| format!("{VALUE_PATH}{path}")));
                     }
                 } else {
                     bind_kotlin_names(node, ctx);

@@ -2249,3 +2249,25 @@ fn a_kotlin_extension_of_a_library_type_holds_below_it() {
     assert_eq!(reads[1], (vec![], CallResult::OutsideGuess));
     assert_eq!(links(&files, "Use.kt", "writeAll"), [(vec![], CallResult::Outside)]);
 }
+
+/// Kotlin: what a builder gives is not the builder.
+#[test]
+fn a_kotlin_value_that_a_chain_makes_has_the_type_of_its_last_step() {
+    let base = "package a\nclass Zip {\n    fun open() {}\n}\nopen class Maker {\n    fun build(): Zip = Zip()\n}\nclass ZipBuilder(val name: String) : Maker() {\n    fun add(size: Int): ZipBuilder = this\n    fun made() = load()\n    fun open() {}\n}\n";
+    let used = "package a\nfun use() {\n    val zip = ZipBuilder(\"a\").add(1).build()\n    zip.open()\n    val one = ZipBuilder(\"a\").apply { add(1) }\n    one.open()\n    val two = a.ZipBuilder(\"a\") { 1 }\n    two.open()\n    val three = ZipBuilder(\"a\")\n        .add(1)\n    three.open()\n    val last = ZipBuilder(\"a\").made()\n    last.open()\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "open");
+    let to = |name: &str| (vec![format!("Base.kt:{name}::open")], CallResult::Linked);
+    assert_eq!(found[..4], [to("Zip"), to("ZipBuilder"), to("ZipBuilder"), to("ZipBuilder")]);
+    assert_ne!(found[4].1, CallResult::Linked);
+}
+
+/// Kotlin: `val sink = files.sink(path)` has the type that `sink()` gives there.
+#[test]
+fn a_kotlin_value_has_the_type_of_the_function_that_gives_it() {
+    let base = "package a\nclass Sink {\n    fun shut() {}\n    fun buffer(): Buffer = Buffer()\n}\nclass Buffer {\n    fun shut() {}\n}\nclass Files(val main: Sink) {\n    fun sink(path: String): Sink = main\n}\nclass Other {\n    fun sink(path: String): Buffer = Buffer()\n}\nfun open(): Files? = null\n";
+    let used = "package a\nclass Use(val files: Files) {\n    fun use(any: Unknown, x: Any) {\n        val one = files.sink(\"a\")\n        one.shut()\n        val two = this.files.main.buffer()\n        two.shut()\n        val three = open() ?: return\n        val four = three.sink(\"a\")!!\n        four.shut()\n        val five = x as Buffer\n        five.shut()\n        val six = any.sink(\"a\")\n        six.shut()\n        val seven = files.sink(\"a\").let { 1 }\n        seven.shut()\n    }\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "shut");
+    let to = |name: &str| (vec![format!("Base.kt:{name}::shut")], CallResult::Linked);
+    assert_eq!(found[..4], [to("Sink"), to("Buffer"), to("Sink"), to("Buffer")]);
+    assert!(found[4..].iter().all(|(_, result)| *result != CallResult::Linked));
+}

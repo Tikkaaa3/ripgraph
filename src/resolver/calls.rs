@@ -1101,7 +1101,9 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     pub(super) fn lookup_local_bind(&self, var: &str) -> Option<&'c str> {
-        self.nearest_local(var).filter(|ty| crate::parser::says_type(ty))
+        // Kotlin: `val sink = files.sink()` does not hide a function `sink`.
+        let is_kotlin = self.file.src_file.language == Language::Kotlin;
+        self.nearest_local(var).filter(|ty| crate::parser::says_type(ty) && !(is_kotlin && ty.starts_with(crate::parser::VALUE_PATH)))
     }
 
     fn nearest_local(&self, var: &str) -> Option<&'c str> {
@@ -1147,7 +1149,9 @@ impl<'c, 'a> Call<'c, 'a> {
     pub(super) fn type_elsewhere(&self, var: &str) -> Option<&'c str> {
         let language = self.file.src_file.language;
         let untyped = if language == Language::Swift { "@local" } else { crate::parser::UNTYPED_LOCAL };
-        if !language.is_js() && self.nearest_recv_local(self.line, var) != Some(untyped) {
+        // The path to a Kotlin value may lead nowhere.
+        let is_open = |ty: &str| ty == untyped || language == Language::Kotlin && ty.starts_with(crate::parser::VALUE_PATH);
+        if !language.is_js() && !self.nearest_recv_local(self.line, var).is_some_and(is_open) {
             return None;
         }
         let scopes = self.file.file_fn_scopes?;

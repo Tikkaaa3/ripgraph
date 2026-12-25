@@ -79,10 +79,16 @@ impl<'c, 'a> Call<'c, 'a> {
         if let Some(list) = path.strip_suffix(".[]").filter(|_| self.file.src_file.language.is_js()) {
             return self.element_type(self.value_type(list, owner)?);
         }
+        let types = &self.file.recv_types;
+        if self.file.src_file.language == Language::Kotlin {
+            let proven = self.kotlin_path_type(path, owner, 0).map(|ty| (ty, TySource::Hierarchy));
+            let last = path.rsplit('.').next()?;
+            let by_name = || last.strip_suffix("()").map_or_else(|| types.receiver(None, last, false), |name| types.ret(None, name));
+            return proven.or_else(|| by_name().map(|(ty, src)| (ty.to_string(), src)));
+        }
         if let Some(ty) = self.path_type(path, owner, 1) {
             return Some((ty, TySource::Hierarchy));
         }
-        let types = &self.file.recv_types;
         if let (Language::Python, Some(name)) = (self.file.src_file.language, path.strip_suffix("()").filter(|name| !name.contains('.'))) {
             return types.ret(None, name).map(|(ty, src)| (ty.to_string(), src));
         }
