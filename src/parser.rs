@@ -5522,7 +5522,8 @@ pub(crate) fn swift_type_name(raw: &str) -> String {
 /// Swift: how a value is reached, for the resolver to follow: `self.provider.container()`. `T()` is
 /// a new `T`, and also what `x as? T` gives.
 fn swift_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
-    let child = |name: &str| value.child_by_field_name(name);
+    let ids = ctx.ids;
+    let child = |field: u16| value.child_by_field_id(field);
     let made = |ty: Node| Some(swift_type_name(ctx.text(ty)).replace("::", ".") + "()").filter(|path| path != "()");
     // The value itself in `XCTUnwrap(value)` and `#require(value)`.
     let argument = || {
@@ -5531,9 +5532,9 @@ fn swift_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
         swift_path(list.named_child(0)?.child_by_field_id(ctx.ids.f_value)?, ctx)
     };
     let path = match ctx.kind_of(value) {
-        "try_expression" | "await_expression" => swift_path(child("expr")?, ctx)?,
-        "postfix_expression" => swift_path(child("target")?, ctx)?,
-        "tuple_expression" if value.named_child_count() == 1 => swift_path(child("value")?, ctx)?,
+        "try_expression" | "await_expression" => swift_path(child(ids.f_expr)?, ctx)?,
+        "postfix_expression" => swift_path(child(ids.f_target)?, ctx)?,
+        "tuple_expression" if value.named_child_count() == 1 => swift_path(child(ids.f_value)?, ctx)?,
         "self_expression" => "self".to_string(),
         "simple_identifier" => unquoted(ctx.text(value).trim()).to_string(),
         "array_literal" => "Array()".to_string(),
@@ -5541,16 +5542,16 @@ fn swift_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
         "line_string_literal" | "multi_line_string_literal" => "String()".to_string(),
         "integer_literal" => "Int()".to_string(),
         "boolean_literal" => "Bool()".to_string(),
-        "as_expression" => made(child("name")?)?,
-        "constructor_expression" => made(child("constructed_type")?)?,
+        "as_expression" => made(child(ids.f_name)?)?,
+        "constructor_expression" => made(child(ids.f_constructed_type)?)?,
         "nil_coalescing_expression" => {
-            let instead = child("if_nil").and_then(|n| swift_path(n, ctx)).filter(|path| swift_made_type(path).is_some());
-            instead.or_else(|| swift_path(child("value")?, ctx))?
+            let instead = child(ids.f_if_nil).and_then(|n| swift_path(n, ctx)).filter(|path| swift_made_type(path).is_some());
+            instead.or_else(|| swift_path(child(ids.f_value)?, ctx))?
         }
         "navigation_expression" => {
-            let name = child("suffix")?.child_by_field_name("suffix")?;
+            let name = child(ids.f_suffix)?.child_by_field_id(ids.f_suffix)?;
             let name = Some(unquoted(ctx.text(name).trim())).filter(|name| is_ident(name))?;
-            format!("{}.{name}", swift_path(child("target")?, ctx)?)
+            format!("{}.{name}", swift_path(child(ids.f_target)?, ctx)?)
         }
         "macro_invocation" if ctx.text(value).starts_with("#require(") => argument()?,
         "call_expression" => {
@@ -6295,7 +6296,7 @@ fn extract_swift_symbol<'a, 't>(
             if !ctx.active_fn_stack.is_empty() {
                 return None;
             }
-            let (pname, _) = extract_swift_prop_name_and_type(node, ctx)?;
+            let pname = swift_prop_name(node, ctx)?.to_string();
             let sym_kind = if ctx.scope_stack.is_empty() {
                 SymbolKind::Variable
             } else {
@@ -6371,7 +6372,7 @@ fn extract_swift_symbol<'a, 't>(
     }
 }
 
-fn extract_swift_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(String, String)> {
+fn swift_prop_name<'a>(node: Node, ctx: &ExtractCtx<'a, '_>) -> Option<&'a str> {
     let name_node = node.child_by_field_id(ctx.ids.f_name)?;
     let raw_name = ctx.text(name_node).trim();
     // `pattern` can be `x` or `x: Type`
@@ -6382,9 +6383,11 @@ fn extract_swift_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Str
         .trim()
         .trim_start_matches('`')
         .trim_end_matches('`');
-    if !is_ident(pname) {
-        return None;
-    }
+    is_ident(pname).then_some(pname)
+}
+
+fn extract_swift_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(String, String)> {
+    let pname = swift_prop_name(node, ctx)?;
     let mut ty = String::new();
     let mut cur = node.walk();
     for ch in node.named_children(&mut cur) {
@@ -6433,21 +6436,21 @@ fn swift_arg_shape(value: Node, ctx: &ExtractCtx) -> Option<char> {
 
 /// The argument shape of a Swift call or constructor (`ParsedCall::labels`), read from its
 /// `call_suffix` / `constructor_suffix`. `None` for subscripts and calls without a suffix.
-fn swift_call_labels(call: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
+fn swift_call_labels<'t>(call: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Box<str>> {
     let mut cur = call.walk();
     let suffix = call
         .named_children(&mut cur)
         .find(|n| matches!(ctx.kind_of(*n), "call_suffix" | "constructor_suffix"))?;
     let mut out = String::new();
     // `await f()` and `try await f()`: the async overload is the one called.
-    let mut up = call.parent();
+    let mut up = ctx.parent_of(call);
     for _ in 0..2 {
         match up.map(|p| ctx.kind_of(p)) {
             Some("await_expression") => {
                 out.push('^');
                 break;
             }
-            Some("try_expression") => up = up.and_then(|p| p.parent()),
+            Some("try_expression") => up = up.and_then(|p| ctx.parent_of(p)),
             _ => break,
         }
     }
@@ -6468,7 +6471,7 @@ fn swift_call_labels(call: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
     if sc.goto_first_child() {
         loop {
             let n = sc.node();
-            let field = sc.field_name();
+            let field = sc.field_id();
             match ctx.kind_of(n) {
                 "value_arguments" => {
                     if ctx.text(n).trim_start().starts_with('[') {
@@ -6480,7 +6483,7 @@ fn swift_call_labels(call: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
                             continue;
                         }
                         let label = arg
-                            .child_by_field_name("name")
+                            .child_by_field_id(ctx.ids.f_name)
                             .map(|l| ctx.text(l).trim().trim_matches('`'))
                             .filter(|l| !l.is_empty())
                             .unwrap_or("_");
@@ -6490,7 +6493,7 @@ fn swift_call_labels(call: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
                         push_item(&mut out, label, shape);
                     }
                 }
-                "simple_identifier" if field == Some("name") => {
+                "simple_identifier" if field.is_some_and(|field| field.get() == ctx.ids.f_name) => {
                     pending_label = Some(ctx.text(n).trim());
                 }
                 "lambda_literal" => {
@@ -6526,10 +6529,10 @@ fn swift_call_labels(call: Node, ctx: &ExtractCtx) -> Option<Box<str>> {
 /// The type an implicit member call `.foo(...)` is looked up in, when the code names it: the
 /// declared type of the property it initializes (`let x: T = .foo()`), or the enclosing
 /// function's return type for `return .foo()`.
-fn swift_implicit_member_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
-    let mut p = call.parent()?;
+fn swift_implicit_member_type<'t>(call: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<String> {
+    let mut p = ctx.parent_of(call)?;
     while matches!(ctx.kind_of(p), "try_expression" | "await_expression") {
-        p = p.parent()?;
+        p = ctx.parent_of(p)?;
     }
     let raw = match ctx.kind_of(p) {
         "property_declaration" => {
@@ -6540,7 +6543,7 @@ fn swift_implicit_member_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
             ctx.text(ann).trim().trim_start_matches(':').trim()
         }
         "control_transfer_statement" if ctx.text(p).trim_start().starts_with("return") => {
-            let mut a = p.parent();
+            let mut a = ctx.parent_of(p);
             loop {
                 let n = a?;
                 match ctx.kind_of(n) {
@@ -6548,7 +6551,7 @@ fn swift_implicit_member_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
                     "function_declaration" => {
                         break ctx.text(n.child_by_field_id(ctx.ids.f_return_type)?).trim();
                     }
-                    _ => a = n.parent(),
+                    _ => a = ctx.parent_of(n),
                 }
             }
         }
@@ -6602,10 +6605,10 @@ fn swift_closure_param_receiver(name: &str, ctx: &ExtractCtx<'_, '_>) -> Option<
             return (ty.split('.').all(is_ident) && ty.starts_with(|c: char| c.is_ascii_uppercase()))
                 .then(|| format!("@clt:{ty}:{name}"));
         }
-        let call = anc
-            .parent()
+        let call = ctx
+            .parent_of(anc)
             .filter(|p| ctx.kind_of(*p) == "call_suffix")
-            .and_then(|p| p.parent())
+            .and_then(|p| ctx.parent_of(p))
             .filter(|p| ctx.kind_of(*p) == "call_expression")?;
         let head = call.named_child(0)?;
         let callee_node = match ctx.kind_of(head) {
