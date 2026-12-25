@@ -14918,7 +14918,6 @@ fn receiver_path(on: Node, ctx: &ExtractCtx) -> Option<String> {
                 match (called_on(function, ctx), ctx.kind_of(function)) {
                     // `x.unwrap().run()` is a call on `x`.
                     (Some(value), _) if ctx.language == Language::Rust && called_name(function, ctx).is_some_and(rust_step_is_same_value) => value,
-                    (None, "scoped_identifier" | "generic_function") => return None,
                     _ => return Some(value_path(at, ctx).unwrap_or_default()),
                 }
             }

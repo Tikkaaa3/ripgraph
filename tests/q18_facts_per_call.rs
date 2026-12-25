@@ -1864,6 +1864,19 @@ fn an_inner_java_class_sees_the_fields_around_it() {
     assert_eq!(*inner, (vec!["a/Stores.java:Stores::Store::load".to_string()], CallResult::Linked));
 }
 
+#[test]
+fn a_type_of_another_crate_has_no_member_of_the_repo() {
+    let used = "mod report;\nmod target;\nuse report::Snippet;\nuse syntax::Parser;\nuse target::Target;\npub fn run(target: &Target) {\n    Snippet::source(1).load();\n    Parser::new().load();\n    Parser::new().quiet(true).load();\n    target.load();\n}\n";
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nsyntax = \"1\"\nsnippets = \"1\"\n"),
+        ("src/lib.rs", used),
+        ("src/report.rs", "pub use snippets::Snippet;\n"),
+        ("src/target.rs", "pub struct Target;\nimpl Target {\n    pub fn load(&self) {}\n}\n"),
+    ];
+    let to: Vec<_> = links(&files, "src/lib.rs", "load").into_iter().map(|(to, _)| to.len()).collect();
+    assert_eq!(to, [0, 0, 0, 1]);
+}
+
 /// Sync: a function that another one returns gives another type now.
 #[test]
 fn a_sync_follows_what_a_function_returns() {

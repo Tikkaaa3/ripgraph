@@ -465,6 +465,20 @@ fn receiver_type<'a>(
         Some((ty, TySource::Hierarchy))
     };
 
+    // `Snippet::source(text).path(..)` with `use annotate_snippets::Snippet;`, here or in the file
+    // that this one has it from. What a further step gives is not known.
+    let outside_class = || {
+        let path = cx.path.filter(|_| src_file.language == Language::Rust)?;
+        let (first, more) = path.split_once('.').unwrap_or((path, ""));
+        let class = first.strip_suffix("()")?.rsplit_once("::")?.0.split("::").next()?;
+        let from = cx.file.file_imp_binds.and_then(|binds| binds.get(class)).map_or(*file_id, |(from, _)| from);
+        repo.rust_external_bindings.get(&from).filter(|names| names.contains(class)).map(|_| (class, more.is_empty()))
+    };
+    if let Some((class, is_only)) = outside_class().filter(|_| found.resolved.is_empty() && !found.has_known_external_type) {
+        found.has_known_external_type = true;
+        found.external_type_unproven = !is_only || cx.file.outside(&[class]) != CallResult::Outside;
+    }
+
     // PHP `parent::m()` names a class, never the type of a field called `$parent`.
     let inferred_type: Option<(String, TySource)> = if found.has_known_external_type
         || is_super_recv
