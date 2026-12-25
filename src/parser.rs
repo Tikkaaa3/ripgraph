@@ -2970,6 +2970,7 @@ fn push_children_cursor<'t>(
     node: Node<'t>,
     depth: usize,
     record_siblings: bool,
+    ids: &LangTables,
     cursor: &mut tree_sitter::TreeCursor<'t>,
     stack: &mut Vec<WalkEvent<'t>>,
     sibling_arena: &mut Vec<Node<'t>>,
@@ -2989,7 +2990,8 @@ fn push_children_cursor<'t>(
         if record_siblings {
             sibling_arena.push(ch);
         }
-        if ch.is_named() || ch.child_count() > 0 {
+        // A leaf of a kind that no rule reads is not entered.
+        if ch.child_count() > 0 || ch.is_named() && ids.kind_flags(ch.kind_id()) != 0 {
             stack.push(WalkEvent::Enter(ch, depth + 1, sib_start, i));
         }
         i += 1;
@@ -3098,6 +3100,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 node,
                 depth,
                 record_siblings,
+                ctx.ids,
                 &mut cursor,
                 &mut stack,
                 &mut ctx.sibling_arena,
@@ -3114,6 +3117,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 node,
                 depth,
                 record_siblings,
+                ctx.ids,
                 &mut cursor,
                 &mut stack,
                 &mut ctx.sibling_arena,
@@ -3134,6 +3138,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     node,
                     depth,
                     record_siblings,
+                    ctx.ids,
                     &mut cursor,
                     &mut stack,
                     &mut ctx.sibling_arena,
@@ -4039,6 +4044,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             node,
             depth,
             record_siblings,
+            ctx.ids,
             &mut cursor,
             &mut stack,
             &mut ctx.sibling_arena,
@@ -13407,14 +13413,11 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
             .find(|ch| matches!(ctx.kind_of(*ch), "argument_list" | "arguments"));
         found
     })?;
-    let mut cur = args.walk();
-    let mut n = 0usize;
-    for ch in args.named_children(&mut cur) {
-        let ck = ctx.kind_of(ch);
-        if matches!(ck, "comment" | "line_comment" | "block_comment") {
-            continue;
-        }
-        n += 1;
+    let mut n = args.named_child_count();
+    // Comments between them are nodes too.
+    if n > 0 && memchr::memchr(b'/', ctx.text(args).as_bytes()).is_some() {
+        let mut cur = args.walk();
+        n -= args.named_children(&mut cur).filter(|ch| matches!(ctx.kind_of(ch), "comment" | "line_comment" | "block_comment")).count();
     }
     Some(n.min(254) as u8)
 }
