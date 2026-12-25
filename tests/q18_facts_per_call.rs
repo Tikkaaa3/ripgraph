@@ -2290,3 +2290,85 @@ fn a_function_in_a_function_sees_the_locals_around_it() {
     assert_eq!(sure[..5], [to("Zip"), to("Zip"), to("Door"), to("Zip"), to("Door")]);
     assert!(found[5..].iter().all(|(_, result)| *result != CallResult::Linked), "{found:?}");
 }
+
+/// Kotlin: `is Zip ->`, `if (x is Zip)` and `if (x !is Zip) return` give the variable a type, on
+/// the lines where the check holds.
+#[test]
+fn a_variable_has_the_type_that_a_check_gives_it() {
+    let base = "package a\nclass Zip {\n    fun shut() {}\n}\nclass Zap {\n    fun shut() {}\n}\n";
+    let used = "package a
+class Use {
+    fun one(v: Any) {
+        when (v) {
+            is Zip -> v.shut()
+            is Zap -> {
+                v.shut()
+            }
+        }
+    }
+    fun two(v: Any, w: Any) {
+        if (v is Zip && (w is Zap)) {
+            v.shut()
+            w.shut()
+        }
+    }
+    fun three(v: Any): Boolean {
+        if (v !is Zip) return false
+        v.shut()
+        return true
+    }
+    fun four(v: Any) = v is Zip && v.shut()
+    fun five(v: Any) = when {
+        v is Zap -> v.shut()
+        else -> null
+    }
+    fun six(v: Any?): Any? = when (v) {
+        is Zip -> object : Runnable { override fun run() { v.shut() } }
+        else -> null
+    }
+}
+";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "shut");
+    let to = |name: &str| vec![format!("Base.kt:{name}::shut")];
+    let found: Vec<_> = found.into_iter().map(|(to, _)| to).collect();
+    assert_eq!(found, ["Zip", "Zap", "Zip", "Zap", "Zip", "Zip", "Zap", "Zip"].map(to));
+
+    // It says nothing about the calls after it.
+    let used = "package a\nclass Use {\n    fun one() {\n        val v = some()\n        if (v is Zip) {\n            v.shut()\n        }\n        v.shut()\n    }\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "shut");
+    assert_eq!(found[0].0, to("Zip"));
+    assert_eq!(found[1].1, CallResult::Guessed, "{found:?}");
+
+    // The check does not hold for these calls: a guess, and not a call of something outside.
+    let used = "package a
+class Use {
+    fun one(v: Any) {
+        when (v) {
+            is Zip, is Zap -> v.shut()
+            !is Zip -> v.shut()
+            else -> v.shut()
+        }
+    }
+    fun two(v: Any) {
+        if (v is Zip) {
+            println()
+        } else {
+            v.shut()
+        }
+        v.shut()
+    }
+    fun three(v: Any, w: Any) {
+        if (v !is Zip) {
+            println()
+        }
+        v.shut()
+        if (v is Zip || w is Zap) {
+            v.shut()
+        }
+    }
+}
+";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "shut");
+    assert_eq!(found.len(), 7);
+    assert!(found.iter().all(|(_, result)| *result == CallResult::Guessed), "{found:?}");
+}

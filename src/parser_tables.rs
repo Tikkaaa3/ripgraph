@@ -371,7 +371,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         ) => true,
         (
             Language::Kotlin,
-            "property_declaration" | "parameter" | "class_parameter" | "lambda_parameters" | "for_statement" | "catch_block",
+            "property_declaration" | "parameter" | "class_parameter" | "lambda_parameters" | "for_statement" | "catch_block" | "when_entry" | "is_expression",
         ) => true,
         (Language::Swift, "property_declaration" | "parameter" | "pattern" | "typealias_declaration" | "if_statement" | "guard_statement" | "while_statement" | "lambda_parameter") => true,
         _ => false,

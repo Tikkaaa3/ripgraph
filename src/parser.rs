@@ -2368,7 +2368,11 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     /// is not known. The first type of a name holds in the whole function, until another variable of
     /// the name has another one. See `type_on_line`.
     fn bind_in_block(&mut self, scope: String, var: &str, ty: &str) {
-        let lines = self.local_lines(var);
+        self.bind_on_these(scope, var, ty, self.local_lines(var), false);
+    }
+
+    /// `is_checked`: the type comes from a check of a variable that is declared somewhere else.
+    fn bind_on_these(&mut self, scope: String, var: &str, ty: &str, lines: (usize, usize), is_checked: bool) {
         let function = self.fn_nodes.last().map_or(0, |(node, _)| *node);
         let bound = |scope: &str| self.local_binding_index.get(scope).and_then(|names| names.get(var)).copied();
         if let Some(at) = bound(&scope) {
@@ -2379,7 +2383,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 return;
             }
             self.split_binding(at);
-            push_on_lines(&mut self.local_bindings[at].2, lines, ty);
+            let types = &mut self.local_bindings[at].2;
+            push_on_lines(types, lines, if is_checked { CHECKED } else { "" }, ty);
         } else if !ty.is_empty() {
             let name = name_hash(var);
             let untyped = self.untyped_locals.iter().filter(|(other, of, _)| *other == name && *of == function);
@@ -2392,7 +2397,9 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                         | "lambda_parameters" | "lambda_parameter" | "for_statement" | "catch_block"
                 )
             });
-            if types.is_empty() && !is_short && scope != CPP_LOOSE_BLOCK && !self.repeated_fns.contains(&scope) {
+            if is_checked {
+                push_on_lines(&mut types, lines, CHECKED, ty);
+            } else if types.is_empty() && !is_short && scope != CPP_LOOSE_BLOCK && !self.repeated_fns.contains(&scope) {
                 self.binding_lines.insert(self.local_bindings.len(), lines);
                 types.push_str(ty);
             } else {
@@ -2531,7 +2538,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             }
             *known = on_lines((from, to), known);
         }
-        push_on_lines(known, lines, ty);
+        push_on_lines(known, lines, "", ty);
     }
 
     /// `csharp_type_name`, for the type that a `using Group = Emby.SyncPlay.Group;` of the file stands for.
@@ -6041,6 +6048,71 @@ fn kotlin_value_path(value: Node, ctx: &ExtractCtx) -> Option<String> {
         _ => return None,
     };
     (path.len() < 200).then_some(path)
+}
+
+/// Kotlin: `is Zip -> value.open()` and `if (value is Zip) value.open()`. The variable has the type there.
+/// `if (value !is Zip) return`: after it.
+fn narrow_kotlin_type<'a, 't>(node: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
+    let part = |of: Node<'t>, at: usize| of.named_child(at as u32);
+    let rows = |of: Node<'t>| (of.start_position().row + 1, of.end_position().row + 1);
+    let is_not = |test: Node<'t>, from: usize| ctx.source[from..test.end_byte()].trim_start().starts_with("!is");
+    let narrowed = if ctx.kind_of(node) == "when_entry" {
+        let Some(subject) = ctx.parent_of(node).and_then(|when| part(when, 0)).filter(|n| ctx.kind_of(*n) == "when_subject") else { return };
+        let Some(test) = part(node, 0).filter(|n| ctx.kind_of(*n) == "type_test") else { return };
+        // `is Zip, is Zap ->` is neither one for sure.
+        let mut cursor = node.walk();
+        let conditions = node.children(&mut cursor).take_while(|n| ctx.kind_of(*n) != "->").filter(|n| n.is_named()).count();
+        if is_not(test, test.start_byte()) || conditions != 1 {
+            return;
+        }
+        let name = part(subject, 0).map(|n| if ctx.kind_of(n) == "variable_declaration" { part(n, 0).unwrap_or(n) } else { n });
+        name.zip(part(test, 0)).map(|(name, ty)| (name, ty, rows(node)))
+    } else {
+        let (Some(name), Some(ty)) = (part(node, 0), part(node, 1)) else { return };
+        let is_not = is_not(node, name.end_byte());
+        let mut test = node;
+        let mut lines = None;
+        while let Some(outer) = ctx.parent_of(test) {
+            match ctx.kind_of(outer) {
+                "parenthesized_expression" => {}
+                "binary_expression" => {
+                    let is_and = outer.child(1).is_some_and(|sign| ctx.text(sign) == "&&");
+                    let is_or = outer.child(1).is_some_and(|sign| ctx.text(sign) == "||");
+                    if !(if is_not { is_or } else { is_and }) {
+                        break;
+                    }
+                    // `value is Zip && value.open()`
+                    lines = Some(rows(outer));
+                }
+                "when_entry" if !is_not && part(outer, 0).is_some_and(|first| first.id() == test.id()) => lines = Some(rows(outer)),
+                "if_expression" if part(outer, 0).is_some_and(|first| first.id() == test.id()) => {
+                    let (Some(then), other) = (part(outer, 1), part(outer, 2)) else { break };
+                    if !is_not {
+                        // `if (value is Zip) value.open() else value.shut()` on one line.
+                        let is_apart = other.is_none_or(|other| rows(other).1 > rows(then).1);
+                        lines = is_apart.then(|| (rows(node).0, rows(then).1));
+                    } else if other.is_none() {
+                        let last = if ctx.kind_of(then) == "block" { part(then, then.named_child_count().saturating_sub(1)) } else { Some(then) };
+                        let leaves = last.is_some_and(|last| {
+                            matches!(ctx.text(last).split(|c: char| !c.is_alphanumeric()).next(), Some("return" | "throw" | "continue" | "break"))
+                        });
+                        let block = ctx.parent_of(outer).filter(|_| leaves);
+                        lines = block.map(|block| (rows(outer).1 + 1, rows(block).1)).filter(|(from, to)| from <= to);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+            test = outer;
+        }
+        lines.map(|lines| (name, ty, lines))
+    };
+    let Some((name, ty, lines)) = narrowed.filter(|(name, ..)| ctx.kind_of(*name) == "identifier") else { return };
+    let (name, ty) = (unquoted(ctx.text(name).trim()), clean_kotlin_swift_type_name(ctx.text(ty)));
+    if is_ident(name) && !ty.is_empty() {
+        let scope = if ctx.active_fn_stack.is_empty() { CPP_LOOSE_BLOCK.to_string() } else { ctx.current_caller() };
+        ctx.bind_on_these(scope, name, &ty, lines, true);
+    }
 }
 
 /// `(a, b)`, `a: Foo, b ->`, `for (a in list)`
@@ -11952,15 +12024,19 @@ const WHOLE_FUNCTION: (usize, usize) = (1, u32::MAX as usize);
 /// One of the types that `type_on_line` picks from.
 fn on_lines(lines: (usize, usize), ty: &str) -> String {
     let mut types = String::new();
-    push_on_lines(&mut types, lines, ty);
+    push_on_lines(&mut types, lines, "", ty);
     types
 }
 
-/// `on_lines` behind the other types of the name.
-fn push_on_lines(types: &mut String, (from, to): (usize, usize), ty: &str) {
+/// Stands before the lines of a type that a variable has only because of a check (`if (x is Zip)`).
+/// It says nothing about the variable on other lines.
+const CHECKED: &str = "?";
+
+/// `on_lines` behind the other types of the name. `mark` is `CHECKED` or nothing.
+fn push_on_lines(types: &mut String, (from, to): (usize, usize), mark: &str, ty: &str) {
     use std::fmt::Write;
     types.reserve(ty.len() + NEXT_BINDING.len_utf8() + 14);
-    let _ = write!(types, "{NEXT_BINDING}{from}-{to}:{ty}");
+    let _ = write!(types, "{NEXT_BINDING}{mark}{from}-{to}:{ty}");
 }
 
 /// The name that `delegate?.items.first` starts with.
@@ -12033,7 +12109,7 @@ pub(crate) fn type_on_line(types: &str, line: usize) -> Option<&str> {
     let mut best: Option<(usize, &str)> = None;
     for part in types.rsplit(NEXT_BINDING) {
         let Some((lines, ty)) = part.split_once(':') else { continue };
-        let Some((Ok(from), Ok(to))) = lines.split_once('-').map(|(from, to)| (from.parse::<usize>(), to.parse::<usize>())) else {
+        let Some((Ok(from), Ok(to))) = lines.trim_start_matches(CHECKED).split_once('-').map(|(from, to)| (from.parse::<usize>(), to.parse::<usize>())) else {
             continue;
         };
         if from <= line && line <= to && best.is_none_or(|(length, _)| to - from < length) {
@@ -12047,7 +12123,8 @@ pub(crate) fn type_on_line(types: &str, line: usize) -> Option<&str> {
 pub(crate) fn type_in_other_block(types: &str) -> Option<&str> {
     let names_class = |ty: &&str| !ty.starts_with('@');
     let Some(types) = types.strip_prefix(NEXT_BINDING) else { return Some(types).filter(names_class) };
-    types.rsplit(NEXT_BINDING).filter_map(|part| part.split_once(':')).map(|(_, ty)| ty).find(names_class)
+    let declared = types.rsplit(NEXT_BINDING).filter(|part| !part.starts_with(CHECKED));
+    declared.filter_map(|part| part.split_once(':')).map(|(_, ty)| ty).find(names_class)
 }
 
 /// Key prefix inside a `@destr:` tag marking an array element (`@destr:[]startTransition<-useTransition`):
@@ -13190,6 +13267,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 ctx.bind_local(&name, ty);
             }
         }
+        (Language::Kotlin, "when_entry" | "is_expression") if ctx.is_among_locals() => narrow_kotlin_type(node, ctx),
         (Language::Kotlin, "class_parameter") => {
             if let Some((pname, pty)) = extract_kotlin_param_name_and_type(node, ctx) {
                 ctx.bind_in_block(ctx.current_caller(), &pname, &pty);

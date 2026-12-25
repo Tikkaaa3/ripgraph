@@ -16,6 +16,10 @@ pub(super) fn on_type<'a>(
     let Some((mut type_name, ty_src, mut chain_cls)) = receiver_type(cx, receiver, found, barrel_cache) else {
         return;
     };
+    // Kotlin: `Any` has three members. For another one the type was narrowed, and the parser did not see how.
+    if src_file.language == Language::Kotlin && type_name == "Any" && !matches!(cx.callee_name.as_str(), "equals" | "hashCode" | "toString") {
+        return;
+    }
     if src_file.language == Language::Swift {
         // `HTTPClient.Response.make()`
         let path = &receiver.recv_raw.0;
