@@ -7,6 +7,9 @@ impl<'a> Call<'_, 'a> {
     /// around the call, imported by name, in the package of the file, imported with `.*`. None when
     /// nothing there fits the arguments, or when the file has the name from a library.
     pub(super) fn kotlin_in_scope(&self) -> Vec<&'a ResolverSymbol> {
+        if self.file.repo.syms_by_name.get(self.callee_name.as_str()).is_none() {
+            return Vec::new();
+        }
         let made = |s: &ResolverSymbol| {
             let (in_header, others) = self.kotlin_constructors(s);
             in_header || !others.is_empty()
@@ -164,6 +167,9 @@ impl<'a> Call<'_, 'a> {
         let &File { repo, src_file, .. } = self.file;
         if !self.src_is_test && hits.iter().any(|s| !s.is_test) {
             hits.retain(|s| !s.is_test);
+        }
+        if hits.len() < 2 {
+            return;
         }
         // Modules that do not know each other can use the same names in the same package.
         let module = kotlin_module(&src_file.path);

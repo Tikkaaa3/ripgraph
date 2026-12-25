@@ -157,23 +157,21 @@ pub(super) fn kotlin_module(path: &str) -> &str {
 
 /// The platforms of the source set of a Kotlin file, and where its name is in the path.
 fn kotlin_source_set(path: &str) -> Option<(u8, usize)> {
-    let segs: Vec<&str> = path.split('/').collect();
     let mut at = 0;
-    for (i, seg) in segs.iter().enumerate() {
-        let start = at;
-        at += seg.len() + 1;
-        // `<set>/src`, `<set>/test` (ktor layout) or `src/<set>Main` (Gradle default).
-        let set = if matches!(segs.get(i + 1), Some(&"src") | Some(&"test")) && i + 2 < segs.len() {
-            Some(*seg)
-        } else if i > 0 && segs[i - 1] == "src" {
+    // `<set>/src`, `<set>/test` (ktor layout) or `src/<set>Main` (Gradle default).
+    while let Some((seg, rest)) = path[at..].split_once('/') {
+        let set = if rest.starts_with("src/") || rest.starts_with("test/") {
+            Some(seg)
+        } else if path[..at].ends_with("/src/") || &path[..at] == "src/" {
             seg.strip_suffix("Main").or_else(|| seg.strip_suffix("Test"))
         } else {
             None
         };
         // A module directory before `src` (`okio/src/jvmMain`) names no set: keep looking.
         if let Some(platforms) = set.and_then(kotlin_platforms_of_set) {
-            return Some((platforms, start));
+            return Some((platforms, at));
         }
+        at += seg.len() + 1;
     }
     None
 }

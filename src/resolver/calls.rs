@@ -516,8 +516,6 @@ impl<'c, 'a> File<'c, 'a> {
         let id = member.file_id;
         id == *file_id
             || !member.file_private
-                && (src_file.language != Language::Kotlin
-                    || kotlin_platforms_compatible(&src_file.path, member, repo.path_of(member)))
                 && (file_imports.is_some_and(|set| set.contains(&id))
                     || match src_file.language {
                         Language::Swift => swift_targets.get(file_id) == swift_targets.get(&id),
@@ -527,6 +525,8 @@ impl<'c, 'a> File<'c, 'a> {
                         }
                         _ => true,
                     })
+                && (src_file.language != Language::Kotlin
+                    || kotlin_platforms_compatible(&src_file.path, member, repo.path_of(member)))
     }
 
     /// Swift: the type that a name with an owner (`HTTPClient::Response`) or a `typealias` means here.

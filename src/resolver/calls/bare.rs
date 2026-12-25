@@ -1153,6 +1153,9 @@ pub(super) fn kotlin_extensions<'a>(
         free_fn_return_types_by_name, kotlin_lambda_recv, kotlin_lambda_recv_by_file,
         ..
     } = repo;
+    if src_file.language != Language::Kotlin || found.resolved.is_empty() && syms_by_name.get(callee_name.as_str()).is_none() {
+        return;
+    }
     // Kotlin: receivers of the enclosing DSL lambdas (`param("x") { get { } }`: `Route`)
     // and their supertypes.
     // The receiver types of the enclosing DSL lambdas with their supertypes: all of them, and
@@ -1487,6 +1490,10 @@ impl<'a> Call<'_, 'a> {
             (Language::Swift, None) => true,
             _ => arg_count.is_none_or(|k| s.matches_arity(k)),
         };
+        // `println()`: nothing in the repo has the name.
+        if repo.syms_by_name.get(callee_name.as_str()).is_none() {
+            return Vec::new();
+        }
         let in_file = syms_by_file_name.get(&(*file_id, callee_name.as_str()));
         let mut scope = owner_caller;
         loop {
@@ -1514,7 +1521,7 @@ impl<'a> Call<'_, 'a> {
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|s| s.file_id != *file_id && file.extension_visible(s) && fits(s))
+                .filter(|s| s.file_id != *file_id && fits(s) && file.extension_visible(s))
                 .filter(|s| class.is_none() || s.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| owner == scope))
                 .filter(|s| file_by_id.get(&s.file_id).is_some_and(|f| languages_compatible(src_file.language, f.language)))
                 .collect();
