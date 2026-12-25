@@ -131,7 +131,7 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                             .unwrap_or(false)
                 })
                 .collect();
-            let effective_hits = if !prod_hits.is_empty() {
+            let mut effective_hits = if !prod_hits.is_empty() {
                 prod_hits
             } else if !src_is_test {
                 // Production code must NEVER fall back to test fixtures (`tests/...`)
@@ -139,6 +139,7 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             } else {
                 code_hits
             };
+            repo.without_cpp_overrides(src_file, &mut effective_hits);
             let nested_comp = if receiver.is_none()
                 && src_file.language.is_js()
             {

@@ -490,7 +490,7 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
             || (src_file.language == Language::JavaScript && callee_name.as_str() == "clone"))
     {
         if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
-            let same_file_methods: Vec<&ResolverSymbol> = list
+            let mut same_file_methods: Vec<&ResolverSymbol> = list
                 .iter()
                 .copied()
                 .filter(|dst| {
@@ -502,6 +502,7 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                         && (!is_rust_dot_call || dst.has_rust_self_param())
                 })
                 .collect();
+            repo.without_cpp_overrides(src_file, &mut same_file_methods);
             if same_file_methods.len() == 1 {
                 found.resolved.push((same_file_methods[0], 0.85, "same_file_method"));
             }
@@ -608,6 +609,7 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                     }
                 }
             }
+            repo.without_cpp_overrides(src_file, &mut imp_hits);
             if !imp_hits.is_empty() && at_most(1, &imp_hits) {
                 // Unknown-receiver heuristic dot-call: keep below `cycles` 0.80 confidence gate
                 found.resolved.extend(imp_hits.iter().map(|dst| (*dst, 0.72, "imported_file_method")));

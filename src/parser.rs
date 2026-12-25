@@ -5396,6 +5396,11 @@ fn extract_symbol<'a, 't>(
             }
         }
         Language::C | Language::Cpp => match kind {
+            // `virtual int size() const = 0;`: no other place defines it.
+            "field_declaration" => {
+                let name = cpp_pure_virtual_name(node, ctx)?;
+                Some((make_sym(&name, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx), false, true))
+            }
             "function_definition" => {
                 let decl = node.child_by_field_id(ctx.ids.f_declarator)?;
                 let raw_name = extract_c_declarator_name(decl, ctx)?;
@@ -9704,6 +9709,21 @@ fn extract_cpp_base_classes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
         }
     }
     out
+}
+
+/// The name of a function of a class that ends in `= 0`. Not of a field with that value.
+fn cpp_pure_virtual_name(field: Node, ctx: &ExtractCtx) -> Option<String> {
+    let value = field.named_child(field.named_child_count().checked_sub(1)? as u32)?;
+    if ctx.kind_of(value) != "number_literal" || ctx.text(value) != "0" {
+        return None;
+    }
+    let mut head = field.child_by_field_id(ctx.ids.f_declarator)?;
+    while matches!(ctx.kind_of(head), "pointer_declarator" | "reference_declarator") {
+        head = head.named_child(head.named_child_count().checked_sub(1)? as u32)?;
+    }
+    let name = head.child_by_field_id(ctx.ids.f_declarator).filter(|_| ctx.kind_of(head) == "function_declarator")?;
+    let is_name = matches!(ctx.kind_of(name), "field_identifier" | "identifier" | "operator_name");
+    extract_c_declarator_name(name, ctx).filter(|_| is_name)
 }
 
 /// Recursively unwrap C/C++ declarators (`pointer_declarator`, `reference_declarator`,

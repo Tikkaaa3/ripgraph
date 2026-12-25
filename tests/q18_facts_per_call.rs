@@ -2539,3 +2539,30 @@ fn a_cpp_object_is_made_from_a_variable_of_an_if_branch() {
     let found: Vec<_> = links(&files, "use.cc", "Box").into_iter().map(|(to, _)| to.join(",")).collect();
     assert_eq!(found, ["box.h:Box,box.h:Box::Box"]);
 }
+
+/// C++: `int count GUARDED_BY(mutex){0}; // text` is a field with a macro, and defines no function of that name.
+#[test]
+fn a_cpp_field_with_a_macro_has_its_type() {
+    let header = "#define GUARDED_BY(x) __attribute__((guarded_by(x)))\nclass Row { public: void show(); };\nclass Page { public: void show(); };\nclass Table {\n  int count GUARDED_BY(mutex){0}; // how many\n  Row* row GUARDED_BY(mutex);\n  void run() { row->show(); }\n};\n";
+    let files = [("table.h", header), ("table.cc", "#include \"table.h\"\nvoid Row::show() {}\nvoid Page::show() {}\n")];
+    assert_eq!(links(&files, "table.h", "show")[0].0, ["table.cc:Row::show"]);
+}
+
+/// C++: a pure virtual method is a method: no other place defines it.
+#[test]
+fn a_cpp_pure_virtual_method_is_a_method() {
+    let header = "class Shape {\n public:\n  virtual ~Shape() = default;\n  virtual int area() const = 0;\n  virtual Shape* next(int by) noexcept = 0;\n  virtual int measure_all() = 0;\n  int size = 0;\n  int (*hook)(int) = 0;\n  int plain(int a);\n};\nclass Circle : public Shape {\n public:\n  int area() const override { return 1; }\n  int measure_all() override { return 1; }\n};\nclass Other { public: int area() { return 2; } };\n";
+    let used = "#include \"shape.h\"\nint run(Shape& shape, Circle* circle, Unknown& some) {\n  circle->area();\n  shape.next(1)->area();\n  some.make()->measure_all();\n  return shape.area();\n}\n";
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("shape.h", header), ("use.cc", used)]);
+    let mut names: Vec<_> = store.all_symbols().unwrap().into_iter().filter(|s| s.qualified_name.starts_with("Shape::")).map(|s| (s.start_line, s.name)).collect();
+    names.sort();
+    assert_eq!(names, [(3, "~Shape"), (4, "area"), (5, "next"), (6, "measure_all")].map(|(line, name)| (line, name.to_string())));
+    let files = [("shape.h", header), ("use.cc", used)];
+    let to = |callee: &str| links(&files, "use.cc", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    let both = "shape.h:Circle::area,shape.h:Shape::area";
+    assert_eq!(to("area"), ["shape.h:Circle::area", both, both]);
+    assert_eq!(to("next"), ["shape.h:Shape::next"]);
+    // The type of `make()` is not known, and one method and what overrides it have the name.
+    assert_eq!(to("measure_all"), ["shape.h:Circle::measure_all,shape.h:Shape::measure_all"]);
+}

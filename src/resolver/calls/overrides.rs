@@ -93,7 +93,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let &File { repo, src_file, .. } = file;
     let &Repo {
         file_by_id, syms_by_name, syms_by_type_method, methods_by_class_id, subclasses_by_base,
-        resolved_subs_by_sym_id, java_overload_params, cpp_class_of, sym_by_file_qname,
+        resolved_subs_by_sym_id, java_overload_params,
         ..
     } = repo;
     // Polymorphic dispatch: when a call resolves to a base-class method (e.g.
@@ -110,12 +110,14 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         let mut poly_overrides: Vec<&ResolverSymbol> = Vec::new();
         let mut existing_ids: HashSet<i64> = found.resolved.iter().map(|(s, _, _)| s.id).collect();
         for (dst, _w, reason) in &found.resolved {
+            // C++: the name led to the method, whatever type the receiver seemed to have.
+            let by_name = src_file.language.is_c() && matches!(*reason, "imported_file_method" | "same_file_method" | "unique_global");
             // A Java static method (`ImmutableMultiset.copyOf`) is hidden by a subclass's
             // same-signature one, never overridden.
             if dst.kind != SymbolKind::Method
                 || anon_super.is_some()
                 || (dst.is_static() && src_file.language == Language::Java)
-                || !matches!(
+                || !by_name && !matches!(
                     *reason,
                     "typed_recv_scoped"
                         | "typed_recv_global"
@@ -155,12 +157,8 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 below.add(ov, (src_file.language == Language::Java).then_some(df.path.as_str()))
             };
             // C++: the name of a class in a namespace is not the one a subclass gives.
-            let owner_id = || {
-                let inside = || sym_by_file_qname.get(&(dst.file_id, base_owner)).map(|class| class.id);
-                cpp_class_of.get(&dst.id).copied().flatten().or_else(inside)
-            };
-            let by_owner = src_file.language.is_c() && found.dispatch_type.is_none();
-            let root = found.dispatch_class_id.or_else(|| by_owner.then(owner_id).flatten());
+            let by_owner = by_name || src_file.language.is_c() && found.dispatch_type.is_none();
+            let root = found.dispatch_class_id.filter(|_| !by_name).or_else(|| by_owner.then(|| repo.cpp_owner(dst)).flatten());
             if let Some(root_cls_id) = root {
                 if !resolved_subs_by_sym_id.contains_key(&root_cls_id) {
                     continue;

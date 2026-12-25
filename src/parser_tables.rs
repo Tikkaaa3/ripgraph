@@ -664,6 +664,10 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "local_function_statement",
         ) => true,
         (
+            Language::Cpp,
+            "field_declaration",
+        ) => true,
+        (
             Language::C | Language::Cpp,
             "function_definition"
             | "struct_specifier"

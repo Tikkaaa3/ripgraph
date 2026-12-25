@@ -474,7 +474,7 @@ fn a_cpp_method_outside_its_class_calls_its_own_members() {
 
 #[test]
 fn a_cpp_pure_virtual_leads_to_what_implements_it() {
-    assert_eq!(shapes("void go(Shape& s) { s.Area(); }", "Area"), ["shapes.cpp:Square::Area"]);
+    assert_eq!(shapes("void go(Shape& s) { s.Area(); }", "Area"), ["shapes.cpp:Square::Area", "shapes.h:Shape::Area"]);
     assert_eq!(shapes("void go(Other& s) { s.Area(); }", "Area"), ["shapes.h:Other::Area"]);
 }
 

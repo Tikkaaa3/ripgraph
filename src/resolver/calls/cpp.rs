@@ -14,6 +14,41 @@ fn cpp_held(ty: &str) -> Option<&str> {
     ty.split_once('<')?.1.strip_suffix('>')
 }
 
+impl<'a> Repo<'a> {
+    /// C++: the class that has the member.
+    pub(super) fn cpp_owner(&self, member: &ResolverSymbol) -> Option<i64> {
+        let inside = || Some(self.sym_by_file_qname.get(&(member.file_id, member.qualified_name().rsplit_once_cc()?.0))?.id);
+        self.cpp_class_of.get(&member.id).copied().flatten().or_else(inside)
+    }
+
+    /// C++: the members of one name without those that override another one of them. A name guess that
+    /// means `Shape::area` finds `Circle::area` below it too.
+    pub(super) fn without_cpp_overrides(&self, src_file: &FileRecord, members: &mut Vec<&'a ResolverSymbol>) {
+        if !src_file.language.is_c() || !(2..=8).contains(&members.len()) {
+            return;
+        }
+        let owners: Vec<Option<i64>> = members.iter().map(|member| self.cpp_owner(member)).collect();
+        let is_below_another = |class: i64| {
+            let mut above = vec![class];
+            let mut at = 0;
+            while let Some(class) = above.get(at) {
+                at += 1;
+                for &base in self.resolved_bases_by_sym_id.get(class).into_iter().flatten() {
+                    if owners.contains(&Some(base)) {
+                        return true;
+                    }
+                    if !above.contains(&base) {
+                        above.push(base);
+                    }
+                }
+            }
+            false
+        };
+        let mut owner = owners.iter();
+        members.retain(|_| !owner.next().copied().flatten().is_some_and(is_below_another));
+    }
+}
+
 impl<'a> Call<'_, 'a> {
     /// The type whose member is called on a value of type `ty`. Follows `using` and `typedef`
     /// names and the `->` of a pointer class. No type for a member of the library, with whether it
