@@ -195,33 +195,36 @@ const LARGE_PARSE_MIN: i64 = 64 * 1024;
 /// files to slow Prometheus and Laravel by half or more.
 const LARGE_PARSE_BUDGET: i64 = 1024 * 1024;
 
-/// What a file counts against [`LARGE_PARSE_BUDGET`]: its bytes, or half of them for a Swift, Java,
-/// C or C++ file once there are 12 parse threads. The budget caps tree memory, and the trees of
-/// these languages hold 0.20 to 0.24 nodes per source byte against 0.32 for PHP and 0.34 to 0.49 for
-/// JavaScript, so two MiB of them stay near the trees one MiB of JavaScript builds. On a many-core
-/// machine one MiB serialized swift-package-manager (40 files over 64 KiB, 5.8 MB; wall time doubled
-/// with most threads idle) and redis (55 files, 8.6 of its 15.9 MB). A two-MiB budget for every
-/// language raised the three.js peak by 65 MB on 16 threads, so the denser languages keep one MiB.
+/// What a file counts against [`LARGE_PARSE_BUDGET`]: its bytes, or fewer once there are 12 parse
+/// threads: half of them for a Swift or Java file, four fifths for a C or C++ file. The budget caps
+/// tree memory, and the trees of these languages hold 0.20 to 0.24 nodes per source byte against 0.32
+/// for PHP and 0.34 to 0.49 for JavaScript. On a many-core machine one MiB serialized
+/// swift-package-manager (40 files over 64 KiB, 5.8 MB; wall time doubled with most threads idle) and
+/// redis (55 files, 8.6 of its 15.9 MB). Half for C++ took 62 MB for fmt instead of 42. A two-MiB
+/// budget for every language raised the three.js peak by 65 MB on 16 threads, so the denser languages
+/// keep one MiB.
 fn large_parse_cost(rel_path: &str, size: i64) -> i64 {
-    let sparse = matches!(
-        rel_path.rsplit_once('.').map(|(_, extension)| extension),
-        Some("swift" | "java" | "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx")
-    );
-    if sparse && rayon::current_num_threads() >= 12 {
-        size / 2
-    } else {
-        size
+    if rayon::current_num_threads() < 12 {
+        return size;
+    }
+    match rel_path.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("swift" | "java") => size / 2,
+        Some("c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx") => size * 4 / 5,
+        _ => size,
     }
 }
 
 #[test]
-fn c_files_count_half_only_with_many_threads() {
+fn sparse_files_count_less_with_many_threads() {
     let cost = |threads: usize, path: &str| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         pool.install(|| large_parse_cost(path, 200_000))
     };
-    for path in ["src/server.c", "src/server.h", "a.cpp", "b/A.java", "A.swift"] {
+    for path in ["b/A.java", "A.swift"] {
         assert_eq!((cost(16, path), cost(8, path)), (100_000, 200_000), "{path}");
+    }
+    for path in ["src/server.c", "src/server.h", "a.cpp"] {
+        assert_eq!((cost(16, path), cost(8, path)), (160_000, 200_000), "{path}");
     }
     for path in ["build/three.js", "a.php", "a.go", "cpp", "src/a.cs"] {
         assert_eq!(cost(16, path), 200_000, "{path}");
