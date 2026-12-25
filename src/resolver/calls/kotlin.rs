@@ -440,7 +440,10 @@ impl<'a> Call<'_, 'a> {
                 ty => Some(ty.to_string()),
             }
         };
-        let on_class = |class: &str| all.iter().filter(|f| self.kotlin_is_below(class, f.on)).collect::<Vec<_>>();
+        let on_class = |class: &str| {
+            let class = KotlinClass::of(class);
+            all.iter().filter(|f| self.kotlin_is_below(&class, f.on)).collect::<Vec<_>>()
+        };
         if let Some(on) = on {
             let mut path = on.replace('/', ".");
             // A local comes before what the lambdas around it run on.
@@ -493,51 +496,50 @@ impl<'a> Call<'_, 'a> {
     /// The members that take the arguments of the type `ty`. All of `Parameters.Builder` has to fit the owner of one.
     pub(super) fn kotlin_members_of(&self, ty: &str) -> Vec<&'a ResolverSymbol> {
         let &Repo { file_by_id, syms_by_type_method, .. } = self.file.repo;
-        let full = ty.split('<').next().unwrap_or(ty).replace('.', "::");
+        let full = ty.split('<').next().unwrap_or(ty);
+        let full = if full.contains('.') { std::borrow::Cow::Owned(full.replace('.', "::")) } else { full.into() };
         let is_of_it = |s: &ResolverSymbol| {
             let owner = s.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner);
-            !full.contains("::") || owner.strip_suffix(full.as_str()).is_some_and(|around| around.is_empty() || around.ends_with("::"))
+            !full.contains("::") || owner.strip_suffix(full.as_ref()).is_some_and(|around| around.is_empty() || around.ends_with("::"))
         };
         let is_kotlin = |s: &ResolverSymbol| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin);
         let named = syms_by_type_method.get(&(short_class(&full), self.callee_name.as_str())).into_iter().flatten().copied();
         named.filter(|s| !s.is_kt_ext() && Some(s.id) != self.src_sym_id && self.fits_args(s) && is_kotlin(s) && is_of_it(s)).collect()
     }
 
-    fn kotlin_is_below(&self, class: &str, other: &str) -> bool {
-        let short = short_class(class);
-        let above = self.file.recv_types.above(class);
-        if short == other || above.contains(&other) {
-            return true;
+    fn kotlin_is_below<'s>(&'s self, class: &KotlinClass<'_, 's>, other: &str) -> bool {
+        class.short == other || class.above.get_or_init(|| self.kotlin_above(class.name, class.short)).contains(&other)
+    }
+
+    fn kotlin_above(&self, class: &str, short: &str) -> Vec<&str> {
+        let mut above = self.file.recv_types.above(class).to_vec();
+        if !above.is_empty() {
+            return above;
         }
         // One of several classes of that name.
         let &Repo { syms_by_name, resolved_bases_by_sym_id, sym_by_id, .. } = self.file.repo;
-        let mut open: Vec<i64> = Vec::new();
-        if above.is_empty() {
-            open.extend(syms_by_name.get(short).into_iter().flatten().filter(|s| self.file.repo.is_class_like(s)).map(|s| s.id));
-        }
+        let named = syms_by_name.get(short).into_iter().flatten();
+        let mut open: Vec<i64> = named.filter(|s| self.file.repo.is_class_like(s)).map(|s| s.id).collect();
         let mut at = 0;
         while at < open.len() && open.len() < 32 {
             for base in resolved_bases_by_sym_id.get(&open[at]).into_iter().flatten().filter_map(|base| sym_by_id.get(base)) {
-                if base.name() == other {
-                    return true;
-                }
+                above.push(base.name());
                 if !open.contains(&base.id) {
                     open.push(base.id);
                 }
             }
             at += 1;
         }
-        false
+        above
     }
 
     /// What the lambda gets in `send(0)` or `send(it)`, where `send` is called on the type `on`.
     fn kotlin_lambda_type(&self, on: Option<&str>, owner: Option<&str>, step: &str) -> Option<&'a str> {
         let (name, index) = step.strip_suffix(')')?.split_once('(')?;
         let all = self.file.repo.kotlin_lambda_fns.get(name)?;
-        let fits = |f: &&KotlinLambdaFn| match on {
-            Some(class) => self.kotlin_is_below(class, f.on),
-            None => owner.is_some_and(|owner| self.kotlin_is_below(owner, f.on)) || !f.is_member && self.file.kotlin_fn_visible(f.file, name),
-        };
+        let class = on.or(owner).map(KotlinClass::of);
+        let is_below = |f: &KotlinLambdaFn| class.as_ref().is_some_and(|class| self.kotlin_is_below(class, f.on));
+        let fits = |f: &&KotlinLambdaFn| is_below(f) || on.is_none() && !f.is_member && self.file.kotlin_fn_visible(f.file, name);
         let handed = handed_to_lambda(all.iter().filter(fits), index);
         // `fun <T> T.use(block: (T) -> R)`
         let of_any = || handed_to_lambda(all.iter().filter(|f| f.on == "*"), index);
@@ -789,10 +791,25 @@ pub(super) fn lambdas_from(lambdas: &str) -> impl Iterator<Item = (&str, &str)> 
     })
 }
 
+/// A class with the names of all that it is below, which are looked up once.
+struct KotlinClass<'c, 's> {
+    name: &'c str,
+    short: &'c str,
+    above: std::cell::OnceCell<Vec<&'s str>>,
+}
+
+impl<'c> KotlinClass<'c, '_> {
+    fn of(name: &'c str) -> Self {
+        KotlinClass { name, short: short_class(name), above: Default::default() }
+    }
+}
+
 /// `Page` for `site.Page<T>`.
 pub(super) fn short_class(ty: &str) -> &str {
-    let plain = ty.split('<').next().unwrap_or(ty);
-    plain.rsplit(['.', ':']).next().unwrap_or(plain)
+    let bytes = ty.as_bytes();
+    let end = bytes.iter().position(|b| *b == b'<').unwrap_or(bytes.len());
+    let start = bytes[..end].iter().rposition(|b| matches!(b, b'.' | b':')).map_or(0, |at| at + 1);
+    &ty[start..end]
 }
 
 /// The name of a step that is a call, and its only type argument: `read` and `Page` of `read<Page>()`.

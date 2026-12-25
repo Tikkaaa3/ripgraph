@@ -1339,9 +1339,9 @@ pub(super) fn kotlin_extensions<'a>(
                     && !s.is_kt_ext()
                     && Some(s.id) != src_sym_id
                     && !cx.closed_here(s)
-                    && cx.fits_args(s)
                     && cx.file.kotlin_fn_visible(s.file_id, callee_name.as_str())
                     && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
+                    && cx.fits_args(s)
             });
         fn owner(s: &ResolverSymbol) -> Option<&str> {
             (s.kind == SymbolKind::Method)
@@ -1366,7 +1366,6 @@ pub(super) fn kotlin_extensions<'a>(
                 .filter(|s| {
                     s.is_kt_ext()
                         && Some(s.id) != src_sym_id
-                        && cx.fits_args(s)
                         && file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Kotlin)
                         && match (hint, ext_ty(s)) {
                             (None, _) => true,
@@ -1375,6 +1374,7 @@ pub(super) fn kotlin_extensions<'a>(
                                 generic(e) || e == "Any" || hint_types.contains(&e) || is_below(e, s) || (hint_is_repo && !known_class_names.contains(e))
                             }
                         }
+                        && cx.fits_args(s)
                 })
                 .collect()
         };
@@ -1446,8 +1446,8 @@ pub(super) fn kotlin_extensions<'a>(
         let is_open = |t: &str| !matches!(t, "ByteArray" | "CharArray" | "IntArray" | "LongArray" | "Array" | "Regex" | "StringBuilder");
         if hits.is_empty() && found.resolved.is_empty() && library.is_some_and(is_open) {
             // The type may be below that of an extension: no proof that the call leaves the repo.
-            let mut others = all.into_iter().flatten().filter(|s| s.is_kt_ext() && cx.fits_args(s));
-            found.external_type_unproven |= others.any(|s| ext_ty(s).is_some_and(|e| !known_class_names.contains(e)) && cx.file.extension_visible(s));
+            let mut others = all.into_iter().flatten().filter(|s| ext_ty(s).is_some_and(|e| !known_class_names.contains(e)));
+            found.external_type_unproven |= others.any(|s| s.is_kt_ext() && cx.file.extension_visible(s) && cx.fits_args(s));
         }
         cx.kotlin_closest(&mut hits, |s| s);
         if hits.len() == 1 {

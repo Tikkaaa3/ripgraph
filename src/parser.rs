@@ -6086,12 +6086,12 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
 
 /// Whether a property has the name of the constructor parameter: `class Zip(sink: Sink) { val sink = Buffered(sink) }`.
 fn kotlin_property_hides(parameter: Node, name: &str, ctx: &ExtractCtx) -> bool {
-    let class = parameter.parent().and_then(|list| list.parent()).and_then(|constructor| constructor.parent());
-    let mut cursor = parameter.walk();
-    let is_property = parameter.children(&mut cursor).any(|part| matches!(ctx.text(part), "val" | "var"));
-    let Some(class) = class.filter(|_| !is_property) else { return false };
-    let mut cursor = class.walk();
-    let Some(body) = class.named_children(&mut cursor).find(|part| ctx.kind_of(*part) == "class_body") else { return false };
+    if ctx.text(parameter).split_whitespace().take_while(|word| !word.contains(':')).any(|word| matches!(word, "val" | "var")) {
+        return false;
+    }
+    let class = ctx.parent_of(parameter).and_then(|list| ctx.parent_of(list)).and_then(|constructor| ctx.parent_of(constructor));
+    let body = class.and_then(|class| class.named_child(class.named_child_count().saturating_sub(1) as u32));
+    let Some(body) = body.filter(|body| ctx.kind_of(*body) == "class_body") else { return false };
     let mut cursor = body.walk();
     let mut properties = body.named_children(&mut cursor).filter(|part| ctx.kind_of(*part) == "property_declaration");
     properties.any(|property| extract_kotlin_prop_name_and_type(property, ctx).is_some_and(|(of, _)| of == name))
@@ -6558,8 +6558,9 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
 
 /// The arguments of a Kotlin call that show their type or have a name, for `kotlin_overload`.
 fn kotlin_args<'t>(call: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Box<str>> {
-    let mut args = String::from(crate::kotlin_overload::KOTLIN_ARGS);
-    let mut shows = false;
+    let mut args = String::new();
+    // How many came before the first one that shows something.
+    let mut unknown = 0;
     let mut add = |name: Option<&str>, value: Option<Node<'t>>| {
         let shown = value.and_then(|value| match ctx.kind_of(value) {
             "call_expression" => made_kotlin_class(value, ctx),
@@ -6571,8 +6572,15 @@ fn kotlin_args<'t>(call: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Box<str>>
             _ => None,
         });
         let shape = shown.as_deref().unwrap_or_else(|| value.map_or("?", |value| crate::kotlin_overload::shape(ctx.kind_of(value), ctx.text(value))));
-        shows |= name.is_some() || shape != "?";
-        if !args.ends_with(':') {
+        if args.is_empty() {
+            if name.is_none() && shape == "?" {
+                unknown += 1;
+                return;
+            }
+            args.reserve(32);
+            args.push_str(crate::kotlin_overload::KOTLIN_ARGS);
+            (0..unknown).for_each(|_| args.push_str("?,"));
+        } else {
             args.push(',');
         }
         if let Some(name) = name {
@@ -6582,25 +6590,37 @@ fn kotlin_args<'t>(call: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Box<str>>
         args.push_str(shape);
     };
     // `get("/a") { }` is a call around `get("/a")`.
-    let outer = ctx.parent_of(call).filter(|outer| ctx.kind_of(*outer) == "call_expression" && outer.named_child(0) == Some(call));
+    let is_called = |outer: &Node| ctx.kind_of(*outer) == "call_expression" && outer.start_byte() == call.start_byte();
+    let outer = ctx.parent_of(call).filter(is_called);
+    let mut add_arg = |arg: Node<'t>| {
+        if ctx.kind_of(arg) == "annotated_lambda" {
+            return add(None, Some(arg));
+        }
+        let count = arg.named_child_count() as u32;
+        let last = arg.named_child(count.saturating_sub(1));
+        let first = if count > 1 && ctx.text(arg).contains('=') { arg.named_child(0) } else { None };
+        let name = first.filter(|name| ctx.kind_of(*name) == "identifier");
+        add(name.map(|name| ctx.text(name)), last);
+    };
     for part in [Some(call), outer].into_iter().flatten() {
-        let mut cur = part.walk();
-        for given in part.named_children(&mut cur) {
+        // The first child is what is called.
+        for given in (1..part.named_child_count() as u32).filter_map(|at| part.named_child(at)) {
             match ctx.kind_of(given) {
-                "annotated_lambda" => add(None, Some(given)),
+                "annotated_lambda" => add_arg(given),
                 "value_arguments" => {
-                    let mut cur = given.walk();
-                    for arg in given.named_children(&mut cur).filter(|arg| ctx.kind_of(*arg) == "value_argument") {
-                        let last = arg.named_child(arg.named_child_count().saturating_sub(1) as u32);
-                        let name = arg.named_child(0).filter(|_| arg.named_child_count() > 1 && ctx.text(arg).contains('='));
-                        add(name.filter(|name| ctx.kind_of(*name) == "identifier").map(|name| ctx.text(name)), last);
+                    let is_arg = |arg: &Node| ctx.kind_of(*arg) == "value_argument";
+                    // A walk costs more than to count a few children.
+                    if given.named_child_count() < 5 {
+                        (0..given.named_child_count() as u32).filter_map(|at| given.named_child(at)).filter(is_arg).for_each(&mut add_arg);
+                    } else {
+                        given.named_children(&mut given.walk()).filter(is_arg).for_each(&mut add_arg);
                     }
                 }
                 _ => {}
             }
         }
     }
-    shows.then(|| args.into())
+    Some(args).filter(|args| !args.is_empty()).map(Into::into)
 }
 
 /// How many parameters a Kotlin lambda names: two for `{ (a, b), c -> .. }`.
@@ -6699,9 +6719,7 @@ fn kotlin_implicit_receivers(ctx: &ExtractCtx) -> Option<String> {
             continue;
         };
         let name_node = if ctx.kind_of(f) == "navigation_expression" {
-            let mut cur = f.walk();
-            let last = f.named_children(&mut cur).last();
-            last
+            f.named_child(f.named_child_count().saturating_sub(1) as u32)
         } else {
             Some(f)
         };
@@ -6715,12 +6733,14 @@ fn kotlin_implicit_receivers(ctx: &ExtractCtx) -> Option<String> {
         found += 1;
     }
     let extended = of_property.filter(|_| ctx.active_fn_stack.is_empty()).map(|ty| clean_kotlin_swift_type_name(ctx.text(ty)));
-    if !ctx.scope_stack.is_empty() || extended.is_some() {
-        let class = extended.filter(|ty| !ty.is_empty()).unwrap_or_else(|| ctx.scope_stack.join("::"));
-        let is_of_class = |function: &String| function.strip_prefix(class.as_str()).is_some_and(|name| name.starts_with("::"));
-        if !class.is_empty() && !ctx.active_fn_stack.last().is_some_and(is_of_class) {
-            add(&mut out, &format!("{class}/this"));
-        }
+    let is_of_class = |function: &String| {
+        let parts = ctx.scope_stack.iter();
+        parts.fold(Some(function.as_str()), |rest, class| rest?.strip_prefix(class.as_str())?.strip_prefix("::")).is_some()
+    };
+    if let Some(class) = extended.filter(|class| !class.is_empty()) {
+        add(&mut out, &format!("{class}/this"));
+    } else if !ctx.scope_stack.is_empty() && !ctx.active_fn_stack.last().is_some_and(is_of_class) {
+        add(&mut out, &format!("{}/this", ctx.scope_stack.join("::")));
     }
     Some(out).filter(|out| !out.is_empty())
 }
