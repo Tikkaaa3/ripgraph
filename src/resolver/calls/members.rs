@@ -61,13 +61,13 @@ pub(super) fn link_call<'c>(
     results: &mut CallResults,
 ) {
     let language = cx.file.src_file.language;
-    let mut found = Found::default();
-    let ended = match cx.receiver {
-        // Resolved only by the Kotlin extension tier.
-        _ if cx.kt_infix => None,
-        Some(recv) => on_receiver(cx, recv, &mut found, barrel_cache),
-        None => without_receiver(cx, &mut found, barrel_cache),
-    };
+    let known = cx.file.call_links.borrow_mut().remove(&cx.number);
+    let (ended, mut found) = known.unwrap_or_else(|| {
+        let mut found = Found::default();
+        // A Kotlin infix call is resolved only by the extension tier.
+        let ended = if cx.kt_infix { None } else { cx.find(&mut found, barrel_cache) };
+        (ended, found)
+    });
     if let Some(result) = ended {
         results.set(result);
         return;

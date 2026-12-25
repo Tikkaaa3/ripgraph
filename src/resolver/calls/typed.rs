@@ -315,7 +315,9 @@ fn receiver_type<'a>(
     // Java: the class a chain's last call returns when it is nested in that call's
     // owner (`Tailer.builder()` returns `Tailer::Builder`, not another `Builder`).
     let mut chain_cls: Option<&ResolverSymbol> = None;
-    let java_csharp_chain_type: Option<(String, TySource)> = if matches!(
+    let is_open = found.resolved.is_empty() && !found.has_known_external_type && !is_super_recv && closure_ty.is_none();
+    let csharp_type = if is_open { cx.csharp_receiver_type(&recv_raw, barrel_cache) } else { None };
+    let java_csharp_chain_type: Option<(String, TySource)> = if csharp_type.is_none() && matches!(
         src_file.language,
         Language::Java
             | Language::CSharp
@@ -497,7 +499,7 @@ fn receiver_type<'a>(
             .or_else(cpp_scope)
             .or_else(swift_type)
             .or_else(member_type)
-            .or_else(|| cx.csharp_receiver_type(&recv_raw, barrel_cache))
+            .or(csharp_type)
             .or(java_csharp_chain_type)
             // Go `tt.policy.M()`
             .or_else(|| is_go_field.then(|| cx.go_path_type(&recv_raw, caller_owner_ref)).flatten())

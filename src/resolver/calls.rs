@@ -414,10 +414,14 @@ pub(super) struct File<'c, 'a> {
     calls: Option<crate::callblob::CallsByNumber<'c>>,
     /// The line and the number of each call, in that order.
     calls_by_line: std::cell::OnceCell<Vec<(u32, u32)>>,
-    /// The types that calls give, by number. A call that is being looked at has none yet.
-    call_types: std::cell::RefCell<HashMap<usize, Option<String>>>,
+    /// The types that calls give, by number. `None` for a call that is being looked at.
+    call_types: std::cell::RefCell<HashMap<usize, Option<Option<String>>>>,
+    /// What was found for them on the way: their links need it again.
+    call_links: std::cell::RefCell<HashMap<usize, (Option<CallResult>, Found<'a>)>>,
     /// How many calls and variables wait for the type of another one.
     waiting: std::cell::Cell<u8>,
+    /// A type was not looked up, because it waits for itself or too many others do.
+    is_cut: std::cell::Cell<bool>,
     ignored_calls: &'c HashSet<&'static str>,
     // `file_imports` in path order, for the lookups that go through them: a set of file ids has
     // another order in every fresh index, and so would the matches.
@@ -674,6 +678,7 @@ pub(super) struct Call<'c, 'a> {
     is_element: bool,
     /// Rust and C++: the number of the call whose result is the receiver.
     made_receiver: Option<usize>,
+    number: usize,
     /// Swift: the path to the receiver when there is a call in it.
     swift_value: Option<&'c str>,
     /// C#: a receiver without a name, `(await a.Load()).Run()`.
@@ -893,6 +898,7 @@ impl<'c, 'a> Call<'c, 'a> {
             path,
             is_element,
             made_receiver,
+            number,
             swift_value,
             csharp_value,
             recv_elements,
@@ -914,36 +920,48 @@ impl<'c, 'a> Call<'c, 'a> {
     pub(super) fn type_of_call(&self, number: usize, barrel_cache: &mut BarrelCache) -> Option<String> {
         let file = self.file;
         if let Some(known) = file.call_types.borrow().get(&number) {
-            return known.clone();
+            file.is_cut.set(file.is_cut.get() || known.is_none());
+            return known.clone().flatten();
         }
         let raw = file.calls.as_ref()?.get(number)?;
         let waiting = file.waiting.get();
         if waiting > 12 {
+            file.is_cut.set(true);
             return None;
         }
         // `auto tx = tx.next()` waits for itself.
         file.call_types.borrow_mut().insert(number, None);
         file.waiting.set(waiting + 1);
-        let ty = Call::new(file, raw, number).returned_type(barrel_cache);
+        let was_cut = file.is_cut.replace(false);
+        let call = Call::new(file, raw, number);
+        let element = if file.src_file.language == Language::Cpp { call.cpp_held_element(barrel_cache) } else { None };
+        let ty = element.or_else(|| {
+            let mut found = Found::default();
+            let ended = call.find(&mut found, barrel_cache);
+            let ty = call.returned_type(&found);
+            if !file.is_cut.get() {
+                file.call_links.borrow_mut().insert(number, (ended, found));
+            }
+            ty
+        });
+        file.is_cut.set(was_cut || file.is_cut.get());
         file.waiting.set(waiting);
-        file.call_types.borrow_mut().insert(number, ty.clone());
+        file.call_types.borrow_mut().insert(number, Some(ty.clone()));
         ty
     }
 
-    fn returned_type(&self, barrel_cache: &mut BarrelCache) -> Option<String> {
-        let &File { repo, src_file, .. } = self.file;
-        if src_file.language == Language::Cpp {
-            if let Some(element) = self.cpp_held_element(barrel_cache) {
-                return Some(element);
-            }
-        }
-        let mut found = Found::default();
+    /// The declarations that the call can reach. The result when the search ends here.
+    fn find(&self, found: &mut Found<'a>, barrel_cache: &mut BarrelCache) -> Option<CallResult> {
         match self.receiver {
-            Some(recv) => on_receiver(self, recv, &mut found, barrel_cache),
-            None => without_receiver(self, &mut found, barrel_cache),
-        };
+            Some(recv) => on_receiver(self, recv, found, barrel_cache),
+            None => without_receiver(self, found, barrel_cache),
+        }
+    }
+
+    fn returned_type(&self, found: &Found<'a>) -> Option<String> {
+        let &File { repo, src_file, .. } = self.file;
         if src_file.language == Language::CSharp {
-            return self.csharp_result(&found);
+            return self.csharp_result(found);
         }
         if src_file.language == Language::Cpp {
             if found.resolved.is_empty() {
@@ -1288,7 +1306,9 @@ pub(super) fn resolve_file<'a>(
         calls: matches!(src_file.language, Language::Rust | Language::Cpp | Language::CSharp).then(|| calls.by_number()),
         calls_by_line: Default::default(),
         call_types: Default::default(),
+        call_links: Default::default(),
         waiting: Default::default(),
+        is_cut: Default::default(),
         ignored_calls,
         ordered_imports: std::cell::OnceCell::new(),
     };

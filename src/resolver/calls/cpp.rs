@@ -66,6 +66,7 @@ impl<'a> Call<'_, 'a> {
         let Some(from) = bound.strip_prefix('@') else { return Some(bound.to_string()) };
         let waiting = &self.file.waiting;
         if waiting.get() > 12 {
+            self.file.is_cut.set(true);
             return None;
         }
         waiting.set(waiting.get() + 1);
