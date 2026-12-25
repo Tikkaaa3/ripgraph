@@ -2685,6 +2685,23 @@ fn a_kotlin_property_is_that_of_the_class_in_scope() {
     assert_eq!(link(&files, "src/test/FactoryTest.kt", "read"), ["src/Pipe.kt:Buffered::read"]);
 }
 
+/// Kotlin: the type of a name in a test says nothing about that name in other code. A library's type can have an
+/// extension under another name.
+#[test]
+fn a_kotlin_name_in_a_test_gives_no_type_to_other_code() {
+    let files = [
+        ("src/Files.kt", "package files\nopen class Files { open fun find() {} }\nclass Resources(private val roots: List<Pair<Files, Int>>) : Files() {\n    override fun find() {\n        for ((files, base) in roots) {\n            files.find()\n        }\n    }\n}\n"),
+        ("src/Disk.kt", "package disk\nimport files.*\nclass Disk(val files: Files)\n"),
+        ("src/test/ResourcesTest.kt", "package files\nclass ResourcesTest {\n    private val files = make() as Resources\n    fun test() { files.find() }\n}\n"),
+        ("src/Sockets.kt", "package net\nimport java.net.Socket\nfun Socket.opened() {}\n"),
+        ("src/Socket.kt", "package net\ninterface Socket\n"),
+        ("src/Use.kt", "package net\nimport java.net.Socket as JavaSocket\nfun run(java: JavaSocket, own: Socket) {\n    java.opened()\n}\n"),
+    ];
+    assert_eq!(link(&files, "src/Files.kt", "find"), ["src/Files.kt:Files::find"]);
+    assert_eq!(link(&files, "src/test/ResourcesTest.kt", "find"), ["src/Files.kt:Resources::find"]);
+    assert_eq!(link(&files, "src/Use.kt", "opened"), ["src/Sockets.kt:Socket::opened"]);
+}
+
 /// Kotlin: a property without a written type has the type of its value, and overloads that give different types are
 /// told apart by the member that is called next. Two classes with a member of the name prove nothing.
 #[test]

@@ -1320,6 +1320,7 @@ pub(super) fn resolve_file<'a>(
         names_are_guesses: src_file.language == Language::Php,
         language: src_file.language,
         mixed_files: mixed_languages.then_some(file_by_id),
+        test_files: (src_file.language == Language::Kotlin && !src_file.is_test).then_some(file_by_id),
         anc_cache: std::cell::RefCell::new(HashMap::new()),
     };
     let ignored_calls = ignored_names.get(&src_file.language)?;

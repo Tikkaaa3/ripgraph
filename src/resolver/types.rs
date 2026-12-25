@@ -300,6 +300,8 @@ pub(super) struct RecvTypes<'m, 'a> {
     pub(super) language: Language,
     /// The files, in a repo with languages that can't call each other.
     pub(super) mixed_files: Option<&'m HashMap<i64, &'a FileRecord>>,
+    /// For Kotlin code outside of tests, which sees nothing of the tests in its package.
+    pub(super) test_files: Option<&'m HashMap<i64, &'a FileRecord>>,
     pub(super) anc_cache: std::cell::RefCell<HashMap<String, std::rc::Rc<[&'a str]>>>,
 }
 
@@ -310,6 +312,10 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
         self.mixed_files
             .and_then(|files| files.get(&file_id))
             .is_some_and(|f| !languages_compatible(self.language, f.language))
+    }
+
+    fn is_test_for_code(&self, file_id: i64) -> bool {
+        self.test_files.and_then(|files| files.get(&file_id)).is_some_and(|f| f.is_test)
     }
 
     /// `owner.name` declared on `owner` (exact, then its short name) or its nearest ancestor.
@@ -450,7 +456,7 @@ impl<'m, 'a> RecvTypes<'m, 'a> {
                 },
                 _ => {}
             }
-            if *fid == self.file_id || self.file_imports.is_some_and(|imps| imps.contains(fid)) {
+            if *fid == self.file_id || self.file_imports.is_some_and(|imps| imps.contains(fid)) && !self.is_test_for_code(*fid) {
                 match scoped {
                     None => scoped = Some(ty),
                     Some(s) if s != *ty && !scoped_many => match self.wider(s, ty) {

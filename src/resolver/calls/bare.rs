@@ -1166,7 +1166,7 @@ pub(super) fn kotlin_extensions<'a>(
     let &File { repo, src_file, file_id, .. } = file;
     let &Repo {
         file_by_id, syms_by_name, syms_by_type_method, known_class_names, supertypes_by_class,
-        free_fn_return_types_by_name, kotlin_lambda_recv, kotlin_lambda_recv_by_file,
+        free_fn_return_types_by_name, kotlin_lambda_recv, kotlin_lambda_recv_by_file, library_types,
         ..
     } = repo;
     if src_file.language != Language::Kotlin || found.resolved.is_empty() && syms_by_name.get(callee_name.as_str()).is_none() {
@@ -1345,7 +1345,8 @@ pub(super) fn kotlin_extensions<'a>(
         // `ByteArrayInputStream(bytes).readByteString(2)` with a `fun InputStream.readByteString(..)`: how two
         // types of a library are related is not known, but the name says it here.
         let library = hint_types.first().copied().filter(|_| !hint_is_repo);
-        let is_below = |e: &str| !known_class_names.contains(e) && library.is_some_and(|t| t.ends_with(e));
+        let is_of_repo = |e: &str, s: &ResolverSymbol| known_class_names.contains(e) && !library_types.library_names.contains(&(s.file_id, e));
+        let is_below = |e: &str, s: &ResolverSymbol| !is_of_repo(e, s) && library.is_some_and(|t| t.ends_with(e));
         let mut hits: Vec<&ResolverSymbol> = if !found.resolved.is_empty() {
             Vec::new()
         } else {
@@ -1361,7 +1362,7 @@ pub(super) fn kotlin_extensions<'a>(
                             (None, _) => true,
                             (Some(_), None) => !hint_is_repo,
                             (Some(_), Some(e)) => {
-                                generic(e) || e == "Any" || hint_types.contains(&e) || is_below(e) || (hint_is_repo && !known_class_names.contains(e))
+                                generic(e) || e == "Any" || hint_types.contains(&e) || is_below(e, s) || (hint_is_repo && !known_class_names.contains(e))
                             }
                         }
                 })
