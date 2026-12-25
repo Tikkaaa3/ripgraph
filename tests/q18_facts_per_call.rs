@@ -2271,3 +2271,22 @@ fn a_kotlin_value_has_the_type_of_the_function_that_gives_it() {
     assert_eq!(found[..4], [to("Sink"), to("Buffer"), to("Sink"), to("Buffer")]);
     assert!(found[4..].iter().all(|(_, result)| *result != CallResult::Linked));
 }
+
+/// Swift, Kotlin: a function in another function sees the locals around it.
+#[test]
+fn a_function_in_a_function_sees_the_locals_around_it() {
+    let base = "class Zip {\n    func shut() {}\n    func part() -> Zip { return self }\n}\nclass Door {\n    func shut() {}\n}\n";
+    let used = "class Use {\n    let one = Door()\n    func testA() {\n        let one = Zip()\n        let two = one.part()\n        func check(x: Int) {\n            one.shut()\n            two.shut()\n            func deep() { one.shut() }\n        }\n        func own(one: Door) { one.shut() }\n        struct Part {\n            let one: Door\n            func run() { one.shut() }\n        }\n    }\n    func testB() {\n        let one = Door()\n        func check(x: Int) { one.shut() }\n    }\n    func last() { one.shut() }\n}\n";
+    let found = links(&[("Base.swift", base), ("Use.swift", used)], "Use.swift", "shut");
+    let to = |name: &str| vec![format!("Base.swift:{name}::shut")];
+    let found: Vec<_> = found.into_iter().map(|(to, _)| to).collect();
+    assert_eq!(found, [to("Zip"), to("Zip"), to("Zip"), to("Door"), to("Door"), to("Door"), to("Door")]);
+
+    let base = "package a\nclass Zip {\n    fun shut() {}\n    fun part(): Zip = this\n}\nclass Door {\n    fun shut() {}\n}\ninterface Done {\n    fun done()\n}\n";
+    let used = "package a\nclass Use {\n    fun testA(items: List<Any>) {\n        val one = Zip()\n        val two = one.part()\n        fun check(x: Int) {\n            one.shut()\n            two.shut()\n        }\n        fun own(one: Door) = one.shut()\n        val a = object : Done {\n            override fun done() { one.shut() }\n        }\n        val b = object : Done {\n            val one = Door()\n            override fun done() { one.shut() }\n        }\n        fun some() = items.forEach { one -> one.shut() }\n    }\n    fun testB() {\n        run {\n            val one = Zip()\n        }\n        fun check(x: Int) { one.shut() }\n    }\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "shut");
+    let to = |name: &str| vec![format!("Base.kt:{name}::shut")];
+    let sure: Vec<_> = found.iter().map(|(to, _)| to.clone()).collect();
+    assert_eq!(sure[..5], [to("Zip"), to("Zip"), to("Door"), to("Zip"), to("Door")]);
+    assert!(found[5..].iter().all(|(_, result)| *result != CallResult::Linked), "{found:?}");
+}

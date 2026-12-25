@@ -955,6 +955,7 @@ fn parse_file_from_bytes_inner(
         fn_nodes: Vec::new(),
         seen_fns: Default::default(),
         repeated_fns: Default::default(),
+        inner_fns: Vec::new(),
         js_untyped: Vec::new(),
         macro_depth: 0,
         ruby_locals: FastMap::default(),
@@ -1221,6 +1222,8 @@ fn parse_file_from_bytes_inner(
             }
         }
     }
+
+    ctx.share_outer_locals();
 
     // A function hides something only where a variable has its name too.
     if ctx.local_binding_index.contains_key(CPP_LOOSE_BLOCK) && language.is_js() {
@@ -1976,6 +1979,8 @@ struct ExtractCtx<'a, 't> {
     /// `it('works')`.
     seen_fns: FastSet<u64>,
     repeated_fns: FastSet<String>,
+    /// Swift, Kotlin: the functions in other functions.
+    inner_fns: Vec<InnerFn>,
     /// JS `let x;`: the name, the lines it holds on, and what `js_block_lines` says of them.
     js_untyped: Vec<(&'a str, (usize, usize), Option<(usize, usize)>)>,
     macro_depth: usize,
@@ -2122,8 +2127,85 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         self.local_bindings.push((scope, var, ty));
     }
 
+    /// Swift, Kotlin: the name of a function in another one (`Tests::check` in `Tests::testLoad`) does not
+    /// lead to the locals around it. The ones that its calls are on become its own.
+    fn share_outer_locals(&mut self) {
+        let inner_fns = std::mem::take(&mut self.inner_fns);
+        if inner_fns.is_empty() {
+            return;
+        }
+        let holds = |(from, to): (usize, usize), line: usize| from <= line && line <= to;
+        let mut by_name: FastMap<&str, Vec<usize>> = FastMap::default();
+        for (at, inner) in inner_fns.iter().enumerate() {
+            by_name.entry(&inner.qname).or_default().push(at);
+        }
+        let mut wanted: Vec<(usize, String, usize)> = Vec::new();
+        for call in &self.calls {
+            let Some(name) = call.receiver.as_deref().and_then(first_name) else { continue };
+            let around = by_name.get(call.caller_qualified_name.as_str()).into_iter().flatten().copied();
+            let around = around.filter(|at| holds(inner_fns[*at].lines, call.line));
+            if let Some(at) = around.min_by_key(|at| inner_fns[*at].lines.1 - inner_fns[*at].lines.0) {
+                wanted.push((at, name.to_string(), call.line));
+            }
+        }
+        let mut seen: FastSet<(usize, String)> = FastSet::default();
+        while let Some((at, name, line)) = wanted.pop() {
+            let inner = &inner_fns[at];
+            if !seen.insert((at, name.clone())) || self.own_local(&inner.qname, inner.node, &name, line).is_some() {
+                continue;
+            }
+            let mut from = Some(inner);
+            let mut found = None;
+            while let Some(f) = from.filter(|_| found.is_none()) {
+                found = self.own_local(&f.outer, f.outer_node, &name, line);
+                from = inner_fns.iter().find(|outer| outer.node == f.outer_node);
+            }
+            let Some(ty) = found.filter(|ty| !ty.is_empty()) else { continue };
+            if let Some(first) = ty.strip_prefix(VALUE_PATH).and_then(first_name) {
+                wanted.push((at, first.to_string(), line));
+            }
+            let ty = on_lines(inner.lines, &ty);
+            match self.local_binding_index.get(&inner.qname).and_then(|names| names.get(&name)).copied() {
+                Some(known) => {
+                    self.split_binding(known);
+                    if self.local_bindings[known].2.starts_with(NEXT_BINDING) {
+                        self.local_bindings[known].2.push_str(&ty);
+                    }
+                }
+                None => self.push_local_binding(inner.qname.clone(), name, ty),
+            }
+        }
+    }
+
+    /// The type of the local `name` of a function where `line` is, empty when it is not known.
+    fn own_local(&self, function: &str, node: usize, name: &str, line: usize) -> Option<String> {
+        let holds = |(from, to): (usize, usize)| from <= line && line <= to;
+        if let Some(&at) = self.local_binding_index.get(function).and_then(|names| names.get(name)) {
+            let types = &self.local_bindings[at].2;
+            let same = self.same_type_lines.iter().filter(|(binding, _)| *binding == at).map(|(_, lines)| *lines);
+            let is_here = types.starts_with(NEXT_BINDING) || self.binding_lines.get(&at).copied().into_iter().chain(same).any(holds);
+            if let Some(ty) = type_on_line(types, line).filter(|_| is_here) {
+                return Some(ty.to_string());
+            }
+        }
+        let hash = name_hash(name);
+        self.untyped_locals.iter().any(|(other, of, lines)| *other == hash && *of == node && holds(*lines)).then(String::new)
+    }
+
     /// The walk comes into the function `qname`.
     fn enter_fn(&mut self, qname: String, node: Node<'t>) {
+        if let (Language::Swift | Language::Kotlin, Some(outer), Some(&(outer_node, _))) =
+            (self.language, self.active_fn_stack.last(), self.fn_nodes.last())
+        {
+            let is_below = qname.strip_prefix(outer.as_str()).is_some_and(|rest| rest.starts_with("::"));
+            let between = || self.ancestors.iter().rev().map(|(node, ..)| *node).take_while(|node| node.id() != outer_node);
+            // Swift: the methods of a type see no locals of the function around the type.
+            let is_method = self.language == Language::Swift && between().any(|node| self.kind_of(node).ends_with("class_body"));
+            if !is_below && !is_method {
+                let lines = (node.start_position().row + 1, node.end_position().row + 1);
+                self.inner_fns.push(InnerFn { qname: qname.clone(), node: node.id(), lines, outer: outer.clone(), outer_node });
+            }
+        }
         if self.language.types_on_lines() && !self.seen_fns.insert(name_hash(&qname)) && self.repeated_fns.insert(qname.clone()) {
             // What the first function of that name declares holds on its own lines.
             let bound: Vec<usize> = self.local_binding_index.get(&qname).into_iter().flat_map(|names| names.values().copied()).collect();
@@ -11871,6 +11953,21 @@ fn on_lines((from, to): (usize, usize), ty: &str) -> String {
     format!("{NEXT_BINDING}{from}-{to}:{ty}")
 }
 
+/// The name that `delegate?.items.first` starts with.
+fn first_name(path: &str) -> Option<&str> {
+    let end = path.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(path.len());
+    Some(&path[..end]).filter(|name| is_ident(name) && !matches!(*name, "self" | "this" | "super"))
+}
+
+/// A function in another function, whose name is not below the one of the outer function.
+struct InnerFn {
+    qname: String,
+    node: usize,
+    lines: (usize, usize),
+    outer: String,
+    outer_node: usize,
+}
+
 fn name_hash(name: &str) -> u64 {
     std::hash::BuildHasher::hash_one(&crate::model::FastBuildHasher::default(), name)
 }
@@ -17250,6 +17347,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         fn_nodes: Vec::new(),
         seen_fns: Default::default(),
         repeated_fns: Default::default(),
+        inner_fns: Vec::new(),
         js_untyped: Vec::new(),
         macro_depth: ctx.macro_depth + 1,
         ruby_locals: FastMap::default(),
