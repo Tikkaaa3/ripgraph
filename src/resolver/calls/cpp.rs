@@ -305,9 +305,8 @@ impl<'a> Call<'_, 'a> {
     pub(super) fn cpp_visible(&self) -> Vec<&'a ResolverSymbol> {
         let &Call { file, ref callee_name, src_sym_id, .. } = self;
         let &File { repo, file_id, file_imports, .. } = file;
-        let &Repo { file_by_id, syms_by_name, includes, path_rank, cpp_class_of, .. } = repo;
+        let &Repo { file_by_id, syms_by_name, header_of_source, path_rank, cpp_class_of, .. } = repo;
         let sees = |id: &i64| id == file_id || file_imports.is_some_and(|set| set.contains(id));
-        let stem = |id: &i64| file_by_id.get(id).and_then(|f| Path::new(&f.path).file_stem());
         let mut hits: Vec<&ResolverSymbol> = syms_by_name
             .get(callee_name.as_str())
             .into_iter()
@@ -319,10 +318,7 @@ impl<'a> Call<'_, 'a> {
                     && Some(s.id) != src_sym_id
                     && file_by_id.get(&s.file_id).is_some_and(|f| f.language.is_c())
                     && (sees(&s.file_id)
-                        || s.exported
-                            && includes.get(&s.file_id).into_iter().flatten().any(|header| {
-                                sees(header) && stem(header) == stem(&s.file_id)
-                            }))
+                        || s.exported && header_of_source.get(&s.file_id).is_some_and(sees))
             })
             .collect();
         hits.sort_by_key(|s| path_rank.get(&s.file_id).copied());
@@ -352,6 +348,24 @@ impl<'a> Call<'_, 'a> {
         let is_class = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Class | SymbolKind::Struct);
         if !hits.iter().all(is_class) {
             hits.retain(|s| !is_class(&s));
+        }
+    }
+
+    /// `HexStr(bytes)` next to a `HexStr` of the file, or in one: a header may declare more of them.
+    pub(super) fn cpp_other_overloads(&self, found: &mut Found<'a>) {
+        let is_function = |s: &ResolverSymbol| s.kind == SymbolKind::Function || self.file.repo.cpp_class_of.get(&s.id) == Some(&None);
+        let near = found.resolved.iter().find(|(s, _, rule)| matches!(*rule, "same_file" | "recursive") && is_function(s));
+        let Some(&(near, _, rule)) = near.filter(|_| self.receiver.is_none()) else { return };
+        let name = near.qualified_name();
+        let mut others = self.cpp_visible();
+        others.retain(|s| is_function(s) && s.qualified_name() == name && !found.resolved.iter().any(|(seen, ..)| seen.id == s.id));
+        self.cpp_overloads(&mut others);
+        // A `static` helper is there for the calls of its file. That is likely, not certain.
+        let is_helper = rule == "same_file" && !near.exported;
+        if !others.is_empty() && is_helper || found.resolved.len() + others.len() > MOST_OVERLOADS {
+            found.overrides_left_out = true;
+        } else {
+            found.resolved.extend(others.into_iter().map(|s| (s, 0.85, "imported_file")));
         }
     }
 

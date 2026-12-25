@@ -166,6 +166,34 @@ fn settle_call(results: &mut CallResults, links: &[ResolvedEdge]) {
 /// link in the repos measured.
 const MAX_FURTHER_HEADERS: usize = 256;
 
+/// The header that a C/C++ source file defines the functions of: the one of its name that it
+/// includes, best the one beside it. The tests of a header and a file elsewhere don't define them
+/// when `chain.h` has a `chain.cpp` beside it.
+fn headers_of_sources(files: &[FileRecord], includes: &HashMap<i64, Vec<i64>>) -> crate::graph::IdMap<i64> {
+    let place = |path: &str| {
+        let path = path.rsplit_once('.').map_or(path, |(before, _)| before);
+        let name = path.rfind('/').map_or(0, |slash| slash + 1);
+        (path.len(), name)
+    };
+    let c_files: crate::graph::IdMap<&FileRecord> =
+        files.iter().filter(|f| f.language.is_c()).map(|f| (f.id, f)).collect();
+    let mut found: Vec<(i64, i64, bool)> = Vec::new();
+    for (source, headers) in includes {
+        let Some(file) = c_files.get(source) else { continue };
+        let (end, name) = place(&file.path);
+        let of_name = headers.iter().filter_map(|header| {
+            let of = c_files.get(header).filter(|of| of.is_test || !file.is_test)?;
+            let (header_end, header_name) = place(&of.path);
+            let is_same = file.path[name..end] == of.path[header_name..header_end];
+            is_same.then(|| (*source, *header, file.path[..name] == of.path[..header_name]))
+        });
+        found.extend(of_name.min_by_key(|(.., beside)| !beside));
+    }
+    let beside: HashSet<i64> = found.iter().filter(|(.., beside)| *beside).map(|(_, header, _)| *header).collect();
+    found.retain(|(_, header, is_beside)| *is_beside || !beside.contains(header));
+    found.into_iter().map(|(source, header, _)| (source, header)).collect()
+}
+
 /// The headers a C/C++ file sees: the ones it includes and, nearest first, what those include
 /// (`fmt/format.h` brings `fmt/core.h`). `includes` is in path order, so the limit leaves out the
 /// same headers in every run.
@@ -2721,6 +2749,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             Some((f.id, ids))
         })
         .collect();
+    let header_of_source = headers_of_sources(&files, &includes);
     // Free Layer 1 raw import buffers before Layer 2!
     drop(imports_work);
     drop(mod_resolve_cache);
@@ -3679,6 +3708,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         returns_receiver: &returns_receiver,
         imported_files: &imported_files,
         includes: &includes,
+        header_of_source: &header_of_source,
         star_imported_files: &star_imported_files,
         import_bindings: &import_bindings,
         module_bindings: &module_bindings,

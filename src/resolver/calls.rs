@@ -77,6 +77,8 @@ pub(super) struct Repo<'a> {
     pub(super) imported_files: &'a HashMap<i64, HashSet<i64>>,
     /// C/C++: the headers a file includes itself.
     pub(super) includes: &'a HashMap<i64, Vec<i64>>,
+    /// C/C++: `policy.cpp` defines what `policy.h` declares.
+    pub(super) header_of_source: &'a crate::graph::IdMap<i64>,
     pub(super) star_imported_files: &'a HashMap<i64, Vec<i64>>,
     pub(super) import_bindings: &'a HashMap<i64, ImportBinds>,
     pub(super) module_bindings: &'a HashMap<i64, StrMap>,

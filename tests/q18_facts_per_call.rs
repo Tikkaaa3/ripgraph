@@ -2016,3 +2016,27 @@ fn a_java_argument_has_the_type_of_the_method_that_gives_it() {
     // `text` gives a `String` or a `byte[]`: not known.
     assert!(!at(9).contains(&6), "{:?}", at(9));
 }
+
+/// C++: a function of the file is not the only overload of its name. One in the header, or in the
+/// source file of that header, takes as many arguments and may be the one called.
+#[test]
+fn a_cpp_overload_of_the_file_is_not_the_only_one() {
+    let header = "#include <string>\nstd::string HexStr(Bytes s);\ninline std::string HexStr(Chars s) { return HexStr(ToBytes(s)); }\ninline char ToUpper(char c) { return c; }\nstd::string ToUpper(View str);\n";
+    let source = "#include \"hex.h\"\nstd::string HexStr(Bytes s) { return {}; }\nstd::string ToUpper(View str) {\n  std::string r;\n  for (auto ch : str) r += ToUpper(ch);\n  return r;\n}\nstd::string Capitalize(std::string str) {\n  str[0] = ToUpper(str.front());\n  return str;\n}\n";
+    // `hex.h` has its source file beside it: another `hex.cpp` defines nothing of it.
+    let elsewhere = "#include \"../hex.h\"\nstd::string HexStr(int s) { return {}; }\nstd::string ToUpper(int s) { return {}; }\n";
+    let helper = "#include \"hex.h\"\nstatic std::string HexStr(Hash s) { return {}; }\nvoid Show(Hash h) {\n  HexStr(h);\n}\n";
+    let alone = "static std::string HexStr(Hash s) { return {}; }\nvoid Show(Hash h) {\n  HexStr(h);\n}\n";
+    let files = [("hex.h", header), ("hex.cpp", source), ("old/hex.cpp", elsewhere), ("helper.cpp", helper), ("alone.cpp", alone)];
+    let of = |from: &str, callee: &str| {
+        let mut calls = links(&files, from, callee);
+        calls.iter_mut().for_each(|(to, _)| to.sort());
+        calls
+    };
+    let both = |name: &str| (vec![format!("hex.cpp:{name}"), format!("hex.h:{name}")], CallResult::Linked);
+    assert_eq!(of("hex.h", "HexStr"), [both("HexStr")]);
+    assert_eq!(of("hex.cpp", "ToUpper"), [both("ToUpper"), both("ToUpper")]);
+    // A `static` helper is likely the one meant, and the others know that they may be.
+    assert_eq!(of("helper.cpp", "HexStr"), [(vec!["helper.cpp:HexStr".to_owned()], CallResult::Capped)]);
+    assert_eq!(of("alone.cpp", "HexStr"), [(vec!["alone.cpp:HexStr".to_owned()], CallResult::Linked)]);
+}

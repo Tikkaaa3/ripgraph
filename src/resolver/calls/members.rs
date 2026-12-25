@@ -88,6 +88,7 @@ pub(super) fn link_call<'c>(
     by_unique_name(cx, &mut found);
     drop_library_names(cx, &mut found);
     if language == Language::Cpp {
+        cx.cpp_other_overloads(&mut found);
         cx.cpp_constructors(&mut found);
     }
     add_overrides(cx, &mut found);
