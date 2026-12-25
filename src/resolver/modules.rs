@@ -145,7 +145,7 @@ fn lower_first(name: &str) -> String {
 }
 
 /// The platforms that a Kotlin file is built for (`kotlin_platforms_of_set`), when its path says so.
-fn kotlin_platforms(path: &str) -> Option<u8> {
+pub(super) fn kotlin_platforms(path: &str) -> Option<u8> {
     kotlin_source_set(path).map(|(platforms, _)| platforms)
 }
 
@@ -179,20 +179,6 @@ fn kotlin_source_set(path: &str) -> Option<(u8, usize)> {
 /// Whether two Kotlin files are built for a common platform, as far as their paths say.
 pub(crate) fn kotlin_platforms_meet(a: &str, b: &str) -> bool {
     kotlin_platforms(a).zip(kotlin_platforms(b)).is_none_or(|(a, b)| a & b != 0)
-}
-
-/// A Kotlin file at `caller` can reach the declaration `s` at `decl`: every platform of the caller has
-/// it. One is enough for an `actual` declaration, reached through its `expect` one, and for a member,
-/// which may override one that the caller knows.
-pub(super) fn kotlin_platforms_compatible(caller: &str, s: &ResolverSymbol, decl: &str) -> bool {
-    let (Some(caller), Some(decl)) = (kotlin_platforms(caller), kotlin_platforms(decl)) else {
-        return true;
-    };
-    if s.is_kt_actual() || s.kind == SymbolKind::Method && !s.is_kt_ext() {
-        caller & decl != 0
-    } else {
-        caller & !decl == 0
-    }
 }
 
 /// Kotlin: the members of an `expect` class do not say `expect` themselves.

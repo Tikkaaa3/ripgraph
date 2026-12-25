@@ -155,11 +155,11 @@ impl<'a> Call<'_, 'a> {
     /// The declarations of a name outside of the classes around the call that are nearest to the file.
     fn kotlin_nearest(&self, name: &str, can_be: impl Fn(&ResolverSymbol) -> bool) -> Vec<&'a ResolverSymbol> {
         let &File { repo, src_file, file_id, .. } = self.file;
-        let &Repo { file_by_id, syms_by_name, library_types, .. } = repo;
+        let &Repo { syms_by_name, library_types, .. } = repo;
         if library_types.library_names.contains(&(*file_id, name)) {
             return Vec::new();
         }
-        repo.kotlin.nearest(src_file, name, can_be, syms_by_name, file_by_id)
+        repo.kotlin.nearest(src_file, name, can_be, syms_by_name)
     }
 
     /// Leaves out what only tests have, and what a declaration of the caller's own module hides.
@@ -201,9 +201,25 @@ pub(in crate::resolver) struct KotlinScope<'a> {
     pub(in crate::resolver) star_packages: &'a HashMap<i64, Vec<usize>>,
     /// The names imported one by one, by file and package.
     pub(in crate::resolver) named: &'a HashMap<(i64, usize), Vec<Box<str>>>,
+    /// The platforms of the files whose path says them, Java files too (`kotlin_platforms`).
+    pub(in crate::resolver) platforms: &'a HashMap<i64, u8>,
 }
 
 impl KotlinScope<'_> {
+    /// File `from` can reach the declaration `s`: every platform of the file has it. One is enough for
+    /// an `actual` declaration, reached through its `expect` one, and for a member, which may override
+    /// one that the caller knows.
+    pub(in crate::resolver) fn reaches(&self, from: i64, s: &ResolverSymbol) -> bool {
+        let (Some(from), Some(decl)) = (self.platforms.get(&from), self.platforms.get(&s.file_id)) else {
+            return true;
+        };
+        if s.is_kt_actual() || s.kind == SymbolKind::Method && !s.is_kt_ext() {
+            from & decl != 0
+        } else {
+            from & !decl == 0
+        }
+    }
+
     /// The declarations of a name that are nearest to the names of the file.
     pub(in crate::resolver) fn nearest<'a>(
         &self,
@@ -211,7 +227,6 @@ impl KotlinScope<'_> {
         name: &str,
         can_be: impl Fn(&ResolverSymbol) -> bool,
         syms_by_name: &SymsByName<'a>,
-        file_by_id: &HashMap<i64, &FileRecord>,
     ) -> Vec<&'a ResolverSymbol> {
         let mut hits: Vec<&ResolverSymbol> = Vec::new();
         let mut best = u8::MAX;
@@ -222,7 +237,7 @@ impl KotlinScope<'_> {
             let Some(level) = self.level(from.id, s).filter(|level| *level <= best) else {
                 continue;
             };
-            if !file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&from.path, s, &f.path)) {
+            if !self.reaches(from.id, s) {
                 continue;
             }
             if level < best {

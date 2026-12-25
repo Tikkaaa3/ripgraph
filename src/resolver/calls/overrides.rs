@@ -193,9 +193,7 @@ pub(super) fn narrow<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     // visible to the caller (a `jvmTest` call never reaches a `nonJvmMain` or `nativeMain` one).
     if src_file.language == Language::Kotlin && found.resolved.len() > 1 {
         let visible = |d: &ResolverSymbol| {
-            file_by_id
-                .get(&d.file_id)
-                .is_none_or(|f| f.language != Language::Kotlin || kotlin_platforms_compatible(&src_file.path, d, &f.path))
+            repo.kotlin.reaches(src_file.id, d) || file_by_id.get(&d.file_id).is_none_or(|f| f.language != Language::Kotlin)
         };
         if found.resolved.iter().any(|(d, _, _)| visible(d)) {
             found.resolved.retain(|(d, _, _)| visible(d));

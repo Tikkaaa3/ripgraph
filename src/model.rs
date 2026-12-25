@@ -967,10 +967,13 @@ fn rfind_cc(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut i = b.len();
     while i >= 2 {
-        if b[i - 1] == b':' && b[i - 2] == b':' {
+        if b[i - 2] != b':' {
+            i -= 2;
+        } else if b[i - 1] == b':' {
             return Some(i - 2);
+        } else {
+            i -= 1;
         }
-        i -= 1;
     }
     None
 }

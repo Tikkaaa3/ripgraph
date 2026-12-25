@@ -526,7 +526,7 @@ impl<'c, 'a> File<'c, 'a> {
                         _ => true,
                     })
                 && (src_file.language != Language::Kotlin
-                    || kotlin_platforms_compatible(&src_file.path, member, repo.path_of(member)))
+                    || repo.kotlin.reaches(src_file.id, member))
     }
 
     /// Swift: the type that a name with an owner (`HTTPClient::Response`) or a `typealias` means here.

@@ -2547,6 +2547,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut packages: HashMap<usize, Vec<i64>> = HashMap::new();
     let mut swift_targets = HashMap::new();
     let mut targets: HashMap<_, Vec<i64>> = HashMap::new();
+    let mut kotlin_platforms_of_file = HashMap::new();
+    if files.iter().any(|f| f.language == Language::Kotlin) {
+        let jvm = files.iter().filter(|f| f.language.is_jvm());
+        kotlin_platforms_of_file.extend(jvm.filter_map(|f| Some((f.id, kotlin_platforms(&f.path)?))));
+    }
     for f in &files {
         match f.language {
             Language::Kotlin => {
@@ -2809,7 +2814,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         kotlin_package: &kotlin_package,
     };
     let kotlin =
-        KotlinScope { package: &kotlin_package, star_packages: &kotlin_star_pkgs, named: &kotlin_named_imports };
+        KotlinScope { package: &kotlin_package, star_packages: &kotlin_star_pkgs, named: &kotlin_named_imports, platforms: &kotlin_platforms_of_file };
     // A library's base (`java.io.Reader`) must not lead to the repo class of that name.
     let library_base = |fid: i64, base: &str| {
         file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))
@@ -3097,7 +3102,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if let Some(file) = src_file_opt.filter(|f| f.language == Language::Kotlin) {
                 if scoped_chosen.is_empty() && supertype_name == short_sup {
                     let can_be = |s: &ResolverSymbol| Some(s.id) != src_sym_id && is_class_like(s);
-                    scoped_chosen = kotlin.nearest(file, short_sup, can_be, &syms_by_name, &file_by_id);
+                    scoped_chosen = kotlin.nearest(file, short_sup, can_be, &syms_by_name);
                 }
             }
             // Ruby looks a constant up in the enclosing namespaces, innermost first: `class Child
@@ -3245,9 +3250,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     keep_nearest_namespace_csharp(&mut compat_targets, *file_id, &declared);
                 }
                 if let Some(sf) = src_file_opt.filter(|f| f.language == Language::Kotlin) {
-                    let same_platform = |s: &&ResolverSymbol| {
-                        file_by_id.get(&s.file_id).is_some_and(|f| kotlin_platforms_compatible(&sf.path, s, &f.path))
-                    };
+                    let same_platform = |s: &&ResolverSymbol| kotlin.reaches(sf.id, s);
                     if compat_targets.iter().any(same_platform) {
                         compat_targets.retain(same_platform);
                     }

@@ -314,11 +314,7 @@ pub(super) fn link_new(
     // Kotlin multiplatform: a class in a source set of another platform family is not
     // visible (a `nix` file never sees a `jvm` class of its package).
     if src_file.language == Language::Kotlin && !class_hits.is_empty() {
-        class_hits.retain(|(s, _, _)| {
-            file_by_id
-                .get(&s.file_id)
-                .is_none_or(|f| kotlin_platforms_compatible(&src_file.path, s, &f.path))
-        });
+        class_hits.retain(|(s, _, _)| repo.kotlin.reaches(src_file.id, s));
     }
     if class_hits.is_empty() && src_file.language == Language::Java && !library_class {
         let sd = parent_dir(&src_file.path);
@@ -384,7 +380,7 @@ pub(super) fn link_new(
                         && file_by_id.get(&s.file_id).is_some_and(|df| {
                             languages_compatible(src_file.language, df.language)
                                 && (src_file.language != Language::Kotlin
-                                    || kotlin_platforms_compatible(&src_file.path, s, &df.path))
+                                    || repo.kotlin.reaches(src_file.id, s))
                         })
                 })
                 .collect();
