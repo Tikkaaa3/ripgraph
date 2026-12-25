@@ -1326,6 +1326,10 @@ pub(super) fn kotlin_extensions<'a>(
             owner(s).filter(|_| !s.is_kt_builtin_ext())
         }
         let generic = |t: &str| t.len() == 1 && t.starts_with(|c: char| c.is_ascii_uppercase());
+        // `ByteArrayInputStream(bytes).readByteString(2)` with a `fun InputStream.readByteString(..)`: how two
+        // types of a library are related is not known, but the name says it here.
+        let library = hint_types.first().copied().filter(|_| !hint_is_repo);
+        let is_below = |e: &str| !known_class_names.contains(e) && library.is_some_and(|t| t.ends_with(e));
         let mut hits: Vec<&ResolverSymbol> = if !found.resolved.is_empty() {
             Vec::new()
         } else {
@@ -1341,7 +1345,7 @@ pub(super) fn kotlin_extensions<'a>(
                             (None, _) => true,
                             (Some(_), None) => !hint_is_repo,
                             (Some(_), Some(e)) => {
-                                generic(e) || e == "Any" || hint_types.contains(&e) || (hint_is_repo && !known_class_names.contains(e))
+                                generic(e) || e == "Any" || hint_types.contains(&e) || is_below(e) || (hint_is_repo && !known_class_names.contains(e))
                             }
                         }
                 })
@@ -1405,6 +1409,12 @@ pub(super) fn kotlin_extensions<'a>(
             })
         {
             hits.clear();
+        }
+        let is_open = |t: &str| !matches!(t, "ByteArray" | "CharArray" | "IntArray" | "LongArray" | "Array" | "Regex" | "StringBuilder");
+        if hits.is_empty() && found.resolved.is_empty() && library.is_some_and(is_open) {
+            // The type may be below that of an extension: no proof that the call leaves the repo.
+            let mut others = all.into_iter().flatten().filter(|s| s.is_kt_ext() && arg_count.is_none_or(|k| s.matches_arity(k)));
+            found.external_type_unproven |= others.any(|s| ext_ty(s).is_some_and(|e| !known_class_names.contains(e)) && cx.file.extension_visible(s));
         }
         if hits.len() == 1 {
             found.resolved.push((hits[0], 0.7, "kotlin_ext"));

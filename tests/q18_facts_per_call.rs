@@ -2237,3 +2237,15 @@ fn a_name_with_a_type_and_one_below_it_is_the_wider_one() {
     assert_eq!(found[0].0, ["Base.kt:Timeout::clear"]);
     assert!(found[1].0.is_empty() && found[1].1 != CallResult::Linked);
 }
+
+/// Kotlin: an extension of a library type can be called on what may extend that type.
+#[test]
+fn a_kotlin_extension_of_a_library_type_holds_below_it() {
+    let base = "package a\nimport java.io.InputStream\nimport java.io.OutputStream\nfun InputStream.readAll(size: Int) {}\nfun OutputStream.writeAll() {}\n";
+    let used = "package a\nimport java.io.ByteArrayInputStream\nimport java.net.Socket\nfun use(input: ByteArrayInputStream, socket: Socket, bytes: ByteArray) {\n    input.readAll(1)\n    socket.readAll(1)\n    bytes.writeAll()\n}\n";
+    let files = [("Base.kt", base), ("Use.kt", used)];
+    let reads = links(&files, "Use.kt", "readAll");
+    assert_eq!(reads[0].0, ["Base.kt:InputStream::readAll"]);
+    assert_eq!(reads[1], (vec![], CallResult::OutsideGuess));
+    assert_eq!(links(&files, "Use.kt", "writeAll"), [(vec![], CallResult::Outside)]);
+}
