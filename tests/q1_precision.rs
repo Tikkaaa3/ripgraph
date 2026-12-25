@@ -439,9 +439,10 @@ fn rerun3_java_overload_arity_untyped_size_and_import_references() {
     )
     .unwrap();
     let ev: serde_json::Value = serde_json::from_str(&imp_enum).unwrap();
-    assert_eq!(
-        ev["report"]["hop1_callers"].as_array().unwrap().len(),
-        0,
+    // Only the constants `A, B` build the enum
+    let callers = ev["report"]["hop1_callers"].as_array().unwrap();
+    assert!(
+        !callers.is_empty() && !callers.iter().any(|c| c.to_string().contains("Use.java")),
         "Java import statement must not be credited as a T2 reference: {imp_enum}"
     );
 }

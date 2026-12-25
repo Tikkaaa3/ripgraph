@@ -14930,6 +14930,28 @@ fn extract_call<'a, 't>(
             }
             return;
         }
+        // `enum Level { LOW, HIGH(2) }`: each constant is made by the constructor. A Kotlin one without
+        // arguments does not look like a call.
+        (Language::Java, "enum_constant") | (Language::Kotlin, "enum_entry") => {
+            let mut cursor = node.walk();
+            let args = node.named_children(&mut cursor).find(|n| matches!(ctx.kind_of(*n), "argument_list" | "value_arguments"));
+            // The grammar also takes `actual val size get() = getSize()` in a class for an entry.
+            let in_enum = |entry| {
+                let class = ctx.parent_of(entry).and_then(|body| ctx.parent_of(body));
+                class.is_some_and(|class| ctx.text(class).split("class ").next().is_some_and(|before| before.contains("enum")))
+            };
+            let is_call = ctx.language == Language::Java || args.is_some() && in_enum(node);
+            let Some(name) = ctx.scope_stack.last().filter(|_| is_call) else { return };
+            ctx.calls.push(ParsedCall {
+                caller_qualified_name: ctx.scope_stack.join("::"),
+                receiver: Some("@new".to_string()),
+                callee_name: name.clone(),
+                line: fallback_line,
+                arg_count: Some(args.map_or(0, |args| count_listed(args, ctx).min(254) as u8)),
+                labels: None,
+            });
+            return;
+        }
         (Language::Java, "object_creation_expression") => {
             if let Some(ty_node) = node.child_by_field_id(ctx.ids.f_type) {
                 let ty = clean_java_csharp_type_name(ctx.text(ty_node));

@@ -818,3 +818,38 @@ fn a_java_type_variable_has_the_type_it_extends() {
     assert_ne!(go("extends Base<Other> { void go() { held.one(); } }", "one").1, CallResult::Outside);
     assert_eq!(link(&classes, "p/Base.java", "one").0, ["p/A.java:A::one"]);
 }
+
+/// `LOW, HIGH(2)` in an enum: each constant is made by a constructor of the enum.
+#[test]
+fn an_enum_constant_builds_its_enum() {
+    let callers = |file: &str, text: &str| {
+        let tmp = TempDir::new().unwrap();
+        let store = index(tmp.path(), &[(file, text)]);
+        let symbols = store.all_symbols().unwrap();
+        let line = |id: Option<i64>| symbols.iter().find(|s| Some(s.id) == id).map(|s| (s.qualified_name.clone(), s.start_line as usize));
+        let edges = store.all_edges().unwrap();
+        let calls = edges.iter().filter(|e| e.kind.as_str() == "calls");
+        let mut out: Vec<_> = calls.map(|e| (e.line.unwrap(), line(e.dst_symbol_id).unwrap())).collect();
+        out.sort();
+        out
+    };
+    let to = |line: usize, name: &str, at: usize| (line, (name.to_string(), at));
+    let java = "enum Level {\n  LOW,\n  HIGH(2) { void go() {} };\n  Level() {}\n  Level(int a) {}\n  void go() {}\n}\nenum Plain { ONE }\nclass Other { enum Level { TOP } }\n";
+    let expected = [
+        to(2, "Level", 1),
+        to(2, "Level::Level", 4),
+        to(3, "Level", 1),
+        to(3, "Level::Level", 5),
+        to(8, "Plain", 8),
+        to(9, "Other::Level", 9),
+    ];
+    assert_eq!(callers("Level.java", java), expected);
+    // A Kotlin constant without arguments does not look like a call.
+    let kotlin = "enum class Level(val a: Int) {\n  LOW(1),\n  HIGH(2)\n}\nenum class Plain { ONE }\n";
+    assert_eq!(callers("Level.kt", kotlin), [to(2, "Level", 1), to(3, "Level", 1)]);
+    // The constants are no use of the enum from outside.
+    let tmp = TempDir::new().unwrap();
+    let unused = index(tmp.path(), &[("Level.java", java)]).compute_dead_code_sql(None, true, None).unwrap().0.unused;
+    let names: Vec<&str> = unused.iter().map(|s| s.symbol.qualified_name.as_str()).collect();
+    assert!(names.contains(&"Plain"), "{names:?}");
+}

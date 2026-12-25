@@ -462,6 +462,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 Language::Java,
                 "method_invocation"
                     | "object_creation_expression"
+                    | "enum_constant"
                     | "explicit_constructor_invocation"
                     | "method_reference"
             )
@@ -469,6 +470,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 Language::Kotlin,
                 "call_expression"
                     | "callable_reference"
+                    | "enum_entry"
                     | "constructor_delegation_call"
                     | "constructor_invocation"
                     | "infix_expression"

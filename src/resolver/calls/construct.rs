@@ -79,6 +79,27 @@ pub(super) fn link_new(
             return;
         }
     }
+    // `LOW, HIGH(2)` in an enum: each constant is one of the enum around it.
+    if let Some(own) = src_sym.filter(|s| src_file.language.is_jvm() && s.kind == SymbolKind::Enum && s.name() == callee_name.as_str()) {
+        let mut made = vec![(own, 0.94, "new_same_file")];
+        if src_file.language == Language::Kotlin {
+            made.extend(cx.kotlin_constructor_links(own, "new_same_file"));
+        } else {
+            let constructors = methods_by_class_id.get(&(own.id, own.name())).into_iter().flatten();
+            made.extend(constructors.filter(|s| arg_count.is_none_or(|k| s.matches_arity(k))).map(|s| (*s, 0.94, "new_same_file")));
+        }
+        edges.extend(made.into_iter().map(|(dst, weight, reason)| ResolvedEdge {
+            src_file_id: *file_id,
+            dst_file_id: dst.file_id,
+            src_symbol_id: src_sym_id,
+            dst_symbol_id: Some(dst.id),
+            kind: EdgeKind::Calls,
+            weight,
+            line: Some(*line),
+            detail: Cow::Borrowed(reason),
+        }));
+        return;
+    }
     let mut rb_new_ns = rb_new_ns;
     if let Some(outer) = rb_new_ns.filter(|_| src_file.language == Language::Java) {
         let nested = format!("{outer}::{callee_name}");
