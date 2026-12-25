@@ -39,7 +39,7 @@ pub(super) fn on_type<'a>(
             Err(unproven) => {
                 if let Some(unproven) = unproven.filter(|_| ty_src != TySource::Guess) {
                     found.has_known_external_type = true;
-                    found.external_type_unproven = unproven;
+                    found.external_type_unproven = unproven || ty_src != TySource::Hierarchy;
                 }
                 return;
             }
@@ -158,7 +158,7 @@ pub(super) fn on_type<'a>(
                 Language::Rust | Language::Java | Language::Kotlin
             );
         found.external_type_unproven = !found.has_known_external_type
-            && (ty_src == TySource::Guess
+            && (ty_src != TySource::Hierarchy
                 || !names_library_type(src_file.language, &clean_type, found.type_from_receiver.get()));
         found.has_known_external_type = true;
     }
@@ -180,7 +180,7 @@ pub(super) fn on_type<'a>(
         if found.resolved.is_empty() {
             found.has_known_external_type = true;
             found.external_type_is_guess = false;
-            found.external_type_unproven = false;
+            found.external_type_unproven = ty_src != TySource::Hierarchy;
             found.dispatch_class_id = None;
         }
     }
@@ -196,7 +196,7 @@ pub(super) fn on_type<'a>(
     {
         found.has_known_external_type = true;
         found.external_type_is_guess = false;
-        found.external_type_unproven = cx.file.outside(&[clean_type.as_str()]) != CallResult::Outside;
+        found.external_type_unproven = ty_src != TySource::Hierarchy || cx.file.outside(&[clean_type.as_str()]) != CallResult::Outside;
     }
 }
 
@@ -684,7 +684,7 @@ fn receiver_type<'a>(
         if library {
             found.has_known_external_type = true;
             found.external_type_is_guess = *src == TySource::Guess;
-            found.external_type_unproven = found.external_type_is_guess;
+            found.external_type_unproven = *src != TySource::Hierarchy;
         }
         !library
     });

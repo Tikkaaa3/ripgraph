@@ -43,8 +43,8 @@ fn a_field_of_the_same_name_does_not_type_a_local() {
     let kinds = "pub struct Pool;\npub struct Origin;\nimpl Origin {\n    pub fn is_registry_url(&self) -> bool { true }\n}\n";
     let run = |git: &str| links(&[("src/lib.rs", &used(git)), ("src/kinds.rs", kinds)], "is_registry_url");
     assert_eq!(run("Local"), (vec!["Origin::is_registry_url".into()], Guessed));
-    // A library type can have any member.
-    assert_eq!(run("remote::Repository"), (vec![], Outside));
+    // A library type can have any member. Nothing but the name says that `source` has that type.
+    assert_eq!(run("remote::Repository"), (vec![], OutsideGuess));
 }
 
 #[test]
