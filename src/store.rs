@@ -9372,10 +9372,10 @@ fn push_expanded_word(word: &str, out: &mut String) {
     let mut spans: [(usize, usize); 16] = [(0, 0); 16];
     let mut span_count = 0usize;
     let mut seg_start: Option<usize> = None;
-    let mut prev_ch: Option<char> = None;
-    let mut iter = word.char_indices().peekable();
-    while let Some((idx, c)) = iter.next() {
-        if c == '_' {
+    let mut prev = b' ';
+    // The bytes of a character that is not ASCII are no letters of either case.
+    for (idx, &c) in bytes.iter().enumerate() {
+        if c == b'_' {
             if let Some(st) = seg_start {
                 if idx - st >= 2 && span_count < spans.len() {
                     spans[span_count] = (st, idx);
@@ -9383,16 +9383,12 @@ fn push_expanded_word(word: &str, out: &mut String) {
                 }
             }
             seg_start = None;
-            prev_ch = Some(c);
+            prev = c;
             continue;
         }
         if let Some(st) = seg_start {
             if c.is_ascii_uppercase() {
-                let prev = prev_ch.unwrap_or(' ');
-                let next_is_lower = iter
-                    .peek()
-                    .map(|(_, nc)| nc.is_ascii_lowercase())
-                    .unwrap_or(false);
+                let next_is_lower = bytes.get(idx + 1).is_some_and(|next| next.is_ascii_lowercase());
                 if prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_is_lower) {
                     if idx - st >= 2 && span_count < spans.len() {
                         spans[span_count] = (st, idx);
@@ -9404,7 +9400,7 @@ fn push_expanded_word(word: &str, out: &mut String) {
         } else {
             seg_start = Some(idx);
         }
-        prev_ch = Some(c);
+        prev = c;
     }
     if let Some(st) = seg_start {
         if word.len() - st >= 2 && span_count < spans.len() {
@@ -9416,9 +9412,9 @@ fn push_expanded_word(word: &str, out: &mut String) {
     if span_count > 1 {
         for &(s, e) in &spans[..span_count] {
             out.push(' ');
-            for ch in word[s..e].chars() {
-                out.push(ch.to_ascii_lowercase());
-            }
+            let from = out.len();
+            out.push_str(&word[s..e]);
+            out[from..].make_ascii_lowercase();
         }
     }
     // Emit zero-stripped numeric tokens (`042` -> `42`, `001` -> `1`)
@@ -9442,10 +9438,30 @@ fn push_expanded_word(word: &str, out: &mut String) {
 /// code identifiers (`CircularDependencyException`) and stemmed sub-words (`circular dependency`).
 #[inline]
 fn split_code_tokens_into(raw: &str, out: &mut String) {
-    for word in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
-        if !word.is_empty() {
-            push_expanded_word(word, out);
+    for_each_word(raw, |c| c == b'_', |word| push_expanded_word(word, out));
+}
+
+/// The parts of a text of letters, digits and the ASCII characters that `joins` accepts.
+#[inline]
+fn for_each_word(raw: &str, joins: impl Fn(u8) -> bool, mut each: impl FnMut(&str)) {
+    let bytes = raw.as_bytes();
+    let (mut from, mut at) = (0, 0);
+    while let Some(&c) = bytes.get(at) {
+        let (len, is_part) = if c.is_ascii() {
+            (1, c.is_ascii_alphanumeric() || joins(c))
+        } else {
+            raw[at..].chars().next().map_or((1, false), |c| (c.len_utf8(), c.is_alphanumeric()))
+        };
+        if !is_part {
+            if from < at {
+                each(&raw[from..at]);
+            }
+            from = at + len;
         }
+        at += len;
+    }
+    if from < at {
+        each(&raw[from..]);
     }
 }
 
@@ -9471,10 +9487,10 @@ fn prepare_file_content_tokens(raw: &str) -> String {
     let mut counts: crate::model::FastMap<String, u8> =
         crate::model::FastMap::with_capacity_and_hasher(256, Default::default());
     let mut scratch = String::with_capacity(64);
-    for unit in raw.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+    for_each_word(raw, |c| c == b'_' || c == b'-', |unit| {
         let trimmed = unit.trim_matches('-');
         if trimmed.len() < 2 {
-            continue;
+            return;
         }
         let key: &str = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
             scratch.clear();
@@ -9486,7 +9502,7 @@ fn prepare_file_content_tokens(raw: &str) -> String {
         };
         if let Some(entry) = counts.get_mut(key) {
             if *entry >= 3 {
-                continue;
+                return;
             }
             *entry += 1;
         } else {
@@ -9501,6 +9517,6 @@ fn prepare_file_content_tokens(raw: &str) -> String {
         } else {
             push_expanded_word(trimmed, &mut out);
         }
-    }
+    });
     out
 }

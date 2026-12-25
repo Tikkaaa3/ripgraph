@@ -2975,7 +2975,8 @@ fn push_children_cursor<'t>(
     stack: &mut Vec<WalkEvent<'t>>,
     sibling_arena: &mut Vec<Node<'t>>,
 ) -> usize {
-    if node.child_count() == 0 {
+    let count = node.child_count();
+    if count == 0 {
         return sibling_arena.len();
     }
     cursor.reset(node);
@@ -2995,7 +2996,7 @@ fn push_children_cursor<'t>(
             stack.push(WalkEvent::Enter(ch, depth + 1, sib_start, i));
         }
         i += 1;
-        if !cursor.goto_next_sibling() {
+        if i == count as usize || !cursor.goto_next_sibling() {
             break;
         }
     }
@@ -17912,7 +17913,6 @@ fn collapse_whitespace(raw: &str) -> String {
 fn collapse_and_truncate(raw: &str, max_words: usize, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(2).min(4096)));
     let mut chars = 0usize;
-    let mut last_char_byte = 0usize;
     let mut truncated = false;
     for (wi, word) in raw.split_whitespace().take(max_words).enumerate() {
         if wi > 0 {
@@ -17920,27 +17920,20 @@ fn collapse_and_truncate(raw: &str, max_words: usize, max_chars: usize) -> Strin
                 truncated = true;
                 break;
             }
-            last_char_byte = out.len();
             out.push(' ');
             chars += 1;
         }
-        for ch in word.chars() {
-            if chars == max_chars {
-                truncated = true;
-                break;
-            }
-            last_char_byte = out.len();
-            out.push(ch);
-            chars += 1;
-        }
-        if truncated {
+        let len = if word.is_ascii() { word.len() } else { word.chars().count() };
+        if len > max_chars - chars {
+            out.extend(word.chars().take(max_chars - chars));
+            truncated = true;
             break;
         }
+        out.push_str(word);
+        chars += len;
     }
     if truncated {
-        if max_chars > 0 {
-            out.truncate(last_char_byte);
-        }
+        out.pop();
         out.push('…');
     }
     out
