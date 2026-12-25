@@ -30,20 +30,21 @@ pub(super) fn link_new(
     let &Repo {
         file_by_id, sym_by_id, syms_by_name, syms_by_file_name,
         known_class_names, library_types, barrel_star, barrel_named, swift_targets, swift_sigs,
-        methods_by_class_id, ts_external_bindings, field_type_by_owner,
+        methods_by_class_id, ts_external_bindings,
         ..
     } = repo;
-    let aliased = file.cpp_class_of_alias(callee_name);
-    let callee_name = &aliased.as_deref().map_or(StrRef(callee_name.as_str()), StrRef);
-    // C++: `X() : Count(1)` sets the field `Count` of `X`, next to a class of that name.
-    if src_file.language == Language::Cpp {
-        let class = owner_caller.rsplit_once_cc().map_or("", |(class, _)| class.rsplit_cc().next().unwrap_or(class));
-        let field = format!("{}{callee_name}", crate::parser::CPP_CLASS_LIKE_FIELD);
-        if class != callee_name.as_str() && field_type_by_owner.contains_key(&(class, field.as_str())) {
+    // C++: `X() : rng(seed)` makes a field or a base of `X`.
+    let made = cx.cpp_init.map(|given| cx.cpp_init_class(given));
+    let (callee_name, is_unsure) = match &made {
+        Some(CppInit::Value) => {
             results.set(CallResult::LocalValue);
             return;
         }
-    }
+        Some(CppInit::Object { class, is_sure }) => (&StrRef(class), !is_sure),
+        Some(CppInit::Base) | None => (callee_name, false),
+    };
+    let aliased = file.cpp_class_of_alias(callee_name);
+    let callee_name = &aliased.as_deref().map_or(StrRef(callee_name.as_str()), StrRef);
     // Kotlin: `Deflater(nowrap = true)` inside a class that declares `fun Deflater(..)`
     // calls that member, which shadows the class's constructor.
     if src_file.language == Language::Kotlin && !owner_caller.is_empty() {
@@ -204,7 +205,7 @@ pub(super) fn link_new(
         }
         _ => {}
     }
-    let is_guess = class_hits.is_empty() && !matches!(js_owner, JsOwner::None);
+    let is_guess = class_hits.is_empty() && !matches!(js_owner, JsOwner::None) || is_unsure;
     // 1. Same-file class/constructor
     if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())).filter(|_| class_hits.is_empty()) {
         for s in list {
@@ -407,6 +408,19 @@ pub(super) fn link_new(
         }
     }
 
+    if let Some(CppInit::Object { .. }) = &made {
+        // One value for a class without a constructor for it is an object of the class, or gives one.
+        let is_copy = |class: &ResolverSymbol| {
+            let own = methods_by_class_id.get(&(class.id, class.name())).into_iter().flatten();
+            cx.cpp_init != Some(crate::parser::CPP_INIT_PLAIN) && !own.into_iter().any(|s| s.matches_arity(1))
+        };
+        let found = class_hits.len();
+        class_hits.retain(|(s, ..)| s.kind != SymbolKind::Enum && !is_copy(s));
+        if class_hits.is_empty() && found > 0 {
+            results.set(CallResult::LocalValue);
+            return;
+        }
+    }
     if is_guess {
         for hit in &mut class_hits {
             (hit.1, hit.2) = (0.5, "unique_global");

@@ -398,6 +398,43 @@ impl<'a> Call<'_, 'a> {
     }
 }
 
+/// What `rng(seed)` in the list of a C++ constructor makes.
+pub(super) enum CppInit {
+    Base,
+    /// A field that is an object. It is not sure when the value could be another object of the class,
+    /// which is only copied.
+    Object { class: String, is_sure: bool },
+    /// A field that is a number, a pointer, a copy or of a type from outside.
+    Value,
+}
+
+impl Call<'_, '_> {
+    pub(super) fn cpp_init_class(&self, given: &str) -> CppInit {
+        let &Repo { known_class_names, field_type_by_owner, supertypes_by_class, .. } = self.file.repo;
+        let name = self.callee_name.as_str();
+        let class = self.owner_caller.rsplit_once_cc().map_or("", |(class, _)| class.rsplit_cc().next().unwrap_or(class));
+        let mark = format!("{}{name}", crate::parser::CPP_CLASS_LIKE_FIELD);
+        let mark = field_type_by_owner.get(&(class, mark.as_str())).copied();
+        let ty = self.file.recv_types.field(Some(class), name).filter(|(_, from)| *from == TySource::Hierarchy);
+        if mark.is_none() && ty.is_none() {
+            // A base with a small letter looks like a field, whose type may be `int`.
+            let is_base = |class: &str| supertypes_by_class.get(class).is_some_and(|bases| bases.contains(&name));
+            let is_class_like = name.starts_with(|c: char| c.is_ascii_uppercase());
+            return if is_class_like || is_base(class) { CppInit::Base } else { CppInit::Value };
+        }
+        let class_of = |ty: &str| {
+            let known = |ty: &str| (known_class_names.contains(ty) && !ty.starts_with("std::")).then(|| ty.to_string());
+            self.file.cpp_class_of_alias(ty).or_else(|| known(ty))
+        };
+        let made = ty.filter(|_| mark != Some(crate::parser::CPP_INIT_PLAIN)).and_then(|(ty, _)| class_of(ty));
+        let Some(class) = made else { return CppInit::Value };
+        match given.strip_prefix('=') {
+            Some(ty) if ty.is_empty() || ty == class || class_of(ty).as_ref() == Some(&class) => CppInit::Value,
+            other => CppInit::Object { class, is_sure: other.is_some() || !given.is_empty() },
+        }
+    }
+}
+
 pub(super) fn is_cpp_constructor(s: &ResolverSymbol) -> bool {
     let owner = s.qualified_name().rsplit_once_cc().map(|(owner, _)| owner.rsplit_cc().next().unwrap_or(owner));
     s.kind == SymbolKind::Method && owner == Some(s.name())

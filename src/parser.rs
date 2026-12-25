@@ -11370,9 +11370,13 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
             for decl in node.children_by_field_id(names, &mut cursor) {
                 let ty = ctx.cpp_return_type(ty, decl);
                 let Some(name) = extract_c_declarator_name(decl, ctx).filter(|name| is_ident(name)) else { continue };
-                // A field that looks like a class: `X() : Count(1)`.
-                if name.starts_with(|c: char| c.is_ascii_uppercase()) && ctx.language == Language::Cpp {
-                    ctx.field_types.push((owner.clone(), format!("{CPP_CLASS_LIKE_FIELD}{name}"), String::new()));
+                // A field that looks like a class: `X() : Count(1)`. And one that holds no object
+                // itself: `Count* count`, `Count counts[2]`.
+                let is_object = matches!(ctx.kind_of(decl), "identifier" | "field_identifier");
+                let is_class_like = name.starts_with(|c: char| c.is_ascii_uppercase());
+                if ctx.language == Language::Cpp && (is_class_like || !is_object && !ty.is_empty()) {
+                    let what = if is_object { "" } else { CPP_INIT_PLAIN };
+                    ctx.field_types.push((owner.clone(), format!("{CPP_CLASS_LIKE_FIELD}{name}"), what.to_string()));
                 }
                 if !ty.is_empty() {
                     ctx.field_types.push((owner.clone(), name, ty));
@@ -13951,6 +13955,59 @@ fn extract_cpp_operator<'t>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'_,
     });
 }
 
+/// `X() : rng(seed)`: `@init.rng.=uint256`, with what is known of the value that `rng` gets.
+pub(crate) const CPP_INIT: &str = "@init.";
+/// Several values, none, or one that is no object: a number, a pointer.
+pub(crate) const CPP_INIT_PLAIN: &str = "*";
+
+/// What a field or base of a constructor's list is given: an object of a type (`=Foo`), what the same
+/// field of another object holds (`=`), `CPP_INIT_PLAIN`, or nothing when it is not known.
+fn cpp_init_value<'t>(name: &str, args: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> String {
+    let mut cursor = args.walk();
+    let mut given = args.named_children(&mut cursor).filter(|arg| ctx.kind_of(*arg) != "comment");
+    match (given.next(), given.next()) {
+        (Some(value), None) => cpp_value_given(name, value, ctx).unwrap_or_default(),
+        _ => CPP_INIT_PLAIN.to_string(),
+    }
+}
+
+fn cpp_value_given<'t>(name: &str, value: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<String> {
+    let plain = || Some(CPP_INIT_PLAIN.to_string());
+    match ctx.kind_of(value) {
+        "number_literal" | "string_literal" | "raw_string_literal" | "concatenated_string" | "char_literal" | "true" | "false"
+        | "null" | "nullptr" | "new_expression" | "lambda_expression" | "sizeof_expression" => plain(),
+        "pointer_expression" if ctx.text(value).starts_with('&') => plain(),
+        "parenthesized_expression" => cpp_value_given(name, value.named_child(0)?, ctx),
+        "compound_literal_expression" => {
+            Some(format!("={}", ctx.cpp_type(ctx.text(value.child_by_field_id(ctx.ids.f_type)?), value)))
+        }
+        // `X(X&& other) : rng(std::move(other.rng))`
+        "field_expression" => {
+            let field = value.child_by_field_id(ctx.ids.f_field)?;
+            (ctx.text(field) == name).then(|| "=".to_string())
+        }
+        "call_expression" => {
+            let function = strip_cpp_template_args(ctx.text(value.child_by_field_id(ctx.ids.f_function)?));
+            let args = value.child_by_field_id(ctx.ids.f_arguments)?;
+            let passes_on = matches!(function.as_ref(), "std::move" | "move" | "std::forward");
+            cpp_value_given(name, args.named_child(0).filter(|_| passes_on)?, ctx)
+        }
+        "identifier" => {
+            let (declaration, declarator) = cpp_variable(value, ctx)?;
+            let ty = ctx.text(declaration.child_by_field_id(ctx.ids.f_type)?);
+            let is_number = is_c_primitive_type(ty.trim_start_lit("std::")) && ty != "auto";
+            match cpp_object_declarator(declarator, ctx) {
+                Some(true) if !is_number => {
+                    let ty = ctx.cpp_type(ty, value);
+                    (!ty.is_empty()).then(|| format!("={ty}"))
+                }
+                _ => plain(),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// `count(x)` in `Box box(count(x));`, which is written like a parameter.
 fn calls_in_cpp_params<'t>(params: Node<'t>, ctx: &mut ExtractCtx<'_, 't>) {
     let mut cursor = params.walk();
@@ -13997,13 +14054,19 @@ fn extract_call<'a, 't>(
             let name = clean_cpp_type_name(ctx.text(made));
             let caller = ctx.current_caller();
             let own = caller.rsplit_once_cc().is_some_and(|(class, _)| class.rsplit_cc().next() == Some(name.as_str()));
-            if own || name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            let mut cursor = node.walk();
+            let args = node.named_children(&mut cursor).find(|n| matches!(ctx.kind_of(*n), "argument_list" | "initializer_list"));
+            let receiver = match args.filter(|_| !own) {
+                Some(args) => format!("{CPP_INIT}{name}.{}", cpp_init_value(&name, args, ctx)),
+                None => "@new".to_string(),
+            };
+            if is_ident(&name) {
                 ctx.calls.push(ParsedCall {
                     caller_qualified_name: caller,
-                    receiver: Some("@new".to_string()),
+                    receiver: Some(receiver),
                     callee_name: name,
                     line: made.start_position().row + 1,
-                    arg_count,
+                    arg_count: args.map(|args| count_listed(args, ctx).min(254) as u8),
                     labels: None,
                 });
             }

@@ -180,7 +180,7 @@ impl<'a> OpenCalls<'a> {
 
     /// Whether a call written like this can be a call of something declared like the target.
     fn fits(&self, receiver: &str, callee: &str, lang: Language) -> bool {
-        let builds = receiver == "@new" || receiver.starts_with("@new:");
+        let builds = receiver == "@new" || receiver.starts_with("@new:") || receiver.starts_with(crate::parser::CPP_INIT);
         if receiver == "@implicit" {
             return self.shape == Shape::Type || callee == self.target.name;
         }

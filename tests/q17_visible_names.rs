@@ -732,3 +732,56 @@ fn a_js_method_found_by_its_name_alone_is_a_guess_if_another_class_has_it() {
     assert_eq!(go("compile"), (one.clone(), CallResult::Guessed));
     assert_eq!(go("other"), (one, CallResult::Linked));
 }
+
+/// `X() : rng(seed)` makes an object of the type of `rng`, except where it copies one.
+#[test]
+fn a_cpp_constructor_builds_its_fields() {
+    let rng = "class Rng {\npublic:\n  Rng(int seed) {}\n  Rng(int a, int b) {}\n};\nstruct Seed {};\nstruct Plain { int a; };\n";
+    let built = |fields: &str, constructor: &str| {
+        let user = format!("#include \"rng.h\"\nclass Use {{\n  {fields}\n  {constructor}\n}};\n");
+        let tmp = TempDir::new().unwrap();
+        let store = index(tmp.path(), &[("rng.h", rng), ("use.h", &user)]);
+        let user = store.all_files().unwrap().into_iter().find(|f| f.path == "use.h").unwrap().id;
+        let symbols = store.all_symbols().unwrap();
+        let calls = store.all_edges().unwrap().into_iter().filter(|e| e.src_file_id == user && e.kind.as_str() == "calls");
+        let mut out: Vec<(String, u32)> = calls
+            .map(|e| {
+                let to = symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id).unwrap();
+                (format!("{} {}", to.qualified_name, e.detail), to.start_line as u32)
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let sure = |line: u32| vec![("Rng new_imported".to_string(), 1), ("Rng::Rng new_imported".to_string(), line)];
+    let guess = vec![("Rng unique_global".to_string(), 1), ("Rng::Rng unique_global".to_string(), 3)];
+    assert_eq!(built("Rng rng;", "Use() : rng(1) {}"), sure(3));
+    assert_eq!(built("Rng rng;", "Use(int seed) : rng{seed} {}"), sure(3));
+    assert_eq!(built("Rng rng;", "Use(Seed seed) : rng(seed) {}"), sure(3));
+    assert_eq!(built("Rng rng;", "Use() : rng(1, 2) {}"), sure(4));
+    assert_eq!(built("const Rng m_rng;", "Use(int n) : m_rng(n, 2) {}"), sure(4));
+    // What `make()` and `T` are is not known.
+    assert_eq!(built("Rng rng;", "Use() : rng(make()) {}"), guess);
+    assert_eq!(built("Rng rng;", "template <typename T> Use(T seed) : rng(seed) {}"), guess);
+    // Copies.
+    let none = Vec::new();
+    assert_eq!(built("Rng rng;", "Use(Rng r) : rng(r) {}"), none);
+    assert_eq!(built("Rng rng;", "Use(Rng&& r) : rng(std::move(r)) {}"), none);
+    assert_eq!(built("Rng rng;", "Use(const Use& other) : rng(other.rng) {}"), none);
+    assert_eq!(built("Plain plain;", "Use() : plain(make()) {}"), none);
+    // No objects of the class.
+    assert_eq!(built("Rng* rng;", "Use(Rng* r) : rng(r) {}"), none);
+    assert_eq!(built("Rng& rng;", "Use(Rng& r) : rng(r) {}"), none);
+    assert_eq!(built("std::vector<Rng> rng;", "Use() : rng(1) {}"), none);
+    assert_eq!(built("std::unique_ptr<Rng> rng;", "Use() : rng(nullptr) {}"), none);
+    assert_eq!(built("int Rng;", "Use() : Rng(1) {}"), none);
+}
+
+/// A base with a small letter is built like others, and a number with the name of a class is not.
+#[test]
+fn a_cpp_base_with_a_small_letter_is_built() {
+    let base = "struct buffer { buffer(int size) {} };\n";
+    let go = |class: &str| link(&[("a.cpp", &format!("{base}{class}"))], "a.cpp", "buffer").0;
+    assert_eq!(go("struct row : buffer {\n  row() : buffer(1) {}\n};\n"), ["a.cpp:buffer", "a.cpp:buffer::buffer"]);
+    assert_eq!(go("struct row {\n  int buffer;\n  row() : buffer(1) {}\n};\n"), Vec::<String>::new());
+}

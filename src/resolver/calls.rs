@@ -661,6 +661,8 @@ pub(super) struct Call<'c, 'a> {
     owner_caller: &'c str,
     fn_local_binds: Option<&'c HashMap<&'c str, &'c str>>,
     rb_new_ns: Option<&'c str>,
+    /// C++ `X() : rng(seed)`: what is known of `seed`.
+    cpp_init: Option<&'c str>,
     recv_is_call: bool,
     /// The path to a receiver that is not just a name: `self.app.store`. Empty when a step has no name.
     path: Option<&'c str>,
@@ -753,6 +755,11 @@ impl<'c, 'a> Call<'c, 'a> {
             }
             other => (other, None),
         };
+        let cpp_init = receiver_s
+            .filter(|_| src_file.language == Language::Cpp)
+            .and_then(|r| r.strip_prefix(crate::parser::CPP_INIT)?.split_once('.'))
+            .map(|(_, given)| given);
+        let receiver_s = if cpp_init.is_some() { Some("@new") } else { receiver_s };
         // `super@Base`: `super` in an anonymous class that extends `Base`.
         let anon_super = receiver_s.and_then(|r| r.strip_prefix("super@"));
         // Swift closure parameters (`{ result in result.check(..) }`): `@clt:<Type>:<name>`
@@ -884,6 +891,7 @@ impl<'c, 'a> Call<'c, 'a> {
             owner_caller,
             fn_local_binds,
             rb_new_ns,
+            cpp_init,
             recv_is_call,
             path,
             is_element,

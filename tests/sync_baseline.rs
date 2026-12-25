@@ -536,3 +536,35 @@ fn sync_follows_the_type_a_csharp_call_returns() {
     write(root, "Ext.cs", &ext("Two"));
     assert_eq!(runs(synced_calls(root, &["Ext.cs"])), ["A.cs Two::Run", "B.cs Two::Run", "C.cs Two::Run"]);
 }
+
+/// `Use() : rng(1)` in `use.cpp` builds a `Rng`: a changed constructor of `Rng` changes its links, and
+/// so does another type of the field.
+#[test]
+fn sync_follows_the_constructors_of_a_cpp_field() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let rng = |params: &str| format!("struct Rng {{\n  Rng({params}) {{}}\n}};\nstruct Other {{\n  Other(int a) {{}}\n}};\n");
+    let user = |ty: &str| format!("#include \"rng.h\"\nstruct Use {{\n  Use();\n  {ty} rng;\n}};\n");
+    write(root, "rng.h", &rng("int a"));
+    write(root, "use.h", &user("Rng"));
+    write(root, "use.cpp", "#include \"use.h\"\nUse::Use() : rng(1) {}\n");
+    index_repo(root, 0, true).unwrap();
+    let built = || -> Vec<String> {
+        let calls = edges(root, "calls").into_iter().filter(|(from, ..)| from == "use.cpp");
+        calls.map(|(.., to)| to).collect()
+    };
+    let first = built();
+    assert!(first.contains(&"Rng::Rng".to_string()), "{first:?}");
+    write(root, "rng.h", &rng("int a, int b"));
+    synced_calls(root, &["rng.h"]);
+    assert!(!built().contains(&"Rng::Rng".to_string()), "{:?}", built());
+    write(root, "rng.h", &rng("int a"));
+    synced_calls(root, &["rng.h"]);
+    assert_eq!(built(), first);
+    write(root, "use.h", &user("Other"));
+    synced_calls(root, &["use.h"]);
+    assert!(built().contains(&"Other::Other".to_string()), "{:?}", built());
+    write(root, "use.h", &user("Rng"));
+    synced_calls(root, &["use.h"]);
+    assert_eq!(built(), first);
+}

@@ -29,6 +29,7 @@ struct Definition {
     exported: bool,
     test: bool,
     module: bool,
+    cpp: bool,
 }
 
 fn changed_keys<T: PartialEq>(a: &HashMap<String, T>, b: &HashMap<String, T>) -> Vec<String> {
@@ -75,7 +76,7 @@ impl GraphStore {
     pub(crate) fn sync_inputs(&self, fids: &[i64]) -> Result<SyncInputs> {
         let mut inputs = SyncInputs::default();
         let mut symbols = self.conn.prepare(
-            "SELECT s.name, s.qualified_name, s.kind, s.signature, s.exported, s.is_test, f.is_module
+            "SELECT s.name, s.qualified_name, s.kind, s.signature, s.exported, s.is_test, f.is_module, f.language='cpp'
              FROM symbols s JOIN files f ON f.id=s.file_id WHERE s.file_id=?1 ORDER BY s.id")?;
         let mut resolver_input = match self.has_resolver_inputs()? {
             true => Some(self.conn.prepare("SELECT blob FROM resolver_inputs WHERE file_id=?1")?),
@@ -140,6 +141,7 @@ impl GraphStore {
                     exported: row.get(4)?,
                     test: row.get(5)?,
                     module: row.get(6)?,
+                    cpp: row.get(7)?,
                 };
                 if crate::model::is_nested_sig(&def.signature) {
                     continue;
@@ -182,6 +184,13 @@ impl GraphStore {
             .filter_map(|d| d.qualified_name.rsplit_once_cc())
             .filter(|(_, name)| super::is_constructor_name(name))
             .map(|(owner, _)| last_segment(owner).to_owned())
+            .collect();
+        // C++ `X() : rng(seed)` builds the type of the field `rng`.
+        let cpp_built: HashSet<String> = changed_defs()
+            .filter(|d| d.cpp)
+            .filter_map(|d| d.qualified_name.rsplit_once_cc())
+            .filter(|(owner, name)| last_segment(owner) == *name)
+            .map(|(_, name)| name.to_owned())
             .collect();
         names.extend(changed_keys(&old.defaults, &new.defaults));
         // `using Input = A;`: another type of that name.
@@ -293,6 +302,9 @@ impl GraphStore {
         // goes: for a variable of that type, and for what a function or field of that type gives.
         let mut types = changed_keys(&old.receiver_types, &new.receiver_types);
         classes.extend(rebased);
+        if !cpp_built.is_empty() {
+            types.extend(self.members_of_type(&cpp_built)?);
+        }
         if !classes.is_empty() {
             types.extend(self.members_of_type(&classes)?);
             types.extend(classes.iter().cloned());
