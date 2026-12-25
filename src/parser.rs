@@ -5896,7 +5896,7 @@ fn extract_kotlin_symbol<'a, 't>(
         }
         "function_declaration" => {
             let name_node = node.child_by_field_id(ctx.ids.f_name)?;
-            let name = declared_name(ctx.text(name_node))?;
+            let mut name = declared_name(ctx.text(name_node));
             // Check for Kotlin extension receiver (`fun Buffer.commonCopyTo(...)` -> `Buffer::commonCopyTo`)
             let mut ext_recv: Option<String> = None;
             let mut cur = node.walk();
@@ -5908,11 +5908,24 @@ fn extract_kotlin_symbol<'a, 't>(
                     ctx.kind_of(ch),
                     "user_type" | "nullable_type" | "parenthesized_type"
                 ) {
-                    let clean = clean_kotlin_swift_type_name(ctx.text(ch));
+                    let mut ty = ctx.text(ch);
+                    if name.is_none() {
+                        // The syntax tree can have `ByteBuffer.copy` as the type and no name.
+                        let (before, last) = ty.rsplit_once('.')?;
+                        (ty, name) = (before, declared_name(last));
+                    }
+                    let clean = clean_kotlin_swift_type_name(ty);
                     if !clean.is_empty() {
                         ext_recv = Some(clean);
                     }
                 }
+            }
+            let name = name?;
+            // `fun <S : Sink> S.writeAll()` is one of `Sink`.
+            let variables = if ext_recv.is_some() { kotlin_type_variables(node, ctx) } else { Vec::new() };
+            let above = variables.iter().find(|(variable, above)| ext_recv.as_deref() == Some(*variable) && !above.is_empty());
+            if let Some((_, above)) = above {
+                ext_recv = Some(clean_kotlin_swift_type_name(above)).filter(|ty| !ty.is_empty()).or(ext_recv);
             }
             if let Some(recv_ty) = ext_recv {
                 let mut sym = make_sym(

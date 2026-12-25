@@ -2639,3 +2639,16 @@ fn a_go_type_reference_is_that_of_its_package() {
     assert_eq!(to("Handler"), ["web/web.go:Handler", "", "push/push.go:Handler"]);
     assert_eq!(to("Table"), ["web/web.go:Table", "push/push.go:Table"]);
 }
+
+/// Kotlin: `fun Source.buffer()` keeps its name where the syntax tree has none (it reads `Source.buffer` as the type, but
+/// only behind all of this), and `fun <S : Sink> S.drain()` is one of `Sink`.
+#[test]
+fn a_kotlin_extension_has_its_name_and_the_bound_of_its_type() {
+    let source = "class Buffer { fun buffer(): Buffer = this }\ninterface Source\nopen class Buffered : Source {\n    val buffer: Buffer = Buffer()\n    open fun close() {}\n}\nclass Real : Buffered() {\n    fun buffer(): Buffer = Buffer()\n    override fun close() {}\n}\nfun Source.buffer(): Buffered = Buffered()\nfun Source.flush() {}\n";
+    let sink = "interface Sink\nclass File : Sink\nfun <S : Sink> S.drain(): S = this\n";
+    let used = "fun run(source: Source, sink: Sink) {\n    source.buffer()\n    sink.drain()\n}\n";
+    let files = [("Source.kt", source), ("Sink.kt", sink), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee);
+    assert!(to("buffer")[0].0.contains(&"Source.kt:Source::buffer".to_string()));
+    assert_eq!(to("drain"), [(vec!["Sink.kt:Sink::drain".to_string()], CallResult::Linked)]);
+}
