@@ -139,6 +139,9 @@ impl<'a> Call<'_, 'a> {
     pub(super) fn cpp_library_result(&self) -> Option<String> {
         let name = self.callee_name.as_str();
         let free = self.receiver.is_none() || self.recv_is_scope;
+        if let Some(given) = self.call_labels.and_then(|label| label.strip_prefix(crate::parser::CPP_GIVEN_TYPE)) {
+            return Some(given.to_string());
+        }
         // `memory_buffer()`, another name for a class, or a function that only a header declares.
         if free && self.file.cpp_name(name).is_some() {
             return Some(name.to_string());

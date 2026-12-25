@@ -13547,13 +13547,14 @@ fn extract_call<'a, 't>(
                         && !is_cpp_keyword(&callee)
                         && !is_noise_call_with_recv(ctx.language, &callee, recv.as_deref())
                     {
+                        let labels = cpp_given_type(fn_node, &callee, ctx);
                         ctx.calls.push(ParsedCall {
                             caller_qualified_name: ctx.current_caller(),
                             receiver: recv.filter(|s| !s.is_empty()),
                             callee_name: callee,
                             line: call_line,
                             arg_count,
-                            labels: None,
+                            labels,
                         });
                     }
                     return;
@@ -14781,6 +14782,18 @@ fn extract_call<'a, 't>(
         arg_count,
         labels: None,
     });
+}
+
+/// The type that a call of a C++ library names and gives: `dialog->findChild<QLineEdit*>("label")`.
+pub(crate) const CPP_GIVEN_TYPE: &str = "@gives:";
+
+fn cpp_given_type<'t>(function: Node<'t>, callee: &str, ctx: &ExtractCtx<'_, 't>) -> Option<Box<str>> {
+    if callee != "findChild" {
+        return None;
+    }
+    let text = ctx.text(function);
+    let ty = ctx.cpp_type(cpp_template_arg(&text[text.rfind(callee)?..], 0)?, function);
+    ty.starts_with(|c: char| c.is_alphabetic()).then(|| format!("{CPP_GIVEN_TYPE}{ty}").into())
 }
 
 /// Scan Rust macro `token_tree` children (e.g. `assert!(Guard::from_record(...).is_err())`)

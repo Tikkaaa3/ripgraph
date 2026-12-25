@@ -1986,3 +1986,11 @@ fn a_cpp_scope_is_the_class_and_not_a_field_of_that_name() {
     let to: Vec<_> = links(&files, "use.cc", "dup").into_iter().flat_map(|(to, _)| to).collect();
     assert_eq!(to, ["os.cc:fmt::file::dup", "use.cc:Other::dup"]);
 }
+
+#[test]
+fn a_cpp_library_call_gives_the_type_that_it_names() {
+    let edits = "class AddressEdit {\n public:\n  void setText(int text) {}\n};\nclass AmountEdit {\n public:\n  void setText(int text) {}\n};\n";
+    let used = "#include \"edits.h\"\n#include <QDialog>\nvoid run(QDialog* dialog) {\n  dialog->findChild<AddressEdit*>(\"address\")->setText(1);\n  auto* amount = dialog->findChild<AmountEdit*>(\"amount\");\n  amount->setText(2);\n  dialog->findChild<QLineEdit*>(\"label\")->setText(4);\n}\n";
+    let to: Vec<_> = links(&[("edits.h", edits), ("use.cpp", used)], "use.cpp", "setText").into_iter().map(|(to, _)| to.join(" ")).collect();
+    assert_eq!(to, ["edits.h:AddressEdit::setText", "edits.h:AmountEdit::setText", ""]);
+}
