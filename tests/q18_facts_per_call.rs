@@ -2854,6 +2854,17 @@ fn a_kotlin_call_in_a_lambda_is_on_what_the_lambda_runs_on() {
     assert_eq!(to("flush"), ["Site.kt:Pipe::flush", "Site.kt:Pipe::flush", "Use.kt:SiteTest::flush"]);
 }
 
+/// Kotlin: a plain call in an extension reaches the overrides, as `sink.close()` does. In the class itself it is its own.
+#[test]
+fn a_kotlin_call_in_an_extension_reaches_the_overrides() {
+    let sink = "package io\ninterface Sink { fun close() }\nclass FileSink : Sink {\n    override fun close() {}\n    fun stop() { close() }\n}\n";
+    let used = "package io\nfun Sink.done() { close() }\nfun end(sink: Sink) { sink.close() }\n";
+    let files = [("Sink.kt", sink), ("Use.kt", used)];
+    let both = (vec!["Sink.kt:FileSink::close".to_string(), "Sink.kt:Sink::close".to_string()], CallResult::Linked);
+    assert_eq!(links(&files, "Use.kt", "close"), [both.clone(), both]);
+    assert_eq!(links(&files, "Sink.kt", "close"), [(vec!["Sink.kt:FileSink::close".to_string()], CallResult::Linked)]);
+}
+
 /// Kotlin: `Token.Config` is not the `Config` of another class, and what the lambda of another `install` runs on is no
 /// type for this one when the file does not import it.
 #[test]

@@ -89,7 +89,7 @@ impl<'a> SubclassesBelow<'a> {
 
 /// The overrides in subclasses that a call of a base method can reach.
 pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
-    let &Call { file, src_sym_id, src_is_test, anon_super, .. } = cx;
+    let &Call { file, src_sym, src_sym_id, src_is_test, anon_super, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo {
         file_by_id, syms_by_name, syms_by_type_method, methods_by_class_id, subclasses_by_base,
@@ -109,6 +109,8 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         };
         let mut poly_overrides: Vec<&ResolverSymbol> = Vec::new();
         let mut existing_ids: HashSet<i64> = found.resolved.iter().map(|(s, _, _)| s.id).collect();
+        // `fun Sink.done() { close() }` calls what the class of the sink has, as `sink.close()` does.
+        let in_extension = src_sym.is_some_and(|s| s.is_kt_ext());
         for (dst, _w, reason) in &found.resolved {
             // C++: the name led to the method, whatever type the receiver seemed to have.
             let by_name = src_file.language.is_c() && matches!(*reason, "imported_file_method" | "same_file_method" | "unique_global");
@@ -119,7 +121,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 || dst.is_kt_ext()
                 || anon_super.is_some()
                 || (dst.is_static() && src_file.language == Language::Java)
-                || !by_name && !matches!(
+                || !by_name && !(in_extension && matches!(*reason, "split_impl_self_method" | "same_file")) && !matches!(
                     *reason,
                     "typed_recv_scoped"
                         | "typed_recv_global"
