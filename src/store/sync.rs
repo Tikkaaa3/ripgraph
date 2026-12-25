@@ -176,7 +176,9 @@ impl GraphStore {
             rebased.extend(a.supertypes.iter().filter(|p| !other.contains(p)).map(|p| p.0.clone()));
         }
         classes.extend(rebased.iter().cloned());
-        classes.extend(changed_keys(&old.imports, &new.imports));
+        let reimported = changed_keys(&old.imports, &new.imports);
+        classes.extend(reimported.iter().cloned());
+        let mut interfaces = HashSet::new();
         // `for ig in ignore.parents()` names neither the iterator nor what it gives.
         classes.extend(changed_keys(&old.items, &new.items));
         // A constructor is called by the name of its type, or of a type that inherits it.
@@ -204,6 +206,8 @@ impl GraphStore {
             renamed.extend(reach(&renamed, names_for()));
             let mut bases = self.supertype_pairs(&old.supertypes)?;
             bases.extend(aliases);
+            let moved: HashSet<String> = rebased.iter().chain(&reimported).cloned().collect();
+            interfaces = self.bare_interfaces(reach(&moved, bases.iter().map(|(class, base)| (class, base))))?;
             if !rebased.is_empty() {
                 affected.extend(self.file_ids_of_classes_below(&rebased)?);
                 // `self.on_open()` in a class can mean a member that the ones below it get from elsewhere.
@@ -302,6 +306,7 @@ impl GraphStore {
         // goes: for a variable of that type, and for what a function or field of that type gives.
         let mut types = changed_keys(&old.receiver_types, &new.receiver_types);
         classes.extend(rebased);
+        classes.extend(interfaces);
         if !cpp_built.is_empty() {
             types.extend(self.members_of_type(&cpp_built)?);
         }
@@ -419,6 +424,22 @@ impl GraphStore {
             out.extend(ids.collect::<rusqlite::Result<Vec<i64>>>()?);
         }
         Ok(out)
+    }
+
+    /// Those of the names that are an interface whose members are no symbols: a call on one leads to
+    /// the classes below it, and no link tells which files have such a call.
+    fn bare_interfaces(&self, mut names: HashSet<String>) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 COLLATE NOCASE AND s.kind = 'interface' AND f.language IN ('go', 'typescript', 'tsx')",
+        )?;
+        let mut kept = HashSet::new();
+        for name in names.drain() {
+            if stmt.exists([&name])? {
+                kept.insert(name);
+            }
+        }
+        Ok(kept)
     }
 
     /// The files with a part of a C# `partial` class with one of these names.

@@ -568,3 +568,27 @@ fn sync_follows_the_constructors_of_a_cpp_field() {
     synced_calls(root, &["use.h"]);
     assert_eq!(built(), first);
 }
+
+/// Go: a call on an interface goes to the types that embed it. When a type embeds another one, the
+/// files with calls on either change, though no link led from them to anything that did.
+#[test]
+fn sync_follows_the_interface_that_a_go_type_embeds() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let drain = |package: &str| format!("package {package}\n\ntype Iterator interface {{\n\tNext() bool\n}}\n\nfunc Drain(it Iterator) {{\n\tit.Next()\n}}\n");
+    let guard = |package: &str| format!("package guard\n\nimport \"example.com/m/{package}\"\n\ntype Guard struct {{\n\t{package}.Iterator\n}}\n\nfunc (g *Guard) Next() bool {{\n\treturn true\n}}\n");
+    for folder in ["one", "two", "guard"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    write(root, "go.mod", "module example.com/m\n\ngo 1.22\n");
+    write(root, "one/one.go", &drain("one"));
+    write(root, "two/two.go", &drain("two"));
+    write(root, "guard/guard.go", &guard("one"));
+    index_repo(root, 0, true).unwrap();
+    let to = |calls: Vec<(String, String, String)>| -> Vec<String> {
+        calls.into_iter().filter(|(.., to)| to == "Guard::Next").map(|(from, ..)| from).collect()
+    };
+    assert_eq!(to(edges(root, "calls")), ["one/one.go"]);
+    write(root, "guard/guard.go", &guard("two"));
+    assert_eq!(to(synced_calls(root, &["guard/guard.go"])), ["two/two.go"]);
+}
