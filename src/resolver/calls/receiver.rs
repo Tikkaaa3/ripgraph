@@ -198,10 +198,11 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                 let own = repo.methods_by_class_id.get(&(cls.id, callee_name.as_str())).into_iter().flatten();
                 found.resolved.extend(own.copied().filter(|m| cx.takes(m)).map(|m| (m, 0.96, "self_method")));
             }
-            // Every same-file overload: Swift picks by argument labels below.
+            // Every same-file overload: Swift picks by argument labels below. Rust: every version of
+            // a method (`#[cfg(windows)]`).
             if found.resolved.is_empty() && matches!(
                 src_file.language,
-                Language::Java | Language::CSharp | Language::Cpp | Language::Swift
+                Language::Java | Language::CSharp | Language::Cpp | Language::Swift | Language::Rust
             ) {
                 if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())) {
                     for dst in list {

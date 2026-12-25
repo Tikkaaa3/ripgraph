@@ -2372,3 +2372,40 @@ class Use {
     assert_eq!(found.len(), 7);
     assert!(found.iter().all(|(_, result)| *result == CallResult::Guessed), "{found:?}");
 }
+
+/// Rust: `self.open()` can be each of the versions that `#[cfg]` picks from, like `door.open()`.
+#[test]
+fn a_call_on_self_reaches_each_version_of_the_method() {
+    let door = "struct Door;
+impl Door {
+    #[cfg(unix)]
+    fn open(&self) {}
+    #[cfg(windows)]
+    fn open(&self) {}
+    fn shut(&self) {}
+    fn enter(&self) {
+        self.open();
+        self.shut();
+        Self::open(self);
+    }
+}
+fn walk(door: &Door) {
+    door.open();
+}
+";
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("src/lib.rs", door)]);
+    let symbols = store.all_symbols().unwrap();
+    let edges = store.all_edges().unwrap();
+    let versions = |line| {
+        let to = edges.iter().filter(|e| e.line == Some(line)).filter_map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id));
+        let mut to: Vec<_> = to.filter(|s| s.name == "open").map(|s| s.start_line).collect();
+        to.sort();
+        to
+    };
+    let lines: Vec<_> = links_in(&store, "src/lib.rs", "open").into_iter().map(|(_, result)| result).collect();
+    assert_eq!(lines, [CallResult::Linked; 3]);
+    let both = versions(15);
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert_eq!((versions(9), versions(11)), (both.clone(), both));
+}
