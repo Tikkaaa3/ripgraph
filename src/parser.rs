@@ -8327,8 +8327,10 @@ fn java_arg_type_hints<'a, 't>(call: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opti
                         let ty = crate::java_overload::jdk_result(of.flatten(), nm);
                         // Every class has these two.
                         let is_sure = matches!(nm, "toString" | "hashCode");
-                        ty.map(|ty| if is_sure { ty.to_string() } else { format!("{}{nm}():{ty}", crate::java_overload::JDK_HINT) })
+                        let ty = ty.map(|ty| if is_sure { ty.to_string() } else { format!("{}{nm}():{ty}", crate::java_overload::JDK_HINT) });
+                        ty.or_else(|| java_result_of(Some(o), nm, ctx))
                     }
+                    (of, Some(nm)) => java_result_of(of, nm, ctx),
                     _ => None,
                 }
             }
@@ -8356,6 +8358,16 @@ fn java_arg_type_hints<'a, 't>(call: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opti
         }
     }
     any.then(|| out.into_boxed_str())
+}
+
+/// `=FileTimes.toInstant` for the call `FileTimes.toInstant(..)`, `=.toInstant` for `toInstant(..)`.
+fn java_result_of<'t>(on: Option<Node<'t>>, name: &str, ctx: &ExtractCtx<'_, 't>) -> Option<String> {
+    let class = match on.map(|on| (ctx.kind_of(on), ctx.text(on).trim())) {
+        None | Some(("this", _)) => "",
+        Some(("identifier", class)) if class.starts_with(|c: char| c.is_ascii_uppercase()) => class,
+        _ => return None,
+    };
+    Some(format!("{}{class}.{name}", crate::java_overload::RESULT_HINT))
 }
 
 /// A Java call-on-call receiver rooted at a type as a chain (`Ordering.natural()`), so the

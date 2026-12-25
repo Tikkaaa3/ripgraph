@@ -1994,3 +1994,25 @@ fn a_cpp_library_call_gives_the_type_that_it_names() {
     let to: Vec<_> = links(&[("edits.h", edits), ("use.cpp", used)], "use.cpp", "setText").into_iter().map(|(to, _)| to.join(" ")).collect();
     assert_eq!(to, ["edits.h:AddressEdit::setText", "edits.h:AmountEdit::setText", ""]);
 }
+
+#[test]
+fn a_java_argument_has_the_type_of_the_method_that_gives_it() {
+    let times = "package a;\nimport java.time.Instant;\nclass Times {\n  static long to(java.util.Date date) { return 1; }\n  static long to(Instant time) { return 2; }\n  static long to(String text) { return 3; }\n  static long to(long millis) { return 4; }\n  static Instant at(long n) { return null; }\n  static String text(int n) { return null; }\n  static byte[] text(long n) { return null; }\n}\n";
+    let used = "package a;\nimport java.time.Instant;\nclass Use {\n  Instant now() { return null; }\n  void run() {\n    Times.to(Times.at(1).toEpochMilli());\n    Times.to(Times.at(1));\n    Times.to(now());\n    Times.to(Times.text(1));\n  }\n}\n";
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("a/Times.java", times), ("a/Use.java", used)]);
+    let at = |line: usize| {
+        let lines = store.all_symbols().unwrap().into_iter().map(|s| (s.id, s.start_line)).collect::<std::collections::HashMap<_, _>>();
+        let edges = store.all_edges().unwrap();
+        let to = edges.iter().filter(|e| e.line == Some(line) && e.kind == ripgraph::model::EdgeKind::Calls);
+        let mut to: Vec<usize> = to.filter_map(|e| lines.get(&e.dst_symbol_id?).copied()).collect();
+        to.sort_unstable();
+        to
+    };
+    // `to(long)` and `at`, `to(Instant)` and `at`, `to(Instant)` and `now`.
+    assert_eq!(at(6), [7, 8]);
+    assert_eq!(at(7), [5, 8]);
+    assert!(at(8).contains(&5), "{:?}", at(8));
+    // `text` gives a `String` or a `byte[]`: not known.
+    assert!(!at(9).contains(&6), "{:?}", at(9));
+}

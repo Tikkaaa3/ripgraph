@@ -982,7 +982,19 @@ impl<'c, 'a> Call<'c, 'a> {
             }),
         };
         let mut hints: Vec<&str> = hints.split(',').collect();
+        // `FileTimes.toInstant(..)`: only when the class has one method of that name.
+        let own = self.owner_caller.rsplit_once_cc().map_or("", |(class, _)| class.rsplit_cc().next().unwrap_or(class));
+        let result = |call: &str| {
+            let (class, name) = call.split_once('.')?;
+            let key = (if class.is_empty() { own } else { class }, name);
+            let is_only = file.repo.syms_by_type_method.get(&key).is_some_and(|methods| methods.len() == 1);
+            let ty = fn_return_type_by_owner.get(&key).filter(|_| is_only)?;
+            crate::java_overload::hint_of_type(ty, 0).map(|_| *ty)
+        };
         for hint in &mut hints {
+            if let Some(call) = hint.strip_prefix(crate::java_overload::RESULT_HINT) {
+                *hint = result(call).unwrap_or("?");
+            }
             if let Some((name, ty)) = hint.strip_prefix(crate::java_overload::JDK_HINT).and_then(|hint| hint.split_once(':')) {
                 *hint = if is_of_jdk(name, ty) { ty } else { "?" };
             }

@@ -160,6 +160,10 @@ fn type_var_bounds(head: &str) -> Vec<(String, String)> {
 /// of that name: `~Duration:Duration`, `~toFile():File`.
 pub(crate) const JDK_HINT: char = '~';
 
+/// The argument is what a method of the repo gives: `=FileTimes.toInstant`, or `=.toInstant` for one of
+/// the calling class.
+pub(crate) const RESULT_HINT: char = '=';
+
 /// The type of a constant that a JDK class declares (`BigInteger.ZERO`, `Integer.MAX_VALUE`).
 pub(crate) fn jdk_constant(class: &str, name: &str) -> Option<&'static str> {
     if !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && name != "NaN" {
@@ -194,11 +198,16 @@ pub(crate) fn jdk_result(class: Option<&str>, name: &str) -> Option<&'static str
     Some(match name {
         "toString" => "String",
         "hashCode" | "intValue" => "int",
-        "longValue" => "long",
+        "longValue" | "toEpochMilli" | "getEpochSecond" | "toEpochSecond" | "toMillis" | "toNanos" | "toSeconds" => "long",
         "doubleValue" => "double",
         "floatValue" => "float",
-        "booleanValue" => "boolean",
+        "booleanValue" | "isEmpty" | "hasNext" => "boolean",
+        "byteValue" => "byte",
+        "shortValue" => "short",
+        "charValue" => "char",
         "toCharArray" => "char[]",
+        "toByteArray" | "getBytes" => "byte[]",
+        "toPath" => "Path",
         "toInstant" => "Instant",
         "toFile" => "File",
         "getTime" if class == Some("Date") => "long",
