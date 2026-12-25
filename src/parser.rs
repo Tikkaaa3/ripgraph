@@ -5896,6 +5896,11 @@ fn extract_kotlin_prop_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(St
                     ty = cand;
                 }
             }
+        } else if ck == "object_literal" && ty.is_empty() {
+            // `val timeout = object : AsyncTimeout() { .. }`
+            if let [only] = extract_kotlin_supertypes(ch, ctx).as_slice() {
+                ty = only.clone();
+            }
         }
     }
     if is_ident(&name) {

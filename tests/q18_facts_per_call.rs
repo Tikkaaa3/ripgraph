@@ -2149,3 +2149,23 @@ fn a_js_name_of_the_body_does_not_hold_in_the_parameters() {
     let found = links(&files, "use.js", "uv").into_iter().map(|(to, _)| to.len()).collect::<Vec<_>>();
     assert_eq!(found, [1, 0, 1, 0, 0]);
 }
+
+/// Kotlin: `object : T() { .. }` is a `T`.
+#[test]
+fn a_kotlin_object_of_a_type_has_its_members() {
+    let timeout = "package okio\nopen class AsyncTimeout {\n    fun enter() {}\n    open fun timedOut() {}\n}\nclass Door {\n    fun enter() {}\n}\n";
+    let used = "package okio\ninterface Sink {\n    fun flush()\n    fun timeout(): AsyncTimeout\n}\nclass Holder {\n    class Writing : Sink {\n        val timeout = object : AsyncTimeout() {\n            override fun timedOut() {}\n        }\n        override fun flush() {\n            timeout.enter()\n        }\n        override fun timeout() = timeout\n    }\n    fun local() {\n        val own = object : AsyncTimeout() {}\n        own.enter()\n    }\n}\n";
+    let files = [("Timeout.kt", timeout), ("Use.kt", used)];
+    let found = links(&files, "Use.kt", "enter");
+    println!("{found:?}");
+    assert!(found.iter().all(|(to, result)| *to == ["Timeout.kt:AsyncTimeout::enter"] && *result == CallResult::Linked));
+}
+
+/// Kotlin: `pipe.sink.timeout()` has the type that the type of `sink` gives, whatever else has a `timeout()`.
+#[test]
+fn a_kotlin_property_that_is_an_object_types_what_follows() {
+    let base = "package okio\nopen class Timeout {\n    open fun clear() {}\n}\nclass AsyncTimeout : Timeout() {\n    fun enter() {}\n}\ninterface Sink {\n    fun timeout(): Timeout\n}\nclass Pipe {\n    val sink = object : Sink {\n        private val timeout = Timeout()\n        override fun timeout(): Timeout = timeout\n    }\n}\n";
+    let used = "package okio\nclass Test {\n    class Own : Sink {\n        val timeout = object : AsyncTimeout() {}\n        override fun timeout() = timeout\n    }\n    val all by suite {\n        test(\"one\") {\n            val pipe = Pipe()\n            pipe.sink.timeout().clear()\n        }\n    }\n    fun two(pipe: Pipe) {\n        pipe.sink.timeout().clear()\n    }\n}\n";
+    let found = links(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "clear");
+    assert_eq!(found, vec![(vec!["Base.kt:Timeout::clear".to_string()], CallResult::Linked); 2]);
+}
