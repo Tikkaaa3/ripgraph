@@ -213,7 +213,7 @@ pub(super) fn java_class_kind(k: SymbolKind) -> bool {
 /// overload wins over a sync one (outside it, the sync one). Overloads that still tie are
 /// marked `overload_ambiguous`, a name-level guess. Same-named types in two modules are not
 /// overloads of each other (`module` maps a file to its Swift module).
-pub(super) fn swift_pick_overloads<M: PartialEq>(
+pub(super) fn swift_pick_overloads<M: Eq + std::hash::Hash>(
     cands: &mut Vec<(&ResolverSymbol, f64, &'static str)>,
     call: &str,
     sigs: &crate::swift_args::SwiftSigs,
@@ -236,25 +236,26 @@ pub(super) fn swift_pick_overloads<M: PartialEq>(
             }
         }
     }
-    for i in 0..scored.len() {
-        let Some(score) = scored[i].1 else {
-            cands.push(scored[i].0);
-            continue;
-        };
-        let me = scored[i].0 .0;
-        let twins = scored.iter().filter(|(o, os)| {
-            os.is_some()
-                && o.0.qualified_name() == me.qualified_name()
-                && module.get(&o.0.file_id) == module.get(&me.file_id)
-        });
-        let best = twins.clone().filter_map(|(_, os)| *os).min().unwrap_or(score);
-        if score != best {
-            continue;
+    // The best score of the overloads of each owner, and how many have it. A generated file has thousands of `init`.
+    let mut best: HashMap<(&str, Option<&M>), ((bool, u32, bool), usize)> = HashMap::default();
+    let twins = |s: &ResolverSymbol| module.get(&s.file_id);
+    for ((s, ..), score) in &scored {
+        let Some(score) = *score else { continue };
+        let known = best.entry((s.qualified_name(), twins(s))).or_insert((score, 0));
+        if score < known.0 {
+            *known = (score, 0);
         }
-        let tied = twins.filter(|(_, os)| *os == Some(best)).count();
-        let mut c = scored[i].0;
-        if tied > 1 {
-            c.2 = "overload_ambiguous";
+        known.1 += (score == known.0) as usize;
+    }
+    for (mut c, score) in scored {
+        if let Some(score) = score {
+            let (best, tied) = best[&(c.0.qualified_name(), twins(c.0))];
+            if score != best {
+                continue;
+            }
+            if tied > 1 {
+                c.2 = "overload_ambiguous";
+            }
         }
         cands.push(c);
     }
