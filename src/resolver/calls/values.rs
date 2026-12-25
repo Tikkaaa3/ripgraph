@@ -24,8 +24,14 @@ impl<'c, 'a> Call<'c, 'a> {
             None => match self.lookup_recv_bind(first) {
                 Some(bound) => self.bound_type(bound, owner, depth)?,
                 None if is_class(first) => first.to_string(),
-                None => match self.imported_module(first) {
-                    Some(module) => self.module_member(module, steps.next()?)?,
+                None => match self.imported_module(first).or_else(|| self.imported_package(first, &mut steps)) {
+                    Some(mut module) => {
+                        while let Some(inner) = steps.peek().and_then(|step| self.inner_module(module, step)) {
+                            module = inner;
+                            steps.next();
+                        }
+                        self.module_member(module, steps.next()?)?
+                    }
                     None => self.imported_variable(first)?,
                 },
             },
@@ -223,18 +229,46 @@ impl<'c, 'a> Call<'c, 'a> {
         original.is_none().then_some(file)
     }
 
-    /// The type of `Store()`, `make()` or `app` in the file `module`.
+    /// Python: `import a.b` and `a.b.Store()`. The import is known by its last name.
+    fn imported_package<'p>(&self, first: &str, steps: &mut std::iter::Peekable<impl Iterator<Item = &'p str>>) -> Option<i64> {
+        let &File { repo, src_file, .. } = self.file;
+        let name = steps.peek().filter(|_| src_file.language == Language::Python)?;
+        let module = self.imported_module(name)?;
+        let path = repo.file_by_id.get(&module)?.path.as_str();
+        let path = path.strip_suffix("/__init__.py").or_else(|| path.strip_suffix(".py"))?;
+        let above = path.strip_suffix(name)?.strip_suffix('/')?;
+        steps.next().filter(|_| above.rsplit('/').next() == Some(first))?;
+        Some(module)
+    }
+
+    /// Python: the file of `a.b` when `module` is that of the package `a`.
+    fn inner_module(&self, module: i64, name: &str) -> Option<i64> {
+        let &File { repo, .. } = self.file;
+        let folder = repo.file_by_id.get(&module)?.path.strip_suffix("__init__.py")?;
+        let file = |path: String| repo.path_to_id.get(path.as_str()).copied();
+        file(format!("{folder}{name}/__init__.py")).or_else(|| file(format!("{folder}{name}.py")))
+    }
+
+    /// The type of `Store()`, `make()` or `app` in the file `module`, or in the one that it has the name
+    /// from: `from .widgets import *` in a package, `export * from './store'`.
     fn module_member(&self, module: i64, step: &str) -> Option<String> {
         let &File { repo, .. } = self.file;
         let name = step.trim_end_matches("()");
-        let is_class = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Class);
-        if repo.syms_by_file_name.get(&(module, name)).is_some_and(|all| all.iter().any(|s| is_class(&s))) {
-            return Some(name.to_string());
-        }
-        if step.ends_with("()") {
-            return self.function_result_in(name, &|file| file == module);
-        }
-        repo.module_bindings.get(&module)?.get(name).filter(|ty| !ty.starts_with('@')).map(|ty| ty.to_string())
+        let member_in = |file: i64, name: &str| {
+            let is_class = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Class);
+            if repo.syms_by_file_name.get(&(file, name)).is_some_and(|all| all.iter().any(|s| is_class(&s))) {
+                return Some(name.to_string());
+            }
+            if step.ends_with("()") {
+                return self.function_result_in(name, &|other| other == file);
+            }
+            repo.module_bindings.get(&file)?.get(name).filter(|ty| !ty.starts_with('@')).map(|ty| ty.to_string())
+        };
+        member_in(module, name).or_else(|| {
+            let mut cache = BarrelCache::default();
+            let (file, id) = resolve_through_barrels(module, name, repo.syms_by_file_name, repo.barrel_star, repo.barrel_named, &mut cache)?;
+            member_in(file, repo.sym_by_id.get(&id)?.name()).filter(|_| file != module)
+        })
     }
 
     /// The type of a variable of another file: `import { app } from './app'`.

@@ -2113,3 +2113,19 @@ fn a_cpp_operator_on_an_object_is_a_call() {
     ];
     assert_eq!(at, expected);
 }
+
+/// Python: `forms.Select()` makes the class that the package `forms` has from another file.
+#[test]
+fn a_python_class_that_a_package_exports_gives_its_type() {
+    let files = [
+        ("lib/__init__.py", ""),
+        ("lib/forms/__init__.py", "from lib.forms.widgets import *\nfrom lib.forms.boxes import Crate as Case, make_crate\n"),
+        ("lib/forms/widgets.py", "class Widget:\n    def render(self): pass\n\nclass Select(Widget):\n    pass\n"),
+        ("lib/forms/boxes.py", "class Crate:\n    def render(self): pass\n\ndef make_crate() -> Crate:\n    return Crate()\n"),
+        ("lib/other.py", "class Page:\n    def render(self): pass\n"),
+        ("use.py", "import lib.forms\nfrom lib import forms\n\ndef run():\n    forms.Select(1).render()\n    forms.Case().render()\n    forms.make_crate().render()\n    lib.forms.Select(1).render()\n    forms.Unknown().render()\n"),
+    ];
+    let found = links(&files, "use.py", "render").into_iter().map(|(to, _)| to).collect::<Vec<_>>();
+    let (widget, of_crate) = (vec!["lib/forms/widgets.py:Widget::render".to_owned()], vec!["lib/forms/boxes.py:Crate::render".to_owned()]);
+    assert_eq!(found, [widget.clone(), of_crate.clone(), of_crate, widget, vec![]]);
+}
