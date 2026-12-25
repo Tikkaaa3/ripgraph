@@ -2150,6 +2150,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         nodes.next_if(|(_, kind)| matches!(*kind, "function_declaration" | "generator_function_declaration"));
         let mut block: Option<Node> = None;
         let mut outer_fn: Option<Node> = None;
+        let mut body: Option<Node> = None;
         let mut is_var = false;
         while let Some((node, kind)) = nodes.next() {
             let is_own = self.fn_nodes.last().is_some_and(|(own, _)| *own == node.id());
@@ -2157,6 +2158,9 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 outer_fn = Some(node);
                 block = block.or(outer_fn);
             } else if block.is_none() {
+                if kind == "statement_block" {
+                    body = Some(node);
+                }
                 is_var |= kind == "variable_declaration";
                 let is_block = matches!(kind, "for_statement" | "for_in_statement" | "catch_clause" | "switch_body")
                     || kind == "statement_block"
@@ -2171,7 +2175,33 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 break;
             }
         }
-        block.map(|block| (block.start_position().row + 1, block.end_position().row + 1))
+        let block = block?;
+        // The values of the parameters do not know the names of the body: `(at = uv()) => { const uv = .. }`.
+        let first = body.filter(|_| is_fn(self.kind_of(block))).and_then(|body| self.first_statement(body));
+        Some((first.unwrap_or(block).start_position().row + 1, block.end_position().row + 1))
+    }
+
+    fn first_statement(&self, body: Node<'t>) -> Option<Node<'t>> {
+        let mut cursor = body.walk();
+        let first = body.named_children(&mut cursor).find(|part| self.kind_of(*part) != "comment");
+        first
+    }
+
+    /// `js_block_lines` for `var`. Also when it is a name of the whole indexed function and the value of a
+    /// parameter has the one from outside: `function mix(at = uv()) { const uv = .. }`.
+    fn js_lines_of(&self, var: &str) -> Option<(usize, usize)> {
+        self.js_block_lines().or_else(|| {
+            let (own, (from, to)) = *self.fn_nodes.last()?;
+            let at = self.ancestors.iter().rposition(|(node, ..)| node.id() == own)?;
+            let params = self.text(self.ancestors[at].0.child_by_field_name("parameters")?);
+            let mut words = params.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+            if !params.contains('=') || !words.any(|word| word == var) {
+                return None;
+            }
+            let body = self.ancestors.get(at + 1).map(|(node, ..)| *node).filter(|node| self.kind_of(*node) == "statement_block")?;
+            let first = self.first_statement(body)?.start_position().row + 1;
+            (first > from).then_some((first, to))
+        })
     }
 
     /// JS: `ty` is the type of `var` on these lines, or in the whole function or file.
@@ -2328,7 +2358,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             }
         } else if is_ident(var) && !ty.is_empty() {
             if self.language.is_js() {
-                return self.bind_js_local(var, ty, self.js_block_lines());
+                return self.bind_js_local(var, ty, self.js_lines_of(var));
             }
             let scope = self.current_caller();
             self.push_local_binding(scope, var.to_string(), ty);
@@ -2556,7 +2586,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     /// JS: whether the name already has a type that starts on the lines of this block.
     fn is_bound_in_js_block(&self, var: &str) -> bool {
         let scope = self.active_fn_stack.last().map_or("<module>", |s| s.as_str());
-        let lines = self.js_block_lines();
+        let lines = self.js_lines_of(var);
         let scope = if lines.is_some() && scope == "<module>" { CPP_LOOSE_BLOCK } else { scope };
         let Some(&at) = self.local_binding_index.get(scope).and_then(|names| names.get(var)) else { return false };
         let known = &self.local_bindings[at].2;

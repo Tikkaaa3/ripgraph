@@ -2140,3 +2140,12 @@ fn a_go_function_gives_the_type_of_its_package() {
     let found = links(&files, "agent/use.go", "Name").into_iter().map(|(to, _)| to).collect::<Vec<_>>();
     assert_eq!(found, [["agent/db.go:memSeries::Name"], ["store/log.go:Log::Name"]]);
 }
+
+/// JS: the value of a parameter does not know the names of the body.
+#[test]
+fn a_js_name_of_the_body_does_not_hold_in_the_parameters() {
+    let used = "import { uv } from './uv.js';\nimport { Fn } from './fn.js';\n\nexport const checker = Fn( ( [ coord = uv() ] ) => {\n\n\tconst uv = coord.mul( 2 );\n\treturn uv();\n\n} );\n\nexport function mix( at = uv() ) {\n\tconst uv = at.x;\n\treturn uv();\n}\n\nexport function same( uv = 1 ) {\n\treturn uv();\n}\n";
+    let files = [("uv.js", "export const uv = () => 1;\n"), ("fn.js", "export function Fn( body ) { return body; }\n"), ("use.js", used)];
+    let found = links(&files, "use.js", "uv").into_iter().map(|(to, _)| to.len()).collect::<Vec<_>>();
+    assert_eq!(found, [1, 0, 1, 0, 0]);
+}
