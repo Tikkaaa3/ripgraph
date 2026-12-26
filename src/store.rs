@@ -20,7 +20,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "140";
+const SCHEMA_VERSION: &str = "141";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -8304,9 +8304,11 @@ impl GraphStore {
             bind_vals.push(rusqlite::types::Value::Text(pat.clone()));
             bind_vals.push(rusqlite::types::Value::Text(pat));
         } else {
-            sql.push_str(
-                " AND s.signature NOT GLOB '@nested *' AND s.signature NOT GLOB '@escaping *'",
-            );
+            sql.push_str(" AND s.signature NOT GLOB '@nested *'");
+            // A function that another one returns can be called everywhere. That nothing calls it says little.
+            if filter.unused_only || filter.max_callers.is_some() {
+                sql.push_str(" AND s.signature NOT GLOB '@escaping *'");
+            }
         }
         if filter.unused_only {
             sql.push_str(&format!(" AND {prod_expr} = 0"));

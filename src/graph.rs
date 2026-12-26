@@ -23,15 +23,17 @@ pub fn is_name_only_detail(detail: &str) -> bool {
     NAME_ONLY_DETAILS.contains(&detail)
 }
 
-/// Whether `find` orders by a use only after the others: it is a guess, or it may be of another one of several, or it
-/// is the `new X()` of a constructor `to`, which its class counts too.
+/// Whether `find` orders by a use only after the others: it is a guess, or it may be of another one of several, or the
+/// same place counts for another symbol too: the `new X()` of a constructor `to` for the class, and the `Files` of
+/// `Files.copy()` for the method. Which of two overloads a call means is not known, but it means one of them.
 #[inline]
 pub(crate) fn is_weak_use(detail: &str, to: Option<SymbolKind>) -> bool {
     let detail = detail.split_once(':').map_or(detail, |(rule, _)| rule);
     match detail {
         // The only function of a name outside of all types is no guess.
         "unique_global" => to != Some(SymbolKind::Function),
-        "polymorphic_override" => true,
+        "overload_ambiguous" => false,
+        "polymorphic_override" | "static_class_ref" => true,
         _ => is_name_only_detail(detail) || detail.ends_with("_multi") || to == Some(SymbolKind::Method) && detail.starts_with("new_"),
     }
 }
@@ -6291,7 +6293,9 @@ impl CodeGraph {
                     continue;
                 }
             }
-            if name_l.is_none() && crate::model::is_nested_sig(&s.signature) {
+            // A function that another one returns can be called everywhere. That nothing calls it says little.
+            let is_reachable = s.signature.starts_with("@escaping ") && !filter.unused_only && filter.max_callers.is_none();
+            if name_l.is_none() && crate::model::is_nested_sig(&s.signature) && !is_reachable {
                 continue;
             }
             if let Some(kf) = filter.kind {

@@ -506,3 +506,63 @@ fn find_puts_a_class_before_its_constructor() {
         .map(|item| (item["symbol"]["qualified_name"].as_str().unwrap(), item["prod_callers"].as_u64().unwrap(), item["sure_callers"].as_u64().unwrap())).collect();
     assert_eq!(order, [("Cart", 3, 3), ("Cart::Pay", 1, 1), ("Cart::Cart", 3, 0)]);
 }
+
+/// `find`: a call that may mean one of two overloads is a sure use, and the class name before a static method is none of
+/// its own.
+#[test]
+fn find_counts_overloads_but_no_class_name_before_a_method() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "Files.java", "package p;\npublic class Files {\n  public static void copy(String a) {}\n  public static void copy(Integer a) {}\n  public static void move() {}\n}\n");
+    write_file(root, "Use.java", "package p;\nclass Use {\n  void a(Object o) {\n    Files.copy(o.x());\n    Files.copy(o.y());\n    Files.move();\n  }\n}\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let filter = FindFilter {
+        kind: None,
+        path_prefix: Some("Files.java"),
+        name_contains: None,
+        min_callers: None,
+        max_callers: None,
+        exported_only: false,
+        unused_only: false,
+        include_tests: false,
+        limit: 10,
+    };
+    let out: serde_json::Value =
+        serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
+    let order: Vec<_> = out["items"].as_array().unwrap().iter()
+        .map(|item| (item["symbol"]["name"].as_str().unwrap(), item["sure_callers"].as_u64().unwrap())).collect();
+    assert_eq!(order, [("copy", 2), ("copy", 2), ("move", 1), ("Files", 0)], "{out}");
+}
+
+/// `find` lists a function that another one returns, but not among the unused ones, and no local one.
+#[test]
+fn find_lists_a_returned_function() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "app.js", "function app () {\n  function route () { return check() }\n  function check () { return 1 }\n  return { route }\n}\nmodule.exports = app\n");
+    write_file(root, "use.js", "const app = require('./app')\nconst a = app()\na.route()\na.route()\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let names = |unused_only: bool| {
+        let filter = FindFilter {
+            kind: None,
+            path_prefix: Some("app.js"),
+            name_contains: None,
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only,
+            include_tests: false,
+            limit: 10,
+        };
+        let store = GraphStore::open(root).unwrap();
+        let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+        let whole: Vec<String> = whole.find_symbols_filtered(&filter).into_iter().map(|item| item.symbol.name).collect();
+        let out: serde_json::Value =
+            serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
+        let found: Vec<String> = out["items"].as_array().unwrap().iter().map(|item| item["symbol"]["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(found, whole);
+        found
+    };
+    assert_eq!(names(false), ["route", "app"]);
+    assert!(!names(true).contains(&"route".to_string()));
+}
