@@ -728,7 +728,7 @@ fn common_kotlin_code_does_not_see_what_only_one_platform_has() {
             "package p\nactual fun make(a: Int): Int = a\nfun Store.start(a: Any): Int = 0\n\
              class JvmStore : Store {\n  override fun put(a: Int) {}\n}\n",
         ),
-        ("m/jvm/src/p/UseJvm.kt", "package p\nfun useJvm(store: Store, a: Int) {\n  store.start(a)\n}\n"),
+        ("m/jvm/src/p/UseJvm.kt", "package p\nfun useJvm(store: Store) {\n  store.start(a())\n}\n"),
     ];
     let (common, jvm) = ("m/common/src/p/Common.kt", "m/jvm/src/p/Jvm.kt");
     assert_eq!(link(&files, files[0].0, "start"), [format!("{common}:Store::start")]);
@@ -922,7 +922,7 @@ fn a_kotlin_extension_next_to_a_member_can_be_the_one_that_is_meant() {
     let files = [
         ("p/Request.kt", "package p\nopen class Request {\n  fun url(block: () -> Unit) {}\n  fun close() {}\n}\nfun Request.close() {}\n"),
         ("p/Text.kt", "package p\nfun Request.url(text: String) {}\nfun Request.stop(why: String) {}\n"),
-        ("p/Use.kt", "package p\nfun use(r: Request, given: String) {\n  r.url(given)\n  r.close()\n}\nfun text(r: Request) {\n  r.url(\"a\")\n  r.url { r.close() }\n}\n"),
+        ("p/Use.kt", "package p\nfun use(r: Request) {\n  r.url(given())\n  r.close()\n}\nfun text(r: Request) {\n  r.url(\"a\")\n  r.url { r.close() }\n}\n"),
         ("p/Post.kt", "package p\nclass Post : Request() {\n  fun send() {\n    stop(\"a\")\n  }\n}\n"),
     ];
     let both = vec!["p/Request.kt:Request::url".to_string(), "p/Text.kt:Request::url".to_string()];
@@ -2674,10 +2674,30 @@ fn a_kotlin_overload_is_the_one_that_takes_what_the_arguments_show() {
     ];
     let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
     let post = |file: &str| format!("{file}.kt:Client::post");
-    // Nothing is known of a plain name, and too many take one argument. A class can be below another one, but no text.
+    // `Name` is another name for some type, and too many take one argument. A class can be below another one, but no text.
     assert_eq!(to("post"), [post("Text"), post("Text"), post("Block"), post("Built"), post("Item"), String::new(), post("Address"), format!("{},{},{}", post("Address"), post("Built"), post("Item"))]);
     assert_eq!(to("add"), ["Queue.kt:Queue::add"]);
     assert_eq!(to("load"), ["Queue.kt:load", "Number.kt:load", "Number.kt:load,Queue.kt:load"]);
+}
+
+/// Kotlin: `sink.write(content)` gives a `Bytes` when `content` is declared as one. An `Array<String>` is no text, a
+/// function is not what it runs on, and many texts are not one.
+#[test]
+fn a_kotlin_variable_shows_which_overload_is_meant() {
+    let used = "package io\nfun run(sink: Sink, content: Bytes, text: String?, args: Array<String>, configure: Config.() -> Unit, config: Config, vararg names: String) {\n    sink.write(content)\n    sink.write(text)\n    start(args)\n    start(config)\n    session(\"a\", configure)\n    session(\"a\", config)\n    start(names)\n}\n";
+    let files = [
+        ("Io.kt", "package io\nclass Bytes\nclass Config\nclass Sink\n"),
+        ("Text.kt", "package io\nfun Sink.write(text: String) {}\nfun start(text: String) {}\n"),
+        ("Bytes.kt", "package io\nfun Sink.write(bytes: Bytes) {}\n"),
+        ("Array.kt", "package io\nfun start(args: Array<String>) {}\n"),
+        ("Config.kt", "package io\nfun start(config: Config) {}\nfun session(name: String, config: Config) {}\n"),
+        ("Block.kt", "package io\nfun session(name: String, configure: Config.() -> Unit) {}\n"),
+        ("Use.kt", used),
+    ];
+    let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("write"), ["Bytes.kt:Sink::write", "Text.kt:Sink::write"]);
+    assert_eq!(to("start"), ["Array.kt:start", "Config.kt:start", "Array.kt:start,Config.kt:start,Text.kt:start"]);
+    assert_eq!(to("session"), ["Block.kt:session,Config.kt:session", "Config.kt:session"]);
 }
 
 /// Kotlin: `source.buffer()` calls the function and not the property `source.buffer`. An extension has no overrides.
@@ -2726,7 +2746,7 @@ fn a_kotlin_lambda_with_two_names_is_for_a_function_with_two_parameters() {
 fn a_kotlin_lambda_on_a_class_with_many_overloads_means_none_of_another_class() {
     let form = "package form\nclass Provider\nclass Form {\n    fun add(key: String, value: String) {}\n    fun add(key: String, value: Int) {}\n    fun add(key: String, value: Long) {}\n    fun add(key: String, value: Provider) {}\n    fun add(key: String, value: List<String>) {}\n}\nfun form(build: Form.() -> Unit) {}\n";
     let other = "package form\nclass Values\nfun Values.add(key: String, value: Values) {}\n";
-    let used = "package form\nfun run(some: Provider) {\n    form {\n        add(\"a\", some)\n        add(\"a\", Provider())\n        add(\"a\", \"b\")\n    }\n}\n";
+    let used = "package form\nfun run() {\n    form {\n        add(\"a\", some())\n        add(\"a\", Provider())\n        add(\"a\", \"b\")\n    }\n}\n";
     let found = links(&[("Form.kt", form), ("Values.kt", other), ("Use.kt", used)], "Use.kt", "add");
     let one = |to: usize| (vec!["Form.kt:Form::add".to_string(); to], CallResult::Linked);
     assert_eq!(found, [(Vec::new(), CallResult::Capped), one(1), one(1)]);

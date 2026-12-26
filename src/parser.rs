@@ -6488,6 +6488,15 @@ fn extract_kotlin_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(S
     }
 }
 
+/// The type of a function's parameter. A function, and the many values of a `vararg`, have none with a name.
+fn kotlin_param_type(node: Node, ctx: &ExtractCtx) -> String {
+    let ty = node.named_child(node.named_child_count().saturating_sub(1) as u32);
+    let ty = ty.filter(|ty| matches!(ctx.kind_of(*ty), "user_type" | "nullable_type"));
+    let is_many = node.prev_named_sibling().is_some_and(|before| ctx.kind_of(before) == "parameter_modifiers" && ctx.text(before).contains("vararg"));
+    // `Array<Url>` is no `Url`.
+    ty.filter(|_| !is_many).map_or(String::new(), |ty| clean_type_name(ctx.text(ty).split('<').next().unwrap_or_default()))
+}
+
 fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut ExtractCtx<'a, 't>) {
     let Some(first) = node.named_child(0) else {
         return;
@@ -6595,6 +6604,7 @@ fn kotlin_args<'t>(call: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Box<str>>
     let mut add = |name: Option<&str>, value: Option<Node<'t>>| {
         let shown = value.and_then(|value| match ctx.kind_of(value) {
             "call_expression" => made_kotlin_class(value, ctx),
+            "identifier" => ctx.lookup_local_type(ctx.text(value)).and_then(|ty| crate::kotlin_overload::typed(&ty)),
             "lambda_literal" => Some(crate::kotlin_overload::lambda_shape(false, named_parameters(value, ctx))),
             "annotated_lambda" => {
                 let lambda = value.named_child(value.named_child_count().saturating_sub(1) as u32)?;
@@ -13419,6 +13429,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 let mut ty = match ctx.language {
                     Language::Swift => swift_type_name(ty),
                     Language::Rust => rust_local_type(ty, ctx),
+                    Language::Kotlin => kotlin_param_type(node, ctx),
                     _ => clean_type_name(ty),
                 };
                 if ctx.language == Language::Python

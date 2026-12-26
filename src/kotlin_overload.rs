@@ -20,6 +20,8 @@ const LAMBDA: char = 'L';
 const LAST_LAMBDA: char = '>';
 /// Before the class that a call makes one of: `+Url` for `Url("..")`.
 const MADE: char = '+';
+/// Before the type of a variable: `:Url` for `url` of a `fun load(url: Url)`.
+const TYPED: char = ':';
 
 /// The letter of a literal by its node in the syntax tree and its text.
 pub(crate) fn shape(kind: &str, text: &str) -> &'static str {
@@ -46,6 +48,13 @@ pub(crate) fn made(called: &str) -> Option<String> {
     let name = called.rsplit('.').next()?;
     let is_class = name.starts_with(|c: char| c.is_ascii_uppercase()) && name.contains(|c: char| c.is_ascii_lowercase());
     is_class.then(|| format!("{MADE}{name}"))
+}
+
+/// The argument for a variable with this type, when that is a plain name.
+pub(crate) fn typed(ty: &str) -> Option<String> {
+    let ty = ty.trim_end_matches('?');
+    let is_name = ty.starts_with(|c: char| c.is_ascii_uppercase()) && ty.contains(|c: char| c.is_ascii_lowercase());
+    (is_name && ty.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| format!("{TYPED}{ty}"))
 }
 
 /// What the name of a parameter's type is in the repo.
@@ -273,6 +282,19 @@ fn fit(shape: &str, ty: &str, what: impl Fn(&str) -> TypeIs) -> Fit {
             _ => Fit::Maybe,
         };
     }
+    if let Some(class) = shape.strip_prefix(TYPED) {
+        // Another name for a type, or the type variable of a class, can be anything.
+        let is_basic = is_final(class);
+        let is_class = is_basic || what(class) == TypeIs::Class;
+        return match ty {
+            _ if ty == class => Fit::Exact,
+            _ if !is_class => Fit::Maybe,
+            _ if ty.starts_with('>') || is_final(ty) => Fit::No,
+            "~" | "Any" => Fit::Maybe,
+            _ if is_basic && what(ty) == TypeIs::Class => Fit::No,
+            _ => Fit::Maybe,
+        };
+    }
     let own = match shape {
         TEXT => "String",
         INT => "Int",
@@ -399,6 +421,19 @@ mod tests {
         assert_eq!(fitting("fun post(url: String)", "to=?"), None);
         // The name can be in the part that is cut off.
         assert_eq!(fitting("fun post(url: String, block: () -> Unit =", "S,to=?"), Some(1));
+    }
+
+    #[test]
+    fn a_variable_is_of_its_type() {
+        assert_eq!(fitting("fun write(url: Url)", ":Url"), Some(1));
+        assert_eq!(fitting("fun write(bytes: ByteArray)", ":Url"), None);
+        assert_eq!(fitting("fun write(url: Url)", ":String"), None);
+        // A class can be below another one, and a `Listener` or a `Name` can be a text.
+        assert_eq!(fitting("fun write(path: Path)", ":Url"), Some(0));
+        assert_eq!(fitting("fun write(text: String)", ":Listener"), Some(0));
+        assert_eq!(fitting("fun write(text: String)", ":Name"), Some(0));
+        assert_eq!(fitting("fun <T> write(it: T)", ":String"), Some(0));
+        assert_eq!([typed("Url?"), typed("List<Url>"), typed("@path:url"), typed("URL")], [Some(":Url".to_string()), None, None, None]);
     }
 
     #[test]
