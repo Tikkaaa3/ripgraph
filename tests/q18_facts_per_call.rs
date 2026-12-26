@@ -2912,3 +2912,16 @@ fn a_kotlin_class_has_the_extensions_of_its_base() {
     let to: Vec<_> = links(&[("Io.kt", io), ("Use.kt", used)], "Use.kt", "take").into_iter().map(|(to, _)| to.join(",")).collect();
     assert_eq!(to, ["Io.kt:Buffer::take", "Io.kt:Other::take"]);
 }
+
+/// Kotlin: `build` in `fun Route.route(build: Route.() -> Unit)` runs on a `Route`, also when nothing says what `route` is
+/// called on. In `fun <T> T.tap(build: (T) -> Unit)` it gets what `tap` is called on.
+#[test]
+fn a_kotlin_lambda_runs_on_the_type_that_the_function_extends() {
+    let web = concat!(
+        "package web\nopen class Pipe\nclass App : Pipe()\ninterface Route {\n    fun install(name: String)\n}\nclass Desk {\n    fun install(name: String) {}\n}\nfun Pipe.install(name: String) {}\n",
+        "fun App.routing(build: Route.() -> Unit) {}\nfun Route.route(path: String, build: Route.() -> Unit) {}\nfun <T> T.tap(build: (T) -> Unit) {}\n",
+    );
+    let used = "package web\nfun App.start(desk: Desk) {\n    install(\"a\")\n    routing {\n        route(\"/a\") {\n            route(\"/b\") { install(\"b\") }\n        }\n    }\n    desk.tap { it.install(\"c\") }\n}\n";
+    let to: Vec<_> = links(&[("Web.kt", web), ("Use.kt", used)], "Use.kt", "install").into_iter().map(|(to, _)| to.join(",")).collect();
+    assert_eq!(to, ["Web.kt:Pipe::install", "Web.kt:Route::install", "Web.kt:Desk::install"]);
+}

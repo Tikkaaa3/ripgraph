@@ -6162,7 +6162,7 @@ pub(crate) const KOTLIN_LAMBDA: &str = "@klp:";
 pub(crate) const KOTLIN_FUNCTION_TYPE: &str = "|";
 
 /// `Context|Reply,?` for `suspend Context.(reply: Reply, T) -> Unit`: what a lambda of that Kotlin type runs on, and
-/// what it gets. `^` stands for the type `extended`.
+/// what it gets. `^` stands for the type variable `extended`: the type that the function is called on.
 fn kotlin_function_type(ty: Node, extended: Option<&str>, variables: &[(&str, &str)], ctx: &ExtractCtx) -> Option<String> {
     let mut ty = ty;
     while matches!(ctx.kind_of(ty), "nullable_type" | "parenthesized_type") {
@@ -6223,10 +6223,11 @@ fn kotlin_lambda_gets(function: Node, qname: &str, ctx: &ExtractCtx) -> Option<(
         let name = Some(ctx.text(ty).trim().trim_end_matches('?').split('<').next()?).filter(|name| is_ident(name) && !is_kotlin_basic_type(name))?;
         (!variables.iter().any(|(variable, _)| *variable == name)).then(|| format!("={name}"))
     };
-    let takes = kotlin_function_type(ty, extended, &variables, ctx).or_else(alias)?;
+    let of_any = extended.filter(|ty| variables.iter().any(|(name, _)| name == ty));
+    let takes = kotlin_function_type(ty, of_any, &variables, ctx).or_else(alias)?;
     let owner = qname.rsplit_once_cc().map_or("", |(owner, _)| owner);
     let on = match extended {
-        Some(ty) if variables.iter().any(|(name, _)| *name == ty) => "*".to_string(),
+        Some(_) if of_any.is_some() => "*".to_string(),
         Some(_) => format!("+{owner}"),
         None => owner.to_string(),
     };
