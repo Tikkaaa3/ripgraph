@@ -2700,6 +2700,20 @@ fn a_kotlin_variable_shows_which_overload_is_meant() {
     assert_eq!(to("session"), ["Block.kt:session,Config.kt:session", "Config.kt:session"]);
 }
 
+/// Kotlin: of the overloads that an `expect` class declares, one that cannot take the argument is not meant either.
+#[test]
+fn a_kotlin_argument_picks_the_overload_of_the_expect_class_too() {
+    let common = "package io\nclass Bytes\nexpect class Sink {\n    fun write(bytes: Bytes)\n    fun write(raw: ByteArray)\n}\n";
+    let jvm = "package io\nactual class Sink {\n    actual fun write(bytes: Bytes) {}\n    actual fun write(raw: ByteArray) {}\n}\n";
+    let used = "package io\nfun run(sink: Sink, content: Bytes) {\n    sink.write(content)\n}\n";
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("m/common/src/io/Sink.kt", common), ("m/jvm/src/io/Sink.kt", jvm), ("m/jvm/src/io/Use.kt", used)]);
+    let symbols = store.all_symbols().unwrap();
+    let to = store.all_edges().unwrap().into_iter().filter(|e| e.kind == EdgeKind::Calls && e.line == Some(3));
+    let to = to.filter_map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id)).map(|s| s.signature.clone()).collect::<Vec<_>>();
+    assert!(!to.is_empty() && to.iter().all(|signature| signature.contains("Bytes")), "{to:?}");
+}
+
 /// Kotlin: `source.buffer()` calls the function and not the property `source.buffer`. An extension has no overrides.
 /// The syntax tree has no name for this one: the type is `Source.buffer`.
 #[test]

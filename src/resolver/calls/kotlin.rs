@@ -202,10 +202,10 @@ impl<'a> Call<'_, 'a> {
         if hits.len() < 2 || self.call_labels.is_none() {
             return;
         }
-        let fits: Vec<Option<usize>> = hits.iter().map(|hit| self.kotlin_fit(symbol(hit)).flatten()).collect();
-        let Some(best) = fits.iter().flatten().max().copied().filter(|best| *best > 0) else { return };
+        let fits: Vec<Option<Option<usize>>> = hits.iter().map(|hit| self.kotlin_fit(symbol(hit))).collect();
+        let Some(best) = fits.iter().flatten().flatten().max().copied().filter(|best| *best > 0) else { return };
         let mut fits = fits.into_iter();
-        hits.retain(|_| fits.next().flatten().is_none_or(|fit| fit == best));
+        hits.retain(|_| fits.next().flatten().is_none_or(|fit| fit == Some(best)));
     }
 
     /// The declarations of a name outside of the classes around the call that are nearest to the file.
