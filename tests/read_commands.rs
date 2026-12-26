@@ -580,3 +580,21 @@ fn a_path_starts_at_the_first_test_function_of_the_name() {
     let out: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(out["paths"][0][0]["lines"], "3-5", "{out}");
 }
+
+/// `impact`: a file with many callers leaves the callers of the other files their second hop.
+#[test]
+fn the_second_hop_follows_a_caller_of_each_file_first() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "core.js", "function send () {}\nmodule.exports = { send }\n");
+    let many: String = (0..40).map(|i| format!("function a{i} () {{ send() }}\n")).collect();
+    write_file(root, "a.js", &format!("const {{ send }} = require('./core')\n{many}"));
+    write_file(root, "z.js", "const { send } = require('./core')\nfunction last () { send() }\nmodule.exports = { last }\n");
+    write_file(root, "main.js", "const { last } = require('./z')\nfunction main () { last() }\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let store = GraphStore::open(root).unwrap();
+    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    let report = whole.compute_impact("core.js:send", 2).unwrap();
+    let second: Vec<_> = report.hop2_callers.iter().map(|h| h.symbol.as_ref().unwrap().name.as_str()).collect();
+    assert_eq!(second, ["main"]);
+}
