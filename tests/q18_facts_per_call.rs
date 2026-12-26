@@ -2948,3 +2948,16 @@ fn a_kotlin_library_class_has_the_extension_of_the_package() {
     assert_eq!(to("source"), "Io.kt:InputStream::source");
     assert_eq!((to("drain"), to("sink")), (String::new(), String::new()));
 }
+
+/// Kotlin: `messages[0].text()` is on an element, not on the list, and no extension is meant by its name alone.
+#[test]
+fn a_kotlin_element_has_not_the_type_of_its_list() {
+    let mail = "package mail\nclass Message { fun text(): Int = 1 }\nclass Box { fun size(): Int = 1\n    operator fun get(at: Int): Message = Message() }\nclass Queue\nfun Queue.join() {}\nfun read(): List<Message> = listOf()\n";
+    let used = "package mail\nfun run(box: Box, jobs: List<Any>) {\n    val messages = read()\n    messages[0].text()\n    box[0].size()\n    box.size()\n    jobs[0].join()\n}\n";
+    let files = [("Mail.kt", mail), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee);
+    assert_eq!(to("text")[0].0, ["Mail.kt:Message::text"]);
+    assert_eq!(to("size")[1], (vec!["Mail.kt:Box::size".to_string()], CallResult::Linked));
+    assert_ne!(to("size")[0].1, CallResult::Linked);
+    assert!(to("join")[0].0.is_empty());
+}

@@ -6485,6 +6485,8 @@ fn extract_kotlin_call<'a, 't>(node: Node<'t>, arg_count: Option<u8>, ctx: &mut 
                 recv_raw.to_string()
             } else if let Some(literal) = literal_receiver(target_n, ctx) {
                 literal
+            } else if ctx.kind_of(target_n) == "index_expression" {
+                ELEMENT_RECEIVER.to_string()
             } else {
                 clean_java_csharp_receiver(recv_raw)
             };
@@ -16025,6 +16027,9 @@ fn extract_rust_macro_calls(macro_node: Node, ctx: &mut ExtractCtx) {
 /// A receiver the parser has no name for: `[a, b].map(..)` in a Rust macro. The call is one of a
 /// value of unknown type, not one of a bare name.
 pub(crate) const LOST_RECEIVER: &str = "@lost";
+
+/// The receiver of a Kotlin call on `messages[0]`, which is not of the type of the list.
+pub(crate) const ELEMENT_RECEIVER: &str = "@element";
 
 /// A receiver that is a literal, with its type: `@lit:str` for `"a".into_url()`.
 pub(crate) const LITERAL_RECEIVER: &str = "@lit:";

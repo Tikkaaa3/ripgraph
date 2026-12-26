@@ -1369,7 +1369,8 @@ pub(super) fn kotlin_extensions<'a>(
         let is_below = |e: &str, s: &ResolverSymbol| {
             library.is_some_and(|t| (t.ends_with(e) || may_have && is_named(s)) && !is_of_repo(e, s))
         };
-        let mut hits: Vec<&ResolverSymbol> = if !found.resolved.is_empty() {
+        let is_element = receiver.as_deref() == Some(crate::parser::ELEMENT_RECEIVER);
+        let mut hits: Vec<&ResolverSymbol> = if !found.resolved.is_empty() || is_element {
             Vec::new()
         } else {
             all.into_iter()
