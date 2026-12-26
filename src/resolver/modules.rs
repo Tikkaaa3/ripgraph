@@ -514,7 +514,13 @@ pub(super) fn resolve_module_to_file(
                 } else {
                     format!("{}/{}", src_dir, raw)
                 };
-                return try_match_file(&joined, path_to_id);
+                // `require('./app')` is `app.js` before it is a folder, and the `index.js` of that is the last choice.
+                let folder = normalize_rel_path(&joined);
+                let index = || try_match_file(&format!("{folder}/index"), path_to_id);
+                let found = try_match_file(&joined, path_to_id);
+                let Some(mains) = tsconfig.folder_mains.get(&folder) else { return found.or_else(index) };
+                let is_file = found.is_some() && found != index();
+                return found.filter(|_| is_file).or_else(|| mains.iter().find_map(|main| try_match_file(main, path_to_id))).or_else(index);
             }
             // 1. Walk up ancestor directories to resolve against the nearest enclosing
             // `tsconfig.json` / `jsconfig.json` first (so `apps/web` and `_migration/web`

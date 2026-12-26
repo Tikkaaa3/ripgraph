@@ -32,7 +32,7 @@ use modules::*;
 use py_locals::*;
 use types::*;
 pub use config::config_fingerprint;
-pub(crate) use config::{config_scan, config_scan_from_persisted, invalidate_config_scan, seed_config_scan};
+pub(crate) use config::{config_scan, config_scan_from_persisted, folder_mains, invalidate_config_scan, seed_config_scan};
 pub(crate) use modules::{kotlin_platforms_meet, swift_target};
 pub(crate) use types::{extract_signature_return_type, rust_sig_has_self_param};
 

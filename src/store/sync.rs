@@ -732,10 +732,26 @@ fn is_package_file(name: &str) -> bool {
     matches!(name, "__init__.py" | "index.ts" | "index.tsx" | "index.js" | "index.jsx" | "mod.rs" | "lib.rs")
 }
 
+fn js_manifest(repo_root: &std::path::Path, dir: &str) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(repo_root.join(dir).join("package.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The folders above the JS file `rel` that stand for it: it is the `main` of their `package.json`.
+fn folders_with_main(repo_root: &std::path::Path, rel: &str) -> Vec<String> {
+    let stem = |path: &str| path.rsplit_once('.').filter(|(_, ext)| !ext.contains('/')).map_or(path, |(stem, _)| stem).to_owned();
+    let file = stem(rel);
+    let is_main = |dir: &str| {
+        let mains = js_manifest(repo_root, dir).map(|manifest| crate::resolver::folder_mains(dir, &manifest));
+        mains.into_iter().flatten().any(|main| stem(&main) == file || file.strip_suffix("/index") == Some(main.as_str()))
+    };
+    let above = rel.match_indices('/').map(|(at, _)| &rel[..at]);
+    std::iter::once("").chain(above).filter(|dir| is_main(dir)).map(str::to_owned).collect()
+}
+
 /// The name of the JS package in a folder (`""` or `packages/pack/`).
 fn js_package_name(repo_root: &std::path::Path, dir: &str) -> Option<String> {
-    let text = std::fs::read_to_string(repo_root.join(dir).join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let manifest = js_manifest(repo_root, dir)?;
     Some(manifest.get("name")?.as_str()?.trim().to_owned()).filter(|name| !name.is_empty())
 }
 
@@ -789,6 +805,9 @@ impl ChangeSet {
                 let is_js = std::path::Path::new(rel).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.contains("js") || ext.contains("ts"));
                 let sources = rel.match_indices("src/").filter(|(at, _)| is_js && (*at == 0 || rel.as_bytes()[at - 1] == b'/'));
                 js_sources.extend(sources.map(|(at, _)| rel[..at].to_owned()));
+                if is_js {
+                    packages.extend(folders_with_main(repo_root, rel));
+                }
             }
             if is_c_path(rel) {
                 match (id, file) {

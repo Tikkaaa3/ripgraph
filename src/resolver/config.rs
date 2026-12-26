@@ -20,6 +20,8 @@ pub(super) struct TsConfigPaths {
     pub(super) workspace_paths: Vec<(String, Vec<String>)>,
     /// The names of the packages in the repo.
     pub(super) packages: HashSet<String>,
+    /// The files that `require('..')` can mean, by the folder with the `package.json`.
+    pub(super) folder_mains: HashMap<String, Vec<String>>,
 }
 
 impl TsConfigPaths {
@@ -541,6 +543,13 @@ pub(super) fn parse_tsconfig_chain(
     Some((base_url_info, paths_map))
 }
 
+/// The file that Node opens for the folder `dir`: the `main` of its `package.json`, and the source of a built one.
+pub(crate) fn folder_mains(dir: &str, manifest: &serde_json::Value) -> Vec<String> {
+    let Some(main) = manifest.get("main").and_then(|main| main.as_str()).map(str::trim).filter(|main| !main.is_empty()) else { return Vec::new() };
+    let source = pkg_build_target_to_src(main);
+    [Some(main), source.as_deref()].into_iter().flatten().map(|file| join_ts_target_prefix(dir, file)).filter(|file| !file.is_empty()).collect()
+}
+
 pub(super) fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> TsConfigPaths {
     let mut cfg = TsConfigPaths::default();
     let cfg_files: &[(PathBuf, String)] = &cfg_scan.files;
@@ -575,6 +584,10 @@ pub(super) fn load_tsconfig_paths(repo_root: &Path, cfg_scan: &ConfigScan) -> Ts
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };
+        let mains = folder_mains(rel_base, &val);
+        if !mains.is_empty() {
+            cfg.folder_mains.insert(rel_base.to_string(), mains);
+        }
         let Some(pkg_name) = val.get("name").and_then(|v| v.as_str()) else {
             continue;
         };

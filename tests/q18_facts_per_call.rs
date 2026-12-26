@@ -3043,6 +3043,28 @@ fn a_js_value_is_what_the_function_that_made_it_gives() {
     assert_eq!(links(&files, "typed.ts", "get")[0].0, ["typed.ts:Shown::get"]);
 }
 
+/// JS: `require('..')` opens the `main` of the `package.json` there, `require('./part')` first of all the file `part.js`.
+#[test]
+fn a_js_folder_is_the_main_file_of_its_package() {
+    let give = |name: &str| format!("function {name} () {{}}\nmodule.exports = {{ {name} }}\n");
+    let (app, index, part, inner, built) = (give("start"), give("start"), give("cut"), give("cut"), give("pack"));
+    let files = [
+        ("package.json", "{\"main\": \"lib/app.js\"}"),
+        ("lib/app.js", app.as_str()),
+        ("index.js", index.as_str()),
+        ("part/package.json", "{\"main\": \"inner\"}"),
+        ("part/inner.js", inner.as_str()),
+        ("part.js", part.as_str()),
+        ("built/package.json", "{\"main\": \"./dist/pack.js\"}"),
+        ("built/src/pack.js", built.as_str()),
+        ("test/a.js", "const { start } = require('..')\nconst { cut } = require('../part')\nconst { pack } = require('../built')\nstart()\ncut()\npack()\n"),
+    ];
+    let to = |name: &str| links(&files, "test/a.js", name)[0].0.join(",");
+    assert_eq!([to("start"), to("cut"), to("pack")], ["lib/app.js:start", "part.js:cut", "built/src/pack.js:pack"]);
+    // Without a `package.json` it is the `index.js`.
+    assert_eq!(links(&files[2..], "test/a.js", "start")[0].0, ["index.js:start"]);
+}
+
 /// Ruby: a base with its path is no class of that last name elsewhere. A base from outside the repo is none at all.
 #[test]
 fn a_ruby_base_is_the_class_of_its_whole_path() {

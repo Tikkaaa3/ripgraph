@@ -402,6 +402,32 @@ fn sync_follows_the_source_file_of_the_own_js_package() {
     assert_eq!(to(synced_calls(root, &["src/Pack.js"])), ["src/sub/Pack.js"]);
 }
 
+#[test]
+fn sync_follows_the_main_file_of_a_folder() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::create_dir_all(root.join("test")).unwrap();
+    let give = "function start () {}\nmodule.exports = { start }\n";
+    for (file, text) in [
+        ("package.json", "{\"main\": \"lib/app.js\"}"),
+        ("index.js", give),
+        ("lib/app.js", give),
+        ("test/a.js", "const { start } = require('..')\nstart()\n"),
+    ] {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    let to = |calls: Vec<(String, String, String)>| calls.into_iter().map(|(_, file, _)| file).collect::<Vec<_>>();
+    assert_eq!(to(edges(root, "calls")), ["lib/app.js"]);
+    fs::remove_file(root.join("lib/app.js")).unwrap();
+    assert_eq!(to(synced_calls(root, &["lib/app.js"])), ["index.js"]);
+    write(root, "lib/app.js", give);
+    assert_eq!(to(synced_calls(root, &["lib/app.js"])), ["lib/app.js"]);
+    write(root, "package.json", "{\"main\": \"index.js\"}");
+    assert_eq!(to(synced_calls(root, &["package.json"])), ["index.js"]);
+}
+
 /// A class has another base when its file imports that name from elsewhere, though no class changed.
 /// A call on the old base no longer reaches the class, one on the new base does.
 #[test]
