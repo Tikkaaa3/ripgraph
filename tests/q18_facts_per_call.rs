@@ -2902,3 +2902,13 @@ fn a_kotlin_local_in_a_lambda_is_that_of_its_own_overload() {
     let to: Vec<_> = links(&[("Web.kt", web), ("Page.kt", page)], "Page.kt", "body").into_iter().map(|(to, _)| to.join(",")).collect();
     assert_eq!(to, ["Web.kt:Reply::body", "Page.kt:Page::body"]);
 }
+
+/// Kotlin: `broken.inflate()` gives what `fun Source.inflate(): Buffer` says when the class is a `Source` and has no
+/// `inflate` of its own.
+#[test]
+fn a_kotlin_class_has_the_extensions_of_its_base() {
+    let io = "package io\ninterface Source\nclass Buffer { fun take() {} }\nclass Other { fun take() {} }\nfun Source.inflate(): Buffer = Buffer()\nclass Broken : Source\nclass Own : Source { fun inflate(): Other = Other() }\n";
+    let used = "package io\nfun run() {\n    val broken = Broken()\n    val first = broken.inflate()\n    first.take()\n    val own = Own()\n    own.inflate().take()\n}\n";
+    let to: Vec<_> = links(&[("Io.kt", io), ("Use.kt", used)], "Use.kt", "take").into_iter().map(|(to, _)| to.join(",")).collect();
+    assert_eq!(to, ["Io.kt:Buffer::take", "Io.kt:Other::take"]);
+}

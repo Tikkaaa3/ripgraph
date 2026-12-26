@@ -376,9 +376,10 @@ impl<'a> Call<'_, 'a> {
                     return self.kotlin_one_with(types.iter().copied(), next?).map(|ty| Some(ty.to_string()));
                 }
                 let own = fn_return_type_by_owner.get(&key).filter(|_| !fn_return_owner_conflicts.contains(&key));
+                let inherited = || self.file.inherited_return(self.file.only_class_named(class)?, name);
                 let next = match own {
                     Some(ty) => Some(*ty),
-                    None => self.file.inherited_return(self.file.only_class_named(class)?, name)?,
+                    None => inherited().or_else(|| self.kotlin_extension_return(class, name).map(Some))?,
                 };
                 match next {
                     Some(next) => Some(Some(self.kotlin_filled(next.to_string(), given)?)),
@@ -400,6 +401,24 @@ impl<'a> Call<'_, 'a> {
                 Some(Some(repo.known_class_names.get(above)?.to_string()))
             }
         }
+    }
+
+    /// `Inflater` for `source.inflate()` on a class below `Source`, by `fun Source.inflate(): Inflater`. None when the
+    /// name is a member of one of its types.
+    fn kotlin_extension_return(&self, class: &str, name: &str) -> Option<&'a str> {
+        let &Repo { fn_return_type_by_owner, fn_return_owner_conflicts, syms_by_type_method, .. } = self.file.repo;
+        let mut nearest = None;
+        for above in self.kotlin_above(class, short_class(class)) {
+            let mut named = syms_by_type_method.get(&(above, name)).into_iter().flatten().peekable();
+            if named.peek().is_some() && nearest.is_none() {
+                nearest = Some(above);
+            }
+            if named.any(|s| !s.is_kt_ext()) {
+                return None;
+            }
+        }
+        let key = (nearest?, name);
+        fn_return_type_by_owner.get(&key).filter(|_| !fn_return_owner_conflicts.contains(&key)).copied()
     }
 
     /// The only type that the file of the class gives a member, by all types that the member has. Several classes have the
