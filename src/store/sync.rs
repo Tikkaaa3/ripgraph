@@ -1,12 +1,23 @@
-use super::GraphStore;
+use super::{resblob, GraphStore};
+use crate::model::StrCc;
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(crate) struct SyncInputs {
     symbols: HashMap<String, Vec<Definition>>,
     receiver_types: HashMap<String, Vec<(i64, String, String)>>,
+    /// The types that C and C++ `using` and `typedef` names stand for.
+    aliases: HashMap<String, Vec<(i64, String)>>,
+    /// The default arguments that C++ prototypes give, by the name of the function.
+    defaults: HashMap<String, Vec<(i64, String, String)>>,
+    /// What Rust iterators give, and smart pointers point to, by their name.
+    items: HashMap<String, Vec<(i64, String)>>,
     routes: HashSet<(i64, String)>,
+    supertypes: Vec<(String, String)>,
+    /// What each file with such a class imports: the base has the meaning that this gives its name.
+    imports: HashMap<String, Vec<(i64, Vec<String>)>>,
 }
 
 #[derive(PartialEq)]
@@ -18,6 +29,7 @@ struct Definition {
     exported: bool,
     test: bool,
     module: bool,
+    cpp: bool,
 }
 
 fn changed_keys<T: PartialEq>(a: &HashMap<String, T>, b: &HashMap<String, T>) -> Vec<String> {
@@ -32,24 +44,92 @@ fn changed_keys<T: PartialEq>(a: &HashMap<String, T>, b: &HashMap<String, T>) ->
     keys
 }
 
+fn last_segment(name: &str) -> &str {
+    name.rsplit(|c: char| matches!(c, ':' | '.' | '\\')).next().unwrap_or(name)
+}
+
+/// Every name reached from `start` over `steps`, `start` itself only if a step leads back to it.
+fn reach<'p>(start: &HashSet<String>, steps: impl Iterator<Item = (&'p String, &'p String)>) -> HashSet<String> {
+    let mut next: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (from, to) in steps {
+        next.entry(from).or_default().push(to);
+    }
+    let mut seen = HashSet::new();
+    let mut stack: Vec<&str> = start.iter().map(String::as_str).collect();
+    while let Some(name) = stack.pop() {
+        for &to in next.get(name).into_iter().flatten() {
+            if seen.insert(to.to_owned()) {
+                stack.push(to);
+            }
+        }
+    }
+    seen
+}
+
+fn names_any(text: &str, names: &HashSet<String>) -> bool {
+    !names.is_empty() && text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| names.contains(word))
+}
+
 impl GraphStore {
     // Keep ownership, multiplicity and declaration order. A set of bare signatures
     // loses changes such as moving the same method between two implementations.
     pub(crate) fn sync_inputs(&self, fids: &[i64]) -> Result<SyncInputs> {
         let mut inputs = SyncInputs::default();
         let mut symbols = self.conn.prepare(
-            "SELECT s.name, s.qualified_name, s.kind, s.signature, s.exported, s.is_test, f.is_module
+            "SELECT s.name, s.qualified_name, s.kind, s.signature, s.exported, s.is_test, f.is_module, f.language='cpp'
              FROM symbols s JOIN files f ON f.id=s.file_id WHERE s.file_id=?1 ORDER BY s.id")?;
-        let mut fields = self.conn.prepare(
-            "SELECT owner_type, field_name, field_type FROM field_types WHERE file_id=?1 ORDER BY id")?;
+        let mut resolver_input = match self.has_resolver_inputs()? {
+            true => Some(self.conn.prepare("SELECT blob FROM resolver_inputs WHERE file_id=?1")?),
+            false => None,
+        };
         let mut literals = self.conn.prepare(
             "SELECT DISTINCT value FROM literals JOIN files ON files.id=literals.file_id
              WHERE file_id=?1 AND files.is_test=0",
         )?;
+        let mut imports = self.conn.prepare("SELECT raw_module FROM imports WHERE file_id=?1")?;
         let mut ids = fids.to_vec();
         ids.sort_unstable();
         ids.dedup();
         for file in ids {
+            let blob: Option<Option<Vec<u8>>> =
+                resolver_input.as_mut().map(|q| q.query_row([file], |r| r.get(0)).optional()).transpose()?;
+            if let Some(blob) = blob.flatten() {
+                let decoded = resblob::decode(file, 0, &blob, resblob::ImportRows::None)?;
+                for f in &decoded.fn_returns {
+                    let entry = (file, f.qualified_name().to_owned(), f.return_type().to_owned());
+                    inputs.receiver_types.entry(f.name().to_owned()).or_default().push(entry);
+                }
+                for (_, owner, field, ty) in decoded.field_types {
+                    if field == "=" {
+                        inputs.aliases.entry(last_segment(&owner).to_owned()).or_default().push((file, ty));
+                        continue;
+                    }
+                    if field == crate::parser::CPP_DEFAULTS {
+                        inputs.defaults.entry(last_segment(&owner).to_owned()).or_default().push((file, owner, ty));
+                        continue;
+                    }
+                    if matches!(field.as_str(), crate::parser::RUST_ITEM | crate::parser::RUST_DEREF) {
+                        inputs.items.entry(last_segment(&owner).to_owned()).or_default().push((file, ty));
+                        continue;
+                    }
+                    let field = field.trim_start_lit(crate::parser::CPP_CLASS_LIKE_FIELD).trim_start_lit(crate::parser::RETURNED).to_owned();
+                    inputs.receiver_types.entry(field).or_default().push((file, owner, ty));
+                }
+                for (var, ty) in decoded.module_bindings {
+                    let name = var.trim_end_matches("()").to_owned();
+                    inputs.receiver_types.entry(name).or_default().push((file, var, ty));
+                }
+                if !decoded.supertypes.is_empty() {
+                    let mut names = imports.query_map([file], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+                    names.sort_unstable();
+                    for (_, class, _) in &decoded.supertypes {
+                        inputs.imports.entry(last_segment(class).to_owned()).or_default().push((file, names.clone()));
+                    }
+                }
+                for (_, class, base) in &decoded.supertypes {
+                    inputs.supertypes.push((last_segment(class).to_owned(), last_segment(base).to_owned()));
+                }
+            }
             let mut rows = symbols.query([file])?;
             while let Some(row) = rows.next()? {
                 let name: String = row.get(0)?;
@@ -61,30 +141,12 @@ impl GraphStore {
                     exported: row.get(4)?,
                     test: row.get(5)?,
                     module: row.get(6)?,
+                    cpp: row.get(7)?,
                 };
                 if crate::model::is_nested_sig(&def.signature) {
                     continue;
                 }
-                if matches!(def.kind.as_str(), "function" | "method") {
-                    if let Some(ret) =
-                        crate::resolver::extract_signature_return_type(&def.signature)
-                    {
-                        inputs
-                            .receiver_types
-                            .entry(name.clone())
-                            .or_default()
-                            .push((file, def.qualified_name.clone(), ret));
-                    }
-                }
                 inputs.symbols.entry(name).or_default().push(def);
-            }
-            let mut rows = fields.query([file])?;
-            while let Some(row) = rows.next()? {
-                inputs.receiver_types.entry(row.get(1)?).or_default().push((
-                    file,
-                    row.get(0)?,
-                    row.get(2)?,
-                ));
             }
             for value in literals.query_map([file], |row| row.get::<_, String>(0))? {
                 inputs.routes.insert((file, value?));
@@ -99,8 +161,90 @@ impl GraphStore {
         new: &SyncInputs,
         affected: &mut HashSet<i64>,
     ) -> Result<usize> {
-        let names = changed_keys(&old.symbols, &new.symbols);
+        let mut names = changed_keys(&old.symbols, &new.symbols);
+        let changed_defs = || {
+            names.iter().flat_map(|name| [old, new].into_iter().filter_map(move |i| i.symbols.get(name)).flatten())
+        };
+        let mut classes: HashSet<String> = changed_defs()
+            .filter(|d| matches!(d.kind.as_str(), "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|d| last_segment(&d.qualified_name).to_owned())
+            .collect();
+        // The classes with another base now, and those below them, inherit other members.
+        let mut rebased: HashSet<String> = HashSet::new();
+        for (a, b) in [(old, new), (new, old)] {
+            let other: HashSet<_> = b.supertypes.iter().collect();
+            rebased.extend(a.supertypes.iter().filter(|p| !other.contains(p)).map(|p| p.0.clone()));
+        }
+        classes.extend(rebased.iter().cloned());
+        let reimported = changed_keys(&old.imports, &new.imports);
+        classes.extend(reimported.iter().cloned());
+        let mut interfaces = HashSet::new();
+        // `for ig in ignore.parents()` names neither the iterator nor what it gives.
+        classes.extend(changed_keys(&old.items, &new.items));
+        // A constructor is called by the name of its type, or of a type that inherits it.
+        let built: HashSet<String> = changed_defs()
+            .filter_map(|d| d.qualified_name.rsplit_once_cc())
+            .filter(|(_, name)| super::is_constructor_name(name))
+            .map(|(owner, _)| last_segment(owner).to_owned())
+            .collect();
+        // C++ `X() : rng(seed)` builds the type of the field `rng`.
+        let cpp_built: HashSet<String> = changed_defs()
+            .filter(|d| d.cpp)
+            .filter_map(|d| d.qualified_name.rsplit_once_cc())
+            .filter(|(owner, name)| last_segment(owner) == *name)
+            .map(|(_, name)| name.to_owned())
+            .collect();
+        names.extend(changed_keys(&old.defaults, &new.defaults));
+        // `using Input = A;`: another type of that name.
+        let mut renamed: HashSet<String> = changed_keys(&old.aliases, &new.aliases).into_iter().collect();
+        classes.extend(renamed.iter().cloned());
+        if !classes.is_empty() || !built.is_empty() {
+            let aliases = self.cpp_aliases(old)?;
+            // A name for a changed class is changed too, and one for that name.
+            let names_for = || aliases.iter().map(|(alias, class)| (class, alias));
+            classes.extend(reach(&classes, names_for()));
+            renamed.extend(reach(&renamed, names_for()));
+            let mut bases = self.supertype_pairs(&old.supertypes)?;
+            bases.extend(aliases);
+            let moved: HashSet<String> = rebased.iter().chain(&reimported).cloned().collect();
+            interfaces = self.bare_interfaces(reach(&moved, bases.iter().map(|(class, base)| (class, base))))?;
+            if !rebased.is_empty() {
+                affected.extend(self.file_ids_of_classes_below(&rebased)?);
+                // `self.on_open()` in a class can mean a member that the ones below it get from elsewhere.
+                let above = reach(&rebased, bases.iter().map(|(class, base)| (class, base)));
+                affected.extend(self.file_ids_of_open_classes(&above)?);
+                rebased.extend(reach(&rebased, bases.iter().map(|(class, base)| (base, class))));
+                affected.extend(self.file_ids_of_partial_classes(&rebased)?);
+            }
+            if !renamed.is_empty() {
+                // `class Sub : public Input` has another base now, and what sees `Sub` other members.
+                let below = self.file_ids_of_classes_below(&renamed)?;
+                affected.extend(self.file_ids_including(below.clone())?);
+                affected.extend(below);
+                names.extend(renamed);
+            }
+            names.extend(reach(&built, bases.iter().map(|(class, base)| (base, class))));
+            names.extend(built);
+            names.sort_unstable();
+            names.dedup();
+            self.extend_override_callers(&classes, &bases, affected)?;
+        }
         affected.extend(self.file_ids_referencing_names(&names)?);
+
+        // A Kotlin `actual` declaration links to its `expect` one without naming a file.
+        let mut actuals = self.conn.prepare(
+            "SELECT file_id FROM symbols WHERE name=?1 COLLATE NOCASE AND signature LIKE '%actual %'",
+        )?;
+        for name in &names {
+            let expected = |i: &SyncInputs| {
+                i.symbols.get(name).is_some_and(|defs| defs.iter().any(|d| d.signature.contains("expect ")))
+            };
+            if expected(old) || expected(new) {
+                for file in actuals.query_map([name], |r| r.get::<_, i64>(0))? {
+                    affected.insert(file?);
+                }
+            }
+        }
 
         // A heading with no previous outgoing edge can gain one when a name
         // becomes unambiguous. Match tokens with the resolver's exact rules.
@@ -158,8 +302,28 @@ impl GraphStore {
         }
 
         // A changed global type hint can redirect x.method() even when neither
-        // the method name nor any existing destination was edited.
-        let types = changed_keys(&old.receiver_types, &new.receiver_types);
+        // the method name nor any existing destination was edited. So can a class that comes or
+        // goes: for a variable of that type, and for what a function or field of that type gives.
+        let mut types = changed_keys(&old.receiver_types, &new.receiver_types);
+        classes.extend(rebased);
+        classes.extend(interfaces);
+        if !cpp_built.is_empty() {
+            types.extend(self.members_of_type(&cpp_built)?);
+        }
+        if !classes.is_empty() {
+            types.extend(self.members_of_type(&classes)?);
+            types.extend(classes.iter().cloned());
+        }
+        // `clone()` returns `this.copy()`, and `copy()` gives another type now.
+        let mut found: HashSet<String> = types.iter().cloned().collect();
+        for _ in 0..4 {
+            if found.is_empty() {
+                break;
+            }
+            let more = self.functions_returning(&found)?;
+            found = more.into_iter().filter(|name| !types.contains(name)).collect();
+            types.extend(found.iter().cloned());
+        }
         if !types.is_empty() {
             let types: HashSet<_> = types.iter().map(String::as_str).collect();
             let mut stmt = self
@@ -169,22 +333,26 @@ impl GraphStore {
             while let Some(row) = rows.next()? {
                 let fid = row.get(0)?;
                 if !affected.contains(&fid)
-                    && crate::callblob::uses_receiver(row.get_ref(1)?.as_blob()?, &types)?
+                    && crate::callblob::uses_receiver(&super::unpack_blob(row.get_ref(1)?.as_blob()?)?, &types)?
                 {
                     affected.insert(fid);
                 }
             }
-            let mut stmt = self.conn.prepare(
-                "SELECT file_id, type_hint FROM bindings
-                 WHERE type_hint GLOB '@ret:*' OR type_hint GLOB '@field:*'",
-            )?;
+            let hint_changed = |hint: &str| match hint.strip_prefix("@ret:").or_else(|| hint.strip_prefix("@field:")) {
+                // Go: `store/Open` for `store.Open()`.
+                Some(name) => types.contains(name.rsplit('/').next().unwrap_or(name)),
+                None => {
+                    names_any(hint, &classes)
+                        // C++: `@made:12:GetTip`, `@of:12:block.header`, Swift: `@path:self.get()`, Go:
+                        // `@go:Case.list.[]`, and any of them on some lines only.
+                        || hint.contains('@')
+                            && hint.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|name| types.contains(name))
+                }
+            };
+            let mut stmt = self.conn.prepare("SELECT file_id, type_hint FROM bindings")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let hint = row.get_ref(1)?.as_str()?;
-                if hint
-                    .split_once(':')
-                    .is_some_and(|(_, name)| types.contains(name))
-                {
+                if hint_changed(row.get_ref(1)?.as_str()?) {
                     affected.insert(row.get(0)?);
                 }
             }
@@ -195,10 +363,7 @@ impl GraphStore {
             while let Some(row) = rows.next()? {
                 let fid = row.get(0)?;
                 if !affected.contains(&fid)
-                    && super::bindblob::uses_ret_or_field_hint(
-                        row.get_ref(1)?.as_blob()?,
-                        &types,
-                    )?
+                    && super::bindblob::uses_hint(&super::unpack_blob(row.get_ref(1)?.as_blob()?)?, hint_changed)?
                 {
                     affected.insert(fid);
                 }
@@ -207,21 +372,328 @@ impl GraphStore {
         Ok(names.len())
     }
 
+    /// `(name, class)` for every C++ `using` and `typedef` and Swift `typealias` name and the classes in its type, those of
+    /// `old` included.
+    fn cpp_aliases(&self, old: &SyncInputs) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        let mut add = |alias: &str, ty: &str| {
+            let words = ty.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|word| !matches!(*word, "" | "std"));
+            out.extend(words.map(|class| (alias.to_owned(), class.to_owned())));
+        };
+        for (alias, types) in &old.aliases {
+            types.iter().for_each(|(_, ty)| add(alias, ty));
+        }
+        if self.has_resolver_inputs()? {
+            let mut stmt = self.conn.prepare(
+                "SELECT r.blob FROM resolver_inputs r JOIN files f ON f.id=r.file_id WHERE f.language IN ('c','cpp','swift')",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                for (alias, ty) in resblob::aliases(row.get_ref(0)?.as_blob()?)? {
+                    add(last_segment(&alias), &ty);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The files with a class that has one of these names as its base, itself or through others.
+    fn file_ids_of_classes_below(&self, names: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT file_id, symbol_qname, supertype_name FROM supertypes")?;
+        let rows = stmt.query_map([], |row| {
+            let last = |name: String| last_segment(&name).to_owned();
+            Ok((row.get(0)?, last(row.get(1)?), last(row.get(2)?)))
+        })?;
+        let rows = rows.collect::<rusqlite::Result<Vec<(i64, String, String)>>>()?;
+        let below = reach(names, rows.iter().map(|(_, class, base)| (base, class)));
+        let is_below = |base: &String| names.contains(base) || below.contains(base);
+        Ok(rows.iter().filter(|(_, _, base)| is_below(base)).map(|(file, _, _)| *file).collect())
+    }
+
+    /// The files with a class of one of these names, in a language where a class can call members on
+    /// itself that only a class below it has.
+    fn file_ids_of_open_classes(&self, names: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.file_id FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 COLLATE NOCASE AND s.kind IN ('class', 'trait', 'module', 'interface')
+             AND f.language IN ('python', 'ruby', 'php', 'javascript', 'typescript', 'tsx')",
+        )?;
+        let mut out = Vec::new();
+        for name in names {
+            let ids = stmt.query_map([name], |r| r.get(0))?;
+            out.extend(ids.collect::<rusqlite::Result<Vec<i64>>>()?);
+        }
+        Ok(out)
+    }
+
+    /// Those of the names that are an interface whose members are no symbols: a call on one leads to
+    /// the classes below it, and no link tells which files have such a call.
+    fn bare_interfaces(&self, mut names: HashSet<String>) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 COLLATE NOCASE AND s.kind = 'interface' AND f.language IN ('go', 'typescript', 'tsx')",
+        )?;
+        let mut kept = HashSet::new();
+        for name in names.drain() {
+            if stmt.exists([&name])? {
+                kept.insert(name);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The files with a part of a C# `partial` class with one of these names.
+    fn file_ids_of_partial_classes(&self, names: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.file_id FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 COLLATE NOCASE AND s.signature LIKE '%partial %' AND f.language = 'csharp'",
+        )?;
+        let mut out = Vec::new();
+        for name in names {
+            let ids = stmt.query_map([name], |r| r.get(0))?;
+            out.extend(ids.collect::<rusqlite::Result<Vec<i64>>>()?);
+        }
+        Ok(out)
+    }
+
+    /// `(class, base)` for every class, by last name, with the pairs in `old` added. A base known
+    /// by an import alias gets a pair to its own name.
+    fn supertype_pairs(&self, old: &[(String, String)]) -> Result<Vec<(String, String)>> {
+        let mut pairs = old.to_vec();
+        let mut stmt = self.conn.prepare("SELECT symbol_qname, supertype_name FROM supertypes")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let class = last_segment(row.get_ref(0)?.as_str()?);
+            pairs.push((class.to_owned(), last_segment(row.get_ref(1)?.as_str()?).to_owned()));
+        }
+        let bases: HashSet<&str> = pairs.iter().map(|(_, base)| base.as_str()).collect();
+        let mut aliases = Vec::new();
+        let mut stmt =
+            self.conn.prepare("SELECT alias, imported_name FROM imports WHERE alias IS NOT NULL AND imported_name IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (alias, name) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
+            if alias != name && bases.contains(alias) {
+                aliases.push((alias.to_owned(), name.to_owned()));
+            }
+        }
+        pairs.extend(aliases);
+        Ok(pairs)
+    }
+
+    /// Functions that return one of these classes, and fields that hold one.
+    fn members_of_type(&self, classes: &HashSet<String>) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        if !self.has_resolver_inputs()? {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare("SELECT blob FROM resolver_inputs")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.extend(resblob::members_of_type(row.get_ref(0)?.as_blob()?, |t| names_any(t, classes))?);
+        }
+        Ok(out)
+    }
+
+    /// JS, Python: functions that return the member `names` of something: `return this.copy()`.
+    fn functions_returning(&self, names: &HashSet<String>) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        if !self.has_resolver_inputs()? {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT r.blob FROM resolver_inputs r JOIN files f ON f.id=r.file_id WHERE f.language IN ('python','javascript','typescript','tsx')",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let is_path = |ty: &str| ty.starts_with(crate::parser::VALUE_PATH) && names_any(ty, names);
+            let found = resblob::members_of_type(row.get_ref(0)?.as_blob()?, is_path)?;
+            out.extend(found.into_iter().filter_map(|name| Some(name.strip_prefix(crate::parser::RETURNED)?.to_owned())));
+        }
+        Ok(out)
+    }
+
+    /// A call on a base class also links to the overrides below it. When a class between the two
+    /// comes, goes or changes, those links change although no file on either side did.
+    /// `classes` changed. They are matched by name, so each stands for its namesakes too.
+    fn extend_override_callers(
+        &self,
+        classes: &HashSet<String>,
+        bases: &[(String, String)],
+        affected: &mut HashSet<i64>,
+    ) -> Result<()> {
+        let mut subs = reach(classes, bases.iter().map(|(class, base)| (base, class)));
+        let mut bases = reach(classes, bases.iter().map(|(class, base)| (class, base)));
+        subs.extend(classes.iter().cloned());
+        bases.extend(classes.iter().cloned());
+        let mut methods = self.conn.prepare(
+            "SELECT m.id, m.name, m.qualified_name FROM symbols c JOIN symbols m ON m.file_id=c.file_id
+             WHERE c.name=?1 COLLATE NOCASE AND m.kind='method'",
+        )?;
+        let mut methods_of = |class: &str| -> Result<Vec<(i64, String)>> {
+            let mut out = Vec::new();
+            let mut rows = methods.query([class])?;
+            while let Some(row) = rows.next()? {
+                let owner = row.get_ref(2)?.as_str()?.rsplit_once_cc().map(|(o, _)| last_segment(o));
+                if owner == Some(class) {
+                    out.push((row.get(0)?, row.get(1)?));
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            Ok(out)
+        };
+        let mut overriding: HashSet<String> = HashSet::new();
+        for class in &subs {
+            overriding.extend(methods_of(class)?.into_iter().map(|(_, name)| name));
+        }
+        let calls_code = crate::model::EdgeKind::Calls.as_code();
+        let mut callers = self.conn.prepare(&format!(
+            "SELECT DISTINCT src_file_id FROM edges WHERE dst_symbol_id=?1 AND kind={calls_code}"
+        ))?;
+        for class in &bases {
+            for (id, _) in methods_of(class)?.iter().filter(|(_, name)| overriding.contains(name)) {
+                for file in callers.query_map([id], |r| r.get::<_, i64>(0))? {
+                    affected.insert(file?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The files whose imports may go through the package file (`__init__.py`, `index.ts`) of one of
+    /// these folders, directly or through other package files. An import is matched on the
+    /// folder's own name, or on `.` or Rust's `super` from inside the folder.
+    fn file_ids_importing_packages(&self, mut dirs: HashSet<String>) -> Result<HashSet<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.file_id, f.path, i.raw_module FROM imports i JOIN files f ON f.id=i.file_id",
+        )?;
+        let mut out = HashSet::new();
+        let mut seen = dirs.clone();
+        while !dirs.is_empty() {
+            let names: HashSet<&str> = dirs.iter().filter_map(|d| d.rsplit('/').next()).filter(|n| !n.is_empty()).collect();
+            let mut next = HashSet::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let file: i64 = row.get(0)?;
+                let path = row.get_ref(1)?.as_str()?;
+                let module = row.get_ref(2)?.as_str()?;
+                let inside = || dirs.iter().any(|d| path.strip_prefix(d.as_str()).is_some_and(|p| d.is_empty() || p.starts_with('/')));
+                if out.contains(&file)
+                    || !(module.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).any(|part| names.contains(part))
+                        || ((module.starts_with('.') || relative_rust(module)) && inside()))
+                {
+                    continue;
+                }
+                out.insert(file);
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                if is_package_file(name) && seen.insert(dir.to_owned()) {
+                    next.insert(dir.to_owned());
+                }
+            }
+            drop(rows);
+            dirs = next;
+        }
+        Ok(out)
+    }
+
+    fn file_ids_importing(&self, fids: &[i64]) -> Result<HashSet<i64>> {
+        let imports_code = crate::model::EdgeKind::Imports.as_code().to_string();
+        let mut out = HashSet::new();
+        for chunk in fids.chunks(400) {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.kind = {imports_code}",
+                super::edges_into_files_of("e.", &super::numbered_ph(chunk.len()), &imports_code)
+            ))?;
+            for id in stmt.query_map(rusqlite::params_from_iter(chunk), |r| r.get::<_, i64>(0))? {
+                out.insert(id?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The files that include one of these C or C++ files, directly or through others: each sees the
+    /// headers behind it.
+    fn file_ids_including(&self, files: Vec<i64>) -> Result<HashSet<i64>> {
+        let mut out = HashSet::new();
+        let mut next = files;
+        while !next.is_empty() {
+            next = self.file_ids_importing(&next)?.into_iter().filter(|id| out.insert(*id)).collect();
+        }
+        Ok(out)
+    }
+
+    /// The files with an `#include` of a file of one of these names.
+    fn file_ids_naming_headers(&self, names: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT file_id, raw_module FROM imports")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if row.get_ref(1)?.as_str()?.rsplit(['/', '\\']).next().is_some_and(|name| names.contains(name)) {
+                out.push(row.get(0)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The files with an import of one of these packages: `pack`, `pack/part`.
+    fn file_ids_importing_js(&self, packages: &HashSet<String>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT file_id, raw_module FROM imports")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let module = row.get_ref(1)?.as_str()?;
+            if packages.iter().any(|name| module.strip_prefix(name.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))) {
+                out.push(row.get(0)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The names that these files give functions and types.
+    fn names_defined_in(&self, files: &[i64]) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM symbols WHERE file_id=?1 AND exported=1")?;
+        let mut out = Vec::new();
+        for file in files {
+            for name in stmt.query_map([file], |row| row.get(0))? {
+                out.push(name?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the file imports what the stored one of that id does.
+    fn same_imports(&self, id: i64, file: &crate::model::ParsedFile) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached("SELECT raw_module FROM imports WHERE file_id=?1")?;
+        let mut old = stmt.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut new: Vec<&str> = file.imports.iter().map(|import| import.raw_module.as_str()).collect();
+        old.sort_unstable();
+        new.sort_unstable();
+        Ok(old == new)
+    }
+
     // Traverse the old inheritance graph before symbol replacement cascades
     // delete its edges. UNION deduplicates cycles and diamonds.
     pub(crate) fn inherited_callers(&self, changed: &[i64]) -> Result<Vec<i64>> {
         if changed.is_empty() {
             return Ok(Vec::new());
         }
-        let ph = vec!["?"; changed.len()].join(",");
         let inherits_code = crate::model::EdgeKind::Inherits.as_code();
+        // A base class is a symbol, so each step goes through the file's symbols
+        // (edges are indexed by file only where the symbol id is NULL).
         let mut stmt = self.conn.prepare(&format!(
             "WITH RECURSIVE descendants(fid) AS (
-                SELECT src_file_id FROM edges WHERE kind={inherits_code} AND dst_file_id IN ({ph})
+                SELECT e.src_file_id FROM edges e WHERE e.kind={inherits_code} AND {}
                 UNION
-                SELECT e.src_file_id FROM edges e JOIN descendants d ON e.dst_file_id=d.fid
-                WHERE e.kind={inherits_code}
-             ) SELECT fid FROM descendants"
+                SELECT e.src_file_id FROM descendants d
+                JOIN symbols s ON s.file_id=d.fid
+                JOIN edges e ON e.dst_symbol_id=s.id AND e.kind={inherits_code}
+             ) SELECT fid FROM descendants",
+            super::edges_into_files_of(
+                "e.",
+                &super::numbered_ph(changed.len()),
+                &inherits_code.to_string()
+            )
         ))?;
         let mut ids = stmt
             .query_map(rusqlite::params_from_iter(changed), |r| r.get(0))?
@@ -239,13 +711,59 @@ pub(crate) struct ChangeSet {
     matching: HashMap<i64, bool>,
     deleted: HashSet<i64>,
     stems: Vec<String>,
+    packages: HashSet<String>,
     go_dirs: HashSet<String>,
+    /// The names of new C and C++ files.
+    headers: HashSet<String>,
+    /// The JS packages with a new or removed source file.
+    js_packages: HashSet<String>,
+    /// C and C++ files that include other files than before.
+    including: Vec<i64>,
     added: bool,
+}
+
+fn is_c_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| crate::model::Language::from_extension(ext).is_c())
+}
+
+/// Files that stand for their folder: an import names the folder, and what it finds there is
+/// often defined in another file.
+fn is_package_file(name: &str) -> bool {
+    matches!(name, "__init__.py" | "index.ts" | "index.tsx" | "index.js" | "index.jsx" | "mod.rs" | "lib.rs")
+}
+
+fn js_manifest(repo_root: &std::path::Path, dir: &str) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(repo_root.join(dir).join("package.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The folders above the JS file `rel` that stand for it: it is the `main` of their `package.json`.
+fn folders_with_main(repo_root: &std::path::Path, rel: &str) -> Vec<String> {
+    let stem = |path: &str| path.rsplit_once('.').filter(|(_, ext)| !ext.contains('/')).map_or(path, |(stem, _)| stem).to_owned();
+    let file = stem(rel);
+    let is_main = |dir: &str| {
+        let mains = js_manifest(repo_root, dir).map(|manifest| crate::resolver::folder_mains(dir, &manifest));
+        mains.into_iter().flatten().any(|main| stem(&main) == file || file.strip_suffix("/index") == Some(main.as_str()))
+    };
+    let above = rel.match_indices('/').map(|(at, _)| &rel[..at]);
+    std::iter::once("").chain(above).filter(|dir| is_main(dir)).map(str::to_owned).collect()
+}
+
+/// The name of the JS package in a folder (`""` or `packages/pack/`).
+fn js_package_name(repo_root: &std::path::Path, dir: &str) -> Option<String> {
+    let manifest = js_manifest(repo_root, dir)?;
+    Some(manifest.get("name")?.as_str()?.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+/// `super::x` and `crate::x` name no folder: the module file above the importing one answers.
+fn relative_rust(module: &str) -> bool {
+    matches!(module.split("::").next(), Some("super" | "crate" | "self"))
 }
 
 impl ChangeSet {
     pub(crate) fn capture(
         store: &GraphStore,
+        repo_root: &std::path::Path,
         files: &[super::PreparedParsedFile],
         removed: &[String],
     ) -> Result<Option<Self>> {
@@ -257,39 +775,57 @@ impl ChangeSet {
         let mut barrels = Vec::new();
         let mut deleted = HashSet::new();
         let mut stems = Vec::new();
+        let mut packages = HashSet::new();
         let mut go_dirs = HashSet::new();
+        let mut go_packages = HashSet::new();
+        let mut headers = HashSet::new();
+        let mut js_sources = HashSet::new();
+        // C and C++ files that go, or that include other files than before.
+        let mut chains = Vec::new();
         let mut added = false;
         let mut find = store
             .conn
             .prepare_cached("SELECT id FROM files WHERE path=?1")?;
-        use rusqlite::OptionalExtension;
-        for (rel, removing) in files
+        for (rel, file) in files
             .iter()
-            .map(|f| (&f.parsed.rel_path, false))
-            .chain(removed.iter().map(|p| (p, true)))
+            .map(|f| (&f.parsed.rel_path, Some(&f.parsed)))
+            .chain(removed.iter().map(|p| (p, None)))
         {
-            if let Some(id) = find
+            let removing = file.is_none();
+            let id = find
                 .query_row([rel], |row| row.get::<_, i64>(0))
-                .optional()?
-            {
+                .optional()?;
+            let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+            // Coming or going, it changes imports that have no link to the file itself.
+            if is_package_file(name) && (removing || id.is_none()) {
+                packages.insert(dir.to_owned());
+            }
+            // It may be the source that `import 'pack'` means: see `find_sources`.
+            if removing || id.is_none() {
+                let is_js = std::path::Path::new(rel).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.contains("js") || ext.contains("ts"));
+                let sources = rel.match_indices("src/").filter(|(at, _)| is_js && (*at == 0 || rel.as_bytes()[at - 1] == b'/'));
+                js_sources.extend(sources.map(|(at, _)| rel[..at].to_owned()));
+                if is_js {
+                    packages.extend(folders_with_main(repo_root, rel));
+                }
+            }
+            if is_c_path(rel) {
+                match (id, file) {
+                    (Some(id), Some(file)) if store.same_imports(id, file)? => {}
+                    (Some(id), _) => chains.push(id),
+                    (None, _) => {
+                        headers.insert(name.to_owned());
+                    }
+                }
+            }
+            if let Some(id) = id {
                 if removing {
                     deleted.insert(id);
                 } else if matching.contains_key(&id) {
                     continue;
                 }
                 changed.push(id);
-                if matches!(
-                    rel.rsplit('/').next(),
-                    Some(
-                        "__init__.py"
-                            | "index.ts"
-                            | "index.tsx"
-                            | "index.js"
-                            | "index.jsx"
-                            | "mod.rs"
-                            | "lib.rs"
-                    )
-                ) {
+                if is_package_file(name) {
                     barrels.push(id);
                 }
             } else if !removing {
@@ -304,7 +840,10 @@ impl ChangeSet {
                 }
             }
             if rel.ends_with(".go") {
-                go_dirs.insert(rel.rsplit_once('/').map_or("", |p| p.0).to_owned());
+                go_dirs.insert(dir.to_owned());
+                if removing || id.is_none() {
+                    go_packages.insert(dir.to_owned());
+                }
             }
         }
         let mut importers: HashSet<_> = store
@@ -312,13 +851,27 @@ impl ChangeSet {
             .into_iter()
             .collect();
         importers.extend(store.inherited_callers(&changed)?);
+        importers.extend(store.file_ids_including(chains.clone())?);
+        chains.retain(|id| !deleted.contains(id));
+        // A Go import links to every file of the package folder.
+        if !go_packages.is_empty() {
+            let peers = store.go_file_ids_in_dirs(&go_packages)?;
+            if peers.is_empty() {
+                packages.extend(go_packages);
+            }
+            importers.extend(store.file_ids_importing(&peers)?);
+        }
         Ok(Some(Self {
             before: store.sync_inputs(&changed)?,
             importers,
             matching,
             deleted,
             stems,
+            packages,
             go_dirs,
+            headers,
+            js_packages: js_sources.iter().filter_map(|dir| js_package_name(repo_root, dir)).collect(),
+            including: chains,
             added,
         }))
     }
@@ -358,6 +911,17 @@ impl ChangeSet {
         };
         if !self.stems.is_empty() {
             affected.extend(store.file_ids_with_imports_matching_stems(&self.stems)?);
+        }
+        if !self.headers.is_empty() {
+            affected.extend(store.file_ids_including(store.file_ids_naming_headers(&self.headers)?)?);
+        }
+        if !self.js_packages.is_empty() {
+            affected.extend(store.file_ids_importing_js(&self.js_packages)?);
+        }
+        // A call sees `policy.cpp` through `policy.h` once that file includes it.
+        affected.extend(store.file_ids_referencing_names(&store.names_defined_in(&self.including)?)?);
+        if !self.packages.is_empty() {
+            affected.extend(store.file_ids_importing_packages(self.packages)?);
         }
         if !self.go_dirs.is_empty() {
             affected.extend(store.go_file_ids_in_dirs(&self.go_dirs)?);

@@ -35,8 +35,9 @@ irm https://raw.githubusercontent.com/Tikkaaa3/ripgraph/main/install.ps1 | iex
 
 **Cargo (crates.io):**
 ```bash
-cargo install ripgraph
+cargo install --locked ripgraph
 ```
+On Linux with GCC 15 or newer, run it as `CFLAGS=-fjump-tables cargo install --locked ripgraph`: without the flag, GCC makes C, C++, Kotlin, Ruby and Swift files up to three times slower to parse.
 
 ### 2. Wire up your repo & AI coding agents in one command
 
@@ -113,6 +114,7 @@ Note the `coverage` attribute: `ripgraph` is explicit about static certainty:
   A non-exported function of an ES module can't be called from another file, so same-name call sites in other files never make it `partial`.
 - `partial`: at least one of these holds:
   - `<unresolved_same_name>` lists dynamically typed call sites that could not be proven statically.
+  - A file the index skipped (over 1.5 MB, or the parser could not read it) calls something with the target's name. The `coverage_note` attribute names that file.
   - Some direct callers are linked **by name only** (a unique or low-confidence global name match in another file, with no import behind it). `name_only_callers="N"` counts them (a JSON field, and a line in Markdown output), and each one is marked `match="name"` (`[match=name]` in `<all_caller_files>`).
 - `semantic-verified`: Laya confirmed that every unresolved same-name site is noise **and** there are no name-only callers. Laya never upgrades past name-only links.
 
@@ -127,6 +129,7 @@ ripgraph query "how does connection pooling handle timeouts" --budget 2500
 # Blast-radius impact analysis: callers (default), forward callees, batch JSONL, or exact file:line targeting
 ripgraph impact AuthService::save --task "add tenant_id parameter" --depth 3 --budget 3500
 ripgraph impact src/models.py:607      # targets the enclosing symbol (e.g. a @property setter vs getter)
+ripgraph impact test/app.test.js:40 --direction callees   # JS: a function that starts there (`handler: () => ..`) has its own callees
 ripgraph impact ASGIHandler::handle --direction callees --depth 3
 printf "src/a.ts:foo\nsrc/b.py:bar\n" | ripgraph --timings impact --stdin --format json --budget-per-symbol
 
@@ -266,11 +269,35 @@ On dify, a one-file edit now syncs in 1.0 s (was 3.1 s). `find --name` takes 145
 
 **Cost.** Indexing time is within 1% (dify 13.5 → 13.7 s, summed index stages). Peak RAM is up to 3% higher, and the index DB is up to 3% larger.
 
+### `v0.14.1` → `v0.15.0` languages, links and memory
+
+`v0.15.0` adds Kotlin and Swift, parses C# again, and picks the right function in many more places where several share a name. Sums over 26 public repositories, median of 3 fresh index runs each, same machine, same checkouts:
+
+| | `v0.14.1` | `v0.15.0` | Change |
+| :--- | ---: | ---: | ---: |
+| Index time | 30.9 s | **22.3 s** | −28% |
+| CPU (instructions) | 929.7 billion | **554.8 billion** | −40% |
+| Peak RAM (sum of the repositories) | 5,507 MB | **4,642 MB** | −16% |
+| Index DB (sum) | 673 MB | **558 MB** | −17% |
+
+For the six C#, Kotlin and Swift repositories the first column is a development build (`640f425`), because `v0.14.1` does not parse them.
+
+**What changed.**
+- C and C++: macros, templates, operators, constructors, overloads, and the calls of every `#if` branch.
+- Java, Kotlin, Swift and C#: a call goes to the overload that takes its arguments.
+- JavaScript: CommonJS modules, objects made by functions, and locals that hold only in their block.
+- Ruby: aliases, reopened classes, `new` in a class, and a class with its own `def self.new`.
+- A class of one language is not taken for one of another.
+- `impact` says that a list of callers is complete only when what is known of every call supports it.
+- One bad file no longer stops the whole index. It is skipped with a reason.
+
+**Known limit.** Two classes with the same last name (`RuboCop::CLI` and `RuboCop::Server::CLI`) can still be mixed up in Ruby.
+
 ### Correctness and determinism
 
 - **The same input always gives the same output.** Two fresh indexes of each of 14 repos (Python, TS/TSX, JS, Rust, Go, Java, C#, C, C++, Ruby, PHP) give identical graphs and byte-identical output for 11 commands. Every ranking tie is broken by file path, line and name, never by database row order.
 - **Incremental sync matches a fresh index.** Randomized edit sequences (renames with cross-file callers, deletes, moves, new directories, barrel re-exports, config changes) on excalidraw, django and dify, each compared to a fresh `index --force`: 0 differences.
-- **Test suite:** 99 tests (3 unit, 92 integration, 4 precision/recall), including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
+- **Test suite:** 605 tests, including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
 
 ### Public retrieval benchmark (SWE-bench Verified)
 
@@ -294,7 +321,9 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 
 ## Supported Languages
 
-16 languages parsed natively (12 via Tree-sitter + 4 zero-dependency structural parsers; zero external LSP required):
+Ripgraph parses 18 languages natively with 14 Tree-sitter grammars and four built-in structural parsers. No external language server is required.
+
+A program without a file ending (`exe/rubocop`, `scripts/build`) is indexed too when its first line names Python, Ruby, Node or PHP (`#!/usr/bin/env python3`). Files such as `LICENSE`, `Makefile` and `Gemfile` are not opened for that.
 
 | Language | Extensions | Highlights |
 | :--- | :--- | :--- |
@@ -305,8 +334,10 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 | **Go** | `.go` | Receiver methods, `go.mod` module prefixes, same-package sibling visibility, embedded struct fields, sentinels |
 | **C / C++** | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `#include`, pointer/reference declarators, namespaces, `Class::method`, `ptr->method()` calls |
 | **C# / Java** | `.cs`, `.java` | Classes, records, structs, interfaces, enums, `using`/`import`, method invocations |
-| **Ruby** | `.rb` | Classes with superclass inheritance, modules, `def`/`def self.*`, `require`/`require_relative` |
-| **PHP** | `.php` | Classes, interfaces, traits, enums, `use` namespace imports, `$obj->method()` / `Class::method()` |
+| **Ruby** | `.rb` | Classes with superclass inheritance & mixins, modules, bare/reopened/self calls, `attr_*`/delegators/`Struct`/`Data`, `require`/`require_relative` |
+| **PHP** | `.php` | Classes, interfaces, traits, enums, properties/promoted params/constants, `use` namespace imports, `parent::`/`static::`/`new`/`?->` calls |
+| **Kotlin** | `.kt` | Classes, interfaces, enums, objects, companions, extension functions, `expect`/`actual`, packages, Java/Kotlin interop |
+| **Swift** | `.swift` | Classes, structs, enums, actors, protocols, scope-only extensions, `init`/`deinit`/subscripts/properties, Swift 6 `throws(T)`, SPM targets, property wrappers |
 | **PowerShell / Shell** | `.ps1`, `.psm1`, `.sh`, `.bash`, `.zsh` | Function/filter outlines, body FTS5 search, and intra-script call edges |
 | **SQL** | `.sql` | `CREATE TABLE/VIEW/INDEX/TRIGGER/FUNCTION/PROCEDURE` and `ALTER TABLE` outlines & search |
 | **Markdown** | `.md`, `.mdx` | Heading structure and doc-to-code symbol references |
@@ -342,7 +373,10 @@ SQLite may keep `-wal` and `-shm` files next to both index databases between run
 | `src/parser.rs` | Iterative 16-language Tree-sitter + script/SQL/Markdown AST, DI/barrel/macro/type-ref & test-block extractor |
 | `src/store.rs` | Incremental SQLite WAL store, `symbols_fts` FTS5 BM25, `file_roles` cache, `.git/info/exclude` & `--global` |
 | `src/git.rs` | `.gitignore`-aware parallel walker, `git log` co-change miner & `git diff` hunk parser |
-| `src/resolver.rs` | 3-layer import/barrel/workspace/`go.mod`, scoped call, inheritance, route/IPC, test & co-change resolver |
+| `src/resolver.rs` | Import/barrel/workspace/`go.mod`, inheritance, route/IPC, test & co-change resolver |
+| `src/resolver/calls/` | What each call refers to, one file per kind: receivers, known types, module paths, bare names, constructors, overrides |
+| `src/resolver/facts.rs` | What the resolver knows about each language: names too common to follow, overloads, types spread over files |
+| `src/call_result.rs` | Why each call has a link or not, which decides between `exact` and `partial` |
 | `src/graph.rs` | Hybrid FTS5 + IDF/PageRank retrieval, Hop 0..4+ impact traversal & BFS `find_shortest_paths` |
 | `src/reranker.rs` | Calibrated Laya `/v1/systemone` `choice` engine (risk triage, intent search, call disambiguation, role labels) |
 | `src/laya.rs` | 1-command Laya lifecycle manager (`install`, `start`, `stop`, `status`, `logs`) |

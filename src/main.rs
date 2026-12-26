@@ -333,6 +333,8 @@ enum Commands {
     },
 
     /// Filter symbols structurally by kind, path, name, and caller fan-in (ergonomic alternative to Cypher)
+    ///
+    /// Orders by the sure callers first (no guesses by name), then by all callers.
     Find {
         /// Filter by symbol kind (function, method, struct, enum, trait, class, interface, type, const)
         #[arg(long)]
@@ -355,7 +357,7 @@ enum Commands {
         /// Only show symbols with 0 production callers
         #[arg(long)]
         unused: bool,
-        /// Include test symbols in results
+        /// Include test symbols in results, and order by the callers in tests as well
         #[arg(long)]
         include_tests: bool,
         /// Maximum results to return (default 50; 0 = unlimited)
@@ -642,6 +644,41 @@ fn handle_doctor(repo: Option<PathBuf>, json: bool) -> Result<()> {
             "  Storage mode : {}",
             report["storage_mode"].as_str().unwrap_or("local")
         );
+        if let Some(gs) = report["grammars"]["languages"].as_array() {
+            let ok_n = gs.iter().filter(|g| g["ok"].as_bool().unwrap_or(false)).count();
+            let bad: Vec<String> = gs
+                .iter()
+                .filter(|g| !g["ok"].as_bool().unwrap_or(false))
+                .map(|g| {
+                    format!(
+                        "{} (ABI {:?}: {})",
+                        g["language"].as_str().unwrap_or("?"),
+                        g["abi_version"].as_u64().unwrap_or(0),
+                        g["error"].as_str().unwrap_or("error")
+                    )
+                })
+                .collect();
+            if bad.is_empty() {
+                println!("  Grammars     : {}/{} ok", ok_n, gs.len());
+            } else {
+                println!(
+                    "  Grammars     : {}/{} ok — FAILED: {}",
+                    ok_n,
+                    gs.len(),
+                    bad.join(", ")
+                );
+            }
+        }
+        if let Some(sk) = idx["last_skipped"].as_object() {
+            let total = sk.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            if total > 0 {
+                println!(
+                    "  Last skipped : {} file(s) ({})",
+                    total,
+                    sk.get("by_reason").unwrap_or(&serde_json::Value::Null)
+                );
+            }
+        }
         let git = &report["git"];
         println!(
             "  Git hygiene  : repo={}, .git/info/exclude={}, hooks={}/3",
@@ -829,6 +866,11 @@ fn handle_stats(repo: Option<PathBuf>, json: bool) -> Result<()> {
             val["files"], val["symbols"], val["edges"]
         );
         println!("  Languages: {}", val["languages"]);
+        if let Some(errs) = val["parse_errors_by_language"].as_object() {
+            if !errs.is_empty() {
+                println!("  Parse errors : {}", val["parse_errors_by_language"]);
+            }
+        }
         println!("  Edges: {}", val["edge_kinds"]);
         println!(
             "  Classifiers: Laya ({}) = {}, Clef-Flash (:8082) = {}",
@@ -866,6 +908,9 @@ fn parse_symbol_kind_flag(s: &str) -> ripgraph::model::SymbolKind {
         "const" | "constant" => ripgraph::model::SymbolKind::Constant,
         "mod" | "module" => ripgraph::model::SymbolKind::Module,
         "heading" => ripgraph::model::SymbolKind::Heading,
+        "field" => ripgraph::model::SymbolKind::Field,
+        "prop" | "property" => ripgraph::model::SymbolKind::Property,
+        "var" | "variable" => ripgraph::model::SymbolKind::Variable,
         other => ripgraph::model::SymbolKind::from_str(other),
     }
 }
@@ -901,8 +946,26 @@ fn is_broken_pipe_err(err: &anyhow::Error) -> bool {
 
 mod runtime;
 
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static DHAT: dhat::Alloc = dhat::Alloc;
+
 fn main() -> Result<()> {
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ckpt("main_entry");
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::install_ts_allocator();
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::start_sampler();
+    #[cfg(feature = "dhat-heap")]
+    { *ripgraph::DHAT_PROFILER.lock().unwrap() = Some(dhat::Profiler::builder().trim_backtraces(Some(18)).build()); }
     runtime::init();
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ckpt("after_runtime_init");
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::TRACE_ON.store(std::env::var_os("RG_PTRACE").is_some(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ALL_OPS.store(std::env::var_os("RG_ALLOPS").is_some(), std::sync::atomic::Ordering::Relaxed);
     // A closed downstream pipe is a normal way for a CLI's output to end: exit 0 silently
     // instead of printing a panic backtrace with status 101.
     let default_hook = std::panic::take_hook();
@@ -917,8 +980,33 @@ fn main() -> Result<()> {
     let handle = std::thread::Builder::new()
         .name("ripgraph-main".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(run_cli)?;
-    match handle.join() {
+        .spawn(|| {
+            #[cfg(feature = "memprof")]
+            ripgraph::memprof::ckpt("thread_start");
+            let r = run_cli();
+            #[cfg(feature = "memprof")]
+            ripgraph::memprof::ckpt("run_cli_end");
+            #[cfg(feature = "memprof")]
+            eprintln!("[memprof] stack_committed_kb={}", ripgraph::memprof::stack_committed() / 1024);
+            r
+        })?;
+    let joined = handle.join();
+    #[cfg(feature = "dhat-heap")]
+    drop(ripgraph::DHAT_PROFILER.lock().unwrap().take());
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ckpt("after_join");
+    #[cfg(feature = "memprof")]
+    eprintln!("[memprof] exit{}", ripgraph::memprof::stage_fields());
+    #[cfg(feature = "memprof")]
+    {
+        ripgraph::memprof::TRACE_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        ripgraph::memprof::dump_trace();
+    }
+    #[cfg(feature = "memprof")]
+    if std::env::var_os("RG_PAUSE_EXIT").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(6));
+    }
+    match joined {
         Ok(Err(e)) if is_broken_pipe_err(&e) => std::process::exit(0),
         Ok(res) => res,
         Err(payload) => {
@@ -932,6 +1020,8 @@ fn main() -> Result<()> {
 
 fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "memprof")]
+    ripgraph::memprof::ckpt("after_parse");
     if cli.global {
         std::env::set_var("RIPGRAPH_STORAGE", "global");
     }
@@ -965,6 +1055,7 @@ fn run_cli() -> Result<()> {
                         "edges_total": stats.edges_total,
                         "cochange_pairs": stats.cochange_pairs,
                         "elapsed_ms": stats.elapsed_ms,
+                        "skipped": stats.skipped,
                     }))?
                 );
             } else {

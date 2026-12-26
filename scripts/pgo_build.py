@@ -177,7 +177,7 @@ def main():
         # 1. Build instrumented binary on native target
         inst_env = with_rustflags(os.environ, f"-Cprofile-generate={prof_dir}")
         inst_env["CARGO_TARGET_DIR"] = str(inst_target_dir)
-        run(["cargo", "build", "--release", "--target", args.target], cwd=repo_root, env=inst_env)
+        run(["cargo", "build", "--release", "--locked", "--target", args.target], cwd=repo_root, env=inst_env)
 
         exe_name = "ripgraph.exe" if "windows" in args.target else "ripgraph"
         inst_exe = inst_target_dir / args.target / "release" / exe_name
@@ -200,13 +200,13 @@ def main():
         use_env = with_rustflags(os.environ, f"-Cprofile-use={merged}")
         if args.zigbuild_target:
             run(
-                ["cargo", "zigbuild", "--release", "--target", args.zigbuild_target],
+                ["cargo", "zigbuild", "--release", "--locked", "--target", args.zigbuild_target],
                 cwd=repo_root,
                 env=use_env,
             )
         else:
             run(
-                ["cargo", "build", "--release", "--target", args.target],
+                ["cargo", "build", "--release", "--locked", "--target", args.target],
                 cwd=repo_root,
                 env=use_env,
             )

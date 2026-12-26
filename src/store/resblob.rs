@@ -13,7 +13,16 @@ use super::*;
 use crate::model::{FastMap, SymbolKind};
 use anyhow::{bail, Result};
 
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 5;
+
+/// In a symbol's `bools` byte: its whole Java header follows, because the stored signature is cut.
+const HAS_JAVA_HEADER: u8 = 1 << 2;
+/// In a symbol's `bools` byte: see `ResolverSymbol::file_private`.
+const FILE_PRIVATE: u8 = 1 << 3;
+/// In a symbol's `bools` byte: see `ResolverSymbol::is_partial`.
+const IS_PARTIAL: u8 = 1 << 4;
+/// In a symbol's `bools` byte: `ResolverSymbol::type_params` follows.
+const HAS_TYPE_PARAMS: u8 = 1 << 5;
 
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
@@ -81,25 +90,31 @@ fn str_at<'a>(strings: &[&'a str], id: usize) -> Result<&'a str> {
 }
 
 #[inline]
-fn opt_str_at<'a>(strings: &[&'a str], id_plus1: usize) -> Result<Option<String>> {
+fn opt_str_ref<'a>(strings: &[&'a str], id_plus1: usize) -> Result<Option<&'a str>> {
     if id_plus1 == 0 {
         Ok(None)
     } else {
-        Ok(Some(str_at(strings, id_plus1 - 1)?.to_string()))
+        Ok(Some(str_at(strings, id_plus1 - 1)?))
     }
 }
 
 pub(crate) struct DecodedResolverFile {
     pub symbols: Vec<ResolverSymbol>,
     pub headings: Vec<(i64, i64, usize, String, String)>,
-    pub fn_returns: Vec<(i64, String, String, String)>,
+    pub fn_returns: Vec<super::FnReturn>,
     pub default_export: Option<String>,
     pub module_bindings: Vec<(String, String)>,
     pub member_bindings: Vec<(String, String, String)>,
-    pub imports: Vec<(i64, String, Option<String>, Option<String>, usize)>,
+    pub imports: crate::symindex::RawImports,
     pub field_types: Vec<(i64, String, String, String)>,
     pub supertypes: Vec<(i64, String, String)>,
     pub py_prop_sets: Vec<(String, String)>,
+    /// Swift functions and inits: `(symbol id, parameter list)`.
+    pub swift_sigs: Vec<(i64, crate::swift_args::SwiftSig)>,
+    /// Java methods whose stored signature is cut: `(symbol id, whole header)`.
+    pub java_headers: Vec<(i64, String)>,
+    /// What each C# method gives (`interface::csharp_return_type`): `(symbol id, type)`.
+    pub csharp_returns: Vec<(i64, String)>,
 }
 
 /// Encode S2 resolver blob AND derive the 64-byte S0 `Fingerprints` directly from its
@@ -126,12 +141,43 @@ pub(crate) fn encode_with_fingerprints(
 
     // Precompute signature flags and optional return types once on the parse worker.
     let mut sym_precomp: Vec<(u16, Option<String>)> = Vec::with_capacity(pf.symbols.len());
+    let headers: Vec<std::borrow::Cow<'_, str>> = pf.symbols.iter().map(|s| s.header()).collect();
     for (i, s) in pf.symbols.iter().enumerate() {
-        let (mut flags, rty) = interface::signature_inputs(s.kind, &s.signature);
+        let header = headers[i].as_ref();
+        let (mut flags, rty) = interface::signature_inputs(s.kind, header);
+        let is_function = matches!(s.kind, SymbolKind::Function | SymbolKind::Method);
+        let rty = if pf.language == Language::Swift && is_function { interface::swift_return_type(header) } else { rty };
+        let rty = if rty.is_none() && pf.language == Language::Php && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
+            interface::php_return_type(header, &s.doc)
+        } else if rty.is_none() && pf.language == Language::CSharp && s.kind == SymbolKind::Method {
+            interface::csharp_return_type(header, &s.name).map(|ty| {
+                let alias = pf.field_types.iter().find(|(alias, field, _)| field == "=" && *alias == ty);
+                alias.map_or(ty, |(_, _, of)| of.clone())
+            })
+        } else if rty.is_none() && pf.language == Language::Java && s.kind == SymbolKind::Method {
+            interface::java_return_type(header, &s.name)
+        } else if rty.is_none() && pf.language == Language::Kotlin && s.kind == SymbolKind::Variable && !s.qualified_name.contains("::") {
+            interface::kotlin_val_type(header, &s.name)
+        } else { rty };
         if nested.contains(&(i as i64)) {
             flags |= SYM_FLAG_TEST_NESTED;
         }
         sym_precomp.push((flags, rty));
+    }
+    if matches!(pf.language, Language::Java | Language::Kotlin) {
+        let self_params: FastMap<&str, &str> = pf
+            .symbols
+            .iter()
+            .zip(&headers)
+            .filter(|(s, _)| matches!(s.kind, SymbolKind::Class | SymbolKind::Interface))
+            .filter_map(|(s, h)| Some((s.qualified_name.as_str(), interface::self_type_param(h, &s.name)?)))
+            .collect();
+        for (s, (_, rty)) in pf.symbols.iter().zip(sym_precomp.iter_mut()) {
+            let owner = s.qualified_name.rsplit_once_cc().map_or("", |(o, _)| o);
+            if rty.is_some() && self_params.get(owner).copied() == rty.as_deref() {
+                *rty = Some("Self".to_string());
+            }
+        }
     }
 
     // Intern all interface-section strings in a file-local table.
@@ -154,28 +200,92 @@ pub(crate) fn encode_with_fingerprints(
     }
 
     // Pass 1: intern every string and collect compact integer tuples.
-    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize)> = Vec::with_capacity(pf.symbols.len());
+    let track_arity = matches!(
+        pf.language,
+        Language::Java | Language::CSharp | Language::Cpp | Language::C | Language::Kotlin
+    );
+    let mut enc_syms: Vec<(usize, usize, u8, u8, u16, usize, Option<(u8, u8)>, usize, usize, u8)> =
+        Vec::with_capacity(pf.symbols.len());
+    // Swift parameter lists by declaration line; a list goes to the first callable there.
+    let mut swift_params: FastMap<usize, &str> = FastMap::default();
+    for (line, params) in pf.swift_params.iter().rev() {
+        swift_params.insert(*line, params);
+    }
     let mut enc_sups: Vec<(usize, usize)> = Vec::new();
-    for (s, (flags, rty)) in pf.symbols.iter().zip(sym_precomp.iter()) {
+    let partial_classes: Vec<&str> = pf
+        .symbols
+        .iter()
+        .filter(|s| interface::is_partial_class(pf.language, s.kind, &s.signature))
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    for ((s, (flags, rty)), header) in pf.symbols.iter().zip(sym_precomp.iter()).zip(&headers) {
         let name_sid = intern_str(s.name.as_str(), &mut strings, &mut str_idx);
         let qname_sid = intern_str(s.qualified_name.as_str(), &mut strings, &mut str_idx);
         let ret_plus1 = match rty.as_deref() {
             Some(r) => intern_str(r, &mut strings, &mut str_idx) + 1,
             None => 0,
         };
-        let bools = (s.exported as u8) | ((s.is_test as u8) << 1);
+        let made = super::interface::kotlin_constructor(pf.language, s.kind, header);
+        let arity = if track_arity {
+            super::interface::parse_param_arity(pf.language, s.kind, header).or(made.map(|(min, max, _)| (min, max)))
+        } else {
+            None
+        };
+        let mut eff_flags = if arity.is_some() {
+            *flags | super::SYM_FLAG_HAS_ARITY | made.map_or(0, |(.., hidden)| hidden)
+        } else {
+            *flags
+        };
+        let params_sid = if matches!(
+            s.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Field
+        ) {
+            swift_params.remove(&s.start_line)
+        } else {
+            None
+        };
+        let params_sid = match params_sid {
+            Some(p) => {
+                eff_flags |= super::SYM_FLAG_SWIFT_PARAMS;
+                intern_str(p, &mut strings, &mut str_idx)
+            }
+            None => 0,
+        };
+        let java_header = pf.language == Language::Java && s.long_header.is_some();
+        let header_sid = if java_header { intern_str(header, &mut strings, &mut str_idx) } else { 0 };
+        let type_params = interface::csharp_type_params(pf.language, s.kind, header, &s.name);
+        let bools = (s.exported as u8)
+            | ((s.is_test as u8) << 1)
+            | if java_header { HAS_JAVA_HEADER } else { 0 }
+            | if interface::closed_to_other_files(pf.language, &s.signature)
+                && !s.qualified_name.rsplit_once_cc().is_some_and(|(owner, _)| partial_classes.contains(&owner))
+            {
+                FILE_PRIVATE
+            } else {
+                0
+            }
+            | if interface::is_partial_class(pf.language, s.kind, &s.signature) { IS_PARTIAL } else { 0 }
+            | if type_params > 0 { HAS_TYPE_PARAMS } else { 0 };
         enc_syms.push((
             name_sid,
             qname_sid,
             s.kind.as_code(),
             bools,
-            *flags,
+            eff_flags,
             ret_plus1,
+            arity,
+            params_sid,
+            header_sid,
+            type_params,
         ));
         for sup in &s.supertypes {
             let sup_sid = intern_str(sup.as_str(), &mut strings, &mut str_idx);
             enc_sups.push((qname_sid, sup_sid));
         }
+    }
+    for (class, base) in &pf.extension_bases {
+        let class = intern_str(class, &mut strings, &mut str_idx);
+        enc_sups.push((class, intern_str(base, &mut strings, &mut str_idx)));
     }
 
     let mut enc_binds: Vec<(usize, usize, usize)> = Vec::new();
@@ -236,13 +346,26 @@ pub(crate) fn encode_with_fingerprints(
         iface.extend_from_slice(s.as_bytes());
     }
     write_varint(enc_syms.len(), &mut iface);
-    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1) in enc_syms {
+    for (name_sid, qname_sid, kind_code, bools, flags, ret_plus1, arity, params_sid, header_sid, type_params) in enc_syms {
         write_varint(name_sid, &mut iface);
         write_varint(qname_sid, &mut iface);
         iface.push(kind_code);
         iface.push(bools);
         write_varint(flags as usize, &mut iface);
         write_varint(ret_plus1, &mut iface);
+        if let Some((amin, amax)) = arity {
+            iface.push(amin);
+            iface.push(amax);
+        }
+        if flags & super::SYM_FLAG_SWIFT_PARAMS != 0 {
+            write_varint(params_sid, &mut iface);
+        }
+        if bools & HAS_JAVA_HEADER != 0 {
+            write_varint(header_sid, &mut iface);
+        }
+        if bools & HAS_TYPE_PARAMS != 0 {
+            iface.push(type_params);
+        }
     }
     write_varint(enc_binds.len(), &mut iface);
     for (s_id, v_id, h_id) in enc_binds {
@@ -296,6 +419,15 @@ pub(crate) fn encode_with_fingerprints(
         public_h.update(&(val.len() as u64).to_le_bytes());
         public_h.update(val.as_bytes());
     }
+    // Java and Kotlin overloads are told apart by parameter types, read from the stored signatures.
+    if pf.language.is_jvm() {
+        for (s, header) in pf.symbols.iter().zip(&headers) {
+            if matches!(s.kind, SymbolKind::Method | SymbolKind::Function) {
+                public_h.update(&(header.len() as u64).to_le_bytes());
+                public_h.update(header.as_bytes());
+            }
+        }
+    }
 
     let mut local_h = blake3::Hasher::new();
     local_h.update(b"s2l2");
@@ -329,17 +461,23 @@ pub(crate) fn encode_with_fingerprints(
     (blob, interface::Fingerprints(fp_bytes))
 }
 
-/// Decode one file's S2 resolver blob into the exact structures consumed by `resolver.rs`.
-/// When `decode_imports` is false (e.g. non-target file under persisted barrels), import rows
-/// are skipped without allocating.
-pub(crate) fn decode(
-    file_id: i64,
-    first_sym_id: i64,
-    blob: &[u8],
-    decode_imports: bool,
-) -> Result<DecodedResolverFile> {
+/// Which import rows `decode` keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportRows {
+    All,
+    /// Skipped without allocating (e.g. non-target file under persisted barrels).
+    None,
+    /// Only the namespace that a PHP or C# file declares: which file has a class depends on it.
+    Namespace,
+}
+
+/// The interface section of an unpacked blob, the local section, the interface's string table and
+/// the position after it.
+type Sections<'b> = (&'b [u8], &'b [u8], Vec<&'b str>, usize);
+
+fn sections(blob: &[u8]) -> Result<Sections<'_>> {
     if blob.is_empty() {
-        bail!("empty resolver blob for file_id {}", file_id);
+        bail!("empty resolver blob");
     }
     let mut pos = 0usize;
     let ver = read_u8(blob, &mut pos)?;
@@ -354,19 +492,57 @@ pub(crate) fn decode(
     let local = &blob[pos + iface_len..];
 
     let mut ipos = 0usize;
-    let mut lpos = 0usize;
-
     let _lang = read_u8(iface, &mut ipos)?;
     let _meta = read_u8(iface, &mut ipos)?;
-
     let n_strings = read_varint(iface, &mut ipos)?;
     let mut strings: Vec<&str> = Vec::with_capacity(n_strings);
     for _ in 0..n_strings {
         strings.push(read_str(iface, &mut ipos)?);
     }
+    Ok((iface, local, strings, ipos))
+}
 
+/// The names of the file's functions whose return type `wanted` accepts, and of such fields.
+pub(crate) fn members_of_type(blob: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+    if !sections(super::unpack_blob(blob)?.as_ref())?.2.iter().any(|s| wanted(s)) {
+        return Ok(Vec::new());
+    }
+    let file = decode(0, 0, blob, ImportRows::None)?;
+    // C#: `Task<Foo>` is not among the others.
+    let symbols = &file.symbols;
+    let long = file.csharp_returns.iter().filter(|(_, ty)| wanted(ty)).filter_map(|(id, _)| Some(symbols.get(*id as usize)?.name().to_owned()));
+    let returns = file.fn_returns.iter().filter(|f| wanted(f.return_type())).map(|f| f.name().to_owned()).chain(long);
+    let fields = file.field_types.into_iter().filter(|f| f.2 != "=" && wanted(&f.3)).map(|f| f.2);
+    Ok(returns.chain(fields).collect())
+}
+
+/// What the `using` and `typedef` names of a C or C++ file stand for.
+pub(crate) fn aliases(blob: &[u8]) -> Result<Vec<(String, String)>> {
+    if !sections(super::unpack_blob(blob)?.as_ref())?.2.contains(&"=") {
+        return Ok(Vec::new());
+    }
+    let fields = decode(0, 0, blob, ImportRows::None)?.field_types;
+    Ok(fields.into_iter().filter(|f| f.2 == "=").map(|f| (f.1, f.3)).collect())
+}
+
+/// Decode one file's S2 resolver blob into the exact structures consumed by `resolver.rs`.
+pub(crate) fn decode(
+    file_id: i64,
+    first_sym_id: i64,
+    blob: &[u8],
+    import_rows: ImportRows,
+) -> Result<DecodedResolverFile> {
+    let unpacked = super::unpack_blob(blob)?;
+    let (iface, local, strings, mut ipos) =
+        sections(unpacked.as_ref()).with_context(|| format!("file_id {file_id}"))?;
+    let mut lpos = 0usize;
+
+    let is_csharp = iface.first() == Some(&Language::CSharp.as_code());
     let n_syms = read_varint(iface, &mut ipos)?;
     let mut symbols = Vec::with_capacity(n_syms);
+    let mut swift_sigs = Vec::new();
+    let mut java_headers = Vec::new();
+    let mut csharp_returns = Vec::new();
     let mut headings = Vec::new();
     let mut fn_returns = Vec::new();
     for idx in 0..n_syms {
@@ -378,6 +554,23 @@ pub(crate) fn decode(
         let is_test = (bools & 2) != 0;
         let flags = read_varint(iface, &mut ipos)? as u16;
         let ret_plus1 = read_varint(iface, &mut ipos)?;
+        let (arity_min, arity_max) = if (flags & super::SYM_FLAG_HAS_ARITY) != 0 {
+            (read_u8(iface, &mut ipos)?, read_u8(iface, &mut ipos)?)
+        } else {
+            (0, u8::MAX)
+        };
+        if (flags & super::SYM_FLAG_SWIFT_PARAMS) != 0 {
+            let params = str_at(&strings, read_varint(iface, &mut ipos)?)?;
+            if let Some(sig) = crate::swift_args::SwiftSig::from_stored(params) {
+                swift_sigs.push((first_sym_id + idx as i64, sig));
+            }
+        }
+        let flags = flags & !super::SYM_FLAG_SWIFT_PARAMS;
+        if bools & HAS_JAVA_HEADER != 0 {
+            let header = str_at(&strings, read_varint(iface, &mut ipos)?)?;
+            java_headers.push((first_sym_id + idx as i64, header.to_string()));
+        }
+        let type_params = if bools & HAS_TYPE_PARAMS != 0 { read_u8(iface, &mut ipos)? } else { 0 };
 
         let start_line = read_varint(local, &mut lpos)?;
         let end_line = read_varint(local, &mut lpos)?;
@@ -388,19 +581,28 @@ pub(crate) fn decode(
         }
         if ret_plus1 != 0 {
             let rty = str_at(&strings, ret_plus1 - 1)?;
-            fn_returns.push((file_id, name.to_string(), qname.to_string(), rty.to_string()));
+            if !is_csharp || interface::is_plain_type(rty) {
+                fn_returns.push(super::FnReturn::new(file_id, name, qname, rty));
+            }
+            if is_csharp {
+                csharp_returns.push((sym_id, rty.to_string()));
+            }
         }
         symbols.push(ResolverSymbol {
+            file_private: bools & FILE_PRIVATE != 0,
+            is_partial: bools & IS_PARTIAL != 0,
+            type_params,
             id: sym_id,
             file_id,
-            name: name.to_string(),
-            qualified_name: qname.to_string(),
+            names: super::SymNames::new(name, qname),
             kind,
-            start_line,
-            end_line,
+            start_line: start_line as u32,
+            end_line: end_line as u32,
             exported,
             is_test,
             flags,
+            arity_min,
+            arity_max,
         });
     }
 
@@ -448,21 +650,25 @@ pub(crate) fn decode(
         py_prop_sets.push((caller.to_string(), callee.to_string()));
     }
 
-    let mut imports = Vec::new();
-    if decode_imports {
+    let mut imports = crate::symindex::RawImports::default();
+    if import_rows != ImportRows::None {
         let n_imps = read_varint(iface, &mut ipos)?;
-        imports.reserve(n_imps);
         for _ in 0..n_imps {
             let raw_mod = str_at(&strings, read_varint(iface, &mut ipos)?)?;
-            let imp_name = opt_str_at(&strings, read_varint(iface, &mut ipos)?)?;
-            let alias = opt_str_at(&strings, read_varint(iface, &mut ipos)?)?;
+            let imp_name = opt_str_ref(&strings, read_varint(iface, &mut ipos)?)?;
+            let alias = opt_str_ref(&strings, read_varint(iface, &mut ipos)?)?;
             let line = read_varint(local, &mut lpos)?;
-            imports.push((file_id, raw_mod.to_string(), imp_name, alias, line));
+            if import_rows == ImportRows::All || raw_mod.starts_with("__php_ns__:") || raw_mod.starts_with("__cs_namespace__:") {
+                imports.push(file_id, raw_mod, imp_name, alias, line);
+            }
         }
     }
 
     Ok(DecodedResolverFile {
         symbols,
+        swift_sigs,
+        java_headers,
+        csharp_returns,
         headings,
         fn_returns,
         default_export,
@@ -493,8 +699,12 @@ mod tests {
             is_test: false,
             is_es_module: true,
             file_fts_text: String::new(),
+            has_parse_error: false,
+            swift_params: Vec::new(),
+            extension_bases: Vec::new(),
             symbols: vec![
                 ParsedSymbol {
+                    long_header: None,
                     name: "Foo".into(),
                     qualified_name: "Foo".into(),
                     kind: SymbolKind::Class,
@@ -508,6 +718,7 @@ mod tests {
                     supertypes: vec!["Base".into()],
                 },
                 ParsedSymbol {
+                    long_header: None,
                     name: "make".into(),
                     qualified_name: "Foo::make".into(),
                     kind: SymbolKind::Method,
@@ -552,12 +763,12 @@ mod tests {
         assert_ne!(fp1.0[32..], fp2.0[32..], "local hash should differ");
 
         // Decode with imports enabled and disabled.
-        let dec = decode(7, 100, &blob1, true).unwrap();
+        let dec = decode(7, 100, &blob1, ImportRows::All).unwrap();
         assert_eq!(dec.symbols.len(), 2);
         assert_eq!(dec.symbols[0].id, 100);
         assert_eq!(dec.symbols[1].id, 101);
         assert!(dec.symbols[0].is_export_default());
-        assert_eq!(dec.fn_returns, vec![(7, "make".into(), "Foo::make".into(), "Bar".into())]);
+        assert_eq!(dec.fn_returns, vec![super::super::FnReturn::new(7, "make", "Foo::make", "Bar")]);
         assert_eq!(dec.default_export.as_deref(), Some("Foo"));
         assert_eq!(dec.module_bindings, vec![("svc".into(), "Foo".into())]);
         assert_eq!(
@@ -568,10 +779,10 @@ mod tests {
         assert_eq!(dec.supertypes, vec![(7, "Foo".into(), "Base".into())]);
         assert_eq!(dec.py_prop_sets, vec![("Foo::make".into(), "bar".into())]);
         assert_eq!(dec.imports.len(), 1);
-        assert_eq!(dec.imports[0].4, 1);
+        assert_eq!(dec.imports.get(0).4, 1);
 
-        let dec_no_imp = decode(7, 100, &blob1, false).unwrap();
-        assert!(dec_no_imp.imports.is_empty());
+        let dec_no_imp = decode(7, 100, &blob1, ImportRows::None).unwrap();
+        assert_eq!(dec_no_imp.imports.len(), 0);
         assert_eq!(dec_no_imp.symbols.len(), 2);
     }
 }

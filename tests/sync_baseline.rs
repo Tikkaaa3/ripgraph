@@ -254,3 +254,367 @@ fn ui_breaks_equal_link_weights_by_content() {
         .windows(2)
         .all(|pair| pair[0]["to"].as_str() < pair[1]["to"].as_str()));
 }
+
+/// The calls after a sync of these files. A new index of the folder has the same.
+fn copy_files(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_file() {
+            fs::copy(entry.path(), target).unwrap();
+        } else if !entry.file_name().to_string_lossy().starts_with('.') {
+            copy_files(&entry.path(), &target);
+        }
+    }
+}
+
+fn synced_calls(root: &Path, paths: &[&str]) -> Vec<(String, String, String)> {
+    sync_files(root, &paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap();
+    let fresh = TempDir::new().unwrap();
+    copy_files(root, fresh.path());
+    index_repo(fresh.path(), 0, true).unwrap();
+    assert_eq!(edges(root, "calls"), edges(fresh.path(), "calls"), "{paths:?}");
+    edges(root, "calls")
+}
+
+#[test]
+fn sync_follows_a_cpp_name_for_a_type() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for (file, text) in [
+        ("a.h", "struct A { void go(); };\n"),
+        ("a.cpp", "#include \"a.h\"\nvoid A::go() {}\n"),
+        ("b.h", "struct B { void go(); };\n"),
+        ("b.cpp", "#include \"b.h\"\nvoid B::go() {}\n"),
+        ("names.h", "#include \"a.h\"\n#include \"b.h\"\nusing Input = A;\n"),
+        ("more.h", "#include \"names.h\"\nusing Inner = Input;\n"),
+        ("sub.h", "#include \"more.h\"\nclass Sub : public Inner { public: void run(); };\n"),
+        ("sub.cpp", "#include \"sub.h\"\nvoid Sub::run() { go(); }\n"),
+        ("main.cpp", "#include \"more.h\"\nvoid run(Inner& in) { in.go(); }\n"),
+    ] {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    let to = |class: &str| {
+        let target = format!("{}.cpp", class.to_lowercase());
+        ["main.cpp", "sub.cpp"].map(|file| (file.to_string(), target.to_string(), format!("{class}::go"))).to_vec()
+    };
+    assert_eq!(edges(root, "calls"), to("A"));
+    write(root, "names.h", "#include \"a.h\"\n#include \"b.h\"\nusing Input = B;\n");
+    assert_eq!(synced_calls(root, &["names.h"]), to("B"));
+    // The name goes away, and comes back as a `typedef`.
+    write(root, "names.h", "#include \"a.h\"\n#include \"b.h\"\n");
+    synced_calls(root, &["names.h"]);
+    write(root, "names.h", "#include \"a.h\"\n#include \"b.h\"\ntypedef A Input;\n");
+    assert_eq!(synced_calls(root, &["names.h"]), to("A"));
+}
+
+#[test]
+fn sync_follows_the_default_arguments_of_a_prototype() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let header = |flags: &str| format!("int open_it(int a, int flags{flags});\n");
+    write(root, "open.h", &header(""));
+    write(root, "open.cpp", "#include \"open.h\"\nint open_it(int a, int flags) { return a; }\n");
+    // Neither includes the header itself.
+    write(root, "all.h", "#include \"open.h\"\n");
+    write(root, "main.cpp", "#include \"all.h\"\nint run() { return open_it(1); }\n");
+    index_repo(root, 0, true).unwrap();
+    assert_eq!(edges(root, "calls"), []);
+    write(root, "open.h", &header(" = 0"));
+    let to = vec![("main.cpp".to_string(), "open.cpp".to_string(), "open_it".to_string())];
+    assert_eq!(synced_calls(root, &["open.h"]), to);
+    write(root, "open.h", &header(""));
+    assert_eq!(synced_calls(root, &["open.h"]), []);
+}
+
+#[test]
+fn sync_revisits_calls_of_a_source_that_starts_to_include_its_header() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let body = "int limit(int a) { return a; }\n";
+    for (file, text) in [
+        ("policy.h", "int limit(int a);\n"),
+        ("policy.cpp", body),
+        ("other.cpp", "namespace other { int limit(int a) { return a + 1; } }\n"),
+        ("third.cpp", "namespace third { int limit(int a) { return a + 2; } }\n"),
+        ("main.cpp", "#include \"policy.h\"\nint run() { return limit(1); }\n"),
+    ] {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    write(root, "policy.cpp", &format!("#include \"policy.h\"\n{body}"));
+    let to = vec![("main.cpp".to_string(), "policy.cpp".to_string(), "limit".to_string())];
+    assert_eq!(synced_calls(root, &["policy.cpp"]), to);
+    write(root, "policy.cpp", body);
+    synced_calls(root, &["policy.cpp"]);
+}
+
+#[test]
+fn sync_revisits_files_that_see_a_header_through_others() {
+    let start = [
+        ("near.h", "static inline int area(void) { return 1; }\n"),
+        ("far.h", "static inline int area(void) { return 2; }\n"),
+        ("mid.h", "#include \"near.h\"\n"),
+        ("all.h", "#include \"mid.h\"\n"),
+        ("main.c", "#include \"all.h\"\nint run(void) { return area(); }\n"),
+        // With three of that name, nothing is guessed.
+        ("third.h", "static inline int area(void) { return 3; }\n"),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for (file, text) in start {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    let to = |target: &str| vec![("main.c".to_string(), target.to_string(), "area".to_string())];
+    assert_eq!(edges(root, "calls"), to("near.h"));
+    let sync = |paths: &[&str]| synced_calls(root, paths);
+    // Two headers away: one includes something else, moves, and comes back.
+    write(root, "mid.h", "#include \"far.h\"\n");
+    assert_eq!(sync(&["mid.h"]), to("far.h"));
+    fs::rename(root.join("mid.h"), root.join("moved.h")).unwrap();
+    assert_eq!(sync(&["mid.h", "moved.h"]), vec![]);
+    fs::rename(root.join("moved.h"), root.join("mid.h")).unwrap();
+    assert_eq!(sync(&["mid.h", "moved.h"]), to("far.h"));
+}
+
+#[test]
+fn sync_follows_the_source_file_of_the_own_js_package() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    for (file, text) in [
+        ("package.json", "{\"name\": \"pack\", \"exports\": {\".\": \"./build/pack.module.js\"}}"),
+        ("src/sub/Pack.js", "export class Card { constructor() {} }\n"),
+        ("src/other.js", "export class Card { constructor() {} }\n"),
+        ("go.js", "import { Card } from 'pack';\nexport function go() { return new Card(); }\n"),
+    ] {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    let to = |calls: Vec<(String, String, String)>| calls.into_iter().map(|(_, file, _)| file).collect::<Vec<_>>();
+    assert_eq!(to(edges(root, "calls")), ["src/sub/Pack.js"]);
+    // The file nearest to `src/` is the source of the package.
+    write(root, "src/Pack.js", "export { Card } from './other.js';\n");
+    assert_eq!(to(synced_calls(root, &["src/Pack.js"])), ["src/other.js"]);
+    fs::remove_file(root.join("src/Pack.js")).unwrap();
+    assert_eq!(to(synced_calls(root, &["src/Pack.js"])), ["src/sub/Pack.js"]);
+}
+
+#[test]
+fn sync_follows_the_main_file_of_a_folder() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::create_dir_all(root.join("test")).unwrap();
+    let give = "function start () {}\nmodule.exports = { start }\n";
+    for (file, text) in [
+        ("package.json", "{\"main\": \"lib/app.js\"}"),
+        ("index.js", give),
+        ("lib/app.js", give),
+        ("test/a.js", "const { start } = require('..')\nstart()\n"),
+    ] {
+        write(root, file, text);
+    }
+    index_repo(root, 0, true).unwrap();
+    let to = |calls: Vec<(String, String, String)>| calls.into_iter().map(|(_, file, _)| file).collect::<Vec<_>>();
+    assert_eq!(to(edges(root, "calls")), ["lib/app.js"]);
+    fs::remove_file(root.join("lib/app.js")).unwrap();
+    assert_eq!(to(synced_calls(root, &["lib/app.js"])), ["index.js"]);
+    write(root, "lib/app.js", give);
+    assert_eq!(to(synced_calls(root, &["lib/app.js"])), ["lib/app.js"]);
+    write(root, "package.json", "{\"main\": \"index.js\"}");
+    assert_eq!(to(synced_calls(root, &["package.json"])), ["index.js"]);
+}
+
+/// A class has another base when its file imports that name from elsewhere, though no class changed.
+/// A call on the old base no longer reaches the class, one on the new base does.
+#[test]
+fn sync_follows_an_import_that_gives_a_class_another_base() {
+    let base = |package: &str| format!("package {package};\npublic class Base {{\n  public void run(int a) {{}}\n}}\n");
+    let kotlin = |package: &str| format!("package {package}\nopen class Base {{\n  open fun run(a: Int) {{}}\n}}\n");
+    let python = "class Base:\n    def run(self, a): pass\n";
+    let cases: [(&str, [String; 2], &str, &str); 3] = [
+        (
+            "kt",
+            ["a", "b"].map(kotlin),
+            "package c\nimport a.Base\nclass Sub : Base() {\n  override fun run(a: Int) {}\n}\n",
+            "package d\nimport a.Base\nfun go(b: Base) {\n  b.run(1)\n}\n",
+        ),
+        (
+            "java",
+            ["a", "b"].map(base),
+            "package c;\nimport a.Base;\npublic class Sub extends Base {\n  public void run(int a) {}\n}\n",
+            "package d;\nimport a.Base;\nclass Use {\n  void go(Base b) {\n    b.run(1);\n  }\n}\n",
+        ),
+        (
+            "py",
+            [python.to_string(), python.to_string()],
+            "from a.base import Base\nclass Sub(Base):\n    def run(self, a): pass\n",
+            "from a.base import Base\ndef go(b: Base):\n    b.run(1)\n",
+        ),
+    ];
+    for (ext, bases, sub, user) in cases {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let base = if ext == "py" { "base" } else { "Base" };
+        for dir in ["a", "b", "c", "d"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (dir, text) in ["a", "b"].iter().zip(&bases) {
+            write(root, &format!("{dir}/{base}.{ext}"), text);
+        }
+        let sub_file = format!("c/Sub.{ext}");
+        write(root, &sub_file, sub);
+        write(root, &format!("d/Use.{ext}"), user);
+        for dir in ["a", "b", "c", "d"].iter().filter(|_| ext == "py") {
+            write(root, &format!("{dir}/__init__.py"), "");
+        }
+        index_repo(root, 0, true).unwrap();
+        let reaches_sub = |calls: Vec<(String, String, String)>| calls.iter().any(|(_, to, _)| *to == sub_file);
+        assert!(reaches_sub(edges(root, "calls")), "{ext}");
+        let other = sub.replace("import a.Base", "import b.Base").replace("from a.base", "from b.base");
+        write(root, &sub_file, &other);
+        assert!(!reaches_sub(synced_calls(root, &[&sub_file])), "{ext}");
+        write(root, &sub_file, sub);
+        assert!(reaches_sub(synced_calls(root, &[&sub_file])), "{ext}");
+    }
+}
+
+/// C#: what one file of a `partial` class adds or takes away changes the calls in its other files.
+#[test]
+fn sync_follows_the_other_files_of_a_partial_class() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let part = |base: &str, member: &str| format!("namespace P;\npublic partial class Two{base} {{\n{member}}}\n");
+    write(root, "Base.cs", "namespace P;\npublic class Base {\n  protected void InBase(int x) {}\n}\n");
+    write(root, "Two.cs", &part(" : Base", "  void Own(int x) {}\n"));
+    write(root, "Two.Go.cs", "namespace P;\npublic partial class Two {\n  void Go() {\n    InBase(1);\n    Own(1);\n  }\n}\n");
+    // So many of one name that the name alone links to none.
+    for i in 0..5 {
+        write(root, &format!("Far{i}.cs"), &format!("namespace Q;\npublic class Far{i} {{\n  public void InBase(int x) {{}}\n  public void Own(int x) {{}}\n}}\n"));
+    }
+    index_repo(root, 0, true).unwrap();
+    let from_go = |calls: Vec<(String, String, String)>| {
+        calls.into_iter().filter(|(from, ..)| from == "Two.Go.cs").map(|(_, _, to)| to).collect::<Vec<_>>()
+    };
+    let own = "  void Own(int x) {}\n";
+    assert_eq!(from_go(edges(root, "calls")), ["Base::InBase", "Two::Own"]);
+    for (base, member, left) in [("", own, "Two::Own"), (" : Base", "", "Base::InBase")] {
+        write(root, "Two.cs", &part(base, member));
+        assert_eq!(from_go(synced_calls(root, &["Two.cs"])), [left]);
+        write(root, "Two.cs", &part(" : Base", own));
+        assert_eq!(from_go(synced_calls(root, &["Two.cs"])), ["Base::InBase", "Two::Own"]);
+    }
+}
+
+/// C#: a class in the middle gets another base. A variable of the class below it has other members
+/// then, and so has a part of it in another file.
+#[test]
+fn sync_follows_a_base_that_changes_above_the_class() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write(root, "Item.cs", "namespace P;\npublic class Item {\n  protected void InBase(int x) {}\n  public void Set(int x) {}\n}\n");
+    write(root, "Video.cs", "namespace P;\npublic class Video : Item {}\n");
+    write(root, "Movie.cs", "namespace P;\npublic partial class Movie : Video {}\n");
+    write(root, "Movie.Go.cs", "namespace P;\npublic partial class Movie {\n  void Go() { InBase(1); }\n}\n");
+    write(root, "Use.cs", "namespace P;\npublic class Use {\n  void Go() {\n    var movie = new Movie();\n    movie.Set(1);\n  }\n}\n");
+    for i in 0..5 {
+        write(root, &format!("Far{i}.cs"), &format!("namespace Q;\npublic class Far{i} {{\n  public void InBase(int x) {{}}\n  public void Set(int x) {{}}\n}}\n"));
+    }
+    index_repo(root, 0, true).unwrap();
+    let members = |calls: Vec<(String, String, String)>| {
+        calls.into_iter().map(|(_, _, to)| to).filter(|to| to.starts_with("Item::")).collect::<Vec<_>>()
+    };
+    let both = ["Item::InBase", "Item::Set"];
+    assert_eq!(members(edges(root, "calls")), both);
+    write(root, "Video.cs", "namespace P;\npublic class Video {}\n");
+    assert_eq!(members(synced_calls(root, &["Video.cs"])), Vec::<String>::new());
+    write(root, "Video.cs", "namespace P;\npublic class Video : Item {}\n");
+    assert_eq!(members(synced_calls(root, &["Video.cs"])), both);
+}
+
+/// C#: a method returns another type, or a name stands for another one. The files that use the
+/// value do not name that type.
+#[test]
+fn sync_follows_the_type_a_csharp_call_returns() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let make = |ty: &str| format!("namespace P;\npublic class Make {{\n  public static Task<{ty}> Load() => null;\n  public {ty} Last {{ get; }}\n}}\n");
+    let ext = |ty: &str| format!("using Kind = P.{ty};\nnamespace P;\npublic static class Ext {{\n  public static Kind Pick(this Make m) => null;\n}}\n");
+    write(root, "One.cs", "namespace P;\npublic class One {\n  public void Run() {}\n}\n");
+    write(root, "Two.cs", "namespace P;\npublic class Two {\n  public void Run() {}\n}\n");
+    write(root, "Make.cs", &make("One"));
+    write(root, "Ext.cs", &ext("One"));
+    write(root, "A.cs", "namespace P;\npublic class A {\n  async Task Go() {\n    var x = await Make.Load();\n    x.Run();\n  }\n}\n");
+    write(root, "B.cs", "namespace P;\npublic class B {\n  void Go(Make m) { m.Last.Run(); }\n}\n");
+    write(root, "C.cs", "namespace P;\npublic class C {\n  void Go(Make m) { m.Pick().Run(); }\n}\n");
+    index_repo(root, 0, true).unwrap();
+    let runs = |calls: Vec<(String, String, String)>| {
+        let mut runs: Vec<_> = calls.into_iter().filter(|(_, _, to)| to.ends_with("::Run")).map(|(from, _, to)| format!("{from} {to}")).collect();
+        runs.sort();
+        runs
+    };
+    assert_eq!(runs(edges(root, "calls")), ["A.cs One::Run", "B.cs One::Run", "C.cs One::Run"]);
+    write(root, "Make.cs", &make("Two"));
+    assert_eq!(runs(synced_calls(root, &["Make.cs"])), ["A.cs Two::Run", "B.cs Two::Run", "C.cs One::Run"]);
+    write(root, "Ext.cs", &ext("Two"));
+    assert_eq!(runs(synced_calls(root, &["Ext.cs"])), ["A.cs Two::Run", "B.cs Two::Run", "C.cs Two::Run"]);
+}
+
+/// `Use() : rng(1)` in `use.cpp` builds a `Rng`: a changed constructor of `Rng` changes its links, and
+/// so does another type of the field.
+#[test]
+fn sync_follows_the_constructors_of_a_cpp_field() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let rng = |params: &str| format!("struct Rng {{\n  Rng({params}) {{}}\n}};\nstruct Other {{\n  Other(int a) {{}}\n}};\n");
+    let user = |ty: &str| format!("#include \"rng.h\"\nstruct Use {{\n  Use();\n  {ty} rng;\n}};\n");
+    write(root, "rng.h", &rng("int a"));
+    write(root, "use.h", &user("Rng"));
+    write(root, "use.cpp", "#include \"use.h\"\nUse::Use() : rng(1) {}\n");
+    index_repo(root, 0, true).unwrap();
+    let built = || -> Vec<String> {
+        let calls = edges(root, "calls").into_iter().filter(|(from, ..)| from == "use.cpp");
+        calls.map(|(.., to)| to).collect()
+    };
+    let first = built();
+    assert!(first.contains(&"Rng::Rng".to_string()), "{first:?}");
+    write(root, "rng.h", &rng("int a, int b"));
+    synced_calls(root, &["rng.h"]);
+    assert!(!built().contains(&"Rng::Rng".to_string()), "{:?}", built());
+    write(root, "rng.h", &rng("int a"));
+    synced_calls(root, &["rng.h"]);
+    assert_eq!(built(), first);
+    write(root, "use.h", &user("Other"));
+    synced_calls(root, &["use.h"]);
+    assert!(built().contains(&"Other::Other".to_string()), "{:?}", built());
+    write(root, "use.h", &user("Rng"));
+    synced_calls(root, &["use.h"]);
+    assert_eq!(built(), first);
+}
+
+/// Go: a call on an interface goes to the types that embed it. When a type embeds another one, the
+/// files with calls on either change, though no link led from them to anything that did.
+#[test]
+fn sync_follows_the_interface_that_a_go_type_embeds() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let drain = |package: &str| format!("package {package}\n\ntype Iterator interface {{\n\tNext() bool\n}}\n\nfunc Drain(it Iterator) {{\n\tit.Next()\n}}\n");
+    let guard = |package: &str| format!("package guard\n\nimport \"example.com/m/{package}\"\n\ntype Guard struct {{\n\t{package}.Iterator\n}}\n\nfunc (g *Guard) Next() bool {{\n\treturn true\n}}\n");
+    for folder in ["one", "two", "guard"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    write(root, "go.mod", "module example.com/m\n\ngo 1.22\n");
+    write(root, "one/one.go", &drain("one"));
+    write(root, "two/two.go", &drain("two"));
+    write(root, "guard/guard.go", &guard("one"));
+    index_repo(root, 0, true).unwrap();
+    let to = |calls: Vec<(String, String, String)>| -> Vec<String> {
+        calls.into_iter().filter(|(.., to)| to == "Guard::Next").map(|(from, ..)| from).collect()
+    };
+    assert_eq!(to(edges(root, "calls")), ["one/one.go"]);
+    write(root, "guard/guard.go", &guard("two"));
+    assert_eq!(to(synced_calls(root, &["guard/guard.go"])), ["two/two.go"]);
+}

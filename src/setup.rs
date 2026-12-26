@@ -607,30 +607,46 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
     let db_exists = db_path.is_file();
     let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
-    let (files, symbols, edges, stored_head) = if db_exists {
+    let (files, symbols, edges, stored_head, last_index_skipped) = if db_exists {
         let ro_opt = GraphStore::open_readonly_main(repo_root)
             .ok()
             .filter(|ro| ro.schema_is_current());
         if let Some(st) = ro_opt {
             let (f, s, e) = st.counts().unwrap_or((0, 0, 0));
-            (f, s, e, st.get_meta("git_head").ok().flatten())
+            let sk = st
+                .get_meta("last_index_skipped")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| serde_json::from_str::<crate::model::SkippedSummary>(&s).ok());
+            (f, s, e, st.get_meta("git_head").ok().flatten(), sk)
         } else {
             match GraphStore::open(repo_root) {
                 Ok(st) => {
                     let (f, s, e) = st.counts().unwrap_or((0, 0, 0));
-                    (f, s, e, st.get_meta("git_head").ok().flatten())
+                    let sk = st
+                        .get_meta("last_index_skipped")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|s| serde_json::from_str::<crate::model::SkippedSummary>(&s).ok());
+                    (f, s, e, st.get_meta("git_head").ok().flatten(), sk)
                 }
-                Err(_) => (0, 0, 0, None),
+                Err(_) => (0, 0, 0, None, None),
             }
         }
     } else {
-        (0, 0, 0, None)
+        (0, 0, 0, None, None)
     };
 
     let is_git = repo_root.join(".git").exists();
     let cur_head = crate::git::git_head(repo_root);
+    // A file without an ending that is no program.
+    let is_text = |rel: &str| {
+        crate::script::may_be(rel) && crate::script::language_of_file(&repo_root.join(rel)).is_ok_and(|language| language == crate::model::Language::Unknown)
+    };
     let dirty_count = crate::git::dirty_supported_files(repo_root)
-        .map(|d| d.len())
+        .map(|d| d.iter().filter(|rel| !is_text(rel)).count())
         .unwrap_or(0);
     let index_fresh = db_exists
         && (cur_head.is_none() || cur_head == stored_head)
@@ -680,8 +696,20 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
         .map(|(name, _)| (*name).to_string())
         .collect();
 
+    let grammars = crate::parser::grammar_statuses();
+    let failed_grammars: Vec<&str> = grammars
+        .iter()
+        .filter(|g| !g.ok)
+        .map(|g| g.language.as_str())
+        .collect();
     let laya_st = laya::laya_status();
     let mut recs: Vec<String> = Vec::new();
+    if !failed_grammars.is_empty() {
+        recs.push(format!(
+            "Tree-sitter grammar load failed for: {}. Check pinned grammar ABI compatibility.",
+            failed_grammars.join(", ")
+        ));
+    }
     if !db_exists {
         recs.push("Run `ripgraph index` to build the local AST code graph.".to_string());
     } else if !index_fresh {
@@ -718,6 +746,11 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
             "edges": edges,
             "fresh": index_fresh,
             "dirty_files": dirty_count,
+            "last_skipped": last_index_skipped,
+        },
+        "grammars": {
+            "all_ok": failed_grammars.is_empty(),
+            "languages": grammars,
         },
         "git": {
             "is_repo": is_git,

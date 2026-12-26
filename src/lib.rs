@@ -1,17 +1,34 @@
+use crate::model::StrCc as _;
+mod broken_files;
+pub mod call_result;
 pub mod callblob;
+pub mod cpp_prepass;
 pub mod git;
 pub mod graph;
 pub mod laya;
+#[cfg(feature = "memprof")]
+pub mod memprof;
+#[cfg(feature = "memprof")]
+#[global_allocator]
+static MEMPROF: memprof::Counting = memprof::Counting;
 pub mod model;
+mod open_calls;
 pub mod packer;
 #[cfg(windows)]
 mod loopback;
+mod java_overload;
+mod kotlin_overload;
 pub mod parser;
 pub(crate) mod parser_tables;
 pub mod reranker;
+mod rust_types;
 pub mod resolver;
 pub mod setup;
+mod script;
+mod skipped;
 pub mod store;
+pub(crate) mod swift_args;
+pub(crate) mod symindex;
 pub mod ui;
 
 use crate::graph::{apply_impact_caps, CodeGraph};
@@ -53,6 +70,7 @@ pub struct IndexStats {
     pub edges_total: usize,
     pub cochange_pairs: usize,
     pub elapsed_ms: u128,
+    pub skipped: crate::model::SkippedSummary,
 }
 
 pub fn timings_enabled() -> bool {
@@ -129,6 +147,12 @@ impl StageTimer {
     }
 
     pub fn mark(&mut self, name: &str, extra: &[(&str, u128)]) {
+        #[cfg(feature = "dhat-heap")]
+        if std::env::var("RG_DHAT_STOP").ok().as_deref() == Some(name) {
+            // Diagnostic: write the live heap at this stage (dhat "t-end") and stop.
+            drop(DHAT_PROFILER.lock().unwrap().take());
+            std::process::exit(0);
+        }
         if !self.enabled {
             return;
         }
@@ -136,10 +160,14 @@ impl StageTimer {
         let ms = now.duration_since(self.last).as_millis();
         let total_ms = now.duration_since(self.t0).as_millis();
         self.last = now;
+        #[cfg(feature = "memprof")]
+        let mem = memprof::stage_fields();
+        #[cfg(not(feature = "memprof"))]
+        let mem = "";
         if extra.is_empty() {
             eprintln!(
-                "[ripgraph timings] stage={} ms={} total_ms={}",
-                name, ms, total_ms
+                "[ripgraph timings] stage={} ms={} total_ms={}{}",
+                name, ms, total_ms, mem
             );
         } else {
             let mut out = format!(
@@ -150,8 +178,164 @@ impl StageTimer {
                 use std::fmt::Write;
                 let _ = write!(&mut out, " {}={}", k, v);
             }
+            out.push_str(&mem);
             eprintln!("{}", out);
         }
+    }
+}
+
+/// Diagnostic heap profiler (`--features dhat-heap`), dropped early by `RG_DHAT_STOP=<stage>`.
+#[cfg(feature = "dhat-heap")]
+pub static DHAT_PROFILER: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);
+
+/// Files that cost at least this much ([`large_parse_cost`]) count against [`LARGE_PARSE_BUDGET`].
+const LARGE_PARSE_MIN: i64 = 64 * 1024;
+/// Source bytes of large files parsed at the same time (see [`large_parse_cost`]). A
+/// tree-sitter tree costs about 50 bytes per source byte (a 480 KB PHP file builds a 25 MB
+/// tree), so large files that happen to be parsed together set the parse-phase peak, and more
+/// parse threads make that likelier. 1 MiB caps it; smaller budgets serialized enough large
+/// files to slow Prometheus and Laravel by half or more.
+const LARGE_PARSE_BUDGET: i64 = 1024 * 1024;
+
+/// What a file counts against [`LARGE_PARSE_BUDGET`]: its bytes, or fewer once there are 12 parse
+/// threads: half of them for a Swift or Java file, four fifths for a C or C++ file. The budget caps
+/// tree memory, and the trees of these languages hold 0.20 to 0.24 nodes per source byte against 0.32
+/// for PHP and 0.34 to 0.49 for JavaScript. On a many-core machine one MiB serialized
+/// swift-package-manager (40 files over 64 KiB, 5.8 MB; wall time doubled with most threads idle) and
+/// redis (55 files, 8.6 of its 15.9 MB). Half for C++ took 62 MB for fmt instead of 42. A two-MiB
+/// budget for every language raised the three.js peak by 65 MB on 16 threads, so the denser languages
+/// keep one MiB.
+fn large_parse_cost(rel_path: &str, size: i64) -> i64 {
+    if rayon::current_num_threads() < 12 {
+        return size;
+    }
+    match rel_path.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("swift" | "java") => size / 2,
+        Some("c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx") => size * 4 / 5,
+        _ => size,
+    }
+}
+
+#[test]
+fn sparse_files_count_less_with_many_threads() {
+    let cost = |threads: usize, path: &str| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| large_parse_cost(path, 200_000))
+    };
+    for path in ["b/A.java", "A.swift"] {
+        assert_eq!((cost(16, path), cost(8, path)), (100_000, 200_000), "{path}");
+    }
+    for path in ["src/server.c", "src/server.h", "a.cpp"] {
+        assert_eq!((cost(16, path), cost(8, path)), (160_000, 200_000), "{path}");
+    }
+    for path in ["build/three.js", "a.php", "a.go", "cpp", "src/a.cs"] {
+        assert_eq!(cost(16, path), 200_000, "{path}");
+    }
+}
+
+/// Parse `items` on the current Rayon pool and send each result to `tx`.
+///
+/// Large files (at least [`LARGE_PARSE_MIN`]) wait in one queue, largest first, and are parsed
+/// whenever the large files in flight leave room under [`LARGE_PARSE_BUDGET`] (one large file
+/// always fits). Workers take them before each small file, so the large files run from the start
+/// alongside the small ones and the largest parse trees never pile up. Queued only once they
+/// collided, as before, a file far over the budget reached late in path order held back every
+/// other large file into a tail where a few budget-bound parses ran with most threads idle and
+/// the writer starved (Dify: 4.7 s parse instead of 3.9 s). Any large files still queued when the
+/// small files are done are parsed last under the same budget.
+fn parse_bounded<I: Send, T: Send>(
+    items: Vec<I>,
+    size_of: impl Fn(&I) -> i64 + Sync,
+    parse: &(impl Fn(I) -> Option<T> + Sync),
+    tx: std::sync::mpsc::SyncSender<T>,
+) {
+    let budget = LARGE_PARSE_BUDGET;
+    struct Budget<I> {
+        large_bytes: i64,
+        set_aside: std::collections::VecDeque<(i64, I)>,
+    }
+    impl<I> Budget<I> {
+        fn fits(&self, size: i64, budget: i64) -> bool {
+            self.large_bytes == 0 || self.large_bytes + size <= budget
+        }
+        /// The next queued large file (the largest still waiting), if it fits now.
+        fn take_set_aside(&mut self, budget: i64) -> Option<(i64, I)> {
+            let &(size, _) = self.set_aside.front()?;
+            if !self.fits(size, budget) {
+                return None;
+            }
+            self.large_bytes += size;
+            self.set_aside.pop_front()
+        }
+    }
+    let (mut large, small): (Vec<(i64, I)>, Vec<(i64, I)>) = items
+        .into_iter()
+        .map(|item| (size_of(&item), item))
+        .partition(|&(size, _)| size >= LARGE_PARSE_MIN);
+    // Largest first: the longest parses start earliest and the shortest fill in at the end.
+    large.sort_by(|a, b| b.0.cmp(&a.0));
+    let state = std::sync::Mutex::new(Budget { large_bytes: 0, set_aside: large.into() });
+    let freed = std::sync::Condvar::new();
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+    /// Returns a large file's bytes to the budget when its parse ends, also by panic, so
+    /// waiting workers never wait for a parse that is gone.
+    struct Release<'q, I> {
+        state: &'q std::sync::Mutex<Budget<I>>,
+        freed: &'q std::sync::Condvar,
+        size: i64,
+    }
+    impl<I> Drop for Release<'_, I> {
+        fn drop(&mut self) {
+            if self.size > 0 {
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).large_bytes -= self.size;
+                self.freed.notify_all();
+            }
+        }
+    }
+    let run = |tx: &std::sync::mpsc::SyncSender<T>, size: i64, item: I| {
+        let release = Release { state: &state, freed: &freed, size };
+        let out = parse(item);
+        drop(release);
+        if let Some(out) = out {
+            let _ = tx.send(out);
+        }
+    };
+    small.into_par_iter().for_each_with(tx.clone(), |tx, (_, item)| {
+        loop {
+            // Bind first: the guard must be released before `run` returns budget.
+            let next = lock().take_set_aside(budget);
+            let Some((size, item)) = next else { break };
+            run(tx, size, item);
+        }
+        run(tx, 0, item);
+    });
+    // Large files still waiting: parse them under the same budget.
+    let tail = !lock().set_aside.is_empty();
+    if tail {
+        rayon::scope(|s| {
+            for _ in 0..rayon::current_num_threads() {
+                let tx = tx.clone();
+                let (run, lock, freed) = (&run, &lock, &freed);
+                s.spawn(move |_| loop {
+                    let next = {
+                        let mut b = lock();
+                        loop {
+                            if b.set_aside.is_empty() {
+                                break None;
+                            }
+                            if let Some(next) = b.take_set_aside(budget) {
+                                break Some(next);
+                            }
+                            b = freed.wait(b).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    match next {
+                        Some((size, item)) => run(&tx, size, item),
+                        None => return,
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -227,14 +411,17 @@ fn file_mtime(path: &Path) -> i64 {
 }
 
 fn path_mtime_ns_and_size(path: &Path) -> Option<(i64, i64)> {
-    let meta = fs::metadata(path).ok()?;
+    Some(mtime_ns_and_size(&fs::metadata(path).ok()?))
+}
+
+fn mtime_ns_and_size(meta: &fs::Metadata) -> (i64, i64) {
     let mtime_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
-    Some((mtime_ns, meta.len() as i64))
+    (mtime_ns, meta.len() as i64)
 }
 
 #[inline]
@@ -256,23 +443,29 @@ fn hash_entry_name(name: &str) -> u64 {
 
 fn entry_fingerprint(entry: &fs::DirEntry, name: &str) -> u64 {
     let mut hash = hash_entry_name(name);
-    if matches!(name, ".gitignore" | ".ignore") {
-        if let Some((m, size)) = path_mtime_ns_and_size(&entry.path()) {
-            hash ^= (m as u64).rotate_left(17) ^ size as u64;
-        }
+    let stat = if matches!(name, ".gitignore" | ".ignore") {
+        path_mtime_ns_and_size(&entry.path())
+    } else if script::may_be(name) && entry.file_type().is_ok_and(|t| t.is_file()) {
+        // An edit can make a program of a file without an ending, which nothing else watches.
+        entry.metadata().ok().map(|meta| mtime_ns_and_size(&meta))
+    } else {
+        None
+    };
+    if let Some((m, size)) = stat {
+        hash ^= (m as u64).rotate_left(17) ^ size as u64;
     }
     hash
 }
 
-fn dir_entries_hash(abs_dir: &Path) -> Option<i64> {
-    let rd = fs::read_dir(abs_dir).ok()?;
+fn dir_entries_hash(repo_root: &Path, dir: &str) -> Option<i64> {
+    let rd = fs::read_dir(repo_root.join(dir)).ok()?;
     let mut xor_acc: u64 = 0;
     let mut count: u64 = 0;
     for entry_res in rd.flatten() {
         let Ok(name) = entry_res.file_name().into_string() else {
             continue;
         };
-        if git::SKIP_DIRS.contains(&name.as_str()) {
+        if git::skips_dir(dir, &name) {
             continue;
         }
         xor_acc ^= entry_fingerprint(&entry_res, &name);
@@ -280,6 +473,14 @@ fn dir_entries_hash(abs_dir: &Path) -> Option<i64> {
     }
     let combined = xor_acc ^ count.wrapping_mul(0x9e3779b97f4a7c15);
     Some((combined as i64) | 1) // guarantee non-zero sentinel
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
 }
 
 fn save_config_file_stats(store: &GraphStore, cfg_files: &[(PathBuf, String)]) {
@@ -310,7 +511,7 @@ fn refresh_clean_cache(store: &mut GraphStore, root: &Path) -> Result<()> {
         return Ok(());
     }
     let hashes: Option<Vec<_>> = dirs.into_par_iter().map(|(rel, _)| {
-        dir_entries_hash(&root.join(&rel)).map(|hash| (rel, hash))
+        dir_entries_hash(root, &rel).map(|hash| (rel, hash))
     }).collect();
     if let Some(hashes) = hashes {
         store.replace_dir_stats(&hashes)?;
@@ -331,12 +532,7 @@ fn refresh_dir_stats_for_paths(store: &mut GraphStore, repo_root: &Path, rel_pat
     }
     let mut updates: Vec<(String, i64)> = Vec::new();
     for d in dirs {
-        let abs = if d.is_empty() {
-            repo_root.to_path_buf()
-        } else {
-            repo_root.join(&d)
-        };
-        if let Some(h) = dir_entries_hash(&abs) {
+        if let Some(h) = dir_entries_hash(repo_root, &d) {
             updates.push((d, h));
         }
     }
@@ -350,7 +546,15 @@ enum StatCacheCheck {
         targets: Vec<String>,
         refreshed_dirs: Vec<(String, i64)>,
     },
+    /// A config file came, went or was written; git may still call it clean (a restored file).
+    ConfigTouched,
     Fallback,
+}
+
+fn config_differs(store: &GraphStore, repo_root: &Path) -> bool {
+    resolver::invalidate_config_scan(repo_root);
+    let current = resolver::config_fingerprint(repo_root);
+    store.get_meta("config_fingerprint").ok().flatten().as_deref() != Some(current.as_str())
 }
 
 /// Parallel `rayon` stat-cache check for Phase 5.3 auto-sync (used when HEAD is unchanged):
@@ -377,9 +581,11 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
         }
         match path_mtime_ns_and_size(&repo_root.join(rel)) {
             Some((cur_m, cur_sz)) if cur_m == *old_m && cur_sz == *old_sz => {}
-            _ => return StatCacheCheck::Fallback,
+            _ => return StatCacheCheck::ConfigTouched,
         }
     }
+    let known_configs: HashSet<&str> = cfg_stats.iter().map(|c| c.0.as_str()).collect();
+    let new_config = std::sync::atomic::AtomicBool::new(false);
 
     let file_cap = store.file_count().unwrap_or(0);
     if file_cap == 0 {
@@ -393,7 +599,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
     let mut dir_counts = vec![0usize; dir_stats.len()];
     let mut fname_buf = String::with_capacity(file_cap.saturating_mul(20));
     let mut raw_entries: Vec<(u32, u32, u32, i64, i64)> = Vec::with_capacity(file_cap);
-    let stream_ok = store.for_each_file_stat(|rel, old_m, old_sz| {
+    let mut expect = |rel: &str, old_m: i64, old_sz: i64| {
         if old_m <= 0 {
             return false;
         }
@@ -410,9 +616,14 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
         dir_counts[idx as usize] += 1;
         raw_entries.push((idx, start, end, old_m, old_sz));
         true
-    });
+    };
+    // A skipped file is watched too: an edit can make it readable.
+    let stream_ok = store.for_each_file_stat(&mut expect).unwrap_or(false)
+        && store
+            .skipped_file_stats()
+            .is_ok_and(|s| s.iter().all(|(rel, (m, sz))| expect(rel, *m, *sz)));
     drop(dir_idx);
-    if !matches!(stream_ok, Ok(true)) || raw_entries.is_empty() {
+    if !stream_ok || raw_entries.is_empty() {
         return StatCacheCheck::Fallback;
     }
 
@@ -459,11 +670,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                     if let Some(ef) = exp_files {
                         for &(start, end, _, _) in ef {
                             let fname = &fname_buf[start as usize..end as usize];
-                            df.push(if dir_rel.is_empty() {
-                                fname.to_string()
-                            } else {
-                                format!("{}/{}", dir_rel, fname)
-                            });
+                            df.push(join_rel(dir_rel, fname));
                         }
                     }
                     return Some((df, Some((dir_rel.clone(), None))));
@@ -472,6 +679,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
 
             let mut xor_acc: u64 = 0;
             let mut count: u64 = 0;
+            let mut has_new_config = false;
             let mut matched_mask: u64 = 0;
             let mut matched_vec: Vec<bool> = match exp_files {
                 Some(ef) if ef.len() > 64 => vec![false; ef.len()],
@@ -482,11 +690,13 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                 let Ok(name) = entry_res.file_name().into_string() else {
                     continue;
                 };
-                if git::SKIP_DIRS.contains(&name.as_str()) {
+                if git::skips_dir(dir_rel, &name) {
                     continue;
                 }
                 xor_acc ^= entry_fingerprint(&entry_res, &name);
                 count += 1;
+                has_new_config |= git::is_config_file_path(&name)
+                    && !known_configs.contains(join_rel(dir_rel, &name).as_str());
                 if let Some(ef) = exp_files {
                     let found = if ef.len() <= 8 {
                         ef.iter()
@@ -522,6 +732,9 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
 
             let cur_dir_hash = ((xor_acc ^ count.wrapping_mul(0x9e3779b97f4a7c15)) as i64) | 1;
             let dir_diff = if cur_dir_hash != *old_dir_hash {
+                if has_new_config {
+                    new_config.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 Some((dir_rel.clone(), Some(cur_dir_hash)))
             } else {
                 None
@@ -548,11 +761,7 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
                         };
                         if !ok {
                             let fname = &fname_buf[start as usize..end as usize];
-                            d_files.push(if dir_rel.is_empty() {
-                                fname.to_string()
-                            } else {
-                                format!("{}/{}", dir_rel, fname)
-                            });
+                            d_files.push(join_rel(dir_rel, fname));
                         }
                     }
                 }
@@ -577,6 +786,9 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
 
     if dirty_files.is_empty() && dirty_dirs_res.is_empty() {
         return StatCacheCheck::Clean;
+    }
+    if new_config.into_inner() {
+        return StatCacheCheck::ConfigTouched;
     }
 
     let mut refreshed_dirs: Vec<(String, i64)> = Vec::new();
@@ -603,6 +815,13 @@ fn check_stat_cache(store: &GraphStore, repo_root: &Path) -> StatCacheCheck {
             return StatCacheCheck::Fallback;
         }
         dirty_files.extend(dir_dirty);
+        // A deleted file that git brought back is clean for git, but not in the index.
+        dirty_files.extend(load_prev_dirty_files(store).into_iter().filter(|rel| {
+            changed_dir_rels
+                .iter()
+                .any(|d| rel.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/')))
+                && repo_root.join(rel).is_file()
+        }));
     }
 
     dirty_files.sort();
@@ -798,27 +1017,46 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                 let (files_total, symbols_total, edges_total) = store.counts()?;
                 let cochange_pairs = store.get_meta("cochange_pairs")?
                     .and_then(|v| v.parse().ok()).unwrap_or(0);
+                let prev_skipped = store
+                    .get_meta("last_index_skipped")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<crate::model::SkippedSummary>(&s).ok())
+                    .unwrap_or_default();
                 timer.mark("meta", &[]);
                 return Ok(IndexStats {
                     files_total, files_parsed: 0, files_removed: 0, symbols_total, edges_total,
                     cochange_pairs, elapsed_ms: t0.elapsed().as_millis(),
+                    skipped: prev_skipped,
                 });
             }
         }
     }
     let existing = if force { HashMap::new() } else { store.index_file_stats()? };
     let skipped = std::sync::Mutex::new(Vec::new());
+    let skipped_summary_acc = std::sync::Mutex::new(crate::model::SkippedSummary::default());
+    let skipped_before = store.skipped_file_stats()?;
+    let skipped_files = std::sync::Mutex::new(Vec::new());
     store.set_meta("index_inputs", "")?;
 
-    let (repo_files, repo_configs, repo_dirs) =
+    let (repo_files, repo_configs, repo_dirs, (unsup_count, unsup_samples)) =
         git::list_repo_files_with_stats_configs_and_dirs(repo_root)?;
     let cfg_scan = resolver::seed_config_scan(repo_root, repo_configs);
+    let cpp_ctx = cpp_prepass::scan_cpp_repo_context(&repo_files);
+    let cpp_macro_changed = !force
+        && cpp_ctx.has_c_or_cpp
+        && store.get_meta("c_macro_fp")?.as_deref() != Some(cpp_ctx.fingerprint.as_str());
     let removed_paths: Vec<_> = if existing.is_empty() {
         Vec::new()
     } else {
         let keep: HashSet<_> = repo_files.iter().map(|(_, rel, _, _)| rel.as_str()).collect();
         existing.keys().filter(|rel| !keep.contains(rel.as_str())).cloned().collect()
     };
+    // Removal needs only the walked relative paths. Everything else moves out of `repo_files`
+    // below, so the walked list is not held (and its paths not duplicated) through the parse
+    // and resolve stages.
+    let keep_paths: Option<HashSet<String>> = (!removed_paths.is_empty())
+        .then(|| repo_files.iter().map(|(_, rel, _, _)| rel.clone()).collect());
 
     // Keep SQLite writes on the owning thread. Indexed parallel collection
     // preserves walk order even when file reads finish out of order.
@@ -826,8 +1064,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     if force {
         to_parse.extend(
             repo_files
-                .iter()
-                .map(|(abs, rel, _, size)| (abs.clone(), rel.clone(), *size, None)),
+                .into_iter()
+                .map(|(abs, rel, _, size)| (abs, rel, size, None)),
         );
     } else {
         enum Check {
@@ -836,6 +1074,12 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             Parse(Option<(Vec<u8>, i64, i64)>),
         }
         let checks: Vec<_> = repo_files.par_iter().map(|(abs, rel, walk_ns, walk_size)| {
+            if cpp_macro_changed {
+                let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("");
+                if cpp_prepass::is_c_or_cpp_ext(ext) {
+                    return Check::Parse(None);
+                }
+            }
             let Some((hash, old_ns, old_size)) = existing.get(rel) else {
                 return Check::Parse(None);
             };
@@ -853,11 +1097,11 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                 Err(_) => Check::Parse(None),
             }
         }).collect();
-        for ((abs, rel, _, size), check) in repo_files.iter().zip(checks) {
+        for ((abs, rel, _, size), check) in repo_files.into_iter().zip(checks) {
             match check {
                 Check::Clean => {}
-                Check::Refresh(ns, size) => store.refresh_unchanged_stat(rel, &existing[rel].0, ns, size)?,
-                Check::Parse(data) => to_parse.push((abs.clone(), rel.clone(), *size, data)),
+                Check::Refresh(ns, size) => store.refresh_unchanged_stat(&rel, &existing[&rel].0, ns, size)?,
+                Check::Parse(data) => to_parse.push((abs, rel, size, data)),
             }
         }
     }
@@ -877,23 +1121,53 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
     let config_changed =
         store.get_meta("config_fingerprint")?.as_deref() != Some(&cfg_scan.fingerprint);
     let small = !is_bulk_empty && !config_changed && to_parse.len() + removed_paths.len() <= 100;
+    let cpp_ctx_ref = cpp_ctx.has_c_or_cpp.then_some(&cpp_ctx);
     let parse = |(abs, rel, _size, preloaded): (PathBuf, String, i64, Option<(Vec<u8>, i64, i64)>)| {
-        let parsed = match preloaded {
-            Some((bytes, mtime, mtime_ns)) => {
-                parser::parse_file_with_bytes(repo_root, &abs, &rel, bytes, mtime, mtime_ns)
-            }
-            None => parser::parse_file(repo_root, &abs, &rel),
+        let outcome = match preloaded {
+            Some((bytes, mtime, mtime_ns)) => parser::parse_file_with_bytes_detailed_with_cpp(
+                repo_root,
+                &abs,
+                &rel,
+                bytes,
+                mtime,
+                mtime_ns,
+                cpp_ctx_ref,
+            ),
+            None => parser::parse_file_detailed_with_cpp(repo_root, &abs, &rel, cpp_ctx_ref),
         };
-        if let Ok(Some(pf)) = parsed {
-            Some(store::prepare_parsed_file(pf))
-        } else {
-            let (m, size) = if parsed.is_ok() {
-                path_mtime_ns_and_size(&abs).unwrap_or_default()
-            } else {
-                (0, 0) // Retry transient read errors on the next walk.
-            };
-            skipped.lock().unwrap().push((rel, m, size));
-            None
+        match outcome {
+            parser::ParseOutcome::Parsed(pf) => Some(store::prepare_parsed_file(pf)),
+            parser::ParseOutcome::Skipped {
+                reason,
+                language,
+                detail: _,
+            } => {
+                let (m, size) = if reason == crate::model::SkipReason::ReadError {
+                    (0, 0) // Retry transient read errors on the next walk.
+                } else {
+                    path_mtime_ns_and_size(&abs).unwrap_or_default()
+                };
+                skipped_summary_acc
+                    .lock()
+                    .unwrap()
+                    .record(reason, language, Some(&rel));
+                // A recorded file that can't be read right now keeps its record.
+                let unreadable = !skipped::is_recorded(reason) && skipped_before.contains_key(&rel);
+                if skipped::is_recorded(reason) || unreadable {
+                    let unchanged = unreadable || skipped_before.get(&rel) == Some(&(m, size));
+                    let file = skipped::SkippedFile {
+                        path: rel.clone(),
+                        language,
+                        reason,
+                        size,
+                        mtime_ns: m,
+                        names: (!unchanged).then(|| skipped::called_names(&abs, language)),
+                    };
+                    skipped_files.lock().unwrap().push(file);
+                }
+                skipped.lock().unwrap().push((rel, m, size));
+                None
+            }
         }
     };
     let bulk_res: Result<(usize, usize, usize)> = (|| {
@@ -903,17 +1177,22 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         } else {
             Vec::new()
         };
+        // A file indexed before and skipped now: its old symbols and links are stale.
+        let newly_skipped = || -> Vec<String> {
+            let files = skipped_files.lock().unwrap();
+            files.iter().map(|f| &f.path).filter(|p| existing.contains_key(*p)).cloned().collect()
+        };
         let changes = if small {
-            store::ChangeSet::capture(&store, &batch, &removed_paths)?
+            let gone: Vec<_> = removed_paths.iter().cloned().chain(newly_skipped()).collect();
+            store::ChangeSet::capture(&store, repo_root, &batch, &gone)?
         } else {
             None
         };
-        let files_removed = if removed_paths.is_empty() {
-            0
-        } else {
-            let keep = repo_files.iter().map(|(_, rel, _, _)| rel.clone()).collect();
-            store.remove_missing_files(&keep)?
+        let mut files_removed = match &keep_paths {
+            Some(keep) => store.remove_missing_files(keep)?,
+            None => 0,
         };
+        files_removed += store.remove_files_by_paths(&newly_skipped())?;
         let (files_parsed, precomputed_cochanges) = if !batch.is_empty() {
             (store.write_changes(&batch, &mut timer)?, None)
         } else if !to_parse.is_empty() {
@@ -943,17 +1222,11 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                             .num_threads(worker_threads)
                             .build()
                         {
-                            pool.install(|| {
-                                to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
-                                    let _ = tx.send(prep);
-                                });
-                            });
+                            pool.install(|| parse_bounded(to_parse, |x| large_parse_cost(&x.1, x.2), &parse, tx));
                             return;
                         }
                     }
-                    to_parse.into_par_iter().filter_map(parse).for_each_with(tx, |tx, prep| {
-                        let _ = tx.send(prep);
-                    });
+                    parse_bounded(to_parse, |x| large_parse_cost(&x.1, x.2), &parse, tx);
                 });
                 let parsed_n = store.upsert_prepared_stream(is_bulk_empty, rx.iter(), &mut timer)?;
                 let cochanges = cochange_handle.join().ok();
@@ -963,6 +1236,8 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             (0, None)
         };
         let mut ingest_indexes_built = !defer_indexes;
+        // The streaming writer learns only now which files it skipped.
+        files_removed += store.remove_files_by_paths(&newly_skipped())?;
 
         let cfg_fp = &cfg_scan.fingerprint;
         let need_edges = force || files_parsed > 0 || files_removed > 0
@@ -1027,6 +1302,35 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         }
     };
 
+    let skipped_files = skipped_files.into_inner().unwrap();
+    let still: HashSet<&str> = skipped_files.iter().map(|f| f.path.as_str()).collect();
+    let readable_again: Vec<String> =
+        skipped_before.keys().filter(|p| !still.contains(p.as_str())).cloned().collect();
+    store.update_skipped_files(skipped_files, &readable_again)?;
+
+    let mut final_skipped = skipped_summary_acc.into_inner().unwrap();
+    final_skipped.add_unsupported(unsup_count, &unsup_samples);
+    final_skipped.finalize();
+    if final_skipped.unexpected_total() > 0 {
+        let reasons: Vec<String> = final_skipped
+            .by_reason
+            .iter()
+            .filter(|(k, _)| k.as_str() != crate::model::SkipReason::UnsupportedExtension.as_str())
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect();
+        let sample_note = if final_skipped.sample_paths.is_empty() {
+            String::new()
+        } else {
+            format!(" (e.g. {})", final_skipped.sample_paths.join(", "))
+        };
+        eprintln!(
+            "[ripgraph] warning: skipped {} file(s) during index ({}){}",
+            final_skipped.unexpected_total(),
+            reasons.join(", "),
+            sample_note
+        );
+    }
+
     let post_res: Result<(usize, usize, usize)> = (|| {
         let head = git::git_head(repo_root);
         let (dirty_res, dir_hashes): (Option<(Vec<String>, bool)>, Vec<(String, i64)>) =
@@ -1036,14 +1340,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
                     .map(|_| s.spawn(|| git::dirty_working_tree_status(repo_root)));
                 let hashes: Vec<(String, i64)> = repo_dirs
                     .par_iter()
-                    .filter_map(|(rel, _)| {
-                        let abs = if rel.is_empty() {
-                            repo_root.to_path_buf()
-                        } else {
-                            repo_root.join(rel)
-                        };
-                        dir_entries_hash(&abs).map(|h| (rel.clone(), h))
-                    })
+                    .filter_map(|(rel, _)| dir_entries_hash(repo_root, rel).map(|h| (rel.clone(), h)))
                     .collect();
                 let dirty = dirty_h.and_then(|h| h.join().ok()).flatten();
                 (dirty, hashes)
@@ -1083,6 +1380,16 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
             };
             meta_owned.push(("index_inputs", serde_json::to_string(&inputs)?));
         }
+        if final_skipped.total > 0 {
+            if let Ok(json) = serde_json::to_string(&final_skipped) {
+                meta_owned.push(("last_index_skipped", json));
+            }
+        } else {
+            meta_owned.push(("last_index_skipped", String::new()));
+        }
+        if cpp_ctx.has_c_or_cpp {
+            meta_owned.push(("c_macro_fp", cpp_ctx.fingerprint.clone()));
+        }
         let meta_refs: Vec<(&str, &str)> = meta_owned
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
@@ -1110,6 +1417,7 @@ pub fn index_repo(repo_root: &Path, max_commits: usize, force: bool) -> Result<I
         edges_total,
         cochange_pairs: cochange_count,
         elapsed_ms: t0.elapsed().as_millis(),
+        skipped: final_skipped,
     })
 }
 
@@ -1220,6 +1528,7 @@ fn sync_files_with_timer(
                                         edges_total,
                                         cochange_pairs,
                                         elapsed_ms: t0.elapsed().as_millis(),
+                                        skipped: Default::default(),
                                     });
                                 }
                                 StatCacheCheck::CleanAfterDirRefresh(dirs) => {
@@ -1239,24 +1548,33 @@ fn sync_files_with_timer(
                                         edges_total,
                                         cochange_pairs,
                                         elapsed_ms: t0.elapsed().as_millis(),
+                                        skipped: Default::default(),
                                     });
                                 }
                                 StatCacheCheck::DirtyTargets {
                                     targets,
                                     refreshed_dirs,
                                 } => {
-                                    let _ = store.upsert_dir_stats(&refreshed_dirs);
                                     timer.mark("stat_cache", &[("dirty", targets.len() as u128)]);
                                     drop(store);
-                                    return sync_files_with_timer(
+                                    let stats = sync_files_with_timer(
                                         repo_root,
                                         &targets,
                                         true,
                                         SyncDirtyMode::StatCacheVerified,
                                         timer,
-                                    );
+                                    )?;
+                                    // Only now: a folder saved as seen hides its files.
+                                    if !refreshed_dirs.is_empty() {
+                                        GraphStore::open(repo_root)?.upsert_dir_stats(&refreshed_dirs)?;
+                                    }
+                                    return Ok(stats);
                                 }
-                                StatCacheCheck::Fallback => {}
+                                StatCacheCheck::ConfigTouched if config_differs(&store, repo_root) => {
+                                    drop(store);
+                                    return index_repo(repo_root, 300, false);
+                                }
+                                StatCacheCheck::ConfigTouched | StatCacheCheck::Fallback => {}
                             }
                             if let Some((dirty, any_config_dirty)) =
                                 git::dirty_working_tree_status(repo_root)
@@ -1288,6 +1606,7 @@ fn sync_files_with_timer(
                                             edges_total,
                                             cochange_pairs,
                                             elapsed_ms: t0.elapsed().as_millis(),
+                                            skipped: Default::default(),
                                         });
                                     }
                                     let sync_targets = union_dirty_paths(&dirty, &prev_dirty);
@@ -1330,6 +1649,7 @@ fn sync_files_with_timer(
                                         edges_total,
                                         cochange_pairs,
                                         elapsed_ms: t0.elapsed().as_millis(),
+                                        skipped: Default::default(),
                                     });
                                 }
                                 if sync_targets.len() <= 100 {
@@ -1363,7 +1683,75 @@ fn sync_files_with_timer(
     // "exists" through the OS, so treat it as deleted and index the on-disk spelling instead.
     let (paths, case_stale_rels) = expand_case_only_renames(repo_root, paths);
 
-    let parse = |raw: &String| -> Result<_> {
+    let any_c_or_cpp = paths.iter().any(|p| {
+        let ext = Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("");
+        cpp_prepass::is_c_or_cpp_ext(ext)
+    });
+    let sync_cpp_ctx = if any_c_or_cpp {
+        let mut c_count = 0usize;
+        let mut cpp_count = 0usize;
+        let mut c_paths: Vec<PathBuf> = Vec::new();
+        if let Ok(existing_files) = store.all_files() {
+            // The same files a full index reads, or the comparison below would always fail.
+            let unread = store.skipped_file_stats()?;
+            for path in existing_files.iter().map(|f| &f.path).chain(unread.keys()) {
+                let ext = Path::new(path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if cpp_prepass::is_c_or_cpp_ext(&ext) {
+                    if ext == "c" {
+                        c_count += 1;
+                    } else if ext != "h" {
+                        cpp_count += 1;
+                    }
+                    let abs = repo_root.join(path);
+                    if abs.metadata().is_ok_and(|m| m.is_file() && m.len() <= cpp_prepass::MAX_MACRO_FILE) {
+                        c_paths.push(abs);
+                    }
+                }
+            }
+        }
+        for raw in &paths {
+            let abs = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                repo_root.join(raw)
+            };
+            let ext = abs
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if cpp_prepass::is_c_or_cpp_ext(&ext) && abs.is_file() && !c_paths.contains(&abs) {
+                if ext == "c" {
+                    c_count += 1;
+                } else if ext != "h" {
+                    cpp_count += 1;
+                }
+                c_paths.push(abs);
+            }
+        }
+        let refs: Vec<&PathBuf> = c_paths.iter().collect();
+        if refs.is_empty() {
+            None
+        } else {
+            Some(cpp_prepass::scan_cpp_paths(&refs, cpp_count > c_count))
+        }
+    } else {
+        None
+    };
+    // A header that came, went or changed can define macros other files are read with
+    // (`GTEST_API_`): then every C and C++ file is read again, as in an index run.
+    if let Some(ctx) = &sync_cpp_ctx {
+        if store.get_meta("c_macro_fp")?.is_some_and(|fp| fp != ctx.fingerprint) {
+            drop(store);
+            return index_repo(repo_root, 300, false);
+        }
+    }
+
+    let parse = |raw: &String| {
         let candidate = Path::new(raw);
         let abs = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -1376,19 +1764,67 @@ fn sync_files_with_timer(
             .unwrap_or_else(|_| raw.replace('\\', "/"));
 
         let missing = case_stale_rels.contains(&rel) || !abs.exists();
-        let parsed = if missing { None } else { parser::parse_file(repo_root, &abs, &rel)? };
-        Ok((rel, missing, parsed))
+        let outcome = if missing {
+            None
+        } else {
+            Some(parser::parse_file_detailed_with_cpp(
+                repo_root,
+                &abs,
+                &rel,
+                sync_cpp_ctx.as_ref(),
+            ))
+        };
+        let skipped_file = match &outcome {
+            Some(parser::ParseOutcome::Skipped { reason, language, .. }) if skipped::is_recorded(*reason) => {
+                let (mtime_ns, size) = path_mtime_ns_and_size(&abs).unwrap_or_default();
+                Some(skipped::SkippedFile {
+                    path: rel.clone(),
+                    language: *language,
+                    reason: *reason,
+                    size,
+                    mtime_ns,
+                    names: Some(skipped::called_names(&abs, *language)),
+                })
+            }
+            _ => None,
+        };
+        (rel, missing, outcome, skipped_file)
     };
-    let results: Vec<_> = if paths.len() > 1 {
+    let parsed_items: Vec<_> = if paths.len() > 1 {
         paths.par_iter().map(parse).collect()
     } else {
         paths.iter().map(parse).collect()
     };
-    let parsed_items: Vec<_> = results.into_iter().collect::<Result<_>>()?;
     let existing = store.existing_file_hashes_for_paths(
-        parsed_items.iter().map(|(rel, _, _)| rel.as_str()),
+        parsed_items.iter().map(|(rel, ..)| rel.as_str()),
     )?;
-    for (rel, missing, parsed) in parsed_items {
+    let mut sync_skipped = crate::model::SkippedSummary::default();
+    let mut had_transient_skip = false;
+    let skipped_before = store.skipped_file_stats()?;
+    let mut skipped_files = Vec::new();
+    let mut readable_again = Vec::new();
+    for (rel, missing, outcome, skipped_file) in parsed_items {
+        match skipped_file {
+            Some(f) => {
+                // Its old symbols and links are stale.
+                if existing.contains_key(&rel) {
+                    deleted_rels.push(rel.clone());
+                }
+                skipped_files.push(f);
+            }
+            // `#!/usr/bin/env ruby` is gone from the file without an ending.
+            None if matches!(&outcome, Some(parser::ParseOutcome::Skipped { reason: crate::model::SkipReason::UnsupportedExtension, .. })) => {
+                if existing.contains_key(&rel) {
+                    deleted_rels.push(rel.clone());
+                }
+                if skipped_before.contains_key(&rel) {
+                    readable_again.push(rel.clone());
+                }
+            }
+            None if matches!(&outcome, Some(parser::ParseOutcome::Skipped { .. })) => {}
+            None if skipped_before.contains_key(&rel) => readable_again.push(rel.clone()),
+            None => {}
+        }
         if git::is_config_file_path(&rel) {
             any_path_is_cfg = true;
         }
@@ -1396,21 +1832,49 @@ fn sync_files_with_timer(
             if existing.contains_key(&rel) {
                 deleted_rels.push(rel);
             }
-        } else if let Some(pf) = parsed {
-            if let Some((_, hash, _)) = existing.get(&rel) {
-                if hash == &pf.hash {
-                    store.refresh_unchanged_stat(&rel, hash, pf.mtime_ns, pf.file_size)?;
-                    continue;
+        } else if let Some(out) = outcome {
+            match out {
+                parser::ParseOutcome::Parsed(pf) => {
+                    if let Some((_, hash, _)) = existing.get(&rel) {
+                        if hash == &pf.hash {
+                            store.refresh_unchanged_stat(&rel, hash, pf.mtime_ns, pf.file_size)?;
+                            continue;
+                        }
+                    }
+                    parsed_vec.push(pf);
+                }
+                parser::ParseOutcome::Skipped {
+                    reason,
+                    language,
+                    detail,
+                } => {
+                    sync_skipped.record(reason, language, Some(&rel));
+                    if reason == crate::model::SkipReason::ReadError {
+                        had_transient_skip = true;
+                    }
+                    if reason != crate::model::SkipReason::UnsupportedExtension {
+                        let extra = detail
+                            .as_deref()
+                            .map(|d| format!(": {}", d))
+                            .unwrap_or_default();
+                        eprintln!(
+                            "[ripgraph] warning: skipping {} during sync ({}{})",
+                            rel,
+                            reason.as_str(),
+                            extra
+                        );
+                    }
                 }
             }
-            parsed_vec.push(pf);
         }
     }
+    sync_skipped.finalize();
+    store.update_skipped_files(skipped_files, &readable_again)?;
 
     let files_parsed = parsed_vec.len();
     let prepared: Vec<_> = parsed_vec.into_iter().map(store::prepare_parsed_file).collect();
     let changes = if !any_path_is_cfg && has_existing_files {
-        store::ChangeSet::capture(&store, &prepared, &deleted_rels)?
+        store::ChangeSet::capture(&store, repo_root, &prepared, &deleted_rels)?
     } else {
         None
     };
@@ -1536,13 +2000,15 @@ fn sync_files_with_timer(
         }
     }
 
-    if let Some((dirty, _)) = dirty_status {
-        save_dirty_tree_state(&store, repo_root, &dirty);
-    } else if stat_cache_verified {
-        let mut touched_rels: Vec<String> = prepared.iter().map(|p| p.parsed.rel_path.clone()).collect();
-        touched_rels.extend(deleted_rels.iter().cloned());
-        if !touched_rels.is_empty() {
-            append_prev_dirty_files(&store, &touched_rels);
+    if !had_transient_skip {
+        if let Some((dirty, _)) = dirty_status {
+            save_dirty_tree_state(&store, repo_root, &dirty);
+        } else if stat_cache_verified {
+            let mut touched_rels: Vec<String> = prepared.iter().map(|p| p.parsed.rel_path.clone()).collect();
+            touched_rels.extend(deleted_rels.iter().cloned());
+            if !touched_rels.is_empty() {
+                append_prev_dirty_files(&store, &touched_rels);
+            }
         }
     }
     let mut dir_refresh_rels: Vec<String> = prepared.iter().map(|p| p.parsed.rel_path.clone()).collect();
@@ -1567,6 +2033,7 @@ fn sync_files_with_timer(
         edges_total,
         cochange_pairs: cochange_count,
         elapsed_ms: t0.elapsed().as_millis(),
+        skipped: sync_skipped,
     })
 }
 
@@ -1615,7 +2082,6 @@ fn ensure_synced_with(
                             targets,
                             refreshed_dirs,
                         } => {
-                            let _ = store.upsert_dir_stats(&refreshed_dirs);
                             drop(store);
                             let mut timer = StageTimer::new();
                             reset_parse_timings();
@@ -1626,9 +2092,16 @@ fn ensure_synced_with(
                                 SyncDirtyMode::StatCacheVerified,
                                 &mut timer,
                             )?;
+                            let mut store = open(repo_root)?;
+                            let _ = store.upsert_dir_stats(&refreshed_dirs);
+                            return Ok(store);
+                        }
+                        StatCacheCheck::ConfigTouched if config_differs(&store, repo_root) => {
+                            drop(store);
+                            let _ = index_repo(repo_root, 400, false)?;
                             return open(repo_root);
                         }
-                        StatCacheCheck::Fallback => {}
+                        StatCacheCheck::ConfigTouched | StatCacheCheck::Fallback => {}
                     }
                     if let Some((dirty, any_config_dirty)) =
                         git::dirty_working_tree_status(repo_root)
@@ -2206,6 +2679,32 @@ pub fn run_multi_impact(
     )
 }
 
+/// When the asked line starts a function in the target that is no symbol (`handler: () => 1` in a test), the callees are
+/// those of that function.
+fn callees_of_asked_function(
+    repo_root: &Path,
+    graph: &mut CodeGraph,
+    report: &mut model::ImpactReport,
+    query: &str,
+    depth: usize,
+    direction: ImpactDirection,
+    asked: &mut Option<parser::JsFile>,
+) -> Result<()> {
+    let line = CodeGraph::split_path_and_sym(query.trim()).and_then(|(_, line)| line.parse::<usize>().ok());
+    let Some(line) = line.filter(|&line| direction != ImpactDirection::Callers && report.target.start_line < line) else { return Ok(()) };
+    let path = repo_root.join(&report.target.file_path);
+    let file = match asked.take() {
+        Some(file) if file.path == path => asked.insert(file),
+        _ => asked.insert(parser::JsFile::read(path)),
+    };
+    let Some(inner) = file.function_at(line) else { return Ok(()) };
+    graph.keep_calls_on(report.target.id, inner.start_line..=inner.end_line);
+    let own = graph.compute_impact(query, depth)?;
+    (report.forward_deps, report.forward_chains, report.forward_hop1) = (own.forward_deps, own.forward_chains, own.forward_hop1);
+    report.callees_of = Some(inner);
+    Ok(())
+}
+
 pub fn run_multi_impact_with_options(
     repo_root: &Path,
     symbol_queries: &[String],
@@ -2243,7 +2742,7 @@ pub fn run_multi_impact_with_options(
     };
 
     let mut chunks = Vec::new();
-    let mut seen_target_ids: HashSet<i64> = HashSet::new();
+    let mut seen_targets: HashSet<(i64, Option<usize>)> = HashSet::new();
     let t_fc = Instant::now();
     let file_cache: Option<HashMap<i64, model::FileRecord>> = if symbol_queries.len() > 1 {
         Some(
@@ -2267,9 +2766,10 @@ pub fn run_multi_impact_with_options(
     let mut sub_syms_sum = 0usize;
     let mut sub_edges_sum = 0usize;
 
+    let mut asked = None;
     for q in symbol_queries {
         let t_load = Instant::now();
-        let graph = store.load_impact_subgraph_cached(q, depth, direction, file_cache.as_ref())?;
+        let mut graph = store.load_impact_subgraph_cached(q, depth, direction, file_cache.as_ref())?;
         load_ms += t_load.elapsed().as_millis();
         sub_files_sum += graph.files.len();
         sub_syms_sum += graph.symbols.len();
@@ -2277,7 +2777,8 @@ pub fn run_multi_impact_with_options(
 
         let t_q = Instant::now();
         let mut report = graph.compute_impact(q, depth)?;
-        if !seen_target_ids.insert(report.target.id) {
+        callees_of_asked_function(repo_root, &mut graph, &mut report, q, depth, direction, &mut asked)?;
+        if !seen_targets.insert((report.target.id, report.callees_of.as_ref().map(|inner| inner.start_line))) {
             query_ms += t_q.elapsed().as_millis();
             continue;
         }
@@ -2312,7 +2813,10 @@ pub fn run_multi_impact_with_options(
                 if !verdicts.is_empty() {
                     // Laya only vets unresolved call sites; name-only resolved callers keep
                     // coverage `partial`.
-                    if verdicts.iter().all(|v| !v.likely_match) && report.name_only_callers == 0 {
+                    if verdicts.iter().all(|v| !v.likely_match)
+                        && report.name_only_callers == 0
+                        && report.coverage_note.is_empty()
+                    {
                         report.coverage = "semantic-verified".to_string();
                     }
                     report.unresolved_verdicts = verdicts;
@@ -2430,9 +2934,10 @@ pub fn run_impact_stream<W: std::io::Write>(
     let mut ok_count = 0usize;
     let mut err_count = 0usize;
 
+    let mut asked = None;
     for q in symbol_queries {
         let t_load = Instant::now();
-        let graph = store.load_impact_subgraph_cached(q, depth, direction, file_cache.as_ref())?;
+        let mut graph = store.load_impact_subgraph_cached(q, depth, direction, file_cache.as_ref())?;
         load_ms += t_load.elapsed().as_millis();
 
         let t_q = Instant::now();
@@ -2453,6 +2958,7 @@ pub fn run_impact_stream<W: std::io::Write>(
                 continue;
             }
         };
+        callees_of_asked_function(repo_root, &mut graph, &mut report, q, depth, direction, &mut asked)?;
         let test_paths = graph.test_file_paths();
         let clf_used = if direction == ImpactDirection::Callees {
             "structural(callees)".to_string()
@@ -2484,7 +2990,10 @@ pub fn run_impact_stream<W: std::io::Write>(
                 if !verdicts.is_empty() {
                     // Laya only vets unresolved call sites; name-only resolved callers keep
                     // coverage `partial`.
-                    if verdicts.iter().all(|v| !v.likely_match) && report.name_only_callers == 0 {
+                    if verdicts.iter().all(|v| !v.likely_match)
+                        && report.name_only_callers == 0
+                        && report.coverage_note.is_empty()
+                    {
                         report.coverage = "semantic-verified".to_string();
                     }
                     report.unresolved_verdicts = verdicts;
@@ -2501,13 +3010,9 @@ pub fn run_impact_stream<W: std::io::Write>(
 
         let t_pack = Instant::now();
         if format == OutputFormat::Json {
-            let line = serde_json::to_string(&serde_json::json!({
-                "query": q,
-                "classifier": clf_used,
-                "budget_tokens": eff_budget,
-                "report": report,
-            }))?;
-            writeln!(writer, "{}", line)?;
+            let mut answer = packer::impact_json(&report, &clf_used, eff_budget, direction);
+            answer["query"] = serde_json::json!(q);
+            writeln!(writer, "{}", answer)?;
         } else {
             let packed = packer::pack_impact_result(
                 repo_root,
@@ -2613,7 +3118,7 @@ fn ensure_files_fresh(
     }
     // Also catch newly created files that were not yet in the SQLite index
     for raw in raw_paths {
-        let norm = raw.trim().replace('\\', "/").trim_start_matches("./").to_string();
+        let norm = raw.trim().replace('\\', "/").trim_start_lit("./").to_string();
         if !norm.is_empty()
             && !files.iter().any(|f| f.path == norm || f.path.ends_with(&format!("/{}", norm)))
             && repo_root.join(&norm).is_file()
@@ -2763,21 +3268,39 @@ pub fn run_slice(
                         let hits = store.find_target_symbols_sql(s, 1, false)?;
                         if hits.is_empty() {
                             any_miss = true;
-                        } else {
-                            for sym in hits {
-                                matched_fids.push(sym.file_id);
-                                if seen_sym_ids.insert(sym.id) {
-                                    matched_syms.push(sym);
+                        }
+                        for sym in hits {
+                            matched_fids.push(sym.file_id);
+                            // Every definition of that name in the file (overloads, and
+                            // same-name members of other types), whatever else the batch holds.
+                            for o in store.symbols_in_file_named(sym.file_id, &sym.name)? {
+                                if seen_sym_ids.insert(o.id) {
+                                    matched_syms.push(o);
                                 }
+                            }
+                            if seen_sym_ids.insert(sym.id) {
+                                matched_syms.push(sym);
                             }
                         }
                     }
                 }
             } else {
-                let hits = store.find_target_symbols_sql(s, 1, false)?;
+                // Callers break ties between same-ranked definitions (`Fn` in `src/` over a
+                // vendored `libs/` copy), as `impact` does.
+                let hits = store.find_target_symbols_sql(s, 1, true)?;
                 if !hits.is_empty() {
                     for sym in hits {
                         matched_fids.push(sym.file_id);
+                        // Its overloads: same file, same qualified name; for a constructor, also
+                        // its type, which the name means.
+                        let owner = sym.qualified_name.rsplit_once_cc().map(|(o, _)| o);
+                        for o in store.symbols_in_file_named(sym.file_id, &sym.name)?
+                            .into_iter()
+                            .filter(|o| o.qualified_name == sym.qualified_name || Some(o.qualified_name.as_str()) == owner) {
+                            if seen_sym_ids.insert(o.id) {
+                                matched_syms.push(o);
+                            }
+                        }
                         if seen_sym_ids.insert(sym.id) {
                             matched_syms.push(sym);
                         }
@@ -2911,16 +3434,30 @@ pub fn run_map_with_options(
     });
     let max_needed = ((budget_tokens.max(300) / 10).max(120)).min(ranked.len());
     let top_fids: Vec<i64> = ranked.iter().take(max_needed).map(|(f, _)| f.id).collect();
-    let symbols = store.symbols_for_file_ids(&top_fids)?;
+    // Skeletons only need each file's first top-level symbols and a count, so stream them
+    // instead of loading every symbol (with docs) of every candidate file.
+    let mut skeleton_parts: HashMap<i64, packer::FileSkeleton> = HashMap::new();
+    store.for_each_symbol_for_file_ids(&top_fids, |s| {
+        skeleton_parts
+            .entry(s.file_id)
+            .or_default()
+            .push(s.start_line, s.end_line, s.exported, s.signature);
+    })?;
+    let skeletons: HashMap<i64, String> = skeleton_parts
+        .into_iter()
+        .map(|(fid, sk)| (fid, sk.finish()))
+        .collect();
 
     let (file_roles, role_source): (Option<HashMap<String, (String, f64)>>, Option<String>) =
         if semantic {
+            let top_files: Vec<&model::FileRecord> =
+                ranked.iter().take(12).map(|(f, _)| *f).collect();
+            let top_ids: Vec<i64> = top_files.iter().map(|f| f.id).collect();
+            let symbols = store.symbols_for_file_ids(&top_ids)?;
             let mut syms_by_file: HashMap<i64, Vec<&model::Symbol>> = HashMap::new();
             for s in &symbols {
                 syms_by_file.entry(s.file_id).or_default().push(s);
             }
-            let top_files: Vec<&model::FileRecord> =
-                ranked.iter().take(12).map(|(f, _)| *f).collect();
 
             let cached = store.get_file_roles().unwrap_or_default();
             let (clf_name, newly) =
@@ -2954,7 +3491,7 @@ pub fn run_map_with_options(
     let out = packer::pack_repo_map(
         &repo_display_name(repo_root),
         &files,
-        &symbols,
+        &skeletons,
         &pr,
         focus,
         budget_tokens,
@@ -3245,6 +3782,11 @@ pub fn run_diff_with_options(
                     .filter(|f| f.is_test)
                     .map(|f| f.file_path.clone())
                     .collect();
+                for file in rep.constant_users.iter().flat_map(|u| &u.test_files) {
+                    if !test_files.contains(file) {
+                        test_files.push(file.clone());
+                    }
+                }
                 for ts in &rep.tests {
                     if !test_files.contains(&ts.file_path) {
                         test_files.push(ts.file_path.clone());
@@ -3443,7 +3985,10 @@ pub fn run_arch_with_options(
             return Ok(cached);
         }
         let files = store.all_files()?;
-        let sym_info = store.file_symbol_summary_for_arch(true, 0)?;
+        let sym_info = store.file_symbol_summary_for_arch(
+            true,
+            store::ExportedNames::SmallestDistinct(graph::CLUSTER_TOP_SYMBOLS),
+        )?;
         let agg = store.load_file_edge_agg()?;
         let (mut comms, mut cross_edges, god_nodes) =
             CodeGraph::detect_louvain_communities_from_agg(&files, &sym_info, &agg, focus, None);
@@ -3624,9 +4169,9 @@ pub fn run_arch_with_options(
                 None
             }
         });
-        store.file_symbol_summary_for_arch(false, 4)?
+        store.file_symbol_summary_for_arch(false, store::ExportedNames::FirstN(4))?
     } else {
-        store.file_symbol_summary_for_arch(false, 4)?
+        store.file_symbol_summary_for_arch(false, store::ExportedNames::FirstN(4))?
     };
 
     // Aggregate modules and precompute module key once per file (Q7).
@@ -3901,7 +4446,7 @@ pub fn run_dead_with_limit(
     //  2) referenced by value (e.g. `.map(group_json)`, window procedure `Some(close_requests)`,
     //     `pub use foo::canvas_file_name`, or `#[serde(default = "...")]`)
     // checked via `files_fts` + exact whole-word non-comment occurrences outside the symbol's own lines!
-    let is_rust_trait_impl_method = |lines: &[String], start_line: usize| -> bool {
+    let is_rust_trait_impl_method = |lines: &[&str], start_line: usize| -> bool {
         if start_line <= 1 || lines.is_empty() {
             return false;
         }
@@ -3909,7 +4454,7 @@ pub fn run_dead_with_limit(
         let mut idx = (start_line - 1).min(lines.len());
         while idx > 0 {
             idx -= 1;
-            let raw = lines[idx].as_str();
+            let raw = lines[idx];
             let code = raw.split("//").next().unwrap_or(raw);
             for ch in code.chars().rev() {
                 if ch == '}' {
@@ -4083,7 +4628,7 @@ pub fn run_dead_with_limit(
                     })
                     .unwrap_or(false);
                 if is_ts {
-                    let cls_short = cls_name.rsplit("::").next().unwrap_or(&cls_name).trim();
+                    let cls_short = cls_name.rsplit_cc().next().unwrap_or(&cls_name).trim();
                     let sup_short = sup_name
                         .split('<')
                         .next()
@@ -4104,7 +4649,7 @@ pub fn run_dead_with_limit(
     };
 
     let is_ts_external_base_method =
-        |lines: &[String], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
+        |lines: &[&str], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
             if start_line_1 == 0 || lines.is_empty() {
                 return false;
             }
@@ -4359,7 +4904,7 @@ pub fn run_dead_with_limit(
     };
 
     let is_python_external_base_method =
-        |lines: &[String], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
+        |lines: &[&str], start_line_1: usize, method_name: &str, is_test_only: bool| -> bool {
             if start_line_1 == 0 || lines.is_empty() {
                 return false;
             }
@@ -4422,7 +4967,7 @@ pub fn run_dead_with_limit(
     // (handles multi-line `getattr(\n self,\n f'{schema["type"]}_schema')` and indirect
     // `name = f'{key}_schema'; getattr(self, name)`).
     let extract_py_dynamic_getattr_patterns =
-        |lines: &[String]| -> Vec<(String, String)> {
+        |lines: &[&str]| -> Vec<(String, String)> {
             let content = lines.join("\n");
             if !content.contains("getattr(") || !content.contains("self") {
                 return Vec::new();
@@ -4491,13 +5036,7 @@ pub fn run_dead_with_limit(
             pats
         };
 
-    let mut file_text_cache: std::collections::HashMap<i64, Vec<String>> =
-        std::collections::HashMap::new();
-    let mut py_getattr_cache: std::collections::HashMap<i64, Vec<(String, String)>> =
-        std::collections::HashMap::new();
-    let mut generated_file_cache: std::collections::HashMap<i64, bool> =
-        std::collections::HashMap::new();
-    let is_generated_source = |lines: &[String]| -> bool {
+    let is_generated_source = |lines: &[&str]| -> bool {
         let mut has_heap_u8 = false;
         let mut has_heap_32 = false;
         for line in lines.iter().take(80) {
@@ -4532,7 +5071,9 @@ pub fn run_dead_with_limit(
         let Some((_, first)) = entries.first() else {
             return Vec::new();
         };
+        let is_program = script::may_be(&first.symbol.file_path);
         let needs_read = path_prefix.is_none()
+            || is_program
             || entries.iter().any(|(_, e)| {
                 e.symbol.kind == crate::model::SymbolKind::Method
                     && (e.symbol.file_path.ends_with(".rs")
@@ -4542,13 +5083,14 @@ pub fn run_dead_with_limit(
         if !needs_read {
             return entries;
         }
-        let own_lines: Vec<String> = std::fs::read_to_string(repo_root.join(&first.symbol.file_path))
-            .map(|c| c.lines().map(|l| l.to_string()).collect())
-            .unwrap_or_default();
+        let own_text = std::fs::read_to_string(repo_root.join(&first.symbol.file_path)).unwrap_or_default();
+        let own_lines: Vec<&str> = own_text.lines().collect();
         if path_prefix.is_none() && is_generated_source(&own_lines) {
             return Vec::new();
         }
-        let dyn_pats: Option<Vec<(String, String)>> = if first.symbol.file_path.ends_with(".py")
+        let is_python = first.symbol.file_path.ends_with(".py")
+            || is_program && script::language(own_text.as_bytes()) == crate::model::Language::Python;
+        let dyn_pats: Option<Vec<(String, String)>> = if is_python
             && entries
                 .iter()
                 .any(|(_, e)| e.symbol.kind == crate::model::SymbolKind::Method)
@@ -4564,7 +5106,7 @@ pub fn run_dead_with_limit(
                 if is_rust_trait_impl_method(&own_lines, s.start_line) {
                     continue;
                 }
-            } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
+            } else if s.kind == crate::model::SymbolKind::Method && is_python {
                 if is_python_external_base_method(&own_lines, s.start_line, &s.name, false) {
                     continue;
                 }
@@ -4696,11 +5238,33 @@ pub fn run_dead_with_limit(
         }
     }
 
-    let need_raw_lines_for_fallback = !fallback_non_ident.is_empty();
-    let per_file_index: crate::model::FastMap<
-        i64,
-        (crate::model::FastMap<usize, Vec<usize>>, Option<Vec<String>>),
-    > = code_fids
+    // Non-identifier names cannot use the token scan, so match them with
+    // `line_contains_whole_ident` during the same single read, only in the files their
+    // candidates check, keeping line numbers instead of every file's lines.
+    let fallback_ids: crate::model::FastMap<&str, usize> = fallback_non_ident
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), wanted_ident_ids.len() + i))
+        .collect();
+    let mut fallback_needs: crate::model::FastMap<i64, Vec<(usize, &str)>> =
+        crate::model::FastMap::default();
+    if !fallback_ids.is_empty() {
+        for entry in &prefiltered_unused {
+            let s = &entry.symbol;
+            let Some((&name, &id)) = fallback_ids.get_key_value(s.name.as_str()) else {
+                continue;
+            };
+            let cands = fts_by_name.get(&s.name).map(|v| v.as_slice()).unwrap_or(&[]);
+            for &fid in std::iter::once(&s.file_id).chain(cands) {
+                fallback_needs.entry(fid).or_default().push((id, name));
+            }
+        }
+        for needs in fallback_needs.values_mut() {
+            needs.sort_unstable();
+            needs.dedup();
+        }
+    }
+    let per_file_index: crate::model::FastMap<i64, crate::model::FastMap<usize, Vec<usize>>> = code_fids
         .par_iter()
         .map(|&fid| {
             let mut idx_map: crate::model::FastMap<usize, Vec<usize>> =
@@ -4708,7 +5272,6 @@ pub fn run_dead_with_limit(
             let content_opt = files_by_id
                 .get(&fid)
                 .and_then(|frec| std::fs::read_to_string(repo_root.join(&frec.path)).ok());
-            let mut raw_lines: Option<Vec<String>> = None;
             if let Some(content) = content_opt {
                 if !wanted_ident_ids.is_empty() {
                     for (idx0, line) in content.lines().enumerate() {
@@ -4739,11 +5302,17 @@ pub fn run_dead_with_limit(
                         }
                     }
                 }
-                if need_raw_lines_for_fallback {
-                    raw_lines = Some(content.lines().map(|l| l.to_string()).collect());
+                if let Some(needs) = fallback_needs.get(&fid) {
+                    for (idx0, line) in content.lines().enumerate() {
+                        for &(id, name) in needs {
+                            if line_contains_whole_ident(line, name) {
+                                idx_map.entry(id).or_default().push(idx0 + 1);
+                            }
+                        }
+                    }
                 }
             }
-            (fid, (idx_map, raw_lines))
+            (fid, idx_map)
         })
         .collect();
 
@@ -4757,7 +5326,10 @@ pub fn run_dead_with_limit(
         .into_par_iter()
         .map(|entry| {
             let s = &entry.symbol;
-            let ident_id_opt = wanted_ident_ids.get(&s.name).copied();
+            let ident_id_opt = wanted_ident_ids
+                .get(&s.name)
+                .or_else(|| fallback_ids.get(s.name.as_str()))
+                .copied();
             let cand_fids = fts_by_name
                 .get(&s.name)
                 .map(|v| v.as_slice())
@@ -4780,7 +5352,7 @@ pub fn run_dead_with_limit(
                 if !frec.language.is_code() {
                     continue;
                 }
-                let Some((idx_map, raw_lines)) = per_file_index.get(&fid) else {
+                let Some(idx_map) = per_file_index.get(&fid) else {
                     continue;
                 };
                 let found_here = if let Some(ident_id) = ident_id_opt {
@@ -4792,12 +5364,6 @@ pub fn run_dead_with_limit(
                                 .iter()
                                 .any(|&ln| ln < s.start_line || ln > s.end_line)
                         }
-                    })
-                } else if let Some(lines) = raw_lines.as_ref() {
-                    lines.iter().enumerate().any(|(idx0, line)| {
-                        let ln = idx0 + 1;
-                        !(fid == s.file_id && ln >= s.start_line && ln <= s.end_line)
-                            && line_contains_whole_ident(line, &s.name)
                     })
                 } else {
                     false
@@ -4853,62 +5419,76 @@ pub fn run_dead_with_limit(
     rep.unused = verified_unused;
     // Also filter Rust trait impl methods and Python external-base interface overrides
     // (e.g. `NullFile(IO[str])`, `FileProxy(io.TextIOBase)`, `WindowsCoordinates(ctypes.Structure)`)
-    // out of `test_only`, matching `unused`!
-    rep.test_only.retain(|entry| {
-        let s = &entry.symbol;
-        if path_prefix.is_none() {
-            let is_gen = *generated_file_cache.entry(s.file_id).or_insert_with(|| {
-                let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                    std::fs::read_to_string(repo_root.join(&s.file_path))
-                        .map(|c| c.lines().map(|l| l.to_string()).collect())
-                        .unwrap_or_default()
-                });
-                is_generated_source(own_lines)
+    // out of `test_only`, matching `unused`! Like `check_unused_file`, read each file ONCE and
+    // drop its text, instead of caching every file's lines for the rest of the command.
+    let check_test_only_file = |entries: Vec<(usize, crate::graph::DeadSymbolEntry)>| -> Vec<(usize, crate::graph::DeadSymbolEntry)> {
+        let Some((_, first)) = entries.first() else {
+            return Vec::new();
+        };
+        let is_program = script::may_be(&first.symbol.file_path);
+        let needs_read = path_prefix.is_none()
+            || is_program
+            || entries.iter().any(|(_, e)| {
+                e.symbol.kind == crate::model::SymbolKind::Method
+                    && (e.symbol.file_path.ends_with(".rs")
+                        || e.symbol.file_path.ends_with(".py")
+                        || is_ts_js_path(&e.symbol.file_path))
             });
-            if is_gen {
-                return false;
-            }
+        if !needs_read {
+            return entries;
         }
-        if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_rust_trait_impl_method(own_lines, s.start_line) {
-                return false;
-            }
-        } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_python_external_base_method(own_lines, s.start_line, &s.name, true) {
-                return false;
-            }
-            let dyn_pats = py_getattr_cache
-                .entry(s.file_id)
-                .or_insert_with(|| extract_py_dynamic_getattr_patterns(own_lines));
-            if dyn_pats.iter().any(|(pref, suff)| {
-                (pref.is_empty() || s.name.starts_with(pref.as_str()))
-                    && (suff.is_empty() || s.name.ends_with(suff.as_str()))
-                    && s.name.len() > pref.len() + suff.len()
-            }) {
-                return false;
-            }
-        } else if s.kind == crate::model::SymbolKind::Method && is_ts_js_path(&s.file_path) {
-            let own_lines = file_text_cache.entry(s.file_id).or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&s.file_path))
-                    .map(|c| c.lines().map(|l| l.to_string()).collect())
-                    .unwrap_or_default()
-            });
-            if is_ts_external_base_method(own_lines, s.start_line, &s.name, true) {
-                return false;
-            }
+        let own_text = std::fs::read_to_string(repo_root.join(&first.symbol.file_path)).unwrap_or_default();
+        let own_lines: Vec<&str> = own_text.lines().collect();
+        if path_prefix.is_none() && is_generated_source(&own_lines) {
+            return Vec::new();
         }
-        true
-    });
+        let is_python = first.symbol.file_path.ends_with(".py")
+            || is_program && script::language(own_text.as_bytes()) == crate::model::Language::Python;
+        let mut dyn_pats: Option<Vec<(String, String)>> = None;
+        let mut kept = Vec::with_capacity(entries.len());
+        for (orig_idx, entry) in entries {
+            let s = &entry.symbol;
+            if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
+                if is_rust_trait_impl_method(&own_lines, s.start_line) {
+                    continue;
+                }
+            } else if s.kind == crate::model::SymbolKind::Method && is_python {
+                if is_python_external_base_method(&own_lines, s.start_line, &s.name, true) {
+                    continue;
+                }
+                let pats = dyn_pats.get_or_insert_with(|| extract_py_dynamic_getattr_patterns(&own_lines));
+                if pats.iter().any(|(pref, suff)| {
+                    (pref.is_empty() || s.name.starts_with(pref.as_str()))
+                        && (suff.is_empty() || s.name.ends_with(suff.as_str()))
+                        && s.name.len() > pref.len() + suff.len()
+                }) {
+                    continue;
+                }
+            } else if s.kind == crate::model::SymbolKind::Method && is_ts_js_path(&s.file_path) {
+                if is_ts_external_base_method(&own_lines, s.start_line, &s.name, true) {
+                    continue;
+                }
+            }
+            kept.push((orig_idx, entry));
+        }
+        kept
+    };
+    let mut test_only_by_file: crate::model::FastMap<i64, Vec<(usize, crate::graph::DeadSymbolEntry)>> =
+        crate::model::FastMap::default();
+    for (idx, entry) in std::mem::take(&mut rep.test_only).into_iter().enumerate() {
+        test_only_by_file
+            .entry(entry.symbol.file_id)
+            .or_default()
+            .push((idx, entry));
+    }
+    let mut kept_test_only: Vec<(usize, crate::graph::DeadSymbolEntry)> = test_only_by_file
+        .into_values()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .flat_map(check_test_only_file)
+        .collect();
+    kept_test_only.sort_unstable_by_key(|(idx, _)| *idx);
+    rep.test_only = kept_test_only.into_iter().map(|(_, e)| e).collect();
 
     if format == OutputFormat::Json {
         let out = serde_json::to_string_pretty(&rep)?;
@@ -5191,7 +5771,7 @@ pub fn run_find(
         for it in &items {
             let s = &it.symbol;
             out.push_str(&format!(
-                "  <symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" kind=\"{}\" exported=\"{}\" prod_callers=\"{}\" test_callers=\"{}\">{}</symbol>\n",
+                "  <symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" kind=\"{}\" exported=\"{}\" prod_callers=\"{}\" prod_calls=\"{}\" test_callers=\"{}\" sure_callers=\"{}\">{}</symbol>\n",
                 s.file_path,
                 s.start_line,
                 s.end_line,
@@ -5199,7 +5779,9 @@ pub fn run_find(
                 s.kind.as_str(),
                 s.exported,
                 it.prod_callers,
+                it.prod_calls,
                 it.test_callers,
+                it.sure_callers,
                 s.signature
             ));
         }
@@ -5209,17 +5791,22 @@ pub fn run_find(
             "## ripgraph Find ({} matches)\n\n",
             items.len()
         ));
+        if items.iter().any(|it| it.sure_callers != it.callers(filter.include_tests)) {
+            out.push_str("Ordered by `sure`: the callers without guesses, and without the `new X()` of a constructor, which count for its class.\n\n");
+        }
         for it in &items {
             let s = &it.symbol;
             out.push_str(&format!(
-                "- `{}:L{}-{}` **`{}`** ({} · prod callers: {}, test callers: {})\n",
+                "- `{}:L{}-{}` **`{}`** ({} · prod callers: {}, calls among them: {}, test callers: {}{})\n",
                 s.file_path,
                 s.start_line,
                 s.end_line,
                 s.qualified_name,
                 s.kind.as_str(),
                 it.prod_callers,
-                it.test_callers
+                it.prod_calls,
+                it.test_callers,
+                if it.sure_callers == it.callers(filter.include_tests) { String::new() } else { format!(", sure: {}", it.sure_callers) }
             ));
         }
     }
@@ -5267,7 +5854,10 @@ pub fn run_report(
     lang_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
     let entrypoints = store.entrypoints_for_report()?;
-    let sym_info = store.file_symbol_summary_for_arch(true, 0)?;
+    let sym_info = store.file_symbol_summary_for_arch(
+        true,
+        store::ExportedNames::SmallestDistinct(graph::CLUSTER_TOP_SYMBOLS),
+    )?;
     let (clusters, cross_edges, god_nodes) =
         CodeGraph::detect_louvain_communities_from_agg(&files, &sym_info, &agg, None, None);
     let file_cycles = CodeGraph::find_cycles_from_agg(&files, &agg, false, false);
@@ -5406,7 +5996,7 @@ pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
     } else {
         None
     };
-    let (db_path, (files_count, symbols_count, edges_count, langs, edge_kinds)) =
+    let (db_path, (files_count, symbols_count, edges_count, langs, edge_kinds, parse_errors)) =
         if let Some(res) = ro_result {
             res
         } else {
@@ -5428,6 +6018,7 @@ pub fn collect_stats_json(repo_root: &Path) -> Result<serde_json::Value> {
         "symbols": symbols_count,
         "edges": edges_count,
         "languages": langs,
+        "parse_errors_by_language": parse_errors,
         "edge_kinds": edge_kinds,
         "classifiers": {
             "laya_url": laya::effective_laya_url(),

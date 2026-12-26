@@ -1,11 +1,13 @@
-use crate::model::Language;
+use crate::model::StrCc as _;
+use crate::model::{Language, SkippedSummary};
+use crate::script;
 use anyhow::Result;
 use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(crate) const SKIP_DIRS: &[&str] = &[
+const SKIP_DIRS: &[&str] = &[
     ".git",
     ".ripgraph",
     "node_modules",
@@ -38,6 +40,73 @@ pub(crate) fn is_resolver_config_filename(fname: &str) -> bool {
     ) || (fname.starts_with("tsconfig.") && fname.ends_with(".json"))
 }
 
+/// Below one of these folders, `build`, `target` and `coverage` are packages like any other
+/// (`src/main/java/org/apache/commons/io/build`); beside a project's own files they are its output.
+const SOURCE_ROOTS: &[&str] = &["src", "test", "tests", "internal", "pkg", "cmd", "java", "kotlin"];
+
+/// Does the index leave out folder `name` in `parent` (relative to the repo, `/` between folders)?
+pub(crate) fn skips_dir(parent: &str, name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+        && !(matches!(name, "build" | "target" | "coverage")
+            && parent.split('/').any(|dir| SOURCE_ROOTS.contains(&dir)))
+}
+
+/// Is this file (relative to the repo, `/` between folders) in a folder the index leaves out?
+fn in_skipped_dir(rel: &str) -> bool {
+    rel.match_indices('/').any(|(end, _)| {
+        let (parent, name) = rel[..end].rsplit_once('/').unwrap_or(("", &rel[..end]));
+        skips_dir(parent, name)
+    })
+}
+
+/// `skips_dir` for an entry of a walk over `repo_root`.
+pub(crate) fn walk_skips(repo_root: &Path, entry: &ignore::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_dir()) {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if !SKIP_DIRS.contains(&name.as_ref()) {
+        return false;
+    }
+    let parent = entry.path().parent().and_then(|p| p.strip_prefix(repo_root).ok());
+    skips_dir(&parent.map_or(String::new(), |p| p.to_string_lossy().replace('\\', "/")), &name)
+}
+
+#[test]
+fn build_folders_below_a_source_root_are_source() {
+    assert!(in_skipped_dir("build/gen/A.java"));
+    assert!(in_skipped_dir("app/build/generated/A.java"));
+    assert!(in_skipped_dir("web/src/vendor/a.js"));
+    assert!(in_skipped_dir("src/app/node_modules/x/src/a.js"));
+    assert!(!in_skipped_dir("src/main/java/org/x/build/A.java"));
+    assert!(!in_skipped_dir("internal/build/a.go"));
+    assert!(!in_skipped_dir("src/build.rs"));
+    assert!(!in_skipped_dir("build"));
+}
+
+// Each worker must retain its smallest paths, regardless of parallel traversal order.
+// The global smallest paths are then guaranteed to be in the merged sample.
+fn sample_unsupported(paths: &mut Vec<String>, path: String) {
+    if path.is_empty() {
+        return;
+    }
+    if let Err(pos) = paths.binary_search(&path) {
+        if pos < SkippedSummary::MAX_SAMPLE_PATHS {
+            paths.insert(pos, path);
+            paths.truncate(SkippedSummary::MAX_SAMPLE_PATHS);
+        }
+    }
+}
+
+#[test]
+fn unsupported_samples_keep_smallest_paths_even_when_seen_last() {
+    let mut paths = Vec::new();
+    for path in ["z", "y", "x", "w", "v", "a", "a", "u", ""] {
+        sample_unsupported(&mut paths, path.to_owned());
+    }
+    assert_eq!(paths, ["a", "u", "v", "w", "x"]);
+}
+
 /// Walk the repository in parallel, returning `(source_files_with_stats, config_files, dir_stats)` in one pass.
 /// `dir_stats` holds `(normalized_dir_rel, mtime_ns)` for every visited non-ignored directory (with
 /// `""` for `repo_root`) so `ensure_synced` can detect added/deleted/renamed files via parallel stat.
@@ -48,20 +117,25 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
     Vec<(PathBuf, String, i64, i64)>,
     Vec<(PathBuf, String)>,
     Vec<(String, i64)>,
+    (usize, Vec<String>),
 )> {
     use ignore::WalkState;
     use std::sync::Mutex;
     let files_acc: Mutex<Vec<(PathBuf, String, i64, i64)>> = Mutex::new(Vec::new());
     let configs_acc: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
     let dirs_acc: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
+    let unsup_acc: Mutex<(usize, Vec<String>)> = Mutex::new((0, Vec::new()));
 
     struct ThreadBuf<'a> {
         files: Vec<(PathBuf, String, i64, i64)>,
         configs: Vec<(PathBuf, String)>,
         dirs: Vec<(String, i64)>,
+        unsup_count: usize,
+        unsup_samples: Vec<String>,
         files_acc: &'a Mutex<Vec<(PathBuf, String, i64, i64)>>,
         configs_acc: &'a Mutex<Vec<(PathBuf, String)>>,
         dirs_acc: &'a Mutex<Vec<(String, i64)>>,
+        unsup_acc: &'a Mutex<(usize, Vec<String>)>,
     }
     impl Drop for ThreadBuf<'_> {
         fn drop(&mut self) {
@@ -80,23 +154,24 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
                     g.append(&mut self.dirs);
                 }
             }
+            if self.unsup_count > 0 {
+                if let Ok(mut g) = self.unsup_acc.lock() {
+                    g.0 += self.unsup_count;
+                    g.1.append(&mut self.unsup_samples);
+                }
+            }
         }
     }
 
     let threads = rayon::current_num_threads().clamp(1, 12);
+    let root = repo_root.to_path_buf();
     let walker = WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .threads(threads)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                return !SKIP_DIRS.iter().any(|s| *s == name.as_ref());
-            }
-            true
-        })
+        .filter_entry(move |entry| !walk_skips(&root, entry))
         .build_parallel();
 
     walker.run(|| {
@@ -104,9 +179,12 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
             files: Vec::with_capacity(256),
             configs: Vec::with_capacity(16),
             dirs: Vec::with_capacity(64),
+            unsup_count: 0,
+            unsup_samples: Vec::new(),
             files_acc: &files_acc,
             configs_acc: &configs_acc,
             dirs_acc: &dirs_acc,
+            unsup_acc: &unsup_acc,
         };
         Box::new(move |entry_res| {
             if let Ok(entry) = entry_res {
@@ -133,7 +211,8 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
                             .map(is_resolver_config_filename)
                             .unwrap_or(false);
                         let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        let is_src = Language::from_extension(ext) != Language::Unknown;
+                        let is_src = Language::from_extension(ext) != Language::Unknown
+                            || script::language_of_file(abs).is_ok_and(|language| language != Language::Unknown);
                         if is_src || is_cfg {
                             if let Ok(rel) = abs.strip_prefix(repo_root) {
                                 let rel_norm = rel.to_string_lossy().replace('\\', "/");
@@ -173,6 +252,12 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
                                     }
                                 }
                             }
+                        } else {
+                            buf.unsup_count += 1;
+                            if let Ok(rel) = abs.strip_prefix(repo_root) {
+                                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                                sample_unsupported(&mut buf.unsup_samples, rel_norm);
+                            }
                         }
                     }
                 }
@@ -184,11 +269,15 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
     let mut files = files_acc.into_inner().unwrap_or_default();
     let mut configs = configs_acc.into_inner().unwrap_or_default();
     let mut dirs = dirs_acc.into_inner().unwrap_or_default();
+    let (unsup_count, mut unsup_samples) = unsup_acc.into_inner().unwrap_or_default();
     files.sort_by(|a, b| a.1.cmp(&b.1));
     configs.sort_by(|a, b| a.1.cmp(&b.1));
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
     dirs.dedup_by(|a, b| a.0 == b.0);
-    Ok((files, configs, dirs))
+    unsup_samples.sort();
+    unsup_samples.dedup();
+    unsup_samples.truncate(SkippedSummary::MAX_SAMPLE_PATHS);
+    Ok((files, configs, dirs, (unsup_count, unsup_samples)))
 }
 
 #[allow(clippy::type_complexity)]
@@ -199,7 +288,7 @@ pub fn list_repo_files_configs_and_dirs(
     Vec<(PathBuf, String)>,
     Vec<(String, i64)>,
 )> {
-    let (files, configs, dirs) = list_repo_files_with_stats_configs_and_dirs(repo_root)?;
+    let (files, configs, dirs, _) = list_repo_files_with_stats_configs_and_dirs(repo_root)?;
     let files = files.into_iter().map(|(abs, rel, _, _)| (abs, rel)).collect();
     Ok((files, configs, dirs))
 }
@@ -477,7 +566,7 @@ pub fn changed_files_between_commits(
         let norm = line.trim().trim_matches('"').replace('\\', "/");
         if norm.is_empty()
             || norm.starts_with(".ripgraph/")
-            || norm.split('/').any(|seg| SKIP_DIRS.contains(&seg))
+            || in_skipped_dir(&norm)
         {
             continue;
         }
@@ -488,7 +577,8 @@ pub fn changed_files_between_commits(
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        if Language::from_extension(ext) != Language::Unknown {
+        // Whether it is a program is seen when it is read: it can be one no longer, or be gone.
+        if Language::from_extension(ext) != Language::Unknown || script::may_be(&norm) {
             changed.push(norm);
         }
     }
@@ -514,7 +604,7 @@ fn parse_porcelain_status(stdout: &str) -> (Vec<String>, bool) {
             let norm = raw.replace('\\', "/");
             if norm.is_empty()
                 || norm.starts_with(".ripgraph/")
-                || norm.split('/').any(|seg| SKIP_DIRS.contains(&seg))
+                || in_skipped_dir(&norm)
             {
                 continue;
             }
@@ -525,7 +615,7 @@ fn parse_porcelain_status(stdout: &str) -> (Vec<String>, bool) {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("");
-            if Language::from_extension(ext) != Language::Unknown {
+            if Language::from_extension(ext) != Language::Unknown || script::may_be(&norm) {
                 dirty.push(norm);
             }
         }
@@ -645,7 +735,7 @@ pub fn git_diff_changed_lines(
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
-                    .trim_end_matches("@@");
+                    .trim_end_lit("@@");
                 let (start_str, count_str) = range_token
                     .split_once(',')
                     .unwrap_or((range_token, "1"));

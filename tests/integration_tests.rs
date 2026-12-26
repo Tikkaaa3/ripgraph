@@ -3155,6 +3155,21 @@ fn v010_batch1_hygiene_global_storage_hooks_install_watch_and_doctor() {
 }
 
 #[test]
+fn a_slice_by_line_names_the_function_of_that_very_file() {
+    let tmp = TempDir::new().unwrap();
+    write_test_file(&tmp, "tests/util.rs", "pub fn at_the_root() {\n    work();\n}\n");
+    for i in 0..10 {
+        write_test_file(&tmp, &format!("crates/c{i}/tests/util.rs"), &format!("pub fn in_crate_{i}() {{\n    work();\n}}\n"));
+    }
+    ripgraph::index_repo(tmp.path(), 50, true).unwrap();
+    let slice = |spec: &str| ripgraph::run_slice(tmp.path(), &[spec.to_string()], 4000, OutputFormat::Xml, false).unwrap();
+    // The function itself, not some lines of the file.
+    let root = slice("tests/util.rs:2");
+    assert!(root.contains("at_the_root") && root.contains("1-3"), "{root}");
+    assert!(slice("c7/tests/util.rs:2").contains("in_crate_7"));
+}
+
+#[test]
 fn v010_batch2_diff_path_arch_and_multi_target_slice() {
     let tmp = TempDir::new().unwrap();
     write_test_file(
@@ -7280,7 +7295,8 @@ where = py_cfg
     );
 
     // Unresolved Python import `from missing_pkg import ghost_mod; ghost_mod.ghost_only_fn()`
-    // MUST NOT falsely link to `flat/fschema.py:ghost_only_fn` and must stay unresolved (`partial`)!
+    // MUST NOT link to `flat/fschema.py:ghost_only_fn`. The repo has no `missing_pkg`, so the call
+    // cannot reach that function and leaves the answer `exact`.
     let imp_ghost = ripgraph::run_impact(
         tmp.path(),
         "flat/fschema.py:ghost_only_fn",
@@ -7295,9 +7311,9 @@ where = py_cfg
     .unwrap();
     assert!(
         imp_ghost.contains("prod_hop1=\"0\"")
-            && imp_ghost.contains("coverage=\"partial\"")
-            && imp_ghost.contains("app/use_schemas.py"),
-        "Expected unresolved external module call `ghost_mod.ghost_only_fn()` to stay unresolved instead of hijacking `flat/fschema.py:ghost_only_fn`:\n{}",
+            && imp_ghost.contains("coverage=\"exact\"")
+            && !imp_ghost.contains("app/use_schemas.py"),
+        "Expected the external module call `ghost_mod.ghost_only_fn()` not to reach `flat/fschema.py:ghost_only_fn`:\n{}",
         imp_ghost
     );
 
@@ -12002,7 +12018,7 @@ fn perf_p1_5_partial_edge_kind_index_and_cached_stats() {
     // Trigger-maintained `edge_kind_counts` must match live `all_edges()` counts after a full
     // index, after an incremental sync (edges replaced + FK cascades), and after a file deletion.
     let check = |store: &ripgraph::store::GraphStore, label: &str| {
-        let (_, _, edges_total, _, cached_kinds) = store.stats_summary().unwrap();
+        let (_, _, edges_total, _, cached_kinds, _) = store.stats_summary().unwrap();
         let all = store.all_edges().unwrap();
         let mut expected: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
@@ -12587,8 +12603,8 @@ export function f({ newId, a: { deep } }: any, [first]: any[], ...rest: any[]) {
     assert_eq!(tag(u, "f", "others").as_deref(), Some("@local:pattern"));
     assert_eq!(tag(u, "f", "title").as_deref(), Some("@destr:[]title<-useState"));
     assert_eq!(tag(u, "f", "setTitle").as_deref(), Some("@destr:[]setTitle<-useState"));
-    assert_eq!(tag(u, "f", "itemValue").as_deref(), Some("@local:pattern"));
-    assert_eq!(tag(u, "f", "onErrorCb").as_deref(), Some("@local:pattern"));
+    assert_eq!(tag(u, "f", "itemValue").as_deref(), Some("\u{1f}7-7:@local:pattern"), "holds in its loop");
+    assert_eq!(tag(u, "f", "onErrorCb").as_deref(), Some("\u{1f}8-8:@local:pattern"));
     assert_eq!(tag(u, "f", "_l").as_deref(), Some("@destr:listener"));
     assert!(
         tag(u, "f", "listener").is_some_and(|t| t.starts_with("@fn:") || t == "@local"),
@@ -12686,7 +12702,7 @@ fn prec_renamed_destructuring_does_not_link_local_name() {
     ]);
     prec_assert_absent(&e, "b/ItemCard.tsx", "ItemCard", "a/useItems.ts", "deleteItem");
     prec_assert_present(&e, "b/ItemCard.tsx", "ItemCard", "a/useItems.ts", "useDeleteItem", Some("imported_symbol"));
-    prec_assert_present(&e, "a/useItems.ts", "useDeleteItem", "a/useItems.ts", "deleteItem", Some("same_file"));
+    prec_assert_present(&e, "a/useItems.ts", "useDeleteItem::mutate", "a/useItems.ts", "deleteItem", Some("same_file"));
 }
 
 #[test]
@@ -12823,8 +12839,9 @@ fn prec_recursion_never_links_identical_functions_across_files() {
     prec_assert_absent(&e, "f/data-access.ts", "*", "e/data-access.ts", "*");
     prec_assert_absent(&e, "p1/rec.py", "*", "p2/rec.py", "*");
     prec_assert_absent(&e, "p2/rec.py", "*", "p1/rec.py", "*");
-    // a single recursive function still has no self-edge
-    prec_assert_absent(&e, "s/single.ts", "onlyRec", "s/single.ts", "onlyRec");
+    // Q1.7: recursive calls are kept as `"recursive"` self-edges (excluded from dead/cycles),
+    // and never link to same-named functions in other files.
+    prec_assert_present(&e, "s/single.ts", "onlyRec", "s/single.ts", "onlyRec", Some("recursive"));
     // a method calling a same-named module function is NOT recursion
     prec_assert_present(&e, "k/m.ts", "Repo::persist", "k/m.ts", "persist", Some("same_file"));
     prec_assert_present(&e, "k/m.py", "Repo::persist", "k/m.py", "persist", Some("same_file"));

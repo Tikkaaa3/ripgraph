@@ -1,7 +1,6 @@
 /target
 /.ripgraph
 /bench
-Cargo.lock
 *.pdb
 *.log
 .DS_Store

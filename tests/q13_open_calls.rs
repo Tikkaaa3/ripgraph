@@ -1,0 +1,216 @@
+//! When `impact` may answer `exact`: no call without a link can reach the target. Each rule of
+//! `open_calls.rs` with an example and a near miss.
+
+use ripgraph::packer::OutputFormat;
+use ripgraph::reranker::ClassifierBackend;
+use std::fs;
+use tempfile::TempDir;
+
+/// The coverage `impact` states for `spec` in a repo of these files.
+fn coverage(files: &[(&str, &str)], spec: &str) -> String {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        let path = tmp.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let out = ripgraph::run_impact(tmp.path(), spec, None, 2, 3000, 0, ClassifierBackend::None, OutputFormat::Xml, false)
+        .unwrap();
+    let at = out.find("coverage=\"").unwrap() + "coverage=\"".len();
+    out[at..].split('"').next().unwrap().to_string()
+}
+
+#[test]
+fn a_receiver_without_a_type_leaves_the_answer_open() {
+    let lib = "pub struct Color;\nimpl Color {\n    pub fn describe_flag(&self) {}\n}\npub struct Size;\nimpl Size {\n    pub fn describe_flag(&self) {}\n}\n";
+    let untyped = ("src/lib.rs", "mod flags;\npub fn show() {\n    for f in other::all() { f.describe_flag(); }\n}\n");
+    assert_eq!(coverage(&[("src/flags.rs", lib), untyped], "src/flags.rs:3"), "partial");
+    let listed = ("src/lib.rs", "mod flags;\npub fn show(all: Vec<flags::Size>) {\n    for f in all.iter() { f.describe_flag(); }\n}\n");
+    assert_eq!(coverage(&[("src/flags.rs", lib), listed], "src/flags.rs:3"), "exact");
+    let typed = ("src/lib.rs", "mod flags;\npub fn show(f: &flags::Size) {\n    f.describe_flag();\n}\n");
+    assert_eq!(coverage(&[("src/flags.rs", lib), typed], "src/flags.rs:3"), "exact");
+}
+
+#[test]
+fn a_declared_type_without_the_member_closes_the_call() {
+    let java = |receiver: &str| {
+        format!("package p;\nclass Use {{\n  void go({receiver} x) {{ x.refresh(); }}\n}}\nclass Empty {{ }}\nclass Child extends lib.Panel {{ }}\n")
+    };
+    let target = ("src/p/View.java", "package p;\nclass View {\n  void refresh() {}\n}\n");
+    let other = ("src/p/Other.java", "package p;\nclass Other {\n  void refresh() {}\n}\n");
+    for (receiver, expected) in [("Empty", "exact"), ("Child", "exact"), ("lib.Panel", "exact"), ("java.util.List<View>", "exact")] {
+        assert_eq!(coverage(&[target, other, ("src/p/Use.java", &java(receiver))], "src/p/View.java:3"), expected, "{receiver}");
+    }
+    let unknown = "package p;\nclass Use {\n  void go(java.util.List<View> x) { x.get(0).refresh(); }\n}\n";
+    assert_eq!(coverage(&[target, other, ("src/p/Use.java", unknown)], "src/p/View.java:3"), "partial");
+}
+
+#[test]
+fn super_of_a_library_base_closes_the_call() {
+    let target = ("src/p/View.java", "package p;\nclass View {\n  void refresh() {}\n}\n");
+    let base = |base: &str| format!("package p;\nclass Use extends {base} {{\n  void refresh() {{ super.refresh(); }}\n}}\n");
+    assert_eq!(coverage(&[target, ("src/p/Use.java", &base("lib.Panel"))], "src/p/View.java:3"), "exact");
+    // An anonymous class without a base the code shows: `super` is not one of `Use`.
+    let php = "<?php\nclass View { function refresh() {} }\nclass Other { function refresh() {} }\nclass Use extends Panel {\n  function refresh() { return new class { function refresh() { parent::refresh(); } }; }\n}\n";
+    assert_eq!(coverage(&[("a.php", php)], "a.php:2"), "exact");
+}
+
+#[test]
+fn a_function_in_a_struct_field_keeps_go_calls_open() {
+    let target = ("a/a.go", "package a\n\ntype Store struct{}\n\nfunc (s *Store) Fetch() {}\n");
+    let field = ("b/b.go", "package b\n\ntype Api struct {\n\tFetch func()\n}\n\nfunc run(api *Api) {\n\tapi.Fetch()\n}\n");
+    assert_eq!(coverage(&[target, field], "a/a.go:5"), "partial");
+}
+
+#[test]
+fn a_function_without_self_is_never_called_on_a_value() {
+    let user = ("src/lib.rs", "mod a;\npub fn go(cx: Vec<u8>) {\n    for part in cx.iter() { part.make_view(1); }\n}\n");
+    let with_self = ("src/a.rs", "pub struct View;\nimpl View {\n    pub fn make_view(&self, n: u8) {}\n}\npub struct Other;\nimpl Other {\n    pub fn make_view(&self, n: u8) {}\n}\n");
+    let without = ("src/a.rs", "pub struct View;\nimpl View {\n    pub fn make_view(n: u8) {}\n}\npub struct Other;\nimpl Other {\n    pub fn make_view(&self, n: u8) {}\n}\n");
+    assert_eq!(coverage(&[with_self, user], "src/a.rs:3"), "partial");
+    assert_eq!(coverage(&[without, user], "src/a.rs:3"), "exact");
+}
+
+#[test]
+fn a_function_the_module_does_not_export_is_called_in_its_own_file() {
+    let call = ("src/b.ts", "export function run(formatRow: any) {\n  return formatRow.x.formatRow(1);\n}\n");
+    let hidden = ("src/a.ts", "function formatRow(n: number) { return n; }\nexport const other = 1;\n");
+    let shown = ("src/a.ts", "export function formatRow(n: number) { return n; }\nexport const other = 1;\n");
+    let again = ("src/c.ts", "export function formatRow(n: number) { return n; }\n");
+    assert_eq!(coverage(&[hidden, call, again], "src/a.ts:1"), "exact");
+    assert_eq!(coverage(&[shown, call, again], "src/a.ts:1"), "partial");
+}
+
+#[test]
+fn a_lower_case_go_name_stays_in_its_package() {
+    for (name, expected) in [("fetchAll", "exact"), ("FetchAll", "partial")] {
+        let a = format!("package a\n\ntype Store struct{{}}\n\nfunc (s *Store) {name}() {{}}\n");
+        let b = format!("package b\n\ntype Other struct{{}}\n\nfunc (s *Other) {name}() {{}}\n");
+        let c = format!("package c\n\nfunc run(all []any) {{\n\tfor _, x := range all {{\n\t\tx.(interface{{ {name}() }}).{name}()\n\t}}\n}}\n");
+        assert_eq!(coverage(&[("a/a.go", &a), ("b/b.go", &b), ("c/c.go", &c)], "a/a.go:5"), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_call_with_too_many_arguments_is_not_one_of_a_java_method() {
+    let call = |args: &str| format!("package p;\nclass Use {{\n  void go(java.util.List<View> x) {{ x.get(0).refresh({args}); }}\n}}\n");
+    let target = ("src/p/View.java", "package p;\nclass View {\n  void refresh(int n) {}\n}\n");
+    let other = ("src/p/Other.java", "package p;\nclass Other {\n  void refresh(int n) {}\n}\n");
+    assert_eq!(coverage(&[target, other, ("src/p/Use.java", &call("1, 2"))], "src/p/View.java:3"), "exact");
+    assert_eq!(coverage(&[target, other, ("src/p/Use.java", &call("1"))], "src/p/View.java:3"), "partial");
+}
+
+#[test]
+fn a_free_function_is_not_called_on_a_value() {
+    let files = [
+        ("src/lib.rs", "mod a;\nmod b;\nmod c;\n"),
+        ("src/a.rs", "pub fn clean_up(n: u8) {}\n"),
+        ("src/b.rs", "pub struct One;\nimpl One {\n    pub fn clean_up(&self) {}\n}\npub struct Two;\nimpl Two {\n    pub fn clean_up(&self) {}\n}\n"),
+        ("src/c.rs", "pub fn go(cx: Vec<u8>) {\n    for part in cx.iter() { part.clean_up(); }\n}\n"),
+    ];
+    assert_eq!(coverage(&files, "src/a.rs:1"), "exact");
+    assert_eq!(coverage(&files, "src/b.rs:3"), "partial");
+}
+
+#[test]
+fn a_member_of_a_type_without_a_name_can_be_called_on_a_value() {
+    // The unlinked call may reach the member, so the answer stays open.
+    let rust = |target: &str| {
+        let lib = "mod a;\nmod b;\npub fn go(cx: Vec<u8>) {\n    for part in cx.iter() { part.sort_key(); }\n}\n".to_string();
+        let b = "pub struct One;\nimpl One {\n    pub fn sort_key(&self) {}\n}\n".to_string();
+        vec![("src/lib.rs", lib), ("src/a.rs", target.to_string()), ("src/b.rs", b)]
+    };
+    let ruby = |target: &str| {
+        let (b, c) = ("class One\n  def sort_key\n  end\nend\n", "def go(all)\n  all.first.sort_key\nend\n");
+        vec![("a.rb", target.to_string()), ("b.rb", b.to_string()), ("c.rb", c.to_string())]
+    };
+    let kotlin = |target: &str| {
+        let b = "package b\nclass One {\n    fun sortKey() {}\n}\n";
+        let c = "package c\nfun go(all: Unknown) {\n    all.first().sortKey()\n}\n";
+        vec![("A.kt", format!("package a\n{target}")), ("B.kt", b.to_string()), ("C.kt", c.to_string())]
+    };
+    for (files, spec, expected) in [
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for [u8] {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for &str {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for (u8, u8) {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
+        (rust("\n\n\n\npub fn sort_key() {}\n"), "src/a.rs:5", "exact"),
+        (ruby("Item = Class.new(Base) do\n  def sort_key\n  end\nend\n"), "a.rb:2", "partial"),
+        (ruby("Item.class_eval do\n  def sort_key\n  end\nend\n"), "a.rb:2", "partial"),
+        (ruby("item = Item.new\ndef item.sort_key\nend\n"), "a.rb:2", "partial"),
+        (kotlin("fun make(): Job = object : Job {\n    override fun sortKey() {}\n}\n"), "A.kt:3", "partial"),
+        (kotlin("\nfun sortKey() {}\n"), "A.kt:3", "exact"),
+    ] {
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        assert_eq!(coverage(&files, spec), expected, "{}", files.iter().find(|f| spec.starts_with(f.0)).unwrap().1);
+    }
+}
+
+#[test]
+fn a_function_of_a_rust_module_is_no_method() {
+    let glob = "pub struct Glob;\nimpl Glob {\n    pub fn from_text(s: &str) -> Glob { Glob }\n}\npub struct Other;\nimpl Other {\n    pub fn from_text(s: &str) -> Other { Other }\n}\n";
+    for (call, expected) in [("library::from_text(s)", "exact"), ("make(s).from_text(s)", "exact"), ("Vec::<Glob>::from_text(s)", "exact")] {
+        let user = format!("mod glob;\npub fn go(s: &str) {{\n    let x = {call};\n}}\n");
+        assert_eq!(coverage(&[("src/lib.rs", &user), ("src/glob.rs", glob)], "src/glob.rs:3"), expected, "{call}");
+    }
+    // The function itself can be meant.
+    let user = "mod text;\nmod other;\npub fn go(s: &str) {\n    library::from_text(s);\n}\n";
+    let files = [("src/lib.rs", user), ("src/text.rs", "pub fn from_text(s: &str) {}\n"), ("src/other.rs", "pub fn from_text(s: &str) {}\n")];
+    assert_eq!(coverage(&files, "src/text.rs:1"), "partial");
+}
+
+#[test]
+fn an_import_of_all_names_that_leads_nowhere_keeps_rust_calls_open() {
+    for (import, expected) in [("crate::made::*", "partial"), ("app::made::*", "partial"), ("other::made::*", "exact"), ("crate::two::*", "exact")] {
+        let user = format!("use {import};\npub fn go() {{\n    opt();\n}}\n");
+        let files = [
+            ("Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("src/lib.rs", "mod one;\nmod two;\nmod user;\ninclude!(\"made.rs.in\");\n"),
+            ("src/one.rs", "pub fn opt() {}\n"),
+            ("src/two.rs", "pub fn opt() {}\n"),
+            ("src/user.rs", user.as_str()),
+        ];
+        assert_eq!(coverage(&files, "src/one.rs:1"), expected, "{import}");
+    }
+}
+
+#[test]
+fn the_test_module_of_a_rust_file_does_not_open_its_calls() {
+    // `use super::*` there is the file itself.
+    let lib = "mod one;\nmod two;\npub fn go() {\n    opt();\n}\nmod tests {\n    use super::*;\n    fn t() {\n        go();\n    }\n}\n";
+    let files = [("Cargo.toml", "[package]\nname = \"app\"\n"), ("src/lib.rs", lib), ("src/one.rs", "pub fn opt() {}\n"), ("src/two.rs", "pub fn opt() {}\n")];
+    assert_eq!(coverage(&files, "src/one.rs:1"), "exact");
+}
+
+#[test]
+fn a_go_package_with_the_name_of_a_field_closes_the_call() {
+    let own = "package m\n\ntype Policy struct{}\n\nfunc (p *Policy) Rules() {}\n\nfunc g(p *Policy) {\n\tp.Rules()\n}\n\ntype Other struct{}\n\nfunc (o *Other) Rules() {}\n";
+    let user = |call: &str| format!("package m\n\nimport \"example.com/ext/policy\"\n\ntype tc struct{{ policy *Policy }}\n\nfunc f(tt tc) {{\n\tpolicy.Do()\n\t{call}\n}}\n");
+    let answer = |call: &str| {
+        let user = user(call);
+        coverage(&[("go.mod", "module example.com/m\n"), ("a.go", user.as_str()), ("p.go", own)], "Policy::Rules")
+    };
+    // Of the library.
+    assert_eq!(answer("policy.Rules()"), "exact");
+    assert_eq!(answer("policy.Default.Rules()"), "exact");
+    // The field: a caller that is found.
+    assert_eq!(answer("tt.policy.Rules()"), "exact");
+    // A field of a type of the library can hold it.
+    assert_eq!(answer("policy.New().Current.Rules()"), "partial");
+}
+
+#[test]
+fn a_swift_helper_for_tuples_may_take_a_value() {
+    let helper = "func XCTAssertPairs<T, U>(_ lhs: (T, U), _ rhs: (T, U)) {}\nfunc XCTAssertPairs(_ all: [(name: String, size: Int)], _ sizes: [String: Int]) {}\n";
+    let answer = |call: &str, line: &str| {
+        let user = format!("import XCTest\n\nfunc testIt(a: A, b: B) {{\n    {call}\n}}\n");
+        coverage(&[("Sources/App/Help.swift", helper), ("Sources/App/Use.swift", user.as_str())], &format!("Sources/App/Help.swift:{line}"))
+    };
+    // Nothing shows whether `a.x` is a tuple.
+    assert_eq!(answer("XCTAssertPairs(a.x, b.x)", "1"), "partial");
+    assert_eq!(answer("XCTAssertPairs(a.x, b.x)", "2"), "partial");
+    // Literals are none.
+    assert_eq!(answer("XCTAssertPairs(a.x, 2)", "1"), "exact");
+    assert_eq!(answer("XCTAssertPairs([\"a\", \"b\"], a.x)", "2"), "exact");
+    assert_eq!(answer("XCTAssertPairs([(\"a\", 1)], [\"a\": 1])", "2"), "exact");
+}

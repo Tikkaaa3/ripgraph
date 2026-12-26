@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use crate::graph::{ResolvedSlice, UnresolvedSliceSpec};
 use crate::model::{EdgeKind, FileRecord, ImpactDirection, ImpactReport, RankedSymbol, Symbol, SymbolKind};
 use serde_json::json;
@@ -28,6 +29,24 @@ pub fn estimate_tokens(text: &str) -> usize {
         return 0;
     }
     ((text.len() as f64) / 3.8).ceil() as usize
+}
+
+/// The chains of one callee, one for each line that calls it, as one: `a.rs:f:L3,9 -> b.rs:g (L1-2)`.
+fn with_all_call_lines(chains: &[String]) -> Vec<String> {
+    let mut merged: Vec<(&str, String, &str)> = Vec::new();
+    let mut seen: HashMap<(&str, &str), usize> = HashMap::new();
+    for chain in chains {
+        let (from, to) = chain.split_once(" -> ").unwrap_or((chain, ""));
+        let (from, line) = from.rsplit_once(":L").unwrap_or((from, ""));
+        match seen.get(&(from, to)) {
+            Some(&at) => merged[at].1 += &format!(",{line}"),
+            None => {
+                seen.insert((from, to), merged.len());
+                merged.push((from, line.to_string(), to));
+            }
+        }
+    }
+    merged.into_iter().map(|(from, lines, to)| format!("{from}:L{lines} -> {to}")).collect()
 }
 
 fn xml_escape_attr(s: &str) -> String {
@@ -244,36 +263,47 @@ pub(crate) fn display_signature(sig: &str) -> &str {
         .unwrap_or(sig)
 }
 
-/// Build an AST-only skeleton (signatures + line numbers, zero implementation bodies) for `ripgraph map`.
-pub fn build_file_skeleton(symbols: &[&Symbol], max_symbols: usize) -> String {
-    let mut sorted: Vec<&Symbol> = symbols
-        .iter()
-        .copied()
-        .filter(|s| !crate::model::is_nested_sig(&s.signature))
-        .collect();
-    sorted.sort_by_key(|s| s.start_line);
-    let mut out = String::new();
-    for s in sorted.iter().take(max_symbols) {
-        let exp = if s.exported { "" } else { "[internal] " };
-        let clean_sig = display_signature(&s.signature);
+/// Symbols listed per file in a `ripgraph map` skeleton.
+pub const MAP_SKELETON_SYMBOLS: usize = 16;
+
+/// AST-only skeleton (signatures + line numbers, zero implementation bodies) of one file for
+/// `ripgraph map`, built from that file's symbols fed in ascending `start_line` order: the first
+/// `MAP_SKELETON_SYMBOLS` top-level ones are rendered, the rest only counted.
+#[derive(Default)]
+pub struct FileSkeleton {
+    out: String,
+    top_level: usize,
+}
+
+impl FileSkeleton {
+    pub fn push(&mut self, start_line: usize, end_line: usize, exported: bool, signature: &str) {
+        if crate::model::is_nested_sig(signature) {
+            return;
+        }
+        self.top_level += 1;
+        if self.top_level > MAP_SKELETON_SYMBOLS {
+            return;
+        }
+        let exp = if exported { "" } else { "[internal] " };
+        let clean_sig = display_signature(signature);
         let sig = if clean_sig.chars().count() > 95 {
             let cut: String = clean_sig.chars().take(92).collect();
             format!("{}...", cut)
         } else {
             clean_sig.to_string()
         };
-        out.push_str(&format!(
-            "L{}-{}: {}{}\n",
-            s.start_line, s.end_line, exp, sig
-        ));
+        self.out.push_str(&format!("L{}-{}: {}{}\n", start_line, end_line, exp, sig));
     }
-    if sorted.len() > max_symbols {
-        out.push_str(&format!(
-            "// ... (+{} more symbols)\n",
-            sorted.len() - max_symbols
-        ));
+
+    pub fn finish(mut self) -> String {
+        if self.top_level > MAP_SKELETON_SYMBOLS {
+            self.out.push_str(&format!(
+                "// ... (+{} more symbols)\n",
+                self.top_level - MAP_SKELETON_SYMBOLS
+            ));
+        }
+        self.out
     }
-    out
 }
 
 pub fn pack_query_result(
@@ -600,6 +630,90 @@ pub fn pack_query_result(
     }
 }
 
+/// The calls of that name that no link explains, so that an answer has no blind spot. When the
+/// classifier ran, each site says `[likely 0.94]` or `[unlikely 0.42]`.
+fn open_call_sites(report: &ImpactReport, format: OutputFormat, room: usize) -> String {
+    let total_unres: usize = report
+        .unresolved_same_name
+        .iter()
+        .map(|(_, ls)| ls.len())
+        .sum();
+    let verdict_map: HashMap<(&str, usize), (bool, f64)> = report
+        .unresolved_verdicts
+        .iter()
+        .map(|v| ((v.file_path.as_str(), v.line), (v.likely_match, v.score)))
+        .collect();
+    let likely_cnt = report
+        .unresolved_verdicts
+        .iter()
+        .filter(|v| v.likely_match)
+        .count();
+    let note_attr = if !verdict_map.is_empty() {
+        format!(
+            "Laya disambiguated {} likely match(es) out of {} untyped calls to '{}'",
+            likely_cnt, total_unres, report.target.name
+        )
+    } else {
+        format!(
+            "calls to '{}' with dynamically/untyped receiver; inspect if relevant",
+            report.target.name
+        )
+    };
+    let mut sec = if format == OutputFormat::Xml {
+        format!(
+            "<unresolved_same_name count=\"{}\" note=\"{}\">\n",
+            total_unres,
+            xml_escape_attr(&note_attr)
+        )
+    } else {
+        format!(
+            "### Unresolved Same-Name Calls (`{}` · {} sites)\n",
+            report.target.name, total_unres
+        )
+    };
+    for (path, lines) in report.unresolved_same_name.iter().take(20) {
+        let ls: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                if let Some(&(likely, sc)) = verdict_map.get(&(path.as_str(), *l)) {
+                    format!(
+                        "L{} [{} {:.2}]",
+                        l,
+                        if likely { "likely" } else { "unlikely" },
+                        sc
+                    )
+                } else {
+                    format!("L{}", l)
+                }
+            })
+            .collect();
+        let row = format!("  {}: {}\n", path, ls.join(", "));
+        if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > room {
+            break;
+        }
+        sec.push_str(&row);
+    }
+    if format == OutputFormat::Xml {
+        sec.push_str("</unresolved_same_name>\n\n");
+    } else {
+        sec.push('\n');
+    }
+    sec
+}
+
+/// The JSON answer of `impact`, the same for one name and for each name of `--stdin`.
+pub(crate) fn impact_json(report: &ImpactReport, classifier_used: &str, budget: usize, direction: ImpactDirection) -> serde_json::Value {
+    let mut answer = json!({
+        "classifier": classifier_used,
+        "budget_tokens": budget,
+        "report": report,
+    });
+    if direction != ImpactDirection::Callees && report.callers_unknown() {
+        answer["callers"] = json!("unknown");
+    }
+    answer
+}
+
 pub fn pack_impact_result(
     repo_root: &Path,
     report: &ImpactReport,
@@ -611,18 +725,29 @@ pub fn pack_impact_result(
 ) -> String {
     let budget = budget_tokens.max(400);
     if format == OutputFormat::Json {
-        return serde_json::to_string_pretty(&json!({
-            "classifier": classifier_used,
-            "budget_tokens": budget,
-            "report": report,
-        }))
-        .unwrap_or_default();
+        return serde_json::to_string_pretty(&impact_json(report, classifier_used, budget, direction)).unwrap_or_default();
     }
 
     let reserve = 90usize;
     let hard_limit = budget.saturating_sub(reserve);
     let mut body = String::new();
     let mut used = 0usize;
+    let show_callers = direction != ImpactDirection::Callees;
+    let callers_unknown = show_callers && report.callers_unknown();
+    if callers_unknown {
+        // `prod_hop1="0"` reads like a result.
+        let sites: usize = report.unresolved_same_name.iter().map(|(_, lines)| lines.len()).sum();
+        let mut sec = match (sites, report.coverage_note.as_str()) {
+            (0, "") => "No caller was proven, which is not the same as no callers.\n\n".to_string(),
+            (0, note) => format!("No caller was proven, which is not the same as no callers: {note}.\n\n"),
+            _ => format!("No caller was proven, which is not the same as no callers. Possible call sites ({sites}):\n\n"),
+        };
+        if sites > 0 {
+            sec.push_str(&open_call_sites(report, format, hard_limit / 3));
+        }
+        used += estimate_tokens(&sec);
+        body.push_str(&sec);
+    }
 
     // 1. Hop 0: Target code slice (compact class skeleton for large OOP classes > 65 lines)
     let target_slice = extract_symbol_slice(repo_root, &report.target, 75, 65, 42);
@@ -740,6 +865,12 @@ pub fn pack_impact_result(
                 display_signature(&m.signature)
             ));
         }
+        if !report.more_matches.is_empty() {
+            let more: usize = report.more_matches.iter().map(|(_, count)| count).sum();
+            let files: Vec<String> = report.more_matches.iter().take(6).map(|(path, count)| format!("{path} ({count})")).collect();
+            let rest = if report.more_matches.len() > 6 { ", .." } else { "" };
+            sec.push_str(&format!("  +{more} more in {} files: {}{rest}\n", report.more_matches.len(), files.join(", ")));
+        }
         if format == OutputFormat::Xml {
             sec.push_str("</other_matches>\n\n");
         } else {
@@ -752,29 +883,46 @@ pub fn pack_impact_result(
         }
     }
 
-    let show_callers = direction != ImpactDirection::Callees;
     let show_forward_chains = direction != ImpactDirection::Callers;
 
     // 1c. Exhaustive `<all_caller_files>` grouped by enclosing function + definition line range.
     //     Always list ALL production files first; on large hubs (>6 test files), compact `[test]`
     //     files into 1-line summaries (capped at 8 files unless `include_tests` is true) and cap
     //     section budget so `<hop1_callers>` production snippets always fit on Turn 1!
-    if show_callers && !report.all_hop1_files.is_empty() {
-        let total_sites: usize = report
-            .all_hop1_files
+    // Call sites and subclasses answer different questions, so a class that only extends or
+    // implements the target is listed once, compactly, in `<subclasses>` (1c-sub), not here.
+    let call_files: Vec<crate::model::CallerFileSummary> = report
+        .all_hop1_files
+        .iter()
+        .filter_map(|f| {
+            let groups: Vec<crate::model::CallerFunctionGroup> = f
+                .groups
+                .iter()
+                .filter(|g| !g.call_lines.is_empty())
+                .cloned()
+                .collect();
+            (!groups.is_empty()).then(|| crate::model::CallerFileSummary {
+                file_path: f.file_path.clone(),
+                is_test: f.is_test,
+                groups,
+            })
+        })
+        .collect();
+    if show_callers && !call_files.is_empty() {
+        let total_sites: usize = call_files
             .iter()
             .flat_map(|f| f.groups.iter())
             .map(|g| g.call_lines.len())
             .sum();
-        let prod_file_count = report.all_hop1_files.iter().filter(|f| !f.is_test).count();
-        let test_file_count = report.all_hop1_files.len().saturating_sub(prod_file_count);
+        let prod_file_count = call_files.iter().filter(|f| !f.is_test).count();
+        let test_file_count = call_files.len().saturating_sub(prod_file_count);
         let compact_tests = !include_tests && prod_file_count > 0 && test_file_count > 6;
         let max_compact_test_files = 8usize;
 
         let mut sec = if format == OutputFormat::Xml {
             format!(
                 "<all_caller_files total_files=\"{}\" prod_files=\"{}\" test_files=\"{}\" total_sites=\"{}\" coverage=\"{}\">\n",
-                report.all_hop1_files.len(),
+                call_files.len(),
                 prod_file_count,
                 test_file_count,
                 total_sites,
@@ -783,7 +931,7 @@ pub fn pack_impact_result(
         } else {
             format!(
                 "### All Resolved Direct Caller Files ({} files: {} prod, {} test, {} call sites · coverage: {})\n",
-                report.all_hop1_files.len(),
+                call_files.len(),
                 prod_file_count,
                 test_file_count,
                 total_sites,
@@ -804,7 +952,7 @@ pub fn pack_impact_result(
         let max_import_only_files = 28usize;
         let mut import_only_shown = 0usize;
 
-        for f in &report.all_hop1_files {
+        for f in &call_files {
             let tag = if f.is_test { " [test]" } else { "" };
             let is_import_only = f.groups.len() == 1 && f.groups[0].caller_qname == "<import>";
             let sec_cap = if !f.is_test { prod_sec_cap } else { total_sec_cap };
@@ -934,6 +1082,87 @@ pub fn pack_impact_result(
         }
     }
 
+    // 1c-sub. `<subclasses>`: every class that extends or implements the target, one line each
+    //         (production first). Capped so the call-site snippets below still fit.
+    let subclasses: Vec<(&str, bool, &crate::model::CallerFunctionGroup)> = report
+        .all_hop1_files
+        .iter()
+        .flat_map(|f| {
+            f.groups
+                .iter()
+                .filter(|g| !g.inherit_lines.is_empty())
+                .map(move |g| (f.file_path.as_str(), f.is_test, g))
+        })
+        .collect();
+    if show_callers && !subclasses.is_empty() {
+        let prod_count = subclasses.iter().filter(|s| !s.1).count();
+        let test_count = subclasses.len() - prod_count;
+        let mut sec = if format == OutputFormat::Xml {
+            format!(
+                "<subclasses total=\"{}\" prod=\"{}\" test=\"{}\">\n",
+                subclasses.len(),
+                prod_count,
+                test_count
+            )
+        } else {
+            format!(
+                "### Subclasses ({}: {} prod, {} test)\n",
+                subclasses.len(),
+                prod_count,
+                test_count
+            )
+        };
+        let sec_cap = (hard_limit.saturating_sub(used)) * 30 / 100;
+        let mut listed = 0usize;
+        // `all_hop1_files` lists production files first.
+        for (path, is_test, g) in &subclasses {
+            let line = g.inherit_lines[0];
+            let row = if format == OutputFormat::Xml {
+                format!(
+                    "  {}:L{} {}{}\n",
+                    path,
+                    line,
+                    g.caller_qname,
+                    if *is_test { " [test]" } else { "" }
+                )
+            } else {
+                format!(
+                    "- `{}:L{}` {}{}\n",
+                    path,
+                    line,
+                    g.caller_qname,
+                    if *is_test { " [test]" } else { "" }
+                )
+            };
+            if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > sec_cap
+                || used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit
+            {
+                break;
+            }
+            sec.push_str(&row);
+            listed += 1;
+        }
+        if listed < subclasses.len() {
+            sec.push_str(&format!("  ... (+{} more subclasses)\n", subclasses.len() - listed));
+        }
+        if format == OutputFormat::Xml {
+            sec.push_str("</subclasses>\n\n");
+        } else {
+            sec.push('\n');
+        }
+        let st = estimate_tokens(&sec);
+        if used + st <= hard_limit {
+            used += st;
+            body.push_str(&sec);
+        }
+    }
+    // Production subclasses counted in `prod_hop1_count`; the call-site snippets exclude them.
+    let prod_subclass_sites: usize = subclasses
+        .iter()
+        .filter(|s| !s.1)
+        .map(|s| s.2.inherit_lines.len())
+        .sum();
+
     // 1c-bis. Laya Semantic Risk Triage (`--task` + Laya online): concise [HIGH]/[MEDIUM]/[SAFE]
     //         breakdown of Hop-1 production callers right after <all_caller_files>.
     if show_callers && !report.risk_triage.is_empty() {
@@ -993,75 +1222,9 @@ pub fn pack_impact_result(
         }
     }
 
-    // 1d. Honest deterministic diagnostic: if any raw AST calls to `target.name` could not be
-    // statically typed, list them explicitly so the agent has zero blind spots.
-    // When Laya disambiguation ran, annotate each site with `[likely 0.94]` or `[unlikely 0.42]`.
-    if show_callers && !report.unresolved_same_name.is_empty() {
-        let total_unres: usize = report
-            .unresolved_same_name
-            .iter()
-            .map(|(_, ls)| ls.len())
-            .sum();
-        let verdict_map: HashMap<(&str, usize), (bool, f64)> = report
-            .unresolved_verdicts
-            .iter()
-            .map(|v| ((v.file_path.as_str(), v.line), (v.likely_match, v.score)))
-            .collect();
-        let likely_cnt = report
-            .unresolved_verdicts
-            .iter()
-            .filter(|v| v.likely_match)
-            .count();
-        let note_attr = if !verdict_map.is_empty() {
-            format!(
-                "Laya disambiguated {} likely match(es) out of {} untyped calls to '{}'",
-                likely_cnt, total_unres, report.target.name
-            )
-        } else {
-            format!(
-                "calls to '{}' with dynamically/untyped receiver; inspect if relevant",
-                report.target.name
-            )
-        };
-        let mut sec = if format == OutputFormat::Xml {
-            format!(
-                "<unresolved_same_name count=\"{}\" note=\"{}\">\n",
-                total_unres,
-                xml_escape_attr(&note_attr)
-            )
-        } else {
-            format!(
-                "### Unresolved Same-Name Calls (`{}` · {} sites)\n",
-                report.target.name, total_unres
-            )
-        };
-        for (path, lines) in report.unresolved_same_name.iter().take(20) {
-            let ls: Vec<String> = lines
-                .iter()
-                .map(|l| {
-                    if let Some(&(likely, sc)) = verdict_map.get(&(path.as_str(), *l)) {
-                        format!(
-                            "L{} [{} {:.2}]",
-                            l,
-                            if likely { "likely" } else { "unlikely" },
-                            sc
-                        )
-                    } else {
-                        format!("L{}", l)
-                    }
-                })
-                .collect();
-            let row = format!("  {}: {}\n", path, ls.join(", "));
-            if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
-                break;
-            }
-            sec.push_str(&row);
-        }
-        if format == OutputFormat::Xml {
-            sec.push_str("</unresolved_same_name>\n\n");
-        } else {
-            sec.push('\n');
-        }
+    // 1d. The open call sites, unless the answer starts with them.
+    if show_callers && !callers_unknown && !report.unresolved_same_name.is_empty() {
+        let sec = open_call_sites(report, format, hard_limit.saturating_sub(used));
         let st = estimate_tokens(&sec);
         if used + st <= hard_limit {
             used += st;
@@ -1094,6 +1257,10 @@ pub fn pack_impact_result(
         let mut snippets_per_file: HashMap<&str, Vec<usize>> = HashMap::new();
 
         for c in &report.hop1_callers {
+            if c.edge_kind == EdgeKind::Inherits {
+                // Listed in `<subclasses>`.
+                continue;
+            }
             let is_test = c.symbol.as_ref().map(|s| s.is_test).unwrap_or(false)
                 || test_paths.contains(c.file_path.as_str());
             if has_prod && is_test && test_snippets_shown >= 2 {
@@ -1166,18 +1333,19 @@ pub fn pack_impact_result(
             }
         }
         if emitted_total > 0 {
-            let omitted_prod = report.prod_hop1_count.saturating_sub(emitted_prod);
+            let prod_call_sites = report.prod_hop1_count.saturating_sub(prod_subclass_sites);
+            let omitted_prod = prod_call_sites.saturating_sub(emitted_prod);
             let mut sec = if format == OutputFormat::Xml {
                 format!(
                     "<hop1_callers prod_total=\"{}\" snippets_shown=\"{}\" omitted_prod_snippets=\"{}\" note=\"all call sites already listed in all_caller_files\">\n",
-                    report.prod_hop1_count,
+                    prod_call_sites,
                     emitted_total,
                     omitted_prod
                 )
             } else {
                 format!(
                     "### Hop 1 Call-Site Snippets (prod: {}, shown: {}, omitted: {} — all sites listed above)\n",
-                    report.prod_hop1_count,
+                    prod_call_sites,
                     emitted_total,
                     omitted_prod
                 )
@@ -1247,6 +1415,32 @@ pub fn pack_impact_result(
         }
     }
 
+    // 3b. The files that import a constant among the callers
+    if show_callers && !report.constant_users.is_empty() {
+        let mut sec = if format == OutputFormat::Xml {
+            format!("<constant_users constants=\"{}\" note=\"files that import a constant whose value calls the target\">\n", report.constant_users.len())
+        } else {
+            format!("### Files That Import a Constant Whose Value Calls the Target ({})\n", report.constant_users.len())
+        };
+        let list = |files: &[String], what: &str| {
+            let more = files.len().saturating_sub(8);
+            let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+            let names = files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+            if files.is_empty() { String::new() } else { format!("    imported by {} {what}{}: {names}{more}\n", files.len(), if files.len() == 1 { "" } else { "s" }) }
+        };
+        for u in &report.constant_users {
+            let (prod, test) = (list(&u.prod_files, "file"), list(&u.test_files, "test file"));
+            let row = format!("  {}:{} (L{})\n{prod}{test}", u.file_path, u.constant, u.line);
+            if used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit {
+                break;
+            }
+            sec.push_str(&row);
+        }
+        sec.push_str(if format == OutputFormat::Xml { "</constant_users>\n\n" } else { "\n" });
+        used += estimate_tokens(&sec);
+        body.push_str(&sec);
+    }
+
     // 4. Hop 3: Entry-point callers (compact 1-line paths; suppress empty tag on --depth <= 2)
     if show_callers && !report.hop3_callers.is_empty() {
         let mut sec = if format == OutputFormat::Xml {
@@ -1314,24 +1508,44 @@ pub fn pack_impact_result(
     }
 
     // 5. Multi-hop forward call chains (when `--direction callees|both`) + direct forward dependencies
+    if let Some(inner) = report.callees_of.as_ref().filter(|_| show_forward_chains) {
+        let none = if report.forward_chains.is_empty() { ": none found" } else { "" };
+        let line = format!("Callees of {} only (lines {}-{} of the target){none}\n", inner.name, inner.start_line, inner.end_line);
+        let line = if format == OutputFormat::Xml { xml_escape_attr(&line) } else { line };
+        used += estimate_tokens(&line);
+        body.push_str(&line);
+    }
     if show_forward_chains && !report.forward_chains.is_empty() {
+        let chains = with_all_call_lines(&report.forward_chains);
         let mut sec = if format == OutputFormat::Xml {
             format!(
-                "<forward_call_chains count=\"{}\">\n",
-                report.forward_chains.len()
+                "<forward_call_chains count=\"{}\" hop1=\"{}\">\n",
+                chains.len(),
+                report.forward_hop1
             )
         } else {
             format!(
-                "### Multi-Hop Forward Call Chains ({})\n",
-                report.forward_chains.len()
+                "### Multi-Hop Forward Call Chains ({}, {} direct)\n",
+                chains.len(),
+                report.forward_hop1
             )
         };
-        for ch in &report.forward_chains {
+        let mut shown = 0usize;
+        for ch in &chains {
             let line = format!("  {}\n", ch);
-            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 18 > hard_limit {
+            if used + estimate_tokens(&sec) + estimate_tokens(&line) + 40 > hard_limit {
                 break;
             }
             sec.push_str(&line);
+            shown += 1;
+        }
+        if shown < chains.len() {
+            let cut_hop1 = report.forward_hop1.saturating_sub(shown);
+            sec.push_str(&format!(
+                "  ... (+{} more, {} of them direct callees; raise --budget to list them)\n",
+                chains.len() - shown,
+                cut_hop1
+            ));
         }
         if format == OutputFormat::Xml {
             sec.push_str("</forward_call_chains>\n\n");
@@ -1436,10 +1650,16 @@ pub fn pack_impact_result(
     };
     if format == OutputFormat::Xml {
         format!(
-            "<impact_pack target=\"{}:{}\" coverage=\"{}\" name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
+            "<impact_pack target=\"{}:{}\" coverage=\"{}\"{}{} name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
             xml_escape_attr(&report.target.file_path),
             xml_escape_attr(&report.target.qualified_name),
             xml_escape_attr(&report.coverage),
+            if report.coverage_note.is_empty() {
+                String::new()
+            } else {
+                format!(" coverage_note=\"{}\"", xml_escape_attr(&report.coverage_note))
+            },
+            if callers_unknown { " callers=\"unknown\"" } else { "" },
             report.name_only_callers,
             xml_escape_attr(classifier_used),
             report.prod_hop1_count,
@@ -1460,7 +1680,7 @@ pub fn pack_impact_result(
             ""
         };
         format!(
-            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {} · name_only_callers: {}\n\n{}",
+            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {}{}{} · name_only_callers: {}\n\n{}",
             report.target.file_path,
             report.target.qualified_name,
             report.prod_hop1_count,
@@ -1470,6 +1690,12 @@ pub fn pack_impact_result(
             final_used,
             budget,
             report.coverage,
+            if report.coverage_note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", report.coverage_note)
+            },
+            if callers_unknown { " · callers: unknown" } else { "" },
             report.name_only_callers,
             body
         )
@@ -1706,7 +1932,7 @@ fn group_nested_locals_by_owner<'a>(
         std::collections::HashMap::new();
     for ns in nested_syms {
         let mut cur = ns.qualified_name.as_str();
-        while let Some((parent, _)) = cur.rsplit_once("::") {
+        while let Some((parent, _)) = cur.rsplit_once_cc() {
             if let Some(&owner_id) = top_by_qname.get(parent) {
                 by_owner.entry(owner_id).or_default().push(ns.name.as_str());
                 break;
@@ -1772,6 +1998,19 @@ fn build_compact_outline(
     out
 }
 
+/// Returns true for synthetic JS/TS/Ruby test runner blocks (`it("...")`, `test("...")`,
+/// `describe:...::test(...)`) so `slice --outline` keeps real declarations clean.
+#[inline]
+fn is_synthetic_test_block(s: &Symbol) -> bool {
+    let n = s.name.as_str();
+    n.starts_with("it(\"")
+        || n.starts_with("test(\"")
+        || n.starts_with("describe(\"")
+        || n.starts_with("context(\"")
+        || n.starts_with("it('")
+        || n.starts_with("test('")
+}
+
 /// Pack compact AST outlines (`Lstart-Lend: signature`) for multiple files (`ripgraph slice --outline`).
 pub fn pack_file_outlines(
     outlines: &[(&FileRecord, Vec<&Symbol>)],
@@ -1784,17 +2023,32 @@ pub fn pack_file_outlines(
             .iter()
             .map(|(f, syms)| {
                 let nested_by_owner = group_nested_locals_by_owner(syms);
-                let sym_rows: Vec<_> = syms
+                let visible_syms: Vec<&Symbol> = syms
                     .iter()
-                    .filter(|s| !crate::model::is_nested_sig(&s.signature))
+                    .copied()
+                    .filter(|s| !is_synthetic_test_block(s))
+                    .collect();
+                let sym_rows: Vec<_> = visible_syms
+                    .iter()
                     .map(|s| {
+                        let is_nested = crate::model::is_nested_sig(&s.signature)
+                            || (s.kind == SymbolKind::Function
+                                && visible_syms.iter().any(|p| {
+                                    p.id != s.id
+                                        && matches!(p.kind, SymbolKind::Function | SymbolKind::Method)
+                                        && p.start_line < s.start_line
+                                        && s.end_line <= p.end_line
+                                }));
                         let mut obj = json!({
-                            "name": s.qualified_name,
+                            "name": s.name,
+                            "qualified_name": s.qualified_name,
                             "kind": s.kind.as_str(),
                             "lines": format!("{}-{}", s.start_line, s.end_line),
                             "signature": display_signature(&s.signature),
                         });
-                        if let Some(locals) = nested_by_owner.get(&s.id) {
+                        if is_nested {
+                            obj["nested"] = json!(true);
+                        } else if let Some(locals) = nested_by_owner.get(&s.id) {
                             obj["local_functions"] = json!(locals);
                         }
                         obj
@@ -1821,7 +2075,7 @@ pub fn pack_file_outlines(
         let non_nested: Vec<&'a Symbol> = syms
             .iter()
             .copied()
-            .filter(|s| !crate::model::is_nested_sig(&s.signature))
+            .filter(|s| !crate::model::is_nested_sig(&s.signature) && !is_synthetic_test_block(s))
             .collect();
         if !public_only {
             return non_nested;
@@ -2002,7 +2256,7 @@ pub fn pack_file_outlines(
 pub fn pack_repo_map(
     repo_name: &str,
     files: &[FileRecord],
-    symbols: &[Symbol],
+    skeletons: &HashMap<i64, String>,
     file_pagerank: &HashMap<i64, f64>,
     focus_prefix: Option<&str>,
     budget_tokens: usize,
@@ -2011,11 +2265,6 @@ pub fn pack_repo_map(
     role_source: Option<&str>,
 ) -> String {
     let budget = budget_tokens.max(300);
-
-    let mut syms_by_file: HashMap<i64, Vec<&Symbol>> = HashMap::new();
-    for s in symbols {
-        syms_by_file.entry(s.file_id).or_default().push(s);
-    }
 
     let mut ranked_files: Vec<(&FileRecord, f64)> = files
         .iter()
@@ -2047,10 +2296,7 @@ pub fn pack_repo_map(
         let mut entries = Vec::new();
         let mut used = 60usize;
         for (f, pr) in &ranked_files {
-            let skel = syms_by_file
-                .get(&f.id)
-                .map(|v| build_file_skeleton(v, 16))
-                .unwrap_or_default();
+            let skel = skeletons.get(&f.id).cloned().unwrap_or_default();
             let t = estimate_tokens(&skel) + 25;
             if used + t > budget && !entries.is_empty() {
                 break;
@@ -2088,9 +2334,9 @@ pub fn pack_repo_map(
     let mut shown = 0usize;
 
     for (f, pr) in &ranked_files {
-        let skel = syms_by_file
+        let skel = skeletons
             .get(&f.id)
-            .map(|v| build_file_skeleton(v, 16))
+            .cloned()
             .unwrap_or_else(|| format!("// {} lines (no top-level symbols)\n", f.line_count));
         let role_info = file_roles.and_then(|m| m.get(&f.path));
         let block = if format == OutputFormat::Xml {

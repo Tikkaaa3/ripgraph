@@ -1,0 +1,24 @@
+name: Weekly Unlocked Grammar Smoke
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LIBSQLITE3_FLAGS: "-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT"
+
+jobs:
+  unlocked-smoke:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Remove lockfile and resolve fresh
+        run: rm -f Cargo.lock
+      - name: Run language smoke tests
+        run: cargo test --test language_smoke -- --test-threads=1

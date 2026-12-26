@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 
 /// Deterministic fast hasher backed by `foldhash::fast::FixedState`.
@@ -75,6 +75,8 @@ pub enum Language {
     Cpp,
     Ruby,
     Php,
+    Kotlin,
+    Swift,
     PowerShell,
     Shell,
     Sql,
@@ -83,6 +85,27 @@ pub enum Language {
 }
 
 impl Language {
+    pub const ALL: &'static [Language] = &[
+        Language::Rust,
+        Language::TypeScript,
+        Language::Tsx,
+        Language::JavaScript,
+        Language::Python,
+        Language::Go,
+        Language::CSharp,
+        Language::Java,
+        Language::C,
+        Language::Cpp,
+        Language::Ruby,
+        Language::Php,
+        Language::Kotlin,
+        Language::Swift,
+        Language::PowerShell,
+        Language::Shell,
+        Language::Sql,
+        Language::Markdown,
+    ];
+
     pub fn from_extension(ext: &str) -> Self {
         match ext.to_ascii_lowercase().as_str() {
             "rs" => Language::Rust,
@@ -97,12 +120,57 @@ impl Language {
             "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
             "rb" => Language::Ruby,
             "php" => Language::Php,
+            "kt" => Language::Kotlin,
+            "swift" => Language::Swift,
             "ps1" | "psm1" => Language::PowerShell,
             "sh" | "bash" | "zsh" => Language::Shell,
             "sql" => Language::Sql,
             "md" | "mdx" => Language::Markdown,
             _ => Language::Unknown,
         }
+    }
+
+    /// Whether code in `self` can call code in `other` by name: the same language or one family
+    /// (TS/JS, C/C++, Java/Kotlin).
+    pub fn can_call(self, other: Language) -> bool {
+        self.family() == other.family()
+    }
+
+    /// One language for all that can use each other's classes.
+    pub(crate) fn family(self) -> Self {
+        match self {
+            _ if self.is_js() => Language::JavaScript,
+            _ if self.is_c() => Language::Cpp,
+            _ if self.is_jvm() => Language::Java,
+            _ => self,
+        }
+    }
+
+    #[inline]
+    pub fn is_js(self) -> bool {
+        matches!(self, Language::TypeScript | Language::Tsx | Language::JavaScript)
+    }
+
+    /// Whether the type of a local is stored with the lines that it holds on.
+    #[inline]
+    pub fn types_on_lines(self) -> bool {
+        self.is_js() || self.binds_in_blocks() || matches!(self, Language::Cpp | Language::CSharp)
+    }
+
+    /// The parser binds its locals with `bind_in_block`.
+    #[inline]
+    pub fn binds_in_blocks(self) -> bool {
+        matches!(self, Language::Go | Language::Java | Language::Kotlin | Language::Rust | Language::Swift)
+    }
+
+    #[inline]
+    pub fn is_c(self) -> bool {
+        matches!(self, Language::C | Language::Cpp)
+    }
+
+    #[inline]
+    pub fn is_jvm(self) -> bool {
+        matches!(self, Language::Java | Language::Kotlin)
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -119,6 +187,8 @@ impl Language {
             Language::Cpp => "cpp",
             Language::Ruby => "ruby",
             Language::Php => "php",
+            Language::Kotlin => "kotlin",
+            Language::Swift => "swift",
             Language::PowerShell => "powershell",
             Language::Shell => "shell",
             Language::Sql => "sql",
@@ -141,6 +211,8 @@ impl Language {
             "cpp" => Language::Cpp,
             "ruby" => Language::Ruby,
             "php" => Language::Php,
+            "kotlin" => Language::Kotlin,
+            "swift" => Language::Swift,
             "powershell" => Language::PowerShell,
             "shell" => Language::Shell,
             "sql" => Language::Sql,
@@ -173,6 +245,8 @@ impl Language {
             Language::Sql => 14,
             Language::Markdown => 15,
             Language::Unknown => 16,
+            Language::Kotlin => 17,
+            Language::Swift => 18,
         }
     }
 
@@ -195,6 +269,8 @@ impl Language {
             13 => Language::Shell,
             14 => Language::Sql,
             15 => Language::Markdown,
+            17 => Language::Kotlin,
+            18 => Language::Swift,
             _ => Language::Unknown,
         }
     }
@@ -214,9 +290,40 @@ pub enum SymbolKind {
     Constant,
     Module,
     Heading,
+    Field,
+    Property,
+    Variable,
 }
 
 impl SymbolKind {
+    #[inline]
+    pub fn is_non_callable_member(&self) -> bool {
+        matches!(
+            self,
+            SymbolKind::Field | SymbolKind::Property | SymbolKind::Variable
+        )
+    }
+
+    /// A symbol with a value: a constant, variable, field or property.
+    pub fn has_value(&self) -> bool {
+        self.is_non_callable_member() || *self == SymbolKind::Constant
+    }
+
+    #[inline]
+    pub fn is_callable_or_type(&self) -> bool {
+        matches!(
+            self,
+            SymbolKind::Function
+                | SymbolKind::Method
+                | SymbolKind::Class
+                | SymbolKind::Struct
+                | SymbolKind::Interface
+                | SymbolKind::Trait
+                | SymbolKind::Enum
+                | SymbolKind::TypeAlias
+        )
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             SymbolKind::Function => "function",
@@ -230,6 +337,9 @@ impl SymbolKind {
             SymbolKind::Constant => "const",
             SymbolKind::Module => "module",
             SymbolKind::Heading => "heading",
+            SymbolKind::Field => "field",
+            SymbolKind::Property => "property",
+            SymbolKind::Variable => "var",
         }
     }
 
@@ -246,6 +356,9 @@ impl SymbolKind {
             "const" => SymbolKind::Constant,
             "module" => SymbolKind::Module,
             "heading" => SymbolKind::Heading,
+            "field" => SymbolKind::Field,
+            "property" => SymbolKind::Property,
+            "var" | "variable" => SymbolKind::Variable,
             _ => SymbolKind::Function,
         }
     }
@@ -264,6 +377,9 @@ impl SymbolKind {
             SymbolKind::Constant => 8,
             SymbolKind::Module => 9,
             SymbolKind::Heading => 10,
+            SymbolKind::Field => 11,
+            SymbolKind::Property => 12,
+            SymbolKind::Variable => 13,
         }
     }
 
@@ -281,6 +397,9 @@ impl SymbolKind {
             8 => SymbolKind::Constant,
             9 => SymbolKind::Module,
             10 => SymbolKind::Heading,
+            11 => SymbolKind::Field,
+            12 => SymbolKind::Property,
+            13 => SymbolKind::Variable,
             _ => SymbolKind::Function,
         }
     }
@@ -411,6 +530,16 @@ pub struct ParsedCall {
     pub receiver: Option<String>,
     pub callee_name: String,
     pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arg_count: Option<u8>,
+    /// Swift only: the call's argument shape, one comma-separated item per argument in order.
+    /// Each item is the argument label (`_` when unlabeled, `{` for an unlabeled trailing
+    /// closure) plus an optional `:` and shape code (`t` tuple literal, `c` closure, `a` array
+    /// literal, `e` a dictionary literal or an array whose elements are no tuples, `s` string
+    /// literal, `l` other literal). A leading `^` marks a call
+    /// written under `await`. In Kotlin they start with `@kargs:`, see `kotlin_overload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +555,21 @@ pub struct ParsedSymbol {
     pub exported: bool,
     pub is_test: bool,
     pub supertypes: Vec<String>,
+    /// For a function or method whose `signature` was cut before the end of its parameters or
+    /// return type: the length of that cut text, and the whole header it was cut from. A marker
+    /// (`@nested `) may since have been put before the cut text.
+    pub long_header: Option<Box<(usize, String)>>,
+}
+
+impl ParsedSymbol {
+    /// The signature with its header uncut: what argument counts and types are read from.
+    pub fn header(&self) -> std::borrow::Cow<'_, str> {
+        let Some((cut_len, full)) = self.long_header.as_deref() else {
+            return std::borrow::Cow::Borrowed(&self.signature);
+        };
+        let marker = self.signature.len().checked_sub(*cut_len).and_then(|n| self.signature.get(..n));
+        std::borrow::Cow::Owned(format!("{}{full}", marker.unwrap_or("")))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -451,6 +595,107 @@ pub struct ParsedFile {
     pub literals: Vec<(String, usize)>,
     /// Bounded full-file text indexed into `files_fts` for whole-file Okapi BM25 retrieval
     pub file_fts_text: String,
+    /// True when the tree-sitter parse tree contained one or more ERROR / MISSING nodes.
+    pub has_parse_error: bool,
+    /// Swift functions and inits: `(start_line, parameter list)` in `swift_args::SwiftSig`'s
+    /// stored form, read from the whole declaration (stored signatures are cut at 180 chars).
+    pub swift_params: Vec<(usize, Box<str>)>,
+    /// `extension Work: Provider`: the extended type and a protocol that it gets there.
+    pub extension_bases: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    GrammarLoad,
+    ParseFailed,
+    /// Parsing or reading the file's syntax tree panicked.
+    ParseCrashed,
+    /// The parser needed far more steps than any normal file of this size (see `parse_step_limit`).
+    ParseLimit,
+    TooLarge,
+    UnsupportedExtension,
+    ReadError,
+}
+
+impl SkipReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SkipReason::GrammarLoad => "grammar_load",
+            SkipReason::ParseFailed => "parse_failed",
+            SkipReason::ParseCrashed => "parse_crashed",
+            SkipReason::ParseLimit => "parse_limit",
+            SkipReason::TooLarge => "too_large",
+            SkipReason::UnsupportedExtension => "unsupported_extension",
+            SkipReason::ReadError => "read_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkippedSummary {
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_reason: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_language: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_paths: Vec<String>,
+}
+
+impl SkippedSummary {
+    pub const MAX_SAMPLE_PATHS: usize = 5;
+
+    pub fn record(&mut self, reason: SkipReason, language: Language, rel_path: Option<&str>) {
+        self.total += 1;
+        *self
+            .by_reason
+            .entry(reason.as_str().to_string())
+            .or_insert(0) += 1;
+        if language != Language::Unknown {
+            *self
+                .by_language
+                .entry(language.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+        if let Some(p) = rel_path {
+            if !p.is_empty() && reason != SkipReason::UnsupportedExtension {
+                self.sample_paths.push(p.to_string());
+            }
+        }
+    }
+
+    pub fn add_unsupported(&mut self, count: usize, sample_paths: &[String]) {
+        if count == 0 {
+            return;
+        }
+        self.total += count;
+        *self
+            .by_reason
+            .entry(SkipReason::UnsupportedExtension.as_str().to_string())
+            .or_insert(0) += count;
+        if self.sample_paths.is_empty() {
+            for p in sample_paths.iter().take(Self::MAX_SAMPLE_PATHS) {
+                self.sample_paths.push(p.clone());
+            }
+        }
+    }
+
+    pub fn finalize(&mut self) {
+        self.sample_paths.sort();
+        self.sample_paths.dedup();
+        self.sample_paths.truncate(Self::MAX_SAMPLE_PATHS);
+    }
+
+    /// Count of skips excluding routine `unsupported_extension` files.
+    pub fn unexpected_total(&self) -> usize {
+        let unsupported = self
+            .by_reason
+            .get(SkipReason::UnsupportedExtension.as_str())
+            .copied()
+            .unwrap_or(0);
+        self.total.saturating_sub(unsupported)
+    }
 }
 
 /// Intern common static edge detail strings into `Cow::Borrowed` to eliminate hundreds of
@@ -478,7 +723,10 @@ pub fn intern_edge_detail(s: &str) -> Cow<'static, str> {
         "local_fn_ref" => Cow::Borrowed("local_fn_ref"),
         "escaping_fn" => Cow::Borrowed("escaping_fn"),
         "nested_def" => Cow::Borrowed("nested_def"),
+        crate::graph::OBJECT_ENTRY => Cow::Borrowed(crate::graph::OBJECT_ENTRY),
         "self_method" => Cow::Borrowed("self_method"),
+        "self_attr" => Cow::Borrowed("self_attr"),
+        "inherited_self_attr" => Cow::Borrowed("inherited_self_attr"),
         "inherited_self_method" => Cow::Borrowed("inherited_self_method"),
         "super_method" => Cow::Borrowed("super_method"),
         "subclass_method" => Cow::Borrowed("subclass_method"),
@@ -493,6 +741,10 @@ pub fn intern_edge_detail(s: &str) -> Cow<'static, str> {
         "imported_ns_call" => Cow::Borrowed("imported_ns_call"),
         "unique_global" => Cow::Borrowed("unique_global"),
         "low_conf_global" => Cow::Borrowed("low_conf_global"),
+        "php_function" => Cow::Borrowed("php_function"),
+        "overload_ambiguous" => Cow::Borrowed("overload_ambiguous"),
+        "one_of_constructors" => Cow::Borrowed("one_of_constructors"),
+        "implicit_member" => Cow::Borrowed("implicit_member"),
         "static_class_ref" => Cow::Borrowed("static_class_ref"),
         "celery_task_call" => Cow::Borrowed("celery_task_call"),
         "py_property_self" => Cow::Borrowed("py_property_self"),
@@ -528,6 +780,14 @@ pub struct GraphEdge {
     pub detail: Cow<'static, str>,
 }
 
+impl GraphEdge {
+    /// A call or reference to a symbol from outside every function.
+    pub(crate) fn may_be_in_value(&self) -> bool {
+        let of_code = matches!(self.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::TestOf);
+        of_code && self.src_symbol_id.is_none() && self.dst_symbol_id.is_some() && self.line.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RankedSymbol {
     pub symbol: Symbol,
@@ -560,6 +820,10 @@ pub struct CallerFunctionGroup {
     /// At least one of these call sites links to the target by name only (see `ImpactCaller::name_only`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_only: bool,
+    /// Lines where this caller (a class) extends or implements the target: a subclass, not a
+    /// call site, so it is listed apart from `call_lines`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherit_lines: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -635,6 +899,10 @@ pub struct UnresolvedVerdict {
 pub struct ImpactReport {
     pub target: Symbol,
     pub coverage: String,
+    /// Why coverage is `partial` when no listed site explains it (an operator target, or calls in
+    /// a file the index skipped).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coverage_note: String,
     /// Distinct hop-1 callers (caller symbol, or file for module-level code) linked only by name.
     /// Any such caller makes `coverage` `partial`.
     #[serde(default)]
@@ -648,6 +916,9 @@ pub struct ImpactReport {
     pub other_matches: Vec<Symbol>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_match_counts: Vec<(usize, usize)>,
+    /// How many further symbols of the name each file has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_matches: Vec<(String, usize)>,
     pub hop1_callers: Vec<ImpactCaller>,
     pub prod_hop1_count: usize,
     pub test_hop1_count: usize,
@@ -657,6 +928,8 @@ pub struct ImpactReport {
     pub all_hop1_files: Vec<CallerFileSummary>,
     pub hop2_callers: Vec<ImpactCaller>,
     pub hop2_truncated: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constant_users: Vec<ConstantUsers>,
     pub hop3_callers: Vec<ImpactCaller>,
     pub deeper_count: usize,
     /// Compact 1-line Hop-4 production entry-point paths when the Hop-4 frontier is small (`1..=10`).
@@ -664,6 +937,109 @@ pub struct ImpactReport {
     pub forward_deps: Vec<Symbol>,
     /// Multi-hop production forward call chains (Hop 1..depth via `sym_out`) for `--direction callees|both`.
     pub forward_chains: Vec<String>,
+    /// Direct (Hop 1) callees in `forward_chains`, which has a chain for each line that calls one.
+    #[serde(default)]
+    pub forward_hop1: usize,
+    /// The function that the callees are those of, when the asked line starts one in the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callees_of: Option<InnerFunction>,
     pub tests: Vec<Symbol>,
     pub cochange_files: Vec<(String, f64)>,
+}
+
+/// A function in another one that is no symbol of its own: `handler` in `app.get({ handler: () => 1 })`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InnerFunction {
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+/// The files that import a constant whose value calls the `impact` target. What they do with it is
+/// no call of the target, but it depends on it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConstantUsers {
+    pub constant: String,
+    pub file_path: String,
+    pub line: usize,
+    pub prod_files: Vec<String>,
+    pub test_files: Vec<String>,
+}
+
+impl ImpactReport {
+    /// No caller is linked, and the index cannot say that there is none.
+    pub fn callers_unknown(&self) -> bool {
+        self.coverage == "partial" && self.prod_hop1_count == 0 && self.test_hop1_count == 0 && self.hop1_truncated == 0
+    }
+}
+
+/// Reverse searches for `::` and literal trims without the Two-Way searcher that a `&str`
+/// pattern builds on every call (Jellyfin: 376M instructions in `StrSearcher::new` alone).
+pub(crate) trait StrCc {
+    fn rsplit_once_cc(&self) -> Option<(&str, &str)>;
+    fn rsplit_cc(&self) -> RSplitCc<'_>;
+    fn trim_start_lit(&self, p: &str) -> &str;
+    fn trim_end_lit(&self, p: &str) -> &str;
+}
+pub(crate) struct RSplitCc<'a>(Option<&'a str>);
+#[inline]
+fn rfind_cc(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = b.len();
+    while i >= 2 {
+        if b[i - 2] != b':' {
+            i -= 2;
+        } else if b[i - 1] == b':' {
+            return Some(i - 2);
+        } else {
+            i -= 1;
+        }
+    }
+    None
+}
+impl<'a> Iterator for RSplitCc<'a> {
+    type Item = &'a str;
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        let s = self.0?;
+        match rfind_cc(s) {
+            Some(i) => {
+                self.0 = Some(&s[..i]);
+                Some(&s[i + 2..])
+            }
+            None => self.0.take(),
+        }
+    }
+}
+impl StrCc for str {
+    #[inline]
+    fn rsplit_once_cc(&self) -> Option<(&str, &str)> {
+        rfind_cc(self).map(|i| (&self[..i], &self[i + 2..]))
+    }
+    #[inline]
+    fn rsplit_cc(&self) -> RSplitCc<'_> {
+        RSplitCc(Some(self))
+    }
+    #[inline]
+    fn trim_start_lit(&self, p: &str) -> &str {
+        let mut s = self;
+        if p.is_empty() {
+            return s;
+        }
+        while let Some(r) = s.strip_prefix(p) {
+            s = r;
+        }
+        s
+    }
+    #[inline]
+    fn trim_end_lit(&self, p: &str) -> &str {
+        let mut s = self;
+        if p.is_empty() {
+            return s;
+        }
+        while let Some(r) = s.strip_suffix(p) {
+            s = r;
+        }
+        s
+    }
 }

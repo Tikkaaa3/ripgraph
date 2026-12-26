@@ -1,3 +1,7 @@
+use crate::call_result::CallResult;
+use crate::callblob::RawCall;
+use crate::graph::PathLink;
+use crate::model::StrCc as _;
 use crate::model::{EdgeKind, FileRecord, GraphEdge, Language, ParsedFile, Symbol, SymbolKind};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -7,15 +11,140 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod bindblob;
+mod skipped;
 mod sync;
 pub(crate) use sync::ChangeSet;
 pub(crate) mod interface;
 pub(crate) mod readagg;
 pub(crate) mod resblob;
 use interface::Fingerprints;
+pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "48";
+const SCHEMA_VERSION: &str = "158";
+
+/// Decode one file's calls and their results into `out`.
+fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
+    let first = out.len();
+    crate::callblob::decode(&unpack_blob(calls)?, file_id, out)?;
+    let results = unpack_blob(results.unwrap_or(&[]))?;
+    for (i, call) in out[first..].iter_mut().enumerate() {
+        call.result = crate::call_result::at(&results, i);
+    }
+    Ok(())
+}
+
+/// Methods that run when their type is built: a call names the type instead.
+pub(crate) fn is_constructor_name(name: &str) -> bool {
+    matches!(name, "__init__" | "constructor" | "init" | "initialize" | "__construct")
+}
+
+/// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
+pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {
+    format!("{alias}src_file_id IN ({files})")
+}
+
+/// Every row whose destination lies in `files` (SQL placeholders, written twice: use numbered
+/// ones, see `numbered_ph`). `idx_edges_dst_file` holds the rows without a destination symbol and
+/// every import; any other row lies in its destination symbol's file and is found through
+/// `idx_edges_dst_sym`. The two lookups are separate subqueries because, as one `OR`, SQLite
+/// reads the symbol-less side through `idx_edges_dst_sym` and walks every such row in the repo.
+pub(crate) fn edges_into_files(alias: &str, files: &str) -> String {
+    into_files(alias, files, None)
+}
+
+/// `edges_into_files` limited to the edge kinds `kinds` (a SQL list of kind codes).
+pub(crate) fn edges_into_files_of(alias: &str, files: &str, kinds: &str) -> String {
+    into_files(alias, files, Some(kinds))
+}
+
+fn into_files(alias: &str, files: &str, kinds: Option<&str>) -> String {
+    let imports = EdgeKind::Imports.as_code();
+    if kinds.is_some_and(|k| k.trim() == imports.to_string()) {
+        return format!(
+            "({alias}dst_file_id IN ({files}) AND ({alias}dst_symbol_id IS NULL OR {alias}kind = {imports}) \
+             AND {alias}kind = {imports})"
+        );
+    }
+    let (kx, ky) = match kinds {
+        Some(k) => (format!(" AND ex.kind IN ({k})"), format!(" AND ey.kind IN ({k})")),
+        None => (String::new(), String::new()),
+    };
+    format!(
+        "{alias}rowid IN (SELECT ex.rowid FROM edges ex \
+         WHERE ex.dst_symbol_id IN (SELECT id FROM symbols WHERE file_id IN ({files})) \
+         AND ex.kind != {imports}{kx} \
+         UNION ALL SELECT ey.rowid FROM edges ey INDEXED BY idx_edges_dst_file \
+         WHERE (ey.dst_symbol_id IS NULL OR ey.kind = {imports}) AND ey.dst_file_id IN ({files}){ky})"
+    )
+}
+
+/// `?1,?2,...,?n`: placeholders a query can repeat while binding each value once.
+pub(crate) fn numbered_ph(n: usize) -> String {
+    (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",")
+}
+
+/// Delete a file's edges that the symbol cascade does not reach (rows without a symbol id).
+fn delete_symbolless_file_edges(tx: &rusqlite::Transaction<'_>, file_id: i64) -> Result<()> {
+    tx.prepare_cached("DELETE FROM edges WHERE src_symbol_id IS NULL AND src_file_id = ?1")?
+        .execute(params![file_id])?;
+    tx.prepare_cached(
+        "DELETE FROM edges INDEXED BY idx_edges_dst_file WHERE dst_symbol_id IS NULL AND dst_file_id = ?1",
+    )?
+    .execute(params![file_id])?;
+    Ok(())
+}
 const BULK_BATCH_ROWS: usize = 64;
+
+// The high byte is reserved for compressed per-file records. Fingerprints are
+// computed over the logical bytes before compression, so sync sees the same inputs.
+const PACKED_BLOB: u8 = 0xff;
+const MAX_PACKED_INPUT: usize = 64 * 1024 * 1024;
+
+fn pack_blob(bytes: Vec<u8>) -> Vec<u8> {
+    if !(512..=MAX_PACKED_INPUT).contains(&bytes.len()) {
+        return bytes;
+    }
+    // Compress into a reused per-thread buffer and copy the result into an exact-size
+    // allocation: bulk ingest keeps every resolver blob alive until resolution, so
+    // the worst-case LZ4 bound must never become the retained capacity.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let max = lz4_flex::block::get_maximum_output_size(bytes.len());
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        if scratch.len() < max {
+            scratch.resize(max, 0);
+        }
+        let packed = match lz4_flex::block::compress_into(&bytes, &mut scratch[..max]) {
+            Ok(n) if n + 5 < bytes.len() => {
+                let mut packed = Vec::with_capacity(n + 5);
+                packed.push(PACKED_BLOB);
+                packed.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                packed.extend_from_slice(&scratch[..n]);
+                packed
+            }
+            _ => bytes,
+        };
+        // Do not let one huge file pin a large buffer on every worker thread.
+        if scratch.len() > 1 << 20 {
+            *scratch = Vec::new();
+        }
+        packed
+    })
+}
+
+fn unpack_blob(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+    if bytes.first() != Some(&PACKED_BLOB) {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let size = u32::from_le_bytes(bytes.get(1..5).context("truncated blob")?.try_into()?) as usize;
+    anyhow::ensure!((512..=MAX_PACKED_INPUT).contains(&size), "invalid blob length");
+    let mut raw = vec![0; size];
+    let n = lz4_flex::block::decompress_into(&bytes[5..], &mut raw)?;
+    anyhow::ensure!(n == size, "truncated compressed blob");
+    Ok(Cow::Owned(raw))
+}
 
 fn multi_insert_sql(prefix: &str, cols: usize, rows: usize) -> String {
     let mut sql = String::with_capacity(prefix.len() + rows * (cols * 2 + 3));
@@ -45,9 +174,12 @@ const EDGE_KIND_TRIGGERS_SQL: &str = "
     CREATE TRIGGER IF NOT EXISTS trg_edges_kind_ai AFTER INSERT ON edges BEGIN
         INSERT INTO edge_kind_counts (kind, n) VALUES (new.kind, 1)
         ON CONFLICT(kind) DO UPDATE SET n = n + 1;
+        INSERT INTO edge_kind_counts (kind, n) SELECT 7, 1 WHERE new.test_mirror = 1
+        ON CONFLICT(kind) DO UPDATE SET n = n + 1;
     END;
     CREATE TRIGGER IF NOT EXISTS trg_edges_kind_ad AFTER DELETE ON edges BEGIN
         UPDATE edge_kind_counts SET n = n - 1 WHERE kind = old.kind;
+        UPDATE edge_kind_counts SET n = n - 1 WHERE kind = 7 AND old.test_mirror = 1;
     END;
     CREATE TRIGGER IF NOT EXISTS trg_edges_kind_au AFTER UPDATE OF kind ON edges BEGIN
         UPDATE edge_kind_counts SET n = n - 1 WHERE kind = old.kind;
@@ -180,6 +312,7 @@ struct EdgeKey {
     weight: u64,
     line: Option<i64>,
     detail: Cow<'static, str>,
+    test_mirror: bool,
 }
 
 #[derive(Default)]
@@ -197,7 +330,7 @@ impl EdgeDiff {
     ) -> Result<()> {
         let sql = format!(
             "SELECT e.id, e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind,
-                    e.weight, e.line, d.text
+                    e.weight, e.line, d.text, e.test_mirror
              FROM edges e
              JOIN edge_details d ON d.id = e.detail_id
              WHERE {condition}"
@@ -219,14 +352,16 @@ impl EdgeDiff {
                 weight: row.get::<_, f64>(6)?.to_bits(),
                 line: row.get(7)?,
                 detail: crate::model::intern_edge_detail(row.get_ref(8)?.as_str()?),
+                test_mirror: row.get::<_, i64>(9)? != 0,
             };
             self.remaining.entry(key).or_default().push(id);
         }
         Ok(())
     }
 
-    fn keep(&mut self, edge: &ResolvedEdge) -> bool {
+    fn keep(&mut self, edge: &ResolvedEdge, test_mirror: bool) -> bool {
         let key = EdgeKey {
+            test_mirror,
             src: edge.src_file_id,
             dst: edge.dst_file_id,
             src_symbol: edge.src_symbol_id,
@@ -245,29 +380,165 @@ pub const SYM_FLAG_PROPERTY: u16 = 1 << 1;
 pub const SYM_FLAG_SETTER: u16 = 1 << 2;
 pub const SYM_FLAG_EXPORT_DEFAULT: u16 = 1 << 3;
 pub const SYM_FLAG_PUB_VIS: u16 = 1 << 4;
+/// Kotlin's use of that bit: a function that says `override`.
+pub const SYM_FLAG_KT_OVERRIDE: u16 = SYM_FLAG_PUB_VIS;
+/// And of a Kotlin class: the constructor in its header is private.
+pub const SYM_FLAG_KT_PRIVATE_CONSTRUCTOR: u16 = SYM_FLAG_PUB_VIS;
 pub const SYM_FLAG_RUST_SELF_PARAM: u16 = 1 << 5;
+/// Kotlin's use of that bit: an extension of a builtin type (`fun String.toPath()`), whose owner is
+/// the class it is declared in, if any.
+pub const SYM_FLAG_KT_EXT_BUILTIN: u16 = SYM_FLAG_RUST_SELF_PARAM;
 pub const SYM_FLAG_NESTED_LOCAL: u16 = 1 << 6;
 pub const SYM_FLAG_ESCAPING: u16 = 1 << 7;
 /// TS ambient declaration (`declare ...`, incl. members of `declare global {}` / `declare module`).
 pub const SYM_FLAG_AMBIENT: u16 = 1 << 8;
 pub const SYM_FLAG_TEST_NESTED: u16 = 1 << 9;
+pub const SYM_FLAG_HAS_ARITY: u16 = 1 << 10;
+pub const SYM_FLAG_KT_EXPECT: u16 = 1 << 11;
+pub const SYM_FLAG_KT_ACTUAL: u16 = 1 << 12;
+/// Resolver blob only: a Swift parameter list follows the symbol (`swift_args`).
+pub const SYM_FLAG_SWIFT_PARAMS: u16 = 1 << 13;
+/// Kotlin extension function (`fun Route.get(...)`).
+pub const SYM_FLAG_KT_EXT: u16 = 1 << 14;
+/// A method declared `static` (`public static <E> ImmutableSet<E> of()`).
+pub const SYM_FLAG_STATIC: u16 = 1 << 15;
 
 /// Lightweight symbol representation for `resolver.rs` (omits `doc`, duplicated `file_path`,
 /// and full `signature` strings — cuts resolver symbol memory by ~70%).
 pub struct ResolverSymbol {
     pub id: i64,
     pub file_id: i64,
-    pub name: String,
-    pub qualified_name: String,
+    pub names: SymNames,
     pub kind: SymbolKind,
-    pub start_line: usize,
-    pub end_line: usize,
+    pub start_line: u32,
+    pub end_line: u32,
     pub exported: bool,
     pub is_test: bool,
     pub flags: u16,
+    pub arity_min: u8,
+    pub arity_max: u8,
+    /// The language lets no other file use it (`interface::closed_to_other_files`).
+    pub file_private: bool,
+    /// One declaration of a C# `partial` class.
+    pub is_partial: bool,
+    /// How many type parameters a C# type or method has: `Policy<TResult>` is another class than `Policy`.
+    /// With `NAMES_ITS_TYPES` when a call of the method has to name them.
+    pub type_params: u8,
+}
+
+/// In `ResolverSymbol::type_params`: no parameter shows the type (`T Get<T>(Guid id)`).
+pub(crate) const NAMES_ITS_TYPES: u8 = 0x80;
+
+impl AsRef<ResolverSymbol> for ResolverSymbol {
+    fn as_ref(&self) -> &ResolverSymbol {
+        self
+    }
+}
+
+/// A symbol's qualified name and short name in one allocation. The short name is a suffix of the
+/// qualified name for nearly every symbol (Dify: all but one of 192k), so it is kept as an offset
+/// into it; otherwise it follows the qualified name in the same buffer. The resolver holds every
+/// symbol for the whole run, so one block instead of two per symbol is a large share of its heap.
+pub struct SymNames {
+    buf: Box<str>,
+    qn_len: u32,
+    /// Start of the short name. Equal to `qn_len` when the name is stored after the qualified name
+    /// (or is empty), then it runs to the end of `buf`.
+    name_off: u32,
+}
+
+impl SymNames {
+    pub fn new(name: &str, qualified_name: &str) -> Self {
+        let qn_len = u32::try_from(qualified_name.len()).expect("qualified name over 4 GiB");
+        if qualified_name.ends_with(name) {
+            // A valid UTF-8 suffix starts on a char boundary.
+            return SymNames {
+                buf: qualified_name.into(),
+                qn_len,
+                name_off: qn_len - name.len() as u32,
+            };
+        }
+        let mut buf = String::with_capacity(qualified_name.len() + name.len());
+        buf.push_str(qualified_name);
+        buf.push_str(name);
+        SymNames { buf: buf.into_boxed_str(), qn_len, name_off: qn_len }
+    }
+
+    #[inline]
+    pub fn qualified_name(&self) -> &str {
+        // SAFETY: `new` puts a whole string at `..qn_len`, so it ends on a char boundary.
+        unsafe { self.buf.get_unchecked(..self.qn_len as usize) }
+    }
+
+    #[inline]
+    pub fn name(&self) -> &str {
+        let end = if self.name_off == self.qn_len { self.buf.len() } else { self.qn_len as usize };
+        // SAFETY: `new` makes `name_off..end` a suffix of the qualified name or the appended name.
+        unsafe { self.buf.get_unchecked(self.name_off as usize..end) }
+    }
+}
+
+/// A function or method return type for the resolver: the symbol's names packed as in
+/// [`SymNames`] plus the type, two allocations instead of three and no second copy of the short
+/// name. Kept for the whole resolve, one per function or method with a known return type.
+pub struct FnReturn {
+    pub file_id: i64,
+    names: SymNames,
+    rty: Box<str>,
+}
+
+impl FnReturn {
+    pub fn new(file_id: i64, name: &str, qualified_name: &str, return_type: &str) -> Self {
+        FnReturn { file_id, names: SymNames::new(name, qualified_name), rty: return_type.into() }
+    }
+    #[inline]
+    pub fn name(&self) -> &str {
+        self.names.name()
+    }
+    #[inline]
+    pub fn qualified_name(&self) -> &str {
+        self.names.qualified_name()
+    }
+    #[inline]
+    pub fn return_type(&self) -> &str {
+        &self.rty
+    }
+}
+
+impl PartialEq for FnReturn {
+    fn eq(&self, o: &Self) -> bool {
+        self.file_id == o.file_id
+            && self.name() == o.name()
+            && self.qualified_name() == o.qualified_name()
+            && self.rty == o.rty
+    }
+}
+
+impl std::fmt::Debug for FnReturn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FnReturn")
+            .field("file_id", &self.file_id)
+            .field("name", &self.name())
+            .field("qualified_name", &self.qualified_name())
+            .field("return_type", &self.return_type())
+            .finish()
+    }
 }
 
 impl ResolverSymbol {
+    #[inline]
+    pub fn name(&self) -> &str {
+        self.names.name()
+    }
+    #[inline]
+    pub fn qualified_name(&self) -> &str {
+        self.names.qualified_name()
+    }
+    /// Whether the line is one of the symbol's.
+    #[inline]
+    pub fn spans(&self, line: usize) -> bool {
+        self.start_line as usize <= line && line <= self.end_line as usize
+    }
     #[inline]
     pub fn is_type_checking(&self) -> bool {
         (self.flags & SYM_FLAG_TYPE_CHECKING) != 0
@@ -294,7 +565,7 @@ impl ResolverSymbol {
     }
     #[inline]
     pub fn has_rust_self_param(&self) -> bool {
-        (self.flags & SYM_FLAG_RUST_SELF_PARAM) != 0
+        !self.is_kt_ext() && (self.flags & SYM_FLAG_RUST_SELF_PARAM) != 0
     }
     #[inline]
     pub fn is_nested_local(&self) -> bool {
@@ -307,6 +578,56 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_test_nested(&self) -> bool {
         (self.flags & SYM_FLAG_TEST_NESTED) != 0
+    }
+    #[inline]
+    pub fn is_kt_expect(&self) -> bool {
+        (self.flags & SYM_FLAG_KT_EXPECT) != 0
+    }
+    #[inline]
+    pub fn is_kt_actual(&self) -> bool {
+        (self.flags & SYM_FLAG_KT_ACTUAL) != 0
+    }
+    /// Only of a Kotlin symbol.
+    #[inline]
+    pub fn is_kt_override(&self) -> bool {
+        (self.flags & SYM_FLAG_KT_OVERRIDE) != 0
+    }
+    #[inline]
+    pub fn is_kt_ext(&self) -> bool {
+        (self.flags & SYM_FLAG_KT_EXT) != 0
+    }
+    #[inline]
+    pub fn is_kt_builtin_ext(&self) -> bool {
+        self.is_kt_ext() && (self.flags & SYM_FLAG_KT_EXT_BUILTIN) != 0
+    }
+    #[inline]
+    pub fn is_static(&self) -> bool {
+        (self.flags & SYM_FLAG_STATIC) != 0
+    }
+    #[inline]
+    pub fn matches_arity(&self, argc: u8) -> bool {
+        (self.flags & SYM_FLAG_HAS_ARITY) == 0 || self.kind == SymbolKind::Class || self.takes(argc)
+    }
+    /// The same, where a Kotlin class stands for the constructor in its header.
+    #[inline]
+    pub fn takes(&self, argc: u8) -> bool {
+        (self.flags & SYM_FLAG_HAS_ARITY) == 0 || argc >= self.arity_min && argc <= self.arity_max
+    }
+    pub(crate) fn type_param_count(&self) -> u8 {
+        self.type_params & !NAMES_ITS_TYPES
+    }
+    /// Whether a C# call that names this many types can mean the method.
+    pub(crate) fn takes_types(&self, named: u8) -> bool {
+        if named > 0 { self.type_param_count() == named } else { self.type_params & NAMES_ITS_TYPES == 0 }
+    }
+    /// `constructor(..)` in a class. Only of a Kotlin symbol.
+    pub fn is_kt_constructor(&self) -> bool {
+        let class = self.qualified_name().rsplit_once_cc().map_or("", |(class, _)| class);
+        self.kind == SymbolKind::Method && !self.is_kt_ext() && class.rsplit_cc().next() == Some(self.name())
+    }
+    /// Whether two declarations of one name can be versions of each other for two platforms.
+    pub fn same_params(&self, other: &Self) -> bool {
+        self.kind == other.kind && (self.kind == SymbolKind::Class || self.arity_max == other.arity_max)
     }
 }
 
@@ -322,10 +643,97 @@ pub struct ResolvedEdge {
     pub detail: Cow<'static, str>,
 }
 
-type EncodedEdgeRow = (i64, i64, Option<i64>, Option<i64>, i64, f64, Option<i64>, i64);
+// SQLite integers store common hundredths in one byte. Keep arbitrary weights
+// as REAL whenever conversion would change even one bit.
+fn stored_weight(w: f64) -> rusqlite::types::Value {
+    let code = (w * 100.0).round() as i64;
+    if (code as f64 / 100.0).to_bits() == w.to_bits() {
+        rusqlite::types::Value::Integer(code)
+    } else {
+        rusqlite::types::Value::Real(w)
+    }
+}
+
+type EncodedEdgeRow = (i64, i64, Option<i64>, Option<i64>, i64, f64, Option<i64>, i64, i64);
 
 const EDGE_INSERT_PREFIX: &str =
-    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)";
+    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id, test_mirror)";
+
+/// A test's call into non-test code is resolved as two edges: the `calls` (or, for a static class
+/// reference, `references`) edge and a `test_of` twin with the same ends and line. The twin is not
+/// stored; its parent row carries `test_mirror = 1` and readers rebuild it with `test_mirror_of`.
+const TEST_MIRROR_CALL: (EdgeKind, f64, &str) = (EdgeKind::Calls, 0.92, "test_call");
+const TEST_MIRROR_STATIC: (EdgeKind, f64, &str) = (EdgeKind::References, 0.90, "test_static_class_ref");
+
+/// The parent kind of a foldable `test_of` twin.
+fn test_mirror_parent_kind(e: &ResolvedEdge) -> Option<EdgeKind> {
+    if e.kind != EdgeKind::TestOf || e.dst_symbol_id.is_none() {
+        return None;
+    }
+    [TEST_MIRROR_CALL, TEST_MIRROR_STATIC]
+        .into_iter()
+        .find(|(_, w, d)| e.weight == *w && e.detail.as_ref() == *d)
+        .map(|(k, _, _)| k)
+}
+
+/// Row order of an edge query: the order the old full file indexes gave.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeOrder {
+    Any,
+    BySrcFile,
+    ByDstFileKind,
+}
+
+/// The `test_of` twin a `test_mirror` row stands for.
+pub(crate) fn test_mirror_of(parent: &GraphEdge) -> GraphEdge {
+    let (_, weight, detail) = if parent.kind == EdgeKind::Calls {
+        TEST_MIRROR_CALL
+    } else {
+        TEST_MIRROR_STATIC
+    };
+    GraphEdge {
+        src_file_id: parent.src_file_id,
+        dst_file_id: parent.dst_file_id,
+        src_symbol_id: parent.src_symbol_id,
+        dst_symbol_id: parent.dst_symbol_id,
+        kind: EdgeKind::TestOf,
+        weight,
+        line: parent.line,
+        detail: Cow::Borrowed(detail),
+    }
+}
+
+/// Pair each foldable twin with its parent: `marks[i]` is 1 for a parent that carries its twin,
+/// 2 for a twin left out, else 0. Edges arrive grouped by ends (`dedup_resolved_edges` order), so
+/// both sit in one run of equal `(files, symbols)`; a twin without a parent there stays a row.
+fn fold_test_mirrors(edges: &[ResolvedEdge], marks: &mut Vec<u8>) {
+    marks.clear();
+    marks.resize(edges.len(), 0);
+    let ends = |e: &ResolvedEdge| (e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id);
+    let mut start = 0;
+    while start < edges.len() {
+        let k = ends(&edges[start]);
+        let mut end = start + 1;
+        while end < edges.len() && ends(&edges[end]) == k {
+            end += 1;
+        }
+        if end - start >= 2 {
+            for m in start..end {
+                let Some(pk) = test_mirror_parent_kind(&edges[m]) else {
+                    continue;
+                };
+                let line = edges[m].line;
+                if let Some(p) = (start..end)
+                    .find(|&p| marks[p] == 0 && edges[p].kind == pk && edges[p].line == line)
+                {
+                    marks[p] = 1;
+                    marks[m] = 2;
+                }
+            }
+        }
+        start = end;
+    }
+}
 
 pub struct EdgeBatchWriter<'conn> {
     tx: rusqlite::Transaction<'conn>,
@@ -337,6 +745,8 @@ pub struct EdgeBatchWriter<'conn> {
     bulk_agg: Option<readagg::BulkAggAccumulator>,
     dirty_syms: std::collections::HashSet<i64>,
     dirty_srcs: std::collections::HashSet<i64>,
+    /// Reused `fold_test_mirrors` marks.
+    marks: Vec<u8>,
 }
 
 impl<'conn> EdgeBatchWriter<'conn> {
@@ -355,7 +765,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
             None
         };
         let batch_sql = if diff.is_none() {
-            multi_insert_sql(EDGE_INSERT_PREFIX, 8, BULK_BATCH_ROWS)
+            multi_insert_sql(EDGE_INSERT_PREFIX, 9, BULK_BATCH_ROWS)
         } else {
             String::new()
         };
@@ -369,6 +779,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
             bulk_agg,
             dirty_syms: std::collections::HashSet::new(),
             dirty_srcs: std::collections::HashSet::new(),
+            marks: Vec::new(),
         })
     }
 
@@ -376,15 +787,16 @@ impl<'conn> EdgeBatchWriter<'conn> {
         debug_assert_eq!(self.buf.len(), BULK_BATCH_ROWS);
         let mut stmt = self.tx.prepare_cached(&self.batch_sql)?;
         for (i, r) in self.buf.iter().enumerate() {
-            let base = i * 8;
+            let base = i * 9;
             stmt.raw_bind_parameter(base + 1, r.0)?;
             stmt.raw_bind_parameter(base + 2, r.1)?;
             stmt.raw_bind_parameter(base + 3, r.2)?;
             stmt.raw_bind_parameter(base + 4, r.3)?;
             stmt.raw_bind_parameter(base + 5, r.4)?;
-            stmt.raw_bind_parameter(base + 6, r.5)?;
+            stmt.raw_bind_parameter(base + 6, stored_weight(r.5))?;
             stmt.raw_bind_parameter(base + 7, r.6)?;
             stmt.raw_bind_parameter(base + 8, r.7)?;
+            stmt.raw_bind_parameter(base + 9, r.8)?;
         }
         stmt.raw_execute()?;
         self.buf.clear();
@@ -396,12 +808,20 @@ impl<'conn> EdgeBatchWriter<'conn> {
             return Ok(());
         }
         let mut stmt = self.tx.prepare_cached(
-            "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id, test_mirror)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for r in self.buf.drain(..) {
-            stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7])?;
+            stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7, r.8])?;
         }
+        Ok(())
+    }
+
+    /// The results of a file's calls (see `call_result`), in place of the stored ones.
+    pub(crate) fn write_call_results(&mut self, file_id: i64, results: Vec<u8>) -> Result<()> {
+        self.tx
+            .prepare_cached("INSERT OR REPLACE INTO call_results (file_id, blob) VALUES (?1, ?2)")?
+            .execute(params![file_id, pack_blob(results)])?;
         Ok(())
     }
 
@@ -409,10 +829,18 @@ impl<'conn> EdgeBatchWriter<'conn> {
         if edges.is_empty() {
             return Ok(());
         }
+        let mut marks = std::mem::take(&mut self.marks);
+        fold_test_mirrors(edges, &mut marks);
+        let res = self.write_marked_edges(edges, &marks);
+        self.marks = marks;
+        res
+    }
+
+    fn write_marked_edges(&mut self, edges: &[ResolvedEdge], marks: &[u8]) -> Result<()> {
         if self.diff.is_some() {
             let mut pending: Vec<EncodedEdgeRow> = Vec::new();
-            for e in edges {
-                if self.diff.as_mut().unwrap().keep(e) {
+            for (e, &mark) in edges.iter().zip(marks) {
+                if mark == 2 || self.diff.as_mut().unwrap().keep(e, mark == 1) {
                     continue;
                 }
                 let detail_id = self.details.get_or_insert(&self.tx, e.detail.as_ref())?;
@@ -425,15 +853,16 @@ impl<'conn> EdgeBatchWriter<'conn> {
                     e.weight,
                     e.line.map(|l| l as i64),
                     detail_id,
+                    i64::from(mark == 1),
                 ));
             }
             if !pending.is_empty() {
                 let mut stmt = self.tx.prepare_cached(
-                    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO edges (src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight_code, line, detail_id, test_mirror)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 for r in pending {
-                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7])?;
+                    stmt.execute(params![r.0, r.1, r.2, r.3, r.4, stored_weight(r.5), r.6, r.7, r.8])?;
                     if let Some(dst_sid) = r.3 {
                         self.dirty_syms.insert(dst_sid);
                     }
@@ -444,11 +873,15 @@ impl<'conn> EdgeBatchWriter<'conn> {
             }
             return Ok(());
         }
-        for e in edges {
+        for (e, &mark) in edges.iter().zip(marks) {
             let code = e.kind.as_code();
+            // Counts and read aggregates see the twin as the edge it stands for.
             self.kind_counts[code as usize] += 1;
             if let Some(ref mut agg) = self.bulk_agg {
                 agg.observe(e);
+            }
+            if mark == 2 {
+                continue;
             }
             let detail_id = self.details.get_or_insert(&self.tx, e.detail.as_ref())?;
             self.buf.push((
@@ -460,6 +893,7 @@ impl<'conn> EdgeBatchWriter<'conn> {
                 e.weight,
                 e.line.map(|l| l as i64),
                 detail_id,
+                i64::from(mark == 1),
             ));
             if self.buf.len() == BULK_BATCH_ROWS {
                 self.flush_full_batch()?;
@@ -632,12 +1066,12 @@ pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
         path_tokens,
         file_content_tokens,
         sym_tokens,
-        call_blob,
+        call_blob: pack_blob(call_blob),
         n_calls,
         call_names,
         py_prop_sets,
-        binding_blob,
-        resolver_blob,
+        binding_blob: pack_blob(binding_blob),
+        resolver_blob: pack_blob(resolver_blob),
     }
 }
 
@@ -651,6 +1085,32 @@ struct FtsFileBatch {
 // Rebuilds can move the edges table beyond 256 MiB. Let broad scans
 // read up to 1 GiB directly from the file without private page copies.
 const SCAN_MAPPING: &str = "PRAGMA mmap_size = 1073741824;";
+
+/// Which exported, non-test names `file_symbol_summary_for_arch` keeps per file.
+#[derive(Clone, Copy)]
+pub(crate) enum ExportedNames {
+    /// The first `n` in symbol id order.
+    FirstN(usize),
+    /// The `n` lexicographically smallest distinct names, kept sorted. Louvain cluster labels
+    /// rank names by (file PageRank, name) and take `CLUSTER_TOP_SYMBOLS` distinct ones, so a
+    /// file can never contribute a name beyond its own smallest `CLUSTER_TOP_SYMBOLS`.
+    SmallestDistinct(usize),
+}
+
+/// One `symbols` row borrowed from SQLite (see `GraphStore::for_each_symbol_lite`).
+pub struct SymbolLiteRow<'a> {
+    pub id: i64,
+    pub file_id: i64,
+    pub file_path: &'a str,
+    pub name: &'a str,
+    pub qualified_name: &'a str,
+    pub kind: SymbolKind,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: &'a str,
+    pub exported: bool,
+    pub is_test: bool,
+}
 
 pub struct GraphStore {
     conn: Connection,
@@ -878,7 +1338,6 @@ impl Drop for FkOffGuard<'_> {
 const INGEST_INDEXES_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_call_names_name ON call_names(callee_name);
     CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
-    CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
     CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
     CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
@@ -887,7 +1346,6 @@ const INGEST_INDEXES_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
     CREATE INDEX IF NOT EXISTS idx_bindings_file ON bindings(file_id);
     CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
-    CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
     CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
     CREATE INDEX IF NOT EXISTS idx_barrel_exports_src ON barrel_exports(src_file_id);
 ";
@@ -1204,16 +1662,19 @@ impl GraphStore {
     }
 
     /// W6 + W9: configure bulk mode (`synchronous=OFF`, `wal_autocheckpoint=0`,
-    /// `mmap_size=0`, 16 MiB page cache) during fresh/forced bulk indexing, restoring
+    /// `mmap_size=0`, 4 MiB page cache) during fresh/forced bulk indexing, restoring
     /// normal durability and autocheckpoint afterward.
     pub fn set_bulk_mode(&mut self, enabled: bool) -> Result<()> {
         if enabled {
+            // Bulk inserts append to rowid tables (secondary indexes are deferred), so a small
+            // cache writes as fast as a large one; 4 MiB instead of 16 MiB measured the same
+            // ingest time and a lower parse-phase peak.
             self.conn.execute_batch(
                 "
                 PRAGMA synchronous = OFF;
                 PRAGMA wal_autocheckpoint = 0;
                 PRAGMA mmap_size = 0;
-                PRAGMA cache_size = -16384;
+                PRAGMA cache_size = -4096;
                 ",
             )?;
         } else {
@@ -1261,6 +1722,8 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.symbol_caller_stats;
             DROP TABLE IF EXISTS main.resolver_inputs;
             DROP TABLE IF EXISTS main.dir_stats;
+            DROP TABLE IF EXISTS main.skipped_names;
+            DROP TABLE IF EXISTS main.skipped_files;
             DROP TABLE IF EXISTS main.edges;
             DROP TABLE IF EXISTS main.edge_details;
             DROP TABLE IF EXISTS main.edge_kind_counts;
@@ -1273,6 +1736,7 @@ impl GraphStore {
             DROP TABLE IF EXISTS main.py_prop_sets;
             DROP TABLE IF EXISTS main.call_names;
             DROP TABLE IF EXISTS main.file_calls;
+            DROP TABLE IF EXISTS main.call_results;
             DROP TABLE IF EXISTS main.calls_raw;
             DROP TABLE IF EXISTS main.imports;
             DROP TABLE IF EXISTS main.symbols_fts;
@@ -1360,12 +1824,15 @@ impl GraphStore {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("opening index builder connection {}", db_path.display()))?;
+        // 16 MiB also bounds each index sorter's in-memory run (it spills to temp files beyond
+        // that). The build overlaps resolver loading, whose peak a 64 MiB cache raised by ~48 MB
+        // on Dify without making the build finish sooner.
         conn.execute_batch(
             "
             PRAGMA synchronous = OFF;
             PRAGMA wal_autocheckpoint = 0;
             PRAGMA mmap_size = 0;
-            PRAGMA cache_size = -65536;
+            PRAGMA cache_size = -16384;
             PRAGMA busy_timeout = 5000;
             ",
         )?;
@@ -1416,7 +1883,8 @@ impl GraphStore {
                 size INTEGER NOT NULL DEFAULT 0,
                 line_count INTEGER NOT NULL,
                 is_test INTEGER NOT NULL DEFAULT 0,
-                is_module INTEGER NOT NULL DEFAULT 0
+                is_module INTEGER NOT NULL DEFAULT 0,
+                has_parse_error INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS symbols (
@@ -1445,6 +1913,11 @@ impl GraphStore {
             CREATE TABLE IF NOT EXISTS file_calls (
                 file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
                 n_calls INTEGER NOT NULL,
+                blob BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS call_results (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
                 blob BLOB NOT NULL
             );
 
@@ -1503,18 +1976,24 @@ impl GraphStore {
 
             CREATE TABLE IF NOT EXISTS edges (
                 id INTEGER PRIMARY KEY,
-                src_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                dst_file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                src_file_id INTEGER NOT NULL,
+                dst_file_id INTEGER NOT NULL,
                 src_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
                 dst_symbol_id INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
                 kind INTEGER NOT NULL,
-                weight REAL NOT NULL,
+                weight_code NOT NULL,
+                weight REAL GENERATED ALWAYS AS (
+                    CASE WHEN typeof(weight_code) = 'integer'
+                         THEN weight_code / 100.0 ELSE weight_code END
+                ) VIRTUAL,
                 line INTEGER,
-                detail_id INTEGER NOT NULL DEFAULT 0
+                detail_id INTEGER NOT NULL DEFAULT 0,
+                -- 1: this `calls` / `references` row from test code also stands for its `test_of`
+                -- twin (same ends and line), which is not stored; see `test_mirror_of`.
+                test_mirror INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
-            CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
             CREATE INDEX IF NOT EXISTS idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_symbols_qname_nocase ON symbols(qualified_name COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
@@ -1522,10 +2001,9 @@ impl GraphStore {
             CREATE INDEX IF NOT EXISTS idx_py_prop_sets_file ON py_prop_sets(file_id);
             CREATE INDEX IF NOT EXISTS idx_bindings_file ON bindings(file_id);
             CREATE INDEX IF NOT EXISTS idx_field_types_file ON field_types(file_id);
-            CREATE INDEX IF NOT EXISTS idx_field_types_name ON field_types(field_name);
             CREATE INDEX IF NOT EXISTS idx_supertypes_file ON supertypes(file_id);
             CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
-            CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
+            CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind) WHERE dst_symbol_id IS NULL OR kind = 3;
             CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
             CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
@@ -1553,6 +2031,21 @@ impl GraphStore {
                 mtime_ns INTEGER NOT NULL
             ) WITHOUT ROWID;
 
+            CREATE TABLE IF NOT EXISTS skipped_files (
+                id INTEGER PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                language TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS skipped_names (
+                name INTEGER NOT NULL,
+                file INTEGER NOT NULL,
+                PRIMARY KEY (name, file)
+            ) WITHOUT ROWID;
+
             CREATE TABLE IF NOT EXISTS cmd_cache (
                 key TEXT PRIMARY KEY,
                 graph_gen INTEGER NOT NULL,
@@ -1571,7 +2064,11 @@ impl GraphStore {
                 test_direct INTEGER NOT NULL,
                 test_import INTEGER NOT NULL,
                 prod_in_deg INTEGER NOT NULL,
-                total_in_deg INTEGER NOT NULL
+                total_in_deg INTEGER NOT NULL,
+                prod_weak INTEGER NOT NULL,
+                test_weak INTEGER NOT NULL,
+                prod_subclasses INTEGER NOT NULL,
+                test_subclasses INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS file_edge_agg (
@@ -1683,7 +2180,10 @@ impl GraphStore {
                 }
                 {
                     let mut st = tx.prepare_cached(
-                        "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id = ?1 AND src_file_id != ?1",
+                        &format!(
+                            "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.src_file_id != ?1",
+                            edges_into_files("e.", "?1")
+                        ),
                     )?;
                     let mut rows = st.query(params![id])?;
                     while let Some(r) = rows.next()? {
@@ -1695,6 +2195,7 @@ impl GraphStore {
                     params![id],
                 )?;
                 tx.execute("DELETE FROM fts.files_fts WHERE rowid = ?1", params![id])?;
+                delete_symbolless_file_edges(&tx, id)?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
                 removed += 1;
             }
@@ -1730,7 +2231,10 @@ impl GraphStore {
                 }
                 {
                     let mut st = tx.prepare_cached(
-                        "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id = ?1 AND src_file_id != ?1",
+                        &format!(
+                            "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.src_file_id != ?1",
+                            edges_into_files("e.", "?1")
+                        ),
                     )?;
                     let mut rows = st.query(params![id])?;
                     while let Some(r) = rows.next()? {
@@ -1742,6 +2246,7 @@ impl GraphStore {
                     params![id],
                 )?;
                 tx.execute("DELETE FROM fts.files_fts WHERE rowid = ?1", params![id])?;
+                delete_symbolless_file_edges(&tx, id)?;
                 tx.execute("DELETE FROM files WHERE id = ?1", params![id])?;
                 removed += 1;
             }
@@ -1831,10 +2336,10 @@ impl GraphStore {
             let mut del_lit_stmt = tx.prepare("DELETE FROM literals WHERE file_id = ?1")?;
             let mut del_sup_stmt = tx.prepare("DELETE FROM supertypes WHERE file_id = ?1")?;
             let mut upd_file_stmt = tx.prepare(
-                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, mtime_ns = ?5, size = ?6, line_count = ?7, is_test = ?8, is_module = ?9 WHERE id = ?1",
+                "UPDATE files SET language = ?2, hash = ?3, mtime = ?4, mtime_ns = ?5, size = ?6, line_count = ?7, is_test = ?8, is_module = ?9, has_parse_error = ?10 WHERE id = ?1",
             )?;
             let mut ins_file_stmt = tx.prepare(
-                "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module, has_parse_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             let mut file_fts_stmt = tx.prepare(
                 "INSERT INTO fts.files_fts (rowid, path_text, content_text) VALUES (?1, ?2, ?3)",
@@ -1957,7 +2462,8 @@ impl GraphStore {
                         pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 },
-                        if pf.is_es_module { 1 } else { 0 }
+                        if pf.is_es_module { 1 } else { 0 },
+                        if pf.has_parse_error { 1 } else { 0 }
                     ])?;
                     id
                 } else {
@@ -1970,7 +2476,8 @@ impl GraphStore {
                         pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 },
-                        if pf.is_es_module { 1 } else { 0 }
+                        if pf.is_es_module { 1 } else { 0 },
+                        if pf.has_parse_error { 1 } else { 0 }
                     ])?;
                     tx.last_insert_rowid()
                 };
@@ -2025,6 +2532,9 @@ impl GraphStore {
                     for sup in &s.supertypes {
                         sup_stmt.execute(params![file_id, s.qualified_name, sup])?;
                     }
+                }
+                for (class, base) in &pf.extension_bases {
+                    sup_stmt.execute(params![file_id, class, base])?;
                 }
                 save_inputs.execute(params![
                     file_id,
@@ -2121,7 +2631,8 @@ impl GraphStore {
         let fts_handle = std::thread::spawn(move || -> Result<()> {
             let mut fconn = Connection::open(&fts_path)
                 .with_context(|| format!("opening FTS writer db {}", fts_path.display()))?;
-            // W2 + W9: always-fresh FTS file uses MEMORY journal, mmap_size=0, 16 MiB cache during bulk.
+            // W2 + W9: always-fresh FTS file uses MEMORY journal, mmap_size=0, 4 MiB cache during bulk
+            // (FTS5 appends whole segments; a 16 MiB cache measured no faster).
             // If another handle keeps `index-fts.db` open in WAL mode (e.g. concurrent reader on Windows),
             // switching out of WAL returns SQLITE_BUSY; fall back cleanly to WAL mode in that case.
             let switched_to_memory = fconn
@@ -2132,7 +2643,7 @@ impl GraphStore {
                 "
                 PRAGMA synchronous = OFF;
                 PRAGMA temp_store = MEMORY;
-                PRAGMA cache_size = -16384;
+                PRAGMA cache_size = -4096;
                 PRAGMA mmap_size = 0;
                 ",
             )?;
@@ -2212,7 +2723,7 @@ impl GraphStore {
             {
                 let mut save_inputs = interface::writer(&tx)?;
                 let mut ins_file_stmt = tx.prepare(
-                    "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO files (path, language, hash, mtime, mtime_ns, size, line_count, is_test, is_module, has_parse_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
                 let mut sym_stmt = tx.prepare(
                     "INSERT INTO symbols (file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test)
@@ -2346,7 +2857,8 @@ impl GraphStore {
                         pf.file_size,
                         pf.line_count as i64,
                         if pf.is_test { 1 } else { 0 },
-                        if pf.is_es_module { 1 } else { 0 }
+                        if pf.is_es_module { 1 } else { 0 },
+                        if pf.has_parse_error { 1 } else { 0 }
                     ])?;
                     let file_id = tx.last_insert_rowid();
 
@@ -2395,17 +2907,17 @@ impl GraphStore {
                         }
                         for sup in s.supertypes {
                             sup_buf.push((file_id, s.qualified_name.clone(), sup));
-                            if sup_buf.len() == BULK_BATCH_ROWS {
-                                for (i, r) in sup_buf.iter().enumerate() {
-                                    let b = i * 3;
-                                    sup_batch.raw_bind_parameter(b + 1, r.0)?;
-                                    sup_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
-                                    sup_batch.raw_bind_parameter(b + 3, r.2.as_str())?;
-                                }
-                                sup_batch.raw_execute()?;
-                                sup_buf.clear();
-                            }
                         }
+                    }
+                    sup_buf.extend(pf.extension_bases.into_iter().map(|(class, base)| (file_id, class, base)));
+                    while sup_buf.len() >= BULK_BATCH_ROWS {
+                        for (i, r) in sup_buf.drain(..BULK_BATCH_ROWS).enumerate() {
+                            let b = i * 3;
+                            sup_batch.raw_bind_parameter(b + 1, r.0)?;
+                            sup_batch.raw_bind_parameter(b + 2, r.1.as_str())?;
+                            sup_batch.raw_bind_parameter(b + 3, r.2.as_str())?;
+                        }
+                        sup_batch.raw_execute()?;
                     }
                     save_inputs.execute(params![
                         file_id,
@@ -2622,6 +3134,17 @@ impl GraphStore {
 
     /// R-d: take the compact per-file S2 blobs captured during bulk ingest (emptying the cache).
     pub(crate) fn take_bulk_resolver_blobs(&mut self) -> Vec<(FileRecord, i64, Vec<u8>)> {
+        #[cfg(feature = "memprof")]
+        {
+            let b = &self.last_bulk_resolver_blobs;
+            let len: usize = b.iter().map(|x| x.2.len()).sum();
+            let cap: usize = b.iter().map(|x| x.2.capacity()).sum();
+            let paths: usize = b.iter().map(|x| x.0.path.capacity()).sum();
+            eprintln!(
+                "[memprof] bulk_blobs n={} vec_cap={} blob_len={} blob_cap={} path_cap={}",
+                b.len(), b.capacity(), len, cap, paths
+            );
+        }
         std::mem::take(&mut self.last_bulk_resolver_blobs)
     }
 
@@ -2678,7 +3201,7 @@ impl GraphStore {
             writer.tx.execute_batch(
                 "
                 CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
-                CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
+                CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind) WHERE dst_symbol_id IS NULL OR kind = 3;
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
@@ -2806,7 +3329,7 @@ impl GraphStore {
             writer.tx.execute_batch(
                 "
                 CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
-                CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind);
+                CREATE INDEX IF NOT EXISTS idx_edges_dst_file ON edges(dst_file_id, kind) WHERE dst_symbol_id IS NULL OR kind = 3;
                 CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_dst_sym ON edges(dst_symbol_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_edges_kind_rare ON edges(kind) WHERE kind = 1 OR kind = 4 OR kind = 6;
@@ -2840,13 +3363,16 @@ impl GraphStore {
         let cochange_code = EdgeKind::CoChange.as_code();
         let route_code = EdgeKind::RouteLink.as_code();
         for chunk in replace_src_fids.chunks(400) {
-            let ph = vec!["?"; chunk.len()].join(",");
-            let cond = format!("e.src_file_id IN ({ph}) AND e.kind != {cochange_code}");
+            let ph = numbered_ph(chunk.len());
+            let cond = format!("{} AND e.kind != {cochange_code}", edges_from_files("e.", &ph));
             diff.load(&tx, &cond, chunk, &mut seen)?;
         }
         for chunk in clear_route_dst_fids.chunks(400) {
-            let ph = vec!["?"; chunk.len()].join(",");
-            let cond = format!("e.dst_file_id IN ({ph}) AND e.kind = {route_code}");
+            let ph = numbered_ph(chunk.len());
+            let cond = format!(
+                "{} AND e.kind = {route_code}",
+                edges_into_files_of("e.", &ph, &route_code.to_string())
+            );
             diff.load(&tx, &cond, chunk, &mut seen)?;
         }
         drop(seen);
@@ -2875,16 +3401,19 @@ impl GraphStore {
         writer.finish_diff()
     }
 
+    fn has_resolver_inputs(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='resolver_inputs')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// S2: load all files and their compact per-file resolver blobs in one table scan.
     /// Returns `Ok(None)` if `resolver_inputs` is absent or any file lacks an S2 blob,
     /// allowing fallback to the legacy 6-table loader (e.g., tests dropping `resolver_inputs`).
     pub(crate) fn load_resolver_blobs(&self) -> Result<Option<Vec<(FileRecord, i64, Vec<u8>)>>> {
-        let has_table: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='resolver_inputs')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_table {
+        if !self.has_resolver_inputs()? {
             return Ok(None);
         }
         let mut stmt = self.conn.prepare(
@@ -2935,7 +3464,7 @@ impl GraphStore {
             let mut rows = call_stmt.query(params![min_fid, max_fid])?;
             while let Some(r) = rows.next()? {
                 let fid: i64 = r.get(0)?;
-                let blob = r.get_ref(1)?.as_blob()?.to_vec();
+                let blob = unpack_blob(r.get_ref(1)?.as_blob()?)?.into_owned();
                 calls.push((fid, blob));
             }
         }
@@ -2944,7 +3473,7 @@ impl GraphStore {
             let mut rows = bind_stmt.query(params![min_fid, max_fid])?;
             while let Some(r) = rows.next()? {
                 let fid: i64 = r.get(0)?;
-                let blob = r.get_ref(1)?.as_blob()?.to_vec();
+                let blob = unpack_blob(r.get_ref(1)?.as_blob()?)?.into_owned();
                 binds.push((fid, blob));
             }
         }
@@ -2990,7 +3519,10 @@ impl GraphStore {
                 .query_row(params![fid], |r| Ok(r.get_ref(0)?.as_blob()?.to_vec()))
                 .optional()?
                 .unwrap_or_default();
-            out.push((fid, cblob, bblob));
+            let unpack = |v: Vec<u8>| -> Result<Vec<u8>> {
+                if v.first() == Some(&PACKED_BLOB) { Ok(unpack_blob(&v)?.into_owned()) } else { Ok(v) }
+            };
+            out.push((fid, unpack(cblob)?, unpack(bblob)?));
         }
         Ok(out)
     }
@@ -3003,15 +3535,21 @@ impl GraphStore {
     ) -> Result<(
         Vec<ResolverSymbol>,
         Vec<(i64, i64, usize, String, String)>,
-        Vec<(i64, String, String, String)>,
+        Vec<FnReturn>,
+        Vec<(i64, String)>,
     )> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, signature, doc, exported, is_test
-             FROM symbols",
+            "SELECT s.id, s.file_id, s.name, s.qualified_name, s.kind, s.start_line, s.end_line,
+                    s.signature, s.doc, s.exported, s.is_test, f.language
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id",
         )?;
         let mut syms = Vec::new();
         let mut headings = Vec::new();
         let mut fn_returns = Vec::new();
+        let mut csharp_returns = Vec::new();
+        let mut partial_classes: std::collections::HashSet<(i64, String)> = Default::default();
+        let mut self_params: std::collections::HashMap<(i64, String), String> = Default::default();
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
@@ -3024,31 +3562,95 @@ impl GraphStore {
             let sig: String = r.get(7)?;
             let exported = r.get::<_, i64>(9)? != 0;
             let is_test = r.get::<_, i64>(10)? != 0;
+            let lang = Language::from_str(&r.get::<_, String>(11)?);
 
             if kind == SymbolKind::Heading {
                 let doc: String = r.get(8)?;
                 headings.push((file_id, id, start_line, name.clone(), doc));
             }
 
-            let (flags, return_type) = interface::signature_inputs(kind, &sig);
+            let (mut flags, return_type) = interface::signature_inputs(kind, &sig);
+        let return_type = if lang == Language::Swift && matches!(kind, SymbolKind::Function | SymbolKind::Method) {
+            interface::swift_return_type(&sig)
+        } else { return_type };
+        let return_type = if return_type.is_none() && lang == Language::Php && matches!(kind, SymbolKind::Function | SymbolKind::Method) {
+            interface::php_return_type(&sig, r.get_ref(8)?.as_str()?)
+        } else if return_type.is_none() && lang == Language::CSharp && kind == SymbolKind::Method {
+            interface::csharp_return_type(&sig, &name)
+        } else if return_type.is_none() && lang == Language::Java && kind == SymbolKind::Method {
+            interface::java_return_type(&sig, &name)
+        } else if return_type.is_none() && lang == Language::Kotlin && kind == SymbolKind::Variable && !qualified_name.contains("::") {
+            interface::kotlin_val_type(&sig, &name)
+        } else { return_type };
+            let (arity_min, arity_max) = if matches!(
+                lang,
+                Language::Java | Language::CSharp | Language::Cpp | Language::C | Language::Kotlin
+            ) {
+                if let Some((amin, amax)) = interface::parse_param_arity(lang, kind, &sig) {
+                    flags |= SYM_FLAG_HAS_ARITY;
+                    (amin, amax)
+                } else if let Some((amin, amax, hidden)) = interface::kotlin_constructor(lang, kind, &sig) {
+                    flags |= SYM_FLAG_HAS_ARITY | hidden;
+                    (amin, amax)
+                } else {
+                    (0, u8::MAX)
+                }
+            } else {
+                (0, u8::MAX)
+            };
             if let Some(rty) = return_type {
-                fn_returns.push((file_id, name.clone(), qualified_name.clone(), rty));
+                if lang != Language::CSharp || interface::is_plain_type(&rty) {
+                    fn_returns.push(FnReturn::new(file_id, &name, &qualified_name, &rty));
+                }
+                if lang == Language::CSharp {
+                    csharp_returns.push((id, rty));
+                }
             }
 
+            if matches!(lang, Language::Java | Language::Kotlin)
+                && matches!(kind, SymbolKind::Class | SymbolKind::Interface)
+            {
+                if let Some(param) = interface::self_type_param(&sig, &name) {
+                    self_params.insert((file_id, qualified_name.clone()), param.to_string());
+                }
+            }
+
+            let is_partial = interface::is_partial_class(lang, kind, &sig);
+            if is_partial {
+                partial_classes.insert((file_id, qualified_name.clone()));
+            }
             syms.push(ResolverSymbol {
+                is_partial,
+                type_params: interface::csharp_type_params(lang, kind, &sig, &name),
+                file_private: interface::closed_to_other_files(lang, &sig),
                 id,
                 file_id,
-                name,
-                qualified_name,
+                names: SymNames::new(&name, &qualified_name),
                 kind,
-                start_line,
-                end_line,
+                start_line: start_line as u32,
+                end_line: end_line as u32,
                 exported,
                 is_test,
                 flags,
+                arity_min,
+                arity_max,
             });
         }
-        Ok((syms, headings, fn_returns))
+        if !partial_classes.is_empty() {
+            for s in syms.iter_mut().filter(|s| s.file_private) {
+                let owner = s.qualified_name().rsplit_once_cc().map_or("", |(o, _)| o);
+                s.file_private = !partial_classes.contains(&(s.file_id, owner.to_string()));
+            }
+        }
+        if !self_params.is_empty() {
+            for f in &mut fn_returns {
+                let owner = f.qualified_name().rsplit_once_cc().map_or("", |(o, _)| o);
+                if self_params.get(&(f.file_id, owner.to_string())).is_some_and(|p| **p == *f.rty) {
+                    f.rty = "Self".into();
+                }
+            }
+        }
+        Ok((syms, headings, fn_returns, csharp_returns))
     }
 
     /// Load `doc` prose only for Markdown `heading` symbol IDs using batched primary-key
@@ -3169,25 +3771,6 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Stream decoded calls for a contiguous `file_id` range from `file_calls` blobs.
-    pub fn raw_calls_for_file_id_range(
-        &self,
-        min_fid: i64,
-        max_fid: i64,
-    ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT file_id, blob FROM file_calls WHERE file_id BETWEEN ?1 AND ?2 ORDER BY file_id",
-        )?;
-        let mut rows = stmt.query(params![min_fid, max_fid])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            let fid: i64 = r.get(0)?;
-            let blob = r.get_ref(1)?.as_blob()?;
-            crate::callblob::decode(blob, fid, &mut out)?;
-        }
-        Ok(out)
-    }
-
     /// Stream function-scoped bindings for a contiguous `file_id` range from `file_bindings` blobs,
     /// nested as `file_id -> scope_qname -> var_name -> type_hint` for zero-alloc `&str` lookups.
     pub fn raw_fn_bindings_for_file_id_range(
@@ -3203,7 +3786,7 @@ impl GraphStore {
         while let Some(r) = rows.next()? {
             let fid: i64 = r.get(0)?;
             let blob = r.get_ref(1)?.as_blob()?;
-            bindblob::decode_into(blob, map.entry(fid).or_default())?;
+            bindblob::decode_into(&unpack_blob(blob)?, map.entry(fid).or_default())?;
         }
         Ok(map)
     }
@@ -3221,7 +3804,7 @@ impl GraphStore {
             let mut rows = stmt.query(params![fid])?;
             while let Some(r) = rows.next()? {
                 let blob = r.get_ref(0)?.as_blob()?;
-                bindblob::decode_into(blob, map.entry(fid).or_default())?;
+                bindblob::decode_into(&unpack_blob(blob)?, map.entry(fid).or_default())?;
             }
         }
         Ok(map)
@@ -3350,10 +3933,9 @@ impl GraphStore {
             if chunk.is_empty() {
                 continue;
             }
-            let ph = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id IN ({}) AND kind != 1",
-                ph
+                "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.kind != 1",
+                edges_into_files("e.", &numbered_ph(chunk.len()))
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -3372,10 +3954,9 @@ impl GraphStore {
                 }
                 let mut next = Vec::new();
                 for chunk in frontier.chunks(400) {
-                    let ph = vec!["?"; chunk.len()].join(",");
                     let sql = format!(
-                        "SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id IN ({}) AND kind = 3",
-                        ph
+                        "SELECT DISTINCT e.src_file_id FROM edges e WHERE {} AND e.kind = 3",
+                        edges_into_files_of("e.", &numbered_ph(chunk.len()), "3")
                     );
                     let mut stmt = self.conn.prepare(&sql)?;
                     let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -3414,17 +3995,15 @@ impl GraphStore {
             for r in rows {
                 out.insert(r?);
             }
-            let sup_sql = format!(
-                "SELECT DISTINCT file_id FROM supertypes WHERE supertype_name IN ({})",
-                ph
-            );
-            let mut sstmt = self.conn.prepare(&sup_sql)?;
-            let srows = sstmt.query_map(
-                rusqlite::params_from_iter(chunk.iter().map(|s| s.as_str())),
-                |r| r.get::<_, i64>(0),
-            )?;
-            for r in srows {
-                out.insert(r?);
+        }
+        // A base may be written with its module or outer class (`models.Model`).
+        let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut stmt = self.conn.prepare("SELECT file_id, supertype_name FROM supertypes")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let base = row.get_ref(1)?.as_str()?;
+            if base.split(|c: char| matches!(c, ':' | '.' | '\\')).any(|part| names.contains(part)) {
+                out.insert(row.get(0)?);
             }
         }
         Ok(out.into_iter().collect())
@@ -3502,6 +4081,28 @@ impl GraphStore {
     }
 
     pub fn counts(&self) -> Result<(usize, usize, usize)> {
+        // COUNT(*) walks the smallest covering index of files and symbols. On an unmapped
+        // connection every page it reads stays in the page cache (3.3 MB for 15k files and
+        // 190k symbols), the largest single cost of a one-file sync. Each page is read once,
+        // so a small cache does the same I/O. Never shrink inside a write transaction:
+        // dirty pages would spill.
+        let shrink = self.conn.is_autocommit();
+        let prev: i64 = if shrink {
+            self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?
+        } else {
+            0
+        };
+        if shrink {
+            self.conn.execute_batch("PRAGMA cache_size = -256")?;
+        }
+        let row = self.counts_query();
+        if shrink {
+            self.conn.execute_batch(&format!("PRAGMA cache_size = {prev}"))?;
+        }
+        row
+    }
+
+    fn counts_query(&self) -> Result<(usize, usize, usize)> {
         let row = self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM files), (SELECT COUNT(*) FROM symbols), (SELECT COALESCE(SUM(n), 0) FROM edge_kind_counts)",
             [],
@@ -3582,75 +4183,44 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// Leaner symbol loader (Phase 5.2): avoids SQL `JOIN files` and skips `doc` (and optionally
-    /// `signature`), filling `file_path` from the already-loaded `files` slice. Preserves
-    /// per-file `start_line` ordering.
-    pub fn all_symbols_lite(
+    /// Streams every symbol of a file in `files` without materializing it (doc skipped),
+    /// borrowing text from the SQLite row, in per-file `start_line` order. `ui` keeps only
+    /// counts and bounded selections, so holding 190k owned `Symbol`s (~77 MB) is not needed.
+    pub fn for_each_symbol_lite(
         &self,
         files: &[FileRecord],
-        include_signature: bool,
-    ) -> Result<Vec<Symbol>> {
+        mut visit: impl FnMut(SymbolLiteRow<'_>),
+    ) -> Result<()> {
         let mut path_by_fid: HashMap<i64, &str> = HashMap::with_capacity(files.len());
         for f in files {
             path_by_fid.insert(f.id, f.path.as_str());
         }
-        let mut out = Vec::new();
-        if include_signature {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, signature, exported, is_test
-                 FROM symbols
-                 ORDER BY file_id, start_line",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let file_id: i64 = r.get(1)?;
-                let Some(&fp) = path_by_fid.get(&file_id) else {
-                    continue;
-                };
-                out.push(Symbol {
-                    id: r.get(0)?,
-                    file_id,
-                    file_path: fp.to_string(),
-                    name: r.get(2)?,
-                    qualified_name: r.get(3)?,
-                    kind: SymbolKind::from_str(r.get_ref(4)?.as_str()?),
-                    start_line: r.get::<_, i64>(5)? as usize,
-                    end_line: r.get::<_, i64>(6)? as usize,
-                    signature: r.get(7)?,
-                    doc: String::new(),
-                    exported: r.get::<_, i64>(8)? != 0,
-                    is_test: r.get::<_, i64>(9)? != 0,
-                });
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, exported, is_test
-                 FROM symbols
-                 ORDER BY file_id, start_line",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let file_id: i64 = r.get(1)?;
-                let Some(&fp) = path_by_fid.get(&file_id) else {
-                    continue;
-                };
-                out.push(Symbol {
-                    id: r.get(0)?,
-                    file_id,
-                    file_path: fp.to_string(),
-                    name: r.get(2)?,
-                    qualified_name: r.get(3)?,
-                    kind: SymbolKind::from_str(r.get_ref(4)?.as_str()?),
-                    start_line: r.get::<_, i64>(5)? as usize,
-                    end_line: r.get::<_, i64>(6)? as usize,
-                    signature: String::new(),
-                    doc: String::new(),
-                    exported: r.get::<_, i64>(7)? != 0,
-                    is_test: r.get::<_, i64>(8)? != 0,
-                });
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_id, name, qualified_name, kind, start_line, end_line, signature, exported, is_test
+             FROM symbols
+             ORDER BY file_id, start_line",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let file_id: i64 = r.get(1)?;
+            let Some(&file_path) = path_by_fid.get(&file_id) else {
+                continue;
+            };
+            visit(SymbolLiteRow {
+                id: r.get(0)?,
+                file_id,
+                file_path,
+                name: r.get_ref(2)?.as_str()?,
+                qualified_name: r.get_ref(3)?.as_str()?,
+                kind: SymbolKind::from_str(r.get_ref(4)?.as_str()?),
+                start_line: r.get::<_, i64>(5)? as usize,
+                end_line: r.get::<_, i64>(6)? as usize,
+                signature: r.get_ref(7)?.as_str()?,
+                exported: r.get::<_, i64>(8)? != 0,
+                is_test: r.get::<_, i64>(9)? != 0,
+            });
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn file_count(&self) -> Result<usize> {
@@ -3721,13 +4291,27 @@ impl GraphStore {
         }
         let chunk = &file_ids[..file_ids.len().min(200)];
         let in_set: std::collections::HashSet<i64> = chunk.iter().copied().collect();
-        let ph = vec!["?"; chunk.len()].join(",");
+        let ph = numbered_ph(chunk.len());
         let mut out: Vec<GraphEdge> = Vec::new();
         for outgoing in [true, false] {
             let col = if outgoing { "src_file_id" } else { "dst_file_id" };
+            let in_files = |ph: &str| {
+                if outgoing {
+                    edges_from_files("e.", ph)
+                } else {
+                    edges_into_files("e.", ph)
+                }
+            };
+            // Same row order as the old full `(src_file_id)` / `(dst_file_id, kind)` indexes.
+            let order = if outgoing {
+                EdgeOrder::BySrcFile
+            } else {
+                EdgeOrder::ByDstFileKind
+            };
             let counts: HashMap<i64, usize> = {
                 let sql = format!(
-                    "SELECT {col}, count(*) FROM edges WHERE {col} IN ({ph}) GROUP BY {col}"
+                    "SELECT e.{col}, count(*) + sum(e.test_mirror) FROM edges e WHERE {} GROUP BY e.{col}",
+                    in_files(&ph)
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -3754,13 +4338,13 @@ impl GraphStore {
             // Incoming edges whose source is in the set were already taken as outgoing edges.
             let skip_dup = |e: &GraphEdge| !outgoing && in_set.contains(&e.src_file_id);
             for c in whole.chunks(500) {
-                let ph = vec!["?"; c.len()].join(",");
-                let mut part = self.edges_where(&format!("e.{col} IN ({ph})"), c)?;
+                let ph = numbered_ph(c.len());
+                let mut part = self.edges_where(&in_files(&ph), order, c)?;
                 part.retain(|e| !skip_dup(e));
                 out.extend(part);
             }
             if let Some(fid) = cut {
-                let mut part = self.edges_where(&format!("e.{col} = ?"), &[fid])?;
+                let mut part = self.edges_where(&in_files("?1"), order, &[fid])?;
                 part.retain(|e| !skip_dup(e));
                 let peer = |e: &GraphEdge| if outgoing { e.dst_file_id } else { e.src_file_id };
                 let rank = |a: &GraphEdge, b: &GraphEdge| {
@@ -3799,19 +4383,151 @@ impl GraphStore {
         Ok(out)
     }
 
-    fn edges_where(&self, cond: &str, params: &[i64]) -> Result<Vec<GraphEdge>> {
+    fn edges_where(&self, cond: &str, order: EdgeOrder, params: &[i64]) -> Result<Vec<GraphEdge>> {
+        self.read_edges(cond, order, None, rusqlite::params_from_iter(params.iter()))
+    }
+
+    /// Edge rows matching `cond` (over `edges e` joined to `edge_details d`), with the `test_of`
+    /// twin of each `test_mirror` row rebuilt. `kinds` lists the wanted kind codes (`None`: all);
+    /// `order` is the row order `cond` asks for, which a twin keeps as if it were stored.
+    fn read_edges<P: rusqlite::Params>(
+        &self,
+        cond: &str,
+        order: EdgeOrder,
+        kinds: Option<&str>,
+        params: P,
+    ) -> Result<Vec<GraphEdge>> {
+        let mut out = Vec::new();
+        self.read_edges_into(&mut out, cond, order, kinds, &|_| true, params)?;
+        Ok(out)
+    }
+
+    /// `read_edges`, appended to `out` (no second buffer for a caller collecting chunks), keeping
+    /// only the edges `keep` accepts.
+    fn read_edges_into<P: rusqlite::Params>(
+        &self,
+        out: &mut Vec<GraphEdge>,
+        cond: &str,
+        order: EdgeOrder,
+        kinds: Option<&str>,
+        keep_edge: &dyn Fn(&GraphEdge) -> bool,
+        params: P,
+    ) -> Result<()> {
+        let start = out.len();
+        let wanted: Option<Vec<i64>> =
+            kinds.map(|k| k.split(',').filter_map(|c| c.trim().parse().ok()).collect());
+        let twins = wanted.as_ref().is_none_or(|w| w.contains(&EdgeKind::TestOf.as_code()));
+        let kind_filter = match (kinds, twins) {
+            (None, _) => String::new(),
+            (Some(k), false) => format!(" AND e.kind IN ({k})"),
+            (Some(k), true) => format!(" AND (e.kind IN ({k}) OR e.test_mirror = 1)"),
+        };
+        let order_sql = match order {
+            EdgeOrder::Any => "",
+            EdgeOrder::BySrcFile => " ORDER BY e.src_file_id, e.id",
+            EdgeOrder::ByDstFileKind => " ORDER BY e.dst_file_id, e.kind, e.id",
+        };
         let sql = format!(
-            "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
+            "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text, e.test_mirror
              FROM edges e
              JOIN edge_details d ON d.id = e.detail_id
-             WHERE {cond}"
+             WHERE {cond}{kind_filter}{order_sql}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_edge)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let mut rows = stmt.query(params)?;
+        let mut any_twin = false;
+        while let Some(r) = rows.next()? {
+            let e = Self::row_to_edge(r)?;
+            let mirror = twins && r.get::<_, i64>(8)? != 0;
+            if !keep_edge(&e) {
+                continue;
+            }
+            let keep = wanted.as_ref().is_none_or(|w| w.contains(&e.kind.as_code()));
+            let twin = mirror.then(|| test_mirror_of(&e));
+            if keep {
+                out.push(e);
+            }
+            if let Some(t) = twin {
+                any_twin = true;
+                out.push(t);
+            }
+        }
+        // By `(dst_file_id, kind)` a twin goes after the other kinds of its file, in row order
+        // (a stable sort keeps the row order within each group).
+        if order == EdgeOrder::ByDstFileKind && any_twin {
+            out[start..].sort_by_key(|e| (e.dst_file_id, e.kind.as_code()));
+        }
+        Ok(())
+    }
+
+    /// Streams the rows of `symbols_for_file_ids` (same query, so each file's rows come in the
+    /// same order) without materializing them; `doc` is not read.
+    pub fn for_each_symbol_for_file_ids(
+        &self,
+        file_ids: &[i64],
+        mut visit: impl FnMut(SymbolLiteRow<'_>),
+    ) -> Result<()> {
+        for chunk in file_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.file_id IN ({})
+                 ORDER BY f.path, s.start_line",
+                placeholders
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = rows.next()? {
+                visit(SymbolLiteRow {
+                    id: r.get(0)?,
+                    file_id: r.get(1)?,
+                    file_path: r.get_ref(2)?.as_str()?,
+                    name: r.get_ref(3)?.as_str()?,
+                    qualified_name: r.get_ref(4)?.as_str()?,
+                    kind: SymbolKind::from_str(r.get_ref(5)?.as_str()?),
+                    start_line: r.get::<_, i64>(6)? as usize,
+                    end_line: r.get::<_, i64>(7)? as usize,
+                    signature: r.get_ref(8)?.as_str()?,
+                    exported: r.get::<_, i64>(10)? != 0,
+                    is_test: r.get::<_, i64>(11)? != 0,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Fast file-scoped symbol loader for `slice`, `slice --outline`, and `map` (avoids loading all 46K+ symbols!).
+    /// Every symbol in one file with this name (a definition, its overloads, and same-name
+    /// members of other types there).
+    pub fn symbols_in_file_named(&self, file_id: i64, name: &str) -> Result<Vec<Symbol>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+             FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             WHERE s.file_id = ?1 AND s.name = ?2
+             ORDER BY s.start_line",
+        )?;
+        let rows = stmt.query_map(params![file_id, name], |r| {
+            Ok(Symbol {
+                id: r.get(0)?,
+                file_id: r.get(1)?,
+                file_path: r.get(2)?,
+                name: r.get(3)?,
+                qualified_name: r.get(4)?,
+                kind: SymbolKind::from_str(r.get_ref(5)?.as_str()?),
+                start_line: r.get::<_, i64>(6)? as usize,
+                end_line: r.get::<_, i64>(7)? as usize,
+                signature: r.get(8)?,
+                doc: r.get(9)?,
+                exported: r.get::<_, i64>(10)? != 0,
+                is_test: r.get::<_, i64>(11)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn symbols_for_file_ids(&self, file_ids: &[i64]) -> Result<Vec<Symbol>> {
         if file_ids.is_empty() {
             return Ok(Vec::new());
@@ -3866,11 +4582,12 @@ impl GraphStore {
         let mut out = Vec::new();
         let _ = out.try_reserve_exact(self.edge_count()?);
         let mut stmt = self.conn.prepare(
-            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id FROM edges",
+            "SELECT src_file_id, dst_file_id, src_symbol_id, dst_symbol_id, kind, weight, line, detail_id, test_mirror FROM edges",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let did = r.get::<_, i64>(7)? as usize;
+            let mirror = r.get::<_, i64>(8)? != 0;
             out.push(GraphEdge {
                 src_file_id: r.get(0)?,
                 dst_file_id: r.get(1)?,
@@ -3881,6 +4598,10 @@ impl GraphStore {
                 line: r.get::<_, Option<i64>>(6)?.map(|x| x as usize),
                 detail: details.get_cow(did),
             });
+            if mirror {
+                let twin = test_mirror_of(out.last().expect("just pushed"));
+                out.push(twin);
+            }
         }
         Ok(out)
     }
@@ -4035,17 +4756,13 @@ impl GraphStore {
         let mut missing_src_sids: std::collections::HashSet<i64> = std::collections::HashSet::new();
         for chunk in cand_vec.chunks(500) {
             let ph = vec!["?"; chunk.len()].join(",");
-            let esql = format!(
-                "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
-                 FROM edges e
-                 JOIN edge_details d ON d.id = e.detail_id
-                 WHERE e.dst_symbol_id IN ({})",
-                ph
-            );
-            let mut estmt = self.conn.prepare(&esql)?;
-            let erows = estmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::row_to_edge)?;
-            for er in erows {
-                let e = er?;
+            let erows = self.read_edges(
+                &format!("e.dst_symbol_id IN ({ph})"),
+                EdgeOrder::Any,
+                None,
+                rusqlite::params_from_iter(chunk.iter()),
+            )?;
+            for e in erows {
                 needed_fids.insert(e.src_file_id);
                 needed_fids.insert(e.dst_file_id);
                 if let Some(ssid) = e.src_symbol_id {
@@ -4143,6 +4860,156 @@ impl GraphStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// `__php_ns__:` rows (one per namespaced PHP file): a scoped sync still needs every file's
+    /// namespace to map a `use`d class name to its file.
+    /// The namespaces that PHP and C# files declare.
+    pub fn raw_namespaces(
+        &self,
+    ) -> Result<Vec<(i64, String, Option<String>, Option<String>, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_id, raw_module, imported_name, alias, line FROM imports
+             WHERE raw_module >= '__php_ns__:' AND raw_module < '__php_ns__;'
+                OR raw_module >= '__cs_namespace__:' AND raw_module < '__cs_namespace__;'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)? as usize,
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The Java and PHP import rows that name a base of a class in the same file (`import
+    /// java.io.Reader` over `extends Reader`), and those of Swift files with classes or extensions
+    /// that have a base, for a scoped sync.
+    pub fn raw_imports_of_bases(
+        &self,
+    ) -> Result<Vec<(i64, String, Option<String>, Option<String>, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT i.file_id, i.raw_module, i.imported_name, i.alias, i.line
+             FROM supertypes t
+             JOIN files f ON f.id = t.file_id
+             JOIN imports i ON i.file_id = t.file_id
+             WHERE f.language = 'swift'
+                OR f.language IN ('java', 'php')
+               AND (COALESCE(i.alias, i.imported_name) = t.supertype_name
+                 OR t.supertype_name LIKE i.imported_name || '.%')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)? as usize,
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Ids of a type's `init` methods and properties (Swift), in its declaration or any extension.
+    /// Several types can share a qualified name (test files each declaring `struct Foo`): a member
+    /// inside another declaration of that name belongs to that one, not to `target`.
+    pub fn type_init_ids(&self, target: &Symbol) -> Result<Vec<i64>> {
+        let type_qname = target.qualified_name.as_str();
+        // (id, file_id, start_line)
+        let mut members: Vec<(i64, i64, usize)> = Vec::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.file_id, s.start_line FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.qualified_name = ?1
+               AND s.kind = 'method' AND f.language = 'swift'",
+        )?;
+        let rows = stmt.query_map([format!("{type_qname}::init")], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize))
+        })?;
+        for row in rows {
+            members.push(row?);
+        }
+        // Its properties too: calls in initializers, getters and wrapper attributes belong to them.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.qualified_name, s.file_id, s.start_line FROM symbols s
+             JOIN files f ON f.id = s.file_id
+             WHERE s.qualified_name >= ?1 COLLATE NOCASE AND s.qualified_name < ?2 COLLATE NOCASE
+               AND s.kind = 'property' AND f.language = 'swift'",
+        )?;
+        let prefix = format!("{type_qname}::");
+        let rows = stmt.query_map([prefix.clone(), format!("{type_qname}:;")], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)? as usize,
+            ))
+        })?;
+        for row in rows {
+            let (id, qn, fid, line) = row?;
+            if qn.strip_prefix(&prefix).is_some_and(|rest| !rest.contains("::")) {
+                members.push((id, fid, line));
+            }
+        }
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Other declarations with this qualified name (extensions declare no symbol).
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_id, start_line, end_line FROM symbols
+             WHERE qualified_name = ?1 COLLATE NOCASE AND qualified_name = ?1
+               AND kind IN ('class', 'struct', 'enum') AND id != ?2",
+        )?;
+        let others: Vec<(i64, usize, usize)> = stmt
+            .query_map(rusqlite::params![type_qname, target.id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut ids: Vec<i64> = members
+            .into_iter()
+            .filter(|&(_, fid, line)| {
+                let in_target =
+                    fid == target.file_id && target.start_line <= line && line <= target.end_line;
+                in_target
+                    || !others
+                        .iter()
+                        .any(|&(ofid, os, oe)| ofid == fid && os <= line && line <= oe)
+            })
+            .map(|(id, _, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Signatures of every Swift function and method, for overload matching by argument labels
+    /// (`swift_args`). Empty for repos without Swift.
+    /// The signatures of the given symbols (Java overloads, told apart by parameter types).
+    pub fn signatures_for_ids(&self, ids: &[i64]) -> Result<Vec<(i64, String)>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!("SELECT id, signature FROM symbols WHERE id IN ({ph})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn swift_callable_signatures(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.signature FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.language = 'swift' AND s.kind IN ('function', 'method')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Scoped `imports` loader for Phase 3/5 sync when `barrel_exports` are persisted.
@@ -4296,16 +5163,14 @@ impl GraphStore {
         Ok(())
     }
 
-    pub fn raw_calls(&self) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
+    pub fn raw_calls(&self) -> Result<Vec<RawCall>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT file_id, blob FROM file_calls ORDER BY file_id")?;
+            .prepare("SELECT c.file_id, c.blob, r.blob FROM file_calls c LEFT JOIN call_results r USING(file_id) ORDER BY c.file_id")?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            let fid: i64 = r.get(0)?;
-            let blob = r.get_ref(1)?.as_blob()?;
-            crate::callblob::decode(blob, fid, &mut out)?;
+            decode_calls(r.get(0)?, r.get_ref(1)?.as_blob()?, r.get_ref(2)?.as_blob_or_null()?, &mut out)?;
         }
         Ok(out)
     }
@@ -4315,9 +5180,31 @@ impl GraphStore {
     pub fn raw_calls_for_callees(
         &self,
         callee_names: &[&str],
-    ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
+    ) -> Result<Vec<RawCall>> {
+        let mut out = Vec::new();
+        self.visit_raw_calls_for_callees(callee_names, |file_id, (caller, recv, callee, line, args, _), result| {
+            out.push(RawCall {
+                file_id,
+                caller: caller.to_string(),
+                receiver: recv.map(str::to_string),
+                callee: callee.to_string(),
+                line,
+                args,
+                result,
+            });
+        })?;
+        Ok(out)
+    }
+
+    /// `raw_calls_for_callees` without materializing: lends each call with its file and result,
+    /// borrowed from the decoded blob, in ascending `file_id` order.
+    pub fn visit_raw_calls_for_callees(
+        &self,
+        callee_names: &[&str],
+        mut visit: impl FnMut(i64, crate::callblob::BorrowedCall, CallResult),
+    ) -> Result<()> {
         if callee_names.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let mut by_file: crate::model::FastMap<i64, Vec<&str>> = crate::model::FastMap::default();
         for chunk in callee_names.chunks(400) {
@@ -4340,10 +5227,9 @@ impl GraphStore {
         let mut fids: Vec<i64> = by_file.keys().copied().collect();
         fids.sort_unstable();
 
-        let mut out = Vec::new();
         let mut blob_stmt = self
             .conn
-            .prepare_cached("SELECT blob FROM file_calls WHERE file_id = ?1")?;
+            .prepare_cached("SELECT c.blob, r.blob FROM file_calls c LEFT JOIN call_results r USING(file_id) WHERE c.file_id = ?1")?;
         let mut wanted: crate::model::FastSet<&str> = crate::model::FastSet::default();
         for fid in fids {
             let names = &by_file[&fid];
@@ -4355,27 +5241,29 @@ impl GraphStore {
             if let Some(r) = rows.next()? {
                 let blob = r.get_ref(0)?.as_blob()?;
                 if !blob.is_empty() {
-                    crate::callblob::decode_matching_callees(blob, fid, &wanted, &mut out)?;
+                    let results = unpack_blob(r.get_ref(1)?.as_blob_or_null()?.unwrap_or(&[]))?;
+                    crate::callblob::visit_matching_callees(&unpack_blob(blob)?, &wanted, |i, call| {
+                        visit(fid, call, crate::call_result::at(&results, i))
+                    })?;
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Indexed `file_calls` lookup by `file_id` (PRIMARY KEY) in input order.
     pub fn raw_calls_for_files(
         &self,
         file_ids: &[i64],
-    ) -> Result<Vec<(i64, String, Option<String>, String, usize)>> {
+    ) -> Result<Vec<RawCall>> {
         let mut out = Vec::new();
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT blob FROM file_calls WHERE file_id = ?1")?;
+            .prepare_cached("SELECT c.blob, r.blob FROM file_calls c LEFT JOIN call_results r USING(file_id) WHERE c.file_id = ?1")?;
         for &fid in file_ids {
             let mut rows = stmt.query(params![fid])?;
             if let Some(r) = rows.next()? {
-                let blob = r.get_ref(0)?.as_blob()?;
-                crate::callblob::decode(blob, fid, &mut out)?;
+                decode_calls(fid, r.get_ref(0)?.as_blob()?, r.get_ref(1)?.as_blob_or_null()?, &mut out)?;
             }
         }
         Ok(out)
@@ -4408,7 +5296,7 @@ impl GraphStore {
             while let Some(r) = rows.next()? {
                 let fid: i64 = r.get(0)?;
                 triples.clear();
-                bindblob::decode_triples(r.get_ref(1)?.as_blob()?, &mut triples)?;
+                bindblob::decode_triples(&unpack_blob(r.get_ref(1)?.as_blob()?)?, &mut triples)?;
                 for (scope, k, v) in triples.drain(..) {
                     map.entry((fid, scope)).or_default().insert(k, v);
                 }
@@ -4628,11 +5516,21 @@ impl GraphStore {
 
     /// Load all precomputed per-source-file cross-file edge aggregates (Q2).
     pub(crate) fn load_file_edge_agg(&self) -> Result<Vec<readagg::FileAggEntry>> {
+        // Size the result exactly from each blob's entry count (a varint after the version
+        // byte): growing by doubling peaks near 2x the 32-byte entries plus a realloc copy.
+        let mut total = 0usize;
+        {
+            let mut stmt = self.conn.prepare("SELECT substr(blob, 1, 11) FROM file_edge_agg")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                total += readagg::agg_blob_len(r.get_ref(0)?.as_blob()?).unwrap_or(0);
+            }
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT src_file_id, blob FROM file_edge_agg ORDER BY src_file_id")?;
         let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(total);
         while let Some(r) = rows.next()? {
             let src_fid: i64 = r.get(0)?;
             let blob = r.get_ref(1)?.as_blob()?;
@@ -5315,6 +6213,10 @@ impl GraphStore {
                     rank += 15;
                 }
             }
+            // Bare lookups should not let an outline-only binding mask a callable.
+            if path_filter.is_none() && s.kind.is_non_callable_member() && !sym_query_norm.contains('.') {
+                rank -= 12;
+            }
             if s.exported {
                 rank += 5;
             }
@@ -5344,7 +6246,16 @@ impl GraphStore {
             {
                 rank -= 22;
             }
+            if fp_lower_pre.ends_with(".d.ts")
+                || fp_lower_pre.ends_with(".d.mts")
+                || fp_lower_pre.ends_with(".d.cts")
+            {
+                rank -= 18;
+            }
             pre_scored.push((rank, prod_in_deg, total_in_deg, s));
+        }
+        if path_filter.is_none() && !sym_query_norm.contains('.') {
+            crate::graph::rank_bare_name(&orig_sym_query, &mut pre_scored, |e| (&mut e.0, &e.3));
         }
 
         if pre_scored.is_empty() {
@@ -5367,16 +6278,15 @@ impl GraphStore {
             fids.sort_unstable();
             fids.dedup();
             for chunk in fids.chunks(400) {
-                let ph = vec!["?"; chunk.len()].join(",");
                 let sql = format!(
                     "SELECT e.dst_file_id, COUNT(*)
                      FROM edges e
                      JOIN files sf ON sf.id = e.src_file_id
-                     WHERE e.dst_file_id IN ({})
+                     WHERE {}
                        AND e.kind IN (0, 3, 4, 5)
                        AND sf.is_test = 0
                      GROUP BY e.dst_file_id",
-                    ph
+                    edges_into_files_of("e.", &numbered_ph(chunk.len()), "0, 3, 4, 5")
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -5400,6 +6310,7 @@ impl GraphStore {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| a.4.name.len().cmp(&b.4.name.len()))
+                .then_with(|| crate::graph::depth_of(&a.4).cmp(&crate::graph::depth_of(&b.4)))
                 .then_with(|| {
                     if has_path_filter {
                         a.4.file_path.len().cmp(&b.4.file_path.len())
@@ -5428,24 +6339,48 @@ impl GraphStore {
         to_query: &str,
         max_hops: usize,
     ) -> Result<(Symbol, Symbol, Vec<Vec<(Symbol, Option<usize>)>>)> {
-        let from_cands = self.find_target_symbols_sql(from_query, 32, true)?;
+        let from_cands = crate::graph::narrow_path_candidates(
+            self.find_target_symbols_sql(from_query, 32, true)?,
+            from_query,
+        );
         if from_cands.is_empty() {
             anyhow::bail!("No source symbol matched '{}'", from_query);
         }
-        let to_cands = self.find_target_symbols_sql(to_query, 32, true)?;
+        let to_cands = crate::graph::narrow_path_candidates(
+            self.find_target_symbols_sql(to_query, 32, true)?,
+            to_query,
+        );
         if to_cands.is_empty() {
             anyhow::bail!("No destination symbol matched '{}'", to_query);
         }
+        let allow_self_path = from_query.trim().eq_ignore_ascii_case(to_query.trim());
+        let nested_def_detail_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM edge_details WHERE text = 'nested_def'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let name_only: Vec<String> = self
+            .conn
+            .prepare(&format!("SELECT id FROM edge_details WHERE text IN ('{}')", crate::graph::NAME_ONLY_DETAILS.join("','")))?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .map(|id| id.map(|id| id.to_string()))
+            .collect::<rusqlite::Result<_>>()?;
+        let name_only = name_only.join(",");
 
         let limit = max_hops.clamp(1, 10);
-        let mut out_cache: crate::model::FastMap<i64, Vec<(i64, Option<usize>)>> =
+        let mut out_cache: crate::model::FastMap<i64, Vec<PathLink>> =
             crate::model::FastMap::default();
         let mut in_cache: crate::model::FastMap<i64, Vec<i64>> =
             crate::model::FastMap::default();
 
-        // Batch-fetch outgoing (Calls|References|Inherits) symbol neighbors, deduped to earliest line.
+        // Batch-fetch outgoing (Calls|References|Inherits) symbol neighbors, one link to each,
+        // skipping `nested_def` lexical nesting edges.
         let load_out_batch = |nodes: &[i64],
-                              cache: &mut crate::model::FastMap<i64, Vec<(i64, Option<usize>)>>|
+                              cache: &mut crate::model::FastMap<i64, Vec<PathLink>>|
          -> Result<()> {
             let missing: Vec<i64> = nodes
                 .iter()
@@ -5460,12 +6395,16 @@ impl GraphStore {
             }
             for chunk in missing.chunks(400) {
                 let ph = vec!["?"; chunk.len()].join(",");
+                let nested_clause = match nested_def_detail_id {
+                    Some(nid) => format!(" AND detail_id != {}", nid),
+                    None => String::new(),
+                };
                 let sql = format!(
-                    "SELECT src_symbol_id, dst_symbol_id, line
+                    "SELECT src_symbol_id, dst_symbol_id, line, detail_id IN ({name_only})
                      FROM edges
                      WHERE src_symbol_id IN ({})
                        AND kind IN (0, 4, 5)
-                       AND dst_symbol_id IS NOT NULL",
+                       AND dst_symbol_id IS NOT NULL{nested_clause}",
                     ph
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
@@ -5474,19 +6413,18 @@ impl GraphStore {
                     let src: i64 = r.get(0)?;
                     let dst: i64 = r.get(1)?;
                     let ln = r.get::<_, Option<i64>>(2)?.map(|x| x as usize);
-                    cache.entry(src).or_default().push((dst, ln));
+                    cache.entry(src).or_default().push((dst, r.get(3)?, ln));
                 }
             }
             for &id in &missing {
                 if let Some(list) = cache.get_mut(&id) {
-                    list.sort_unstable_by_key(|&(dst, ln)| (dst, ln));
-                    list.dedup_by_key(|&mut (dst, _)| dst);
+                    crate::graph::one_link_each(list);
                 }
             }
             Ok(())
         };
 
-        // Batch-fetch incoming (Calls|References|Inherits) symbol neighbors.
+        // Batch-fetch incoming (Calls|References|Inherits) symbol neighbors, skipping `nested_def`.
         let load_in_batch =
             |nodes: &[i64], cache: &mut crate::model::FastMap<i64, Vec<i64>>| -> Result<()> {
                 let missing: Vec<i64> = nodes
@@ -5502,13 +6440,17 @@ impl GraphStore {
                 }
                 for chunk in missing.chunks(400) {
                     let ph = vec!["?"; chunk.len()].join(",");
+                    let nested_clause = match nested_def_detail_id {
+                        Some(nid) => format!(" AND detail_id != {}", nid),
+                        None => String::new(),
+                    };
                     let sql = format!(
                         "SELECT dst_symbol_id, src_symbol_id
                          FROM edges
                          WHERE dst_symbol_id IN ({})
                            AND kind IN (0, 4, 5)
-                           AND src_symbol_id IS NOT NULL",
-                        ph
+                           AND src_symbol_id IS NOT NULL{}",
+                        ph, nested_clause
                     );
                     let mut stmt = self.conn.prepare(&sql)?;
                     let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -5537,12 +6479,16 @@ impl GraphStore {
         let solve_pair = |src_id: i64,
                           dst_id: i64,
                           max_d: usize,
-                          out_cache: &mut crate::model::FastMap<i64, Vec<(i64, Option<usize>)>>,
+                          out_cache: &mut crate::model::FastMap<i64, Vec<PathLink>>,
                           in_cache: &mut crate::model::FastMap<i64, Vec<i64>>,
                           sym_cache: &mut crate::model::FastMap<i64, Symbol>|
          -> Result<Vec<Vec<(i64, Option<usize>)>>> {
             if src_id == dst_id {
-                return Ok(vec![vec![(src_id, None)]]);
+                return Ok(if allow_self_path {
+                    vec![vec![(src_id, None)]]
+                } else {
+                    Vec::new()
+                });
             }
             if max_d == 0 {
                 return Ok(Vec::new());
@@ -5571,7 +6517,7 @@ impl GraphStore {
                     let mut next_front = Vec::new();
                     for u in fwd_front {
                         if let Some(nbrs) = out_cache.get(&u) {
-                            for &(v, _) in nbrs {
+                            for &(v, _, _) in nbrs {
                                 if let Some(&db) = bwd_dist.get(&v) {
                                     let cand = next_d + db;
                                     if cand <= max_d && best_d.map_or(true, |cur| cand < cur) {
@@ -5650,7 +6596,7 @@ impl GraphStore {
                 let mut next_layer = Vec::new();
                 for u in layer {
                     if let Some(nbrs) = out_cache.get(&u) {
-                        for &(v, _) in nbrs {
+                        for &(v, _, _) in nbrs {
                             if bwd_dist.get(&v).copied() == Some(shortest - (d + 1))
                                 && dag_nodes.insert(v)
                             {
@@ -5673,48 +6619,9 @@ impl GraphStore {
                 }
             }
 
-            // Step 4: Exact forward BFS over the shortest-path DAG in `Symbol::content_key` order
-            // emitting the exact same first 3 shortest paths as `CodeGraph::find_shortest_paths`.
-            let mut queue: std::collections::VecDeque<Vec<(i64, Option<usize>)>> =
-                std::collections::VecDeque::new();
-            queue.push_back(vec![(src_id, None)]);
-            let mut found: Vec<Vec<(i64, Option<usize>)>> = Vec::new();
-            while let Some(path) = queue.pop_front() {
-                let cur_hops = path.len() - 1;
-                if cur_hops >= shortest {
-                    continue;
-                }
-                let cur_id = path.last().unwrap().0;
-                let need_rem = shortest - (cur_hops + 1);
-                let mut nexts: Vec<(i64, Option<usize>)> = out_cache
-                    .get(&cur_id)
-                    .map(|list| {
-                        list.iter()
-                            .copied()
-                            .filter(|&(v, _)| {
-                                bwd_dist.get(&v).copied() == Some(need_rem)
-                                    && !path.iter().any(|&(id, _)| id == v)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                nexts.sort_by_key(|(id, ln)| (sym_cache.get(id).map(Symbol::content_key), *ln));
-                for (dst, line) in nexts {
-                    if dst == dst_id {
-                        let mut full = path.clone();
-                        full.push((dst, line));
-                        found.push(full);
-                        if found.len() >= 3 {
-                            return Ok(found);
-                        }
-                    } else {
-                        let mut next_path = path.clone();
-                        next_path.push((dst, line));
-                        queue.push_back(next_path);
-                    }
-                }
-            }
-            Ok(found)
+            // Step 4: The first three of them.
+            let links = |id: i64| out_cache.get(&id).cloned().unwrap_or_default();
+            Ok(crate::graph::first_paths(src_id, dst_id, &bwd_dist, links, |id| sym_cache.get(&id)))
         };
 
         // 1. Try top-ranked pair first; if connected, return immediately.
@@ -5766,7 +6673,7 @@ impl GraphStore {
                     continue;
                 }
                 for t in &to_cands {
-                    if f.id == chosen_from.id && t.id == chosen_to.id {
+                    if (f.id == chosen_from.id && t.id == chosen_to.id) || f.id == t.id {
                         continue;
                     }
                     let search_cap = if best_hops == usize::MAX {
@@ -6022,17 +6929,44 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// The other declarations of a C# `partial` class.
+    fn other_class_parts(&self, target: &Symbol) -> Result<Vec<i64>> {
+        let is_part = |s: &Symbol| interface::is_partial_class(Language::CSharp, s.kind, &s.signature);
+        if !is_part(target) || !target.file_path.ends_with(".cs") {
+            return Ok(Vec::new());
+        }
+        let types = |s: &Symbol| interface::csharp_type_params(Language::CSharp, s.kind, &s.signature, &s.name);
+        let mut namespaces = self.conn.prepare(
+            "SELECT raw_module FROM imports
+             WHERE file_id = ?1 AND raw_module >= '__cs_namespace__:' AND raw_module < '__cs_namespace__;' ORDER BY id",
+        )?;
+        let mut namespace = |file: i64| namespaces.query_row([file], |r| r.get::<_, String>(0)).optional();
+        let own = namespace(target.file_id)?;
+        let mut parts = Vec::new();
+        for s in self.symbols_by_names_for_types(std::slice::from_ref(&target.name))? {
+            let same = s.id != target.id
+                && s.qualified_name == target.qualified_name
+                && s.file_path.ends_with(".cs")
+                && is_part(&s)
+                && types(&s) == types(target);
+            if same && namespace(s.file_id)? == own {
+                parts.push(s.id);
+            }
+        }
+        Ok(parts)
+    }
+
     fn symbols_by_names_for_types(&self, names: &[String]) -> Result<Vec<Symbol>> {
         let mut out = Vec::new();
         for chunk in names.chunks(200) {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = vec!["?"; chunk.len()].join(",");
+            let placeholders = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
                  FROM symbols s JOIN files f ON f.id = s.file_id
-                 WHERE s.name IN ({})
+                 WHERE s.name COLLATE NOCASE IN ({0}) AND s.name IN ({0})
                    AND s.kind IN ('enum', 'struct', 'trait', 'interface', 'type_alias', 'class')",
                 placeholders
             );
@@ -6049,56 +6983,75 @@ impl GraphStore {
     }
 
     fn edges_by_id_col(&self, col: &str, ids: &[i64], kinds_sql: Option<&str>) -> Result<Vec<GraphEdge>> {
+        self.edges_by_id_col_where(col, ids, kinds_sql, &|_| true)
+    }
+
+    /// `edges_by_id_col`, keeping only the edges `keep` accepts (filtered as rows are read).
+    fn edges_by_id_col_where(
+        &self,
+        col: &str,
+        ids: &[i64],
+        kinds_sql: Option<&str>,
+        keep: &dyn Fn(&GraphEdge) -> bool,
+    ) -> Result<Vec<GraphEdge>> {
         let mut out = Vec::new();
         for chunk in ids.chunks(400) {
             if chunk.is_empty() {
                 continue;
             }
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let sql = match kinds_sql {
-                Some(kf) => format!(
-                    "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
-                     FROM edges e
-                     JOIN edge_details d ON d.id = e.detail_id
-                     WHERE e.{} IN ({}) AND e.kind IN ({})",
-                    col, placeholders, kf
-                ),
-                None => format!(
-                    "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
-                     FROM edges e
-                     JOIN edge_details d ON d.id = e.detail_id
-                     WHERE e.{} IN ({})",
-                    col, placeholders
-                ),
+            // By file: `edges_from_files` / `edges_into_files`, in `(src_file_id)` /
+            // `(dst_file_id, kind)` index order.
+            let (cond, order) = match col {
+                "src_file_id" => {
+                    (edges_from_files("e.", &numbered_ph(chunk.len())), EdgeOrder::BySrcFile)
+                }
+                "dst_file_id" => {
+                    let ph = numbered_ph(chunk.len());
+                    // A folded `test_of` row is stored under its parent's kind: no pushdown then.
+                    let cond = match kinds_sql {
+                        Some(k) if !k.split(',').any(|c| c.trim() == "7") => {
+                            edges_into_files_of("e.", &ph, k)
+                        }
+                        _ => edges_into_files("e.", &ph),
+                    };
+                    (cond, EdgeOrder::ByDstFileKind)
+                }
+                _ => (format!("e.{} IN ({})", col, vec!["?"; chunk.len()].join(",")), EdgeOrder::Any),
             };
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), Self::row_to_edge)?;
-            for r in rows {
-                out.push(r?);
-            }
+            self.read_edges_into(
+                &mut out,
+                &cond,
+                order,
+                kinds_sql,
+                keep,
+                rusqlite::params_from_iter(chunk.iter()),
+            )?;
         }
         Ok(out)
     }
 
-    fn resolved_edges_for_raw_calls(
+    /// `resolved_edges_for_raw_calls`, keeping only what `map` returns for each edge (so a
+    /// caller needing a few fields never holds every full edge).
+    fn resolved_raw_calls_with<T>(
         &self,
         src_fids: &[i64],
         callee_names: &[&str],
         already_loaded_dst_sids: &std::collections::HashSet<i64>,
-    ) -> Result<Vec<GraphEdge>> {
+        map: impl Fn(GraphEdge) -> Option<T>,
+    ) -> Result<Vec<T>> {
         let mut out = Vec::new();
         if src_fids.is_empty() || callee_names.is_empty() {
             return Ok(out);
         }
 
-        // Fast path: look up all `dst_symbol_id`s matching `callee_names` via `idx_symbols_name`
+        // Fast path: look up all `dst_symbol_id`s matching `callee_names` via `idx_symbols_name_nocase`
         // and skip any whose incoming edges were already loaded in Step A (e.g. `target.id` itself!).
         // On high-fanin hubs like `Button` (1,477 caller files) or `naive_utc_now` (821 caller files),
         // driving from `dst_symbol_id` avoids scanning 250k+ unrelated outgoing edges!
         let mut dst_sids: Vec<i64> = Vec::new();
         for chunk in callee_names.chunks(300) {
-            let ph = vec!["?"; chunk.len()].join(",");
-            let sql = format!("SELECT id FROM symbols WHERE name IN ({})", ph);
+            let ph = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id FROM symbols WHERE name COLLATE NOCASE IN ({ph}) AND name IN ({ph})");
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 r.get::<_, i64>(0)
@@ -6117,28 +7070,31 @@ impl GraphStore {
         }
         if dst_sids.len() <= 64 {
             let src_set: std::collections::HashSet<i64> = src_fids.iter().copied().collect();
-            let edges = self.edges_by_id_col("dst_symbol_id", &dst_sids, Some("0, 5"))?;
-            for e in edges {
-                if src_set.contains(&e.src_file_id) {
-                    out.push(e);
-                }
-            }
-            return Ok(out);
+            let edges = self.edges_by_id_col_where("dst_symbol_id", &dst_sids, Some("0, 5"), &|e| {
+                src_set.contains(&e.src_file_id)
+            })?;
+            return Ok(edges.into_iter().filter_map(map).collect());
         }
 
         // Fallback for very generic callee names with >64 definitions: drive from `src_fids`.
-        let name_placeholders = vec!["?"; callee_names.len()].join(",");
         for chunk in src_fids.chunks(300) {
-            let fid_placeholders = vec!["?"; chunk.len()].join(",");
+            // Numbered: the file ids are bound once and read twice (see `edges_from_files`).
+            let fid_placeholders = numbered_ph(chunk.len());
+            let name_placeholders = (chunk.len() + 1..=chunk.len() + callee_names.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            // Old `(src_file_id)` index order.
             let sql = format!(
                 "SELECT e.src_file_id, e.dst_file_id, e.src_symbol_id, e.dst_symbol_id, e.kind, e.weight, e.line, d.text
                  FROM edges e
                  JOIN edge_details d ON d.id = e.detail_id
                  JOIN symbols ds ON ds.id = e.dst_symbol_id
-                 WHERE e.src_file_id IN ({})
+                 WHERE {}
                    AND e.kind IN (0, 5)
-                   AND ds.name IN ({})",
-                fid_placeholders, name_placeholders
+                   AND ds.name IN ({})
+                 ORDER BY e.src_file_id, e.id",
+                edges_from_files("e.", &fid_placeholders), name_placeholders
             );
             let mut params_vec: Vec<rusqlite::types::Value> =
                 Vec::with_capacity(chunk.len() + callee_names.len());
@@ -6151,7 +7107,9 @@ impl GraphStore {
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), Self::row_to_edge)?;
             for r in rows {
-                out.push(r?);
+                if let Some(t) = map(r?) {
+                    out.push(t);
+                }
             }
         }
         Ok(out)
@@ -6255,7 +7213,7 @@ impl GraphStore {
                 }
             }
             let leaf = sym_query
-                .rsplit("::")
+                .rsplit_cc()
                 .next()
                 .unwrap_or(&sym_query)
                 .rsplit('.')
@@ -6322,7 +7280,7 @@ impl GraphStore {
 
         // 2. Unqualified / `Type::method` / `mod::fn` query: indexed exact case-insensitive lookup first!
         let sym_colon = orig_sym_query.replace('.', "::");
-        let leaf = sym_colon.rsplit("::").next().unwrap_or(&sym_colon);
+        let leaf = sym_colon.rsplit_cc().next().unwrap_or(&sym_colon);
         // SQLite 3.55+ does not apply multi-index OR across COLLATE NOCASE indexes;
         // a covering-index UNION subquery guarantees O(log N) lookup on both indexes.
         let mut exact_stmt = self.conn.prepare(
@@ -6641,6 +7599,29 @@ impl GraphStore {
             push_unique_edges(&mut all_edges, &mut seen_edges, target_file_in);
         }
 
+        // A C# class is all its `partial` parts: a use of one is a use of the class.
+        let parts = self.other_class_parts(&target)?;
+        if !parts.is_empty() {
+            let mut used = self.edges_by_id_col("dst_symbol_id", &parts, None)?;
+            for e in &mut used {
+                e.dst_symbol_id = Some(target.id);
+                e.dst_file_id = target.file_id;
+            }
+            hydrate_files(self, &mut file_map, &used.iter().map(|e| e.src_file_id).collect::<Vec<_>>())?;
+            let mut callers: Vec<i64> = used.iter().filter_map(|e| e.src_symbol_id).collect();
+            callers.retain(|id| !sym_map.contains_key(id));
+            callers.sort_unstable();
+            callers.dedup();
+            for s in self.symbols_by_ids_slim(&callers, file_cache)? {
+                sym_map.insert(s.id, s);
+            }
+            push_unique_edges(&mut all_edges, &mut seen_edges, used);
+        }
+
+        let mut values = crate::graph::ValueLines::default();
+        let to_target = all_edges.iter().filter(|e| e.dst_symbol_id == Some(target.id));
+        self.load_values(to_target, &mut values, &mut sym_map, file_cache)?;
+
         // Step B: Expand ONLY `target`'s bounded multi-hop neighborhood in SQLite!
         let eff_depth = max_depth.clamp(1, 3);
         let mut visited_up: HashSet<i64> = HashSet::new();
@@ -6666,7 +7647,7 @@ impl GraphStore {
                     EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
                 )
             {
-                if let Some(src_sid) = e.src_symbol_id {
+                if let Some(src_sid) = values.caller_of(e) {
                     let src_sym = sym_map.get(&src_sid);
                     if let Some(ss) = src_sym {
                         if ss.file_id == target.file_id
@@ -6718,13 +7699,30 @@ impl GraphStore {
         let mut frontier: Vec<i64> = Vec::with_capacity(24);
         let mut seen_file_ids: HashSet<i64> = HashSet::new();
         seen_file_ids.insert(target.file_id);
-        for (_, _, _, _, _, src_sid) in hop1_ranked.into_iter().take(24) {
+        let (first, more) = crate::graph::followed_calls(hop1_ranked, |_| true, |call| call.2.clone());
+        // Those that come after all of the first ones.
+        let mut later: HashSet<i64> = HashSet::new();
+        let first_count = first.len();
+        for (at, (_, _, _, _, _, src_sid)) in first.into_iter().chain(more).enumerate() {
             if visited_up.insert(src_sid) {
-                if let Some(s) = sym_map.get(&src_sid) {
-                    seen_file_ids.insert(s.file_id);
+                if at < first_count {
+                    if let Some(s) = sym_map.get(&src_sid) {
+                        seen_file_ids.insert(s.file_id);
+                    }
+                } else {
+                    later.insert(src_sid);
                 }
                 frontier.push(src_sid);
             }
+        }
+
+        // The files that import a constant among the callers.
+        if eff_depth >= 2 {
+            let constants: Vec<i64> =
+                frontier.iter().copied().filter(|id| sym_map.get(id).is_some_and(|s| s.kind.has_value())).collect();
+            let imports = EdgeKind::Imports.as_code().to_string();
+            let users = self.edges_by_id_col("dst_symbol_id", &constants, Some(&imports))?;
+            push_unique_edges(&mut all_edges, &mut seen_edges, users);
         }
 
         // Upstream BFS for Hop 2..=eff_depth and Deeper frontier (Hop eff_depth + 1)
@@ -6739,7 +7737,11 @@ impl GraphStore {
             } else {
                 up_kinds
             };
-            let hop_edges = self.edges_by_id_col("dst_symbol_id", &frontier, Some(kf))?;
+            let mut hop_edges = self.edges_by_id_col("dst_symbol_id", &frontier, Some(kf))?;
+            // Those of the functions that give the callers in an object (`links_to`).
+            let makers: Vec<i64> = hop_edges.iter().filter(|e| e.detail == crate::graph::OBJECT_ENTRY).filter_map(|e| e.src_symbol_id).collect();
+            hop_edges.extend(self.edges_by_id_col("dst_symbol_id", &makers, Some(kf))?);
+            self.load_values(hop_edges.iter(), &mut values, &mut sym_map, file_cache)?;
             let mut missing_sids: Vec<i64> = Vec::new();
             let mut missing_fids: Vec<i64> = Vec::new();
             for e in &hop_edges {
@@ -6767,7 +7769,7 @@ impl GraphStore {
                 (i64, bool, std::cmp::Reverse<usize>, String, usize, String, i64),
             > = crate::model::FastMap::default();
             for e in &hop_edges {
-                if let Some(src_sid) = e.src_symbol_id {
+                if let Some(src_sid) = values.caller_of(e) {
                     if visited_up.contains(&src_sid) {
                         continue;
                     }
@@ -6785,7 +7787,8 @@ impl GraphStore {
                         .map(|s| s.qualified_name.clone())
                         .unwrap_or_default();
                     let line = e.line.unwrap_or(1);
-                    let neg_w = -((e.weight * 1_000_000.0) as i64);
+                    let is_later = e.dst_symbol_id.is_some_and(|id| later.contains(&id));
+                    let neg_w = -((e.weight * 1_000_000.0) as i64) + if is_later { 10_000_000 } else { 0 };
                     let seen_f = seen_file_ids.contains(&e.src_file_id);
                     let prox = std::cmp::Reverse(crate::graph::shared_dir_prefix_depth(
                         &fpath,
@@ -6860,6 +7863,14 @@ impl GraphStore {
         let mut visited_fwd: HashSet<i64> = HashSet::new();
         visited_fwd.insert(target.id);
         let mut fwd_frontier: Vec<i64> = vec![target.id];
+        // A Swift type's callees include the calls its inits make.
+        if matches!(target.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum) {
+            for id in self.type_init_ids(&target)? {
+                if visited_fwd.insert(id) {
+                    fwd_frontier.push(id);
+                }
+            }
+        }
         for _ in 1..=eff_depth {
             if fwd_frontier.is_empty() {
                 break;
@@ -6875,6 +7886,20 @@ impl GraphStore {
             }
             push_unique_edges(&mut all_edges, &mut seen_edges, fwd_edges);
             fwd_frontier = next_fwd;
+        }
+
+        // The callers of a Kotlin `expect` count for its `actual`.
+        if file_map.get(&target.file_id).is_some_and(|f| f.language == Language::Kotlin) {
+            let inherits = EdgeKind::Inherits.as_code().to_string();
+            let declared = self.edges_by_id_col("src_symbol_id", &[target.id], Some(&inherits))?;
+            let expects: Vec<i64> =
+                declared.iter().filter(|e| e.detail == "kt_actual").filter_map(|e| e.dst_symbol_id).collect();
+            if !expects.is_empty() {
+                let callers = self.edges_by_id_col("dst_symbol_id", &expects, Some(up_kinds))?;
+                self.load_values(callers.iter(), &mut values, &mut sym_map, file_cache)?;
+                push_unique_edges(&mut all_edges, &mut seen_edges, declared);
+                push_unique_edges(&mut all_edges, &mut seen_edges, callers);
+            }
         }
 
         // Outgoing file `Imports` from `target.file_id` + related signature types (`find_related_types`)
@@ -6941,88 +7966,22 @@ impl GraphStore {
             }
         }
 
-        // Unresolved same-name diagnostics (`calls_raw` + exact resolved edges at those lines)
-        let mut raw_calls: Vec<(i64, String, Option<String>, String, usize)> = Vec::new();
-        if direction != crate::model::ImpactDirection::Callees {
-            raw_calls = self.raw_calls_for_callees(&[target.name.as_str()])?;
+        // The calls of the target's names that no link explains.
+        let mut raw_calls: Vec<RawCall> = Vec::new();
+        let target_lang = file_map.get(&target.file_id).map(|f| f.language);
+        if let Some(lang) = target_lang.filter(|_| direction != crate::model::ImpactDirection::Callees) {
+            raw_calls = self.raw_calls_for_callees(&crate::open_calls::callee_names(&target, lang))?;
             if target.signature.starts_with("@nested ") {
-                raw_calls.retain(|(fid, _, _, _, _)| *fid == target.file_id);
+                raw_calls.retain(|c| c.file_id == target.file_id);
             }
-            let is_py_call = target.name == "__call__"
-                && file_map
-                    .get(&target.file_id)
-                    .map(|f| f.language == Language::Python)
-                    .unwrap_or(false);
-            if is_py_call {
-                let mut imp_fids: HashSet<i64> = HashSet::new();
-                imp_fids.insert(target.file_id);
-                for e in &all_edges {
-                    if e.dst_file_id == target.file_id && e.kind == EdgeKind::Imports {
-                        imp_fids.insert(e.src_file_id);
-                    }
-                }
-                let imp_vec: Vec<i64> = imp_fids.into_iter().collect();
-                raw_calls.extend(self.raw_calls_for_files(&imp_vec)?);
+            if crate::open_calls::is_python_call(&target, lang) {
+                let importing = all_edges.iter().filter(|e| e.dst_file_id == target.file_id && e.kind == EdgeKind::Imports);
+                let mut files: Vec<i64> = importing.map(|e| e.src_file_id).chain([target.file_id]).collect();
+                files.sort_unstable();
+                files.dedup();
+                raw_calls.extend(self.raw_calls_for_files(&files)?);
             }
-
-            // Pre-filter `raw_calls` that are ALREADY resolved to `target.name` in `all_edges`
-            // (and non-call `@type`/`@val`/`@py_task` markers). On well-resolved hubs like `Button`
-            // or `naive_utc_now`, this reduces 1,400+ rows to 0 and skips `resolved_edges_for_raw_calls`!
-            if !raw_calls.is_empty() && !is_py_call {
-                let mut resolved_lines: HashSet<(i64, usize)> = HashSet::new();
-                for e in &all_edges {
-                    if matches!(e.kind, EdgeKind::Calls | EdgeKind::References) {
-                        if let (Some(ln), Some(dsid)) = (e.line, e.dst_symbol_id) {
-                            if sym_map
-                                .get(&dsid)
-                                .map(|s| s.name == target.name)
-                                .unwrap_or(false)
-                            {
-                                resolved_lines.insert((e.src_file_id, ln));
-                            }
-                        }
-                    }
-                }
-                raw_calls.retain(|(fid, _, recv, _, ln)| {
-                    if resolved_lines.contains(&(*fid, *ln)) {
-                        return false;
-                    }
-                    if let Some(r) = recv.as_deref() {
-                        if r == "@type"
-                            || r == "@val"
-                            || r == "@py_task"
-                            || r.starts_with("@val:")
-                            || r.starts_with("@py_task:")
-                        {
-                            return false;
-                        }
-                    }
-                    true
-                });
-            }
-
-            if !raw_calls.is_empty() {
-                let mut raw_fids: Vec<i64> = raw_calls.iter().map(|(fid, _, _, _, _)| *fid).collect();
-                raw_fids.sort_unstable();
-                raw_fids.dedup();
-                let mut check_names: Vec<String> = vec![target.name.clone()];
-                if is_py_call {
-                    let mut seen_cn: HashSet<String> = HashSet::new();
-                    seen_cn.insert(target.name.clone());
-                    for (_, _, _, cn, _) in &raw_calls {
-                        if seen_cn.insert(cn.clone()) {
-                            check_names.push(cn.clone());
-                        }
-                    }
-                }
-                let name_refs: Vec<&str> = check_names.iter().map(|s| s.as_str()).collect();
-                let res_edges = self.resolved_edges_for_raw_calls(
-                    &raw_fids,
-                    &name_refs,
-                    &already_loaded_dst_sids,
-                )?;
-                push_unique_edges(&mut all_edges, &mut seen_edges, res_edges);
-            }
+            raw_calls.retain(|c| !matches!(c.result, CallResult::Linked | CallResult::Reference));
         }
 
         // Final hydration of all referenced file IDs and symbol IDs (including `raw_calls` files!)
@@ -7051,9 +8010,9 @@ impl GraphStore {
                 final_missing_fids.push(s.file_id);
             }
         }
-        for (fid, _, _, _, _) in &raw_calls {
-            if !file_map.contains_key(fid) {
-                final_missing_fids.push(*fid);
+        for call in &raw_calls {
+            if !file_map.contains_key(&call.file_id) {
+                final_missing_fids.push(call.file_id);
             }
         }
         hydrate_files(self, &mut file_map, &final_missing_fids)?;
@@ -7065,9 +8024,110 @@ impl GraphStore {
             }
         }
 
+        let module_files = match target_lang {
+            Some(Language::Swift) => self.swift_module_files(&target, &raw_calls, &file_map)?,
+            _ => Default::default(),
+        };
+        let any_receiver = match target_lang {
+            Some(lang) if !raw_calls.is_empty() => self.any_receiver(&target, lang)?,
+            _ => false,
+        };
+        let skipped_callers = match file_map.get(&target.file_id) {
+            Some(f) if direction != crate::model::ImpactDirection::Callees => {
+                // A constructor is called by its type's name.
+                let owner =
+                    target.qualified_name.rsplit_cc().nth(1).filter(|_| is_constructor_name(&target.name));
+                let names: Vec<&str> = std::iter::once(target.name.as_str()).chain(owner).collect();
+                self.skipped_files_calling(&names, f.language)?
+            }
+            _ => Vec::new(),
+        };
         let files: Vec<FileRecord> = file_map.into_values().collect();
         let symbols: Vec<Symbol> = sym_map.into_values().collect();
-        Ok(crate::graph::CodeGraph::build(files, symbols, all_edges).with_raw_calls(raw_calls))
+        Ok(crate::graph::CodeGraph::build(files, symbols, all_edges)
+            .with_raw_calls(raw_calls)
+            .with_skipped_callers(skipped_callers)
+            .with_module_files(module_files)
+            .with_any_receiver(any_receiver)
+            .with_values(values))
+    }
+
+    /// Finds the constants that edges without a caller are in the value of.
+    fn load_values<'e>(
+        &self,
+        edges: impl Iterator<Item = &'e GraphEdge>,
+        values: &mut crate::graph::ValueLines,
+        sym_map: &mut HashMap<i64, Symbol>,
+        file_cache: Option<&HashMap<i64, FileRecord>>,
+    ) -> Result<()> {
+        let mut by_file: HashMap<i64, Vec<usize>> = HashMap::new();
+        for e in edges.filter(|e| e.may_be_in_value()) {
+            by_file.entry(e.src_file_id).or_default().extend(e.line);
+        }
+        let mut found: Vec<i64> = Vec::new();
+        let mut stmt = self.conn.prepare("SELECT id, kind, start_line, end_line FROM symbols WHERE file_id = ?1")?;
+        for (file, lines) in by_file {
+            let rows = stmt.query_map([file], |r| {
+                let kind = SymbolKind::from_str(r.get_ref(1)?.as_str()?);
+                Ok((r.get(0)?, kind, r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as usize))
+            })?;
+            let symbols: Vec<(i64, SymbolKind, usize, usize)> = rows.collect::<rusqlite::Result<_>>()?;
+            for line in lines {
+                if let Some(value) = crate::graph::value_at(symbols.iter().copied(), line) {
+                    values.0.insert((file, line), value);
+                    found.push(value);
+                }
+            }
+        }
+        found.retain(|id| !sym_map.contains_key(id));
+        found.sort_unstable();
+        found.dedup();
+        for s in self.symbols_by_ids_slim(&found, file_cache)? {
+            sym_map.insert(s.id, s);
+        }
+        Ok(())
+    }
+
+    /// See `OpenCalls::any_receiver`.
+    fn any_receiver(&self, target: &Symbol, lang: Language) -> Result<bool> {
+        let file_syms = self.symbols_for_file_ids(&[target.file_id])?;
+        Ok(crate::open_calls::any_receiver(target, lang, file_syms.iter(), |short| {
+            self.symbols_by_names_for_types(&[short.to_string()])
+                .map(|v| v.iter().any(|s| s.name == short))
+                .unwrap_or(true)
+        }))
+    }
+
+    /// The files of `raw_calls` that see `target` through its Swift module: those of the module
+    /// and those that import it.
+    fn swift_module_files(
+        &self,
+        target: &Symbol,
+        raw_calls: &[RawCall],
+        file_map: &HashMap<i64, FileRecord>,
+    ) -> Result<std::collections::HashSet<i64>> {
+        let mut out = std::collections::HashSet::new();
+        let Some(target_file) = file_map.get(&target.file_id) else {
+            return Ok(out);
+        };
+        let (root, _, module) = crate::resolver::swift_target(&target_file.path);
+        if module.is_empty() {
+            return Ok(out);
+        }
+        let callers: std::collections::HashSet<i64> = raw_calls.iter().map(|c| c.file_id).collect();
+        for fid in &callers {
+            if let Some(f) = file_map.get(fid) {
+                let (r, _, m) = crate::resolver::swift_target(&f.path);
+                if r == root && m == module {
+                    out.insert(*fid);
+                }
+            }
+        }
+        let mut stmt = self.conn.prepare("SELECT file_id FROM imports WHERE raw_module = ?1")?;
+        for fid in stmt.query_map([module], |r| r.get::<_, i64>(0))? {
+            out.extend(Some(fid?).filter(|fid| callers.contains(fid)));
+        }
+        Ok(out)
     }
 
     // =========================================================================
@@ -7217,10 +8277,18 @@ impl GraphStore {
         let prod_expr = "(COALESCE(cs.prod_direct, 0) + CASE WHEN s.kind IN ('class','interface','struct','trait','enum','type','const') THEN COALESCE(cs.prod_import, 0) ELSE 0 END)";
         let test_expr = "(COALESCE(cs.test_direct, 0) + CASE WHEN s.kind IN ('class','interface','struct','trait','enum','type','const') THEN COALESCE(cs.test_import, 0) ELSE 0 END)";
 
+        let callers = if filter.include_tests { "prod_callers + test_callers" } else { "prod_callers" };
+        let sure_expr = match filter.include_tests {
+            true => format!("{prod_expr} + {test_expr} - COALESCE(cs.prod_weak + cs.test_weak, 0)"),
+            false => format!("{prod_expr} - COALESCE(cs.prod_weak, 0)"),
+        };
+        let subclasses = if filter.include_tests { "COALESCE(cs.prod_subclasses + cs.test_subclasses, 0)" } else { "COALESCE(cs.prod_subclasses, 0)" };
+
         let mut sql = format!(
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind,
                     s.start_line, s.end_line, s.signature, s.exported, s.is_test,
-                    {prod_expr} AS prod_callers, {test_expr} AS test_callers
+                    {prod_expr} AS prod_callers, {test_expr} AS test_callers, {sure_expr} AS sure_callers,
+                    {subclasses} AS subclasses
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              LEFT JOIN symbol_caller_stats cs ON cs.symbol_id = s.id
@@ -7252,9 +8320,11 @@ impl GraphStore {
             bind_vals.push(rusqlite::types::Value::Text(pat.clone()));
             bind_vals.push(rusqlite::types::Value::Text(pat));
         } else {
-            sql.push_str(
-                " AND s.signature NOT GLOB '@nested *' AND s.signature NOT GLOB '@escaping *'",
-            );
+            sql.push_str(" AND s.signature NOT GLOB '@nested *'");
+            // A function that another one returns can be called everywhere. That nothing calls it says little.
+            if filter.unused_only || filter.max_callers.is_some() {
+                sql.push_str(" AND s.signature NOT GLOB '@escaping *'");
+            }
         }
         if filter.unused_only {
             sql.push_str(&format!(" AND {prod_expr} = 0"));
@@ -7267,10 +8337,9 @@ impl GraphStore {
             sql.push_str(&format!(" AND {prod_expr} <= ?"));
             bind_vals.push(rusqlite::types::Value::Integer(max_c as i64));
         }
-        sql.push_str(
-            " ORDER BY prod_callers DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC",
-        );
-        if filter.limit > 0 {
+        let each = crate::graph::SUBCLASSES_PER_CALL;
+        sql.push_str(&format!(" ORDER BY ({sure_expr}) * {each} - {subclasses} * ({each} - 1) DESC, {callers} DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC"));
+        if filter.limit > 0 && name_l.is_none() {
             sql.push_str(" LIMIT ?");
             bind_vals.push(rusqlite::types::Value::Integer(filter.limit as i64));
         }
@@ -7296,8 +8365,31 @@ impl GraphStore {
                     is_test: r.get::<_, i64>(10)? != 0,
                 },
                 prod_callers: r.get::<_, i64>(11)? as usize,
+                prod_calls: 0,
                 test_callers: r.get::<_, i64>(12)? as usize,
+                sure_callers: r.get::<_, i64>(13)? as usize,
+                subclasses: r.get::<_, i64>(14)? as usize,
             });
+        }
+        if let Some(ref nl) = name_l {
+            let name_orig = filter.name_contains.map(|s| s.trim()).unwrap_or(nl.as_str());
+            items.sort_by(|a, b| {
+                crate::graph::find_name_sort_key(&a.symbol, nl, name_orig)
+                    .cmp(&crate::graph::find_name_sort_key(&b.symbol, nl, name_orig))
+                    .then_with(|| a.order(filter.include_tests).cmp(&b.order(filter.include_tests)))
+                    .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
+                    .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
+                    .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
+                    .then_with(|| a.symbol.id.cmp(&b.symbol.id))
+            });
+            if filter.limit > 0 {
+                items.truncate(filter.limit);
+            }
+        }
+        let ids: Vec<i64> = items.iter().map(|i| i.symbol.id).collect();
+        let calls = readagg::prod_calls(&self.conn, &ids)?;
+        for item in &mut items {
+            item.prod_calls = calls.get(&item.symbol.id).copied().unwrap_or(0);
         }
         Ok(items)
     }
@@ -7307,7 +8399,7 @@ impl GraphStore {
     pub(crate) fn file_symbol_summary_for_arch(
         &self,
         skip_headings: bool,
-        max_exported_per_file: usize,
+        names: ExportedNames,
     ) -> Result<crate::model::FastMap<i64, (usize, Vec<String>)>> {
         let mut stmt = self
             .conn
@@ -7325,8 +8417,21 @@ impl GraphStore {
                 if skip_headings && r.get_ref(2)?.as_str()? == "heading" {
                     continue;
                 }
-                if max_exported_per_file == 0 || entry.1.len() < max_exported_per_file {
-                    entry.1.push(r.get(1)?);
+                match names {
+                    ExportedNames::FirstN(n) => {
+                        if entry.1.len() < n {
+                            entry.1.push(r.get(1)?);
+                        }
+                    }
+                    ExportedNames::SmallestDistinct(n) => {
+                        let q = r.get_ref(1)?.as_str()?;
+                        if let Err(i) = entry.1.binary_search_by(|x| x.as_str().cmp(q)) {
+                            if i < n {
+                                entry.1.insert(i, q.to_string());
+                                entry.1.truncate(n);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7362,7 +8467,7 @@ impl GraphStore {
             "SELECT f.path, s.qualified_name, s.start_line, s.end_line
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE s.is_test = 0 AND s.name IN ('main', 'run', 'serve')",
+             WHERE s.is_test = 0 AND s.name COLLATE NOCASE IN ('main', 'run', 'serve') AND s.name IN ('main', 'run', 'serve')",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -7561,7 +8666,7 @@ impl GraphStore {
                     return true;
                 }
                 if kind == SymbolKind::Method {
-                    if let Some((owner_q, _)) = qname.rsplit_once("::") {
+                    if let Some((owner_q, _)) = qname.rsplit_once_cc() {
                         if interface_owners.contains(&(file_id, owner_q.to_string())) {
                             return true;
                         }
@@ -7579,7 +8684,7 @@ impl GraphStore {
                                 if callable_owners.contains(&(file_id, cur.to_string())) {
                                     return true;
                                 }
-                                if let Some((parent, _)) = cur.rsplit_once("::") {
+                                if let Some((parent, _)) = cur.rsplit_once_cc() {
                                     cur = parent;
                                 } else {
                                     break;
@@ -7645,7 +8750,8 @@ impl GraphStore {
             if let Some(kf) = kind_filter {
                 sql.push_str(&format!(" AND s.kind = '{}'", kf.as_str()));
             } else {
-                sql.push_str(" AND s.kind != 'const'");
+                // Match `CodeGraph::find_dead_symbols`: outline-only members are read, not invoked.
+                sql.push_str(" AND s.kind NOT IN ('const', 'field', 'property', 'var')");
             }
             if !report_mode {
                 sql.push_str(" ORDER BY f.path, s.start_line");
@@ -7750,40 +8856,62 @@ impl GraphStore {
             test_only_cands.sort_by(|a, b| a.content_key().cmp(&b.content_key()));
         }
 
-        // Load `calls_raw` ONLY for candidate names (indexed via `idx_calls_callee`)
-        let mut all_cand_names: Vec<String> = unused_cands
+        // Decode `calls_raw` ONLY for candidate names that consult it (indexed via
+        // `idx_call_names_name`). The unused check needs just where a name's countable calls
+        // lie; only test-only functions and methods need each call's caller and receiver.
+        let unused_names: crate::model::FastSet<&str> =
+            unused_cands.iter().map(|s| s.name.as_str()).collect();
+        let to_fn_names: crate::model::FastSet<&str> = test_only_cands
             .iter()
-            .chain(test_only_cands.iter())
-            .map(|s| s.name.clone())
+            .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+            .map(|s| s.name.as_str())
             .collect();
-        all_cand_names.sort();
+        let mut all_cand_names: Vec<&str> = unused_names.iter().chain(to_fn_names.iter()).copied().collect();
+        all_cand_names.sort_unstable();
         all_cand_names.dedup();
-        let name_refs: Vec<&str> = all_cand_names.iter().map(|s| s.as_str()).collect();
-        let cand_raw_calls = self.raw_calls_for_callees(&name_refs)?;
+        // Per name over calls with a countable receiver: (first file, calls in several files,
+        // min line, max line). A symbol has an outside call iff one is in another file or
+        // outside its own line span, which these four values decide exactly.
+        let mut raw_span: HashMap<String, (i64, bool, usize, usize)> = HashMap::new();
         let mut raw_by_callee: HashMap<String, Vec<(i64, String, Option<String>, usize)>> =
             HashMap::new();
-        for (fid, cq, recv, cn, ln) in cand_raw_calls {
-            raw_by_callee
-                .entry(cn)
-                .or_default()
-                .push((fid, cq, recv, ln));
-        }
+        self.visit_raw_calls_for_callees(&all_cand_names, |fid, (cq, recv, cn, ln, ..), _| {
+            if unused_names.contains(cn)
+                && recv != Some("@type")
+                && recv != Some("@val")
+                && !recv.is_some_and(|r| r.starts_with("@val:"))
+            {
+                match raw_span.get_mut(cn) {
+                    Some(sp) => {
+                        sp.1 |= sp.0 != fid;
+                        sp.2 = sp.2.min(ln);
+                        sp.3 = sp.3.max(ln);
+                    }
+                    None => {
+                        raw_span.insert(cn.to_string(), (fid, false, ln, ln));
+                    }
+                }
+            }
+            if to_fn_names.contains(cn) {
+                let rec = (fid, cq.to_string(), recv.map(str::to_string), ln);
+                match raw_by_callee.get_mut(cn) {
+                    Some(list) => list.push(rec),
+                    None => {
+                        raw_by_callee.insert(cn.to_string(), vec![rec]);
+                    }
+                }
+            }
+        })?;
+        drop(unused_names);
+        drop(to_fn_names);
 
         // Filter `unused_cands` against raw calls
         let mut unused: Vec<crate::graph::DeadSymbolEntry> = Vec::new();
         for s in unused_cands {
-            let has_raw = raw_by_callee
+            let has_raw = raw_span
                 .get(&s.name)
-                .map(|list| {
-                    list.iter().any(|(fid, _, recv, ln)| {
-                        recv.as_deref() != Some("@type")
-                            && recv.as_deref() != Some("@val")
-                            && !recv
-                                .as_deref()
-                                .map(|r| r.starts_with("@val:"))
-                                .unwrap_or(false)
-                            && !(*fid == s.file_id && *ln >= s.start_line && *ln <= s.end_line)
-                    })
+                .map(|&(fid, multi_file, min_ln, max_ln)| {
+                    multi_file || fid != s.file_id || min_ln < s.start_line || max_ln > s.end_line
                 })
                 .unwrap_or(false);
             if !has_raw {
@@ -7855,10 +8983,14 @@ impl GraphStore {
             to_raw_fids.sort_unstable();
             to_raw_fids.dedup();
             let empty_loaded: HashSet<i64> = HashSet::new();
-            let res_edges =
-                self.resolved_edges_for_raw_calls(&to_raw_fids, &to_name_refs, &empty_loaded)?;
-            let mut res_dst_sids: Vec<i64> =
-                res_edges.iter().filter_map(|e| e.dst_symbol_id).collect();
+            // `(src_file_id, line, dst_symbol_id)` only: the full edges can be many.
+            let res_calls = self.resolved_raw_calls_with(
+                &to_raw_fids,
+                &to_name_refs,
+                &empty_loaded,
+                |e| Some((e.src_file_id, e.line?, e.dst_symbol_id?)),
+            )?;
+            let mut res_dst_sids: Vec<i64> = res_calls.iter().map(|c| c.2).collect();
             res_dst_sids.sort_unstable();
             res_dst_sids.dedup();
             let res_dst_names: HashMap<i64, String> = self
@@ -7867,11 +8999,9 @@ impl GraphStore {
                 .map(|s| (s.id, s.name))
                 .collect();
             let mut resolved_call_names_at_line: HashSet<(i64, usize, &str)> = HashSet::new();
-            for e in &res_edges {
-                if let (Some(ln), Some(dsid)) = (e.line, e.dst_symbol_id) {
-                    if let Some(dname) = res_dst_names.get(&dsid) {
-                        resolved_call_names_at_line.insert((e.src_file_id, ln, dname.as_str()));
-                    }
+            for &(src_fid, ln, dsid) in &res_calls {
+                if let Some(dname) = res_dst_names.get(&dsid) {
+                    resolved_call_names_at_line.insert((src_fid, ln, dname.as_str()));
                 }
             }
 
@@ -7885,9 +9015,9 @@ impl GraphStore {
                         let target_is_setter = s.signature.starts_with("@setter ");
                         let owner_type_lower: Option<String> = s
                             .qualified_name
-                            .rsplit_once("::")
+                            .rsplit_once_cc()
                             .map(|(owner, _)| {
-                                owner.rsplit("::").next().unwrap_or(owner).to_ascii_lowercase()
+                                owner.rsplit_cc().next().unwrap_or(owner).to_ascii_lowercase()
                             })
                             .filter(|o| o.len() >= 3);
                         let empty_set: HashSet<i64> = HashSet::new();
@@ -7961,11 +9091,11 @@ impl GraphStore {
                                         .trim();
                                     if matches!(rt, "self" | "this" | "Self" | "cls") {
                                         if let Some((caller_owner, _)) = caller_qname
-                                            .rsplit_once("::")
+                                            .rsplit_once_cc()
                                             .or_else(|| caller_qname.rsplit_once('.'))
                                         {
                                             let co_short = caller_owner
-                                                .rsplit("::")
+                                                .rsplit_cc()
                                                 .next()
                                                 .unwrap_or(caller_owner)
                                                 .rsplit('.')
@@ -7980,7 +9110,7 @@ impl GraphStore {
                                         }
                                     } else {
                                         let r_tail = rt
-                                            .rsplit("::")
+                                            .rsplit_cc()
                                             .next()
                                             .unwrap_or(rt)
                                             .rsplit('.')
@@ -8131,20 +9261,47 @@ impl GraphStore {
     }
 
     /// Fast SQLite `GROUP BY` summary for `ripgraph stats` (avoids loading all files/symbols/edges).
+    #[allow(clippy::type_complexity)]
     pub fn stats_summary(
         &self,
-    ) -> Result<(usize, usize, usize, HashMap<String, usize>, HashMap<String, usize>)> {
+    ) -> Result<(
+        usize,
+        usize,
+        usize,
+        HashMap<String, usize>,
+        HashMap<String, usize>,
+        std::collections::BTreeMap<String, usize>,
+    )> {
         let (files_total, symbols_total, _) = self.counts()?;
         let mut langs = HashMap::new();
+        let mut parse_errors = std::collections::BTreeMap::new();
         {
+            // Stream and fold here: `GROUP BY language` has no index, so SQLite would buffer
+            // every files row in a temp-B-tree sorter (~0.4 MB on 15k files) for ~10 groups.
             let mut stmt = self
                 .conn
-                .prepare("SELECT language, COUNT(*) FROM files GROUP BY language")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?;
-            for r in rows {
-                let (k, v) = r?;
-                langs.insert(k, v);
+                .prepare("SELECT language, has_parse_error FROM files")?;
+            let mut rows = stmt.query([])?;
+            let mut errs_by_lang: HashMap<String, usize> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let lang = r.get_ref(0)?.as_str()?;
+                let err = r.get::<_, Option<i64>>(1)?.unwrap_or(0) as usize;
+                match langs.get_mut(lang) {
+                    Some(n) => *n += 1,
+                    None => {
+                        langs.insert(lang.to_string(), 1);
+                    }
+                }
+                if err > 0 {
+                    match errs_by_lang.get_mut(lang) {
+                        Some(n) => *n += err,
+                        None => {
+                            errs_by_lang.insert(lang.to_string(), err);
+                        }
+                    }
+                }
             }
+            parse_errors.extend(errs_by_lang);
         }
         let mut edge_kinds: HashMap<String, usize> = HashMap::new();
         {
@@ -8161,23 +9318,39 @@ impl GraphStore {
             // Counts table missing rows (e.g. a write path that bypassed the triggers): repair it.
             edge_kinds = self.compute_and_cache_edge_kind_counts()?;
         }
-        Ok((files_total, symbols_total, edge_kinds.values().sum(), langs, edge_kinds))
+        Ok((
+            files_total,
+            symbols_total,
+            edge_kinds.values().sum(),
+            langs,
+            edge_kinds,
+            parse_errors,
+        ))
     }
 
     fn compute_and_cache_edge_kind_counts(&self) -> Result<HashMap<String, usize>> {
-        let mut by_code: Vec<(i64, usize)> = Vec::new();
-        let mut edge_kinds = HashMap::new();
+        let mut counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
         {
+            // A `test_mirror` row also counts its folded `test_of` twin.
             let mut stmt = self
                 .conn
-                .prepare("SELECT kind, COUNT(*) FROM edges GROUP BY kind")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize)))?;
+                .prepare("SELECT kind, COUNT(*), SUM(test_mirror) FROM edges GROUP BY kind")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize))
+            })?;
             for r in rows {
-                let (k, v) = r?;
-                by_code.push((k, v));
-                edge_kinds.insert(EdgeKind::from_code(k).as_str().to_string(), v);
+                let (k, v, twins) = r?;
+                *counts.entry(k).or_default() += v;
+                if twins > 0 {
+                    *counts.entry(EdgeKind::TestOf.as_code()).or_default() += twins;
+                }
             }
         }
+        let by_code: Vec<(i64, usize)> = counts.into_iter().collect();
+        let edge_kinds: HashMap<String, usize> = by_code
+            .iter()
+            .map(|&(k, v)| (EdgeKind::from_code(k).as_str().to_string(), v))
+            .collect();
         let _ = self.conn.execute_batch("BEGIN IMMEDIATE");
         let res = (|| -> Result<()> {
             self.conn.execute("DELETE FROM edge_kind_counts", [])?;
@@ -8227,10 +9400,10 @@ fn push_expanded_word(word: &str, out: &mut String) {
     let mut spans: [(usize, usize); 16] = [(0, 0); 16];
     let mut span_count = 0usize;
     let mut seg_start: Option<usize> = None;
-    let mut prev_ch: Option<char> = None;
-    let mut iter = word.char_indices().peekable();
-    while let Some((idx, c)) = iter.next() {
-        if c == '_' {
+    let mut prev = b' ';
+    // The bytes of a character that is not ASCII are no letters of either case.
+    for (idx, &c) in bytes.iter().enumerate() {
+        if c == b'_' {
             if let Some(st) = seg_start {
                 if idx - st >= 2 && span_count < spans.len() {
                     spans[span_count] = (st, idx);
@@ -8238,16 +9411,12 @@ fn push_expanded_word(word: &str, out: &mut String) {
                 }
             }
             seg_start = None;
-            prev_ch = Some(c);
+            prev = c;
             continue;
         }
         if let Some(st) = seg_start {
             if c.is_ascii_uppercase() {
-                let prev = prev_ch.unwrap_or(' ');
-                let next_is_lower = iter
-                    .peek()
-                    .map(|(_, nc)| nc.is_ascii_lowercase())
-                    .unwrap_or(false);
+                let next_is_lower = bytes.get(idx + 1).is_some_and(|next| next.is_ascii_lowercase());
                 if prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_is_lower) {
                     if idx - st >= 2 && span_count < spans.len() {
                         spans[span_count] = (st, idx);
@@ -8259,7 +9428,7 @@ fn push_expanded_word(word: &str, out: &mut String) {
         } else {
             seg_start = Some(idx);
         }
-        prev_ch = Some(c);
+        prev = c;
     }
     if let Some(st) = seg_start {
         if word.len() - st >= 2 && span_count < spans.len() {
@@ -8271,9 +9440,9 @@ fn push_expanded_word(word: &str, out: &mut String) {
     if span_count > 1 {
         for &(s, e) in &spans[..span_count] {
             out.push(' ');
-            for ch in word[s..e].chars() {
-                out.push(ch.to_ascii_lowercase());
-            }
+            let from = out.len();
+            out.push_str(&word[s..e]);
+            out[from..].make_ascii_lowercase();
         }
     }
     // Emit zero-stripped numeric tokens (`042` -> `42`, `001` -> `1`)
@@ -8297,10 +9466,30 @@ fn push_expanded_word(word: &str, out: &mut String) {
 /// code identifiers (`CircularDependencyException`) and stemmed sub-words (`circular dependency`).
 #[inline]
 fn split_code_tokens_into(raw: &str, out: &mut String) {
-    for word in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
-        if !word.is_empty() {
-            push_expanded_word(word, out);
+    for_each_word(raw, |c| c == b'_', |word| push_expanded_word(word, out));
+}
+
+/// The parts of a text of letters, digits and the ASCII characters that `joins` accepts.
+#[inline]
+fn for_each_word(raw: &str, joins: impl Fn(u8) -> bool, mut each: impl FnMut(&str)) {
+    let bytes = raw.as_bytes();
+    let (mut from, mut at) = (0, 0);
+    while let Some(&c) = bytes.get(at) {
+        let (len, is_part) = if c.is_ascii() {
+            (1, c.is_ascii_alphanumeric() || joins(c))
+        } else {
+            raw[at..].chars().next().map_or((1, false), |c| (c.len_utf8(), c.is_alphanumeric()))
+        };
+        if !is_part {
+            if from < at {
+                each(&raw[from..at]);
+            }
+            from = at + len;
         }
+        at += len;
+    }
+    if from < at {
+        each(&raw[from..]);
     }
 }
 
@@ -8323,13 +9512,15 @@ fn prepare_file_content_tokens(raw: &str) -> String {
         return String::new();
     }
     let mut out = String::with_capacity(raw.len().min(32_768));
-    let mut counts: crate::model::FastMap<String, u8> =
+    // By the hash of the word: two words with one hash would only share the limit.
+    let hasher = crate::model::FastBuildHasher::default();
+    let mut counts: crate::model::FastMap<u64, u8> =
         crate::model::FastMap::with_capacity_and_hasher(256, Default::default());
     let mut scratch = String::with_capacity(64);
-    for unit in raw.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+    for_each_word(raw, |c| c == b'_' || c == b'-', |unit| {
         let trimmed = unit.trim_matches('-');
         if trimmed.len() < 2 {
-            continue;
+            return;
         }
         let key: &str = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
             scratch.clear();
@@ -8339,14 +9530,11 @@ fn prepare_file_content_tokens(raw: &str) -> String {
         } else {
             trimmed
         };
-        if let Some(entry) = counts.get_mut(key) {
-            if *entry >= 3 {
-                continue;
-            }
-            *entry += 1;
-        } else {
-            counts.insert(key.to_string(), 1);
+        let count = counts.entry(std::hash::BuildHasher::hash_one(&hasher, key)).or_insert(0);
+        if *count >= 3 {
+            return;
         }
+        *count += 1;
         if trimmed.contains('-') {
             for sub in trimmed.split('-') {
                 if !sub.is_empty() {
@@ -8356,6 +9544,6 @@ fn prepare_file_content_tokens(raw: &str) -> String {
         } else {
             push_expanded_word(trimmed, &mut out);
         }
-    }
+    });
     out
 }

@@ -1,3 +1,4 @@
+use crate::model::StrCc as _;
 use std::collections::HashSet;
 
 use anyhow::Result;
@@ -61,12 +62,31 @@ pub(crate) struct SymbolCallerStats {
     pub test_import: u32,
     pub prod_in_deg: u32,
     pub total_in_deg: u32,
+    /// How many of `prod_direct` and `test_direct` are weak (`is_weak_use`).
+    pub prod_weak: u32,
+    pub test_weak: u32,
+    /// How many of them are subclasses.
+    pub prod_subclasses: u32,
+    pub test_subclasses: u32,
 }
 
 impl SymbolCallerStats {
     #[inline]
     pub(crate) fn is_zero(self) -> bool {
         self.total_in_deg == 0
+    }
+
+    /// Counts a use as a weak one or as a subclass.
+    fn add_kind(&mut self, kind: EdgeKind, is_test: bool, is_weak: impl FnOnce() -> bool) {
+        let (weak, subclasses) = match is_test {
+            true => (&mut self.test_weak, &mut self.test_subclasses),
+            false => (&mut self.prod_weak, &mut self.prod_subclasses),
+        };
+        match kind {
+            EdgeKind::Imports => {}
+            EdgeKind::Inherits => *subclasses += 1,
+            _ => *weak += u32::from(is_weak()),
+        }
     }
 }
 
@@ -168,6 +188,15 @@ pub(crate) fn encode_file_agg(entries: &mut [(i64, u8, u8, u64, u32)], out: &mut
     }
 }
 
+/// Entry count from the start of a `file_edge_agg` blob (`None` if it is not a current blob).
+pub(crate) fn agg_blob_len(prefix: &[u8]) -> Option<usize> {
+    if prefix.first() != Some(&AGG_BLOB_VERSION) {
+        return None;
+    }
+    let mut pos = 1usize;
+    get_uvarint(prefix, &mut pos).map(|n| n as usize)
+}
+
 /// Decode a `file_edge_agg` blob for `src_file_id` into `out` (zero heap allocations per entry).
 pub(crate) fn decode_file_agg_into(
     src_file_id: i64,
@@ -227,7 +256,8 @@ pub(crate) fn decode_file_agg_into(
 /// and Q2 (`file_edge_agg`) are built in a single pass with minimal RAM and zero SQLite scans.
 pub(crate) struct BulkAggAccumulator {
     test_files: Vec<bool>,
-    test_syms: Vec<bool>,
+    /// `TEST`, `FUNCTION` and `METHOD` of each symbol.
+    sym_flags: Vec<u8>,
     nested_ancestors: FastMap<i64, Vec<i64>>,
     sym_stats: Vec<SymbolCallerStats>,
     sym_stats_overflow: FastMap<i64, SymbolCallerStats>,
@@ -236,6 +266,10 @@ pub(crate) struct BulkAggAccumulator {
     file_agg_common: FastMap<u64, u32>,
     file_agg_rare: FastMap<(i64, i64, u8, u64), u32>,
 }
+
+const TEST: u8 = 1;
+const FUNCTION: u8 = 2;
+const METHOD: u8 = 4;
 
 impl BulkAggAccumulator {
     /// Build directly from resolver's already-loaded in-memory `files` and `symbols` slices
@@ -252,12 +286,17 @@ impl BulkAggAccumulator {
             }
         }
         let max_sid = symbols.iter().map(|s| s.id).max().unwrap_or(0).max(0) as usize;
-        let mut test_syms = vec![false; max_sid + 1];
+        let mut sym_flags = vec![0u8; max_sid + 1];
         let mut nested_files: FastSet<i64> = FastSet::default();
         let mut nested_idx: Vec<usize> = Vec::new();
         for (i, s) in symbols.iter().enumerate() {
-            if s.is_test && s.id >= 0 {
-                test_syms[s.id as usize] = true;
+            if s.id >= 0 {
+                let kind = match s.kind {
+                    SymbolKind::Function => FUNCTION,
+                    SymbolKind::Method => METHOD,
+                    _ => 0,
+                };
+                sym_flags[s.id as usize] = kind | if s.is_test { TEST } else { 0 };
             }
             if s.is_nested_local() {
                 nested_files.insert(s.file_id);
@@ -270,15 +309,15 @@ impl BulkAggAccumulator {
             for s in symbols {
                 if nested_files.contains(&s.file_id) {
                     qname_to_ids
-                        .entry((s.file_id, s.qualified_name.as_str()))
+                        .entry((s.file_id, s.qualified_name()))
                         .or_default()
                         .push(s.id);
                 }
             }
             for i in nested_idx {
                 let s = &symbols[i];
-                let mut cur = s.qualified_name.as_str();
-                while let Some((prefix, _)) = cur.rsplit_once("::") {
+                let mut cur = s.qualified_name();
+                while let Some((prefix, _)) = cur.rsplit_once_cc() {
                     if let Some(aids) = qname_to_ids.get(&(s.file_id, prefix)) {
                         nested_ancestors
                             .entry(s.id)
@@ -296,7 +335,7 @@ impl BulkAggAccumulator {
         };
         Self {
             test_files,
-            test_syms,
+            sym_flags,
             nested_ancestors,
             sym_stats,
             sym_stats_overflow: FastMap::default(),
@@ -323,7 +362,16 @@ impl BulkAggAccumulator {
         let max_sid: i64 =
             tx.query_row("SELECT COALESCE(MAX(id), 0) FROM symbols", [], |r| r.get(0))?;
         let max_sid_u = max_sid.max(0) as usize;
-        let mut test_syms = vec![false; max_sid_u + 1];
+        let mut sym_flags = vec![0u8; max_sid_u + 1];
+        {
+            let mut stmt = tx.prepare("SELECT id, kind = 'function' FROM symbols WHERE kind IN ('function', 'method')")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                if let Some(flags) = sym_flags.get_mut(r.get::<_, i64>(0)? as usize) {
+                    *flags = if r.get(1)? { FUNCTION } else { METHOD };
+                }
+            }
+        }
         let mut nested_rows: Vec<(i64, i64, String)> = Vec::new();
         let mut nested_files: FastSet<i64> = FastSet::default();
         {
@@ -338,8 +386,8 @@ impl BulkAggAccumulator {
             while let Some(r) = rows.next()? {
                 let sid: i64 = r.get(0)?;
                 let is_test: i64 = r.get(4)?;
-                if is_test != 0 && (sid as usize) < test_syms.len() {
-                    test_syms[sid as usize] = true;
+                if is_test != 0 && (sid as usize) < sym_flags.len() {
+                    sym_flags[sid as usize] |= TEST;
                 }
                 let sig = r.get_ref(3)?.as_str()?;
                 if crate::model::is_nested_sig(sig) {
@@ -372,7 +420,7 @@ impl BulkAggAccumulator {
             }
             for (nsid, fid, qn) in nested_rows {
                 let mut cur = qn.as_str();
-                while let Some((prefix, _)) = cur.rsplit_once("::") {
+                while let Some((prefix, _)) = cur.rsplit_once_cc() {
                     if let Some(aids) = qname_to_ids.get(&(fid, prefix.to_string())) {
                         nested_ancestors
                             .entry(nsid)
@@ -391,7 +439,7 @@ impl BulkAggAccumulator {
         };
         Ok(Self {
             test_files,
-            test_syms,
+            sym_flags,
             nested_ancestors,
             sym_stats,
             sym_stats_overflow: FastMap::default(),
@@ -410,9 +458,12 @@ impl BulkAggAccumulator {
         if f_test {
             return true;
         }
-        src_symbol_id
-            .and_then(|sid| self.test_syms.get(sid as usize).copied())
-            .unwrap_or(false)
+        src_symbol_id.is_some_and(|sid| self.flags(sid) & TEST != 0)
+    }
+
+    #[inline]
+    fn flags(&self, sid: i64) -> u8 {
+        self.sym_flags.get(sid as usize).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -444,6 +495,11 @@ impl BulkAggAccumulator {
                 EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Inherits | EdgeKind::References
             ) && e.src_symbol_id != Some(dst_sid)
                 && self.is_nested_descendant(e.src_symbol_id, dst_sid);
+            let to = match self.flags(dst_sid) & (FUNCTION | METHOD) {
+                FUNCTION => Some(SymbolKind::Function),
+                METHOD => Some(SymbolKind::Method),
+                _ => None,
+            };
             let st = if dst_sid >= 0 && (dst_sid as usize) < self.sym_stats.len() {
                 &mut self.sym_stats[dst_sid as usize]
             } else {
@@ -459,6 +515,7 @@ impl BulkAggAccumulator {
                 e.kind,
                 EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Inherits | EdgeKind::References
             ) && e.src_symbol_id != Some(dst_sid)
+                && e.detail != crate::graph::OBJECT_ENTRY
                 && !nested_desc
             {
                 let is_direct_or_reexp =
@@ -469,6 +526,7 @@ impl BulkAggAccumulator {
                     (true, true) => st.test_direct += 1,
                     (true, false) => st.test_import += 1,
                 }
+                st.add_kind(e.kind, is_test, || crate::graph::is_weak_use(&e.detail, to));
             }
         }
 
@@ -521,8 +579,8 @@ impl BulkAggAccumulator {
         const SYM_BATCH: usize = 128;
         {
             let batch_sql = super::multi_insert_sql(
-                "INSERT INTO symbol_caller_stats (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg)",
-                7,
+                "INSERT INTO symbol_caller_stats (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_subclasses, test_subclasses)",
+                11,
                 SYM_BATCH,
             );
             let mut batch_stmt = tx.prepare(&batch_sql)?;
@@ -532,7 +590,7 @@ impl BulkAggAccumulator {
             let mut flush_buf = |buf: &mut Vec<(i64, SymbolCallerStats)>| -> Result<()> {
                 if buf.len() == SYM_BATCH {
                     for (i, &(sid, s)) in buf.iter().enumerate() {
-                        let b = i * 7;
+                        let b = i * 11;
                         batch_stmt.raw_bind_parameter(b + 1, sid)?;
                         batch_stmt.raw_bind_parameter(b + 2, s.prod_direct as i64)?;
                         batch_stmt.raw_bind_parameter(b + 3, s.prod_import as i64)?;
@@ -540,6 +598,10 @@ impl BulkAggAccumulator {
                         batch_stmt.raw_bind_parameter(b + 5, s.test_import as i64)?;
                         batch_stmt.raw_bind_parameter(b + 6, s.prod_in_deg as i64)?;
                         batch_stmt.raw_bind_parameter(b + 7, s.total_in_deg as i64)?;
+                        batch_stmt.raw_bind_parameter(b + 8, s.prod_weak as i64)?;
+                        batch_stmt.raw_bind_parameter(b + 9, s.test_weak as i64)?;
+                        batch_stmt.raw_bind_parameter(b + 10, s.prod_subclasses as i64)?;
+                        batch_stmt.raw_bind_parameter(b + 11, s.test_subclasses as i64)?;
                     }
                     batch_stmt.raw_execute()?;
                     buf.clear();
@@ -571,8 +633,8 @@ impl BulkAggAccumulator {
             }
             if !buf.is_empty() {
                 let single = single_stmt.get_or_insert(tx.prepare(
-                    "INSERT INTO symbol_caller_stats (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO symbol_caller_stats (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_subclasses, test_subclasses)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )?);
                 for (sid, s) in buf {
                     single.execute(params![
@@ -583,6 +645,10 @@ impl BulkAggAccumulator {
                         s.test_import as i64,
                         s.prod_in_deg as i64,
                         s.total_in_deg as i64,
+                        s.prod_weak as i64,
+                        s.test_weak as i64,
+                        s.prod_subclasses as i64,
+                        s.test_subclasses as i64,
                     ])?;
                 }
             }
@@ -683,6 +749,41 @@ fn is_nested_descendant_fields(
     rest.starts_with("::")
 }
 
+/// How many of the production uses that `prod_direct` counts are calls.
+pub(crate) fn prod_calls(conn: &Connection, sids: &[i64]) -> Result<FastMap<i64, usize>> {
+    let mut calls: FastMap<i64, usize> = FastMap::default();
+    for chunk in sids.chunks(400) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT ds.id, ds.file_id, ds.qualified_name, ss.file_id, ss.signature, ss.qualified_name
+             FROM edges e
+             JOIN files sf ON sf.id = e.src_file_id
+             JOIN symbols ds ON ds.id = e.dst_symbol_id
+             LEFT JOIN symbols ss ON ss.id = e.src_symbol_id
+             WHERE e.dst_symbol_id IN ({}) AND e.kind = {} AND e.src_symbol_id IS NOT e.dst_symbol_id
+               AND sf.is_test = 0 AND COALESCE(ss.is_test, 0) = 0",
+            vec!["?"; chunk.len()].join(","),
+            EdgeKind::Calls.as_code()
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = rows.next()? {
+            let nested = match r.get::<_, Option<i64>>(3)? {
+                Some(file) => is_nested_descendant_fields(
+                    file,
+                    r.get_ref(4)?.as_str()?,
+                    r.get_ref(5)?.as_str()?,
+                    r.get(1)?,
+                    r.get_ref(2)?.as_str()?,
+                ),
+                None => false,
+            };
+            if !nested {
+                *calls.entry(r.get(0)?).or_default() += 1;
+            }
+        }
+    }
+    Ok(calls)
+}
+
 /// Incrementally recompute `symbol_caller_stats` for a bounded set of affected `dst_symbol_id`s.
 pub(crate) fn recompute_symbol_caller_stats(
     tx: &Connection,
@@ -700,7 +801,7 @@ pub(crate) fn recompute_symbol_caller_stats(
             "SELECT e.dst_symbol_id, e.src_symbol_id, e.kind, d.text,
                     sf.is_test, COALESCE(ss.is_test, 0),
                     COALESCE(ss.file_id, -1), COALESCE(ss.signature, ''), COALESCE(ss.qualified_name, ''),
-                    ds.file_id, ds.qualified_name
+                    ds.file_id, ds.qualified_name, e.test_mirror, ds.kind
              FROM edges e
              JOIN files sf ON sf.id = e.src_file_id
              JOIN edge_details d ON d.id = e.detail_id
@@ -719,7 +820,8 @@ pub(crate) fn recompute_symbol_caller_stats(
             let is_test = r.get::<_, i64>(4)? != 0 || r.get::<_, i64>(5)? != 0;
 
             let st = stats.entry(dst_sid).or_default();
-            st.total_in_deg += 1;
+            // A `test_mirror` row also stands for its folded `test_of` twin.
+            st.total_in_deg += 1 + r.get::<_, i64>(11)? as u32;
             if matches!(kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits)
                 && !is_test
             {
@@ -729,6 +831,7 @@ pub(crate) fn recompute_symbol_caller_stats(
                 kind,
                 EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Inherits | EdgeKind::References
             ) && src_sid != Some(dst_sid)
+                && detail_txt != crate::graph::OBJECT_ENTRY
             {
                 let nested_desc = if src_sid.is_some() {
                     let ss_fid: i64 = r.get(6)?;
@@ -749,6 +852,8 @@ pub(crate) fn recompute_symbol_caller_stats(
                         (true, true) => st.test_direct += 1,
                         (true, false) => st.test_import += 1,
                     }
+                    let to = SymbolKind::from_str(r.get_ref(12)?.as_str()?);
+                    st.add_kind(kind, is_test, || crate::graph::is_weak_use(detail_txt, Some(to)));
                 }
             }
         }
@@ -757,15 +862,19 @@ pub(crate) fn recompute_symbol_caller_stats(
     let mut del_stmt = tx.prepare_cached("DELETE FROM symbol_caller_stats WHERE symbol_id = ?1")?;
     let mut ins_stmt = tx.prepare_cached(
         "INSERT INTO symbol_caller_stats
-             (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_subclasses, test_subclasses)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(symbol_id) DO UPDATE SET
              prod_direct = excluded.prod_direct,
              prod_import = excluded.prod_import,
              test_direct = excluded.test_direct,
              test_import = excluded.test_import,
              prod_in_deg = excluded.prod_in_deg,
-             total_in_deg = excluded.total_in_deg",
+             total_in_deg = excluded.total_in_deg,
+             prod_weak = excluded.prod_weak,
+             test_weak = excluded.test_weak,
+             prod_subclasses = excluded.prod_subclasses,
+             test_subclasses = excluded.test_subclasses",
     )?;
     for sid in sids {
         match stats.get(&sid) {
@@ -778,6 +887,10 @@ pub(crate) fn recompute_symbol_caller_stats(
                     s.test_import as i64,
                     s.prod_in_deg as i64,
                     s.total_in_deg as i64,
+                    s.prod_weak as i64,
+                    s.test_weak as i64,
+                    s.prod_subclasses as i64,
+                    s.test_subclasses as i64,
                 ])?;
             }
             _ => {
@@ -800,14 +913,14 @@ pub(crate) fn recompute_file_edge_agg(
     fids.sort_unstable();
     let mut agg: FastMap<i64, FastMap<(i64, u8, u64), u32>> = FastMap::default();
     for chunk in fids.chunks(400) {
-        let ph = vec!["?"; chunk.len()].join(",");
         let sql = format!(
-            "SELECT e.src_file_id, e.dst_file_id, e.kind, e.weight, d.text
+            "SELECT e.src_file_id, e.dst_file_id, e.kind, e.weight, d.text, e.test_mirror
              FROM edges e
              JOIN edge_details d ON d.id = e.detail_id
-             WHERE e.src_file_id IN ({})
-               AND e.src_file_id != e.dst_file_id",
-            ph
+             WHERE {}
+               AND e.src_file_id != e.dst_file_id
+             ORDER BY e.src_file_id, e.id",
+            super::edges_from_files("e.", &super::numbered_ph(chunk.len()))
         );
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
@@ -818,10 +931,22 @@ pub(crate) fn recompute_file_edge_agg(
             let weight: f64 = r.get(3)?;
             let cls = classify_detail(r.get_ref(4)?.as_str()?);
             let kd = ((kind_code as u8) << 4) | (cls & 0x0f);
-            *agg.entry(src)
-                .or_default()
-                .entry((dst, kd, weight.to_bits()))
-                .or_insert(0) += 1;
+            let per_dst = agg.entry(src).or_default();
+            *per_dst.entry((dst, kd, weight.to_bits())).or_insert(0) += 1;
+            if r.get::<_, i64>(5)? != 0 {
+                let twin = super::test_mirror_of(&crate::model::GraphEdge {
+                    src_file_id: src,
+                    dst_file_id: dst,
+                    src_symbol_id: None,
+                    dst_symbol_id: None,
+                    kind: EdgeKind::from_code(kind_code),
+                    weight,
+                    line: None,
+                    detail: std::borrow::Cow::Borrowed(""),
+                });
+                let kd = ((twin.kind.as_code() as u8) << 4) | (classify_detail(&twin.detail) & 0x0f);
+                *per_dst.entry((dst, kd, twin.weight.to_bits())).or_insert(0) += 1;
+            }
         }
     }
 
