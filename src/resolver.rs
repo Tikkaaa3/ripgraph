@@ -1097,6 +1097,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut kotlin_lambda_fns: HashMap<&str, Vec<calls::KotlinLambdaFn>> = HashMap::new();
     // Ruby `alias new old` names (pseudo-fields `@alias:<new>`), checked before a lookup.
     let mut ruby_alias_names: HashSet<&str> = HashSet::new();
+    let mut ruby_own_new: HashSet<i64> = HashSet::new();
     let mut cpp_names = CppNames::default();
     // Swift `typealias`: the file, the full name and what it stands for, by the last name.
     let mut swift_aliases: HashMap<&str, Vec<(i64, &str, &str)>> = HashMap::new();
@@ -1185,6 +1186,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if let Some(function) = fname.strip_prefix(crate::parser::RETURNED) {
             returned.push((*fid, owner.as_str(), function, fty));
+            continue;
+        }
+        if fname == crate::parser::RUBY_OWN_NEW {
+            let made = syms_by_file_name.get(&(*fid, "new")).into_iter().flatten();
+            ruby_own_new.extend(made.filter(|s| fty.parse() == Ok(s.start_line)).map(|s| s.id));
             continue;
         }
         if let Some(new) = fname.strip_prefix("@alias:") {
@@ -3874,6 +3880,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         csharp_ext_by_name: &csharp_ext_by_name,
         php_classes: &php_classes,
         ruby_alias_names: &ruby_alias_names,
+        ruby_own_new: &ruby_own_new,
         ruby_attrs: &ruby_attrs,
         ruby_classes_by_file: &ruby_classes_by_file,
         swift_targets: &swift_targets,

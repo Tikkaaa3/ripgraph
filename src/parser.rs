@@ -4131,6 +4131,10 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                     ctx.field_types.push((owner.to_string(), format!("{RETURNED}{name}"), ty));
                 }
             }
+            if ctx.language == Language::Ruby && name == "new" && ruby_is_of_class(node, ctx) {
+                let owner = qname.rsplit_once_cc().map_or("", |(owner, _)| owner);
+                ctx.field_types.push((owner.to_string(), RUBY_OWN_NEW.to_string(), sym.start_line.to_string()));
+            }
             ctx.symbols.push(sym);
             if kind == "local_function_statement" && ctx.language == Language::CSharp {
                 ctx.bind_local(&name, format!("@fn:{qname}"));
@@ -8563,6 +8567,25 @@ fn push_ruby_alias(new: &str, old: &str, ctx: &mut ExtractCtx) {
     }
 }
 
+/// The old name of a method that the class around has given a new one.
+fn ruby_alias_of<'c>(new: &str, ctx: &'c ExtractCtx) -> Option<&'c str> {
+    let owner = ctx.scope_stack.last()?;
+    let of = |field: &str| field.strip_prefix("@alias:") == Some(new);
+    ctx.field_types.iter().find(|(on, field, _)| on == owner && of(field)).map(|(_, _, old)| old.as_str())
+}
+
+/// A call from the `def self.new` of a class to what it stands in front of.
+fn push_ruby_super_new(line: usize, ctx: &mut ExtractCtx) {
+    ctx.calls.push(ParsedCall {
+        caller_qualified_name: ctx.current_caller(),
+        receiver: Some("@super_ctor".to_string()),
+        callee_name: "new".to_string(),
+        line,
+        arg_count: None,
+        labels: None,
+    });
+}
+
 fn emit_extra_php_ruby_symbols<'a, 't>(
     node: Node<'t>,
     kind: &str,
@@ -8808,6 +8831,24 @@ fn emit_extra_php_ruby_symbols<'a, 't>(
         }
         _ => {}
     }
+}
+
+/// The field of a Ruby class that makes its objects with its own `def self.new`, which starts on that line.
+pub(crate) const RUBY_OWN_NEW: &str = "@new";
+
+/// Ruby: `def self.of`, or `def of` in `class << self`.
+fn ruby_is_of_class<'t>(method: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
+    if ctx.kind_of(method) == "singleton_method" {
+        return true;
+    }
+    let mut around = std::iter::successors(ctx.parent_of(method), |node| ctx.parent_of(*node));
+    around.find(|node| matches!(ctx.kind_of(*node), "singleton_class" | "class" | "module")).is_some_and(|node| ctx.kind_of(node) == "singleton_class")
+}
+
+/// Whether the code is in the `def self.new` of a class. There `super`, or a `new!` after `alias new! new`, makes the object.
+fn in_ruby_own_new(ctx: &ExtractCtx) -> bool {
+    let made = ctx.active_fn_stack.last().and_then(|caller| caller.rsplit_once_cc()).filter(|(_, name)| *name == "new");
+    made.is_some_and(|(owner, _)| ctx.field_types.iter().any(|(of, field, _)| of == owner && field == RUBY_OWN_NEW))
 }
 
 /// `def io.path`, or a method in the block of `Class.new do .. end` or `Text.class_eval do .. end`:
@@ -15025,6 +15066,10 @@ fn extract_call<'a, 't>(
                     if ctx.file_is_test && obj.is_none() && is_rspec_dsl(callee) {
                         return;
                     }
+                    if obj.as_deref().is_none_or(|on| on == "self") && in_ruby_own_new(ctx) && ruby_alias_of(callee, ctx) == Some("new") {
+                        push_ruby_super_new(call_line, ctx);
+                        return;
+                    }
                     // Q4: `ClassName.new(...)` -> `@new` constructor call
                     if callee == "new" {
                         if let Some(ref recv) = obj {
@@ -15094,6 +15139,12 @@ fn extract_call<'a, 't>(
                         });
                     }
                 }
+            }
+            return;
+        }
+        (Language::Ruby, "super") => {
+            if in_ruby_own_new(ctx) {
+                push_ruby_super_new(fallback_line, ctx);
             }
             return;
         }

@@ -3222,6 +3222,43 @@ fn a_ruby_new_without_a_class_is_that_of_the_class_around_it() {
     assert_eq!(made("lib/helper.rb", 3), Vec::<&str>::new());
 }
 
+/// Ruby: a class with its own `def self.new` is made by that, and by `super` in it. The `def new` of a controller is no such method.
+#[test]
+fn a_ruby_class_with_its_own_new_is_made_by_it() {
+    let files = [
+        ("lib/team.rb", "class Team\n  def self.new(x)\n    super\n  end\n  def self.of(x)\n    new(x)\n  end\n  def initialize(x)\n  end\n  def copy\n    self.class.new(1)\n  end\nend\n"),
+        ("lib/below.rb", "class Below < Team\n  def self.of\n    new(2)\n  end\nend\n"),
+        ("lib/small.rb", "class Small < Team\n  def initialize(x)\n  end\nend\n"),
+        ("lib/use.rb", "class Use\n  def all\n    Team.new(1)\n    Below.new(1)\n    Guard.new(1)\n    Page.new(1)\n    App.new(1)\n    Plug.new(1)\n    Small.new(1)\n  end\nend\n"),
+        ("lib/guard.rb", "module Guard\n  def self.new(app)\n    app\n  end\nend\n"),
+        ("lib/page.rb", "class Page\n  def initialize(x)\n  end\n  def new\n  end\nend\n"),
+        ("lib/app.rb", "class App\n  def initialize(x)\n  end\n  class << self\n    alias new! new\n    def new(x)\n      new!(x)\n    end\n  end\nend\n"),
+        ("lib/plug.rb", "class Plug\n  include Guard\n  def initialize(x)\n  end\nend\n"),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &files);
+    let (paths, symbols, edges) = (store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    let made = |from: &str, line| {
+        let from = paths.iter().find(|f| f.path == from).unwrap().id;
+        let to = edges.iter().filter(|e| e.kind == EdgeKind::Calls && e.src_file_id == from && e.line == Some(line));
+        let mut to: Vec<_> = to.map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id).unwrap().qualified_name.as_str()).collect();
+        to.sort();
+        to
+    };
+    assert_eq!(made("lib/team.rb", 6), ["Team::new"]);
+    assert_eq!(made("lib/team.rb", 3), ["Team::initialize"]);
+    assert_eq!(made("lib/team.rb", 11), ["Team::new"]);
+    assert_eq!(made("lib/below.rb", 3), ["Team::new"]);
+    assert_eq!(made("lib/use.rb", 3), ["Team", "Team::new"]);
+    assert_eq!(made("lib/use.rb", 4), ["Below", "Team::new"]);
+    assert_eq!(made("lib/use.rb", 5), ["Guard::new"]);
+    assert_eq!(made("lib/use.rb", 6), ["Page", "Page::initialize"]);
+    assert_eq!(made("lib/use.rb", 7), ["App", "App::new"]);
+    assert_eq!(made("lib/app.rb", 7), ["App::initialize"]);
+    assert_eq!(made("lib/use.rb", 8), ["Plug", "Plug::initialize"]);
+    assert_eq!(made("lib/use.rb", 9), ["Small", "Small::initialize", "Team::new"]);
+}
+
 /// Ruby: two groups of a spec have their own `def add`, and a call means the one of the nearest group around it.
 #[test]
 fn a_ruby_method_in_a_block_is_that_of_the_block() {

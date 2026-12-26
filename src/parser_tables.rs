@@ -441,7 +441,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
                 | "binary_expression" | "assignment_expression" | "subscript_expression" | "unary_expression" | "update_expression"
         )
             | (Language::Python, "call")
-            | (Language::Ruby, "call" | "identifier")
+            | (Language::Ruby, "call" | "identifier" | "super")
             | (
                 Language::Php,
                 "function_call_expression"

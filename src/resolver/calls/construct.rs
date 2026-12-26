@@ -235,6 +235,15 @@ pub(super) fn link_new(
             results.set(CallResult::Outside);
             return;
         }
+        // `Rack::Protection.new(app)` of a module that has its own `def self.new`.
+        if let Some(own) = seen.iter().filter(|s| s.kind == SymbolKind::Module).find_map(|module| repo.ruby_new_of(module)) {
+            let rule = if own.file_id == *file_id { "new_same_file" } else { "new_imported" };
+            if Some(own.id) != src_sym_id {
+                edges.push(cx.calls_edge(own, 0.92, rule));
+            }
+            results.set(CallResult::NotVisible);
+            return;
+        }
         // The part of a class that makes the object, if it is opened again.
         if seen.len() > 1 {
             seen.retain(|s| methods_by_class_id.contains_key(&(s.id, "initialize")));
@@ -514,6 +523,11 @@ pub(super) fn link_new(
                 ctor_hits.extend(cx.kotlin_constructor_links(cls, reason));
                 continue;
             }
+            if let Some(own) = repo.ruby_new_of(cls).filter(|_| src_file.language == Language::Ruby) {
+                ctor_hits.push((own, w, reason));
+                ctor_hits.extend(repo.ruby_made_from_above(cls, own).map(|made| (made, w, reason)));
+                continue;
+            }
             let mut found_for_cls = false;
             // C#: another class of the file can have the name (`Box` and `Box<T>`), and a constructor
             // can be in another part of the class.
@@ -650,14 +664,30 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 }
 
+impl<'c, 'a> Call<'c, 'a> {
+    fn calls_edge(&self, dst: &ResolverSymbol, weight: f64, reason: &'static str) -> ResolvedEdge {
+        ResolvedEdge {
+            src_file_id: *self.file.file_id,
+            dst_file_id: dst.file_id,
+            src_symbol_id: self.src_sym_id,
+            dst_symbol_id: Some(dst.id),
+            kind: EdgeKind::Calls,
+            weight,
+            line: Some(self.line),
+            detail: Cow::Borrowed(reason),
+        }
+    }
+}
+
 /// Ruby: `new(..)` or `self.new(..)` in a method of a class, or `self.class.new(..)`, makes an object of that class.
-/// Whether it is such a call.
-pub(super) fn link_ruby_new_of_self(cx: &Call, edges: &mut Vec<ResolvedEdge>) -> bool {
+/// So does `super` in its own `def self.new`. Whether it is such a call.
+pub(super) fn link_ruby_new_of_self(cx: &Call, found: &[(&ResolverSymbol, f64, &'static str)], edges: &mut Vec<ResolvedEdge>) -> bool {
     let &Call { file, ref line, src_sym_id, owner_caller, .. } = cx;
     let &File { repo, src_file, file_id, .. } = file;
+    let is_super = cx.receiver.is_some_and(|on| on.as_str() == "@super_ctor");
     if src_file.language != Language::Ruby
         || cx.callee_name.as_str() != "new"
-        || !cx.receiver.is_none_or(|on| matches!(on.trim(), "self" | "class"))
+        || !is_super && !cx.receiver.is_none_or(|on| matches!(on.trim(), "self" | "class"))
     {
         return false;
     }
@@ -669,6 +699,15 @@ pub(super) fn link_ruby_new_of_self(cx: &Call, edges: &mut Vec<ResolvedEdge>) ->
         }
     };
     let Some(own) = own.filter(|c| matches!(c.kind, SymbolKind::Class | SymbolKind::Struct)) else { return false };
+    if let Some(new) = if is_super { repo.ruby_new_above(own) } else { repo.ruby_new_of(own) } {
+        let made = repo.ruby_made_from_above(own, new).filter(|_| !is_super);
+        for dst in std::iter::once(new).filter(|new| !found.iter().any(|(s, ..)| s.id == new.id)).chain(made) {
+            if Some(dst.id) != src_sym_id {
+                edges.push(cx.calls_edge(dst, 0.92, if dst.file_id == *file_id { "new_same_file" } else { "new_imported" }));
+            }
+        }
+        return true;
+    }
     let made_by = |class: &ResolverSymbol| repo.methods_by_class_id.get(&(class.id, "initialize")).into_iter().flatten().copied().next();
     // A class can be opened again in another file.
     let parts = ruby_constant("", own.qualified_name(), None, repo.syms_by_name, repo.file_by_id);
@@ -678,16 +717,10 @@ pub(super) fn link_ruby_new_of_self(cx: &Call, edges: &mut Vec<ResolvedEdge>) ->
         Some(made) => links.push((made, 0.92, links[0].2)),
         None => links.extend(repo.resolve_method_in_base_ids(own.id, "initialize", |_| true).into_iter().map(|made| (made, 0.88, "new_inherited_ctor"))),
     }
-    edges.extend(links.into_iter().filter(|(dst, ..)| Some(dst.id) != src_sym_id).map(|(dst, weight, reason)| ResolvedEdge {
-        src_file_id: *file_id,
-        dst_file_id: dst.file_id,
-        src_symbol_id: src_sym_id,
-        dst_symbol_id: Some(dst.id),
-        kind: EdgeKind::Calls,
-        weight,
-        line: Some(*line),
-        detail: Cow::Borrowed(reason),
-    }));
+    if is_super {
+        links.remove(0);
+    }
+    edges.extend(links.into_iter().filter(|(dst, ..)| Some(dst.id) != src_sym_id).map(|(dst, weight, reason)| cx.calls_edge(dst, weight, reason)));
     true
 }
 
@@ -701,6 +734,11 @@ pub(super) fn link_super_ctor(cx: &Call, edges: &mut Vec<ResolvedEdge>, results:
         swift_sigs,
         ..
     } = repo;
+    if src_file.language == Language::Ruby {
+        link_ruby_new_of_self(cx, &[], edges);
+        results.set(CallResult::NoMember);
+        return;
+    }
     if let Some((owner, _)) = owner_caller
         .rsplit_once_cc()
         .or_else(|| owner_caller.rsplit_once('.'))

@@ -142,6 +142,8 @@ pub(super) struct Repo<'a> {
     pub(super) php_classes: &'a HashMap<String, Option<i64>>,
     // Ruby
     pub(super) ruby_alias_names: &'a HashSet<&'a str>,
+    /// Ruby: each `def self.new`.
+    pub(super) ruby_own_new: &'a HashSet<i64>,
     pub(super) ruby_attrs: &'a HashMap<(i64, &'a str), &'a ResolverSymbol>,
     pub(super) ruby_classes_by_file: &'a HashMap<i64, Vec<&'a ResolverSymbol>>,
     // Swift
@@ -191,6 +193,33 @@ impl<'a> Repo<'a> {
     pub(super) fn class_at(&self, file: i64, name: &str, line: usize) -> Option<&'a ResolverSymbol> {
         let twin = self.methods_by_class_id.twin_at(file, name, line);
         twin.or_else(|| self.sym_by_file_qname.get(&(file, name)).copied())
+    }
+
+    /// Ruby: the `def self.new` that `X.new` calls, of the class itself or of one above it.
+    pub(super) fn ruby_new_of(&self, class: &ResolverSymbol) -> Option<&'a ResolverSymbol> {
+        if self.ruby_own_new.is_empty() {
+            return None;
+        }
+        let is_own = |s: &ResolverSymbol| self.ruby_own_new.contains(&s.id);
+        let parts = ruby_constant("", class.qualified_name(), Some(class.id), self.syms_by_name, self.file_by_id);
+        let in_part = |id: i64| self.methods_by_class_id.get(&(id, "new")).into_iter().flatten().copied().find(|s| is_own(s));
+        let own = std::iter::once(class.id).chain(parts.iter().map(|part| part.id)).find_map(in_part);
+        own.or_else(|| self.ruby_new_above(class))
+    }
+
+    /// Ruby: the `initialize` of a class that is made by the `def self.new` of a class above it. No call in that `new` names it.
+    pub(super) fn ruby_made_from_above(&self, class: &ResolverSymbol, new: &ResolverSymbol) -> Option<&'a ResolverSymbol> {
+        let is_above = new.qualified_name().rsplit_once_cc().is_none_or(|(owner, _)| owner != class.qualified_name());
+        self.methods_by_class_id.get(&(class.id, "initialize")).into_iter().flatten().copied().next().filter(|_| is_above)
+    }
+
+    /// Ruby: the `def self.new` of a class above this one. A module that is included gives none.
+    pub(super) fn ruby_new_above(&self, class: &ResolverSymbol) -> Option<&'a ResolverSymbol> {
+        let is_of_class = |s: &ResolverSymbol| {
+            let owner = s.qualified_name().rsplit_once_cc().and_then(|(owner, _)| self.class_at(s.file_id, owner, s.start_line as usize));
+            owner.is_some_and(|owner| owner.kind == SymbolKind::Class)
+        };
+        self.resolve_method_in_base_ids(class.id, "new", |s| self.ruby_own_new.contains(&s.id) && is_of_class(s)).first().copied()
     }
 
     /// Walk exact resolved base `sym_id`s (BFS up to depth 6, returning matches at first matching depth)

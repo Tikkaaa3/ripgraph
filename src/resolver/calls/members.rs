@@ -72,7 +72,7 @@ pub(super) fn link_call<'c>(
     });
     let ends = ended.is_some();
     // Not where `new` is an attribute of the class.
-    if (ends || found.resolved.iter().all(|(s, ..)| s.kind == SymbolKind::Method)) && link_ruby_new_of_self(cx, edges) && found.resolved.is_empty() {
+    if (ends || found.resolved.iter().all(|(s, ..)| s.kind == SymbolKind::Method)) && link_ruby_new_of_self(cx, &found.resolved, edges) && found.resolved.is_empty() {
         return;
     }
     if let Some(result) = ended {
