@@ -20,7 +20,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "143";
+const SCHEMA_VERSION: &str = "144";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -2066,7 +2066,9 @@ impl GraphStore {
                 prod_in_deg INTEGER NOT NULL,
                 total_in_deg INTEGER NOT NULL,
                 prod_weak INTEGER NOT NULL,
-                test_weak INTEGER NOT NULL
+                test_weak INTEGER NOT NULL,
+                prod_subclasses INTEGER NOT NULL,
+                test_subclasses INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS file_edge_agg (
@@ -8268,11 +8270,13 @@ impl GraphStore {
             true => format!("{prod_expr} + {test_expr} - COALESCE(cs.prod_weak + cs.test_weak, 0)"),
             false => format!("{prod_expr} - COALESCE(cs.prod_weak, 0)"),
         };
+        let subclasses = if filter.include_tests { "COALESCE(cs.prod_subclasses + cs.test_subclasses, 0)" } else { "COALESCE(cs.prod_subclasses, 0)" };
 
         let mut sql = format!(
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind,
                     s.start_line, s.end_line, s.signature, s.exported, s.is_test,
-                    {prod_expr} AS prod_callers, {test_expr} AS test_callers, {sure_expr} AS sure_callers
+                    {prod_expr} AS prod_callers, {test_expr} AS test_callers, {sure_expr} AS sure_callers,
+                    {subclasses} AS subclasses
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              LEFT JOIN symbol_caller_stats cs ON cs.symbol_id = s.id
@@ -8321,7 +8325,8 @@ impl GraphStore {
             sql.push_str(&format!(" AND {prod_expr} <= ?"));
             bind_vals.push(rusqlite::types::Value::Integer(max_c as i64));
         }
-        sql.push_str(&format!(" ORDER BY sure_callers DESC, {callers} DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC"));
+        let each = crate::graph::SUBCLASSES_PER_CALL;
+        sql.push_str(&format!(" ORDER BY ({sure_expr}) * {each} - {subclasses} * ({each} - 1) DESC, {callers} DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC"));
         if filter.limit > 0 && name_l.is_none() {
             sql.push_str(" LIMIT ?");
             bind_vals.push(rusqlite::types::Value::Integer(filter.limit as i64));
@@ -8351,6 +8356,7 @@ impl GraphStore {
                 prod_calls: 0,
                 test_callers: r.get::<_, i64>(12)? as usize,
                 sure_callers: r.get::<_, i64>(13)? as usize,
+                subclasses: r.get::<_, i64>(14)? as usize,
             });
         }
         if let Some(ref nl) = name_l {

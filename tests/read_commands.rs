@@ -534,6 +534,37 @@ fn find_counts_overloads_but_no_class_name_before_a_method() {
     assert_eq!(order, [("copy", 2), ("copy", 2), ("move", 1), ("Files", 0)], "{out}");
 }
 
+/// `find` is a list of what is called: four subclasses count as much as one call.
+#[test]
+fn find_counts_a_subclass_less_than_a_call() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "base.py", "class Many:\n    pass\nclass Few:\n    pass\ndef often():\n    pass\ndef twice():\n    pass\n");
+    let mut used = String::from("from base import Many, Few, often, twice\n");
+    (0..9).for_each(|at| used += &format!("class M{at}(Many):\n    pass\n"));
+    (0..3).for_each(|at| used += &format!("class F{at}(Few):\n    pass\n"));
+    used += "def run():\n    often()\n    often()\n    often()\n    often()\n    twice()\n    twice()\n";
+    write_file(root, "use.py", &used);
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let filter = FindFilter {
+        kind: None,
+        path_prefix: Some("base.py"),
+        name_contains: None,
+        min_callers: None,
+        max_callers: None,
+        exported_only: false,
+        unused_only: false,
+        include_tests: false,
+        limit: 10,
+    };
+    // Each class is imported too, which is a use like a call.
+    let out: serde_json::Value =
+        serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
+    let order: Vec<_> = out["items"].as_array().unwrap().iter()
+        .map(|item| (item["symbol"]["name"].as_str().unwrap(), item["sure_callers"].as_u64().unwrap())).collect();
+    assert_eq!(order, [("often", 4), ("Many", 10), ("twice", 2), ("Few", 4)], "{out}");
+}
+
 /// `find` lists a function that another one returns, but not among the unused ones, and no local one.
 #[test]
 fn find_lists_a_returned_function() {
