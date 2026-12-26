@@ -1231,11 +1231,17 @@ fn parse_file_from_bytes_inner(
 
     ctx.share_outer_locals();
 
-    // A function hides something only where a variable has its name too.
+    // A function hides something only where a variable or another function has its name too.
     if ctx.local_binding_index.contains_key(CPP_LOOSE_BLOCK) && language.is_js() {
         let is_symbol = |part: &str| part.split_once(':').is_some_and(|(_, ty)| ty == JS_SYMBOL);
-        ctx.local_bindings.retain(|(scope, _, types)| {
-            scope != CPP_LOOSE_BLOCK || !types.split(NEXT_BINDING).skip(1).all(is_symbol)
+        let (mut seen, mut twice) = (crate::model::FastSet::default(), crate::model::FastSet::default());
+        for symbol in ctx.symbols.iter().filter(|symbol| symbol.kind == SymbolKind::Function) {
+            if !seen.insert(symbol.name.as_str()) {
+                twice.insert(symbol.name.as_str());
+            }
+        }
+        ctx.local_bindings.retain(|(scope, name, types)| {
+            scope != CPP_LOOSE_BLOCK || twice.contains(name.as_str()) || !types.split(NEXT_BINDING).skip(1).all(is_symbol)
         });
     }
 
@@ -2344,11 +2350,19 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     }
 
     /// JS: a function that is declared in a closure or block outside of every indexed function. It hides
-    /// the variables of that name around it.
+    /// the variables of that name around it. One in a test is indexed by its name alone too (`ts_nested_fn_info`).
     fn bind_js_symbol(&mut self, name: &str) {
-        let lines = self.js_block_lines().filter(|_| self.active_fn_stack.is_empty() && is_ident(name));
-        if lines.is_some() {
-            self.bind_js_local(name, JS_SYMBOL.to_string(), lines);
+        let lines = self.js_block_lines().filter(|_| is_ident(name));
+        if self.active_fn_stack.is_empty() {
+            if lines.is_some() {
+                self.bind_js_local(name, JS_SYMBOL.to_string(), lines);
+            }
+        } else if let Some(lines) = lines.or(self.fn_nodes.last().map(|(_, lines)| *lines)).filter(|_| is_ident(name)) {
+            let bound = self.local_binding_index.get(CPP_LOOSE_BLOCK).and_then(|names| names.get(name)).copied();
+            match bound.filter(|at| self.local_bindings[*at].2.starts_with(NEXT_BINDING)) {
+                Some(at) => push_on_lines(&mut self.local_bindings[at].2, lines, "", JS_SYMBOL),
+                None => self.push_local_binding(CPP_LOOSE_BLOCK.to_string(), name.to_string(), on_lines(lines, JS_SYMBOL)),
+            }
         }
     }
 
@@ -12694,19 +12708,25 @@ fn is_value_of(value: &str, name: &str) -> bool {
 /// The type of a local variable where `line` is, from all its types in the function. No type
 /// outside the blocks that declare it.
 pub(crate) fn type_on_line(types: &str, line: usize) -> Option<&str> {
-    let Some(types) = types.strip_prefix(NEXT_BINDING) else { return Some(types) };
+    if types.starts_with(NEXT_BINDING) { block_on_line(types, line).map(|(_, ty)| ty) } else { Some(types) }
+}
+
+/// The lines of the innermost block around `line` that declares the variable, and its type there. None when it is one of
+/// the whole function.
+pub(crate) fn block_on_line(types: &str, line: usize) -> Option<((usize, usize), &str)> {
+    let types = types.strip_prefix(NEXT_BINDING)?;
     // The innermost block, which is mostly declared last.
-    let mut best: Option<(usize, &str)> = None;
+    let mut best: Option<((usize, usize), &str)> = None;
     for part in types.rsplit(NEXT_BINDING) {
         let Some((lines, ty)) = part.split_once(':') else { continue };
         let Some((Ok(from), Ok(to))) = lines.trim_start_matches(CHECKED).split_once('-').map(|(from, to)| (from.parse::<usize>(), to.parse::<usize>())) else {
             continue;
         };
-        if from <= line && line <= to && best.is_none_or(|(length, _)| to - from < length) {
-            best = Some((to - from, ty));
+        if from <= line && line <= to && best.is_none_or(|((first, last), _)| to - from < last - first) {
+            best = Some(((from, to), ty));
         }
     }
-    best.map(|(_, ty)| ty)
+    best
 }
 
 /// The last type of a local variable in any of its blocks that names a class.

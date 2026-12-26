@@ -686,6 +686,13 @@ pub(super) fn without_receiver<'a>(
                 }
                 found.resolved.push((*dst, 0.92, "same_file"));
             }
+            if src_file.language.is_js() {
+                if self_hit.is_some_and(|own| cx.is_nearest_js(own)) {
+                    found.resolved.clear();
+                } else if found.resolved.len() > 1 && found.resolved.iter().any(|(dst, ..)| cx.is_nearest_js(dst)) {
+                    found.resolved.retain(|(dst, ..)| cx.is_nearest_js(dst));
+                }
+            }
             if let Some(sh) = self_hit {
                 if found.resolved.is_empty() {
                     found.resolved.push((sh, 0.95, "recursive"));

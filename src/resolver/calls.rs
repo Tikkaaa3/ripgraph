@@ -1162,6 +1162,18 @@ impl<'c, 'a> Call<'c, 'a> {
         self.type_on(line, scopes.get(crate::parser::CPP_LOOSE_BLOCK)?.get(var)?)
     }
 
+    /// JS: the lines of the nearest block around `line`, in no indexed function, that declares the called name.
+    fn js_block_of(&self, line: usize) -> Option<(usize, usize)> {
+        let types = self.file.file_fn_scopes?.get(crate::parser::CPP_LOOSE_BLOCK)?.get(self.callee_name.as_str())?;
+        crate::parser::block_on_line(types, line).map(|(lines, _)| lines)
+    }
+
+    /// JS: whether the nearest block that declares the called name declares this function of the file. Two tests have
+    /// their own `function done() {}`.
+    pub(super) fn is_nearest_js(&self, function: &ResolverSymbol) -> bool {
+        self.js_block_of(function.start_line as usize) == self.js_block_of(self.line)
+    }
+
     /// The type that another block of the function gives to a variable of this name, when nothing is
     /// known of the one here.
     pub(super) fn type_elsewhere(&self, var: &str) -> Option<&'c str> {

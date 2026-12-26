@@ -890,6 +890,9 @@ pub(super) fn link_value(
                                 val_hits.push((*dst, 0.78, "ts_value_ref"));
                             }
                         }
+                        if val_hits.len() > 1 && val_hits.iter().any(|(dst, ..)| cx.is_nearest_js(dst)) {
+                            val_hits.retain(|(dst, ..)| cx.is_nearest_js(dst));
+                        }
                     }
                 }
             }

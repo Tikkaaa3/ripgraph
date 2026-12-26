@@ -2974,3 +2974,21 @@ fn a_cpp_name_in_two_headers_is_the_one_that_takes_the_arguments() {
     assert_eq!(to("Get"), ["pool.h:Pool::Get"]);
     assert_eq!(to("Put"), ["orphans.h:Orphans::Put", "pool.h:Pool::Put"]);
 }
+
+/// JS: two tests have their own `function done() {}`, and each call means the one of its own block. One inside of it
+/// is recursive, and one outside of both means the function of the file.
+#[test]
+fn a_js_function_in_a_block_is_that_of_the_block() {
+    let source = concat!(
+        "function done () {}\ntest('a', () => {\n  function done () {\n    done()\n  }\n  run(() => {\n    done()\n  })\n  list([done])\n})\n",
+        "test('b', () => {\n  function done () {}\n  done()\n})\ntest('c', () => {\n  done()\n})\n",
+    );
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("a.test.js", source)]);
+    let symbols = store.all_symbols().unwrap();
+    let mut to: Vec<_> = store.all_edges().unwrap().into_iter().filter(|e| e.src_file_id == e.dst_file_id && e.dst_symbol_id.is_some())
+        .map(|e| (e.line.unwrap(), symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id).unwrap().start_line)).collect();
+    to.sort();
+    to.dedup();
+    assert_eq!(to, [(4, 3), (7, 3), (9, 3), (13, 12), (16, 1)]);
+}
