@@ -514,7 +514,7 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                 let esc_hits: Vec<&ResolverSymbol> = list
                     .iter()
                     .copied()
-                    .filter(|dst| Some(dst.id) != src_sym_id)
+                    .filter(|dst| Some(dst.id) != src_sym_id && cx.can_have_js_object_of(dst, recv_tail))
                     .collect();
                 if esc_hits.len() == 1 {
                     found.resolved.push((esc_hits[0], 0.85, "same_file_method"));
@@ -576,9 +576,7 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                     if let Some(list) =
                         escaping_by_file_name.get(&(*dst_fid, callee_name.as_str()))
                     {
-                        for dst in list {
-                            imp_hits.push(*dst);
-                        }
+                        imp_hits.extend(list.iter().copied().filter(|dst| cx.can_have_js_object_of(dst, recv_tail)));
                     }
                 }
             }

@@ -900,7 +900,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
 
     let is_member = |s: &&ResolverSymbol| {
         !(s.is_type_checking()
-            || s.is_nested_local()
+            || s.is_nested_local() && !(s.is_escaping_nested() && s.kind == SymbolKind::Method)
             || (s.kind.is_non_callable_member() && !(s.kind == SymbolKind::Property && s.name().ends_with('='))))
     };
 

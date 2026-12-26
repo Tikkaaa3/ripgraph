@@ -4498,27 +4498,9 @@ fn extract_symbol<'a, 't>(
                     if parent_opt.map(|p| ctx.kind_of(p) == "object").unwrap_or(false)
                         && !ctx.active_fn_stack.is_empty()
                     {
-                        let mut parts: Vec<String> = Vec::new();
-                        if let Some(enclosing_fn) = ctx.active_fn_stack.last() {
-                            parts.push(enclosing_fn.clone());
+                        if let Some(object) = parent_opt {
+                            sym.qualified_name = js_member_qname(object, name, ctx);
                         }
-                        if let Some(obj_parent) = parent_opt.and_then(|o| ctx.parent_of(o)) {
-                            let obj_label = match ctx.kind_of(obj_parent) {
-                                "variable_declarator" | "public_field_definition"
-                                | "field_definition" => obj_parent
-                                    .child_by_field_id(ctx.ids.f_name)
-                                    .map(|n| ctx.text(n).trim()),
-                                "pair" => obj_parent
-                                    .child_by_field_id(ctx.ids.f_key)
-                                    .map(|n| ctx.text(n).trim()),
-                                _ => None,
-                            };
-                            if let Some(lbl) = obj_label.filter(|l| is_ident(l)) {
-                                parts.push(lbl.to_string());
-                            }
-                        }
-                        parts.push(name.to_string());
-                        sym.qualified_name = parts.join("::");
                     }
                     if let Some(acc_prefix) = ts_method_accessor_prefix(node, name_node, ctx) {
                         sym.signature = format!("{}{}", acc_prefix, sym.signature);
@@ -4827,11 +4809,21 @@ fn extract_symbol<'a, 't>(
                 }
                 "pair" => {
                     // Capture object-literal methods/arrows (`api = { submitItem: (idx) => invoke(...) }`)
+                    let val = node.child_by_field_id(ctx.ids.f_value)?;
+                    let is_function = matches!(ctx.kind_of(val), "arrow_function" | "function_expression");
+                    if is_function && !ctx.active_fn_stack.is_empty() {
+                        // In a function only those of an object that it names or gives, as `{ get () {} }` in one.
+                        let object = ctx.parent_of(node).filter(|object| is_js_object_of_function(*object, ctx))?;
+                        let key = node.child_by_field_id(ctx.ids.f_key).map(|n| ctx.text(n).trim()).filter(|key| is_ident(key))?;
+                        let mut sym = make_sym(key, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx);
+                        sym.qualified_name = js_member_qname(object, key, ctx);
+                        sym.signature.insert_str(0, "@escaping ");
+                        return Some((finalize_ts(sym), false, true));
+                    }
                     if ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty() {
                         return None;
                     }
-                    let val = node.child_by_field_id(ctx.ids.f_value)?;
-                    if matches!(ctx.kind_of(val), "arrow_function" | "function_expression") {
+                    if is_function {
                         let key = node.child_by_field_id(ctx.ids.f_key).map(|n| ctx.text(n))?.trim();
                         if is_ident(key) {
                             return Some((
@@ -10593,6 +10585,37 @@ fn ts_member_is_private(node: Node, name: &str, ctx: &ExtractCtx) -> bool {
         }
     }
     false
+}
+
+/// The name of a function in the JS object `object` in another function: `app::routes::get` for `const routes = { get () {} }`
+/// in `app`, and `app::get` in an object without a name.
+fn js_member_qname(object: Node, name: &str, ctx: &ExtractCtx) -> String {
+    let mut parts: Vec<&str> = ctx.active_fn_stack.last().map(|function| function.as_str()).into_iter().collect();
+    if let Some(holder) = ctx.parent_of(object) {
+        let label = match ctx.kind_of(holder) {
+            "variable_declarator" | "public_field_definition" | "field_definition" => holder.child_by_field_id(ctx.ids.f_name),
+            "pair" => holder.child_by_field_id(ctx.ids.f_key),
+            _ => None,
+        };
+        parts.extend(label.map(|n| ctx.text(n).trim()).filter(|label| is_ident(label)));
+    }
+    parts.push(name);
+    parts.join("::")
+}
+
+/// Whether a function, outside of the tests, names the JS object (`const app = { .. }`) or gives it (`return { .. }`,
+/// `() => ({ .. })`).
+fn is_js_object_of_function(object: Node, ctx: &ExtractCtx) -> bool {
+    if ctx.file_is_test || ctx.in_test_depth > 0 {
+        return false;
+    }
+    let Some(mut holder) = ctx.parent_of(object) else { return false };
+    let is_wrapped = |node: Node| matches!(ctx.kind_of(node), "parenthesized_expression" | "as_expression" | "satisfies_expression");
+    while is_wrapped(holder) {
+        let Some(outer) = ctx.parent_of(holder) else { return false };
+        holder = outer;
+    }
+    matches!(ctx.kind_of(holder), "variable_declarator" | "return_statement" | "arrow_function")
 }
 
 /// Whether nothing but the engine calls the method `name` of the JS object: `get` in

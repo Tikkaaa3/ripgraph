@@ -1237,6 +1237,30 @@ impl<'c, 'a> Call<'c, 'a> {
         Some(self.plain_bind(self.recv_bind_on(self.line, var)?))
     }
 
+    /// JS: only the function `make` gives the object with the `get` of `make::get`. Whether `value` can be that object: the
+    /// call is in `make`, `value` is what `make` gives, or `make` is imported from another file.
+    pub(super) fn can_have_js_object_of(&self, method: &ResolverSymbol, value: &str) -> bool {
+        let &File { repo, src_file, file_id, file_imp_binds, .. } = self.file;
+        let is_in_object = src_file.language.is_js() && method.kind == SymbolKind::Method;
+        let Some((mut owner, _)) = method.qualified_name().rsplit_once_cc().filter(|_| is_in_object) else { return true };
+        let named = |name: &str| repo.sym_by_file_qname.get(&(method.file_id, name)).copied();
+        let mut maker = None;
+        loop {
+            maker = named(owner).filter(|s| s.kind == SymbolKind::Function).or(maker);
+            let Some((outer, _)) = owner.rsplit_once_cc() else { break };
+            owner = outer;
+        }
+        let Some(maker) = maker else { return true };
+        if method.file_id != *file_id {
+            // `const make = require('./make')` has the name of no function there.
+            let mut imports = file_imp_binds.into_iter().flat_map(|binds| binds.targets()).filter(|(file, _)| *file == method.file_id);
+            return imports.any(|(_, name)| name == maker.name() || named(name).is_none());
+        }
+        let is_in = self.caller_qname.0.strip_prefix(maker.qualified_name()).is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
+        let made_by = |ty: &str| ty.strip_prefix(crate::parser::VALUE_PATH).unwrap_or(ty).split('(').next() == Some(maker.name());
+        is_in || self.lookup_recv_bind(value).is_some_and(made_by)
+    }
+
     /// Kotlin: `lookup_recv_bind` for a name with lambdas around it, which is no local that is declared before.
     pub(super) fn lookup_file_bind(&self, var: &str) -> Option<&'c str> {
         let ty = self.file.mod_local_binds?.get(var).and_then(|ty| self.type_here(ty))?;

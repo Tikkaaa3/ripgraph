@@ -2,7 +2,7 @@
 //! its line, and which of several functions with one name can be meant.
 
 use ripgraph::call_result::CallResult;
-use ripgraph::model::EdgeKind;
+use ripgraph::model::{EdgeKind, SymbolKind};
 use ripgraph::store::GraphStore;
 use std::fs;
 use std::path::Path;
@@ -3008,6 +3008,26 @@ fn a_js_getter_of_a_property_is_no_method_of_the_object() {
     // Where it is written is no use of it.
     let class = "class Pass {\n  constructor () {\n    Object.defineProperty(this, 'on', {\n      set (on) { this._on = on }\n    })\n  }\n}\nmodule.exports = Pass\n";
     assert_eq!(callers(&[("pass.js", class)], "Pass::constructor::set"), Vec::<String>::new());
+}
+
+/// JS: `get: function _get () {}` in an object that a function names or gives is `app.get()`, as `get () {}` is. One in
+/// the options of a call is only given away.
+#[test]
+fn a_js_function_in_an_entry_of_an_object_is_its_method() {
+    let app = "function app () {\n  const app = {\n    get: function _get () { return load() },\n    post: () => 1,\n    size: 1\n  }\n  listen({ close: () => 2 })\n  return app\n}\nfunction load () {}\nfunction send (mail) { mail.post() }\nconst make = () => ({ open: () => 3 })\nmodule.exports = app\n";
+    let used = "const app = require('./app')\napp().get('/')\napp().post('/')\napp().close()\n";
+    let files = [("app.js", app), ("use.js", used)];
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &files);
+    let mut names: Vec<_> = store.all_symbols().unwrap().into_iter().filter(|s| s.kind == SymbolKind::Method).map(|s| s.qualified_name).collect();
+    names.sort();
+    assert_eq!(names, ["app::app::get", "app::app::post", "make::open"]);
+    assert_eq!(links_in(&store, "use.js", "get")[0].0, ["app.js:app::app::get"]);
+    assert_eq!(links_in(&store, "use.js", "post")[0].0, ["app.js:app::app::post"]);
+    assert!(links_in(&store, "use.js", "close")[0].0.is_empty());
+    // Nothing says that `mail` is an `app()`.
+    assert!(links_in(&store, "app.js", "post")[0].0.is_empty());
+    assert_eq!(callers(&files, "load"), ["app::app::get"]);
 }
 
 /// Ruby: a base with its path is no class of that last name elsewhere. A base from outside the repo is none at all.
