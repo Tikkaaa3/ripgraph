@@ -652,9 +652,22 @@ fn a_change_reaches_those_who_have_the_object_that_calls_it() {
     assert_eq!(found["items"][0]["prod_callers"].as_u64(), Some(0), "{found}");
 }
 
+/// The names in the second hop of `impact`, which must be the same from the part that the command loads.
+fn second_hop(root: &std::path::Path, target: &str) -> Vec<String> {
+    let store = GraphStore::open(root).unwrap();
+    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    let part = store.load_impact_subgraph(target, 2, ripgraph::model::ImpactDirection::Callers).unwrap();
+    let [whole, part] = [whole, part].map(|graph| {
+        let report = graph.compute_impact(target, 2).unwrap();
+        report.hop2_callers.iter().map(|h| h.symbol.as_ref().unwrap().name.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(whole, part);
+    whole
+}
+
 /// `impact`: a file with many callers leaves the callers of the other files their second hop.
 #[test]
-fn the_second_hop_follows_a_caller_of_each_file_first() {
+fn the_second_hop_follows_a_caller_of_the_other_files_too() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     write_file(root, "core.js", "function send () {}\nmodule.exports = { send }\n");
@@ -663,11 +676,28 @@ fn the_second_hop_follows_a_caller_of_each_file_first() {
     write_file(root, "z.js", "const { send } = require('./core')\nfunction last () { send() }\nmodule.exports = { last }\n");
     write_file(root, "main.js", "const { last } = require('./z')\nfunction main () { last() }\n");
     ripgraph::index_repo(root, 50, true).unwrap();
-    let store = GraphStore::open(root).unwrap();
-    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
-    let report = whole.compute_impact("core.js:send", 2).unwrap();
-    let second: Vec<_> = report.hop2_callers.iter().map(|h| h.symbol.as_ref().unwrap().name.as_str()).collect();
-    assert_eq!(second, ["main"]);
+    assert_eq!(second_hop(root, "core.js:send"), ["main"]);
+}
+
+/// `impact`: the callers of the other files come after those of the first calls.
+#[test]
+fn the_second_hop_of_the_first_calls_keeps_its_places() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "core.js", "function send () {}\nmodule.exports = { send }\n");
+    let names: Vec<String> = (10..50).map(|i| format!("a{i}")).collect();
+    let many: String = names.iter().map(|a| format!("function {a} () {{ send() }}\n")).collect();
+    write_file(root, "a.js", &format!("const {{ send }} = require('./core')\n{many}module.exports = {{ {} }}\n", names.join(", ")));
+    for a in &names {
+        write_file(root, &format!("u_{a}.js"), &format!("const {{ {a} }} = require('./a')\nfunction use_{a} () {{ {a}() }}\n"));
+    }
+    write_file(root, "z.js", "const { send } = require('./core')\nfunction last () { send() }\nmodule.exports = { last }\n");
+    write_file(root, "main.js", "const { last } = require('./z')\nfunction main () { last() }\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let second = second_hop(root, "core.js:send");
+    assert_eq!(second.len(), 25);
+    assert!(second[..24].iter().all(|name| name.starts_with("use_a")), "{second:?}");
+    assert_eq!(second[24], "main");
 }
 
 /// `impact`: with room left, a function that calls twice shows more of its callers.
@@ -680,7 +710,5 @@ fn the_second_hop_shows_more_callers_of_a_function_that_calls_twice() {
         write_file(root, &format!("u{i}.js"), &format!("const {{ twice }} = require('./core')\nfunction use{i} () {{ twice() }}\n"));
     }
     ripgraph::index_repo(root, 50, true).unwrap();
-    let store = GraphStore::open(root).unwrap();
-    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
-    assert_eq!(whole.compute_impact("core.js:send", 2).unwrap().hop2_callers.len(), 7);
+    assert_eq!(second_hop(root, "core.js:send").len(), 7);
 }

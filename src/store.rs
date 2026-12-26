@@ -7699,10 +7699,18 @@ impl GraphStore {
         let mut frontier: Vec<i64> = Vec::with_capacity(24);
         let mut seen_file_ids: HashSet<i64> = HashSet::new();
         seen_file_ids.insert(target.file_id);
-        for (_, _, _, _, _, src_sid) in hop1_ranked.into_iter().take(24) {
+        let (first, more) = crate::graph::followed_calls(hop1_ranked, |_| true, |call| call.2.clone());
+        // Those that come after all of the first ones.
+        let mut later: HashSet<i64> = HashSet::new();
+        let first_count = first.len();
+        for (at, (_, _, _, _, _, src_sid)) in first.into_iter().chain(more).enumerate() {
             if visited_up.insert(src_sid) {
-                if let Some(s) = sym_map.get(&src_sid) {
-                    seen_file_ids.insert(s.file_id);
+                if at < first_count {
+                    if let Some(s) = sym_map.get(&src_sid) {
+                        seen_file_ids.insert(s.file_id);
+                    }
+                } else {
+                    later.insert(src_sid);
                 }
                 frontier.push(src_sid);
             }
@@ -7779,7 +7787,8 @@ impl GraphStore {
                         .map(|s| s.qualified_name.clone())
                         .unwrap_or_default();
                     let line = e.line.unwrap_or(1);
-                    let neg_w = -((e.weight * 1_000_000.0) as i64);
+                    let is_later = e.dst_symbol_id.is_some_and(|id| later.contains(&id));
+                    let neg_w = -((e.weight * 1_000_000.0) as i64) + if is_later { 10_000_000 } else { 0 };
                     let seen_f = seen_file_ids.contains(&e.src_file_id);
                     let prox = std::cmp::Reverse(crate::graph::shared_dir_prefix_depth(
                         &fpath,

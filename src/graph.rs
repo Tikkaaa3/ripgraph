@@ -55,6 +55,20 @@ pub(crate) fn one_link_each(links: &mut Vec<PathLink>) {
     links.dedup_by_key(|l| l.0);
 }
 
+/// The calls whose callers the second hop of `impact` shows: the `able` ones of the first 24, and then the first one in
+/// each of 24 other files. So a file with many calls does not hide those of the others.
+pub(crate) fn followed_calls<T>(
+    calls: impl IntoIterator<Item = T>,
+    able: impl Fn(&T) -> bool,
+    file: impl Fn(&T) -> String,
+) -> (Vec<T>, Vec<T>) {
+    let mut calls = calls.into_iter();
+    let first: Vec<T> = calls.by_ref().take(24).filter(&able).collect();
+    let mut files: HashSet<String> = first.iter().map(&file).collect();
+    let more = calls.filter(|call| able(call) && files.insert(file(call))).take(24).collect();
+    (first, more)
+}
+
 /// Up to three of the shortest paths from `from` to `to`. Of two equally long ones, that with fewer
 /// guessed links comes first, then the one that stays in the directory (`guava/` or
 /// `android/guava/`). `left` says how many links the target is away.
@@ -3196,15 +3210,23 @@ impl CodeGraph {
             selected
         };
 
+        let by_weight = |a: &ImpactCaller, b: &ImpactCaller| {
+            b.edge_weight
+                .partial_cmp(&a.edge_weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
+        };
+        let mut first_hop2 = None;
         if max_depth >= 2 {
-            // 24 calls are followed, one of each file first: a file with many callers leaves room for the others. A function
-            // that calls twice comes last, and gives more of its callers then.
-            let mut known: HashSet<i64> = HashSet::new();
-            let mut files: HashSet<&str> = HashSet::new();
-            let able = hop1_callers.iter().filter(|h1| !is_caller_test(h1) && h1.symbol.as_ref().is_some_and(|s| s.id != target.id));
-            let (able, again): (Vec<_>, Vec<_>) = able.partition(|h1| h1.symbol.as_ref().is_some_and(|s| known.insert(s.id)));
-            let (first, others): (Vec<_>, Vec<_>) = able.into_iter().partition(|h1| files.insert(h1.file_path.as_str()));
-            for h1 in first.into_iter().chain(others).chain(again).take(24) {
+            let able = |h1: &&ImpactCaller| !is_caller_test(h1) && h1.symbol.as_ref().is_some_and(|s| s.id != target.id);
+            let (first, more) = followed_calls(&hop1_callers, able, |h1| h1.file_path.clone());
+            let first_count = first.len();
+            for (at, h1) in first.into_iter().chain(more).enumerate() {
+                if at == first_count {
+                    first_hop2 = Some((hop2_callers.len(), answer_file_ids.clone()));
+                }
                 let Some(ref h1_sym) = h1.symbol else {
                     continue;
                 };
@@ -3298,15 +3320,19 @@ impl CodeGraph {
                 }
             }
         }
-
-        hop2_callers.sort_by(|a, b| {
-            b.edge_weight
-                .partial_cmp(&a.edge_weight)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.file_path.cmp(&b.file_path))
-                .then_with(|| a.line.cmp(&b.line))
-                .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
-        });
+        // Those of the other files come last. After 16 others they may not be shown, so their files are no known ones.
+        let first_hop2_count = match first_hop2 {
+            Some((count, files)) => {
+                if count >= 16 {
+                    answer_file_ids = files;
+                }
+                count
+            }
+            None => hop2_callers.len(),
+        };
+        let (first, more) = hop2_callers.split_at_mut(first_hop2_count);
+        first.sort_by(by_weight);
+        more.sort_by(by_weight);
 
         let mut constant_users: Vec<ConstantUsers> = Vec::new();
         for h1 in hop1_callers.iter().take(if max_depth >= 2 { 24 } else { 0 }) {
@@ -3343,8 +3369,8 @@ impl CodeGraph {
         let pre_hop3_files = answer_file_ids.clone();
 
         if max_depth >= 3 {
-            let multi_h2 = hop2_callers.len() >= 3;
-            for h2 in hop2_callers.iter().take(16) {
+            for (at, h2) in hop2_callers.iter().take(16).enumerate() {
+                let multi_h2 = first_hop2_count >= 3 || at >= first_hop2_count;
                 let Some(ref h2_sym) = h2.symbol else {
                     continue;
                 };
