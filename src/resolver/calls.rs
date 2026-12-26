@@ -1179,16 +1179,16 @@ impl<'c, 'a> Call<'c, 'a> {
         syms_by_name.get(self.callee_name.as_str()).into_iter().flatten().any(|s| owner(s).is_some_and(|owner| above.contains(&owner.as_str())))
     }
 
-    /// JS: the lines of the nearest block around `line`, in no indexed function, that declares the called name.
-    fn js_block_of(&self, line: usize) -> Option<(usize, usize)> {
+    /// JS and Ruby: the lines of the nearest block around `line`, in no indexed function, that declares the called name.
+    fn block_with_name(&self, line: usize) -> Option<(usize, usize)> {
         let types = self.file.file_fn_scopes?.get(crate::parser::CPP_LOOSE_BLOCK)?.get(self.callee_name.as_str())?;
         crate::parser::block_on_line(types, line).map(|(lines, _)| lines)
     }
 
-    /// JS: whether the nearest block that declares the called name declares this function of the file. Two tests have
+    /// JS and Ruby: whether the nearest block that declares the called name declares this function of the file. Two tests have
     /// their own `function done() {}`.
-    pub(super) fn is_nearest_js(&self, function: &ResolverSymbol) -> bool {
-        self.js_block_of(function.start_line as usize) == self.js_block_of(self.line)
+    pub(super) fn is_of_nearest_block(&self, function: &ResolverSymbol) -> bool {
+        self.block_with_name(function.start_line as usize) == self.block_with_name(self.line)
     }
 
     /// The type that another block of the function gives to a variable of this name, when nothing is

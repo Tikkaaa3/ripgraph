@@ -368,7 +368,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         ) => true,
         (
             Language::Ruby,
-            "assignment" | "method_parameters" | "block_parameters" | "lambda_parameters" | "rescue",
+            "assignment" | "method" | "method_parameters" | "block_parameters" | "lambda_parameters" | "rescue",
         ) => true,
         (
             Language::Kotlin,

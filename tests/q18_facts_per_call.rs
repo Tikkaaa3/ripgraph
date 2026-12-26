@@ -3050,3 +3050,20 @@ fn a_ruby_class_of_the_language_is_none_of_another_namespace() {
     assert_eq!(links(&files, "lib/params/use.rb", "Hash")[0].0, hash);
     assert_eq!(links(&files, "lib/below.rb", "Hash")[0].0, hash);
 }
+
+/// Ruby: two groups of a spec have their own `def add`, and a call means the one of the nearest group around it.
+#[test]
+fn a_ruby_method_in_a_block_is_that_of_the_block() {
+    let source = concat!(
+        "describe 'a' do\n  def add(x)\n    x\n  end\n  it 'adds' do\n    add(1)\n  end\n",
+        "  context 'b' do\n    def add(x)\n      add(x - 1) if x > 0\n    end\n    it 'adds' do\n      add(2)\n    end\n  end\nend\n",
+        "describe 'c' do\n  def add(x)\n  end\n  it 'adds' do\n    add(3)\n  end\nend\n",
+    );
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("a_spec.rb", source)]);
+    let symbols = store.all_symbols().unwrap();
+    let mut to: Vec<_> = store.all_edges().unwrap().into_iter().filter(|e| e.kind == EdgeKind::Calls)
+        .map(|e| (e.line.unwrap(), symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id).unwrap().start_line)).collect();
+    to.sort();
+    assert_eq!(to, [(6, 2), (10, 9), (13, 9), (21, 18)]);
+}

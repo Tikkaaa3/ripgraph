@@ -1232,8 +1232,8 @@ fn parse_file_from_bytes_inner(
     ctx.share_outer_locals();
 
     // A function hides something only where a variable or another function has its name too.
-    if ctx.local_binding_index.contains_key(CPP_LOOSE_BLOCK) && language.is_js() {
-        let is_symbol = |part: &str| part.split_once(':').is_some_and(|(_, ty)| ty == JS_SYMBOL);
+    if ctx.local_binding_index.contains_key(CPP_LOOSE_BLOCK) && (language.is_js() || language == Language::Ruby) {
+        let is_symbol = |part: &str| part.split_once(':').is_some_and(|(_, ty)| ty == BLOCK_SYMBOL);
         let (mut seen, mut twice) = (crate::model::FastSet::default(), crate::model::FastSet::default());
         for symbol in ctx.symbols.iter().filter(|symbol| symbol.kind == SymbolKind::Function) {
             if !seen.insert(symbol.name.as_str()) {
@@ -2355,14 +2355,31 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         let lines = self.js_block_lines().filter(|_| is_ident(name));
         if self.active_fn_stack.is_empty() {
             if lines.is_some() {
-                self.bind_js_local(name, JS_SYMBOL.to_string(), lines);
+                self.bind_js_local(name, BLOCK_SYMBOL.to_string(), lines);
             }
         } else if let Some(lines) = lines.or(self.fn_nodes.last().map(|(_, lines)| *lines)).filter(|_| is_ident(name)) {
-            let bound = self.local_binding_index.get(CPP_LOOSE_BLOCK).and_then(|names| names.get(name)).copied();
-            match bound.filter(|at| self.local_bindings[*at].2.starts_with(NEXT_BINDING)) {
-                Some(at) => push_on_lines(&mut self.local_bindings[at].2, lines, "", JS_SYMBOL),
-                None => self.push_local_binding(CPP_LOOSE_BLOCK.to_string(), name.to_string(), on_lines(lines, JS_SYMBOL)),
-            }
+            self.bind_symbol_of_block(name, lines);
+        }
+    }
+
+    fn bind_symbol_of_block(&mut self, name: &str, lines: (usize, usize)) {
+        let bound = self.local_binding_index.get(CPP_LOOSE_BLOCK).and_then(|names| names.get(name)).copied();
+        match bound.filter(|at| self.local_bindings[*at].2.starts_with(NEXT_BINDING)) {
+            Some(at) => push_on_lines(&mut self.local_bindings[at].2, lines, "", BLOCK_SYMBOL),
+            None => self.push_local_binding(CPP_LOOSE_BLOCK.to_string(), name.to_string(), on_lines(lines, BLOCK_SYMBOL)),
+        }
+    }
+
+    /// Ruby: a method in the block of `describe 'x' do .. end` belongs to that block.
+    fn bind_ruby_method(&mut self, method: Node<'t>) {
+        if !self.scope_stack.is_empty() || ruby_in_unnamed_class(method, self) {
+            return;
+        }
+        let Some(name) = method.child_by_field_id(self.ids.f_name).map(|n| self.text(n).trim()) else { return };
+        let around = std::iter::successors(self.parent_of(method), |node| self.parent_of(*node));
+        let block = around.into_iter().find(|node| matches!(self.kind_of(*node), "do_block" | "block"));
+        if let Some(block) = block {
+            self.bind_symbol_of_block(name, (block.start_position().row + 1, block.end_position().row + 1));
         }
     }
 
@@ -12628,8 +12645,8 @@ pub(crate) const CPP_TEST_CLASSES: &str = "__test_classes";
 /// The scope of the C++ variables in a block that no function owns.
 pub(crate) const CPP_LOOSE_BLOCK: &str = "<block>";
 
-/// JS: the name is a function of the file here, no variable (`bind_js_symbol`).
-pub(crate) const JS_SYMBOL: &str = "@sym";
+/// JS and Ruby: the name is a function of the file here, no variable (`bind_js_symbol`, `bind_ruby_method`).
+pub(crate) const BLOCK_SYMBOL: &str = "@sym";
 
 /// A local of which only the name is known. It hides the others of that name.
 pub(crate) const UNTYPED_LOCAL: &str = "@any";
@@ -12640,7 +12657,7 @@ pub(crate) const GO_VALUE: &str = "@go:";
 
 /// Whether the resolver learns more from it than that it hides another local.
 pub(crate) fn says_type(bound: &str) -> bool {
-    !matches!(bound, JS_SYMBOL | UNTYPED_LOCAL)
+    !matches!(bound, BLOCK_SYMBOL | UNTYPED_LOCAL)
 }
 
 /// JS: in front of the type that the default value of a parameter has.
@@ -13827,6 +13844,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
         }
+        (Language::Ruby, "method") => ctx.bind_ruby_method(node),
         // Ruby local assignments, method/block/lambda parameters, and `rescue => e`
         (Language::Ruby, "assignment") => {
             if let Some(lhs) = node.child_by_field_id(ctx.ids.f_left) {
