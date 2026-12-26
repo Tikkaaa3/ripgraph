@@ -611,6 +611,9 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                 }
             }
             repo.without_cpp_overrides(src_file, &mut imp_hits);
+            if imp_hits.len() == 2 && imp_hits.iter().any(|dst| cx.takes(dst)) {
+                imp_hits.retain(|dst| cx.takes(dst));
+            }
             if !imp_hits.is_empty() && at_most(1, &imp_hits) {
                 // Unknown-receiver heuristic dot-call: keep below `cycles` 0.80 confidence gate
                 found.resolved.extend(imp_hits.iter().map(|dst| (*dst, 0.72, "imported_file_method")));

@@ -2961,3 +2961,16 @@ fn a_kotlin_element_has_not_the_type_of_its_list() {
     assert_ne!(to("size")[0].1, CallResult::Linked);
     assert!(to("join")[0].0.is_empty());
 }
+
+/// C++: of two functions of a name in the included headers a call means the one that takes its arguments, so
+/// `pool.Get(1).Hash()` still has a type. When both do, it can be each of them.
+#[test]
+fn a_cpp_name_in_two_headers_is_the_one_that_takes_the_arguments() {
+    let pool = "#pragma once\nstruct Tx { int Hash() { return 1; } };\nstruct Pool {\n    Tx Get(int id) { return Tx(); }\n    Tx Put(int id) { return Tx(); }\n};\n";
+    let orphans = "#pragma once\n#include \"pool.h\"\nstruct Orphans { virtual int Get(int id, int peer) = 0; virtual int Put(int id) = 0; };\n";
+    let used = "#include \"pool.h\"\n#include \"orphans.h\"\nvoid run() {\n    access(1)->Get(1);\n    access(1)->Put(1);\n}\n";
+    let files = [("pool.h", pool), ("orphans.h", orphans), ("use.cpp", used)];
+    let to = |callee: &str| links(&files, "use.cpp", callee)[0].0.clone();
+    assert_eq!(to("Get"), ["pool.h:Pool::Get"]);
+    assert_eq!(to("Put"), ["orphans.h:Orphans::Put", "pool.h:Pool::Put"]);
+}
