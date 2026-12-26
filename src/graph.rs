@@ -6545,7 +6545,19 @@ pub(crate) fn narrow_path_candidates(cands: Vec<Symbol>, query: &str) -> Vec<Sym
         }
     };
     let best_tier = cands.iter().map(tier_of).min().unwrap_or(3);
-    cands.into_iter().filter(|s| tier_of(s) == best_tier).collect()
+    let mut best: Vec<Symbol> = cands.into_iter().filter(|s| tier_of(s) == best_tier).collect();
+    // Several tests of a file have their own function of the name: the first one, however often each is called.
+    if best.first().is_some_and(is_in_test_block) {
+        let file = best[0].file_id;
+        best.sort_by_key(|s| if s.file_id == file && is_in_test_block(s) { s.start_line } else { usize::MAX });
+    }
+    best
+}
+
+/// JS: a function in the callback of `describe('x', () => { .. })`, `it(..)` or `test(..)`.
+fn is_in_test_block(s: &Symbol) -> bool {
+    let Some((around, _)) = s.qualified_name.rsplit_once("::") else { return false };
+    s.is_test && around.split("::").any(|part| ["describe:", "it(", "test("].iter().any(|block| part.starts_with(block)))
 }
 
 /// Exact-first sort key for `find --name`:

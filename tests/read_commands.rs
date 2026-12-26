@@ -566,3 +566,17 @@ fn find_lists_a_returned_function() {
     assert_eq!(names(false), ["route", "app"]);
     assert!(!names(true).contains(&"route".to_string()));
 }
+
+/// `path`: of the functions of one name in the tests of a file, the first one is meant, not the one with the most calls.
+#[test]
+fn a_path_starts_at_the_first_test_function_of_the_name() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "a.ts", "export function check(x: string) { return x; }\n");
+    let group = |name: &str, calls: &str| format!("describe('{name}', () => {{\n  const run = (x: string) => {{\n    return check(x);\n  }};\n  it('works', () => {{\n{calls}  }});\n}});\n");
+    write_file(root, "a.spec.ts", &format!("import {{ check }} from './a';\n{}{}", group("one", "    run('a');\n"), group("two", "    run('b');\n    run('c');\n    run('d');\n")));
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let out = ripgraph::run_path(root, "a.spec.ts:run", "a.ts:check", 4, OutputFormat::Json, false).unwrap();
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["paths"][0][0]["lines"], "3-5", "{out}");
+}
