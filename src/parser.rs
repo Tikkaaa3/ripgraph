@@ -5401,6 +5401,7 @@ fn extract_symbol<'a, 't>(
                 let name = cpp_pure_virtual_name(node, ctx)?;
                 Some((make_sym(&name, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx), false, true))
             }
+            "function_definition" if is_c_call_before_block(node, ctx) => None,
             "function_definition" => {
                 let decl = node.child_by_field_id(ctx.ids.f_declarator)?;
                 let raw_name = extract_c_declarator_name(decl, ctx)?;
@@ -9909,6 +9910,14 @@ fn cpp_pure_virtual_name(field: Node, ctx: &ExtractCtx) -> Option<String> {
     let name = head.child_by_field_id(ctx.ids.f_declarator).filter(|_| ctx.kind_of(head) == "function_declarator")?;
     let is_name = matches!(ctx.kind_of(name), "field_identifier" | "identifier" | "operator_name");
     extract_c_declarator_name(name, ctx).filter(|_| is_name)
+}
+
+/// C, C++: `CHECK(a == b);` with a `{ .. }` after it, which the syntax tree reads as a function `CHECK` when it does not
+/// understand the arguments: the `;` is an error between them.
+fn is_c_call_before_block(node: Node, ctx: &ExtractCtx) -> bool {
+    let mut cursor = node.walk();
+    let is_end = |part: Node| part.is_error() && ctx.text(part) == ";";
+    node.child_by_field_name("type").is_none() && node.children(&mut cursor).any(is_end)
 }
 
 /// Recursively unwrap C/C++ declarators (`pointer_declarator`, `reference_declarator`,

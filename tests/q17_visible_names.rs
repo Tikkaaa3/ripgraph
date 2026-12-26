@@ -853,3 +853,15 @@ fn an_enum_constant_builds_its_enum() {
     let names: Vec<&str> = unused.iter().map(|s| s.symbol.qualified_name.as_str()).collect();
     assert!(names.contains(&"Plain"), "{names:?}");
 }
+
+/// C++: `CHECK(..);` with a block after it is no function `CHECK`, though the syntax tree says so when it does not
+/// understand the arguments. The function around it is still the caller.
+#[test]
+fn a_cpp_macro_before_a_block_is_not_a_function() {
+    let source = "void Setup();\nstruct Chain { Chain(); };\nChain::Chain() { Setup(); }\nvoid Check() {\n    REQUIRE(WITH_LOCK(cs_main, return chain.Tip()) == block100);\n\n    {\n        Setup();\n    }\n}\n";
+    let files = [("check.cpp", source)];
+    assert_eq!(names(&files), ["Chain", "Chain", "Check"]);
+    let tmp = TempDir::new().unwrap();
+    let callers: Vec<_> = index(tmp.path(), &files).raw_calls().unwrap().into_iter().filter(|c| c.callee == "Setup").map(|c| c.caller).collect();
+    assert_eq!(callers, ["Chain::Chain", "Check"]);
+}
