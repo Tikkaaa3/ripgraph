@@ -3256,3 +3256,16 @@ fn a_class_of_another_language_is_no_class_here() {
     ];
     assert_eq!(links(&js, "use.js", "open")[0].0, ["store.ts:Store::open"]);
 }
+
+/// A JS parameter with a capital letter is likely the class of its name, but it can also be a module.
+#[test]
+fn a_js_parameter_with_a_capital_letter_may_be_the_class_of_its_name() {
+    let files = [
+        ("tangents.js", "export function generate(a) {\n  return a;\n}\n"),
+        ("editor.js", "export class Editor {\n  static make() {}\n}\n"),
+        ("use.js", "function compute(geometry, Mikk) {\n  return Mikk.generate(geometry);\n}\nfunction add(Editor) {\n  Editor.make();\n  mixin(Editor);\n}\n"),
+    ];
+    let found = links(&files, "use.js", "generate");
+    assert!(found[0].0.is_empty() && !matches!(found[0].1, CallResult::Outside), "{found:?}");
+    assert_eq!(links(&files, "use.js", "make")[0].0, ["editor.js:Editor::make"]);
+}

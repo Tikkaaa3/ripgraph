@@ -12797,7 +12797,7 @@ pub(crate) fn says_type(bound: &str) -> bool {
     !matches!(bound, BLOCK_SYMBOL | UNTYPED_LOCAL)
 }
 
-/// JS: in front of the type that the default value of a parameter has.
+/// JS: in front of the type that the default value of a parameter has, or its name.
 pub(crate) const JS_LIKELY: &str = "@like:";
 
 /// The lines of a type that holds in the whole function.
@@ -13373,7 +13373,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             }
         }
         // JS parameters (`function f(a, { onDone }) {}`, `([a, b]) => ...`): the JS grammar has no
-        // `required_parameter` wrapper. `target = new Vector3()` suggests the type of `target`. A
+        // `required_parameter` wrapper. `target = new Vector3()` suggests the type of `target`, and a
         // parameter `CodeMirror` is mostly the class of that name.
         (Language::JavaScript, "formal_parameters") => {
             if ts_params_receive_module(node, ctx) {
@@ -13392,11 +13392,8 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 } else if let Some(name) = pat.filter(|pat| ctx.kind_of(*pat) == "identifier") {
                     let ty = p.child_by_field_id(ctx.ids.f_right).and_then(|default| extract_js_rhs_type(default, ctx));
                     let name = ctx.text(name).trim();
-                    if let Some(ty) = ty {
-                        ctx.bind_local(name, format!("{JS_LIKELY}{ty}"));
-                    } else if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                        ctx.bind_local(name, "@local".to_string());
-                    }
+                    let ty = ty.or_else(|| name.starts_with(|c: char| c.is_ascii_uppercase()).then(|| name.to_string()));
+                    ctx.bind_local(name, ty.map_or("@local".to_string(), |ty| format!("{JS_LIKELY}{ty}")));
                 }
             }
         }

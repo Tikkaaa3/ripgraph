@@ -420,6 +420,7 @@ fn property_owner(cx: &Call, name: &str, owner: Option<&str>) -> Option<(String,
             let found = cx.value_type(&bound[crate::parser::VALUE_PATH.len()..], owner);
             found.map(|(ty, src)| (ty, src != TySource::Hierarchy))
         }
+        Some(bound) if bound.starts_with(crate::parser::JS_LIKELY) => Some((bound[crate::parser::JS_LIKELY.len()..].to_string(), true)),
         Some(bound) if bound == "@local" || bound.starts_with("@fn:") || bound.starts_with(crate::parser::GO_VALUE) => None,
         Some(bound) if cx.file.src_file.language == Language::Go => Some((crate::parser::go_type_leaf(bound).to_string(), false)),
         other => other.map(|ty| (ty.to_string(), false)),

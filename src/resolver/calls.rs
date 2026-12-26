@@ -1152,7 +1152,7 @@ impl<'c, 'a> Call<'c, 'a> {
     pub(super) fn lookup_local_bind(&self, var: &str) -> Option<&'c str> {
         // Kotlin: `val sink = files.sink()` does not hide a function `sink`.
         let is_kotlin = self.file.src_file.language == Language::Kotlin;
-        self.nearest_local(var).filter(|ty| crate::parser::says_type(ty) && !(is_kotlin && ty.starts_with(crate::parser::VALUE_PATH)))
+        self.nearest_local(var).filter(|ty| hides(var, ty) && !(is_kotlin && ty.starts_with(crate::parser::VALUE_PATH)))
     }
 
     fn nearest_local(&self, var: &str) -> Option<&'c str> {
@@ -1183,7 +1183,7 @@ impl<'c, 'a> Call<'c, 'a> {
 
     /// `lookup_local_bind` without the variables of the whole file.
     pub(super) fn lookup_fn_local(&self, var: &str) -> Option<&'c str> {
-        self.nearest_fn_local(var).filter(|ty| crate::parser::says_type(ty))
+        self.nearest_fn_local(var).filter(|ty| hides(var, ty))
     }
 
     /// JS, Kotlin: a variable of a closure or block that is in no indexed function, `describe('..', () => { .. })`.
@@ -1364,6 +1364,11 @@ impl<'c, 'a> Call<'c, 'a> {
     pub(super) fn is_fn_scope_bound(&self, var: &str) -> bool {
         self.lookup_fn_local(var).is_some()
     }
+}
+
+/// Whether a local hides the function or class of its name. A JS parameter `Editor` is mostly that class itself.
+fn hides(name: &str, bound: &str) -> bool {
+    crate::parser::says_type(bound) && bound.strip_prefix(crate::parser::JS_LIKELY) != Some(name)
 }
 
 /// Links the calls of one file, and says for each call what the resolver found out about it.
