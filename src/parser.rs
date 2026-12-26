@@ -4505,6 +4505,9 @@ fn extract_symbol<'a, 't>(
                     }
                     if let Some(acc_prefix) = ts_method_accessor_prefix(node, name_node, ctx) {
                         sym.signature = format!("{}{}", acc_prefix, sym.signature);
+                    } else if parent_opt.is_some_and(|object| is_called_by_js_engine(name, object, ctx)) {
+                        // `app.get()` is another one.
+                        sym.signature.insert_str(0, "@nested ");
                     }
                     Some((finalize_ts(sym), false, true))
                 }
@@ -10572,6 +10575,26 @@ fn ts_member_is_private(node: Node, name: &str, ctx: &ExtractCtx) -> bool {
         }
     }
     false
+}
+
+/// Whether nothing but the engine calls the method `name` of the JS object: `get` in
+/// `Object.defineProperty(app, 'port', { get () { .. } })` and in `Object.defineProperties(app, { port: { get () { .. } } })`,
+/// and all of `new Proxy(app, { has () { .. } })`.
+fn is_called_by_js_engine(name: &str, object: Node, ctx: &ExtractCtx) -> bool {
+    let Some(mut around) = ctx.parent_of(object) else { return false };
+    let is_one_of_many = ctx.kind_of(around) == "pair";
+    if is_one_of_many {
+        let Some(arguments) = ctx.parent_of(around).and_then(|all| ctx.parent_of(all)) else { return false };
+        around = arguments;
+    }
+    let Some(call) = Some(around).filter(|node| ctx.kind_of(*node) == "arguments").and_then(|node| ctx.parent_of(node)) else { return false };
+    let is_accessor = matches!(name, "get" | "set");
+    match call.child_by_field_id(ctx.ids.f_function).or_else(|| call.child_by_field_name("constructor")).map(|called| ctx.text(called)) {
+        Some("Object.defineProperties" | "Object.create") => is_accessor && is_one_of_many,
+        Some("Object.defineProperty" | "Reflect.defineProperty") => is_accessor && !is_one_of_many,
+        Some("Proxy") => !is_one_of_many && ctx.kind_of(call) == "new_expression",
+        _ => false,
+    }
 }
 
 fn ts_method_accessor_prefix(node: Node, name_node: Node, ctx: &ExtractCtx) -> Option<&'static str> {

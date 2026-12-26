@@ -2992,3 +2992,16 @@ fn a_js_function_in_a_block_is_that_of_the_block() {
     to.dedup();
     assert_eq!(to, [(4, 3), (7, 3), (9, 3), (13, 12), (16, 1)]);
 }
+
+/// JS: the `get()` of a property is no `app.get()`. An object that a function gives has a real `get()`.
+#[test]
+fn a_js_getter_of_a_property_is_no_method_of_the_object() {
+    let app = "function app () {\n  const app = { ready () {} }\n  Object.defineProperties(app, {\n    port: { get () { return 1 } },\n    host: { get () { return 2 } },\n    path: { get () { return 3 } }\n  })\n  Object.defineProperty(app, 'url', { get () { return 4 } })\n  new Proxy(app, { get (from, name) { return from[name] } })\n  return app\n}\nmodule.exports = app\n";
+    let used = "const app = require('./app')\napp.get('/')\napp.ready()\n";
+    let store = "function store () {\n  return { get () { return 1 } }\n}\nmodule.exports = store\n";
+    let read = "const store = require('./store')\nstore().get()\n";
+    let files = [("app.js", app), ("use.js", used), ("store.js", store), ("read.js", read)];
+    assert!(links(&files, "use.js", "get")[0].0.is_empty());
+    assert_eq!(links(&files, "read.js", "get")[0].0, ["store.js:store::get"]);
+    assert_eq!(links(&files, "use.js", "ready")[0].0, ["app.js:app::app::ready"]);
+}
