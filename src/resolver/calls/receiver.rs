@@ -101,6 +101,9 @@ pub(super) fn on_receiver<'a>(
     if found.resolved.is_empty() {
         on_type(cx, receiver, found, barrel_cache);
     }
+    if found.resolved.is_empty() {
+        on_js_object_made(cx, receiver, found);
+    }
     if found.resolved.is_empty() && !found.java_overloads.is_empty() {
         for dst in found.java_overloads.drain(..) {
             found.resolved.push((dst, 0.80, "overload_ambiguous"));
@@ -452,6 +455,30 @@ fn swift_library_extension<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &m
                 found.resolved.push(hits[0]);
             }
         }
+    }
+}
+
+/// JS: `app.get()` for `const app = make()`: the `get` in the function `make`, of this file or an imported one.
+fn on_js_object_made<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a>) {
+    let &Call { file, ref callee_name, .. } = cx;
+    let &File { repo, src_file, file_id, file_imp_binds, .. } = file;
+    if !src_file.language.is_js() {
+        return;
+    }
+    let path = cx.path.or_else(|| cx.lookup_recv_bind(receiver.recv_raw.0)?.strip_prefix(crate::parser::VALUE_PATH));
+    let Some(made_by) = path.and_then(|path| path.strip_suffix("()")).filter(|name| !name.contains(['.', '('])) else { return };
+    let function = |file: i64, name: &str| repo.sym_by_file_qname.get(&(file, name)).filter(|s| s.kind == SymbolKind::Function);
+    let imported = || file_imp_binds?.get(made_by).and_then(|(file, name)| function(file, name.unwrap_or(made_by)));
+    let Some(make) = function(*file_id, made_by).or_else(imported) else { return };
+    let is_in_it = |s: &&ResolverSymbol| {
+        let inner = s.qualified_name().strip_prefix(make.qualified_name()).is_some_and(|rest| rest.starts_with("::"));
+        inner && (s.kind == SymbolKind::Method || s.is_escaping_nested())
+    };
+    let named = |table: &SymsByFileName<'a>| table.get(&(make.file_id, callee_name.as_str())).into_iter().flatten().copied().filter(is_in_it).collect::<Vec<_>>();
+    let mut members = named(repo.syms_by_file_name);
+    members.extend(named(repo.escaping_by_file_name));
+    if let [member] = members[..] {
+        found.resolved.push((member, 0.92, "typed_recv_scoped"));
     }
 }
 

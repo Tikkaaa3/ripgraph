@@ -3030,6 +3030,19 @@ fn a_js_function_in_an_entry_of_an_object_is_its_method() {
     assert_eq!(callers(&files, "load"), ["app::app::get"]);
 }
 
+/// JS: `const app = make()` is the object that the function `make` gives, when nothing else says its type.
+#[test]
+fn a_js_value_is_what_the_function_that_made_it_gives() {
+    let app = "function app () {\n  const app = { get: function _get () {}, ready () {} }\n  return app\n}\nmodule.exports = app\n";
+    let other = "class Cache {\n  get () {}\n}\nmodule.exports = Cache\n";
+    let used = "const make = require('./app')\nconst Cache = require('./cache')\nfunction run (map) {\n  const app = make({ a: 1 })\n  app.get('/')\n  make().get('/')\n  map.get(1)\n  new Cache().get()\n}\n";
+    let typed = "interface Shown { get(): void }\nfunction made(): Shown {\n  return { get() {} }\n}\nconst it = made()\nit.get()\n";
+    let files = [("app.js", app), ("cache.js", other), ("use.js", used), ("typed.ts", typed)];
+    let to: Vec<_> = links(&files, "use.js", "get").into_iter().map(|(to, _)| to.join(",")).collect();
+    assert_eq!(to, ["app.js:app::app::get", "app.js:app::app::get", "", "cache.js:Cache::get"]);
+    assert_eq!(links(&files, "typed.ts", "get")[0].0, ["typed.ts:Shown::get"]);
+}
+
 /// Ruby: a base with its path is no class of that last name elsewhere. A base from outside the repo is none at all.
 #[test]
 fn a_ruby_base_is_the_class_of_its_whole_path() {
