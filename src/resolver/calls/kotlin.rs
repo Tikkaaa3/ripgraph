@@ -330,7 +330,7 @@ impl<'a> Call<'_, 'a> {
         // A type of a library may have any member.
         let one_of = |all: Option<&'a Vec<(i64, &'a str)>>| {
             let types = || all.into_iter().flatten().map(|(_, ty)| *ty);
-            let is_known = types().all(|ty| self.file.repo.known_class_names.contains(short_class(ty)) || self.kotlin_has(ty, callee));
+            let is_known = types().all(|ty| self.file.known_class_names.contains(short_class(ty)) || self.kotlin_has(ty, callee));
             self.kotlin_one_with(types().filter(|_| is_known), callee).map(str::to_string)
         };
         if let Some((name, _)) = call_step(last) {
@@ -404,7 +404,7 @@ impl<'a> Call<'_, 'a> {
                 let Some((above, _)) = recv_types.field(Some(class), step).filter(|(_, src)| *src == TySource::Hierarchy) else {
                     return self.kotlin_property_value(class, step, depth, next).map(Some);
                 };
-                Some(Some(repo.known_class_names.get(above)?.to_string()))
+                Some(Some(self.file.known_class_names.get(above)?.to_string()))
             }
         }
     }
@@ -445,7 +445,7 @@ impl<'a> Call<'_, 'a> {
     pub(super) fn kotlin_lambda_member(&self, lambdas: &str, step: &str, owner: Option<&str>, depth: usize) -> Option<String> {
         lambdas_from(lambdas).find_map(|(lambda, around)| {
             let class = self.kotlin_runs_on(lambda, around, owner, depth + 1)?;
-            self.kotlin_step(short_class(&class), step, depth, None)?.filter(|ty| self.file.repo.known_class_names.contains(short_class(ty)))
+            self.kotlin_step(short_class(&class), step, depth, None)?.filter(|ty| self.file.known_class_names.contains(short_class(ty)))
         })
     }
 
@@ -584,11 +584,11 @@ impl<'a> Call<'_, 'a> {
     /// the called member shows it.
     pub(super) fn kotlin_given_type(&self, path: &str) -> Option<&'a str> {
         let (_, given) = call_step(crate::parser::lambdas_and_path(path).1.rsplit('.').next()?)?;
-        self.file.repo.known_class_names.get(given?).copied()
+        self.file.known_class_names.get(given?).copied()
     }
 
     fn is_type_variable(&self, ty: &str) -> bool {
-        ty.len() <= 2 && ty.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) && !self.file.repo.known_class_names.contains(ty)
+        ty.len() <= 2 && ty.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) && !self.file.known_class_names.contains(ty)
     }
 
     /// What a function or property outside of all classes gives that the file sees, when all of that name

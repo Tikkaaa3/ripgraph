@@ -133,7 +133,7 @@ impl<'a> Call<'_, 'a> {
     /// What a list of the library holds. A `Dictionary<K,V>` gives pairs, and `V` for a key.
     fn csharp_element(&self, list: &str, by_key: bool) -> Option<String> {
         let (name, args) = parts(list);
-        if self.file.repo.known_class_names.contains(name) {
+        if self.file.known_class_names.contains(name) {
             return None;
         }
         let element = match args.as_slice() {
@@ -155,7 +155,7 @@ impl<'a> Call<'_, 'a> {
             ("Task" | "ValueTask", "Result", [value]) | ("Lazy", "Value", [value]) => Some(value),
             _ => None,
         };
-        if let Some(held) = held.filter(|_| !repo.known_class_names.contains(class)) {
+        if let Some(held) = held.filter(|_| !self.file.known_class_names.contains(class)) {
             return Some(csharp_type_name(held)).filter(|ty| !ty.is_empty());
         }
         if repo.field_owner_conflicts.contains(&(class, name)) {
@@ -188,7 +188,7 @@ impl<'a> Call<'_, 'a> {
             }
             ty.trim_start_matches(MAYBE).to_string()
         } else {
-            let is_class = || self.file.repo.known_class_names.contains(first).then(|| format!("{first}<"));
+            let is_class = || self.file.known_class_names.contains(first).then(|| format!("{first}<"));
             field(first).or_else(is_class)?
         };
         for name in names {
@@ -199,7 +199,7 @@ impl<'a> Call<'_, 'a> {
 
     /// `T`, `TResult`: a type parameter, which can stand for any type.
     fn is_open(&self, ty: &str) -> bool {
-        ty.starts_with('@') || is_csharp_type_param(ty) && !self.file.repo.known_class_names.contains(ty)
+        ty.starts_with('@') || is_csharp_type_param(ty) && !self.file.known_class_names.contains(ty)
     }
 
     /// What the call gives that was found to link to these methods. Nothing when the link comes from the

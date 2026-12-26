@@ -279,10 +279,11 @@ pub(super) fn on_imported_name<'a>(
     let &File { repo, src_file, file_imp_binds, .. } = file;
     let &Repo {
         file_by_id, sym_by_id, syms_by_file_name, escaping_by_file_name, syms_by_type_method,
-        supertypes_by_class, class_bases, import_bindings, module_bindings, member_bindings,
+        class_bases, import_bindings, module_bindings, member_bindings,
         barrel_star, barrel_named, defining_scope, defining_imports, sym_by_file_qname,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     // Java, Kotlin: a statically imported method or constant is no class. In
     // `transpose.edges()` next to `import static p.Graphs.transpose;`, or in
     // `transpose(g).edges()`, the type comes from the variable or from what the call returns.

@@ -978,7 +978,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         !s.is_type_checking() && s.is_nested_local() && s.is_escaping_nested()
                     }));
                     let mut nested_name_counts: HashMap<&str, usize> = HashMap::new();
-                    let mut known_class_names: HashSet<&str> = HashSet::new();
+                    let mut known_class_names: calls::ByFamily<HashSet<&str>> = Default::default();
+                    let language_of: crate::graph::IdMap<Language> = files.iter().map(|f| (f.id, f.language)).collect();
                     let mut has_any_test_nested = false;
                     for s in &symbols {
                         if matches!(
@@ -994,7 +995,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 .next()
                                 .is_some_and(|c| c.is_ascii_uppercase()))
                         {
-                            known_class_names.insert(s.name());
+                            known_class_names.of_mut(language_of.get(&s.file_id).copied().unwrap_or(Language::Unknown)).insert(s.name());
                         }
                         if s.is_test_nested() {
                             has_any_test_nested = true;
@@ -1102,6 +1103,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut go_outside_tests: HashSet<i64> = HashSet::new();
     // What a function gives by its `return` statements: file, class, function, type or path.
     let mut returned: Vec<(i64, &str, &str, &str)> = Vec::new();
+    let language_of = |fid: &i64| file_by_id.get(fid).map_or(Language::Unknown, |f| f.language);
+    let classes_of = |fid: &i64| known_class_names.of(language_of(fid));
     let is_swift = |fid: &i64| file_by_id.get(fid).is_some_and(|f| f.language == Language::Swift);
     for (fid, owner, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_swift(&f.0)) {
         swift_aliases.entry(short_type_name(owner)).or_default().push((*fid, owner, ty));
@@ -1115,7 +1118,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut kotlin_aliases: HashMap<&str, &str> = HashMap::new();
     // `typealias Handler = suspend Context.() -> Unit`
     let mut kotlin_fn_types: HashMap<&str, &str> = HashMap::new();
-    for (_, alias, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_kotlin(&f.0) && !known_class_names.contains(f.1.as_str())) {
+    for (_, alias, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_kotlin(&f.0) && !known_class_names.of(Language::Kotlin).contains(f.1.as_str())) {
         if let Some(ty) = ty.strip_prefix(crate::parser::KOTLIN_FUNCTION_TYPE) {
             let known = kotlin_fn_types.entry(alias).or_insert(ty);
             if *known != ty {
@@ -1162,7 +1165,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut kotlin_values: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
     let same_type = |a: &str, b: &str| a == b || (a.contains("::") != b.contains("::") && short_type_name(a) == short_type_name(b));
     for (fid, owner, fname, fty) in &raw_field_types {
-        let fty = if fty.contains("::") && is_swift(fid) { calls::swift_plain(fty, &known_class_names, &swift_aliases) } else { fty };
+        let fty = if fty.contains("::") && is_swift(fid) { calls::swift_plain(fty, known_class_names.of(Language::Swift), &swift_aliases) } else { fty };
         let fty = kotlin_type(fid, fty).unwrap_or(fty);
         if fname == "=" {
             if file_by_id.get(fid).is_some_and(|f| f.language.is_c()) {
@@ -1249,7 +1252,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 if *prev != fty && !(is_swift(fid) && same_type(prev, fty)) {
                     field_owner_conflicts.insert(key);
                 }
-                let is_class = |ty: &str| known_class_names.contains(ty.split('<').next().unwrap_or(ty));
+                let class_names = classes_of(fid);
+                let is_class = |ty: &str| class_names.contains(ty.split('<').next().unwrap_or(ty));
                 let prev_is_cls = is_class(prev);
                 let new_is_cls = is_class(fty);
                 !prev_is_cls || new_is_cls
@@ -3002,7 +3006,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if let Some((class, _)) = types.find(fid, imported_files.get(&fid), &class, "") {
                 raw_supertypes.push((class.file_id, class.qualified_name().to_string(), base));
                 extended_in.push(fid);
-            } else if !known_class_names.contains(short_type_name(&class)) {
+            } else if !known_class_names.of(Language::Swift).contains(short_type_name(&class)) {
                 let bases = swift_outside_bases.entry(short_type_name(&class).to_string()).or_default();
                 if !bases.iter().any(|known| known == short_type_name(&base)) {
                     bases.push(short_type_name(&base).to_string());
@@ -3070,7 +3074,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let is_cpp = src_file_opt.is_some_and(|f| f.language == Language::Cpp);
             for _ in 0..if is_cpp { 4 } else { 0 } {
                 let stands_for = cpp_names.seen_from(*file_id, file_imps, short_sup).flatten();
-                let stands_for = stands_for.filter(|_| !known_class_names.contains(short_sup));
+                let stands_for = stands_for.filter(|_| !known_class_names.of(Language::Cpp).contains(short_sup));
                 let Some(class) = stands_for.and_then(|ty| ty.split('<').next()?.rsplit_cc().next()) else { break };
                 short_sup = class;
             }
@@ -3101,7 +3105,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let java_file = src_file_opt.filter(|f| f.language == Language::Java);
             if let (Some(file), Some((outer, inner))) = (java_file, supertype_name.rsplit_once('.')) {
                 // `Outer.Inner` of a library has no class here.
-                if !known_class_names.contains(outer) || library_types.contains(file, outer) {
+                if !known_class_names.of(Language::Java).contains(outer) || library_types.contains(file, outer) {
                     continue;
                 }
                 scoped_chosen.extend(java_nested_class(outer, inner, file, file_imps, &syms_by_name, &file_by_id));
@@ -3515,12 +3519,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     fn short_type_name(q: &str) -> &str {
         q.rsplit_cc().next().unwrap_or(q).rsplit('.').next().unwrap_or(q)
     }
-    let mut supertypes_by_class: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut supertypes_by_class: calls::ByFamily<HashMap<&str, Vec<&str>>> = Default::default();
     for (fid, sym_qname, supertype_name) in &raw_supertypes {
         let child_short = short_type_name(sym_qname);
         let sup_short = short_type_name(supertype_name);
         if !child_short.is_empty() && !sup_short.is_empty() && child_short != sup_short {
-            let entry = supertypes_by_class.entry(child_short).or_default();
+            let entry = supertypes_by_class.of_mut(language_of(fid)).entry(child_short).or_default();
             if !entry.contains(&sup_short) && !library_base(*fid, supertype_name) {
                 entry.push(sup_short);
             }
@@ -3576,12 +3580,12 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             continue;
         }
         if rty.contains("::") && is_swift(file_id) {
-            rty = calls::swift_plain(rty, &known_class_names, &swift_aliases);
+            rty = calls::swift_plain(rty, known_class_names.of(Language::Swift), &swift_aliases);
         }
         rty = kotlin_type(file_id, rty).unwrap_or(rty);
         // `CargoResult<Package`: `type CargoResult<T> = Result<T, ..>`.
         if let Some((alias, held)) = rty.split_once('<').filter(|(alias, _)| alias.ends_with("Result")) {
-            rty = if known_class_names.contains(alias) { alias } else { held };
+            rty = if classes_of(&file_id).contains(alias) { alias } else { held };
         }
         if rty == "Self" {
             if let Some((owner, _)) = qname
@@ -3655,7 +3659,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let owner = short_type_name(owner);
         // `const make = () => new Store()` in another function, or in the callback of `describe()`.
         // Kotlin: `fun String.store() = Store(this)`.
-        let owner = if is_kotlin(&file_id) || known_class_names.contains(owner) { owner } else { "" };
+        let owner = if is_kotlin(&file_id) || classes_of(&file_id).contains(owner) { owner } else { "" };
         if let Some(path) = ty.strip_prefix(crate::parser::VALUE_PATH).or(ty.starts_with(crate::parser::GIVEN_TYPE).then_some(ty)) {
             let key = (owner, name);
             if owner.is_empty() {
@@ -3678,7 +3682,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
 
     let mut subclasses_by_base: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (&child, bases) in &supertypes_by_class {
+    for (&child, bases) in supertypes_by_class.all().flatten() {
         for &base in bases {
             let entry = subclasses_by_base.entry(base).or_default();
             if !entry.contains(&child) {
@@ -3734,15 +3738,14 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     if depth >= 6 {
                         continue;
                     }
-                    if let Some(bases) = supertypes_by_class.get(cur.as_str()) {
-                        for b in bases {
-                            if py_setter_owners.contains(&(*b, callee_name.as_str())) {
-                                found = true;
-                                break;
-                            }
-                            if visited.insert(b.to_string()) {
-                                q.push_back((b.to_string(), depth + 1));
-                            }
+                    // The names of setters are those of Python and JS together.
+                    for b in supertypes_by_class.all().filter_map(|classes| classes.get(cur.as_str())).flatten() {
+                        if py_setter_owners.contains(&(*b, callee_name.as_str())) {
+                            found = true;
+                            break;
+                        }
+                        if visited.insert(b.to_string()) {
+                            q.push_back((b.to_string(), depth + 1));
                         }
                     }
                     if found {

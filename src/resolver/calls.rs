@@ -55,11 +55,11 @@ pub(super) struct Repo<'a> {
     pub(super) path_rank: &'a crate::graph::IdMap<u32>,
     pub(super) stem_to_ids: &'a HashMap<&'a str, Vec<i64>>,
     pub(super) all_path_segments: &'a HashSet<&'a str>,
-    pub(super) known_class_names: &'a HashSet<&'a str>,
+    pub(super) known_class_names: &'a ByFamily<HashSet<&'a str>>,
     pub(super) nested_name_counts: &'a HashMap<&'a str, usize>,
     pub(super) ignored_names: &'a HashMap<Language, HashSet<&'static str>>,
     // Classes
-    pub(super) supertypes_by_class: &'a HashMap<&'a str, Vec<&'a str>>,
+    pub(super) supertypes_by_class: &'a ByFamily<HashMap<&'a str, Vec<&'a str>>>,
     pub(super) subclasses_by_base: &'a HashMap<&'a str, Vec<&'a str>>,
     pub(super) subclasses_below: SubclassesBelow<'a>,
     pub(super) class_bases: &'a HashMap<&'a str, Vec<(i64, &'a str, Vec<&'a str>)>>,
@@ -392,10 +392,34 @@ impl<'a> LibraryTypes<'a> {
 }
 
 /// A file whose calls are linked.
+/// What is known of a class by its name alone. A Python class `Command` is not the `Command` of a Rust
+/// file: each file has the classes of its own language and of the others that can use them.
+#[derive(Default)]
+pub(super) struct ByFamily<T> {
+    families: HashMap<Language, T>,
+    none: T,
+}
+
+impl<T: Default> ByFamily<T> {
+    pub(super) fn of_mut(&mut self, language: Language) -> &mut T {
+        self.families.entry(language.family()).or_default()
+    }
+
+    pub(super) fn of(&self, language: Language) -> &T {
+        self.families.get(&language.family()).unwrap_or(&self.none)
+    }
+
+    pub(super) fn all(&self) -> impl Iterator<Item = &T> {
+        self.families.values()
+    }
+}
+
 pub(super) struct File<'c, 'a> {
     repo: &'c Repo<'a>,
     file_id: &'c i64,
     src_file: &'c FileRecord,
+    known_class_names: &'a HashSet<&'a str>,
+    supertypes_by_class: &'a HashMap<&'a str, Vec<&'a str>>,
     file_imports: Option<&'c HashSet<i64>>,
     file_imp_binds: Option<&'c ImportBinds>,
     /// The types of the names bound at module level.
@@ -441,6 +465,11 @@ impl<'c, 'a> File<'c, 'a> {
         let from = by_line.partition_point(|&(at, _)| (at as usize) < line);
         let on_line = by_line[from..].iter().take_while(|&&(at, _)| at as usize == line);
         on_line.map(|&(_, number)| number as usize).filter(|&number| calls.get(number).is_some_and(|call| call.2 == name)).collect()
+    }
+
+    /// Whether a symbol is of a language that this file can use.
+    pub(super) fn can_mean(&self, s: &ResolverSymbol) -> bool {
+        self.repo.file_by_id.get(&s.file_id).is_some_and(|f| f.language.can_call(self.src_file.language))
     }
 
     pub(super) fn imports_by_path(&self) -> Option<&Vec<i64>> {
@@ -1008,8 +1037,10 @@ impl<'c, 'a> Call<'c, 'a> {
     pub(super) fn java_pick(&self, cands: &[&ResolverSymbol]) -> Option<usize> {
         let &Call { file, call_labels, .. } = self;
         let &Repo {
-            supertypes_by_class, known_class_names, java_overload_params, syms_by_name, fn_return_type_by_owner, ..
+            java_overload_params, syms_by_name, fn_return_type_by_owner, ..
         } = file.repo;
+        let supertypes_by_class = file.supertypes_by_class;
+        let known_class_names = file.known_class_names;
         let hints = call_labels.as_deref()?.strip_prefix("@jargs:")?;
         // `~Duration:Duration`: not if the repo has a class `Duration`, `~toFile():File`: not if a
         // method `toFile` of the repo gives something else.
@@ -1164,7 +1195,8 @@ impl<'c, 'a> Call<'c, 'a> {
 
     /// Ruby: whether a class above one of the classes around the call has a class or module of the called name.
     fn ruby_inherits_constant(&self) -> bool {
-        let &Repo { syms_by_name, supertypes_by_class, .. } = self.file.repo;
+        let &Repo { syms_by_name, .. } = self.file.repo;
+        let supertypes_by_class = self.file.supertypes_by_class;
         let mut above: Vec<&str> = self.caller_qname.as_str().split("::").collect();
         let mut at = 0;
         while let Some(class) = above.get(at).copied() {
@@ -1203,7 +1235,7 @@ impl<'c, 'a> Call<'c, 'a> {
         }
         let scopes = self.file.file_fn_scopes?;
         // Swift: `var name = name[...]` is no `String` any more.
-        let fits = |ty: &&str| language != Language::Swift || self.file.repo.known_class_names.contains(ty.rsplit('.').next().unwrap_or(ty));
+        let fits = |ty: &&str| language != Language::Swift || self.file.known_class_names.contains(ty.rsplit('.').next().unwrap_or(ty));
         let of = |scope: &str| scopes.get(scope)?.get(var).and_then(|types| crate::parser::type_in_other_block(types)).filter(fits);
         let mut scope = self.caller_qname.as_str();
         loop {
@@ -1271,9 +1303,9 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 
     fn plain_bind(&self, ty: &'c str) -> &'c str {
-        let &Repo { known_class_names, swift_aliases, kotlin_aliases, .. } = self.file.repo;
+        let &Repo { swift_aliases, kotlin_aliases, .. } = self.file.repo;
         match self.file.src_file.language {
-            Language::Swift => swift_plain(ty, known_class_names, swift_aliases),
+            Language::Swift => swift_plain(ty, self.file.known_class_names, swift_aliases),
             Language::Kotlin => kotlin_aliases.get(ty).copied().unwrap_or(ty),
             _ => ty,
         }
@@ -1390,6 +1422,8 @@ pub(super) fn resolve_file<'a>(
         repo,
         file_id,
         src_file,
+        known_class_names: repo.known_class_names.of(src_file.language),
+        supertypes_by_class: repo.supertypes_by_class.of(src_file.language),
         file_imports,
         file_imp_binds,
         mod_local_binds: module_bindings.get(file_id),

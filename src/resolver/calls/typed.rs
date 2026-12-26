@@ -12,7 +12,8 @@ pub(super) fn on_type<'a>(
     let &Receiver { recv, .. } = receiver;
     let &Call { file, fn_local_binds, .. } = cx;
     let &File { repo, src_file, file_id, file_imp_binds, mod_local_binds, .. } = file;
-    let &Repo { syms_by_name, supertypes_by_class, library_types, ts_external_bindings, .. } = repo;
+    let &Repo { syms_by_name, library_types, ts_external_bindings, .. } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     let Some((mut type_name, ty_src, mut chain_cls)) = receiver_type(cx, receiver, found, barrel_cache) else {
         return;
     };
@@ -164,7 +165,8 @@ pub(super) fn on_type<'a>(
             .next()
             .map(|c| c.is_ascii_uppercase())
             .unwrap_or(false)
-        && !syms_by_name.get(clean_type.as_str()).into_iter().flatten().any(|s| {
+        // A type that is only a guess is no better known because just another language has its name.
+        && !syms_by_name.get(clean_type.as_str()).into_iter().flatten().filter(|s| ty_src == TySource::Guess || cx.file.can_mean(s)).any(|s| {
             // Go: the method `Logger` is not the type of the field `logger *zap.Logger`.
             src_file.language != Language::Go || !recv.contains('.') || !matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
         })
@@ -233,11 +235,13 @@ fn receiver_type<'a>(
     let &Call { file, ref callee_name, ref closure_ty, owner_caller, recv_is_call, recv_fn_call, .. } = cx;
     let &File { repo, src_file, file_id, ref recv_types, .. } = file;
     let &Repo {
-        file_by_id, sym_by_file_qname, syms_by_name, syms_by_type_method, known_class_names,
-        supertypes_by_class, library_types, field_type_by_owner, fn_return_type_by_owner,
+        file_by_id, sym_by_file_qname, syms_by_name, syms_by_type_method,
+        library_types, field_type_by_owner, fn_return_type_by_owner,
         fn_return_owner_conflicts, free_fn_return_types_by_name, csharp_ext_methods,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
+    let known_class_names = file.known_class_names;
     let caller_owner = owner_caller
         .rsplit_once_cc()
         .or_else(|| owner_caller.rsplit_once('.'))
@@ -772,7 +776,8 @@ impl<'c, 'a> Call<'c, 'a> {
     where
         'a: 't,
     {
-        let &Repo { known_class_names, field_type_by_owner, field_owner_conflicts, .. } = self.file.repo;
+        let &Repo { field_type_by_owner, field_owner_conflicts, .. } = self.file.repo;
+        let known_class_names = self.file.known_class_names;
         if self.file.src_file.language != Language::Java || known_class_names.contains(ty) {
             return ty;
         }
@@ -861,7 +866,7 @@ impl<'c, 'a> Call<'c, 'a> {
         let last = ty.rsplit_cc().next()?;
         // What a generic type holds: another one for every value.
         let is_parameter = matches!(last, "Element" | "Key" | "Value" | "Output" | "Input" | "Success" | "Failure" | "Wrapped" | "Body" | "Content");
-        (!is_parameter || repo.known_class_names.contains(last)).then_some(ty)
+        (!is_parameter || self.file.known_class_names.contains(last)).then_some(ty)
     }
 }
 
@@ -1343,7 +1348,8 @@ fn in_rust_traits<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>, barrel_cache: &m
 pub(super) fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mut Found<'a>) {
     let &Call { file, ref callee_name, arg_count, src_is_test, .. } = cx;
     let &File { repo, src_file, file_id, file_imports, .. } = file;
-    let &Repo { file_by_id, syms_by_type_method, supertypes_by_class, class_bases, rust_ws, .. } = repo;
+    let &Repo { file_by_id, syms_by_type_method, class_bases, rust_ws, .. } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     if let Some(list) =
         syms_by_type_method.get(&(clean_type, callee_name.as_str()))
     {
@@ -1580,7 +1586,8 @@ pub(super) fn in_swift_library_protocols<'a>(cx: &Call<'_, 'a>, class: &str, fou
         "Dictionary" | "Set" => &["Collection", "Sequence"],
         _ => &[],
     };
-    let &Repo { swift_outside_bases, supertypes_by_class, syms_by_type_method, .. } = cx.file.repo;
+    let &Repo { swift_outside_bases, syms_by_type_method, .. } = cx.file.repo;
+    let supertypes_by_class = cx.file.supertypes_by_class;
     let mut protocols = protocols.to_vec();
     protocols.extend(swift_outside_bases.get(class).into_iter().flatten().map(String::as_str));
     let mut at = 0;
@@ -1630,10 +1637,11 @@ fn csharp_extension_of<'a>(
     let &Call { file, ref callee_name, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo {
-        sym_by_id, syms_by_file_name, supertypes_by_class, resolved_bases_by_sym_id,
+        sym_by_id, syms_by_file_name, resolved_bases_by_sym_id,
         csharp_ext_methods,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     // Q3.4: C# extension methods (`static R M(this TargetType x, ...)`) on `clean_type`
     // or any of its base classes / implemented interfaces.
     if found.resolved.is_empty()

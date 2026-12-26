@@ -229,7 +229,8 @@ fn is_by(found: &Found, rule: &str) -> bool {
 pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
     let &Call { file, ref callee_name, receiver, kt_infix, kt_lambdas, .. } = cx;
     let &File { repo, src_file, .. } = file;
-    let &Repo { known_class_names, resolved_bases_by_sym_id, library_below, .. } = repo;
+    let &Repo { resolved_bases_by_sym_id, library_below, .. } = repo;
+    let known_class_names = file.known_class_names;
     if found.overrides_left_out {
         CallResult::Capped
     } else if found.member_is_below {

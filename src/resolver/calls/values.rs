@@ -14,10 +14,10 @@ fn given_or_bound(ty: String) -> Option<String> {
 impl<'c, 'a> Call<'c, 'a> {
     /// The type at the end of a path that the parser wrote down. Only when every step is proven.
     pub(super) fn path_type(&self, path: &str, owner: Option<&str>, depth: usize) -> Option<String> {
-        let &File { repo, src_file, .. } = self.file;
+        let &File { src_file, .. } = self.file;
         let mut steps = path.split('.').peekable();
         let first = steps.next().filter(|first| !first.is_empty())?;
-        let is_class = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase()) && repo.known_class_names.contains(name);
+        let is_class = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase()) && self.file.known_class_names.contains(name);
         let mut ty = match first.strip_suffix("()") {
             _ if first.starts_with('=') => first[1..].to_string(),
             None if matches!(first, "self" | "this" | "cls" | "Self") => owner?.to_string(),
@@ -70,7 +70,7 @@ impl<'c, 'a> Call<'c, 'a> {
     /// member, so this is not proven.
     pub(super) fn element_type(&self, (list, src): (String, TySource)) -> Option<(String, TySource)> {
         let is_list = list.ends_with("Array") || matches!(list.as_str(), "Map" | "Set" | "WeakMap" | "Object" | "Record" | "Promise");
-        let is_repo = self.file.repo.known_class_names.contains(list.as_str());
+        let is_repo = self.file.known_class_names.contains(list.as_str());
         (!is_list).then(|| (list, if is_repo && src == TySource::Hierarchy { TySource::Scoped } else { src }))
     }
 
@@ -110,7 +110,7 @@ impl<'c, 'a> Call<'c, 'a> {
         }
         // A property is a function to the parser.
         let given = last.strip_suffix("()").map_or_else(|| types.receiver(None, last, false), |name| types.ret(None, name));
-        given.filter(|(ty, _)| !is_js || self.file.repo.known_class_names.contains(ty)).map(|(ty, src)| (ty.to_string(), src))
+        given.filter(|(ty, _)| !is_js || self.file.known_class_names.contains(ty)).map(|(ty, src)| (ty.to_string(), src))
     }
 
     /// Rust: what `Shell::new()` or `shell::load()` gives.

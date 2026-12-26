@@ -141,7 +141,8 @@ impl<'c, 'a> Call<'c, 'a> {
     /// is `tt.x` too).
     fn go_field(&self, class: &str, name: &str, depth: usize) -> Option<String> {
         let &File { repo, src_file, file_imports, ref recv_types, .. } = self.file;
-        let &Repo { file_by_id, syms_by_name, supertypes_by_class, field_owner_conflicts, go_fields, .. } = repo;
+        let &Repo { file_by_id, syms_by_name, field_owner_conflicts, go_fields, .. } = repo;
+        let supertypes_by_class = self.file.supertypes_by_class;
         let embedded = || {
             let short = |above: &&&str| above.rsplit('.').next().unwrap_or(above).to_string();
             let above = || supertypes_by_class.get(class).into_iter().flatten();
@@ -176,7 +177,8 @@ impl<'c, 'a> Call<'c, 'a> {
     where
         'a: 't,
     {
-        let &Repo { field_type_by_owner, syms_by_type_method, supertypes_by_class, syms_by_name, .. } = self.file.repo;
+        let &Repo { field_type_by_owner, syms_by_type_method, syms_by_name, .. } = self.file.repo;
+        let supertypes_by_class = self.file.supertypes_by_class;
         let member = next.trim_end_matches("()");
         let has = |ty: &str| syms_by_type_method.contains_key(&(ty, member)) || field_type_by_owner.contains_key(&(ty, member));
         let plain_struct = |ty: &str| {

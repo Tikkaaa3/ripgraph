@@ -179,10 +179,11 @@ pub(super) fn link_property_read(
     let &Call { file, ref callee_name, ref line, src_sym_id, src_is_test, owner_caller, .. } = cx;
     let &File { repo, src_file, file_id, file_imports, .. } = file;
     let &Repo {
-        file_by_id, syms_by_name, syms_by_file_name, syms_by_type_method, supertypes_by_class,
+        file_by_id, syms_by_name, syms_by_file_name, syms_by_type_method,
         class_bases, py_property_ids, py_property_names, py_plain_attr_names,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     if !py_property_names.contains(callee_name.as_str()) {
         results.set(CallResult::Reference);
         return;
@@ -435,10 +436,11 @@ pub(super) fn link_property_write(
     let &Call { file, ref callee_name, ref line, src_sym_id, src_is_test, owner_caller, .. } = cx;
     let &File { repo, src_file, file_id, file_imports, .. } = file;
     let &Repo {
-        file_by_id, syms_by_type_method, supertypes_by_class, class_bases, py_setter_ids,
+        file_by_id, syms_by_type_method, class_bases, py_setter_ids,
         py_setter_names,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     if !py_setter_names.contains(callee_name.as_str()) {
         results.set(CallResult::Reference);
         return;
@@ -588,10 +590,11 @@ pub(super) fn link_value(
     let &File { repo, src_file, file_id, file_imports, file_imp_binds, .. } = file;
     let &Repo {
         file_by_id, sym_by_id, sym_by_file_qname, syms_by_file_name, nested_by_file,
-        syms_by_type_method, methods_by_class_id, supertypes_by_class, class_bases,
+        syms_by_type_method, methods_by_class_id, class_bases,
         field_type_by_owner, barrel_star, barrel_named, ts_external_bindings, py_property_ids,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     let mut val_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
     if let Some(val_recv_raw) = receiver.as_deref().and_then(|r| r.strip_prefix("@val:")) {
         let val_recv = val_recv_raw

@@ -18,13 +18,14 @@ pub(super) fn without_receiver<'a>(
     let &Repo {
         file_by_id, sym_by_id, sym_by_file_qname, syms_by_name, syms_by_file_name,
         escaping_by_file_name, nested_by_file, syms_by_type_method, methods_by_class_id,
-        supertypes_by_class, class_bases, resolved_bases_by_sym_id, field_type_by_owner,
+        class_bases, resolved_bases_by_sym_id, field_type_by_owner,
         star_imported_files, barrel_star, barrel_named, ts_external_bindings, go_pkg_files_by_dir,
         go_test_files_by_dir, go_outside_tests, declared, php_functions,
         rust_external_bindings, py_external_bindings, ruby_alias_names, ruby_attrs, swift_targets,
         swift_sigs,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     if src_file.language == Language::Cpp {
         cx.cpp_own_members(found);
     }
@@ -990,10 +991,11 @@ pub(super) fn python_callable_instance<'a>(
     let &File { repo, src_file, file_id, file_imports, file_imp_binds, ref recv_types, .. } = file;
     let &Repo {
         file_by_id, sym_by_id, sym_by_file_qname, syms_by_file_name, syms_by_type_method,
-        methods_by_class_id, supertypes_by_class, class_bases, field_type_by_owner,
+        methods_by_class_id, class_bases, field_type_by_owner,
         field_owner_conflicts, field_types_by_name, barrel_star, barrel_named,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     // Python callable-instance invocation (`highlighter(text)`, `self.highlighter(title)`, `c(4)`,
     // closure `highlighter(...)`, local copy `h = self.h; h(...)`, module-level `top = Marker(); top(5)`):
     // when calling a variable or attribute whose inferred type is a class with `__call__`
@@ -1184,10 +1186,12 @@ pub(super) fn kotlin_extensions<'a>(
     } = cx;
     let &File { repo, src_file, file_id, .. } = file;
     let &Repo {
-        file_by_id, syms_by_name, known_class_names, supertypes_by_class,
+        file_by_id, syms_by_name,
         free_fn_return_types_by_name, kotlin_lambda_recv, kotlin_lambda_recv_by_file, library_types,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
+    let known_class_names = file.known_class_names;
     if src_file.language != Language::Kotlin || found.resolved.is_empty() && syms_by_name.get(callee_name.as_str()).is_none() {
         return None;
     }

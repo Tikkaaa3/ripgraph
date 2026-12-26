@@ -159,10 +159,11 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
     } = cx;
     let &File { repo, src_file, file_id, file_imports, .. } = file;
     let &Repo {
-        file_by_id, sym_by_file_qname, syms_by_file_name, syms_by_type_method, supertypes_by_class,
+        file_by_id, sym_by_file_qname, syms_by_file_name, syms_by_type_method,
         class_bases, rust_ws,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
     if recv_raw == "self"
         || recv_raw == "this"
         || recv_raw == "Self"
@@ -669,10 +670,12 @@ fn csharp_extension<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Foun
     let &Call { file, ref callee_name, arg_count, src_is_test, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo {
-        file_by_id, syms_by_file_name, syms_by_type_method, known_class_names, supertypes_by_class,
+        file_by_id, syms_by_file_name, syms_by_type_method,
         csharp_ext_by_name,
         ..
     } = repo;
+    let supertypes_by_class = file.supertypes_by_class;
+    let known_class_names = file.known_class_names;
     // C# extension method on a receiver of unknown type (`User.GetUserId()`, a property of
     // a framework base class): the extension methods of that name whose parameters fit the
     // call (the `this` parameter counts), when at most three do.

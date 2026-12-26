@@ -281,7 +281,8 @@ impl<'a> Call<'_, 'a> {
     }
 
     fn cpp_type_with(&self, mut ty: String, member: &str, mut elements: usize) -> Result<String, Option<bool>> {
-        let &Repo { known_class_names, subclasses_by_base, .. } = self.file.repo;
+        let &Repo { subclasses_by_base, .. } = self.file.repo;
+        let known_class_names = self.file.known_class_names;
         for _ in 0..5 {
             if let Some(standard) = ty.strip_prefix("std::") {
                 let held = cpp_held(&ty);
@@ -445,7 +446,9 @@ pub(super) enum CppInit {
 
 impl Call<'_, '_> {
     pub(super) fn cpp_init_class(&self, given: &str) -> CppInit {
-        let &Repo { known_class_names, field_type_by_owner, supertypes_by_class, .. } = self.file.repo;
+        let &Repo { field_type_by_owner, .. } = self.file.repo;
+        let supertypes_by_class = self.file.supertypes_by_class;
+        let known_class_names = self.file.known_class_names;
         let name = self.callee_name.as_str();
         let class = self.owner_caller.rsplit_once_cc().map_or("", |(class, _)| class.rsplit_cc().next().unwrap_or(class));
         let mark = format!("{}{name}", crate::parser::CPP_CLASS_LIKE_FIELD);
@@ -518,7 +521,7 @@ impl<'a> File<'_, 'a> {
 
     /// What a name stands for that is not the one of a class.
     fn cpp_name_for(&self, name: &str) -> Option<&'a str> {
-        self.cpp_name(name)?.filter(|_| !self.repo.known_class_names.contains(name))
+        self.cpp_name(name)?.filter(|_| !self.known_class_names.contains(name))
     }
 }
 
@@ -533,7 +536,7 @@ impl File<'_, '_> {
         for _ in 0..4 {
             let class = ty.split('<').next().unwrap_or(ty);
             let class = class.rsplit_cc().next().unwrap_or(class);
-            if self.repo.known_class_names.contains(class) && !ty.starts_with("std::") {
+            if self.known_class_names.contains(class) && !ty.starts_with("std::") {
                 return Some(class.to_string());
             }
             ty = self.cpp_name_for(class)?;
@@ -581,7 +584,8 @@ pub(super) fn on_cpp_namespace<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found
     }
     let written = receiver.recv_raw.trim_start_lit("::");
     let tail = written.rsplit_cc().next().unwrap_or(written);
-    let &Repo { syms_by_name, file_by_id, known_class_names, cpp_class_of, .. } = cx.file.repo;
+    let &Repo { syms_by_name, file_by_id, cpp_class_of, .. } = cx.file.repo;
+    let known_class_names = cx.file.known_class_names;
     let callee = cx.callee_name.as_str();
     let inside = |s: &ResolverSymbol, scope: &str| {
         s.qualified_name().strip_suffix(callee).and_then(|q| q.strip_suffix("::")).is_some_and(|ns| {

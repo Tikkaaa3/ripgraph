@@ -133,10 +133,17 @@ impl Language {
     /// Whether code in `self` can call code in `other` by name: the same language or one family
     /// (TS/JS, C/C++, Java/Kotlin).
     pub fn can_call(self, other: Language) -> bool {
-        self == other
-            || (self.is_js() && other.is_js())
-            || (self.is_c() && other.is_c())
-            || (self.is_jvm() && other.is_jvm())
+        self.family() == other.family()
+    }
+
+    /// One language for all that can use each other's classes.
+    pub(crate) fn family(self) -> Self {
+        match self {
+            _ if self.is_js() => Language::JavaScript,
+            _ if self.is_c() => Language::Cpp,
+            _ if self.is_jvm() => Language::Java,
+            _ => self,
+        }
     }
 
     #[inline]

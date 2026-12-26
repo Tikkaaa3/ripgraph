@@ -29,10 +29,11 @@ pub(super) fn link_new(
     let &File { repo, src_file, file_id, file_imp_binds, .. } = file;
     let &Repo {
         file_by_id, sym_by_id, syms_by_name, syms_by_file_name,
-        known_class_names, library_types, barrel_star, barrel_named, swift_targets, swift_sigs,
+        library_types, barrel_star, barrel_named, swift_targets, swift_sigs,
         methods_by_class_id, ts_external_bindings,
         ..
     } = repo;
+    let known_class_names = file.known_class_names;
     // C++: `X() : rng(seed)` makes a field or a base of `X`.
     let made = cx.cpp_init.map(|given| cx.cpp_init_class(given));
     let (callee_name, is_unsure) = match &made {

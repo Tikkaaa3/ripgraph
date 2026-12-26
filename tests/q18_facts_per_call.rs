@@ -3238,3 +3238,21 @@ fn a_ruby_method_in_a_block_is_that_of_the_block() {
     to.sort();
     assert_eq!(to, [(6, 2), (10, 9), (13, 9), (21, 18)]);
 }
+
+/// A class of a script in Python makes no class of the Rust type with its name. TypeScript and JavaScript share theirs.
+#[test]
+fn a_class_of_another_language_is_no_class_here() {
+    let rust = concat!(
+        "use std::process::Command;\npub struct TestCommand {\n    cmd: Command,\n}\nimpl TestCommand {\n",
+        "    pub fn stdout(&mut self) -> String {\n        self.cmd.stdout(1);\n        String::new()\n    }\n}\n",
+    );
+    let python = ("bench/run.py", "class Command:\n    def add(self):\n        pass\n");
+    for files in [vec![("src/util.rs", rust)], vec![("src/util.rs", rust), python]] {
+        assert_eq!(links(&files, "src/util.rs", "stdout"), [(vec![], CallResult::Outside)], "{}", files.len());
+    }
+    let js = [
+        ("store.ts", "export class Store {\n  open() {}\n}\n"),
+        ("use.js", "import { Store } from './store';\nconst store = new Store();\nstore.open();\n"),
+    ];
+    assert_eq!(links(&js, "use.js", "open")[0].0, ["store.ts:Store::open"]);
+}
