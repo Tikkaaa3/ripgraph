@@ -154,9 +154,9 @@ impl KotlinParams {
         Some(KotlinParams(out.into()))
     }
 
-    /// How many of the arguments show the type of their parameter. `None` when one cannot be given for it, or when
-    /// a parameter that needs one gets none.
-    pub(crate) fn fitting(&self, args: &str, what: impl Fn(&str) -> TypeIs) -> Option<usize> {
+    /// How many of the arguments show the type of their parameter, and whether all do and no parameter gets none.
+    /// `None` when one cannot be given for it, or when a parameter that needs one gets none.
+    pub(crate) fn fitting(&self, args: &str, what: impl Fn(&str) -> TypeIs) -> Option<(usize, bool)> {
         let mut params: Vec<Param> = self.0.split(',').filter_map(Param::of).collect();
         let is_whole = !self.0.ends_with(CUT);
         if !is_whole {
@@ -164,7 +164,7 @@ impl KotlinParams {
             params.pop();
         }
         let many = params.iter().position(|param| param.is_vararg);
-        let mut exact = 0;
+        let (mut exact, mut given) = (0, 0);
         for (at, arg) in args.split(',').enumerate() {
             let (name, shape) = arg.split_once('=').map_or((None, arg), |(name, shape)| (Some(name), shape));
             let place = match name {
@@ -178,6 +178,7 @@ impl KotlinParams {
                 None if shape.starts_with(LAST_LAMBDA) => params.len().checked_sub(1).filter(|_| is_whole),
                 None => Some(many.map_or(at, |many| at.min(many))),
             };
+            given += 1;
             let Some(param) = place.and_then(|place| params.get_mut(place)) else { continue };
             param.is_needed = false;
             match fit(shape, param.ty, &what) {
@@ -186,7 +187,8 @@ impl KotlinParams {
                 Fit::Maybe => {}
             }
         }
-        params.iter().all(|param| !param.is_needed).then_some(exact)
+        let is_full = is_whole && many.is_none() && exact == given && given == params.len();
+        params.iter().all(|param| !param.is_needed).then_some((exact, is_full))
     }
 }
 
@@ -362,7 +364,7 @@ mod tests {
             "Listener" => TypeIs::Interface,
             _ => TypeIs::Unknown,
         };
-        KotlinParams::of(signature, &KotlinAliases::default()).unwrap().fitting(args, what)
+        KotlinParams::of(signature, &KotlinAliases::default()).unwrap().fitting(args, what).map(|(exact, _)| exact)
     }
 
     #[test]

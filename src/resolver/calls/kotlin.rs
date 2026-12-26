@@ -177,7 +177,7 @@ impl<'a> Call<'_, 'a> {
 
     /// How many arguments show the type that the parameter has: `Some(None)` when one cannot be given for it, and
     /// `None` when nothing is known.
-    pub(super) fn kotlin_fit(&self, dst: &ResolverSymbol) -> Option<Option<usize>> {
+    pub(super) fn kotlin_fit(&self, dst: &ResolverSymbol) -> Option<Option<(usize, bool)>> {
         let args = self.call_labels?.strip_prefix(crate::kotlin_overload::KOTLIN_ARGS)?;
         let &Repo { kotlin_params, syms_by_name, library_types, .. } = self.file.repo;
         let what = |ty: &str| {
@@ -197,15 +197,21 @@ impl<'a> Call<'_, 'a> {
     }
 
     /// Of overloads that all take the arguments, those that have the types which these show: `post(url: String)` and
-    /// not `post(url: T)` for `post("/users")`.
+    /// not `post(url: T)` for `post("/users")`. Of two with the same types Kotlin takes the one that needs no default value.
     pub(super) fn kotlin_closest<S>(&self, hits: &mut Vec<S>, symbol: impl Fn(&S) -> &ResolverSymbol) {
         if hits.len() < 2 || self.call_labels.is_none() {
             return;
         }
-        let fits: Vec<Option<Option<usize>>> = hits.iter().map(|hit| self.kotlin_fit(symbol(hit))).collect();
-        let Some(best) = fits.iter().flatten().flatten().max().copied().filter(|best| *best > 0) else { return };
+        let fits: Vec<Option<Option<(usize, bool)>>> = hits.iter().map(|hit| self.kotlin_fit(symbol(hit))).collect();
+        let Some(best) = fits.iter().flatten().flatten().max().copied().filter(|best| best.0 > 0) else { return };
+        let owner = |hit: &S| symbol(hit).qualified_name().rsplit_once_cc().map(|(owner, _)| owner.to_string());
+        // An old function that is hidden from new code (`@Deprecated`) hands its arguments on to the one that replaces it.
+        let calls_itself = hits.iter().zip(&fits).any(|(hit, fit)| Some(symbol(hit).id) == self.src_sym_id && fit.flatten() == Some(best));
+        let by_defaults = hits.iter().all(|hit| owner(hit) == owner(&hits[0])) && !calls_itself;
         let mut fits = fits.into_iter();
-        hits.retain(|_| fits.next().flatten().is_none_or(|fit| fit == Some(best)));
+        hits.retain(|_| {
+            fits.next().flatten().is_none_or(|fit| fit.is_some_and(|fit| fit.0 == best.0 && (fit.1 == best.1 || !by_defaults)))
+        });
     }
 
     /// The declarations of a name outside of the classes around the call that are nearest to the file.

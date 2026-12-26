@@ -2714,6 +2714,24 @@ fn a_kotlin_argument_picks_the_overload_of_the_expect_class_too() {
     assert!(!to.is_empty() && to.iter().all(|signature| signature.contains("Bytes")), "{to:?}");
 }
 
+/// Kotlin: of two overloads with the same types, the one that needs no default value is meant.
+#[test]
+fn a_kotlin_call_takes_the_overload_without_default_values() {
+    let short = "package io\nfun visit(path: String) {}\nfun visit(path: String, port: Int, more: Any) {}\nfun digest(path: String, limit: Int) {}\n";
+    let long = "package io\nfun visit(host: String? = null, port: Int? = null, block: () -> Unit = {}) {}\nfun digest(path: Any, limit: Int = 1, all: Boolean = true) {}\n";
+    let used = "package io\nfun run(path: String, some: Any) {\n    visit(path)\n    visit(path, 80)\n    visit(given())\n    visit(path, 80, some)\n    digest(path)\n}\n";
+    let files = [("Short.kt", short), ("Long.kt", long), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("visit"), ["Short.kt:visit", "Long.kt:visit", "Long.kt:visit,Short.kt:visit", "Short.kt:visit"]);
+    assert_eq!(to("digest"), ["Long.kt:digest"]);
+    // The old function calls the new one, not itself.
+    let old = "package io\n@Deprecated(\"\", level = DeprecationLevel.HIDDEN)\nfun fetch(path: String): Int = fetch(path)\nfun fetch(path: String, limit: Int = 1): Int = limit\n";
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &[("Old.kt", old)]);
+    let new = store.all_symbols().unwrap().into_iter().find(|s| s.start_line == 4).unwrap().id;
+    assert!(store.all_edges().unwrap().iter().any(|e| e.line == Some(3) && e.dst_symbol_id == Some(new)));
+}
+
 /// Kotlin: `source.buffer()` calls the function and not the property `source.buffer`. An extension has no overrides.
 /// The syntax tree has no name for this one: the type is `Source.buffer`.
 #[test]
