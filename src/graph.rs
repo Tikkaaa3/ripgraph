@@ -3197,14 +3197,14 @@ impl CodeGraph {
         };
 
         if max_depth >= 2 {
-            // 24 functions are followed, one of each file first: a file with many callers leaves room for the others.
+            // 24 calls are followed, one of each file first: a file with many callers leaves room for the others. A function
+            // that calls twice comes last, and gives more of its callers then.
             let mut known: HashSet<i64> = HashSet::new();
             let mut files: HashSet<&str> = HashSet::new();
-            let able = hop1_callers.iter().filter(|h1| !is_caller_test(h1)).filter(|h1| {
-                h1.symbol.as_ref().is_some_and(|s| s.id != target.id && known.insert(s.id))
-            });
-            let (first, others): (Vec<_>, Vec<_>) = able.partition(|h1| files.insert(h1.file_path.as_str()));
-            for h1 in first.into_iter().chain(others).take(24) {
+            let able = hop1_callers.iter().filter(|h1| !is_caller_test(h1) && h1.symbol.as_ref().is_some_and(|s| s.id != target.id));
+            let (able, again): (Vec<_>, Vec<_>) = able.partition(|h1| h1.symbol.as_ref().is_some_and(|s| known.insert(s.id)));
+            let (first, others): (Vec<_>, Vec<_>) = able.into_iter().partition(|h1| files.insert(h1.file_path.as_str()));
+            for h1 in first.into_iter().chain(others).chain(again).take(24) {
                 let Some(ref h1_sym) = h1.symbol else {
                     continue;
                 };

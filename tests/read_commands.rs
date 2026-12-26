@@ -669,3 +669,18 @@ fn the_second_hop_follows_a_caller_of_each_file_first() {
     let second: Vec<_> = report.hop2_callers.iter().map(|h| h.symbol.as_ref().unwrap().name.as_str()).collect();
     assert_eq!(second, ["main"]);
 }
+
+/// `impact`: with room left, a function that calls twice shows more of its callers.
+#[test]
+fn the_second_hop_shows_more_callers_of_a_function_that_calls_twice() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "core.js", "function send () {}\nfunction twice () {\n  send()\n  send()\n}\nfunction one () { send() }\nfunction two () { send() }\nmodule.exports = { twice }\n");
+    for i in 0..7 {
+        write_file(root, &format!("u{i}.js"), &format!("const {{ twice }} = require('./core')\nfunction use{i} () {{ twice() }}\n"));
+    }
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let store = GraphStore::open(root).unwrap();
+    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    assert_eq!(whole.compute_impact("core.js:send", 2).unwrap().hop2_callers.len(), 7);
+}
