@@ -330,10 +330,12 @@ pub(super) fn without_receiver<'a>(
                     None => true,
                 }
             };
+            // A parameter `{ get }` gets a value from the caller: nothing says that it is the `get` of some object.
+            let can_be = |dst: &&ResolverSymbol| from_value || !cx.is_in_js_object(dst);
             let mut esc_same_f: Vec<(i64, &ResolverSymbol)> = escaping_by_file_name
                 .get(&(*file_id, key))
                 .map(|list| {
-                    list.iter().copied().filter(not_own_closure).map(|d| (*file_id, d)).collect()
+                    list.iter().copied().filter(not_own_closure).filter(can_be).map(|d| (*file_id, d)).collect()
                 })
                 .unwrap_or_default();
             narrow_to_source(&mut esc_same_f);
@@ -384,7 +386,7 @@ pub(super) fn without_receiver<'a>(
                     let mut imp_hits_f: Vec<(i64, &ResolverSymbol)> = Vec::new();
                     for dst_fid in imps {
                         if let Some(list) = escaping_by_file_name.get(&(*dst_fid, key)) {
-                            imp_hits_f.extend(list.iter().map(|d| (*dst_fid, *d)));
+                            imp_hits_f.extend(list.iter().copied().filter(can_be).map(|d| (*dst_fid, d)));
                         }
                         imp_hits_f.extend(
                             repo.test_nested_by_file_name(*dst_fid, key).into_iter().map(|d| (*dst_fid, d)),

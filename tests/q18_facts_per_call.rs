@@ -2742,6 +2742,15 @@ fn a_guess_by_name_takes_the_arguments_too() {
     assert_eq!(found[1].0, ["a/Own.kt:smaller"]);
 }
 
+/// JS: a parameter `{ get }` is not the `get` of an object that an imported function gives. A value that is taken apart is.
+#[test]
+fn a_js_parameter_is_no_function_of_some_object() {
+    let store = "export function make() {\n  return { pickName: (name) => name }\n}\n";
+    let used = "import { make } from './store.js'\nfunction show({ pickName }) {\n  return pickName('a')\n}\nfunction run() {\n  const { pickName } = make()\n  pickName('b')\n  return show({ other: 1 })\n}\nexport { run }\n";
+    let found = links(&[("store.js", store), ("use.js", used)], "use.js", "pickName");
+    assert_eq!(found.iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>(), ["", "", "store.js:make::pickName"]);
+}
+
 /// Kotlin: `source.buffer()` calls the function and not the property `source.buffer`. An extension has no overrides.
 /// The syntax tree has no name for this one: the type is `Source.buffer`.
 #[test]
