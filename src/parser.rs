@@ -646,15 +646,41 @@ fn parse_parts(
     tree.ok()
 }
 
-/// JS: the function with a name that starts on a line: `handler: () => 1`, `handler () {}`, `const handler = () => 1`.
-pub(crate) fn js_function_at(source: &str, language: Language, line: usize) -> Option<crate::model::InnerFunction> {
-    if !language.is_js() {
-        return None;
+/// A JS file that is read for a question. The next questions often ask for the same one.
+pub(crate) struct JsFile {
+    pub path: std::path::PathBuf,
+    source: String,
+    language: Language,
+    tree: Option<Option<tree_sitter::Tree>>,
+}
+
+impl JsFile {
+    pub(crate) fn read(path: std::path::PathBuf) -> Self {
+        let language = Language::from_extension(path.extension().and_then(|ext| ext.to_str()).unwrap_or(""));
+        let source = if language.is_js() { fs::read(&path).unwrap_or_default() } else { Vec::new() };
+        JsFile { path, source: String::from_utf8_lossy(&source).into_owned(), language, tree: None }
     }
+
+    fn parse(source: &str, language: Language) -> Option<tree_sitter::Tree> {
+        let mut parser = Parser::new();
+        parser.set_language(&ts_language(language)?).ok()?;
+        parse_limited(&mut parser, source).ok()
+    }
+
+    /// The function with a name that starts on a line: `handler: () => 1`, `handler () {}`, `const handler = () => 1`.
+    pub(crate) fn function_at(&mut self, line: usize) -> Option<crate::model::InnerFunction> {
+        let text = self.source.lines().nth(line.checked_sub(1)?)?;
+        // Only then the file is parsed.
+        if !(text.contains("=>") || text.contains("function") || text.contains('(') && text.trim_end().ends_with(['{', '(', ',', '}'])) {
+            return None;
+        }
+        let tree = self.tree.get_or_insert_with(|| Self::parse(&self.source, self.language)).as_ref()?;
+        js_function_at(tree, &self.source, line)
+    }
+}
+
+fn js_function_at(tree: &tree_sitter::Tree, source: &str, line: usize) -> Option<crate::model::InnerFunction> {
     let row = line.checked_sub(1)?;
-    let mut parser = Parser::new();
-    parser.set_language(&ts_language(language)?).ok()?;
-    let tree = parse_limited(&mut parser, source).ok()?;
     let mut nodes = vec![tree.root_node()];
     while let Some(node) = nodes.pop() {
         if node.start_position().row > row || node.end_position().row < row {
@@ -686,7 +712,8 @@ pub(crate) fn js_function_at(source: &str, language: Language, line: usize) -> O
 #[test]
 fn a_js_function_with_a_name_starts_on_its_line() {
     let source = "test('a', () => {\n  const own = (x) => {\n    x()\n  }\n  app.get({\n    url: '/', handler: function (q) {\n      q()\n    },\n    log () { own() },\n    other: own(() => 1)\n  })\n})\n";
-    let at = |line| js_function_at(source, Language::JavaScript, line).map(|f| (f.name, f.start_line, f.end_line));
+    let mut file = JsFile { path: std::path::PathBuf::new(), source: source.to_string(), language: Language::JavaScript, tree: None };
+    let mut at = |line| file.function_at(line).map(|f| (f.name, f.start_line, f.end_line));
     assert_eq!(at(2), Some(("own".to_string(), 2, 4)));
     assert_eq!(at(6), Some(("handler".to_string(), 6, 8)));
     assert_eq!(at(9), Some(("log".to_string(), 9, 9)));

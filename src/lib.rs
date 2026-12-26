@@ -2669,16 +2669,16 @@ fn callees_of_asked_function(
     query: &str,
     depth: usize,
     direction: ImpactDirection,
+    asked: &mut Option<parser::JsFile>,
 ) -> Result<()> {
     let line = CodeGraph::split_path_and_sym(query.trim()).and_then(|(_, line)| line.parse::<usize>().ok());
     let Some(line) = line.filter(|&line| direction != ImpactDirection::Callers && report.target.start_line < line) else { return Ok(()) };
-    let path = Path::new(&report.target.file_path);
-    let language = model::Language::from_extension(path.extension().and_then(|ext| ext.to_str()).unwrap_or(""));
-    if !language.is_js() {
-        return Ok(());
-    }
-    let source = fs::read(repo_root.join(path)).unwrap_or_default();
-    let Some(inner) = parser::js_function_at(&String::from_utf8_lossy(&source), language, line) else { return Ok(()) };
+    let path = repo_root.join(&report.target.file_path);
+    let file = match asked.take() {
+        Some(file) if file.path == path => asked.insert(file),
+        _ => asked.insert(parser::JsFile::read(path)),
+    };
+    let Some(inner) = file.function_at(line) else { return Ok(()) };
     graph.keep_calls_on(report.target.id, inner.start_line..=inner.end_line);
     let own = graph.compute_impact(query, depth)?;
     (report.forward_deps, report.forward_chains, report.forward_hop1) = (own.forward_deps, own.forward_chains, own.forward_hop1);
@@ -2747,6 +2747,7 @@ pub fn run_multi_impact_with_options(
     let mut sub_syms_sum = 0usize;
     let mut sub_edges_sum = 0usize;
 
+    let mut asked = None;
     for q in symbol_queries {
         let t_load = Instant::now();
         let mut graph = store.load_impact_subgraph_cached(q, depth, direction, file_cache.as_ref())?;
@@ -2757,7 +2758,7 @@ pub fn run_multi_impact_with_options(
 
         let t_q = Instant::now();
         let mut report = graph.compute_impact(q, depth)?;
-        callees_of_asked_function(repo_root, &mut graph, &mut report, q, depth, direction)?;
+        callees_of_asked_function(repo_root, &mut graph, &mut report, q, depth, direction, &mut asked)?;
         if !seen_targets.insert((report.target.id, report.callees_of.as_ref().map(|inner| inner.start_line))) {
             query_ms += t_q.elapsed().as_millis();
             continue;
@@ -2914,6 +2915,7 @@ pub fn run_impact_stream<W: std::io::Write>(
     let mut ok_count = 0usize;
     let mut err_count = 0usize;
 
+    let mut asked = None;
     for q in symbol_queries {
         let t_load = Instant::now();
         let mut graph = store.load_impact_subgraph_cached(q, depth, direction, file_cache.as_ref())?;
@@ -2937,7 +2939,7 @@ pub fn run_impact_stream<W: std::io::Write>(
                 continue;
             }
         };
-        callees_of_asked_function(repo_root, &mut graph, &mut report, q, depth, direction)?;
+        callees_of_asked_function(repo_root, &mut graph, &mut report, q, depth, direction, &mut asked)?;
         let test_paths = graph.test_file_paths();
         let clf_used = if direction == ImpactDirection::Callees {
             "structural(callees)".to_string()
