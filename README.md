@@ -269,11 +269,35 @@ On dify, a one-file edit now syncs in 1.0 s (was 3.1 s). `find --name` takes 145
 
 **Cost.** Indexing time is within 1% (dify 13.5 → 13.7 s, summed index stages). Peak RAM is up to 3% higher, and the index DB is up to 3% larger.
 
+### `v0.14.1` → `v0.15.0` languages, links and memory
+
+`v0.15.0` adds Kotlin and Swift, parses C# again, and picks the right function in many more places where several share a name. Sums over 26 public repositories, median of 3 fresh index runs each, same machine, same checkouts:
+
+| | `v0.14.1` | `v0.15.0` | Change |
+| :--- | ---: | ---: | ---: |
+| Index time | 30.9 s | **22.3 s** | −28% |
+| CPU (instructions) | 929.7 billion | **554.8 billion** | −40% |
+| Peak RAM (sum of the repositories) | 5,507 MB | **4,642 MB** | −16% |
+| Index DB (sum) | 673 MB | **558 MB** | −17% |
+
+For the six C#, Kotlin and Swift repositories the first column is a development build (`640f425`), because `v0.14.1` does not parse them.
+
+**What changed.**
+- C and C++: macros, templates, operators, constructors, overloads, and the calls of every `#if` branch.
+- Java, Kotlin, Swift and C#: a call goes to the overload that takes its arguments.
+- JavaScript: CommonJS modules, objects made by functions, and locals that hold only in their block.
+- Ruby: aliases, reopened classes, `new` in a class, and a class with its own `def self.new`.
+- A class of one language is not taken for one of another.
+- `impact` says that a list of callers is complete only when what is known of every call supports it.
+- One bad file no longer stops the whole index. It is skipped with a reason.
+
+**Known limit.** Two classes with the same last name (`RuboCop::CLI` and `RuboCop::Server::CLI`) can still be mixed up in Ruby.
+
 ### Correctness and determinism
 
 - **The same input always gives the same output.** Two fresh indexes of each of 14 repos (Python, TS/TSX, JS, Rust, Go, Java, C#, C, C++, Ruby, PHP) give identical graphs and byte-identical output for 11 commands. Every ranking tie is broken by file path, line and name, never by database row order.
 - **Incremental sync matches a fresh index.** Randomized edit sequences (renames with cross-file callers, deletes, moves, new directories, barrel re-exports, config changes) on excalidraw, django and dify, each compared to a fresh `index --force`: 0 differences.
-- **Test suite:** 99 tests (3 unit, 92 integration, 4 precision/recall), including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
+- **Test suite:** 605 tests, including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
 
 ### Public retrieval benchmark (SWE-bench Verified)
 
