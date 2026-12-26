@@ -1432,7 +1432,9 @@ pub(super) fn resolve_file<'a>(
             .iter()
             .filter_map(|e| Some((e.src_symbol_id?, e.dst_symbol_id?)))
             .collect();
-        for ns in nested_list {
+        // Not the getter in `Object.defineProperty(this, 'x', { get () {} })`, which only the engine calls.
+        let is_called = |s: &&&ResolverSymbol| !(src_file.language.is_js() && s.kind == SymbolKind::Method);
+        for ns in nested_list.iter().filter(is_called) {
             if let Some((owner_q, _)) = ns.qualified_name().rsplit_once_cc() {
                 if let Some(owner_sym) = sym_by_file_qname.get(&(*file_id, owner_q)) {
                     if !existing_pairs.contains(&(owner_sym.id, ns.id)) {

@@ -3005,6 +3005,9 @@ fn a_js_getter_of_a_property_is_no_method_of_the_object() {
     assert!(links(&files, "use.js", "get")[0].0.is_empty());
     assert_eq!(links(&files, "read.js", "get")[0].0, ["store.js:store::get"]);
     assert_eq!(links(&files, "use.js", "ready")[0].0, ["app.js:app::app::ready"]);
+    // Where it is written is no use of it.
+    let class = "class Pass {\n  constructor () {\n    Object.defineProperty(this, 'on', {\n      set (on) { this._on = on }\n    })\n  }\n}\nmodule.exports = Pass\n";
+    assert_eq!(callers(&[("pass.js", class)], "Pass::constructor::set"), Vec::<String>::new());
 }
 
 /// Ruby: a base with its path is no class of that last name elsewhere. A base from outside the repo is none at all.
