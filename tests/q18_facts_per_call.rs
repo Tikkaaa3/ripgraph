@@ -3155,6 +3155,36 @@ fn a_ruby_class_of_the_language_is_none_of_another_namespace() {
     assert_eq!(links(&files, "lib/below.rb", "Hash")[0].0, hash);
 }
 
+/// Ruby: `new` in a method of a class makes an object of it.
+#[test]
+fn a_ruby_new_without_a_class_is_that_of_the_class_around_it() {
+    let files = [
+        ("lib/row.rb", "class Row\n  def self.of(x)\n    new(x)\n  end\n  def initialize(x)\n    @x = x\n  end\nend\n"),
+        ("lib/again.rb", "class Row\n  def self.empty\n    row = new\n    row\n  end\n  def copy\n    self.class.new(1)\n  end\nend\n"),
+        ("lib/below.rb", "class Below < Row\n  class << self\n    def of(x)\n      self.new(x)\n    end\n  end\nend\n"),
+        ("lib/plain.rb", "class Plain\n  def self.of\n    new\n  end\nend\n"),
+        ("lib/change.rb", "class Change\n  attr_reader :new\n  def initialize(new)\n    @new = new\n  end\n  def show\n    new\n  end\nend\n"),
+        ("lib/helper.rb", "module Helper\n  def make\n    new\n  end\nend\n"),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &files);
+    let (paths, symbols, edges) = (store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    let made = |from: &str, line| {
+        let from = paths.iter().find(|f| f.path == from).unwrap().id;
+        let to = edges.iter().filter(|e| e.kind == EdgeKind::Calls && e.src_file_id == from && e.line == Some(line));
+        let mut to: Vec<_> = to.map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id).unwrap().qualified_name.as_str()).collect();
+        to.sort();
+        to
+    };
+    assert_eq!(made("lib/row.rb", 3), ["Row", "Row::initialize"]);
+    assert_eq!(made("lib/again.rb", 3), ["Row", "Row::initialize"]);
+    assert_eq!(made("lib/again.rb", 7), ["Row", "Row::initialize"]);
+    assert_eq!(made("lib/below.rb", 4), ["Below", "Row::initialize"]);
+    assert_eq!(made("lib/plain.rb", 3), ["Plain"]);
+    assert_eq!(made("lib/change.rb", 7), ["Change::new"]);
+    assert_eq!(made("lib/helper.rb", 3), Vec::<&str>::new());
+}
+
 /// Ruby: two groups of a spec have their own `def add`, and a call means the one of the nearest group around it.
 #[test]
 fn a_ruby_method_in_a_block_is_that_of_the_block() {

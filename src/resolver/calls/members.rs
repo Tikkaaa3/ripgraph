@@ -70,6 +70,11 @@ pub(super) fn link_call<'c>(
         let ended = if cx.kt_infix { None } else { cx.find(&mut found, barrel_cache) };
         (ended, found)
     });
+    let ends = ended.is_some();
+    // Not where `new` is an attribute of the class.
+    if (ends || found.resolved.iter().all(|(s, ..)| s.kind == SymbolKind::Method)) && link_ruby_new_of_self(cx, edges) && found.resolved.is_empty() {
+        return;
+    }
     if let Some(result) = ended {
         results.set(result);
         return;

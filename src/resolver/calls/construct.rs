@@ -649,6 +649,47 @@ impl<'c, 'a> Call<'c, 'a> {
     }
 }
 
+/// Ruby: `new(..)` or `self.new(..)` in a method of a class, or `self.class.new(..)`, makes an object of that class.
+/// Whether it is such a call.
+pub(super) fn link_ruby_new_of_self(cx: &Call, edges: &mut Vec<ResolvedEdge>) -> bool {
+    let &Call { file, ref line, src_sym_id, owner_caller, .. } = cx;
+    let &File { repo, src_file, file_id, .. } = file;
+    if src_file.language != Language::Ruby
+        || cx.callee_name.as_str() != "new"
+        || !cx.receiver.is_none_or(|on| matches!(on.trim(), "self" | "class"))
+    {
+        return false;
+    }
+    let own = match owner_caller.rsplit_once_cc() {
+        Some((owner, _)) => repo.class_at(*file_id, owner, *line),
+        None => {
+            let around = repo.ruby_classes_by_file.get(file_id).into_iter().flatten().filter(|c| c.spans(*line));
+            around.max_by_key(|c| c.start_line).copied().filter(|_| owner_caller == "<module>")
+        }
+    };
+    let Some(own) = own.filter(|c| matches!(c.kind, SymbolKind::Class | SymbolKind::Struct)) else { return false };
+    let made_by = |class: &ResolverSymbol| repo.methods_by_class_id.get(&(class.id, "initialize")).into_iter().flatten().copied().next();
+    // A class can be opened again in another file.
+    let parts = ruby_constant("", own.qualified_name(), None, repo.syms_by_name, repo.file_by_id);
+    let class = std::iter::once(own).chain(parts).find(|class| made_by(class).is_some()).unwrap_or(own);
+    let mut links = vec![(class, 0.92, if class.file_id == *file_id { "new_same_file" } else { "new_imported" })];
+    match made_by(class) {
+        Some(made) => links.push((made, 0.92, links[0].2)),
+        None => links.extend(repo.resolve_method_in_base_ids(own.id, "initialize", |_| true).into_iter().map(|made| (made, 0.88, "new_inherited_ctor"))),
+    }
+    edges.extend(links.into_iter().filter(|(dst, ..)| Some(dst.id) != src_sym_id).map(|(dst, weight, reason)| ResolvedEdge {
+        src_file_id: *file_id,
+        dst_file_id: dst.file_id,
+        src_symbol_id: src_sym_id,
+        dst_symbol_id: Some(dst.id),
+        kind: EdgeKind::Calls,
+        weight,
+        line: Some(*line),
+        detail: Cow::Borrowed(reason),
+    }));
+    true
+}
+
 /// Dedicated path for `@super_ctor` (`super(...)` in Java / `: base(...)` in C#):
 /// resolve to base class constructor matching arity.
 pub(super) fn link_super_ctor(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &mut CallResults) {
