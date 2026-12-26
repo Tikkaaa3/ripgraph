@@ -2732,6 +2732,16 @@ fn a_kotlin_call_takes_the_overload_without_default_values() {
     assert!(store.all_edges().unwrap().iter().any(|e| e.line == Some(3) && e.dst_symbol_id == Some(new)));
 }
 
+/// Kotlin: a function that cannot take the arguments is not called, even if no other one has the name.
+#[test]
+fn a_guess_by_name_takes_the_arguments_too() {
+    let own = "package a\ninternal fun smaller(a: Long, b: Int): Long = a\ninternal fun smaller(a: Int, b: Long): Long = b\n";
+    let used = "package a\nfun run(count: Long) {\n    smaller(count, 1L)\n    smaller(count, 1)\n}\n";
+    let found = links(&[("a/Own.kt", own), ("b/Use.kt", used)], "b/Use.kt", "smaller");
+    assert_eq!(found[0].0, Vec::<String>::new());
+    assert_eq!(found[1].0, ["a/Own.kt:smaller"]);
+}
+
 /// Kotlin: `source.buffer()` calls the function and not the property `source.buffer`. An extension has no overrides.
 /// The syntax tree has no name for this one: the type is `Source.buffer`.
 #[test]

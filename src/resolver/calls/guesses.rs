@@ -154,7 +154,7 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // (a name declared in many files stays ambiguous), but an edge is never emitted to a
             // non-exported top-level declaration of another ES module. The gate only removes edges.
             if effective_hits.len() == 1 && nested_comp == 0 {
-                if !repo.hidden_from_global(src_file, effective_hits[0]) {
+                if !repo.hidden_from_global(src_file, effective_hits[0]) && cx.takes(effective_hits[0]) {
                     found.resolved.push((effective_hits[0], 0.55, "unique_global"));
                 }
             } else if receiver.is_none() && effective_hits.len() + nested_comp <= 3 {
@@ -170,7 +170,7 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                     };
                 if chosen_total <= 2 {
                     for dst in chosen {
-                        if !repo.hidden_from_global(src_file, dst) {
+                        if !repo.hidden_from_global(src_file, dst) && cx.takes(dst) {
                             found.resolved.push((dst, 0.35, "low_conf_global"));
                         }
                     }
