@@ -978,6 +978,7 @@ fn parse_file_from_bytes_inner(
         py_inner: FastSet::default(),
         returned: FastMap::default(),
         local_obj_return_idents: FastMap::default(),
+        js_given: Default::default(),
         ts_method_last_idx: FastMap::default(),
         ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),
         ancestors: Vec::with_capacity(64),
@@ -2027,6 +2028,8 @@ struct ExtractCtx<'a, 't> {
     /// JS, Python: what the `return` statements of a function without a declared type give.
     returned: FastMap<String, Option<String>>,
     local_obj_return_idents: FastMap<(String, String), Vec<String>>,
+    /// JS: the names that the `return`s of the last block give, by its node (`is_js_object_of_function`).
+    js_given: std::cell::RefCell<(usize, Vec<String>)>,
     ts_method_last_idx: FastMap<String, usize>,
     ts_class_body_methods: std::cell::RefCell<FastMap<usize, FastSet<String>>>,
     // `(node, sib_start, child_idx, sib_end)` where `sibling_arena[sib_start..sib_end]` holds
@@ -4812,7 +4815,7 @@ fn extract_symbol<'a, 't>(
                     let val = node.child_by_field_id(ctx.ids.f_value)?;
                     let is_function = matches!(ctx.kind_of(val), "arrow_function" | "function_expression");
                     if is_function && !ctx.active_fn_stack.is_empty() {
-                        // In a function only those of an object that it names or gives, as `{ get () {} }` in one.
+                        // In a function only those of an object that it gives.
                         let object = ctx.parent_of(node).filter(|object| is_js_object_of_function(*object, ctx))?;
                         let key = node.child_by_field_id(ctx.ids.f_key).map(|n| ctx.text(n).trim()).filter(|key| is_ident(key))?;
                         let mut sym = make_sym(key, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx);
@@ -10613,8 +10616,8 @@ fn js_member_qname(object: Node, name: &str, ctx: &ExtractCtx) -> String {
     parts.join("::")
 }
 
-/// Whether a function, outside of the tests, names the JS object (`const app = { .. }`) or gives it (`return { .. }`,
-/// `() => ({ .. })`).
+/// Whether a function, outside of the tests, gives the JS object: `return { .. }`, `() => ({ .. })` and
+/// `const app = { .. }` with a `return app` behind it.
 fn is_js_object_of_function(object: Node, ctx: &ExtractCtx) -> bool {
     if ctx.file_is_test || ctx.in_test_depth > 0 {
         return false;
@@ -10625,7 +10628,32 @@ fn is_js_object_of_function(object: Node, ctx: &ExtractCtx) -> bool {
         let Some(outer) = ctx.parent_of(holder) else { return false };
         holder = outer;
     }
-    matches!(ctx.kind_of(holder), "variable_declarator" | "return_statement" | "arrow_function")
+    if ctx.kind_of(holder) != "variable_declarator" {
+        return matches!(ctx.kind_of(holder), "return_statement" | "arrow_function");
+    }
+    let name = holder.child_by_field_id(ctx.ids.f_name).map(|name| ctx.text(name).trim());
+    let block = ctx.parent_of(holder).and_then(|declaration| ctx.parent_of(declaration));
+    let (Some(name), Some(block)) = (name, block) else { return false };
+    if ctx.js_given.borrow().0 != block.id() {
+        let mut given = Vec::new();
+        let mut cursor = block.walk();
+        for part in block.named_children(&mut cursor).filter(|part| ctx.kind_of(*part) == "return_statement") {
+            part.named_child(0).into_iter().for_each(|value| collect_ts_returned_idents(value, ctx, 0, &mut given));
+        }
+        // `if (isDone) { return app }`
+        let text = ctx.text(block);
+        for (at, _) in text.match_indices("return ") {
+            let value = text[at + "return ".len()..].trim_start();
+            let end = value.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$'))).unwrap_or(value.len());
+            let (name, rest) = value.split_at(end);
+            if is_ident(name) && rest.trim_start_matches([' ', '\t']).starts_with([';', '}', '\n', '\r']) {
+                given.push(name.to_string());
+            }
+        }
+        *ctx.js_given.borrow_mut() = (block.id(), given);
+    }
+    let given = ctx.js_given.borrow();
+    given.1.iter().any(|given| given == name)
 }
 
 /// Whether nothing but the engine calls the method `name` of the JS object: `get` in
@@ -18338,6 +18366,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         py_inner: FastSet::default(),
         returned: FastMap::default(),
         local_obj_return_idents: FastMap::default(),
+        js_given: Default::default(),
         ts_method_last_idx: FastMap::default(),
         ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),
         ancestors: Vec::with_capacity(64),

@@ -718,10 +718,11 @@ pub(super) fn without_receiver<'a>(
         if found.resolved.is_empty() && src_file.language != Language::Python {
             if let Some(list) = escaping_by_file_name.get(&(*file_id, callee_name.as_str()))
             {
+                // `get()` is none in an object: that is `app.get()`.
                 let esc_hits: Vec<&ResolverSymbol> = list
                     .iter()
                     .copied()
-                    .filter(|dst| Some(dst.id) != src_sym_id)
+                    .filter(|dst| Some(dst.id) != src_sym_id && !cx.is_in_js_object(dst))
                     .collect();
                 if esc_hits.len() == 1 {
                     found.resolved.push((esc_hits[0], 0.88, "same_file"));
@@ -865,9 +866,7 @@ pub(super) fn without_receiver<'a>(
                     if let Some(list) =
                         escaping_by_file_name.get(&(*dst_fid, callee_name.as_str()))
                     {
-                        for dst in list {
-                            imp_hits.push(*dst);
-                        }
+                        imp_hits.extend(list.iter().copied().filter(|dst| !cx.is_in_js_object(dst)));
                     }
                 }
             }

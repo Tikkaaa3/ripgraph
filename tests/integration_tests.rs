@@ -12702,7 +12702,7 @@ fn prec_renamed_destructuring_does_not_link_local_name() {
     ]);
     prec_assert_absent(&e, "b/ItemCard.tsx", "ItemCard", "a/useItems.ts", "deleteItem");
     prec_assert_present(&e, "b/ItemCard.tsx", "ItemCard", "a/useItems.ts", "useDeleteItem", Some("imported_symbol"));
-    prec_assert_present(&e, "a/useItems.ts", "useDeleteItem", "a/useItems.ts", "deleteItem", Some("same_file"));
+    prec_assert_present(&e, "a/useItems.ts", "useDeleteItem::mutate", "a/useItems.ts", "deleteItem", Some("same_file"));
 }
 
 #[test]

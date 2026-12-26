@@ -18,6 +18,10 @@ pub(crate) const NAME_ONLY_DETAILS: [&str; 7] = [
     "kotlin_lambda_guess",
 ];
 
+/// The link of a JS function to those in the object that it gives: `make` to `get` for `return { get: () => 1 }`.
+/// It is a step of a path, but no use of `get`.
+pub(crate) const OBJECT_ENTRY: &str = "object_entry";
+
 #[inline]
 pub fn is_name_only_detail(detail: &str) -> bool {
     NAME_ONLY_DETAILS.contains(&detail)
@@ -2731,7 +2735,7 @@ impl CodeGraph {
                 let is_recursive = caller == Some(target.id)
                     && matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
                     && !target.is_test;
-                if is_self_or_nested_desc(caller) && !is_recursive {
+                if is_self_or_nested_desc(caller) && !is_recursive || e.detail == OBJECT_ENTRY {
                     continue;
                 }
                 let src_file = match self.files.get(&e.src_file_id) {
@@ -3204,9 +3208,7 @@ impl CodeGraph {
                 let Some(ref h1_sym) = h1.symbol else {
                     continue;
                 };
-                let Some(in_edges) = self.sym_in.get(&h1_sym.id) else {
-                    continue;
-                };
+                let in_edges = self.links_to(h1_sym.id);
                 // Filter to ONLY production Calls/Inherits edges before applying hub threshold,
                 // so heavy test_of / imports edges never cause real prod Hop-2 chains to be dropped!
                 let mut prod_in_edges: Vec<usize> = in_edges
@@ -3346,9 +3348,7 @@ impl CodeGraph {
                 let Some(ref h2_sym) = h2.symbol else {
                     continue;
                 };
-                let Some(in_edges) = self.sym_in.get(&h2_sym.id) else {
-                    continue;
-                };
+                let in_edges = self.links_to(h2_sym.id);
                 let mut prod_in_edges: Vec<usize> = in_edges
                     .iter()
                     .copied()
@@ -5729,6 +5729,7 @@ impl CodeGraph {
             for &eidx in in_edges {
                 let e = &self.edges[eidx];
                 if e.src_symbol_id == Some(s.id)
+                    || e.detail == OBJECT_ENTRY
                     || e.src_symbol_id
                         .and_then(|id| self.symbols.get(&id))
                         .map(|src| is_nested_descendant_of(src, s))
@@ -5770,6 +5771,14 @@ impl CodeGraph {
         (prod, test, test_files)
     }
 
+    /// The links to a function. Who calls a function that gives an object has those in it too (`OBJECT_ENTRY`).
+    fn links_to(&self, id: i64) -> Vec<usize> {
+        let mut links = self.sym_in.get(&id).cloned().unwrap_or_default();
+        let makers: Vec<i64> = links.iter().map(|&i| &self.edges[i]).filter(|e| e.detail == OBJECT_ENTRY).filter_map(|e| e.src_symbol_id).collect();
+        links.extend(makers.iter().filter_map(|maker| self.sym_in.get(maker)).flatten());
+        links
+    }
+
     /// The production calls that `symbol_caller_counts` counts, how many of the uses are weak ones (`is_weak_use`), and how
     /// many are subclasses.
     fn kinds_of_uses(&self, s: &Symbol, include_tests: bool) -> (usize, usize, usize) {
@@ -5777,7 +5786,7 @@ impl CodeGraph {
         for e in self.sym_in.get(&s.id).into_iter().flatten().map(|&i| &self.edges[i]) {
             let caller = e.src_symbol_id.and_then(|id| self.symbols.get(&id));
             let is_use = matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits);
-            if !is_use || e.src_symbol_id == Some(s.id) || caller.is_some_and(|c| is_nested_descendant_of(c, s)) {
+            if !is_use || e.detail == OBJECT_ENTRY || e.src_symbol_id == Some(s.id) || caller.is_some_and(|c| is_nested_descendant_of(c, s)) {
                 continue;
             }
             let is_test = self.files.get(&e.src_file_id).is_some_and(|f| f.is_test) || caller.is_some_and(|c| c.is_test);

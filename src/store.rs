@@ -20,7 +20,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "148";
+const SCHEMA_VERSION: &str = "149";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -7729,7 +7729,10 @@ impl GraphStore {
             } else {
                 up_kinds
             };
-            let hop_edges = self.edges_by_id_col("dst_symbol_id", &frontier, Some(kf))?;
+            let mut hop_edges = self.edges_by_id_col("dst_symbol_id", &frontier, Some(kf))?;
+            // Those of the functions that give the callers in an object (`links_to`).
+            let makers: Vec<i64> = hop_edges.iter().filter(|e| e.detail == crate::graph::OBJECT_ENTRY).filter_map(|e| e.src_symbol_id).collect();
+            hop_edges.extend(self.edges_by_id_col("dst_symbol_id", &makers, Some(kf))?);
             self.load_values(hop_edges.iter(), &mut values, &mut sym_map, file_cache)?;
             let mut missing_sids: Vec<i64> = Vec::new();
             let mut missing_fids: Vec<i64> = Vec::new();

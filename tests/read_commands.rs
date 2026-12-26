@@ -612,6 +612,46 @@ fn a_path_starts_at_the_first_test_function_of_the_name() {
     assert_eq!(out["paths"][0][0]["lines"], "3-5", "{out}");
 }
 
+/// JS: who calls `use_items()` has the `drop` in the object that it gives, so a change of `remove` reaches it. Where `drop`
+/// is written is no call of it.
+#[test]
+fn a_change_reaches_those_who_have_the_object_that_calls_it() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "items.js", "function remove () {}\nfunction use_items () {\n  return { drop: () => remove() }\n}\nmodule.exports = { use_items }\n");
+    write_file(root, "page.js", "const { use_items } = require('./items')\nfunction page () { return show(use_items()) }\nmodule.exports = { page }\n");
+    write_file(root, "main.js", "const { page } = require('./page')\nfunction main () { page() }\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let store = GraphStore::open(root).unwrap();
+    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    let part = store.load_impact_subgraph("items.js:remove", 3, ripgraph::model::ImpactDirection::Callers).unwrap();
+    for graph in [&whole, &part] {
+        let report = graph.compute_impact("items.js:remove", 3).unwrap();
+        let names = |hops: &[ripgraph::model::ImpactCaller]| hops.iter().map(|h| h.symbol.as_ref().unwrap().name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&report.hop1_callers), ["drop"]);
+        assert_eq!(names(&report.hop2_callers), ["page", "use_items"]);
+        assert_eq!(names(&report.hop3_callers), ["main"]);
+    }
+    assert!(whole.compute_impact("items.js:drop", 1).unwrap().hop1_callers.is_empty());
+    let (_, _, paths) = whole.find_shortest_paths("page.js:page", "items.js:remove", 6).unwrap();
+    assert_eq!(paths[0].len(), 4);
+    let filter = FindFilter {
+        kind: None,
+        path_prefix: None,
+        name_contains: Some("drop"),
+        min_callers: None,
+        max_callers: None,
+        exported_only: false,
+        unused_only: false,
+        include_tests: false,
+        limit: 5,
+    };
+    assert_eq!(whole.find_symbols_filtered(&filter)[0].prod_callers, 0);
+    let found: serde_json::Value =
+        serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
+    assert_eq!(found["items"][0]["prod_callers"].as_u64(), Some(0), "{found}");
+}
+
 /// `impact`: a file with many callers leaves the callers of the other files their second hop.
 #[test]
 fn the_second_hop_follows_a_caller_of_each_file_first() {

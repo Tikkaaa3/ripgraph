@@ -716,6 +716,7 @@ pub fn intern_edge_detail(s: &str) -> Cow<'static, str> {
         "local_fn_ref" => Cow::Borrowed("local_fn_ref"),
         "escaping_fn" => Cow::Borrowed("escaping_fn"),
         "nested_def" => Cow::Borrowed("nested_def"),
+        crate::graph::OBJECT_ENTRY => Cow::Borrowed(crate::graph::OBJECT_ENTRY),
         "self_method" => Cow::Borrowed("self_method"),
         "self_attr" => Cow::Borrowed("self_attr"),
         "inherited_self_attr" => Cow::Borrowed("inherited_self_attr"),

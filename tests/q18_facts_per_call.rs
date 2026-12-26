@@ -3030,18 +3030,19 @@ fn a_js_getter_of_a_property_is_no_method_of_the_object() {
     assert_eq!(callers(&[("pass.js", class)], "Pass::constructor::set"), Vec::<String>::new());
 }
 
-/// JS: `get: function _get () {}` in an object that a function names or gives is `app.get()`, as `get () {}` is. One in
-/// the options of a call is only given away.
+/// JS: `get: function _get () {}` in an object that a function gives is `app.get()`, as `get () {}` is. One in the options
+/// of a call, or in an object that stays in the function, is not found by its name.
 #[test]
 fn a_js_function_in_an_entry_of_an_object_is_its_method() {
-    let app = "function app () {\n  const app = {\n    get: function _get () { return load() },\n    post: () => 1,\n    size: 1\n  }\n  listen({ close: () => 2 })\n  return app\n}\nfunction load () {}\nfunction send (mail) { mail.post() }\nconst make = () => ({ open: () => 3 })\nmodule.exports = app\n";
-    let used = "const app = require('./app')\napp().get('/')\napp().post('/')\napp().close()\n";
+    let app = "function app () {\n  const app = {\n    get: function _get () { return load() },\n    post: () => 1,\n    size: 1\n  }\n  const own = { stop: () => 4 }\n  listen({ close: () => 2 })\n  return app\n}\nfunction load () {}\nfunction send (mail) { mail.post() }\nconst make = () => ({ open: () => 3 })\nfunction late () {\n  const api = { halt: () => 5 }\n  if (load()) {\n    return api\n  }\n  api.halt()\n  post()\n}\nmodule.exports = app\n";
+    let used = "const app = require('./app')\napp().get('/')\napp().post('/')\napp().close()\npost()\n";
     let files = [("app.js", app), ("use.js", used)];
     let tmp = TempDir::new().unwrap();
     let store = index(tmp.path(), &files);
     let mut names: Vec<_> = store.all_symbols().unwrap().into_iter().filter(|s| s.kind == SymbolKind::Method).map(|s| s.qualified_name).collect();
     names.sort();
-    assert_eq!(names, ["app::app::get", "app::app::post", "make::open"]);
+    assert_eq!(names, ["app::app::get", "app::app::post", "late::api::halt", "make::open"]);
+    assert_eq!(links_in(&store, "app.js", "halt")[0].0, ["app.js:late::api::halt"]);
     assert_eq!(links_in(&store, "use.js", "get")[0].0, ["app.js:app::app::get"]);
     assert_eq!(links_in(&store, "use.js", "post")[0].0, ["app.js:app::app::post"]);
     assert!(links_in(&store, "use.js", "close")[0].0.is_empty());

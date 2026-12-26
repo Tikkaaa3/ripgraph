@@ -1237,12 +1237,16 @@ impl<'c, 'a> Call<'c, 'a> {
         Some(self.plain_bind(self.recv_bind_on(self.line, var)?))
     }
 
-    /// JS: only the function `make` gives the object with the `get` of `make::get`. Whether `value` can be that object: the
-    /// call is in `make`, `value` is what `make` gives, or `make` is imported from another file.
+    /// JS: `get` in `return { get: () => 1 }`.
+    pub(super) fn is_in_js_object(&self, s: &ResolverSymbol) -> bool {
+        self.file.src_file.language.is_js() && s.kind == SymbolKind::Method
+    }
+
+    /// JS: only the function `make` gives the object with the `get` of `make::get`. Whether `value` can be that object: it
+    /// is what `make` gives, or `make` is imported from another file.
     pub(super) fn can_have_js_object_of(&self, method: &ResolverSymbol, value: &str) -> bool {
-        let &File { repo, src_file, file_id, file_imp_binds, .. } = self.file;
-        let is_in_object = src_file.language.is_js() && method.kind == SymbolKind::Method;
-        let Some((mut owner, _)) = method.qualified_name().rsplit_once_cc().filter(|_| is_in_object) else { return true };
+        let &File { repo, file_id, file_imp_binds, .. } = self.file;
+        let Some((mut owner, _)) = method.qualified_name().rsplit_once_cc().filter(|_| self.is_in_js_object(method)) else { return true };
         let named = |name: &str| repo.sym_by_file_qname.get(&(method.file_id, name)).copied();
         let mut maker = None;
         loop {
@@ -1256,9 +1260,8 @@ impl<'c, 'a> Call<'c, 'a> {
             let mut imports = file_imp_binds.into_iter().flat_map(|binds| binds.targets()).filter(|(file, _)| *file == method.file_id);
             return imports.any(|(_, name)| name == maker.name() || named(name).is_none());
         }
-        let is_in = self.caller_qname.0.strip_prefix(maker.qualified_name()).is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
-        let made_by = |ty: &str| ty.strip_prefix(crate::parser::VALUE_PATH).unwrap_or(ty).split('(').next() == Some(maker.name());
-        is_in || self.lookup_recv_bind(value).is_some_and(made_by)
+        let is_made = |ty: &str| ty.strip_prefix(crate::parser::VALUE_PATH).and_then(|path| path.strip_suffix("()")).unwrap_or(ty) == maker.name();
+        self.lookup_recv_bind(value).is_some_and(is_made)
     }
 
     /// Kotlin: `lookup_recv_bind` for a name with lambdas around it, which is no local that is declared before.
@@ -1458,6 +1461,22 @@ pub(super) fn resolve_file<'a>(
             .collect();
         // Not the getter in `Object.defineProperty(this, 'x', { get () {} })`, which only the engine calls.
         let is_called = |s: &&&ResolverSymbol| !(src_file.language.is_js() && s.kind == SymbolKind::Method);
+        // The function that gives an object leads to those in it: who calls it has them. That is no use of them.
+        for entry in nested_list.iter().filter(|s| !is_called(s) && s.is_escaping_nested()) {
+            let owners = std::iter::successors(entry.qualified_name().rsplit_once_cc(), |(owner, _)| owner.rsplit_once_cc());
+            let mut owners = owners.filter_map(|(owner, _)| sym_by_file_qname.get(&(*file_id, owner)));
+            let Some(maker) = owners.find(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method)) else { continue };
+            edges.push(ResolvedEdge {
+                src_file_id: *file_id,
+                dst_file_id: *file_id,
+                src_symbol_id: Some(maker.id),
+                dst_symbol_id: Some(entry.id),
+                kind: EdgeKind::References,
+                weight: 0.78,
+                line: Some(entry.start_line as usize),
+                detail: Cow::Borrowed(crate::graph::OBJECT_ENTRY),
+            });
+        }
         for ns in nested_list.iter().filter(is_called) {
             if let Some((owner_q, _)) = ns.qualified_name().rsplit_once_cc() {
                 if let Some(owner_sym) = sym_by_file_qname.get(&(*file_id, owner_q)) {
