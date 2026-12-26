@@ -1355,8 +1355,20 @@ pub(super) fn kotlin_extensions<'a>(
         // `ByteArrayInputStream(bytes).readByteString(2)` with a `fun InputStream.readByteString(..)`: how two
         // types of a library are related is not known, but the name says it here.
         let library = hint_types.first().copied().filter(|_| !hint_is_repo);
-        let is_of_repo = |e: &str, s: &ResolverSymbol| known_class_names.contains(e) && !library_types.library_names.contains(&(s.file_id, e));
-        let is_below = |e: &str, s: &ResolverSymbol| !is_of_repo(e, s) && library.is_some_and(|t| t.ends_with(e));
+        // `actual typealias Closeable = java.io.Closeable`
+        let is_alias = |s: &&ResolverSymbol| s.kind == SymbolKind::TypeAlias && s.is_kt_actual();
+        let is_of_repo = |e: &str, s: &ResolverSymbol| {
+            known_class_names.contains(e)
+                && !library_types.library_names.contains(&(s.file_id, e))
+                && !syms_by_name.get(e).into_iter().flatten().any(is_alias)
+        };
+        let is_open = |t: &str| !matches!(t, "ByteArray" | "CharArray" | "IntArray" | "LongArray" | "Array" | "Regex" | "StringBuilder");
+        // The file imports the extension by its name, or is in its package.
+        let is_named = |s: &ResolverSymbol| repo.kotlin.level_of(*file_id, s.file_id, callee_name.as_str()).is_some_and(|level| level < 2);
+        let may_have = library.is_some_and(|t| is_open(t) && !crate::parser::is_kotlin_basic_type(t));
+        let is_below = |e: &str, s: &ResolverSymbol| {
+            library.is_some_and(|t| (t.ends_with(e) || may_have && is_named(s)) && !is_of_repo(e, s))
+        };
         let mut hits: Vec<&ResolverSymbol> = if !found.resolved.is_empty() {
             Vec::new()
         } else {
@@ -1378,6 +1390,14 @@ pub(super) fn kotlin_extensions<'a>(
                 })
                 .collect()
         };
+        if may_have {
+            let says = |s: &ResolverSymbol| ext_ty(s).is_none_or(|e| e == "Any" || generic(e) || hint_types.iter().any(|t| t.ends_with(e)));
+            if hits.iter().any(|s| says(s)) {
+                hits.retain(|s| says(s));
+            } else if hits.iter().any(|s| ext_ty(s) != ext_ty(hits[0])) {
+                hits.clear();
+            }
+        }
         // Those of the innermost lambda come first.
         let around = [&inner_types, &lam_types].into_iter().find(|types| hits.iter().any(|s| ext_ty(s).is_some_and(|e| types.contains(&e))));
         if let Some(types) = around {
@@ -1443,11 +1463,15 @@ pub(super) fn kotlin_extensions<'a>(
         {
             hits.clear();
         }
-        let is_open = |t: &str| !matches!(t, "ByteArray" | "CharArray" | "IntArray" | "LongArray" | "Array" | "Regex" | "StringBuilder");
         if hits.is_empty() && found.resolved.is_empty() && library.is_some_and(is_open) {
             // The type may be below that of an extension: no proof that the call leaves the repo.
-            let mut others = all.into_iter().flatten().filter(|s| ext_ty(s).is_some_and(|e| !known_class_names.contains(e)));
-            found.external_type_unproven |= others.any(|s| s.is_kt_ext() && cx.file.extension_visible(s) && cx.fits_args(s));
+            let is_seen = |s: &&ResolverSymbol| s.is_kt_ext() && cx.file.extension_visible(s) && cx.fits_args(s);
+            let others: Vec<&ResolverSymbol> = all.into_iter().flatten().copied().filter(|s| ext_ty(s).is_some_and(|e| !is_of_repo(e, s)) && is_seen(s)).collect();
+            found.external_type_unproven |= !others.is_empty();
+            // Nothing else in the repo has the name.
+            if may_have && others.len() == 1 && all.is_some_and(|all| all.len() == 1) && !file.ignored_calls.contains(callee_name.as_str()) {
+                found.resolved.push((others[0], 0.5, "unique_global"));
+            }
         }
         cx.kotlin_closest(&mut hits, |s| s);
         if hits.len() == 1 {

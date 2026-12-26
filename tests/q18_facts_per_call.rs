@@ -2241,7 +2241,8 @@ fn a_name_with_a_type_and_one_below_it_is_the_wider_one() {
     assert_eq!(link(&[("Base.kt", base), ("Use.kt", used)], "Use.kt", "enter"), ["Base.kt:AsyncTimeout::enter"]);
 }
 
-/// Kotlin: an extension of a library type can be called on what may extend that type.
+/// Kotlin: an extension of a library type can be called on what may extend that type. The file has this one in its
+/// package, and `Socket` is not known to have such a member.
 #[test]
 fn a_kotlin_extension_of_a_library_type_holds_below_it() {
     let base = "package a\nimport java.io.InputStream\nimport java.io.OutputStream\nfun InputStream.readAll(size: Int) {}\nfun OutputStream.writeAll() {}\n";
@@ -2249,7 +2250,9 @@ fn a_kotlin_extension_of_a_library_type_holds_below_it() {
     let files = [("Base.kt", base), ("Use.kt", used)];
     let reads = links(&files, "Use.kt", "readAll");
     assert_eq!(reads[0].0, ["Base.kt:InputStream::readAll"]);
-    assert_eq!(reads[1], (vec![], CallResult::OutsideGuess));
+    assert_eq!(reads[1].0, ["Base.kt:InputStream::readAll"]);
+    let far = [("Base.kt", base), ("Use.kt", &used.replace("package a\n", "package b\nimport a.*\n"))];
+    assert_eq!(links(&far, "Use.kt", "readAll")[1].1, CallResult::Guessed);
     assert_eq!(links(&files, "Use.kt", "writeAll"), [(vec![], CallResult::Outside)]);
 }
 
@@ -2924,4 +2927,24 @@ fn a_kotlin_lambda_runs_on_the_type_that_the_function_extends() {
     let used = "package web\nfun App.start(desk: Desk) {\n    install(\"a\")\n    routing {\n        route(\"/a\") {\n            route(\"/b\") { install(\"b\") }\n        }\n    }\n    desk.tap { it.install(\"c\") }\n}\n";
     let to: Vec<_> = links(&[("Web.kt", web), ("Use.kt", used)], "Use.kt", "install").into_iter().map(|(to, _)| to.join(",")).collect();
     assert_eq!(to, ["Web.kt:Pipe::install", "Web.kt:Route::install", "Web.kt:Desk::install"]);
+}
+
+/// Kotlin: how two classes of a library are related is not known. The extension that the file has in its package is
+/// meant when it is one of a library type, not when it is one of a class of the repo or of several types.
+#[test]
+fn a_kotlin_library_class_has_the_extension_of_the_package() {
+    let io = concat!(
+        "package io\nimport java.io.File\nimport java.io.InputStream\nactual typealias Closeable = java.io.Closeable\nclass Sink\n",
+        "fun <T : Closeable?, R> T.use(block: (T) -> R): R = block(this)\nfun Sink.drain() {}\n",
+        "fun File.source(): Int = 1\nfun InputStream.source(): Int = 1\nfun File.sink(): Int = 1\nfun InputStream.sink(): Int = 1\n",
+    );
+    let used = concat!(
+        "package io\nimport java.io.ByteArrayInputStream\nimport java.util.zip.ZipOutputStream\nfun run(out: java.io.OutputStream, bytes: ByteArray) {\n",
+        "    ZipOutputStream(out).use { it.close() }\n    ZipOutputStream(out).drain()\n    ByteArrayInputStream(bytes).source()\n    ZipOutputStream(out).sink()\n}\n",
+    );
+    let files = [("Io.kt", io), ("Use.kt", used)];
+    let to = |callee: &str| links(&files, "Use.kt", callee)[0].0.join(",");
+    assert_eq!(to("use"), "Io.kt:Closeable::use");
+    assert_eq!(to("source"), "Io.kt:InputStream::source");
+    assert_eq!((to("drain"), to("sink")), (String::new(), String::new()));
 }

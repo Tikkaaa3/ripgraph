@@ -6234,7 +6234,7 @@ fn kotlin_lambda_gets(function: Node, qname: &str, ctx: &ExtractCtx) -> Option<(
     Some((on, takes))
 }
 
-fn is_kotlin_basic_type(name: &str) -> bool {
+pub(crate) fn is_kotlin_basic_type(name: &str) -> bool {
     matches!(
         name,
         "String" | "Int" | "Long" | "Short" | "Byte" | "Boolean" | "Char" | "Float" | "Double" | "Any" | "Unit" | "CharSequence" | "Throwable"
