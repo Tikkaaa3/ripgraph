@@ -3045,9 +3045,20 @@ fn a_js_function_in_an_entry_of_an_object_is_its_method() {
     assert_eq!(links_in(&store, "use.js", "get")[0].0, ["app.js:app::app::get"]);
     assert_eq!(links_in(&store, "use.js", "post")[0].0, ["app.js:app::app::post"]);
     assert!(links_in(&store, "use.js", "close")[0].0.is_empty());
-    // Nothing says that `mail` is an `app()`.
-    assert!(links_in(&store, "app.js", "post")[0].0.is_empty());
-    assert_eq!(callers(&files, "load"), ["app::app::get"]);
+    // Nothing says that `mail` is an `app()`, and `post()` is called on nothing.
+    assert!(links_in(&store, "app.js", "post").iter().all(|(to, _)| to.is_empty()));
+    assert!(links_in(&store, "use.js", "post")[1].0.is_empty());
+    assert_eq!(callers(&files, "load"), ["app::app::get", "late"]);
+}
+
+/// JS: `api.stop()` in the function that names the object is the `stop` in it, but `api[key].stop()` is on something else.
+#[test]
+fn a_js_object_is_known_where_it_is_made() {
+    let made = "const key = 1\nfunction made () {\n  const api = { stop: () => 5, quit () {}, [key]: new Set() }\n  api.stop()\n  api.quit()\n  api[key].stop()\n  on(() => { api.stop() })\n  return api\n}\n";
+    let files = [("made.js", made)];
+    let to = |callee: &str| links(&files, "made.js", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("stop"), ["made.js:made::api::stop", "", "made.js:made::api::stop"]);
+    assert_eq!(to("quit"), ["made.js:made::api::quit"]);
 }
 
 /// JS: `const app = make()` is the object that the function `make` gives, when nothing else says its type.

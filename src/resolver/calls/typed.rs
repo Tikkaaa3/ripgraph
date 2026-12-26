@@ -290,7 +290,8 @@ fn receiver_type<'a>(
     // to class methods with the same name (`Plain::ping`, `CatsService::findAll`)!
     if let Some(ref obj_tag) = raw_local_bind {
         if obj_tag.starts_with("@obj") {
-            if let Some(obj_qname) = obj_tag.strip_prefix("@obj:") {
+            // `mock[key].ping()` is on what the object holds.
+            if let Some(obj_qname) = obj_tag.strip_prefix("@obj:").filter(|_| !cx.is_element) {
                 let target_q = format!("{}::{}", obj_qname, callee_name);
                 if let Some(dst) = sym_by_file_qname.get(&(*file_id, target_q.as_str())) {
                     found.resolved.push((*dst, 0.96, "local_object_method"));

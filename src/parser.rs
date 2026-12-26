@@ -13090,10 +13090,10 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                     }
                 }
                 if ctx.kind_of(val) == "object" {
-                    let obj_bind = if ctx.active_fn_stack.is_empty() {
-                        format!("@obj:{}", ctx.qualify(var_name))
-                    } else {
-                        "@obj".to_string()
+                    // The name that its functions have (`js_member_qname`).
+                    let obj_bind = match ctx.active_fn_stack.last() {
+                        Some(function) => format!("@obj:{function}::{var_name}"),
+                        None => format!("@obj:{}", ctx.qualify(var_name)),
                     };
                     ctx.bind_local(var_name, obj_bind);
                     return;
