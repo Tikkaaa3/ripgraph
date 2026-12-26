@@ -226,6 +226,23 @@ pub(super) fn link_new(
         }
         _ => {}
     }
+    if src_file.language == Language::Ruby {
+        let written = rb_new_ns.map_or_else(|| callee_name.to_string(), |outer| format!("{outer}::{callee_name}"));
+        let mut seen = ruby_constant(cx.caller_qname.as_str(), &written, None, syms_by_name, file_by_id);
+        // `Hash.new` is that of Ruby, not some `ParamsBuilder::Hash`, unless a class above the caller has one.
+        if seen.is_empty() && rb_new_ns.is_none() && is_ruby_class(callee_name) && !cx.ruby_inherits_constant() {
+            results.set(CallResult::Outside);
+            return;
+        }
+        // The part of a class that makes the object, if it is opened again.
+        if seen.len() > 1 {
+            seen.retain(|s| methods_by_class_id.contains_key(&(s.id, "initialize")));
+        }
+        if let [class] = seen.as_slice() {
+            class_hits.push((*class, 0.92, if class.file_id == *file_id { "new_same_file" } else { "new_imported" }));
+            class_hits.retain(|(s, ..)| is_ctor_target(s));
+        }
+    }
     let is_guess = class_hits.is_empty() && !matches!(js_owner, JsOwner::None) || is_unsure;
     // 1. Same-file class/constructor
     if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())).filter(|_| class_hits.is_empty()) {

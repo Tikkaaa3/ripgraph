@@ -1162,6 +1162,23 @@ impl<'c, 'a> Call<'c, 'a> {
         self.type_on(line, scopes.get(crate::parser::CPP_LOOSE_BLOCK)?.get(var)?)
     }
 
+    /// Ruby: whether a class above one of the classes around the call has a class or module of the called name.
+    fn ruby_inherits_constant(&self) -> bool {
+        let &Repo { syms_by_name, supertypes_by_class, .. } = self.file.repo;
+        let mut above: Vec<&str> = self.caller_qname.as_str().split("::").collect();
+        let mut at = 0;
+        while let Some(class) = above.get(at).copied() {
+            at += 1;
+            for base in supertypes_by_class.get(class).into_iter().flatten() {
+                if !above.contains(base) {
+                    above.push(base);
+                }
+            }
+        }
+        let owner = |s: &ResolverSymbol| s.qualified_name().rsplit_once_cc().map(|(outer, _)| outer.rsplit_cc().next().unwrap_or(outer).to_string());
+        syms_by_name.get(self.callee_name.as_str()).into_iter().flatten().any(|s| owner(s).is_some_and(|owner| above.contains(&owner.as_str())))
+    }
+
     /// JS: the lines of the nearest block around `line`, in no indexed function, that declares the called name.
     fn js_block_of(&self, line: usize) -> Option<(usize, usize)> {
         let types = self.file.file_fn_scopes?.get(crate::parser::CPP_LOOSE_BLOCK)?.get(self.callee_name.as_str())?;

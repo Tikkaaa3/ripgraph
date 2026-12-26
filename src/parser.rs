@@ -8170,7 +8170,8 @@ fn extract_ruby_new_type(node: Node, ctx: &ExtractCtx) -> Option<String> {
 fn extract_ruby_supertypes(node: Node, ctx: &ExtractCtx) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_ty = |raw: &str| {
-        let clean = clean_ruby_const_name(raw);
+        let path = raw.trim().trim_start_lit("::");
+        let clean = if path.split("::").all(is_ident) { path.to_string() } else { clean_ruby_const_name(raw) };
         if !clean.is_empty() && !out.contains(&clean) {
             out.push(clean);
         }

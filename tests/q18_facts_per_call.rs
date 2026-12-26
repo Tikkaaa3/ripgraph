@@ -2,6 +2,7 @@
 //! its line, and which of several functions with one name can be meant.
 
 use ripgraph::call_result::CallResult;
+use ripgraph::model::EdgeKind;
 use ripgraph::store::GraphStore;
 use std::fs;
 use std::path::Path;
@@ -3004,4 +3005,48 @@ fn a_js_getter_of_a_property_is_no_method_of_the_object() {
     assert!(links(&files, "use.js", "get")[0].0.is_empty());
     assert_eq!(links(&files, "read.js", "get")[0].0, ["store.js:store::get"]);
     assert_eq!(links(&files, "use.js", "ready")[0].0, ["app.js:app::app::ready"]);
+}
+
+/// Ruby: a base with its path is no class of that last name elsewhere. A base from outside the repo is none at all.
+#[test]
+fn a_ruby_base_is_the_class_of_its_whole_path() {
+    let files = [
+        ("lib/grape/api.rb", "module Grape\n  class API\n    def mount\n    end\n  end\n  class Base\n    def close\n    end\n  end\nend\n"),
+        ("bench/a.rb", "class API < Grape::API\n  def run\n    mount\n  end\nend\n"),
+        ("bench/b.rb", "class API < Grape::API\nend\nclass Row < ActiveRecord::Base\n  def run\n    close\n  end\nend\nmodule Grape\n  class Own < Base\n    def run\n      close\n    end\n  end\nend\n"),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let store = index(tmp.path(), &files);
+    let (files, symbols) = (store.all_files().unwrap(), store.all_symbols().unwrap());
+    let name = |id: Option<i64>| {
+        let symbol = symbols.iter().find(|s| Some(s.id) == id).unwrap();
+        format!("{}:{}", files.iter().find(|f| f.id == symbol.file_id).unwrap().path, symbol.qualified_name)
+    };
+    let edges = store.all_edges().unwrap();
+    let mut bases: Vec<_> = edges.iter().filter(|e| e.kind == EdgeKind::Inherits).map(|e| (name(e.src_symbol_id), name(e.dst_symbol_id))).collect();
+    bases.sort();
+    let api = "lib/grape/api.rb:Grape::API".to_string();
+    assert_eq!(bases, [
+        ("bench/a.rb:API".to_string(), api.clone()),
+        ("bench/b.rb:API".to_string(), api),
+        ("bench/b.rb:Grape::Own".to_string(), "lib/grape/api.rb:Grape::Base".to_string()),
+    ]);
+    let close = links_in(&store, "bench/b.rb", "close");
+    assert!(close[0].0.is_empty() && close[1].0 == ["lib/grape/api.rb:Grape::Base::close"], "{close:?}");
+}
+
+/// Ruby: `Hash.new` is that of Ruby where no class of that name can be seen.
+#[test]
+fn a_ruby_class_of_the_language_is_none_of_another_namespace() {
+    let files = [
+        ("lib/params/hash.rb", "module Grape\n  module Params\n    class Hash\n    end\n    class Row\n    end\n  end\nend\n"),
+        ("lib/types.rb", "module Grape\n  class Types\n    def all\n      Hash.new { 1 }\n    end\n    def row\n      Row.new\n    end\n  end\nend\n"),
+        ("lib/params/use.rb", "module Grape\n  module Params\n    class Use\n      def all\n        Hash.new\n      end\n    end\n  end\nend\n"),
+        ("lib/below.rb", "class Below\n  include Grape::Params\n  def all\n    Hash.new\n  end\nend\n"),
+    ];
+    let hash = vec!["lib/params/hash.rb:Grape::Params::Hash".to_string()];
+    assert_eq!(links(&files, "lib/types.rb", "Hash"), [(vec![], CallResult::Outside)]);
+    assert_eq!(links(&files, "lib/types.rb", "Row")[0].0, ["lib/params/hash.rb:Grape::Params::Row"]);
+    assert_eq!(links(&files, "lib/params/use.rb", "Hash")[0].0, hash);
+    assert_eq!(links(&files, "lib/below.rb", "Hash")[0].0, hash);
 }

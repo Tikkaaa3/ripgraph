@@ -2898,7 +2898,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         KotlinScope { package: &kotlin_package, ids: &package_ids, star_packages: &kotlin_star_pkgs, named: &kotlin_named_imports, platforms: &kotlin_platforms_of_file, modules: &kotlin_module_of_file };
     // A library's base (`java.io.Reader`) must not lead to the repo class of that name.
     let library_base = |fid: i64, base: &str| {
-        file_by_id.get(&fid).is_some_and(|f| library_types.contains(f, base))
+        file_by_id.get(&fid).is_some_and(|f| {
+            library_types.contains(f, base) || f.language == Language::Ruby && base.contains("::") && !has_ruby_path(base, &syms_by_name)
+        })
     };
     let mut methods_by_class_id = ClassMembers::new(&symbols, &syms_by_file_name, &file_by_id, &declared, &py_locals);
     // C++: members defined outside their class (`uint256 CBlockHeader::GetHash() const` in
@@ -3087,6 +3089,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 is_cpp && short_sup.len() < written.len() && written.ends_with(short_sup) && !is_end_of(written, name) && !is_end_of(name, written)
             };
             let mut scoped_chosen: Vec<&ResolverSymbol> = Vec::new();
+            // `class Child < Base` in `Grape::Validators` is `Grape::Validators::Base`, not another `Base`, and
+            // `class API < Grape::API` has not the `API` of another file above it.
+            if src_file_opt.is_some_and(|f| f.language == Language::Ruby) {
+                let around = sym_qname.rsplit_once_cc().map_or("", |(outer, _)| outer);
+                scoped_chosen = ruby_constant(around, supertype_name, src_sym_id, &syms_by_name, &file_by_id);
+                if scoped_chosen.is_empty() && supertype_name.contains("::") {
+                    continue;
+                }
+            }
             let java_file = src_file_opt.filter(|f| f.language == Language::Java);
             if let (Some(file), Some((outer, inner))) = (java_file, supertype_name.rsplit_once('.')) {
                 // `Outer.Inner` of a library has no class here.
@@ -3206,43 +3217,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 if scoped_chosen.is_empty() && supertype_name == short_sup {
                     let can_be = |s: &ResolverSymbol| Some(s.id) != src_sym_id && is_class_like(s);
                     scoped_chosen = kotlin.nearest(file, short_sup, can_be, &syms_by_name);
-                }
-            }
-            // Ruby looks a constant up in the enclosing namespaces, innermost first: `class Child
-            // < Base` in `Grape::Validators` is `Grape::Validators::Base`, not another `Base`.
-            if scoped_chosen.is_empty()
-                && src_file_opt.is_some_and(|f| f.language == Language::Ruby)
-            {
-                if let Some(cands) = syms_by_name.get(short_sup) {
-                    let sup = supertype_name.trim_start_lit("::");
-                    let mut scope: &str = sym_qname.as_str();
-                    loop {
-                        let parent = scope.rsplit_once_cc().map(|(p, _)| p);
-                        let want = match parent {
-                            Some(p) => format!("{p}::{sup}"),
-                            None => sup.to_string(),
-                        };
-                        let hits: Vec<&ResolverSymbol> = cands
-                            .iter()
-                            .copied()
-                            .filter(|c| {
-                                Some(c.id) != src_sym_id
-                                    && is_class_like(c)
-                                    && c.qualified_name() == want
-                                    && file_by_id
-                                        .get(&c.file_id)
-                                        .is_some_and(|f| f.language == Language::Ruby)
-                            })
-                            .collect();
-                        if !hits.is_empty() {
-                            scoped_chosen = hits;
-                            break;
-                        }
-                        match parent {
-                            Some(p) => scope = p,
-                            None => break,
-                        }
-                    }
                 }
             }
             // Java: a nested supertype named by its simple name is in scope as a member type of

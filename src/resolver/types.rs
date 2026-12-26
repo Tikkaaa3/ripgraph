@@ -109,6 +109,54 @@ pub(super) fn keep_nearest_namespace(bases: &mut Vec<&ResolverSymbol>, written: 
     }
 }
 
+/// Ruby: the classes and modules that the constant `written` (`Base`, `Grape::API`) means in `scope`, from the innermost
+/// namespace around it that has one. All parts of a class that is opened again are the same class.
+pub(super) fn ruby_constant<'a>(
+    scope: &str,
+    written: &str,
+    except: Option<i64>,
+    syms_by_name: &SymsByName<'a>,
+    file_by_id: &HashMap<i64, &FileRecord>,
+) -> Vec<&'a ResolverSymbol> {
+    let is_ruby = |s: &ResolverSymbol| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Ruby);
+    let written = written.trim_start_lit("::");
+    let leaf = written.rsplit_cc().next().unwrap_or(written);
+    let mut scope = Some(scope).filter(|scope| !scope.is_empty());
+    loop {
+        let path = scope.map_or_else(|| written.to_string(), |scope| format!("{scope}::{written}"));
+        // `class Rack::Builder` has its path as its name.
+        let mut names = vec![leaf];
+        names.extend([written, path.as_str()].into_iter().filter(|name| *name != leaf));
+        names.dedup();
+        let named = names.into_iter().flat_map(|name| syms_by_name.get(name).into_iter().flatten().copied());
+        let hits: Vec<_> =
+            named.filter(|s| Some(s.id) != except && s.qualified_name() == path && is_class_like(file_by_id, s) && is_ruby(s)).collect();
+        if !hits.is_empty() {
+            return hits;
+        }
+        let Some(inner) = scope else { return hits };
+        scope = inner.rsplit_once_cc().map(|(outer, _)| outer);
+    }
+}
+
+/// Whether the repo has the Ruby class or module `path` in some namespace.
+pub(super) fn has_ruby_path(path: &str, syms_by_name: &SymsByName) -> bool {
+    let leaf = path.rsplit_cc().next().unwrap_or(path);
+    let ends = |name: &str| name.strip_suffix(path).is_some_and(|outer| outer.is_empty() || outer.ends_with("::"));
+    [leaf, path].iter().any(|name| syms_by_name.get(*name).into_iter().flatten().any(|s| ends(s.qualified_name())))
+}
+
+/// The classes of Ruby that every file has without a `require`.
+pub(super) fn is_ruby_class(name: &str) -> bool {
+    matches!(
+        name,
+        "Array" | "BasicObject" | "Class" | "Complex" | "Data" | "Dir" | "Enumerator" | "Exception" | "File" | "Float" | "Hash" | "IO"
+            | "Integer" | "Module" | "Mutex" | "Object" | "Proc" | "Queue" | "Random" | "Range" | "Rational" | "Regexp" | "Set" | "String"
+            | "Struct" | "Symbol" | "Thread" | "Time" | "ArgumentError" | "IndexError" | "IOError" | "KeyError" | "NameError"
+            | "NoMethodError" | "NotImplementedError" | "RangeError" | "RuntimeError" | "StandardError" | "TypeError"
+    )
+}
+
 /// Java: the nested class a supertype name means when the usual lookups find none. A simple name is
 /// a member type of an enclosing class or of one of that class's supertypes, innermost enclosing
 /// class first, nearest supertype first.
