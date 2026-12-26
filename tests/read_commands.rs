@@ -712,3 +712,29 @@ fn the_second_hop_shows_more_callers_of_a_function_that_calls_twice() {
     ripgraph::index_repo(root, 50, true).unwrap();
     assert_eq!(second_hop(root, "core.js:send").len(), 7);
 }
+
+/// `impact`: on the line where a function in a test starts, the callees are those of it, not those of the test.
+#[test]
+fn a_js_function_in_a_test_has_its_own_callees() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "core.js", "function start () {}\nfunction answer () {}\nmodule.exports = { start, answer }\n");
+    let test = "const { start, answer } = require('./core')\ntest('gives an answer', () => {\n  start({\n    handler: (req) => {\n      answer()\n    },\n    other: () => 1\n  })\n})\n";
+    write_file(root, "core.test.js", test);
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let callees = |line: usize| {
+        let query = format!("core.test.js:{line}");
+        let answer = ripgraph::run_multi_impact_with_options(
+            root, &[query], None, 1, 10, 4000, false, ClassifierBackend::None, OutputFormat::Json, false, true, ripgraph::model::ImpactDirection::Callees,
+        );
+        let answer: serde_json::Value = serde_json::from_str(&answer.unwrap()).unwrap();
+        let answer = answer.get("report").cloned().unwrap_or(answer);
+        let names: Vec<_> = answer["forward_deps"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect();
+        (names, answer["callees_of"]["name"].as_str().map(str::to_string))
+    };
+    assert_eq!(callees(4), (vec!["answer".to_string()], Some("handler".to_string())));
+    assert_eq!(callees(7), (vec![], Some("other".to_string())));
+    // The line of the test, and one in the middle of the function.
+    assert_eq!(callees(2), (vec!["start".to_string(), "answer".to_string()], None));
+    assert_eq!(callees(5), (vec!["start".to_string(), "answer".to_string()], None));
+}

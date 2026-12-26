@@ -2233,6 +2233,14 @@ impl CodeGraph {
         None
     }
 
+    /// Leaves out the calls of a symbol on other lines.
+    pub(crate) fn keep_calls_on(&mut self, symbol: i64, lines: std::ops::RangeInclusive<usize>) {
+        let edges = &self.edges;
+        if let Some(out) = self.sym_out.get_mut(&symbol) {
+            out.retain(|&at| edges[at].kind != EdgeKind::Calls || edges[at].line.is_some_and(|line| lines.contains(&line)));
+        }
+    }
+
     /// Find matching target symbols for `ripgraph impact` and `ripgraph slice`.
     pub fn find_target_symbols(&self, query: &str) -> Vec<Symbol> {
         let q = query.trim();
@@ -3849,6 +3857,7 @@ impl CodeGraph {
             forward_deps,
             forward_chains,
             forward_hop1,
+            callees_of: None,
             tests,
             cochange_files,
         })

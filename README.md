@@ -129,6 +129,7 @@ ripgraph query "how does connection pooling handle timeouts" --budget 2500
 # Blast-radius impact analysis: callers (default), forward callees, batch JSONL, or exact file:line targeting
 ripgraph impact AuthService::save --task "add tenant_id parameter" --depth 3 --budget 3500
 ripgraph impact src/models.py:607      # targets the enclosing symbol (e.g. a @property setter vs getter)
+ripgraph impact test/app.test.js:40 --direction callees   # JS: a function that starts there (`handler: () => ..`) has its own callees
 ripgraph impact ASGIHandler::handle --direction callees --depth 3
 printf "src/a.ts:foo\nsrc/b.py:bar\n" | ripgraph --timings impact --stdin --format json --budget-per-symbol
 

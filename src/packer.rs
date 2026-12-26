@@ -1508,6 +1508,13 @@ pub fn pack_impact_result(
     }
 
     // 5. Multi-hop forward call chains (when `--direction callees|both`) + direct forward dependencies
+    if let Some(inner) = report.callees_of.as_ref().filter(|_| show_forward_chains) {
+        let none = if report.forward_chains.is_empty() { ": none found" } else { "" };
+        let line = format!("Callees of {} only (lines {}-{} of the target){none}\n", inner.name, inner.start_line, inner.end_line);
+        let line = if format == OutputFormat::Xml { xml_escape_attr(&line) } else { line };
+        used += estimate_tokens(&line);
+        body.push_str(&line);
+    }
     if show_forward_chains && !report.forward_chains.is_empty() {
         let chains = with_all_call_lines(&report.forward_chains);
         let mut sec = if format == OutputFormat::Xml {

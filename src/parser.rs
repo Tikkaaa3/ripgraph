@@ -646,6 +646,55 @@ fn parse_parts(
     tree.ok()
 }
 
+/// JS: the function with a name that starts on a line: `handler: () => 1`, `handler () {}`, `const handler = () => 1`.
+pub(crate) fn js_function_at(source: &str, language: Language, line: usize) -> Option<crate::model::InnerFunction> {
+    if !language.is_js() {
+        return None;
+    }
+    let row = line.checked_sub(1)?;
+    let mut parser = Parser::new();
+    parser.set_language(&ts_language(language)?).ok()?;
+    let tree = parse_limited(&mut parser, source).ok()?;
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        if node.start_position().row > row || node.end_position().row < row {
+            continue;
+        }
+        let (name, function) = match node.kind() {
+            "pair" => ("key", node.child_by_field_name("value")),
+            "variable_declarator" => ("name", node.child_by_field_name("value")),
+            "assignment_expression" => ("left", node.child_by_field_name("right")),
+            "method_definition" | "function_declaration" | "generator_function_declaration" => ("name", Some(node)),
+            _ => ("", None),
+        };
+        let is_function = |node: &Node| node.child_by_field_name("body").is_some() && !node.kind().starts_with("class");
+        let name = node.child_by_field_name(name).filter(|name| name.start_position().row == row);
+        if let (Some(name), Some(function)) = (name, function.filter(is_function)) {
+            return Some(crate::model::InnerFunction {
+                name: source.get(name.byte_range())?.to_string(),
+                start_line: line,
+                end_line: function.end_position().row + 1,
+            });
+        }
+        let mut cursor = node.walk();
+        let inner: Vec<Node> = node.named_children(&mut cursor).collect();
+        nodes.extend(inner.into_iter().rev());
+    }
+    None
+}
+
+#[test]
+fn a_js_function_with_a_name_starts_on_its_line() {
+    let source = "test('a', () => {\n  const own = (x) => {\n    x()\n  }\n  app.get({\n    url: '/', handler: function (q) {\n      q()\n    },\n    log () { own() },\n    other: own(() => 1)\n  })\n})\n";
+    let at = |line| js_function_at(source, Language::JavaScript, line).map(|f| (f.name, f.start_line, f.end_line));
+    assert_eq!(at(2), Some(("own".to_string(), 2, 4)));
+    assert_eq!(at(6), Some(("handler".to_string(), 6, 8)));
+    assert_eq!(at(9), Some(("log".to_string(), 9, 9)));
+    for line in [1, 3, 5, 7, 10, 40] {
+        assert_eq!(at(line), None, "{line}");
+    }
+}
+
 #[test]
 fn a_parse_past_its_limit_stops_and_leaves_the_parser_usable() {
     let text = "fn f(x: i32) -> i32 { g(x) }\n".repeat(200);

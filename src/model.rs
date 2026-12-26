@@ -933,8 +933,19 @@ pub struct ImpactReport {
     /// Direct (Hop 1) callees in `forward_chains`, which has a chain for each line that calls one.
     #[serde(default)]
     pub forward_hop1: usize,
+    /// The function that the callees are those of, when the asked line starts one in the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callees_of: Option<InnerFunction>,
     pub tests: Vec<Symbol>,
     pub cochange_files: Vec<(String, f64)>,
+}
+
+/// A function in another one that is no symbol of its own: `handler` in `app.get({ handler: () => 1 })`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InnerFunction {
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
 }
 
 /// The files that import a constant whose value calls the `impact` target. What they do with it is
