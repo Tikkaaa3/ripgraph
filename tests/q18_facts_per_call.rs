@@ -2889,3 +2889,16 @@ fn a_kotlin_property_hides_the_parameter_that_it_is_made_of() {
     assert_eq!(to("close"), ["Io.kt:Buffered::close", "Io.kt:Sink::close"]);
     assert_eq!(to("put"), ["Io.kt:Buffer::put"]);
 }
+
+/// Kotlin: `reply` in a lambda is the local of its own overload, whatever another overload of the function has.
+#[test]
+fn a_kotlin_local_in_a_lambda_is_that_of_its_own_overload() {
+    let web = "package web\nclass Reply\nfun Reply.body(): Int = 1\nfun wrap(block: () -> Int): Int = block()\n";
+    let page = concat!(
+        "package web\nclass Page {\n    fun open(): Reply = Reply()\n    fun body(): Int {\n        val reply = open()\n        return 1\n    }\n",
+        "    fun body(size: Int): Int {\n        val reply: Reply = open()\n        return wrap { reply.body() }\n    }\n",
+        "    fun body(size: Int, last: Int): Int {\n        return wrap { body(size) }\n    }\n}\n",
+    );
+    let to: Vec<_> = links(&[("Web.kt", web), ("Page.kt", page)], "Page.kt", "body").into_iter().map(|(to, _)| to.join(",")).collect();
+    assert_eq!(to, ["Web.kt:Reply::body", "Page.kt:Page::body"]);
+}

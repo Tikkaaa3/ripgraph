@@ -6254,9 +6254,10 @@ fn with_kotlin_lambdas(path: String, ctx: &ExtractCtx, at: usize) -> String {
     let is_local = |scope: &str| {
         let Some(&at) = ctx.local_binding_index.get(scope).and_then(|names| names.get(first)) else { return false };
         let is_in = |&(from, to): &(usize, usize)| from <= line && line <= to;
-        match ctx.binding_lines.get(&at) {
+        let types = &ctx.local_bindings[at].2;
+        match ctx.binding_lines.get(&at).filter(|_| !types.starts_with(NEXT_BINDING)) {
             Some(lines) => is_in(lines) || ctx.same_type_lines.iter().any(|(of, lines)| *of == at && is_in(lines)),
-            None => type_on_line(&ctx.local_bindings[at].2, line).is_some(),
+            None => type_on_line(types, line).is_some(),
         }
     };
     let caller = ctx.current_caller();
