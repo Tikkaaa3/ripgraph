@@ -5714,7 +5714,7 @@ pub fn run_find(
         for it in &items {
             let s = &it.symbol;
             out.push_str(&format!(
-                "  <symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" kind=\"{}\" exported=\"{}\" prod_callers=\"{}\" prod_calls=\"{}\" test_callers=\"{}\">{}</symbol>\n",
+                "  <symbol path=\"{}\" lines=\"{}-{}\" name=\"{}\" kind=\"{}\" exported=\"{}\" prod_callers=\"{}\" prod_calls=\"{}\" test_callers=\"{}\" sure_callers=\"{}\">{}</symbol>\n",
                 s.file_path,
                 s.start_line,
                 s.end_line,
@@ -5724,6 +5724,7 @@ pub fn run_find(
                 it.prod_callers,
                 it.prod_calls,
                 it.test_callers,
+                it.sure_callers,
                 s.signature
             ));
         }
@@ -5733,10 +5734,13 @@ pub fn run_find(
             "## ripgraph Find ({} matches)\n\n",
             items.len()
         ));
+        if items.iter().any(|it| it.sure_callers != it.callers(filter.include_tests)) {
+            out.push_str("Ordered by `sure`: the callers without guesses, and without the `new X()` of a constructor, which count for its class.\n\n");
+        }
         for it in &items {
             let s = &it.symbol;
             out.push_str(&format!(
-                "- `{}:L{}-{}` **`{}`** ({} · prod callers: {}, calls among them: {}, test callers: {})\n",
+                "- `{}:L{}-{}` **`{}`** ({} · prod callers: {}, calls among them: {}, test callers: {}{})\n",
                 s.file_path,
                 s.start_line,
                 s.end_line,
@@ -5744,7 +5748,8 @@ pub fn run_find(
                 s.kind.as_str(),
                 it.prod_callers,
                 it.prod_calls,
-                it.test_callers
+                it.test_callers,
+                if it.sure_callers == it.callers(filter.include_tests) { String::new() } else { format!(", sure: {}", it.sure_callers) }
             ));
         }
     }

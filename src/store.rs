@@ -20,7 +20,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "137";
+const SCHEMA_VERSION: &str = "138";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -2064,7 +2064,9 @@ impl GraphStore {
                 test_direct INTEGER NOT NULL,
                 test_import INTEGER NOT NULL,
                 prod_in_deg INTEGER NOT NULL,
-                total_in_deg INTEGER NOT NULL
+                total_in_deg INTEGER NOT NULL,
+                prod_weak INTEGER NOT NULL,
+                test_weak INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS file_edge_agg (
@@ -8261,10 +8263,16 @@ impl GraphStore {
         let prod_expr = "(COALESCE(cs.prod_direct, 0) + CASE WHEN s.kind IN ('class','interface','struct','trait','enum','type','const') THEN COALESCE(cs.prod_import, 0) ELSE 0 END)";
         let test_expr = "(COALESCE(cs.test_direct, 0) + CASE WHEN s.kind IN ('class','interface','struct','trait','enum','type','const') THEN COALESCE(cs.test_import, 0) ELSE 0 END)";
 
+        let callers = if filter.include_tests { "prod_callers + test_callers" } else { "prod_callers" };
+        let sure_expr = match filter.include_tests {
+            true => format!("{prod_expr} + {test_expr} - COALESCE(cs.prod_weak + cs.test_weak, 0)"),
+            false => format!("{prod_expr} - COALESCE(cs.prod_weak, 0)"),
+        };
+
         let mut sql = format!(
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind,
                     s.start_line, s.end_line, s.signature, s.exported, s.is_test,
-                    {prod_expr} AS prod_callers, {test_expr} AS test_callers
+                    {prod_expr} AS prod_callers, {test_expr} AS test_callers, {sure_expr} AS sure_callers
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              LEFT JOIN symbol_caller_stats cs ON cs.symbol_id = s.id
@@ -8311,8 +8319,7 @@ impl GraphStore {
             sql.push_str(&format!(" AND {prod_expr} <= ?"));
             bind_vals.push(rusqlite::types::Value::Integer(max_c as i64));
         }
-        sql.push_str(if filter.include_tests { " ORDER BY prod_callers + test_callers" } else { " ORDER BY prod_callers" });
-        sql.push_str(" DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC");
+        sql.push_str(&format!(" ORDER BY sure_callers DESC, {callers} DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC"));
         if filter.limit > 0 && name_l.is_none() {
             sql.push_str(" LIMIT ?");
             bind_vals.push(rusqlite::types::Value::Integer(filter.limit as i64));
@@ -8341,6 +8348,7 @@ impl GraphStore {
                 prod_callers: r.get::<_, i64>(11)? as usize,
                 prod_calls: 0,
                 test_callers: r.get::<_, i64>(12)? as usize,
+                sure_callers: r.get::<_, i64>(13)? as usize,
             });
         }
         if let Some(ref nl) = name_l {
@@ -8348,7 +8356,7 @@ impl GraphStore {
             items.sort_by(|a, b| {
                 crate::graph::find_name_sort_key(&a.symbol, nl, name_orig)
                     .cmp(&crate::graph::find_name_sort_key(&b.symbol, nl, name_orig))
-                    .then_with(|| b.callers(filter.include_tests).cmp(&a.callers(filter.include_tests)))
+                    .then_with(|| a.order(filter.include_tests).cmp(&b.order(filter.include_tests)))
                     .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
                     .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
                     .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))

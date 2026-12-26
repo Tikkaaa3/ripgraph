@@ -440,3 +440,69 @@ fn find_says_how_many_uses_are_calls() {
     let found = whole.find_symbols_filtered(&filter);
     assert_eq!((found[0].prod_callers, found[0].prod_calls), (4, 2));
 }
+
+/// `find` orders by the callers that are sure: guesses by name and the `new X()` of a constructor come after them.
+#[test]
+fn find_orders_by_the_sure_callers() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "a.ts", "export class Shop {\n  constructor() {}\n  finish_all() {}\n}\nexport function used() {}\n");
+    write_file(root, "b.ts", "import { Shop, used } from './a';\nexport function one() {\n  used();\n  used();\n  new Shop();\n  new Shop();\n  new Shop();\n}\n");
+    // Nothing says what `it` is.
+    write_file(root, "c.ts", "export function two(it) {\n  it.finish_all();\n  it.finish_all();\n  it.finish_all();\n  it.finish_all();\n}\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let filter = FindFilter {
+        kind: None,
+        path_prefix: Some("a.ts"),
+        name_contains: None,
+        min_callers: None,
+        max_callers: None,
+        exported_only: false,
+        unused_only: false,
+        include_tests: false,
+        limit: 10,
+    };
+    let out: serde_json::Value =
+        serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
+    let count = |item: &serde_json::Value, of: &str| item[of].as_u64().unwrap();
+    let order: Vec<_> = out["items"].as_array().unwrap().iter()
+        .map(|item| (item["symbol"]["qualified_name"].as_str().unwrap().to_string(), count(item, "prod_callers"), count(item, "sure_callers"))).collect();
+    let expected = [("Shop", 4, 4), ("used", 2, 2), ("Shop::finish_all", 4, 0), ("Shop::constructor", 0, 0)];
+    assert_eq!(order, expected.map(|(name, all, sure)| (name.to_string(), all, sure)));
+    let store = GraphStore::open(root).unwrap();
+    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
+    let found = whole.find_symbols_filtered(&filter);
+    assert_eq!(found.iter().map(|item| (item.symbol.qualified_name.clone(), item.prod_callers as u64, item.sure_callers as u64)).collect::<Vec<_>>(), order);
+    // A file that changes is counted again the same way.
+    write_file(root, "c.ts", "export function two(it) {\n  it.finish_all();\n  it.finish_all();\n}\n");
+    let out: serde_json::Value =
+        serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, true).unwrap()).unwrap();
+    let last = &out["items"][2];
+    assert_eq!((last["symbol"]["name"].as_str(), count(last, "prod_callers"), count(last, "sure_callers")), (Some("finish_all"), 2, 0), "{out}");
+}
+
+/// `find`: the `new X()` of a constructor count for the class first.
+#[test]
+fn find_puts_a_class_before_its_constructor() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(root, "Cart.cs", "namespace Shop;\npublic class Cart {\n    public Cart(int size) { }\n    public void Pay() { }\n}\n");
+    write_file(root, "Use.cs", "namespace Shop;\npublic class Use {\n    public void One(Cart cart) {\n        var a = new Cart(1);\n        var b = new Cart(2);\n        var c = new Cart(3);\n        cart.Pay();\n    }\n}\n");
+    ripgraph::index_repo(root, 50, true).unwrap();
+    let filter = FindFilter {
+        kind: None,
+        path_prefix: Some("Cart.cs"),
+        name_contains: None,
+        min_callers: None,
+        max_callers: None,
+        exported_only: false,
+        unused_only: false,
+        include_tests: false,
+        limit: 10,
+    };
+    let out: serde_json::Value =
+        serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
+    let order: Vec<_> = out["items"].as_array().unwrap().iter()
+        .map(|item| (item["symbol"]["qualified_name"].as_str().unwrap(), item["prod_callers"].as_u64().unwrap(), item["sure_callers"].as_u64().unwrap())).collect();
+    assert_eq!(order, [("Cart", 3, 3), ("Cart::Pay", 1, 1), ("Cart::Cart", 3, 0)]);
+}

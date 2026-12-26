@@ -23,6 +23,19 @@ pub fn is_name_only_detail(detail: &str) -> bool {
     NAME_ONLY_DETAILS.contains(&detail)
 }
 
+/// Whether `find` orders by a use only after the others: it is a guess, or it may be of another one of several, or it
+/// is the `new X()` of a constructor `to`, which its class counts too.
+#[inline]
+pub(crate) fn is_weak_use(detail: &str, to: Option<SymbolKind>) -> bool {
+    let detail = detail.split_once(':').map_or(detail, |(rule, _)| rule);
+    match detail {
+        // The only function of a name outside of all types is no guess.
+        "unique_global" => to != Some(SymbolKind::Function),
+        "polymorphic_override" => true,
+        _ => is_name_only_detail(detail) || detail.ends_with("_multi") || to == Some(SymbolKind::Method) && detail.starts_with("new_"),
+    }
+}
+
 /// A link of the `path` search: the symbol it leads to, whether it is a guess, and its line.
 pub(crate) type PathLink = (i64, bool, Option<usize>);
 
@@ -316,12 +329,19 @@ pub struct FindResultItem {
     /// The calls among them.
     pub prod_calls: usize,
     pub test_callers: usize,
+    /// The uses that no `is_weak_use` is among, of the tests only when they are asked for. The answers are ordered by it.
+    pub sure_callers: usize,
 }
 
 impl FindResultItem {
-    /// What the answers are ordered by: with the tests, their calls count as well.
+    /// All uses: with the tests, those count as well.
     pub(crate) fn callers(&self, include_tests: bool) -> usize {
         self.prod_callers + if include_tests { self.test_callers } else { 0 }
+    }
+
+    /// The first ones have the most.
+    pub(crate) fn order(&self, include_tests: bool) -> std::cmp::Reverse<(usize, usize)> {
+        std::cmp::Reverse((self.sure_callers, self.callers(include_tests)))
     }
 }
 
@@ -5736,17 +5756,20 @@ impl CodeGraph {
         (prod, test, test_files)
     }
 
-    /// The production calls that `symbol_caller_counts` counts.
-    fn prod_calls(&self, s: &Symbol) -> usize {
-        let edges = self.sym_in.get(&s.id).into_iter().flatten().map(|&i| &self.edges[i]);
-        let calls = edges.filter(|e| e.kind == EdgeKind::Calls && e.src_symbol_id != Some(s.id));
-        calls
-            .filter(|e| {
-                let caller = e.src_symbol_id.and_then(|id| self.symbols.get(&id));
-                !self.files.get(&e.src_file_id).is_some_and(|f| f.is_test)
-                    && !caller.is_some_and(|c| c.is_test || is_nested_descendant_of(c, s))
-            })
-            .count()
+    /// The production calls that `symbol_caller_counts` counts, and how many of the uses are weak ones (`is_weak_use`).
+    fn calls_and_weak_uses(&self, s: &Symbol, include_tests: bool) -> (usize, usize) {
+        let (mut calls, mut weak) = (0, 0);
+        for e in self.sym_in.get(&s.id).into_iter().flatten().map(|&i| &self.edges[i]) {
+            let caller = e.src_symbol_id.and_then(|id| self.symbols.get(&id));
+            let is_use = matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits);
+            if !is_use || e.src_symbol_id == Some(s.id) || caller.is_some_and(|c| is_nested_descendant_of(c, s)) {
+                continue;
+            }
+            let is_test = self.files.get(&e.src_file_id).is_some_and(|f| f.is_test) || caller.is_some_and(|c| c.is_test);
+            calls += usize::from(e.kind == EdgeKind::Calls && !is_test);
+            weak += usize::from((include_tests || !is_test) && is_weak_use(&e.detail, Some(s.kind)));
+        }
+        (calls, weak)
     }
 
     /// Audit unreferenced (`unused`) vs `test_only` code symbols, automatically excluding common
@@ -6314,12 +6337,10 @@ impl CodeGraph {
                     continue;
                 }
             }
-            items.push(FindResultItem {
-                symbol: s.clone(),
-                prod_callers,
-                prod_calls: self.prod_calls(s),
-                test_callers,
-            });
+            let (prod_calls, weak) = self.calls_and_weak_uses(s, filter.include_tests);
+            let mut item = FindResultItem { symbol: s.clone(), prod_callers, prod_calls, test_callers, sure_callers: 0 };
+            item.sure_callers = item.callers(filter.include_tests) - weak;
+            items.push(item);
         }
 
         let name_orig = filter
@@ -6334,7 +6355,7 @@ impl CodeGraph {
                 _ => std::cmp::Ordering::Equal,
             };
             name_ord
-                .then_with(|| b.callers(filter.include_tests).cmp(&a.callers(filter.include_tests)))
+                .then_with(|| a.order(filter.include_tests).cmp(&b.order(filter.include_tests)))
                 .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
                 .then_with(|| a.symbol.start_line.cmp(&b.symbol.start_line))
                 .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
