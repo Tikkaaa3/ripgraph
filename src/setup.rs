@@ -641,8 +641,12 @@ pub fn run_doctor(repo_root: &Path) -> Result<Value> {
 
     let is_git = repo_root.join(".git").exists();
     let cur_head = crate::git::git_head(repo_root);
+    // A file without an ending that is no program.
+    let is_text = |rel: &str| {
+        crate::script::may_be(rel) && crate::script::language_of_file(&repo_root.join(rel)).is_ok_and(|language| language == crate::model::Language::Unknown)
+    };
     let dirty_count = crate::git::dirty_supported_files(repo_root)
-        .map(|d| d.len())
+        .map(|d| d.iter().filter(|rel| !is_text(rel)).count())
         .unwrap_or(0);
     let index_fresh = db_exists
         && (cur_head.is_none() || cur_head == stored_head)

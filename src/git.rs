@@ -1,5 +1,6 @@
 use crate::model::StrCc as _;
 use crate::model::{Language, SkippedSummary};
+use crate::script;
 use anyhow::Result;
 use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
@@ -210,7 +211,8 @@ pub(crate) fn list_repo_files_with_stats_configs_and_dirs(
                             .map(is_resolver_config_filename)
                             .unwrap_or(false);
                         let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        let is_src = Language::from_extension(ext) != Language::Unknown;
+                        let is_src = Language::from_extension(ext) != Language::Unknown
+                            || script::language_of_file(abs).is_ok_and(|language| language != Language::Unknown);
                         if is_src || is_cfg {
                             if let Ok(rel) = abs.strip_prefix(repo_root) {
                                 let rel_norm = rel.to_string_lossy().replace('\\', "/");
@@ -575,7 +577,8 @@ pub fn changed_files_between_commits(
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        if Language::from_extension(ext) != Language::Unknown {
+        // Whether it is a program is seen when it is read: it can be one no longer, or be gone.
+        if Language::from_extension(ext) != Language::Unknown || script::may_be(&norm) {
             changed.push(norm);
         }
     }
@@ -612,7 +615,7 @@ fn parse_porcelain_status(stdout: &str) -> (Vec<String>, bool) {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("");
-            if Language::from_extension(ext) != Language::Unknown {
+            if Language::from_extension(ext) != Language::Unknown || script::may_be(&norm) {
                 dirty.push(norm);
             }
         }

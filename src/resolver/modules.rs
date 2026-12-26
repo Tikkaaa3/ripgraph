@@ -335,12 +335,18 @@ pub(super) fn file_stem_path(rel_path: &str) -> String {
     }
 }
 
+/// Whether a file of the index has no ending: a program that starts with `#!`. `require 'rubocop'` in
+/// `exe/rubocop` is not that file but `lib/rubocop.rb`, and Python imports only files with an ending.
+pub(super) fn is_program(path: &str) -> bool {
+    !path.rsplit('/').next().unwrap_or(path).contains('.')
+}
+
 pub(super) fn try_match_file(candidate_base: &str, path_to_id: &HashMap<&str, i64>) -> Option<i64> {
     let norm = normalize_rel_path(candidate_base);
     if norm.is_empty() {
         return None;
     }
-    if let Some(&id) = path_to_id.get(norm.as_str()) {
+    if let Some(&id) = path_to_id.get(norm.as_str()).filter(|_| !is_program(&norm)) {
         return Some(id);
     }
 
@@ -517,7 +523,9 @@ pub(super) fn resolve_module_to_file(
                 // `require('./app')` is `app.js` before it is a folder, and the `index.js` of that is the last choice.
                 let folder = normalize_rel_path(&joined);
                 let index = || try_match_file(&format!("{folder}/index"), path_to_id);
-                let found = try_match_file(&joined, path_to_id);
+                // `require('../bin/cli')` can also be the program `bin/cli`.
+                let program = || path_to_id.get(folder.as_str()).copied().filter(|id| file_by_id.get(id).is_some_and(|f| f.language.is_js()));
+                let found = try_match_file(&joined, path_to_id).or_else(program);
                 let Some(mains) = tsconfig.folder_mains.get(&folder) else { return found.or_else(index) };
                 let is_file = found.is_some() && found != index();
                 return found.filter(|_| is_file).or_else(|| mains.iter().find_map(|main| try_match_file(main, path_to_id))).or_else(index);

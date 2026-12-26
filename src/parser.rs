@@ -247,7 +247,15 @@ pub fn parse_file_detailed_with_cpp(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    let language = Language::from_extension(ext);
+    let mut language = Language::from_extension(ext);
+    if language == Language::Unknown {
+        match crate::script::language_of_file(abs_path) {
+            Ok(of_first_line) => language = of_first_line,
+            Err(e) => {
+                return ParseOutcome::Skipped { reason: SkipReason::ReadError, language, detail: Some(e.to_string()) };
+            }
+        }
+    }
     if language == Language::Unknown {
         return ParseOutcome::Skipped {
             reason: SkipReason::UnsupportedExtension,
@@ -358,7 +366,10 @@ pub fn parse_file_with_bytes_detailed_with_cpp(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    let language = Language::from_extension(ext);
+    let mut language = Language::from_extension(ext);
+    if language == Language::Unknown && crate::script::may_be(rel_path) {
+        language = crate::script::language(&bytes);
+    }
     if language == Language::Unknown {
         return ParseOutcome::Skipped {
             reason: SkipReason::UnsupportedExtension,
@@ -656,7 +667,10 @@ pub(crate) struct JsFile {
 
 impl JsFile {
     pub(crate) fn read(path: std::path::PathBuf) -> Self {
-        let language = Language::from_extension(path.extension().and_then(|ext| ext.to_str()).unwrap_or(""));
+        let language = match Language::from_extension(path.extension().and_then(|ext| ext.to_str()).unwrap_or("")) {
+            Language::Unknown => crate::script::language_of_file(&path).unwrap_or(Language::Unknown),
+            language => language,
+        };
         let source = if language.is_js() { fs::read(&path).unwrap_or_default() } else { Vec::new() };
         JsFile { path, source: String::from_utf8_lossy(&source).into_owned(), language, tree: None }
     }

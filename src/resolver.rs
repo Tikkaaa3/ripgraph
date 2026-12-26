@@ -946,7 +946,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             .unwrap_or("");
                         if !stem.is_empty() {
                             all_path_segments.insert(stem);
-                            stem_to_ids.entry(stem).or_default().push(f.id);
+                            // No import means the program `exe/rubocop`: see `is_program`.
+                            if !is_program(&f.path) {
+                                stem_to_ids.entry(stem).or_default().push(f.id);
+                            }
                         }
                         if f.language == Language::Go {
                             let dir = f
@@ -1786,6 +1789,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             Language::TypeScript | Language::Tsx | Language::JavaScript => folder_names.extend(parent_dir(&f.path).split('/')),
             Language::Python => {
                 let mut path = f.path.strip_suffix(".py").unwrap_or(&f.path);
+                if is_program(path) && path == f.path {
+                    path = parent_dir(path);
+                }
                 while !path.is_empty() {
                     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
                     if !packages.contains(dir) {

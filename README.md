@@ -299,6 +299,8 @@ Every tool makes real trade-offs. Here is an honest breakdown:
 
 Ripgraph parses 18 languages natively with 14 Tree-sitter grammars and four built-in structural parsers. No external language server is required.
 
+A program without a file ending (`exe/rubocop`, `scripts/build`) is indexed too when its first line names Python, Ruby, Node or PHP (`#!/usr/bin/env python3`). Files such as `LICENSE`, `Makefile` and `Gemfile` are not opened for that.
+
 | Language | Extensions | Highlights |
 | :--- | :--- | :--- |
 | **Rust** | `.rs` | `impl` methods, `pub` vs `pub(crate)`, struct/enum/type & GPUI `actions!` references, Cargo workspaces & `tests/`, `cfg_*!` / `pin_project!` re-parsing, `#[cfg(test)]` isolation |

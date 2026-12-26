@@ -24,6 +24,7 @@ pub mod reranker;
 mod rust_types;
 pub mod resolver;
 pub mod setup;
+mod script;
 mod skipped;
 pub mod store;
 pub(crate) mod swift_args;
@@ -410,14 +411,17 @@ fn file_mtime(path: &Path) -> i64 {
 }
 
 fn path_mtime_ns_and_size(path: &Path) -> Option<(i64, i64)> {
-    let meta = fs::metadata(path).ok()?;
+    Some(mtime_ns_and_size(&fs::metadata(path).ok()?))
+}
+
+fn mtime_ns_and_size(meta: &fs::Metadata) -> (i64, i64) {
     let mtime_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
-    Some((mtime_ns, meta.len() as i64))
+    (mtime_ns, meta.len() as i64)
 }
 
 #[inline]
@@ -439,10 +443,16 @@ fn hash_entry_name(name: &str) -> u64 {
 
 fn entry_fingerprint(entry: &fs::DirEntry, name: &str) -> u64 {
     let mut hash = hash_entry_name(name);
-    if matches!(name, ".gitignore" | ".ignore") {
-        if let Some((m, size)) = path_mtime_ns_and_size(&entry.path()) {
-            hash ^= (m as u64).rotate_left(17) ^ size as u64;
-        }
+    let stat = if matches!(name, ".gitignore" | ".ignore") {
+        path_mtime_ns_and_size(&entry.path())
+    } else if script::may_be(name) && entry.file_type().is_ok_and(|t| t.is_file()) {
+        // An edit can make a program of a file without an ending, which nothing else watches.
+        entry.metadata().ok().map(|meta| mtime_ns_and_size(&meta))
+    } else {
+        None
+    };
+    if let Some((m, size)) = stat {
+        hash ^= (m as u64).rotate_left(17) ^ size as u64;
     }
     hash
 }
@@ -1801,6 +1811,15 @@ fn sync_files_with_timer(
                     deleted_rels.push(rel.clone());
                 }
                 skipped_files.push(f);
+            }
+            // `#!/usr/bin/env ruby` is gone from the file without an ending.
+            None if matches!(&outcome, Some(parser::ParseOutcome::Skipped { reason: crate::model::SkipReason::UnsupportedExtension, .. })) => {
+                if existing.contains_key(&rel) {
+                    deleted_rels.push(rel.clone());
+                }
+                if skipped_before.contains_key(&rel) {
+                    readable_again.push(rel.clone());
+                }
             }
             None if matches!(&outcome, Some(parser::ParseOutcome::Skipped { .. })) => {}
             None if skipped_before.contains_key(&rel) => readable_again.push(rel.clone()),
@@ -5052,7 +5071,9 @@ pub fn run_dead_with_limit(
         let Some((_, first)) = entries.first() else {
             return Vec::new();
         };
+        let is_program = script::may_be(&first.symbol.file_path);
         let needs_read = path_prefix.is_none()
+            || is_program
             || entries.iter().any(|(_, e)| {
                 e.symbol.kind == crate::model::SymbolKind::Method
                     && (e.symbol.file_path.ends_with(".rs")
@@ -5067,7 +5088,9 @@ pub fn run_dead_with_limit(
         if path_prefix.is_none() && is_generated_source(&own_lines) {
             return Vec::new();
         }
-        let dyn_pats: Option<Vec<(String, String)>> = if first.symbol.file_path.ends_with(".py")
+        let is_python = first.symbol.file_path.ends_with(".py")
+            || is_program && script::language(own_text.as_bytes()) == crate::model::Language::Python;
+        let dyn_pats: Option<Vec<(String, String)>> = if is_python
             && entries
                 .iter()
                 .any(|(_, e)| e.symbol.kind == crate::model::SymbolKind::Method)
@@ -5083,7 +5106,7 @@ pub fn run_dead_with_limit(
                 if is_rust_trait_impl_method(&own_lines, s.start_line) {
                     continue;
                 }
-            } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
+            } else if s.kind == crate::model::SymbolKind::Method && is_python {
                 if is_python_external_base_method(&own_lines, s.start_line, &s.name, false) {
                     continue;
                 }
@@ -5402,7 +5425,9 @@ pub fn run_dead_with_limit(
         let Some((_, first)) = entries.first() else {
             return Vec::new();
         };
+        let is_program = script::may_be(&first.symbol.file_path);
         let needs_read = path_prefix.is_none()
+            || is_program
             || entries.iter().any(|(_, e)| {
                 e.symbol.kind == crate::model::SymbolKind::Method
                     && (e.symbol.file_path.ends_with(".rs")
@@ -5417,6 +5442,8 @@ pub fn run_dead_with_limit(
         if path_prefix.is_none() && is_generated_source(&own_lines) {
             return Vec::new();
         }
+        let is_python = first.symbol.file_path.ends_with(".py")
+            || is_program && script::language(own_text.as_bytes()) == crate::model::Language::Python;
         let mut dyn_pats: Option<Vec<(String, String)>> = None;
         let mut kept = Vec::with_capacity(entries.len());
         for (orig_idx, entry) in entries {
@@ -5425,7 +5452,7 @@ pub fn run_dead_with_limit(
                 if is_rust_trait_impl_method(&own_lines, s.start_line) {
                     continue;
                 }
-            } else if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".py") {
+            } else if s.kind == crate::model::SymbolKind::Method && is_python {
                 if is_python_external_base_method(&own_lines, s.start_line, &s.name, true) {
                     continue;
                 }
