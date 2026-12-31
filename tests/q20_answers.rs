@@ -1,6 +1,8 @@
 //! Q20: what the commands print of the things the index knows.
 
+use ripgraph::model::ImpactDirection;
 use ripgraph::packer::OutputFormat;
+use ripgraph::reranker::ClassifierBackend;
 use ripgraph::store::GraphStore;
 use serde_json::Value;
 use std::fs;
@@ -108,6 +110,24 @@ fn minified_code_is_not_audited() {
     let tmp = index(&[("lib/bundle.js", &bundle), ("lib/plain.js", "function aa2() {\n  return 1;\n}\n")]);
     let answer = dead(tmp.path(), false);
     assert_eq!(listed(&answer, "unused"), ["aa2"]);
+}
+
+fn impact(root: &Path, symbol: &str, direction: ImpactDirection, include_tests: bool, format: OutputFormat) -> String {
+    let symbols = [symbol.to_string()];
+    let none = ClassifierBackend::None;
+    ripgraph::run_multi_impact(root, &symbols, None, 1, 10, 100_000, none, format, false, include_tests, direction).unwrap()
+}
+
+#[test]
+fn the_related_types_are_the_same_each_time() {
+    let tmp = index(&[(
+        "a.swift",
+        "struct One {\n  enum Kind { case a }\n}\nstruct Two {\n  enum Kind { case b }\n}\nstruct Three {\n  enum Kind { case c }\n}\nfunc use(k: Kind) { }\n",
+    )]);
+    let answer = || impact(tmp.path(), "use", ImpactDirection::Callers, false, OutputFormat::Json);
+    let first = answer();
+    assert!(first.contains("\"One::Kind\""), "{first}");
+    assert!((0..20).all(|_| answer() == first));
 }
 
 #[test]

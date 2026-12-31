@@ -2607,7 +2607,9 @@ impl CodeGraph {
                 }
                 candidates.push((prio, s));
             }
-            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.file_path.cmp(&b.1.file_path)));
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0).then_with(|| (&a.1.file_path, a.1.start_line, a.1.id).cmp(&(&b.1.file_path, b.1.start_line, b.1.id)))
+            });
             if let Some((_, best)) = candidates.first() {
                 if seen_ids.insert(best.id) {
                     out.push((*best).clone());
