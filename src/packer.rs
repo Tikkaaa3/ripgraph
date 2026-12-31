@@ -1,6 +1,6 @@
 use crate::model::StrCc as _;
 use crate::graph::{ResolvedSlice, UnresolvedSliceSpec};
-use crate::model::{EdgeKind, FileRecord, ImpactDirection, ImpactReport, RankedSymbol, Symbol, SymbolKind};
+use crate::model::{EdgeKind, FileRecord, ImpactDirection, ImpactReport, Language, RankedSymbol, Symbol, SymbolKind};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1515,7 +1515,16 @@ pub fn pack_impact_result(
         used += estimate_tokens(&line);
         body.push_str(&line);
     }
-    if show_forward_chains && !report.forward_chains.is_empty() {
+    if show_forward_chains && crate::graph::is_owner_type_kind(report.target.kind) {
+        let ending = report.target.file_path.rsplit_once('.').map_or("", |(_, ending)| ending);
+        let constructors = crate::store::constructor_name("", Language::from_extension(ending)).map_or("", |_| "the constructors and of ");
+        let none = if report.forward_chains.is_empty() { ": none found" } else { "" };
+        let line = format!("Callees of {constructors}the code outside of the methods{none}. Ask for a method to get its own.\n");
+        used += estimate_tokens(&line);
+        body.push_str(&line);
+    }
+    let left_out = report.forward_tests_left_out;
+    if show_forward_chains && (!report.forward_chains.is_empty() || left_out > 0) {
         let chains = with_all_call_lines(&report.forward_chains);
         let mut sec = if format == OutputFormat::Xml {
             format!(
@@ -1546,6 +1555,9 @@ pub fn pack_impact_result(
                 chains.len() - shown,
                 cut_hop1
             ));
+        }
+        if left_out > 0 {
+            sec.push_str(&format!("  ... (+{left_out} direct callees in test code; pass --include-tests to list them)\n"));
         }
         if format == OutputFormat::Xml {
             sec.push_str("</forward_call_chains>\n\n");

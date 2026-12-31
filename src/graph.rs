@@ -55,6 +55,22 @@ pub(crate) fn one_link_each(links: &mut Vec<PathLink>) {
     links.dedup_by_key(|l| l.0);
 }
 
+/// What an answer of `impact` holds.
+#[derive(Debug, Clone, Copy)]
+pub struct ImpactOptions {
+    /// How many steps from the target.
+    pub depth: usize,
+    pub direction: crate::model::ImpactDirection,
+    /// Also the callees that are test code. Those of a test are always there.
+    pub include_tests: bool,
+}
+
+impl ImpactOptions {
+    pub fn new(depth: usize) -> Self {
+        ImpactOptions { depth, direction: crate::model::ImpactDirection::Callers, include_tests: false }
+    }
+}
+
 /// The calls whose callers the second hop of `impact` shows: the `able` ones of the first 24, and then the first one in
 /// each of 24 other files. So a file with many calls does not hide those of the others.
 pub(crate) fn followed_calls<T>(
@@ -414,6 +430,16 @@ pub struct CodeGraph {
     values: Option<ValueLines>,
     /// Files the index skipped that call something named like the `impact` target.
     pub skipped_callers: Vec<String>,
+    own_code: OwnCode,
+}
+
+/// The code of a type or constant that is in none of its methods, for the callees of `impact`.
+#[derive(Default)]
+struct OwnCode {
+    /// The constructors.
+    functions: Vec<i64>,
+    /// The calls of fields, attributes and blocks, as indices into `CodeGraph::edges`. No other list has them.
+    calls: Vec<usize>,
 }
 
 /// Symbol kinds that declare a type (an owner whose subtypes and members matter).
@@ -491,6 +517,7 @@ impl CodeGraph {
             any_receiver: None,
             values: None,
             skipped_callers: Vec::new(),
+            own_code: OwnCode::default(),
         }
     }
 
@@ -510,6 +537,22 @@ impl CodeGraph {
 
     pub(crate) fn with_values(mut self, values: ValueLines) -> Self {
         self.values = Some(values);
+        self
+    }
+
+    /// The constructors of the `impact` target, and the calls that its lines have outside of functions. Not those that only
+    /// a name links: `@pytest.mark.parametrize` is no call of the only method with that name.
+    pub(crate) fn with_own_code(mut self, functions: Vec<i64>, mut calls: Vec<GraphEdge>) -> Self {
+        let is_guess = |e: &GraphEdge| match &*e.detail {
+            // One of a few of the right type, and the only function of a name, are no guesses.
+            "overload_ambiguous" | "one_of_constructors" => false,
+            "unique_global" => e.dst_symbol_id.and_then(|id| self.symbols.get(&id)).is_none_or(|s| s.kind != SymbolKind::Function),
+            detail => is_name_only_detail(detail),
+        };
+        calls.retain(|e| !is_guess(e));
+        let first = self.edges.len();
+        self.edges.extend(calls);
+        self.own_code = OwnCode { functions, calls: (first..self.edges.len()).collect() };
         self
     }
 
@@ -2624,6 +2667,11 @@ impl CodeGraph {
 
     /// Compute full adaptive Hop 0 / Hop 1 / Hop 2 / Hop 3 / Hop 4+ impact report for a symbol.
     pub fn compute_impact(&self, symbol_query: &str, max_depth: usize) -> Result<ImpactReport> {
+        self.compute_impact_with(symbol_query, ImpactOptions::new(max_depth))
+    }
+
+    pub fn compute_impact_with(&self, symbol_query: &str, options: ImpactOptions) -> Result<ImpactReport> {
+        let max_depth = options.depth;
         let matches = self.find_target_symbols(symbol_query);
         let Some(target) = matches.first().cloned() else {
             bail!(
@@ -3623,55 +3671,13 @@ impl CodeGraph {
         // 5. Callees only. Preserve inheritance and references for reverse impact.
         let mut forward_deps: Vec<Symbol> = Vec::new();
         let mut fwd_seen = HashSet::new();
-        // A Swift type's callees include the calls of its inits and properties (initializers,
-        // getters, wrapper attributes); the subgraph loads those edges.
-        let mut fwd_srcs: Vec<i64> = vec![target.id];
-        if matches!(target.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum) {
-            let init_qn = format!("{}::init", target.qualified_name);
-            let prefix = format!("{}::", target.qualified_name);
-            // Another declaration with this qualified name (test files each declaring `struct Foo`)
-            // owns the members inside it; extensions declare no symbol.
-            let others: Vec<(i64, usize, usize)> = self
-                .symbols
-                .values()
-                .filter(|s| {
-                    s.id != target.id
-                        && s.qualified_name == target.qualified_name
-                        && matches!(s.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum)
-                })
-                .map(|s| (s.file_id, s.start_line, s.end_line))
-                .collect();
-            let mut inits: Vec<i64> = self
-                .symbols
-                .values()
-                .filter(|s| {
-                    s.kind == SymbolKind::Method && s.qualified_name == init_qn
-                        || s.kind == SymbolKind::Property
-                            && s.file_path.ends_with(".swift")
-                            && s.qualified_name
-                                .strip_prefix(&prefix)
-                                .is_some_and(|rest| !rest.contains("::"))
-                })
-                .filter(|s| {
-                    let line = s.start_line;
-                    s.file_id == target.file_id
-                        && target.start_line <= line
-                        && line <= target.end_line
-                        || !others
-                            .iter()
-                            .any(|&(fid, a, b)| fid == s.file_id && a <= line && line <= b)
-                })
-                .map(|s| s.id)
-                .collect();
-            inits.sort_unstable();
-            fwd_srcs.extend(inits);
-        }
-        let fwd_out: Vec<usize> = fwd_srcs
-            .iter()
-            .filter_map(|sid| self.sym_out.get(sid))
-            .flatten()
-            .copied()
-            .collect();
+        // The callees of a type are those of its constructors and of the code outside of its methods.
+        let fwd_srcs: Vec<i64> = std::iter::once(target.id).chain(self.own_code.functions.iter().copied()).collect();
+        let calls_from = |id: i64| {
+            let own = if id == target.id { &self.own_code.calls[..] } else { &[] };
+            self.sym_out.get(&id).into_iter().flatten().chain(own).copied()
+        };
+        let fwd_out: Vec<usize> = fwd_srcs.iter().flat_map(|&id| calls_from(id)).collect();
         if !fwd_out.is_empty() {
             let out_edges = &fwd_out;
             let mut scored_fwd: Vec<(f64, &Symbol)> = Vec::new();
@@ -3724,7 +3730,10 @@ impl CodeGraph {
         // Hop 1 lists every direct callee (the packer's token budget bounds the output and reports
         // what it cuts); deeper hops keep 6 per caller and 22 lines in all.
         let mut forward_chains: Vec<String> = Vec::new();
-        let mut forward_hop1 = 0usize;
+        let mut direct_callees: HashSet<i64> = HashSet::new();
+        let mut tests_left_out: HashSet<i64> = HashSet::new();
+        let is_test = |s: &Symbol| s.is_test || self.files.get(&s.file_id).is_some_and(|f| f.is_test);
+        let with_tests = options.include_tests || is_test(&target);
         {
             let mut visited_fwd: HashSet<i64> = fwd_srcs.iter().copied().collect();
             let mut fwd_frontier: Vec<(i64, String)> = fwd_srcs
@@ -3736,9 +3745,7 @@ impl CodeGraph {
             for hop in 1..=max_depth.min(3) {
                 let mut next_frontier: Vec<(i64, String)> = Vec::new();
                 for (cur_sid, cur_chain) in &fwd_frontier {
-                    let Some(out_edges) = self.sym_out.get(cur_sid) else {
-                        continue;
-                    };
+                    let out_edges: Vec<usize> = calls_from(*cur_sid).collect();
                     let mut cands: Vec<(f64, usize, &Symbol)> = Vec::new();
                     // A call the resolver linked to its static method also links to that method's
                     // overrides (`polymorphic_override`, for callers of an override). As a callee
@@ -3749,7 +3756,7 @@ impl CodeGraph {
                         .filter(|e| e.kind == EdgeKind::Calls && e.detail != "polymorphic_override")
                         .filter_map(|e| e.line)
                         .collect();
-                    for &eidx in out_edges {
+                    for eidx in out_edges {
                         let e = &self.edges[eidx];
                         if e.kind != EdgeKind::Calls {
                             continue;
@@ -3763,21 +3770,17 @@ impl CodeGraph {
                         let Some(dst_sid) = e.dst_symbol_id else {
                             continue;
                         };
-                        // A direct callee that another part of a type calls too is listed there as well.
-                        let is_known = if hop == 1 { fwd_srcs.contains(&dst_sid) } else { visited_fwd.contains(&dst_sid) };
-                        if is_known {
+                        // Every direct callee is listed, also the target itself, and one that another part of a type calls too.
+                        if hop > 1 && visited_fwd.contains(&dst_sid) {
                             continue;
                         }
                         let Some(dst_sym) = self.symbols.get(&dst_sid) else {
                             continue;
                         };
-                        let dst_is_test = dst_sym.is_test
-                            || self
-                                .files
-                                .get(&dst_sym.file_id)
-                                .map(|f| f.is_test)
-                                .unwrap_or(false);
-                        if dst_is_test {
+                        if !with_tests && is_test(dst_sym) {
+                            if hop == 1 {
+                                tests_left_out.insert(dst_sid);
+                            }
                             continue;
                         }
                         cands.push((e.weight, e.line.unwrap_or(dst_sym.start_line), dst_sym));
@@ -3809,7 +3812,7 @@ impl CodeGraph {
                             dst_sym.end_line
                         );
                         if hop == 1 {
-                            forward_hop1 += usize::from(is_new);
+                            direct_callees.insert(dst_sym.id);
                             forward_chains.push(format!("[hop{}] {}", hop, next_chain));
                         } else if deeper_lines < 22 {
                             deeper_lines += 1;
@@ -3874,7 +3877,8 @@ impl CodeGraph {
             deeper_entry_points,
             forward_deps,
             forward_chains,
-            forward_hop1,
+            forward_hop1: direct_callees.len(),
+            forward_tests_left_out: tests_left_out.len(),
             callees_of: None,
             tests,
             cochange_files,

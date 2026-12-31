@@ -113,7 +113,7 @@ enum Commands {
         /// Skip automatic dirty-file sync before tracing impact
         #[arg(long)]
         no_sync: bool,
-        /// Include full per-method test caller listings on large hubs
+        /// Include full per-method test caller listings on large hubs, and direct callees in test code
         #[arg(long)]
         include_tests: bool,
         /// Traversal direction: callers (default), callees (forward pipeline), or both

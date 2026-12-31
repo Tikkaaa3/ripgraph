@@ -940,11 +940,18 @@ pub struct ImpactReport {
     /// Direct (Hop 1) callees in `forward_chains`, which has a chain for each line that calls one.
     #[serde(default)]
     pub forward_hop1: usize,
+    /// Direct callees that are test code, left out of `forward_chains`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub forward_tests_left_out: usize,
     /// The function that the callees are those of, when the asked line starts one in the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callees_of: Option<InnerFunction>,
     pub tests: Vec<Symbol>,
     pub cochange_files: Vec<(String, f64)>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A function in another one that is no symbol of its own: `handler` in `app.get({ handler: () => 1 })`.

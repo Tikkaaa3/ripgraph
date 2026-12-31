@@ -38,6 +38,18 @@ pub(crate) fn is_constructor_name(name: &str) -> bool {
     matches!(name, "__init__" | "constructor" | "init" | "initialize" | "__construct")
 }
 
+/// What the constructor of a type is called. Not in Python and Ruby: a class there has a body that runs, and `__init__` is
+/// a method like the others.
+pub(crate) fn constructor_name(type_name: &str, language: Language) -> Option<&str> {
+    match language {
+        Language::Java | Language::Kotlin | Language::CSharp | Language::C | Language::Cpp => Some(type_name),
+        Language::JavaScript | Language::TypeScript | Language::Tsx => Some("constructor"),
+        Language::Php => Some("__construct"),
+        Language::Swift => Some("init"),
+        _ => None,
+    }
+}
+
 /// Every row whose source lies in `files` (SQL placeholders), through `idx_edges_src_file`.
 pub(crate) fn edges_from_files(alias: &str, files: &str) -> String {
     format!("{alias}src_file_id IN ({files})")
@@ -4913,75 +4925,128 @@ impl GraphStore {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Ids of a type's `init` methods and properties (Swift), in its declaration or any extension.
-    /// Several types can share a qualified name (test files each declaring `struct Foo`): a member
-    /// inside another declaration of that name belongs to that one, not to `target`.
-    pub fn type_init_ids(&self, target: &Symbol) -> Result<Vec<i64>> {
-        let type_qname = target.qualified_name.as_str();
-        // (id, file_id, start_line)
-        let mut members: Vec<(i64, i64, usize)> = Vec::new();
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT s.id, s.file_id, s.start_line FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.qualified_name = ?1
-               AND s.kind = 'method' AND f.language = 'swift'",
-        )?;
-        let rows = stmt.query_map([format!("{type_qname}::init")], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize))
-        })?;
-        for row in rows {
-            members.push(row?);
+    /// The code of a symbol that is in no function of it: the calls of its decorators, and for a type or constant those of
+    /// its fields, attributes and blocks. The first list is the constructors of a type, and in Swift its properties.
+    fn own_code(&self, target: &Symbol, parts: &[Symbol], language: Language) -> Result<(Vec<i64>, Vec<GraphEdge>)> {
+        let is_type = crate::graph::is_owner_type_kind(target.kind);
+        let is_function = matches!(target.kind, SymbolKind::Function | SymbolKind::Method);
+        let decorated = self.decorated_lines(target, language);
+        if is_function && decorated.is_empty() || !is_function && !is_type && !target.kind.has_value() {
+            return Ok(Default::default());
         }
-        // Its properties too: calls in initializers, getters and wrapper attributes belong to them.
+        // What the lines of a file declare.
+        struct Declared {
+            id: i64,
+            name: String,
+            is_type: bool,
+            lines: (usize, usize),
+        }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT s.id, s.qualified_name, s.file_id, s.start_line FROM symbols s
-             JOIN files f ON f.id = s.file_id
-             WHERE s.qualified_name >= ?1 COLLATE NOCASE AND s.qualified_name < ?2 COLLATE NOCASE
-               AND s.kind = 'property' AND f.language = 'swift'",
+            "SELECT id, qualified_name, kind NOT IN ('function', 'method'), start_line, end_line FROM symbols
+             WHERE file_id = ?1 AND kind IN ('class', 'struct', 'enum', 'interface', 'trait', 'function', 'method')",
         )?;
-        let prefix = format!("{type_qname}::");
-        let rows = stmt.query_map([prefix.clone(), format!("{type_qname}:;")], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)? as usize,
-            ))
-        })?;
-        for row in rows {
-            let (id, qn, fid, line) = row?;
-            if qn.strip_prefix(&prefix).is_some_and(|rest| !rest.contains("::")) {
-                members.push((id, fid, line));
+        let mut declared_in = |file: i64| -> Result<Vec<Declared>> {
+            let row = |r: &rusqlite::Row| {
+                let lines = (r.get::<_, i64>(3)? as usize, r.get::<_, i64>(4)? as usize);
+                Ok(Declared { id: r.get(0)?, name: r.get(1)?, is_type: r.get(2)?, lines })
+            };
+            Ok(stmt.query_map([file], row)?.collect::<rusqlite::Result<_>>()?)
+        };
+        let is_in = |line: usize, lines: (usize, usize)| lines.0 <= line && line <= lines.1;
+        let parts: Vec<&Symbol> = std::iter::once(target).chain(parts).collect();
+
+        let mut functions = Vec::new();
+        if is_type {
+            for (id, file, line) in self.constructors_and_swift_properties(target, language)? {
+                let in_part = parts.iter().any(|p| p.file_id == file && is_in(line, (p.start_line, p.end_line)));
+                // Another type with the name of the target has the members in its lines.
+                if in_part || !declared_in(file)?.iter().any(|d| d.is_type && d.name == target.qualified_name && is_in(line, d.lines)) {
+                    functions.push(id);
+                }
             }
         }
-        if members.is_empty() {
-            return Ok(Vec::new());
+
+        let mut calls = Vec::new();
+        for part in &parts {
+            let decorators = decorated.iter().find(|d| d.0 == part.start_line || d.1 == part.start_line);
+            let first = decorators.map_or(part.start_line, |d| d.0);
+            let last = match decorators {
+                Some(d) if is_function => d.1 - 1,
+                _ if is_function => continue,
+                _ => part.end_line,
+            };
+            // The lines of its members. A Python function has its decorators in its lines. The first line of one in another
+            // language can have more code: `run = wrap(() => { .. })`.
+            let mut inner: Vec<(usize, usize)> = Vec::new();
+            if is_type {
+                let own = (part.start_line, part.end_line);
+                let members = declared_in(part.file_id)?.into_iter().filter(|d| d.id != part.id && is_in(d.lines.0, own) && is_in(d.lines.1, own));
+                inner.extend(members.map(|d| (d.lines.0 + usize::from(!d.is_type && language != Language::Python), d.lines.1)));
+                inner.extend(decorated.iter().filter(|d| Some(*d) != decorators).map(|d| (d.0, d.1 - 1)));
+            }
+            let is_own = |e: &GraphEdge| {
+                e.src_symbol_id.is_none() && e.line.is_some_and(|l| is_in(l, (first, last)) && !inner.iter().any(|lines| is_in(l, *lines)))
+            };
+            calls.extend(self.edges_by_id_col_where("src_file_id", &[part.file_id], Some("0"), &is_own)?);
         }
-        // Other declarations with this qualified name (extensions declare no symbol).
+        if target.kind.has_value() {
+            // `const a = f(), b = g()`: nobody can say which one the line calls for.
+            let symbols = self.symbols_for_file_ids(&[target.file_id])?;
+            let value_at = |line| crate::graph::value_at(symbols.iter().map(|s| (s.id, s.kind, s.start_line, s.end_line)), line);
+            calls.retain(|e| e.line.and_then(value_at) == Some(target.id));
+        }
+        Ok((functions, calls))
+    }
+
+    /// `(first line of the decorators, line of the declaration)`: of the target in Python, of all classes and methods in the
+    /// file in JS and TS. Other languages have them inside of the declaration.
+    fn decorated_lines(&self, target: &Symbol, language: Language) -> Vec<(usize, usize)> {
+        let Some(root) = self.db_path.parent().and_then(Path::parent) else { return Vec::new() };
+        let path = root.join(&target.file_path);
+        if language.is_js() {
+            return crate::parser::JsFile::read(path).decorated_lines();
+        }
+        let is_function = matches!(target.kind, SymbolKind::Function | SymbolKind::Method);
+        if language != Language::Python || !is_function {
+            return Vec::new();
+        }
+        let source = std::fs::read(path).unwrap_or_default();
+        let source = String::from_utf8_lossy(&source);
+        let mut lines = source.lines().enumerate().skip(target.start_line - 1).take(target.end_line + 1 - target.start_line);
+        let line = lines.find(|(_, text)| text.trim_start().starts_with("def ") || text.trim_start().starts_with("async def "));
+        line.map(|(at, _)| (target.start_line, at + 1)).filter(|(first, line)| first < line).into_iter().collect()
+    }
+
+    /// `(id, file, first line)` of the methods named like a constructor of the type, also those outside of its lines.
+    fn constructors_and_swift_properties(&self, target: &Symbol, language: Language) -> Result<Vec<(i64, i64, usize)>> {
+        let type_name = target.qualified_name.as_str();
+        let Some(name) = constructor_name(&target.name, language) else { return Ok(Vec::new()) };
+        let row = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as usize));
+        // A C++ header can count as C.
+        let languages = if language == Language::C { [Language::C, Language::Cpp] } else { [language, language] };
         let mut stmt = self.conn.prepare_cached(
-            "SELECT file_id, start_line, end_line FROM symbols
-             WHERE qualified_name = ?1 COLLATE NOCASE AND qualified_name = ?1
-               AND kind IN ('class', 'struct', 'enum') AND id != ?2",
+            "SELECT s.id, s.file_id, s.start_line FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.qualified_name = ?1 AND s.kind = 'method'
+               AND f.language IN (?2, ?3) ORDER BY s.id",
         )?;
-        let others: Vec<(i64, usize, usize)> = stmt
-            .query_map(rusqlite::params![type_qname, target.id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
-        let mut ids: Vec<i64> = members
-            .into_iter()
-            .filter(|&(_, fid, line)| {
-                let in_target =
-                    fid == target.file_id && target.start_line <= line && line <= target.end_line;
-                in_target
-                    || !others
-                        .iter()
-                        .any(|&(ofid, os, oe)| ofid == fid && os <= line && line <= oe)
-            })
-            .map(|(id, _, _)| id)
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        Ok(ids)
+        let named = params![format!("{type_name}::{name}"), languages[0].as_str(), languages[1].as_str()];
+        let mut members: Vec<_> = stmt.query_map(named, row)?.collect::<rusqlite::Result<_>>()?;
+        if language == Language::Swift {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT s.id, s.file_id, s.start_line, s.qualified_name FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.qualified_name >= ?1 COLLATE NOCASE AND s.qualified_name < ?2 COLLATE NOCASE
+                   AND s.kind = 'property' AND f.language = 'swift' ORDER BY s.id",
+            )?;
+            let prefix = format!("{type_name}::");
+            let rows = stmt.query_map([&prefix, &format!("{type_name}:;")], |r| Ok((row(r)?, r.get::<_, String>(3)?)))?;
+            for property in rows {
+                let (property, name) = property?;
+                if name.strip_prefix(&prefix).is_some_and(|rest| !rest.contains("::")) {
+                    members.push(property);
+                }
+            }
+        }
+        Ok(members)
     }
 
     /// Signatures of every Swift function and method, for overload matching by argument labels
@@ -7330,7 +7395,17 @@ impl GraphStore {
         direction: crate::model::ImpactDirection,
         file_cache: Option<&HashMap<i64, FileRecord>>,
     ) -> Result<crate::graph::CodeGraph> {
-        self.load_impact_subgraph_inner(query, max_depth, direction, file_cache, false)
+        let options = crate::graph::ImpactOptions { direction, ..crate::graph::ImpactOptions::new(max_depth) };
+        self.load_impact_subgraph_with(query, options, file_cache)
+    }
+
+    pub fn load_impact_subgraph_with(
+        &self,
+        query: &str,
+        options: crate::graph::ImpactOptions,
+        file_cache: Option<&HashMap<i64, FileRecord>>,
+    ) -> Result<crate::graph::CodeGraph> {
+        self.load_impact_subgraph_inner(query, options, file_cache, false)
     }
 
     pub(crate) fn load_diff_impact_subgraph(
@@ -7339,24 +7414,18 @@ impl GraphStore {
         max_depth: usize,
         file_cache: Option<&HashMap<i64, FileRecord>>,
     ) -> Result<crate::graph::CodeGraph> {
-        self.load_impact_subgraph_inner(
-            query,
-            max_depth,
-            crate::model::ImpactDirection::Callers,
-            file_cache,
-            true,
-        )
+        self.load_impact_subgraph_inner(query, crate::graph::ImpactOptions::new(max_depth), file_cache, true)
     }
 
     fn load_impact_subgraph_inner(
         &self,
         query: &str,
-        max_depth: usize,
-        direction: crate::model::ImpactDirection,
+        options: crate::graph::ImpactOptions,
         file_cache: Option<&HashMap<i64, FileRecord>>,
         hydrate_file_test_of: bool,
     ) -> Result<crate::graph::CodeGraph> {
         use std::collections::HashSet;
+        let direction = options.direction;
 
         let cand_syms = self.find_candidate_symbols_sql(query, file_cache)?;
         if cand_syms.is_empty() {
@@ -7593,7 +7662,7 @@ impl GraphStore {
         self.load_values(to_target, &mut values, &mut sym_map, file_cache)?;
 
         // Step B: Expand ONLY `target`'s bounded multi-hop neighborhood in SQLite!
-        let eff_depth = max_depth.clamp(1, 3);
+        let eff_depth = options.depth.clamp(1, 3);
         let mut visited_up: HashSet<i64> = HashSet::new();
         visited_up.insert(target.id);
 
@@ -7830,24 +7899,21 @@ impl GraphStore {
         }
 
         // Forward BFS (Hop 1..=eff_depth) for `forward_deps` and `forward_chains`
-        let mut visited_fwd: HashSet<i64> = HashSet::new();
-        visited_fwd.insert(target.id);
-        let mut fwd_frontier: Vec<i64> = vec![target.id];
-        // A Swift type's callees include the calls its inits make.
-        if matches!(target.kind, SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum) {
-            for id in self.type_init_ids(&target)? {
-                if visited_fwd.insert(id) {
-                    fwd_frontier.push(id);
-                }
-            }
-        }
-        for _ in 1..=eff_depth {
+        let language = file_map.get(&target.file_id).map_or(Language::Unknown, |f| f.language);
+        let (constructors, own_calls) = if direction != crate::model::ImpactDirection::Callers || language == Language::Swift {
+            self.own_code(&target, &self.symbols_by_ids_slim(&parts, file_cache)?, language)?
+        } else {
+            Default::default()
+        };
+        let mut fwd_frontier: Vec<i64> = std::iter::once(target.id).chain(constructors.iter().copied()).collect();
+        let mut visited_fwd: HashSet<i64> = fwd_frontier.iter().copied().collect();
+        for hop in 1..=eff_depth {
             if fwd_frontier.is_empty() {
                 break;
             }
             let fwd_edges = self.edges_by_id_col("src_symbol_id", &fwd_frontier, Some(up_kinds))?;
             let mut next_fwd: Vec<i64> = Vec::new();
-            for e in &fwd_edges {
+            for e in fwd_edges.iter().chain(own_calls.iter().filter(|_| hop == 1)) {
                 if let Some(dst_sid) = e.dst_symbol_id {
                     if visited_fwd.insert(dst_sid) {
                         next_fwd.push(dst_sid);
@@ -7956,8 +8022,8 @@ impl GraphStore {
 
         // Final hydration of all referenced file IDs and symbol IDs (including `raw_calls` files!)
         let mut final_missing_fids: Vec<i64> = Vec::new();
-        let mut final_missing_sids: Vec<i64> = Vec::new();
-        for e in &all_edges {
+        let mut final_missing_sids: Vec<i64> = constructors.clone();
+        for e in all_edges.iter().chain(&own_calls) {
             if !file_map.contains_key(&e.src_file_id) {
                 final_missing_fids.push(e.src_file_id);
             }
@@ -8019,7 +8085,8 @@ impl GraphStore {
             .with_skipped_callers(skipped_callers)
             .with_module_files(module_files)
             .with_any_receiver(any_receiver)
-            .with_values(values))
+            .with_values(values)
+            .with_own_code(constructors, own_calls))
     }
 
     /// Finds the constants that edges without a caller are in the value of.

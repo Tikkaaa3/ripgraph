@@ -118,6 +118,24 @@ fn impact(root: &Path, symbol: &str, direction: ImpactDirection, include_tests: 
     ripgraph::run_multi_impact(root, &symbols, None, 1, 10, 100_000, none, format, false, include_tests, direction).unwrap()
 }
 
+/// The direct callees as `line name`.
+fn callees(root: &Path, symbol: &str, include_tests: bool) -> Vec<String> {
+    let answer: Value = serde_json::from_str(&impact(root, symbol, ImpactDirection::Callees, include_tests, OutputFormat::Json)).unwrap();
+    let chains = answer["report"]["forward_chains"].as_array().unwrap();
+    let mut found: Vec<String> = chains
+        .iter()
+        .map(|chain| {
+            let (from, to) = chain.as_str().unwrap().split_once(" -> ").unwrap();
+            let name = to.split_once(" (").unwrap().0.split_once(':').unwrap().1;
+            format!("{} {name}", from.rsplit_once(":L").unwrap().1)
+        })
+        .collect();
+    found.sort();
+    let names: std::collections::HashSet<&str> = found.iter().map(|c| c.split_once(' ').unwrap().1).collect();
+    assert_eq!(answer["report"]["forward_hop1"], names.len());
+    found
+}
+
 #[test]
 fn the_related_types_are_the_same_each_time() {
     let tmp = index(&[(
@@ -128,6 +146,68 @@ fn the_related_types_are_the_same_each_time() {
     let first = answer();
     assert!(first.contains("\"One::Kind\""), "{first}");
     assert!((0..20).all(|_| answer() == first));
+}
+
+#[test]
+fn callees_in_tests_are_listed_or_counted() {
+    let tmp = index(&[
+        ("src/app.py", "from tests.helper import fake\n\ndef run():\n    fake()\n    real()\n\ndef real():\n    pass\n"),
+        ("tests/helper.py", "def fake():\n    pass\n"),
+        ("tests/test_app.py", "from tests.helper import fake\n\ndef test_run():\n    fake()\n"),
+    ]);
+    let of_run = |include_tests| callees(tmp.path(), "src/app.py:run", include_tests);
+    assert_eq!(of_run(false), ["5 real"]);
+    assert_eq!(of_run(true), ["4 fake", "5 real"]);
+    assert_eq!(callees(tmp.path(), "tests/test_app.py:test_run", false), ["4 fake"]);
+
+    let text = |include_tests| impact(tmp.path(), "src/app.py:run", ImpactDirection::Callees, include_tests, OutputFormat::Xml);
+    assert!(text(false).contains("(+1 direct callees in test code; pass --include-tests to list them)"), "{}", text(false));
+    assert!(!text(true).contains("in test code"), "{}", text(true));
+}
+
+#[test]
+fn a_function_that_calls_itself_is_its_own_callee() {
+    let tmp = index(&[("a.py", "def walk(n):\n    if n:\n        walk(n - 1)\n    stop()\n\ndef stop():\n    pass\n")]);
+    assert_eq!(callees(tmp.path(), "walk", false), ["3 walk", "4 stop"]);
+    assert_eq!(callees(tmp.path(), "stop", false), [""; 0]);
+}
+
+#[test]
+fn a_class_has_the_callees_of_its_constructors_and_fields() {
+    let tmp = index(&[
+        (
+            "A.java",
+            "class Page {\n    static final Page ONE = new Page();\n    Tool tool = Tool.make();\n    { Tool.block(); }\n    Page() { Tool.start(); }\n    void run() { Tool.run(); }\n    static class Inner { Tool t = Tool.inner(); }\n}\nclass Tool {\n    static Tool make() { return null; }\n    static void block() { }\n    static void start() { }\n    static void run() { }\n    static Tool inner() { return null; }\n}\n",
+        ),
+        ("other/A.java", "package other;\nclass Page {\n    Page() { Other.stop(); }\n}\nclass Other { static void stop() { } }\n"),
+        ("b.hpp", "int make();\nint run();\nstruct Box {\n  Box();\n  int a = make();\n  int go() { return run(); }\n};\n"),
+        ("b.cpp", "#include \"b.hpp\"\nint make() { return 1; }\nint run() { return 1; }\nint start() { return 1; }\nBox::Box() { start(); }\n"),
+        ("c.php", "<?php\nclass Cart {\n    public function __construct() { $this->load(); }\n    private function load() { $this->read(); }\n    private function read() {}\n}\n"),
+        ("d.ts", "import { Mark, make, run } from './e';\nmake();\n@Mark({\n  of: make(),\n})\nexport class Desk {\n  a = make();\n  constructor() { make(); }\n  @Mark(1)\n  go() { run(); }\n}\nexport const desk = make();\n"),
+        ("e.ts", "export function Mark(o: any) { return (c: any) => c; }\nexport function make() { return 1; }\nexport function run() { return 1; }\n"),
+        ("g.py", "import lib\n\n@lib.of.cases([1])\ndef check():\n    pass\n"),
+        ("h.py", "class Suite:\n    def cases(self):\n        pass\n"),
+        ("f.py", "def mark(c):\n    return c\n\ndef make():\n    return 1\n\n@mark\nclass Shelf:\n    a = make()\n\n    @mark\n    def __init__(self):\n        make()\n"),
+    ]);
+    let of = |class: &str| callees(tmp.path(), class, false);
+    assert_eq!(of("A.java:Page"), ["2 Page", "2 Page::Page", "3 Tool::make", "4 Tool::block", "5 Tool::start"]);
+    assert_eq!(of("other/A.java:Page"), ["3 Other::stop"]);
+    assert_eq!(of("b.hpp:Box"), ["5 make", "5 start"]);
+    assert_eq!(of("c.php:Cart"), ["3 Cart::load"]);
+    assert_eq!(of("d.ts:Desk"), ["3 Mark", "4 make", "7 make", "8 make"]);
+    assert_eq!(of("d.ts:desk"), ["12 make"]);
+    assert_eq!(of("f.py:Shelf"), ["7 mark", "9 make"]);
+    // The decorators of a method are its own. One that only shares its name with a method is not listed.
+    assert_eq!(of("d.ts:Desk::go"), ["10 run", "9 Mark"]);
+    assert_eq!(of("f.py:Shelf::__init__"), ["11 mark", "13 make"]);
+    assert_eq!(of("g.py:check"), [""; 0]);
+
+    let text = |class, direction| impact(tmp.path(), class, direction, false, OutputFormat::Xml);
+    let line = "Callees of the constructors and of the code outside of the methods. Ask for a method to get its own.";
+    assert!(text("A.java:Page", ImpactDirection::Callees).contains(line));
+    assert!(text("f.py:Shelf", ImpactDirection::Callees).contains("Callees of the code outside of the methods. Ask"));
+    assert!(text("A.java:Tool", ImpactDirection::Callees).contains("outside of the methods: none found."));
+    assert!(!text("A.java:Page", ImpactDirection::Callers).contains("Callees"));
 }
 
 #[test]

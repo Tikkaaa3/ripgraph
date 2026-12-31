@@ -691,6 +691,34 @@ impl JsFile {
         let tree = self.tree.get_or_insert_with(|| Self::parse(&self.source, self.language)).as_ref()?;
         js_function_at(tree, &self.source, line)
     }
+
+    /// `(first line of the decorators, line of the declaration)` of the classes and methods that start below their
+    /// decorators: `@Injectable() export class A {}`, `@Get() all() {}`.
+    pub(crate) fn decorated_lines(&mut self) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        if !self.source.lines().any(|text| text.trim_start().starts_with('@')) {
+            return found;
+        }
+        let tree = self.tree.get_or_insert_with(|| Self::parse(&self.source, self.language));
+        let mut nodes: Vec<Node> = tree.iter().map(|tree| tree.root_node()).collect();
+        while let Some(node) = nodes.pop() {
+            let mut cursor = node.walk();
+            let mut first = None;
+            for child in node.named_children(&mut cursor) {
+                match child.kind() {
+                    "decorator" => first = first.or(Some(child.start_position().row + 1)),
+                    "comment" => {}
+                    kind => {
+                        let line = child.start_position().row + 1;
+                        let is_declaration = kind.ends_with("class_declaration") || kind.starts_with("method") || kind.ends_with("method_signature");
+                        found.extend(first.take().filter(|first| is_declaration && *first < line).map(|first| (first, line)));
+                    }
+                }
+                nodes.push(child);
+            }
+        }
+        found
+    }
 }
 
 fn js_function_at(tree: &tree_sitter::Tree, source: &str, line: usize) -> Option<crate::model::InnerFunction> {
@@ -721,6 +749,16 @@ fn js_function_at(tree: &tree_sitter::Tree, source: &str, line: usize) -> Option
         nodes.extend(inner.into_iter().rev());
     }
     None
+}
+
+#[test]
+fn decorators_before_a_declaration_have_lines_of_their_own() {
+    let source = "@A()\nclass Plain {}\n@B({\n  of: [Plain]\n})\n// why\n@C\nexport class Page {\n  @D() x = 1;\n  @E()\n  @F()\n  go() {}\n  @G() stay() {}\n  @H()\n  y = 2;\n}\nexport class Bare {}\n";
+    let mut file = JsFile { path: std::path::PathBuf::new(), source: source.to_string(), language: Language::TypeScript, tree: None };
+    let mut found = file.decorated_lines();
+    found.sort();
+    // `Plain` and `y` have theirs inside, `stay` on its line.
+    assert_eq!(found, [(3, 8), (10, 12)]);
 }
 
 #[test]
