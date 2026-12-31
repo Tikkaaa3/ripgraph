@@ -4394,7 +4394,8 @@ fn line_contains_whole_ident(line: &str, ident: &str) -> bool {
     false
 }
 
-/// Audit unreferenced (`unused`) vs `test_only` symbols (`ripgraph dead`).
+/// Audit unreferenced (`unused`) vs `test_only` symbols (`ripgraph dead`). Exported ones that nothing uses
+/// (`exported_unused`) are a list of their own, or with `include_exported` a part of the others.
 pub fn run_dead(
     repo_root: &Path,
     path_prefix: Option<&str>,
@@ -4427,10 +4428,10 @@ pub fn run_dead_with_limit(
 ) -> Result<String> {
     let store = ensure_synced(repo_root, auto_sync)?;
     let cache_key = format!(
-        "dead|repo={}|in={}|exp={}|kind={}|lim={}|fmt={:?}",
+        "dead|repo={}|in={}|exported={}|kind={}|lim={}|fmt={:?}",
         repo_display_name(repo_root),
         path_prefix.unwrap_or(""),
-        include_exported,
+        if include_exported { "included" } else { "apart" },
         kind_filter.map(|k| k.as_str()).unwrap_or(""),
         limit,
         format
@@ -4439,7 +4440,7 @@ pub fn run_dead_with_limit(
         return Ok(cached);
     }
     let (mut rep, files_by_id, known_py_classes, known_ts_classes) =
-        store.compute_dead_code_sql(path_prefix, include_exported, kind_filter)?;
+        store.compute_dead_code_sql(path_prefix, true, kind_filter)?;
 
     // Filter out false positives where a function/symbol is:
     //  1) a Rust trait implementation method (`impl SomeTrait for MyType { fn ... }`), required by the trait contract
@@ -5489,6 +5490,9 @@ pub fn run_dead_with_limit(
         .collect();
     kept_test_only.sort_unstable_by_key(|(idx, _)| *idx);
     rep.test_only = kept_test_only.into_iter().map(|(_, e)| e).collect();
+    if !include_exported {
+        rep.set_exported_apart();
+    }
 
     if format == OutputFormat::Json {
         let out = serde_json::to_string_pretty(&rep)?;
@@ -5515,25 +5519,29 @@ pub fn run_dead_with_limit(
     let mut out = String::new();
     if format == OutputFormat::Xml {
         out.push_str(&format!(
-            "<dead_code repo=\"{}\" scanned=\"{}\" unused=\"{}\" unused_shown=\"{}\" unused_truncated=\"{}\" test_only=\"{}\" test_only_shown=\"{}\" test_only_truncated=\"{}\" include_exported=\"{}\">\n",
+            "<dead_code repo=\"{}\" scanned=\"{}\" unused=\"{}\" unused_shown=\"{}\" unused_truncated=\"{}\" exported_unused=\"{}\" test_only=\"{}\" test_only_shown=\"{}\" test_only_truncated=\"{}\" include_exported=\"{}\">\n",
             repo_display_name(repo_root),
             rep.scanned_symbols,
             rep.unused.len(),
             unused_shown,
             unused_trunc,
+            rep.exported_unused.len(),
             rep.test_only.len(),
             test_shown,
             test_trunc,
             include_exported
         ));
-        if !rep.unused.is_empty() {
-            out.push_str(&format!(
-                "  <unused shown=\"{}\" total=\"{}\" truncated=\"{}\">\n",
-                unused_shown,
-                rep.unused.len(),
-                unused_trunc
-            ));
-            for item in rep.unused.iter().take(eff_limit) {
+        for (tag, note, label, items) in [
+            ("unused", "", "unused", &rep.unused),
+            ("exported_unused", " note=\"exported, but nothing in this repository uses it\"", "exported unused", &rep.exported_unused),
+        ] {
+            if items.is_empty() {
+                continue;
+            }
+            let shown = items.len().min(eff_limit);
+            let truncated = items.len() - shown;
+            out.push_str(&format!("  <{tag} shown=\"{shown}\" total=\"{}\" truncated=\"{truncated}\"{note}>\n", items.len()));
+            for item in &items[..shown] {
                 let s = &item.symbol;
                 out.push_str(&format!(
                     "    {}:L{}-{} | {} ({})\n",
@@ -5544,13 +5552,12 @@ pub fn run_dead_with_limit(
                     dead_kind_label(s)
                 ));
             }
-            if unused_trunc > 0 {
+            if truncated > 0 {
                 out.push_str(&format!(
-                    "    <!-- ... (+{} more unused symbols omitted; pass --in <path>, --limit 0, or --format json to view all) -->\n",
-                    unused_trunc
+                    "    <!-- ... (+{truncated} more {label} symbols omitted; pass --in <path>, --limit 0, or --format json to view all) -->\n"
                 ));
             }
-            out.push_str("  </unused>\n");
+            out.push_str(&format!("  </{tag}>\n"));
         }
         if !rep.test_only.is_empty() {
             out.push_str(&format!(
@@ -5582,19 +5589,24 @@ pub fn run_dead_with_limit(
         out.push_str("</dead_code>\n");
     } else {
         out.push_str(&format!(
-            "## Dead Code Audit (`{}` · {} scanned · {} unused · {} test-only)\n\n",
+            "## Dead Code Audit (`{}` · {} scanned · {} unused · {} exported unused · {} test-only)\n\n",
             repo_display_name(repo_root),
             rep.scanned_symbols,
             rep.unused.len(),
+            rep.exported_unused.len(),
             rep.test_only.len()
         ));
-        if !rep.unused.is_empty() {
-            out.push_str(&format!(
-                "### Unreferenced Symbols (showing {}/{})\n",
-                unused_shown,
-                rep.unused.len()
-            ));
-            for item in rep.unused.iter().take(eff_limit) {
+        for (title, items) in [
+            ("Unreferenced Symbols", &rep.unused),
+            ("Exported, but Nothing in This Repository Uses It", &rep.exported_unused),
+        ] {
+            if items.is_empty() {
+                continue;
+            }
+            let shown = items.len().min(eff_limit);
+            let truncated = items.len() - shown;
+            out.push_str(&format!("### {title} (showing {shown}/{})\n", items.len()));
+            for item in &items[..shown] {
                 let s = &item.symbol;
                 out.push_str(&format!(
                     "- `{}:L{}-{}` `{}` ({})\n",
@@ -5605,10 +5617,9 @@ pub fn run_dead_with_limit(
                     dead_kind_label(s)
                 ));
             }
-            if unused_trunc > 0 {
+            if truncated > 0 {
                 out.push_str(&format!(
-                    "\n_... +{} more omitted (pass `--in <path>`, `--limit 0`, or `--format json` to view all)_\n",
-                    unused_trunc
+                    "\n_... +{truncated} more omitted (pass `--in <path>`, `--limit 0`, or `--format json` to view all)_\n"
                 ));
             }
             out.push('\n');

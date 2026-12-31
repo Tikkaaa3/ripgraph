@@ -328,8 +328,19 @@ pub struct DeadSymbolEntry {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DeadCodeReport {
     pub unused: Vec<DeadSymbolEntry>,
+    /// Exported, and nothing in this repository uses it. Other code may, so these are no part of `unused` unless asked for.
+    pub exported_unused: Vec<DeadSymbolEntry>,
     pub test_only: Vec<DeadSymbolEntry>,
     pub scanned_symbols: usize,
+}
+
+impl DeadCodeReport {
+    /// Moves the exported symbols out of `unused` into a list of their own, and drops those that only tests use.
+    pub(crate) fn set_exported_apart(&mut self) {
+        let (exported, own) = std::mem::take(&mut self.unused).into_iter().partition(|e| e.symbol.exported);
+        (self.exported_unused, self.unused) = (exported, own);
+        self.test_only.retain(|e| !e.symbol.exported);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -6323,6 +6334,7 @@ impl CodeGraph {
 
         DeadCodeReport {
             unused,
+            exported_unused: Vec::new(),
             test_only,
             scanned_symbols: scanned,
         }

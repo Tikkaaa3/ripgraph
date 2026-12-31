@@ -299,7 +299,8 @@ enum Commands {
         /// Optional path prefix filter (e.g. `crates/core` or `src/auth`)
         #[arg(long = "in")]
         path_prefix: Option<String>,
-        /// Include exported / `pub` symbols in the audit
+        /// Audit exported / `pub` symbols like all others. By default, those that nothing in this repository uses are a
+        /// list of their own, and those that only tests use are left out
         #[arg(long)]
         include_exported: bool,
         /// Filter by symbol kind (function, method, struct, enum, trait, class, interface, type, const)

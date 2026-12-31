@@ -9231,6 +9231,7 @@ impl GraphStore {
         Ok((
             crate::graph::DeadCodeReport {
                 unused,
+                exported_unused: Vec::new(),
                 test_only,
                 scanned_symbols: scanned,
             },

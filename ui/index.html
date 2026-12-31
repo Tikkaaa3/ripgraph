@@ -459,7 +459,7 @@
         </div>
         <div id="health-dead-bar" class="bar-group" style="display:none;">
           <label class="muted" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-            <input id="dead-inc-exp" type="checkbox" /> Include exported
+            <input id="dead-inc-exp" type="checkbox" /> Treat exported like the rest
           </label>
           <button id="dead-run" class="btn sm primary">Run Dead-Code Scan</button>
         </div>
@@ -1785,7 +1785,7 @@ async function loadDead(){
   const r = await fetch('/api/dead?include_exported=' + inc);
   const j = await r.json();
   if(j.error){ body.innerHTML = `<div class="card" style="color:var(--rose)">${esc(j.error)}</div>`; return; }
-  const unused = j.unused || [], testOnly = j.test_only || [];
+  const unused = j.unused || [], exported = j.exported_unused || [], testOnly = j.test_only || [];
   body.innerHTML = `
     <div class="card">
       <h4><span>Unreferenced Symbols (${unused.length})</span><span class="muted">Scanned ${j.scanned_symbols} symbols</span></h4>
@@ -1794,6 +1794,13 @@ async function loadDead(){
         <span class="badge high">${esc(item.symbol.kind)} · L${item.symbol.start_line}-${item.symbol.end_line}</span>
       </div>`).join('') || '<div class="muted" style="color:var(--green);">No unreferenced symbols found.</div>'}
     </div>
+    ${exported.length ? `<div class="card">
+      <h4><span>Exported, Unused Here (${exported.length})</span><span class="muted">Nothing in this repository uses them — other code may</span></h4>
+      ${exported.slice(0,80).map(item=>`<div class="row">
+        <button class="sym-btn" data-slice="${esc(item.symbol.file_path)}:${esc(item.symbol.qualified_name)}">${esc(item.symbol.file_path)}:${esc(item.symbol.qualified_name)}</button>
+        <span class="badge">${esc(item.symbol.kind)} · L${item.symbol.start_line}-${item.symbol.end_line}</span>
+      </div>`).join('')}
+    </div>` : ''}
     <div class="card">
       <h4><span>Test-Only Symbols (${testOnly.length})</span><span class="muted">Called only by tests — safe check before deleting</span></h4>
       ${testOnly.slice(0,80).map(item=>`<div class="row">

@@ -148,7 +148,7 @@ ripgraph path handle_http_post save_row --max-hops 6
 # Architecture, Louvain communities, God Nodes, cycles, dead code & structural finder
 ripgraph arch --clusters --semantic
 ripgraph cycles --level file
-ripgraph dead --limit 0                # separates truly unused vs test-only internal symbols (default --limit 80)
+ripgraph dead --limit 0                # unused internal symbols, exported ones nothing here uses, and test-only ones (default --limit 80)
 ripgraph find --kind struct --in crates/core --min-callers 2
 ripgraph report --out GRAPH_REPORT.md  # deterministic zero-LLM markdown repo report
 ripgraph map --focus src/auth --semantic
@@ -198,7 +198,7 @@ For human exploration and PR reviews, `ripgraph ui` launches a lightweight 3-pan
 - **Architecture Map** — layered Louvain communities and directory modules with curved coupling arrows, circular-dependency red flags, God Nodes strip, and double-click drill-down.
 - **Focus-Mode Dependency Graph** — cluster-gravity 2D canvas with `All` / `Cluster` / `1-Hop` / `2-Hop` focus modes, cursor-zoom, draggable nodes, hover dimming, edge-kind filters, and a `Show Tests` toggle.
 - **Visual Blast Radius & Call Path Swimlane DAG** — renders `impact` (`Hop 3 → Hop 2 → Hop 1 [Laya Risk colors] → Target → Callees`) and shortest call paths interactively; clicking any node opens its highlighted call-site line in the resizable split Code Drawer.
-- **Git Diff Review & Code Health** — live `diff` blast radius with 1-click **Copy Impacted Tests**, plus `dead` (unreferenced vs. test-only) and `cycles` (file/module) panels.
+- **Git Diff Review & Code Health** — live `diff` blast radius with 1-click **Copy Impacted Tests**, plus `dead` (unreferenced, exported but unused here, and test-only) and `cycles` (file/module) panels.
 - **Power-User Ergonomics** — global `Cmd/Ctrl+K` Command Palette, offline syntax-highlighted Code Slicer, 1-click Copy CLI / VS Code deep-links, and Light/Dark theme toggle.
 
 Need to share a snapshot in a PR or open it completely offline? Run `ripgraph ui --export graph.html` to write a privacy-safe single self-contained HTML file (no local filesystem paths embedded).
