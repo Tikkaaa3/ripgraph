@@ -1,5 +1,6 @@
 //! Q20: what the commands print of the things the index knows.
 
+use ripgraph::graph::ImpactOptions;
 use ripgraph::model::ImpactDirection;
 use ripgraph::packer::OutputFormat;
 use ripgraph::reranker::ClassifierBackend;
@@ -281,6 +282,74 @@ fn a_circle_in_c_goes_through_the_function_of_each_platform() {
 fn constructors_on_one_line_are_not_the_same_function() {
     let php = "<?php\nclass A {\n  function __construct($b) { $b->run(); }\n}\nclass B {\n  function __construct() { $this->run(); }\n  function run() { return new A(new B()); }\n}\n";
     assert_eq!(functions_in_cycles(&[("a.php", php)]), [["a.php:6 B::__construct", "a.php:7 B::run"]]);
+}
+
+/// `target` with 30 callers in one file, each with a caller in a file of its own, and tests that reach it by a helper.
+fn many_callers() -> TempDir {
+    let functions: String = (0..30).map(|i| format!("def middle{i}():\n    target()\n\n")).collect();
+    let middle = format!("from core import target\n\n{functions}");
+    let top: Vec<(String, String)> = (0..30).map(|i| (format!("top{i}.py"), format!("import middle\n\ndef top{i}():\n    middle.middle{i}()\n"))).collect();
+    let mut files: Vec<(&str, &str)> = top.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    files.extend([
+        ("core.py", "def target():\n    pass\n\ndef lonely():\n    pass\n\ndef user():\n    lonely()\n"),
+        ("middle.py", &middle),
+        ("main.py", "import middle\nimport top1\n\nmiddle.middle29()\n\ndef both():\n    middle.middle1()\n    top1.top1()\n"),
+        ("tests/helper.py", "import middle\n\ndef prepare():\n    middle.middle28()\n"),
+        ("tests/test_core.py", "from helper import prepare\n\ndef test_core():\n    prepare()\n"),
+    ]);
+    index(&files)
+}
+
+fn full_impact(root: &Path, symbol: &str, full: bool, budget: usize, format: OutputFormat) -> String {
+    let options = ImpactOptions { full, ..ImpactOptions::new(3) };
+    ripgraph::run_multi_impact_with_options(root, &[symbol.to_string()], None, options, 10, budget, false, ClassifierBackend::None, format, false).unwrap()
+}
+
+#[test]
+fn full_impact_has_every_caller() {
+    let tmp = many_callers();
+    let report = |full| -> Value {
+        let answer: Value = serde_json::from_str(&full_impact(tmp.path(), "target", full, 3500, OutputFormat::Json)).unwrap();
+        answer["report"].clone()
+    };
+    let names = |list: &Value| -> Vec<String> {
+        let name = |c: &Value| c["symbol"]["name"].as_str().or(c["name"].as_str()).map_or_else(|| c["file_path"].as_str().unwrap().to_string(), str::to_string);
+        let mut names: Vec<String> = list.as_array().unwrap().iter().map(name).collect();
+        names.sort();
+        names
+    };
+    let short = report(false);
+    assert_eq!(short["cut_steps"], serde_json::json!({ "followed": 24, "callers": 30 }));
+    assert!(short["hop2_callers"].as_array().unwrap().len() < 24);
+
+    let full = report(true);
+    assert_eq!((&full["full"], full.get("cut_steps")), (&Value::Bool(true), None));
+    assert_eq!(full["hop1_callers"].as_array().unwrap().len(), 30);
+    // The code of `main.py` outside of functions, `both` once and on the shorter way, and the helper of the tests.
+    let mut second: Vec<String> = (0..30).map(|i| format!("top{i}")).chain(["both", "main.py", "prepare"].map(String::from)).collect();
+    second.sort();
+    assert_eq!(names(&full["hop2_callers"]), second);
+    assert_eq!(names(&full["hop3_callers"]), ["test_core"]);
+    assert_eq!(names(&full["tests"]), ["prepare", "test_core"]);
+}
+
+#[test]
+fn the_text_of_impact_says_what_it_leaves_out() {
+    let tmp = many_callers();
+    let text = |symbol, full, budget| full_impact(tmp.path(), symbol, full, budget, OutputFormat::Xml);
+    assert!(text("target", false, 9000).contains("a few callers of 24 of the 30 functions above; --full lists all"), "{}", text("target", false, 9000));
+    assert!(!text("lonely", false, 9000).contains("--full"), "{}", text("lonely", false, 9000));
+
+    let full = text("target", true, 9000);
+    assert!(full.contains("<hop2_callers total=\"33\" files=\"32\" test_files=\"1\">\n  main.py: <module> L4, both L7\n  top0.py: top0 L4\n"), "{full}");
+    assert!(full.contains("  tests/helper.py [test]: prepare L4\n</hop2_callers>"), "{full}");
+    assert!(full.contains("<hop3_callers total=\"1\" files=\"1\" test_files=\"1\">\n  tests/test_core.py [test]: test_core L4\n"), "{full}");
+    let small = text("target", true, 600);
+    assert!(small.contains(" more files; a larger --budget or --format json has all)\n</hop2_callers>"), "{small}");
+    // The direct callers are cut as well, and a list says how long it is when nothing of it fits.
+    let smallest = text("target", true, 400);
+    assert!(smallest.contains(" more functions; a larger --budget has them)\n</all_caller_files>"), "{smallest}");
+    assert!(smallest.contains("files=\"1\" test_files=\"1\">\n  ... (+1 more files; a larger --budget or --format json has all)\n</hop3_callers>"), "{smallest}");
 }
 
 #[test]

@@ -948,6 +948,20 @@ pub struct ImpactReport {
     pub callees_of: Option<InnerFunction>,
     pub tests: Vec<Symbol>,
     pub cochange_files: Vec<(String, f64)>,
+    /// None: the later steps have all callers outside of tests. Those in tests are followed with `--full` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_steps: Option<CutSteps>,
+    /// `--full`: callers in tests were followed like the others, and nothing is cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
+}
+
+/// The later steps of an `impact` answer are about `followed` of the functions that use the target, and have the first few
+/// callers of each.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CutSteps {
+    pub followed: usize,
+    pub callers: usize,
 }
 
 fn is_zero(n: &usize) -> bool {

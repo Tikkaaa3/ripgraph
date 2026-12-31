@@ -131,6 +131,7 @@ ripgraph impact AuthService::save --task "add tenant_id parameter" --depth 3 --b
 ripgraph impact src/models.py:607      # targets the enclosing symbol (e.g. a @property setter vs getter)
 ripgraph impact test/app.test.js:40 --direction callees   # JS: a function that starts there (`handler: () => ..`) has its own callees
 ripgraph impact ASGIHandler::handle --direction callees --depth 3
+ripgraph impact AuthService::save --full   # every caller within 3 steps, in code and in tests, by file (the short answer follows a choice of them)
 printf "src/a.ts:foo\nsrc/b.py:bar\n" | ripgraph --timings impact --stdin --format json --budget-per-symbol
 
 # Batch-read exact symbols, multi-target shorthand (`file:Sym1,Sym2`), line ranges, or file outlines

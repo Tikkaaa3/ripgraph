@@ -1,8 +1,8 @@
 use crate::model::StrCc as _;
 use crate::graph::{ResolvedSlice, UnresolvedSliceSpec};
-use crate::model::{EdgeKind, FileRecord, ImpactDirection, ImpactReport, Language, RankedSymbol, Symbol, SymbolKind};
+use crate::model::{EdgeKind, FileRecord, ImpactCaller, ImpactDirection, ImpactReport, Language, RankedSymbol, Symbol, SymbolKind};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -714,6 +714,36 @@ pub(crate) fn impact_json(report: &ImpactReport, classifier_used: &str, budget: 
     answer
 }
 
+/// The callers of a later step for `--full`, a line for each file. What does not fit in `room` is counted.
+fn callers_by_file(hop: usize, callers: &[ImpactCaller], test_files: &HashSet<&str>, format: OutputFormat, room: usize) -> String {
+    let mut files: BTreeMap<(bool, &str), Vec<String>> = BTreeMap::new();
+    for c in callers {
+        let name = c.symbol.as_ref().map_or("<module>", |s| &s.qualified_name);
+        files.entry((test_files.contains(c.file_path.as_str()), &c.file_path)).or_default().push(format!("{name} L{}", c.line));
+    }
+    if files.is_empty() {
+        return String::new();
+    }
+    let is_xml = format == OutputFormat::Xml;
+    let tests = files.keys().filter(|(is_test, _)| *is_test).count();
+    let mut out = match is_xml {
+        true => format!("<hop{hop}_callers total=\"{}\" files=\"{}\" test_files=\"{tests}\">\n", callers.len(), files.len()),
+        false => format!("### Hop {hop} Callers ({} in {} files, {tests} of them tests)\n", callers.len(), files.len()),
+    };
+    let mut used = estimate_tokens(&out);
+    for (at, ((is_test, path), names)) in files.iter().enumerate() {
+        let line = format!("  {path}{}: {}\n", if *is_test { " [test]" } else { "" }, names.join(", "));
+        used += estimate_tokens(&line);
+        if used + 40 > room {
+            out += &format!("  ... (+{} more files; a larger --budget or --format json has all)\n", files.len() - at);
+            break;
+        }
+        out += &line;
+    }
+    out += &if is_xml { format!("</hop{hop}_callers>\n\n") } else { "\n".to_string() };
+    out
+}
+
 pub fn pack_impact_result(
     repo_root: &Path,
     report: &ImpactReport,
@@ -728,7 +758,8 @@ pub fn pack_impact_result(
         return serde_json::to_string_pretty(&impact_json(report, classifier_used, budget, direction)).unwrap_or_default();
     }
 
-    let reserve = 90usize;
+    // The lists of `--full` say how long they are, also when nothing of them fits.
+    let reserve = if report.full { 190 } else { 90 };
     let hard_limit = budget.saturating_sub(reserve);
     let mut body = String::new();
     let mut used = 0usize;
@@ -1036,7 +1067,7 @@ pub fn pack_impact_result(
             } else {
                 listed_prod += 1;
             }
-            for g in &f.groups {
+            for (at, g) in f.groups.iter().enumerate() {
                 let def_str = match g.def_lines {
                     Some((s, e)) => format!(" (L{}-{})", s, e),
                     None => String::new(),
@@ -1054,6 +1085,7 @@ pub fn pack_impact_result(
                 if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > sec_cap
                     || used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit
                 {
+                    sec.push_str(&format!("    ... (+{} more functions; a larger --budget has them)\n", f.groups.len() - at));
                     break;
                 }
                 sec.push_str(&row);
@@ -1233,7 +1265,8 @@ pub fn pack_impact_result(
     }
 
     // 2. Hop 1: Direct caller call-site slices (production FIRST; cap test snippets to <=2 when prod exists)
-    if show_callers && (!report.hop1_callers.is_empty() || report.hop1_truncated > 0) {
+    //    `--full` is about the lists of all callers, so it leaves the code out.
+    if show_callers && !report.full && (!report.hop1_callers.is_empty() || report.hop1_truncated > 0) {
         let test_paths: HashSet<&str> = report
             .all_hop1_files
             .iter()
@@ -1363,8 +1396,17 @@ pub fn pack_impact_result(
         }
     }
 
+    if show_callers && report.full {
+        let test_files: HashSet<&str> = report.tests.iter().map(|t| t.file_path.as_str()).collect();
+        for (hop, callers) in [(2, &report.hop2_callers), (3, &report.hop3_callers)] {
+            let sec = callers_by_file(hop, callers, &test_files, format, hard_limit.saturating_sub(used));
+            used += estimate_tokens(&sec);
+            body.push_str(&sec);
+        }
+    }
+
     // 3. Hop 2: Transitive callers (signatures + call paths)
-    if show_callers && (!report.hop2_callers.is_empty() || report.hop2_truncated > 0) {
+    if show_callers && !report.full && (!report.hop2_callers.is_empty() || report.hop2_truncated > 0) {
         let mut sec = if format == OutputFormat::Xml {
             format!(
                 "<hop2_callers shown=\"{}\" truncated=\"{}\">\n",
@@ -1402,6 +1444,11 @@ pub fn pack_impact_result(
                 break;
             }
             sec.push_str(&line);
+        }
+        if let Some(cut) = report.cut_steps {
+            let (followed, callers) = (cut.followed, cut.callers);
+            let what = if followed < callers { format!("{followed} of the {callers}") } else { format!("the {callers}") };
+            sec.push_str(&format!("  ... steps 2 and 3 have a few callers of {what} functions above; --full lists all\n"));
         }
         if format == OutputFormat::Xml {
             sec.push_str("</hop2_callers>\n\n");
@@ -1442,7 +1489,7 @@ pub fn pack_impact_result(
     }
 
     // 4. Hop 3: Entry-point callers (compact 1-line paths; suppress empty tag on --depth <= 2)
-    if show_callers && !report.hop3_callers.is_empty() {
+    if show_callers && !report.full && !report.hop3_callers.is_empty() {
         let mut sec = if format == OutputFormat::Xml {
             format!(
                 "<hop3_entry_points shown=\"{}\" deeper_hop4_plus=\"{}\">\n",

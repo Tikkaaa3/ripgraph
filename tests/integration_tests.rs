@@ -9532,14 +9532,12 @@ fn v0125_batch3_sqlite_subgraph_parity_stdin_jsonl_and_budget_per_symbol() {
         tmp.path(),
         &batch_queries,
         None,
-        2,
+        ripgraph::graph::ImpactOptions::new(2),
         10,
         2000,
         ClassifierBackend::None,
         OutputFormat::Json,
         false,
-        false,
-        ImpactDirection::Callers,
         &mut buf,
     )
     .unwrap();
@@ -9563,15 +9561,13 @@ fn v0125_batch3_sqlite_subgraph_parity_stdin_jsonl_and_budget_per_symbol() {
             "src/service.ts:registerUser".to_string(),
         ],
         None,
-        2,
+        ripgraph::graph::ImpactOptions::new(2),
         10,
         3500,
         true,
         ClassifierBackend::None,
         OutputFormat::Xml,
         false,
-        false,
-        ImpactDirection::Callers,
     )
     .unwrap();
     assert!(
@@ -10534,14 +10530,12 @@ def _test_only_py_helper():
             "renderApp".to_string(),
         ],
         None,
-        2,
+        ripgraph::graph::ImpactOptions::new(2),
         12,
         4000,
         ripgraph::reranker::ClassifierBackend::None,
         ripgraph::packer::OutputFormat::Json,
         false,
-        false,
-        ripgraph::model::ImpactDirection::Callers,
         &mut stream_buf,
     )
     .unwrap();

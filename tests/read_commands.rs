@@ -313,8 +313,8 @@ fn an_empty_answer_that_is_not_proven_says_that_callers_are_unknown() {
     // One JSON line for each name of `--stdin` says the same.
     let mut lines = Vec::new();
     let names = ["Box.seal".to_string(), "lonely".to_string()];
-    let (none, json, callers) = (ClassifierBackend::None, OutputFormat::Json, ripgraph::model::ImpactDirection::Callers);
-    ripgraph::run_impact_stream(root, &names, None, 2, 40, 3000, none, json, false, false, callers, &mut lines).unwrap();
+    let (none, json) = (ClassifierBackend::None, OutputFormat::Json);
+    ripgraph::run_impact_stream(root, &names, None, ripgraph::graph::ImpactOptions::new(2), 40, 3000, none, json, false, &mut lines).unwrap();
     let lines: Vec<serde_json::Value> = String::from_utf8(lines).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!((&lines[0]["callers"], &lines[0]["query"]), (&serde_json::json!("unknown"), &serde_json::json!("Box.seal")));
     assert!(lines[1].get("callers").is_none() && lines[1]["report"]["coverage"] == "exact", "{}", lines[1]);
@@ -724,9 +724,9 @@ fn a_js_function_in_a_test_has_its_own_callees() {
     ripgraph::index_repo(root, 50, true).unwrap();
     let callees = |line: usize| {
         let query = format!("core.test.js:{line}");
-        let answer = ripgraph::run_multi_impact_with_options(
-            root, &[query], None, 1, 10, 4000, false, ClassifierBackend::None, OutputFormat::Json, false, true, ripgraph::model::ImpactDirection::Callees,
-        );
+        let direction = ripgraph::model::ImpactDirection::Callees;
+        let options = ripgraph::graph::ImpactOptions { include_tests: true, direction, ..ripgraph::graph::ImpactOptions::new(1) };
+        let answer = ripgraph::run_multi_impact_with_options(root, &[query], None, options, 10, 4000, false, ClassifierBackend::None, OutputFormat::Json, false);
         let answer: serde_json::Value = serde_json::from_str(&answer.unwrap()).unwrap();
         let answer = answer.get("report").cloned().unwrap_or(answer);
         let names: Vec<_> = answer["forward_deps"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect();

@@ -75,11 +75,13 @@ pub struct ImpactOptions {
     pub direction: crate::model::ImpactDirection,
     /// Also the callees that are test code. Those of a test are always there.
     pub include_tests: bool,
+    /// Every caller on each step, also in tests, in place of a choice of them.
+    pub full: bool,
 }
 
 impl ImpactOptions {
     pub fn new(depth: usize) -> Self {
-        ImpactOptions { depth, direction: crate::model::ImpactDirection::Callers, include_tests: false }
+        ImpactOptions { depth, direction: crate::model::ImpactDirection::Callers, include_tests: false, full: false }
     }
 }
 
@@ -172,7 +174,7 @@ pub(crate) fn shared_dir_prefix_depth(a: &str, b: &str) -> usize {
         .count()
 }
 
-fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
+pub(crate) fn is_nested_descendant_of(src: &Symbol, ancestor: &Symbol) -> bool {
     src.file_id == ancestor.file_id
         && crate::model::is_nested_sig(&src.signature)
         && src.qualified_name.len() > ancestor.qualified_name.len() + 2
@@ -3305,9 +3307,14 @@ impl CodeGraph {
                 .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
         };
         let mut first_hop2 = None;
+        // The functions that may be followed and those that are, and whether the steps after them leave callers out.
+        let (mut to_follow, mut followed, mut is_cut) = (0, 0, false);
         if max_depth >= 2 {
             let able = |h1: &&ImpactCaller| !is_caller_test(h1) && h1.symbol.as_ref().is_some_and(|s| s.id != target.id);
+            let functions = |calls: &mut dyn Iterator<Item = &ImpactCaller>| calls.filter_map(|h1| Some(h1.symbol.as_ref()?.id)).collect::<HashSet<_>>().len();
             let (first, more) = followed_calls(&hop1_callers, able, |h1| h1.file_path.clone());
+            to_follow = functions(&mut hop1_callers.iter().filter(able));
+            followed = functions(&mut first.iter().chain(&more).copied());
             let first_count = first.len();
             for (at, h1) in first.into_iter().chain(more).enumerate() {
                 if at == first_count {
@@ -3368,6 +3375,7 @@ impl CodeGraph {
                 } else {
                     prod_in_edges.len()
                 };
+                is_cut |= prod_in_edges.len() > edge_cap;
                 let kept_edges = select_capped_edges(
                     &mut prod_in_edges,
                     edge_cap,
@@ -3455,6 +3463,7 @@ impl CodeGraph {
         let pre_hop3_files = answer_file_ids.clone();
 
         if max_depth >= 3 {
+            is_cut |= hop2_callers.len() > 16;
             for (at, h2) in hop2_callers.iter().take(16).enumerate() {
                 let multi_h2 = first_hop2_count >= 3 || at >= first_hop2_count;
                 let Some(ref h2_sym) = h2.symbol else {
@@ -3498,6 +3507,7 @@ impl CodeGraph {
                 } else {
                     prod_in_edges.len()
                 };
+                is_cut |= prod_in_edges.len() > per_h2_cap;
                 let kept_edges = select_capped_edges(
                     &mut prod_in_edges,
                     per_h2_cap,
@@ -3548,6 +3558,7 @@ impl CodeGraph {
             }
         }
         if hop3_callers.len() > 16 {
+            is_cut = true;
             hop3_callers.sort_by(|a, b| {
                 let fa_seen = a
                     .symbol
@@ -3894,6 +3905,8 @@ impl CodeGraph {
             callees_of: None,
             tests,
             cochange_files,
+            cut_steps: (is_cut || followed < to_follow).then_some(crate::model::CutSteps { followed, callers: to_follow }),
+            full: false,
         })
     }
 

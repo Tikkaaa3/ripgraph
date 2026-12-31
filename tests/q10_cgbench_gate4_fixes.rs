@@ -50,15 +50,13 @@ fn impact(tmp: &TempDir, spec: &str, direction: ImpactDirection) -> String {
         tmp.path(),
         &[spec.to_string()],
         None,
-        1,
+        ripgraph::graph::ImpactOptions { include_tests: true, direction, ..ripgraph::graph::ImpactOptions::new(1) },
         1_000_000,
         1_000_000,
         true,
         ClassifierBackend::None,
         OutputFormat::Json,
         false,
-        true,
-        direction,
     )
     .unwrap()
 }

@@ -4,7 +4,7 @@
 //! `expect` declarations; Swift `.init(..)` of an unnamed type; and `impact` coverage that
 //! counts calls in files seeing the target through a package, namespace or module.
 
-use ripgraph::model::{EdgeKind, ImpactDirection};
+use ripgraph::model::EdgeKind;
 use ripgraph::packer::OutputFormat;
 use ripgraph::reranker::ClassifierBackend;
 use ripgraph::store::GraphStore;
@@ -44,15 +44,13 @@ fn callers(tmp: &TempDir, spec: &str) -> String {
         tmp.path(),
         &[spec.to_string()],
         None,
-        1,
+        ripgraph::graph::ImpactOptions { include_tests: true, ..ripgraph::graph::ImpactOptions::new(1) },
         1_000_000,
         1_000_000,
         true,
         ClassifierBackend::None,
         OutputFormat::Json,
         false,
-        true,
-        ImpactDirection::Callers,
     )
     .unwrap()
 }

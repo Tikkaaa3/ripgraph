@@ -2665,20 +2665,25 @@ pub fn run_multi_impact(
     include_tests: bool,
     direction: ImpactDirection,
 ) -> Result<String> {
-    run_multi_impact_with_options(
-        repo_root,
-        symbol_queries,
-        task_hint,
-        depth,
-        hub_cap,
-        budget_tokens,
-        false,
-        classifier,
-        format,
-        auto_sync,
-        include_tests,
-        direction,
-    )
+    let options = graph::ImpactOptions { direction, include_tests, ..graph::ImpactOptions::new(depth) };
+    run_multi_impact_with_options(repo_root, symbol_queries, task_hint, options, hub_cap, budget_tokens, false, classifier, format, auto_sync)
+}
+
+fn add_all_callers(store: &GraphStore, report: &mut model::ImpactReport, options: graph::ImpactOptions, files: Option<&HashMap<i64, model::FileRecord>>) -> Result<()> {
+    if options.full && options.direction != ImpactDirection::Callees {
+        store.add_all_callers(report, options.depth, files)?;
+    }
+    Ok(())
+}
+
+/// How many direct callers and how many of the second step an answer has. The text of `--full` lists all by file, and
+/// `hub_cap` is about the direct ones with their code.
+fn shown_callers(options: graph::ImpactOptions, hub_cap: usize, format: OutputFormat) -> (usize, usize) {
+    match (options.full, format) {
+        (false, _) => (hub_cap, hub_cap + 6),
+        (true, OutputFormat::Json) => (usize::MAX, usize::MAX),
+        (true, _) => (hub_cap, usize::MAX),
+    }
 }
 
 /// When the asked line starts a function in the target that is no symbol (`handler: () => 1` in a test), the callees are
@@ -2713,16 +2718,15 @@ pub fn run_multi_impact_with_options(
     repo_root: &Path,
     symbol_queries: &[String],
     task_hint: Option<&str>,
-    depth: usize,
+    options: graph::ImpactOptions,
     hub_cap: usize,
     budget_tokens: usize,
     budget_per_symbol: bool,
     classifier: ClassifierBackend,
     format: OutputFormat,
     auto_sync: bool,
-    include_tests: bool,
-    direction: ImpactDirection,
 ) -> Result<String> {
+    let direction = options.direction;
     let t_total = Instant::now();
     let t_sync = Instant::now();
     let store = if symbol_queries.len() == 1 {
@@ -2770,7 +2774,6 @@ pub fn run_multi_impact_with_options(
     let mut sub_syms_sum = 0usize;
     let mut sub_edges_sum = 0usize;
 
-    let options = graph::ImpactOptions { depth, direction, include_tests };
     let mut asked = None;
     for q in symbol_queries {
         let t_load = Instant::now();
@@ -2782,6 +2785,7 @@ pub fn run_multi_impact_with_options(
 
         let t_q = Instant::now();
         let mut report = graph.compute_impact_with(q, options)?;
+        add_all_callers(&store, &mut report, options, file_cache.as_ref())?;
         callees_of_asked_function(repo_root, &mut graph, &mut report, q, options, &mut asked)?;
         if !seen_targets.insert((report.target.id, report.callees_of.as_ref().map(|inner| inner.start_line))) {
             query_ms += t_q.elapsed().as_millis();
@@ -2833,7 +2837,8 @@ pub fn run_multi_impact_with_options(
             clf_label
         };
 
-        apply_impact_caps(&mut report, hub_cap, hub_cap + 6);
+        let (callers, later_callers) = shown_callers(options, hub_cap, format);
+        apply_impact_caps(&mut report, callers, later_callers);
         query_ms += t_q.elapsed().as_millis();
 
         let t_pack = Instant::now();
@@ -2843,7 +2848,7 @@ pub fn run_multi_impact_with_options(
             &clf_used,
             per_budget,
             format,
-            include_tests,
+            options.include_tests || options.full,
             direction,
         ));
         pack_ms += t_pack.elapsed().as_millis();
@@ -2890,16 +2895,15 @@ pub fn run_impact_stream<W: std::io::Write>(
     repo_root: &Path,
     symbol_queries: &[String],
     task_hint: Option<&str>,
-    depth: usize,
+    options: graph::ImpactOptions,
     hub_cap: usize,
     budget_per_sym: usize,
     classifier: ClassifierBackend,
     format: OutputFormat,
     auto_sync: bool,
-    include_tests: bool,
-    direction: ImpactDirection,
     writer: &mut W,
 ) -> Result<()> {
+    let direction = options.direction;
     let t_total = Instant::now();
     let t_sync = Instant::now();
     let store = if symbol_queries.len() == 1 {
@@ -2939,7 +2943,6 @@ pub fn run_impact_stream<W: std::io::Write>(
     let mut ok_count = 0usize;
     let mut err_count = 0usize;
 
-    let options = graph::ImpactOptions { depth, direction, include_tests };
     let mut asked = None;
     for q in symbol_queries {
         let t_load = Instant::now();
@@ -2964,6 +2967,7 @@ pub fn run_impact_stream<W: std::io::Write>(
                 continue;
             }
         };
+        add_all_callers(&store, &mut report, options, file_cache.as_ref())?;
         callees_of_asked_function(repo_root, &mut graph, &mut report, q, options, &mut asked)?;
         let test_paths = graph.test_file_paths();
         let clf_used = if direction == ImpactDirection::Callees {
@@ -3011,7 +3015,8 @@ pub fn run_impact_stream<W: std::io::Write>(
             clf_label
         };
 
-        apply_impact_caps(&mut report, hub_cap, hub_cap + 6);
+        let (callers, later_callers) = shown_callers(options, hub_cap, format);
+        apply_impact_caps(&mut report, callers, later_callers);
         query_ms += t_q.elapsed().as_millis();
 
         let t_pack = Instant::now();
@@ -3026,7 +3031,7 @@ pub fn run_impact_stream<W: std::io::Write>(
                 &clf_used,
                 eff_budget,
                 format,
-                include_tests,
+                options.include_tests || options.full,
                 direction,
             );
             write!(writer, "{}", packed)?;

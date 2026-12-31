@@ -43,15 +43,13 @@ fn callees(tmp: &TempDir, spec: &str) -> String {
         tmp.path(),
         &[spec.to_string()],
         None,
-        1,
+        ripgraph::graph::ImpactOptions { include_tests: true, direction: ImpactDirection::Callees, ..ripgraph::graph::ImpactOptions::new(1) },
         1_000_000,
         1_000_000,
         true,
         ClassifierBackend::None,
         OutputFormat::Json,
         false,
-        true,
-        ImpactDirection::Callees,
     )
     .unwrap()
 }

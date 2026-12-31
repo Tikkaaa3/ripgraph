@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod bindblob;
+mod all_callers;
 mod skipped;
 mod sync;
 pub(crate) use sync::ChangeSet;

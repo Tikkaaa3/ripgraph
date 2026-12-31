@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use ripgraph::graph::ImpactOptions;
 use ripgraph::model::ImpactDirection;
 use ripgraph::packer::OutputFormat;
 use ripgraph::reranker::ClassifierBackend;
@@ -116,6 +117,9 @@ enum Commands {
         /// Include full per-method test caller listings on large hubs, and direct callees in test code
         #[arg(long)]
         include_tests: bool,
+        /// List every caller on each step, and follow those in tests too (default: the callers of a choice of them)
+        #[arg(long)]
+        full: bool,
         /// Traversal direction: callers (default), callees (forward pipeline), or both
         #[arg(long, default_value = "callers")]
         direction: String,
@@ -1142,9 +1146,11 @@ fn run_cli() -> Result<()> {
             format,
             no_sync,
             include_tests,
+            full,
             direction,
         } => {
             let (root, cwd) = resolve_repo_root(cli.repo)?;
+            let options = ImpactOptions { depth, direction: ImpactDirection::from_str(&direction), include_tests, full };
             if stdin {
                 use std::io::BufRead;
                 let mut queries: Vec<String> = symbols
@@ -1166,14 +1172,12 @@ fn run_cli() -> Result<()> {
                     &root,
                     &queries,
                     task.as_deref(),
-                    depth,
+                    options,
                     hub_cap,
                     budget,
                     ClassifierBackend::from_str(&classifier),
                     OutputFormat::from_str(&format),
                     !no_sync,
-                    include_tests,
-                    ImpactDirection::from_str(&direction),
                     &mut out_lock,
                 )?;
             } else {
@@ -1185,15 +1189,13 @@ fn run_cli() -> Result<()> {
                     &root,
                     &norm_symbols,
                     task.as_deref(),
-                    depth,
+                    options,
                     hub_cap,
                     budget,
                     budget_per_symbol,
                     ClassifierBackend::from_str(&classifier),
                     OutputFormat::from_str(&format),
                     !no_sync,
-                    include_tests,
-                    ImpactDirection::from_str(&direction),
                 )?;
                 print!("{}", out);
             }

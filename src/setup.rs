@@ -26,7 +26,7 @@ Use `ripgraph` first for structured code navigation, symbol reading, and blast-r
 ### Reviewing / Refactoring / Cross-File Safety
 - **Start every review with diff blast radius:** `ripgraph diff` (or `ripgraph diff --tests` for impacted tests)
 - **Find every caller/user before changing or deleting a symbol:**
-  `ripgraph impact <SymbolName> --task "<planned change>" --budget 3500`
+  `ripgraph impact <SymbolName> --task "<planned change>" --budget 3500` (`--full` lists every caller within 3 steps by file)
 - **Audit unused code (internal, exported but unused here, used by tests only):** `ripgraph dead`
 - **Trace forward call pipeline:** `ripgraph impact <SymbolName> --direction callees`
 - **Shortest call chain between two symbols:** `ripgraph path <FromSymbol> <ToSymbol>`
