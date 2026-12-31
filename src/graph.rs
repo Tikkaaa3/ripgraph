@@ -256,6 +256,11 @@ fn is_operator_function(target: &Symbol, lang: crate::model::Language) -> bool {
     }
 }
 
+/// Code can use the function without a call that names it: an operator (`a < b`), a conversion, a destructor.
+pub(crate) fn has_unnamed_uses(s: &Symbol, lang: crate::model::Language) -> bool {
+    is_operator_function(s, lang) || lang == crate::model::Language::Cpp && s.name.starts_with('~')
+}
+
 const STOP_WORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "this", "that", "into", "onto", "over", "under", "about",
     "what", "where", "when", "which", "how", "why", "who", "can", "should", "would", "could",

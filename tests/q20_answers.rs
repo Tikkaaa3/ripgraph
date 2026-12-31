@@ -61,6 +61,56 @@ fn unused_exported_code_is_a_list_of_its_own() {
 }
 
 #[test]
+fn code_that_is_used_without_its_name_is_not_called_unused() {
+    let tmp = index(&[
+        (
+            "src/box.hpp",
+            "struct Box {\n  ~Box() { }\n  operator bool() const { return true; }\n  bool operator==(const Box& o) const { return true; }\n  int spare() { return 1; }\n};\ninline int use() { Box b; return b ? 1 : 0; }\n",
+        ),
+        ("src/meter.c", "typedef struct Meter_ {\n  int a;\n} Meter;\nstruct Gauge {\n  int b;\n};\nint read_it(Meter* m) { return m->a; }\n"),
+        (
+            "src/Texts.cs",
+            "public static class Texts {\n    public static string Loud(this string s) { return s; }\n}\npublic static class Numbers {\n    public static int Twice(this int n) { return n; }\n}\npublic class Shop {\n    public string Name() { return \"a\".Loud(); }\n}\n",
+        ),
+        ("src/Program.cs", "class Program {\n    static void Main() { }\n}\n"),
+    ]);
+    let answer = dead(tmp.path(), false);
+    let mut names = listed(&answer, "unused");
+    names.extend(listed(&answer, "exported_unused"));
+    // A destructor, a conversion, an operator, the tag of a typedef, a class whose extension method is called, the class
+    // that the program starts in.
+    for used in ["Box::~Box", "Box::operator bool() const", "Box::operator==", "Meter_", "Texts", "Texts::Loud", "Program"] {
+        assert!(!names.contains(&used.to_string()), "{used} in {names:?}");
+    }
+    for unused in ["Box::spare", "Gauge", "Numbers", "Numbers::Twice", "Shop::Name"] {
+        assert!(names.contains(&unused.to_string()), "{unused} not in {names:?}");
+    }
+}
+
+#[test]
+fn a_use_that_no_parser_sees_counts() {
+    let long_spec = format!("describe Api do\n{}  it do\n    use Chunked\n  end\nend\n", "  it { expect(1).to eq(1) }\n".repeat(400));
+    let tmp = index(&[
+        ("web/player.ts", "export function usePlayer() {\n  return 1;\n}\nexport function useOther() {\n  return 2;\n}\n"),
+        ("web/Player.vue", "<script setup>\nimport { usePlayer } from './player'\nconst p = usePlayer()\n</script>\n"),
+        ("lib/chunked.rb", "class Chunked\nend\n"),
+        ("spec/api_spec.rb", &long_spec),
+        ("README.md", "Call `useOther()`.\n"),
+        ("web/notes.ts", "/**\n * {@link useOther} is the best.\n */\nexport const x = 1; // useOther\n"),
+    ]);
+    // A template, and a test far down in a large file. The README and comments only talk about it.
+    assert_eq!(listed(&dead(tmp.path(), false), "exported_unused"), ["useOther"]);
+}
+
+#[test]
+fn minified_code_is_not_audited() {
+    let bundle = format!("function aa(){{return 1}}{}\n", "var b=1;".repeat(400));
+    let tmp = index(&[("lib/bundle.js", &bundle), ("lib/plain.js", "function aa2() {\n  return 1;\n}\n")]);
+    let answer = dead(tmp.path(), false);
+    assert_eq!(listed(&answer, "unused"), ["aa2"]);
+}
+
+#[test]
 fn an_answer_saved_by_another_version_is_not_used() {
     let tmp = index(&[("a.py", "def f():\n    pass\n")]);
     let store = GraphStore::open(tmp.path()).unwrap();

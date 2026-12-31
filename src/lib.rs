@@ -6,6 +6,7 @@ pub mod cpp_prepass;
 pub mod git;
 pub mod graph;
 pub mod laya;
+mod mentions;
 #[cfg(feature = "memprof")]
 pub mod memprof;
 #[cfg(feature = "memprof")]
@@ -4368,32 +4369,6 @@ pub fn run_arch_with_options(
     Ok(out)
 }
 
-/// Check if `ident` appears as a whole ASCII identifier in `line` (ignoring `//` and `#` comments).
-fn line_contains_whole_ident(line: &str, ident: &str) -> bool {
-    let code_part = line
-        .split("//")
-        .next()
-        .unwrap_or(line);
-    let bytes = code_part.as_bytes();
-    let needle = ident.as_bytes();
-    if needle.is_empty() || bytes.len() < needle.len() {
-        return false;
-    }
-    let is_id_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let left_ok = i == 0 || !is_id_byte(bytes[i - 1]);
-            let right_ok = i + needle.len() == bytes.len() || !is_id_byte(bytes[i + needle.len()]);
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Audit unreferenced (`unused`) vs `test_only` symbols (`ripgraph dead`). Exported ones that nothing uses
 /// (`exported_unused`) are a list of their own, or with `include_exported` a part of the others.
 pub fn run_dead(
@@ -4415,8 +4390,8 @@ pub fn run_dead(
     )
 }
 
-/// Audit unreferenced (`unused`) vs `test_only` symbols with configurable output `--limit` (`0` = unlimited)
-/// and whole-word value/callback/re-export/macro reference verification against `files_fts`.
+/// Audit unreferenced (`unused`) vs `test_only` symbols with configurable output `--limit` (`0` = unlimited). What the
+/// text of the repository still names, such as a callback or a macro argument, is not unused (`mentions`).
 pub fn run_dead_with_limit(
     repo_root: &Path,
     path_prefix: Option<&str>,
@@ -4441,6 +4416,15 @@ pub fn run_dead_with_limit(
     }
     let (mut rep, files_by_id, known_py_classes, known_ts_classes) =
         store.compute_dead_code_sql(path_prefix, true, kind_filter)?;
+    let mut unused = Vec::with_capacity(rep.unused.len());
+    for entry in std::mem::take(&mut rep.unused) {
+        let s = &entry.symbol;
+        let Some(language) = files_by_id.get(&s.file_id).map(|f| f.language) else { continue };
+        if !graph::has_unnamed_uses(s, language) && !store.is_used_by_member(s, language)? {
+            unused.push(entry);
+        }
+    }
+    rep.unused = unused;
 
     // Filter out false positives where a function/symbol is:
     //  1) a Rust trait implementation method (`impl SomeTrait for MyType { fn ... }`), required by the trait contract
@@ -5038,6 +5022,10 @@ pub fn run_dead_with_limit(
         };
 
     let is_generated_source = |lines: &[&str]| -> bool {
+        // Minified: no person writes a thousand characters per line.
+        if lines.iter().map(|l| l.len()).sum::<usize>() > 1000 * lines.len() {
+            return true;
+        }
         let mut has_heap_u8 = false;
         let mut has_heap_32 = false;
         for line in lines.iter().take(80) {
@@ -5073,6 +5061,10 @@ pub fn run_dead_with_limit(
             return Vec::new();
         };
         let is_program = script::may_be(&first.symbol.file_path);
+        let is_c = files_by_id
+            .get(&first.symbol.file_id)
+            .is_some_and(|f| matches!(f.language, model::Language::C | model::Language::Cpp));
+        let is_c_type = |s: &model::Symbol| is_c && matches!(s.kind, model::SymbolKind::Struct | model::SymbolKind::Enum);
         let needs_read = path_prefix.is_none()
             || is_program
             || entries.iter().any(|(_, e)| {
@@ -5080,6 +5072,7 @@ pub fn run_dead_with_limit(
                     && (e.symbol.file_path.ends_with(".rs")
                         || e.symbol.file_path.ends_with(".py")
                         || is_ts_js_path(&e.symbol.file_path))
+                    || is_c_type(&e.symbol)
             });
         if !needs_read {
             return entries;
@@ -5103,6 +5096,10 @@ pub fn run_dead_with_limit(
         let mut kept = Vec::with_capacity(entries.len());
         for (orig_idx, entry) in entries {
             let s = &entry.symbol;
+            // `typedef struct Meter_ { .. } Meter;`: the others say `Meter`.
+            if is_c_type(s) && own_lines.get(s.start_line - 1).is_some_and(|l| l.trim_start().starts_with("typedef ")) {
+                continue;
+            }
             if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
                 if is_rust_trait_impl_method(&own_lines, s.start_line) {
                     continue;
@@ -5150,274 +5147,38 @@ pub fn run_dead_with_limit(
         .map(|(_, e)| e)
         .collect();
 
-    // Deduplicate unique candidate names and run cached FTS searches in parallel across read-only handles.
-    let mut unique_names: Vec<String> = prefiltered_unused
-        .iter()
-        .map(|e| e.symbol.name.clone())
-        .collect();
-    unique_names.sort();
-    unique_names.dedup();
-
-    let fts_by_name: crate::model::FastMap<String, Vec<i64>> = if unique_names.len() >= 16 {
-        let n_workers = 8usize.min(unique_names.len());
-        let chunk_sz = unique_names.len().div_ceil(n_workers);
-        let db_path = &store.db_path;
-        let parts: Vec<Vec<(String, Vec<i64>)>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_workers);
-            for chunk in unique_names.chunks(chunk_sz) {
-                handles.push(scope.spawn(move || {
-                    let ro = GraphStore::open_readonly_with_fts(db_path).ok();
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for name in chunk {
-                        let hits = ro
-                            .as_ref()
-                            .and_then(|r| r.fts_search_files_for_ident(name, 48).ok())
-                            .unwrap_or_default();
-                        local.push((name.clone(), hits));
-                    }
-                    local
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
-        parts.into_iter().flatten().collect()
-    } else {
-        unique_names
-            .iter()
-            .map(|name| {
-                (
-                    name.clone(),
-                    store.fts_search_files_for_ident(name, 48).unwrap_or_default(),
-                )
-            })
-            .collect()
-    };
-
-    // Build integer IDs for pure ASCII-identifier candidate names so each code file is read and
-    // scanned ONCE in parallel into a compact `ident_id -> sorted 1-based line numbers` index.
-    let mut wanted_ident_ids: crate::model::FastMap<String, usize> =
-        crate::model::FastMap::default();
-    let mut fallback_non_ident: crate::model::FastSet<String> = crate::model::FastSet::default();
-    for name in &unique_names {
-        let is_pure_ident = !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if is_pure_ident {
-            let id = wanted_ident_ids.len();
-            wanted_ident_ids.insert(name.clone(), id);
-        } else {
-            fallback_non_ident.insert(name.clone());
-        }
-    }
-
-    // Collect every unique code file referenced by any candidate (own file or FTS candidate).
-    let mut code_fids: Vec<i64> = Vec::new();
-    {
-        let mut seen_fids: crate::model::FastSet<i64> = crate::model::FastSet::default();
-        for entry in &prefiltered_unused {
-            let s = &entry.symbol;
-            if files_by_id
-                .get(&s.file_id)
-                .is_some_and(|f| f.language.is_code())
-                && seen_fids.insert(s.file_id)
-            {
-                code_fids.push(s.file_id);
-            }
-            if let Some(cands) = fts_by_name.get(&s.name) {
-                for &fid in cands {
-                    if files_by_id.get(&fid).is_some_and(|f| f.language.is_code())
-                        && seen_fids.insert(fid)
-                    {
-                        code_fids.push(fid);
-                    }
-                }
+    // The text of the repository may still name one, which counts as a use: by production code, or by tests only.
+    let mut names: Vec<String> = prefiltered_unused.iter().map(|e| e.symbol.name.clone()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mentions = mentions::find(repo_root, &names, &files_by_id);
+    rep.unused = Vec::new();
+    for entry in prefiltered_unused {
+        let s = &entry.symbol;
+        let outside = |m: &&mentions::Mention| m.file_id != Some(s.file_id) || m.lines.iter().any(|&l| l < s.start_line || l > s.end_line);
+        let mut tests: Vec<String> = Vec::new();
+        let mut is_used = false;
+        for mention in mentions.of(&s.name).iter().filter(outside) {
+            let test = mention.file_id.and_then(|id| files_by_id.get(&id)).filter(|f| {
+                let path = f.path.to_ascii_lowercase();
+                f.is_test || path.starts_with("testing/") || path.contains("/testing/")
+            });
+            match test {
+                Some(test) => tests.push(test.path.clone()),
+                None => is_used = true,
             }
         }
-    }
-
-    // Non-identifier names cannot use the token scan, so match them with
-    // `line_contains_whole_ident` during the same single read, only in the files their
-    // candidates check, keeping line numbers instead of every file's lines.
-    let fallback_ids: crate::model::FastMap<&str, usize> = fallback_non_ident
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), wanted_ident_ids.len() + i))
-        .collect();
-    let mut fallback_needs: crate::model::FastMap<i64, Vec<(usize, &str)>> =
-        crate::model::FastMap::default();
-    if !fallback_ids.is_empty() {
-        for entry in &prefiltered_unused {
-            let s = &entry.symbol;
-            let Some((&name, &id)) = fallback_ids.get_key_value(s.name.as_str()) else {
-                continue;
-            };
-            let cands = fts_by_name.get(&s.name).map(|v| v.as_slice()).unwrap_or(&[]);
-            for &fid in std::iter::once(&s.file_id).chain(cands) {
-                fallback_needs.entry(fid).or_default().push((id, name));
-            }
+        if is_used {
+            continue;
         }
-        for needs in fallback_needs.values_mut() {
-            needs.sort_unstable();
-            needs.dedup();
+        let name = s.name.to_ascii_lowercase();
+        if tests.is_empty() {
+            rep.unused.push(entry);
+        } else if !["test_", "mock_", "stub_", "fake_", "fixture_"].iter().any(|start| name.starts_with(start)) {
+            tests.sort_unstable();
+            rep.test_only.push(crate::graph::DeadSymbolEntry { symbol: entry.symbol, test_callers: tests });
         }
     }
-    let per_file_index: crate::model::FastMap<i64, crate::model::FastMap<usize, Vec<usize>>> = code_fids
-        .par_iter()
-        .map(|&fid| {
-            let mut idx_map: crate::model::FastMap<usize, Vec<usize>> =
-                crate::model::FastMap::default();
-            let content_opt = files_by_id
-                .get(&fid)
-                .and_then(|frec| std::fs::read_to_string(repo_root.join(&frec.path)).ok());
-            if let Some(content) = content_opt {
-                if !wanted_ident_ids.is_empty() {
-                    for (idx0, line) in content.lines().enumerate() {
-                        let code_part = line.split("//").next().unwrap_or(line);
-                        let bytes = code_part.as_bytes();
-                        let len = bytes.len();
-                        let mut i = 0usize;
-                        while i < len {
-                            if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
-                                let start = i;
-                                i += 1;
-                                while i < len
-                                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                                {
-                                    i += 1;
-                                }
-                                let tok = &code_part[start..i];
-                                if let Some(&ident_id) = wanted_ident_ids.get(tok) {
-                                    let ln = idx0 + 1;
-                                    let vec = idx_map.entry(ident_id).or_default();
-                                    if vec.last().copied() != Some(ln) {
-                                        vec.push(ln);
-                                    }
-                                }
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    }
-                }
-                if let Some(needs) = fallback_needs.get(&fid) {
-                    for (idx0, line) in content.lines().enumerate() {
-                        for &(id, name) in needs {
-                            if line_contains_whole_ident(line, name) {
-                                idx_map.entry(id).or_default().push(idx0 + 1);
-                            }
-                        }
-                    }
-                }
-            }
-            (fid, idx_map)
-        })
-        .collect();
-
-    // Verify all candidates in parallel, then merge in exact original `prefiltered_unused` order.
-    enum UnusedVerdict {
-        UsedInProd,
-        TestOnly(crate::graph::DeadSymbolEntry, Vec<String>),
-        Unused(crate::graph::DeadSymbolEntry),
-    }
-    let verdicts: Vec<UnusedVerdict> = prefiltered_unused
-        .into_par_iter()
-        .map(|entry| {
-            let s = &entry.symbol;
-            let ident_id_opt = wanted_ident_ids
-                .get(&s.name)
-                .or_else(|| fallback_ids.get(s.name.as_str()))
-                .copied();
-            let cand_fids = fts_by_name
-                .get(&s.name)
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]);
-            let mut used_in_prod = false;
-            let mut test_ref_files: Vec<String> = Vec::new();
-
-            let mut check_fids: Vec<i64> = Vec::with_capacity(1 + cand_fids.len());
-            check_fids.push(s.file_id);
-            for &fid in cand_fids {
-                if fid != s.file_id {
-                    check_fids.push(fid);
-                }
-            }
-
-            for fid in check_fids {
-                let Some(frec) = files_by_id.get(&fid) else {
-                    continue;
-                };
-                if !frec.language.is_code() {
-                    continue;
-                }
-                let Some(idx_map) = per_file_index.get(&fid) else {
-                    continue;
-                };
-                let found_here = if let Some(ident_id) = ident_id_opt {
-                    idx_map.get(&ident_id).is_some_and(|lines| {
-                        if fid != s.file_id {
-                            !lines.is_empty()
-                        } else {
-                            lines
-                                .iter()
-                                .any(|&ln| ln < s.start_line || ln > s.end_line)
-                        }
-                    })
-                } else {
-                    false
-                };
-                if found_here {
-                    let pl = frec.path.to_ascii_lowercase();
-                    let is_t =
-                        frec.is_test || pl.starts_with("testing/") || pl.contains("/testing/");
-                    if is_t {
-                        if !test_ref_files.contains(&frec.path) {
-                            test_ref_files.push(frec.path.clone());
-                        }
-                    } else {
-                        used_in_prod = true;
-                        break;
-                    }
-                }
-            }
-
-            if used_in_prod {
-                UnusedVerdict::UsedInProd
-            } else if !test_ref_files.is_empty() {
-                UnusedVerdict::TestOnly(entry, test_ref_files)
-            } else {
-                UnusedVerdict::Unused(entry)
-            }
-        })
-        .collect();
-
-    let mut verified_unused = Vec::with_capacity(verdicts.len());
-    for verdict in verdicts {
-        match verdict {
-            UnusedVerdict::UsedInProd => {}
-            UnusedVerdict::TestOnly(entry, test_ref_files) => {
-                let nl = entry.symbol.name.to_ascii_lowercase();
-                let is_test_helper = nl.starts_with("test_")
-                    || nl.starts_with("mock_")
-                    || nl.starts_with("stub_")
-                    || nl.starts_with("fake_")
-                    || nl.starts_with("fixture_");
-                if !is_test_helper {
-                    rep.test_only.push(crate::graph::DeadSymbolEntry {
-                        symbol: entry.symbol,
-                        test_callers: test_ref_files,
-                    });
-                }
-            }
-            UnusedVerdict::Unused(entry) => {
-                verified_unused.push(entry);
-            }
-        }
-    }
-    rep.unused = verified_unused;
     // Also filter Rust trait impl methods and Python external-base interface overrides
     // (e.g. `NullFile(IO[str])`, `FileProxy(io.TextIOBase)`, `WindowsCoordinates(ctypes.Structure)`)
     // out of `test_only`, matching `unused`! Like `check_unused_file`, read each file ONCE and

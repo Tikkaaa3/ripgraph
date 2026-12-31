@@ -5919,41 +5919,6 @@ impl GraphStore {
             .collect())
     }
 
-    /// Find candidate files in `files_fts` whose content contains the exact identifier `ident`
-    /// (properly splitting `snake_case` into an FTS5 adjacent phrase `"a b c"` so underscores
-    /// match SQLite's `unicode61` tokenizer). Used by `dead` to detect value/callback/re-export refs.
-    pub fn fts_search_files_for_ident(&self, ident: &str, limit: usize) -> Result<Vec<i64>> {
-        let parts: Vec<String> = ident
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(|w| w.to_ascii_lowercase())
-            .collect();
-        if parts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let expr = format!("content_text : \"{}\"", parts.join(" "));
-        let mut out = Vec::new();
-        // Q4: Single cached query ordering `f.is_test ASC` (0 before 1), matching the previous
-        // two-query prod-then-test precedence identically in half the FTS work.
-        if let Ok(mut stmt) = self.conn.prepare_cached(
-            "SELECT f.id
-             FROM fts.files_fts
-             JOIN files f ON f.id = files_fts.rowid
-             WHERE files_fts MATCH ?1
-               AND f.is_test IN (0, 1)
-               AND f.language NOT IN ('markdown', 'unknown')
-             ORDER BY f.is_test ASC, bm25(files_fts), f.path
-             LIMIT ?2",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![expr, limit as i64], |r| r.get::<_, i64>(0)) {
-                for r in rows.flatten() {
-                    out.push(r);
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// Q3 / Q9: Indexed SQL equivalent of `CodeGraph::find_target_symbols`, returning up to `limit`
     /// ranked symbols without loading `all_files`, `all_symbols`, or `all_edges`.
     /// When `with_degrees` is true, uses Q1 `symbol_caller_stats` (`prod_in_deg`, `total_in_deg`)
@@ -8486,6 +8451,22 @@ impl GraphStore {
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    /// Whether a class is used without its name: the program starts in it, or it is a C# `static class` and something
+    /// calls a member, as calls of extension methods don't name the class.
+    pub(crate) fn is_used_by_member(&self, class: &Symbol, language: Language) -> Result<bool> {
+        if class.kind != SymbolKind::Class {
+            return Ok(false);
+        }
+        let may_hold_extensions = language == Language::CSharp && class.signature.contains("static ");
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM symbols m LEFT JOIN symbol_caller_stats cs ON cs.symbol_id = m.id
+             WHERE m.file_id = ?1 AND m.start_line >= ?2 AND m.end_line <= ?3 AND m.kind = 'method'
+               AND (m.name IN ('main', 'Main') OR ?4 AND cs.prod_direct + cs.test_direct > 0))",
+        )?;
+        let lines = (class.start_line as i64, class.end_line as i64);
+        Ok(stmt.query_row(params![class.file_id, lines.0, lines.1, may_hold_extensions], |r| r.get(0))?)
     }
 
     /// Q1-backed `dead` analyzer: reads precomputed `symbol_caller_stats` instead of scanning `edges`,
