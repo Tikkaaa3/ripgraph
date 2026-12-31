@@ -1,5 +1,6 @@
 use crate::model::StrCc as _;
 mod broken_files;
+mod call_cycles;
 pub mod call_result;
 pub mod callblob;
 pub mod cpp_prepass;
@@ -5419,7 +5420,22 @@ pub fn run_dead_with_limit(
     Ok(out)
 }
 
-/// Detect circular dependencies at the file or module level (`ripgraph cycles`).
+pub use call_cycles::is_function_level;
+
+/// The functions that call each other in a circle (`ripgraph cycles --level function`).
+pub fn run_call_cycles(repo_root: &Path, include_tests: bool, format: OutputFormat, auto_sync: bool) -> Result<String> {
+    let store = ensure_synced(repo_root, auto_sync)?;
+    let repo = repo_display_name(repo_root);
+    let cache_key = format!("cycles|repo={repo}|level=function|tests={include_tests}|fmt={format:?}");
+    if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
+        return Ok(cached);
+    }
+    let out = call_cycles::run(&store, &repo, include_tests, format)?;
+    let _ = store.put_cmd_cache(&cache_key, &out);
+    Ok(out)
+}
+
+/// Detect circular dependencies at the file, module or function level (`ripgraph cycles`).
 pub fn run_cycles(
     repo_root: &Path,
     level: &str,
@@ -5438,6 +5454,9 @@ pub fn run_cycles_with_options(
     format: OutputFormat,
     auto_sync: bool,
 ) -> Result<String> {
+    if is_function_level(level) {
+        return run_call_cycles(repo_root, false, format, auto_sync);
+    }
     let store = ensure_synced(repo_root, auto_sync)?;
     let is_mod = level.eq_ignore_ascii_case("module") || level.eq_ignore_ascii_case("mod");
     let level_label = if is_mod { "module" } else { "file" };

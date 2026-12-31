@@ -42,6 +42,18 @@ pub(crate) fn is_weak_use(detail: &str, to: Option<SymbolKind>) -> bool {
     }
 }
 
+/// Whether the function of a call is known: not guessed from its name, also not among the methods of the file, and not one
+/// of those that an interface may run.
+#[inline]
+pub(crate) fn is_sure_call(detail: &str, weight: f64, to: SymbolKind) -> bool {
+    match detail {
+        // The only function of a name outside of all types is no guess.
+        "unique_global" => to == SymbolKind::Function,
+        "same_file_method" | "interface_impl_method" | "overload_ambiguous" => false,
+        _ => weight >= 0.8,
+    }
+}
+
 /// How many subclasses count as much as one call in the order of `find`: it is a list of what is called, and a base class
 /// with many subclasses belongs in it, but not before all that is called more often.
 pub(crate) const SUBCLASSES_PER_CALL: usize = 4;
@@ -6459,7 +6471,7 @@ impl CodeGraph {
 
 /// Deterministic iterative Tarjan Strongly Connected Components over integer node IDs
 /// (heap-allocated call stack so arbitrarily large cyclic graphs can never overflow the stack).
-fn tarjan_sccs(nodes: &[i64], adj: &HashMap<i64, Vec<i64>>) -> Vec<Vec<i64>> {
+pub(crate) fn tarjan_sccs(nodes: &[i64], adj: &HashMap<i64, Vec<i64>>) -> Vec<Vec<i64>> {
     let mut index = 0usize;
     let mut indices: HashMap<i64, usize> = HashMap::new();
     let mut lowlink: HashMap<i64, usize> = HashMap::new();

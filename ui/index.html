@@ -466,6 +466,7 @@
         <div id="health-cycles-bar" class="bar-group" style="display:none;">
           <button data-cyc-level="file" class="btn sm primary">File Level</button>
           <button data-cyc-level="module" class="btn sm">Module Level</button>
+          <button data-cyc-level="function" class="btn sm">Function Level</button>
         </div>
       </div>
       <div id="health-body" class="scroll-body">
@@ -1812,7 +1813,9 @@ async function loadDead(){
 
 async function loadCycles(){
   const body = document.getElementById('health-body');
+  const isFn = state.cycLevel==='function';
   let cycles;
+  if(STATIC_DATA && isFn){ body.innerHTML = '<div class="card">Call cycles require running <code>ripgraph ui</code> locally.</div>'; return; }
   if(STATIC_DATA){
     cycles = state.cycLevel==='module' ? (DATA.module_cycles||[]) : (DATA.file_cycles||[]);
   } else {
@@ -1821,11 +1824,14 @@ async function loadCycles(){
     const j = await r.json();
     cycles = j.cycles || [];
   }
+  const nodes = c => isFn
+    ? c.functions.map(f=>`<button class="sym-btn" title="${esc(f.file)}:${f.line}" data-slice="${esc(f.file)}:${f.line}-${f.end_line}">${esc(f.symbol)}</button>`)
+    : c.map(f=>`<button class="sym-btn" data-select-file="${esc(f)}">${esc(f)}</button>`);
   body.innerHTML = `<div class="card">
     <h4><span>Circular Dependencies (${esc(state.cycLevel)} level)</span><span class="badge ${cycles.length?'high':'safe'}">${cycles.length} cycle(s)</span></h4>
     ${cycles.map((c,i)=>`<div class="row">
-      <span class="badge high">#${i+1} (${c.length})</span>
-      <span style="flex:1;display:flex;flex-wrap:wrap;gap:5px;align-items:center;">${c.map(f=>`<button class="sym-btn" data-select-file="${esc(f)}">${esc(f)}</button>`).join('<span style="color:var(--rose);">↔</span>')}</span>
+      <span class="badge high">#${i+1} (${nodes(c).length})</span>
+      <span style="flex:1;display:flex;flex-wrap:wrap;gap:5px;align-items:center;">${nodes(c).join('<span style="color:var(--rose);">↔</span>')}</span>
     </div>`).join('') || '<div class="muted" style="color:var(--green);">Zero circular dependencies detected!</div>'}
   </div>`;
 }

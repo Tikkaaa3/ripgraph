@@ -317,11 +317,14 @@ enum Commands {
         no_sync: bool,
     },
 
-    /// Detect circular dependencies at the file or module level via Tarjan SCC
+    /// Detect circular dependencies between files or modules, or functions that call each other in a circle
     Cycles {
-        /// Granularity: file (default) or module
+        /// Granularity: file (default), module, or function
         #[arg(long, default_value = "file")]
         level: String,
+        /// Function level: also look at test code
+        #[arg(long)]
+        include_tests: bool,
         /// Include compile-time / type-only imports (`import type`, erased interfaces, Python `TYPE_CHECKING`)
         #[arg(long)]
         include_type_only: bool,
@@ -1406,18 +1409,17 @@ fn run_cli() -> Result<()> {
         }
         Commands::Cycles {
             level,
+            include_tests,
             include_type_only,
             format,
             no_sync,
         } => {
             let (root, _) = resolve_repo_root(cli.repo)?;
-            let out = ripgraph::run_cycles_with_options(
-                &root,
-                &level,
-                include_type_only,
-                OutputFormat::from_str(&format),
-                !no_sync,
-            )?;
+            let format = OutputFormat::from_str(&format);
+            let out = match ripgraph::is_function_level(&level) {
+                true => ripgraph::run_call_cycles(&root, include_tests, format, !no_sync)?,
+                false => ripgraph::run_cycles_with_options(&root, &level, include_type_only, format, !no_sync)?,
+            };
             print!("{}", out);
         }
         Commands::Find {

@@ -2,7 +2,7 @@ use crate::call_result::CallResult;
 use crate::callblob::RawCall;
 use crate::graph::PathLink;
 use crate::model::StrCc as _;
-use crate::model::{EdgeKind, FileRecord, GraphEdge, Language, ParsedFile, Symbol, SymbolKind};
+use crate::model::{EdgeKind, FastMap, FileRecord, GraphEdge, Language, ParsedFile, Symbol, SymbolKind};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::borrow::Cow;
@@ -31,6 +31,16 @@ fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Ve
         call.result = crate::call_result::at(&results, i);
     }
     Ok(())
+}
+
+/// A place where a function calls another one.
+pub(crate) struct FunctionCall {
+    pub from: i64,
+    pub line: usize,
+    pub to: i64,
+    /// See `is_sure_call`.
+    pub sure: bool,
+    pub has_overloads: bool,
 }
 
 /// Methods that run when their type is built: a call names the type instead.
@@ -6841,7 +6851,7 @@ impl GraphStore {
 
     /// Slim symbol loader for impact neighborhood hydration: skips `s.doc` (only `target.doc` is
     /// ever read during impact) and avoids `JOIN files` when a batch `file_cache` is available.
-    fn symbols_by_ids_slim(
+    pub(crate) fn symbols_by_ids_slim(
         &self,
         ids: &[i64],
         file_cache: Option<&HashMap<i64, FileRecord>>,
@@ -8496,6 +8506,37 @@ impl GraphStore {
             });
         }
         Ok(out)
+    }
+
+    /// The calls between functions by their places, with all functions that each one may be for.
+    pub(crate) fn calls_between_functions(&self, include_tests: bool) -> Result<Vec<FunctionCall>> {
+        let mut functions: FastMap<i64, (SymbolKind, bool)> = FastMap::default();
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.kind, f.language FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.kind IN ('function', 'method') AND (?1 OR NOT s.is_test AND NOT f.is_test)",
+        )?;
+        let mut rows = stmt.query([include_tests])?;
+        while let Some(r) = rows.next()? {
+            let has_overloads = !matches!(Language::from_str(r.get_ref(2)?.as_str()?), Language::C | Language::Go);
+            functions.insert(r.get(0)?, (SymbolKind::from_str(r.get_ref(1)?.as_str()?), has_overloads));
+        }
+        let details: FastMap<i64, String> =
+            self.conn.prepare("SELECT id, text FROM edge_details")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut stmt = self.conn.prepare("SELECT src_symbol_id, dst_symbol_id, line, weight, detail_id FROM edges WHERE kind = ?1")?;
+        let mut rows = stmt.query([EdgeKind::Calls.as_code()])?;
+        let mut calls = Vec::new();
+        while let Some(r) = rows.next()? {
+            let (Some(from), Some(to)) = (r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?) else { continue };
+            let Some(&(kind, has_overloads)) = functions.get(&to).filter(|_| functions.contains_key(&from)) else { continue };
+            let detail = details.get(&r.get(4)?).map_or("", |d| d.as_str());
+            let sure = crate::graph::is_sure_call(detail, r.get(3)?, kind);
+            // Of the guesses, only an overload can be what a sure call means.
+            if sure || detail == "overload_ambiguous" {
+                calls.push(FunctionCall { from, line: r.get::<_, Option<i64>>(2)?.unwrap_or(0) as usize, to, sure, has_overloads });
+            }
+        }
+        calls.sort_unstable_by_key(|call| (call.from, call.line, call.to));
+        Ok(calls)
     }
 
     /// Entrypoint lines for `report` without loading all symbols.

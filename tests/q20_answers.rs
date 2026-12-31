@@ -210,6 +210,79 @@ fn a_class_has_the_callees_of_its_constructors_and_fields() {
     assert!(!text("A.java:Page", ImpactDirection::Callers).contains("Callees"));
 }
 
+/// The functions of each circle, and the calls of the shortest one.
+fn call_cycles(root: &Path, include_tests: bool) -> Vec<(Vec<String>, Vec<String>)> {
+    let answer: Value = serde_json::from_str(&ripgraph::run_call_cycles(root, include_tests, OutputFormat::Json, false).unwrap()).unwrap();
+    let texts = |list: &Value, text: fn(&Value) -> String| list.as_array().unwrap().iter().map(text).collect();
+    let function = |f: &Value| format!("{}:{} {}", f["file"].as_str().unwrap(), f["line"], f["symbol"].as_str().unwrap());
+    let step = |s: &Value| format!("{} -> {} at {}", s["from"].as_str().unwrap(), s["to"].as_str().unwrap(), s["line"]);
+    let cycles = answer["cycles"].as_array().unwrap();
+    assert_eq!(answer["count"], cycles.len());
+    cycles.iter().map(|c| (texts(&c["functions"], function), texts(&c["shortest_circle"], step))).collect()
+}
+
+fn functions_in_cycles(files: &[(&str, &str)]) -> Vec<Vec<String>> {
+    call_cycles(index(files).path(), false).into_iter().map(|(functions, _)| functions).collect()
+}
+
+#[test]
+fn functions_that_call_each_other_in_a_circle() {
+    let tmp = index(&[
+        ("a.py", "from b import atom\n\ndef expr(s):\n    expr(s)\n    return term(s)\n\ndef term(s):\n    return atom(s) or atom(s)\n"),
+        ("b.py", "import a\nfrom a import expr, term\n\ndef atom(s):\n    if s:\n        return expr(s)\n    return term(s)\n"),
+        ("c.py", "from a import expr\n\ndef parse(s):\n    return expr(s)\n\ndef walk(n):\n    walk(n - 1)\n"),
+        ("test_a.py", "def test_one():\n    test_two()\n\ndef test_two():\n    test_one()\n"),
+    ]);
+    let circle = (
+        ["a.py:3 expr", "a.py:7 term", "b.py:4 atom"].map(String::from).to_vec(),
+        ["term -> atom at 8", "atom -> term at 7"].map(String::from).to_vec(),
+    );
+    // `parse` only leads there, and `walk` calls only itself.
+    assert_eq!(call_cycles(tmp.path(), false), [circle.clone()]);
+    let with_tests = call_cycles(tmp.path(), true);
+    assert_eq!(with_tests.len(), 2);
+    assert_eq!(with_tests[0], circle);
+    assert_eq!(with_tests[1].0, ["test_a.py:1 test_one", "test_a.py:4 test_two"]);
+
+    let text = |format| ripgraph::run_cycles(tmp.path(), "function", format, false).unwrap();
+    assert!(text(OutputFormat::Xml).contains("circle=\"term:8 -> atom:7 -> term\">\n    a.py:3 expr\n"), "{}", text(OutputFormat::Xml));
+    assert!(text(OutputFormat::Markdown).contains("1. (3 functions) `term:8 -> atom:7 -> term`\n"), "{}", text(OutputFormat::Markdown));
+}
+
+#[test]
+fn a_call_that_fits_several_overloads_closes_no_circle() {
+    let copy = "class Copy {\n  static long copy(In in, Out out) { return copy(in, out, 8); }\n  static long copy(In in, Out out, int size) { return copy(in, out, new byte[size]); }\n  static long copy(In in, Out out, byte[] buffer) { return in.read(buffer); }\n}\n";
+    assert!(functions_in_cycles(&[("Copy.java", copy)]).is_empty());
+    let filter = "abstract class Filter {\n  boolean accept(File file) { return accept(file.getParentFile(), file.getName()); }\n  boolean accept(File dir, String name) { return accept(new File(dir, name)); }\n}\n";
+    assert_eq!(functions_in_cycles(&[("Filter.java", filter)]), [["Filter.java:2 Filter::accept", "Filter.java:3 Filter::accept"]]);
+}
+
+#[test]
+fn a_guess_by_the_name_closes_no_circle() {
+    let ruby = "class Error\n  def call(env)\n    respond(env)\n  end\n\n  def respond(env)\n    @app.call(env)\n  end\n\n  def one\n    two\n  end\n\n  def two\n    self.one\n  end\nend\n";
+    assert_eq!(functions_in_cycles(&[("error.rb", ruby)]), [["error.rb:10 Error::one", "error.rb:14 Error::two"]]);
+}
+
+#[test]
+fn a_circle_in_c_goes_through_the_function_of_each_platform() {
+    let files = [
+        ("step.h", "int eval_node(int n);\nint reduce_node(int n);\n"),
+        ("eval.c", "#include \"step.h\"\nint eval_node(int n) {\n  return reduce_node(n);\n}\n"),
+        (
+            "reduce.c",
+            "#include \"step.h\"\n#ifdef __linux__\nstatic int step(int n) {\n  return eval_node(n - 1);\n}\n#else\nstatic int step(int n) {\n  return eval_node(n - 2);\n}\n#endif\nint reduce_node(int n) {\n  return n ? step(n) : 0;\n}\n",
+        ),
+    ];
+    // `eval_node` and `reduce_node` are in another file each, where only their name leads: it is the only one.
+    assert_eq!(functions_in_cycles(&files), [["eval.c:2 eval_node", "reduce.c:3 step", "reduce.c:7 step", "reduce.c:11 reduce_node"]]);
+}
+
+#[test]
+fn constructors_on_one_line_are_not_the_same_function() {
+    let php = "<?php\nclass A {\n  function __construct($b) { $b->run(); }\n}\nclass B {\n  function __construct() { $this->run(); }\n  function run() { return new A(new B()); }\n}\n";
+    assert_eq!(functions_in_cycles(&[("a.php", php)]), [["a.php:6 B::__construct", "a.php:7 B::run"]]);
+}
+
 #[test]
 fn an_answer_saved_by_another_version_is_not_used() {
     let tmp = index(&[("a.py", "def f():\n    pass\n")]);
