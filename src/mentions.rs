@@ -2,16 +2,19 @@
 //! parser sees it: by its name in a string, in a template, in a build script. `dead` looks here before it says that
 //! nothing uses a symbol.
 
-use crate::model::{FastMap, FastSet, FileRecord, Language};
+use crate::model::{FastMap, FastSet, FileRecord, Language, Symbol};
+use memchr::memmem;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The lines of one file that name something.
-pub(crate) struct Mention {
+/// A file that names something.
+struct Mention<'f> {
     /// None: the index does not have the file.
-    pub file_id: Option<i64>,
-    pub lines: Vec<usize>,
+    file: Option<&'f FileRecord>,
+    first_line: usize,
+    last_line: usize,
 }
 
 /// Files that ripgraph has no parser for, but whose code can use that of the others: templates, build scripts, and the
@@ -33,28 +36,48 @@ fn is_other_code(path: &str) -> bool {
 /// The code that the index does not have, also because a file is too large for it.
 fn other_code(repo_root: &Path, indexed: &HashMap<i64, FileRecord>) -> Vec<PathBuf> {
     let indexed: FastSet<&str> = indexed.values().map(|f| f.path.as_str()).collect();
+    let is_wanted = |entry: &ignore::DirEntry| {
+        let path = entry.path().strip_prefix(repo_root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+        entry.file_type().is_some_and(|t| t.is_file()) && is_other_code(&path) && !indexed.contains(path.as_str())
+    };
     let root = repo_root.to_path_buf();
-    let walk = ignore::WalkBuilder::new(repo_root).hidden(false).filter_entry(move |entry| !crate::git::walk_skips(&root, entry)).build();
-    let files = walk.flatten().filter(|entry| entry.file_type().is_some_and(|t| t.is_file())).map(|entry| entry.into_path());
-    files
-        .filter(|path| {
-            let path = path.strip_prefix(repo_root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-            is_other_code(&path) && !indexed.contains(path.as_str())
+    let walk = ignore::WalkBuilder::new(repo_root).hidden(false).filter_entry(move |entry| !crate::git::walk_skips(&root, entry)).build_parallel();
+    let (found, files) = std::sync::mpsc::channel();
+    walk.run(|| {
+        let found = found.clone();
+        Box::new(move |entry| {
+            if let Ok(entry) = entry {
+                if is_wanted(&entry) {
+                    let _ = found.send(entry.into_path());
+                }
+            }
+            ignore::WalkState::Continue
         })
-        .collect()
+    });
+    drop(found);
+    files.into_iter().collect()
+}
+
+pub(crate) fn is_test_file(file: &FileRecord) -> bool {
+    let path = file.path.to_ascii_lowercase();
+    file.is_test || path.starts_with("testing/") || path.contains("/testing/")
+}
+
+fn before_mark<'a>(line: &'a [u8], mark: &[u8]) -> &'a [u8] {
+    memmem::find(line, mark).map_or(line, |at| &line[..at])
 }
 
 /// The part of a line that is no comment.
-fn without_comment(line: &str, language: Language) -> &str {
-    let text = line.trim_start();
+fn without_comment(line: &[u8], language: Language) -> &[u8] {
+    let text = line.trim_ascii_start();
     match language {
         Language::Markdown | Language::Unknown => line,
-        Language::Python | Language::Ruby | Language::Shell | Language::PowerShell if text.starts_with('#') => "",
-        Language::Python | Language::Ruby | Language::Shell | Language::PowerShell => line.split(" # ").next().unwrap_or(line),
-        _ if text.starts_with("/*") => text.split_once("*/").map_or("", |(_, code)| code),
+        Language::Python | Language::Ruby | Language::Shell | Language::PowerShell if text.starts_with(b"#") => b"",
+        Language::Python | Language::Ruby | Language::Shell | Language::PowerShell => before_mark(line, b" # "),
+        _ if text.starts_with(b"/*") => memmem::find(text, b"*/").map_or(b"", |at| &text[at + 2..]),
         // The middle of a block comment. `*p = f;` is code.
-        _ if text.starts_with("* ") || text.starts_with("*/") || text == "*" => "",
-        _ => line.split("//").next().unwrap_or(line),
+        _ if text.starts_with(b"* ") || text.starts_with(b"*/") || text == b"*" => b"",
+        _ => before_mark(line, b"//"),
     }
 }
 
@@ -63,16 +86,15 @@ fn is_word(b: u8) -> bool {
 }
 
 /// The names of `words` in a line. A name can also start with a mark (`$emit`, `#run`) or end with one (`valid?`).
-fn words_in(code: &str, words: &FastMap<&str, usize>, mut found: impl FnMut(usize)) {
-    let bytes = code.as_bytes();
+fn words_in(code: &[u8], words: &FastMap<&[u8], usize>, mut found: impl FnMut(usize)) {
     let mut at = 0;
-    while at < bytes.len() {
-        if !is_word(bytes[at]) {
+    while at < code.len() {
+        if !is_word(code[at]) {
             at += 1;
             continue;
         }
         let start = at;
-        while at < bytes.len() && is_word(bytes[at]) {
+        while at < code.len() && is_word(code[at]) {
             at += 1;
         }
         let mut look_up = |from: usize, to: usize| {
@@ -81,10 +103,10 @@ fn words_in(code: &str, words: &FastMap<&str, usize>, mut found: impl FnMut(usiz
             }
         };
         look_up(start, at);
-        if start > 0 && matches!(bytes[start - 1], b'$' | b'#') {
+        if start > 0 && matches!(code[start - 1], b'$' | b'#') {
             look_up(start - 1, at);
         }
-        if matches!(bytes.get(at), Some(b'?' | b'!')) {
+        if matches!(code.get(at), Some(b'?' | b'!')) {
             look_up(start, at + 1);
         }
     }
@@ -95,42 +117,59 @@ fn written(name: &str) -> &str {
     name.strip_suffix('=').filter(|name| !name.is_empty()).unwrap_or(name)
 }
 
-pub(crate) struct Mentions<'n>(FastMap<&'n str, Vec<Mention>>);
+pub(crate) struct Mentions<'n>(FastMap<&'n str, Vec<Mention<'n>>>);
 
 impl Mentions<'_> {
-    pub(crate) fn of(&self, name: &str) -> &[Mention] {
-        self.0.get(written(name)).map_or(&[], |mentions| mentions)
+    /// The files that name the symbol outside of its own lines. None: a file that the index does not have.
+    pub(crate) fn files_of<'a>(&'a self, symbol: &'a Symbol) -> impl Iterator<Item = Option<&'a FileRecord>> {
+        let mentions = self.0.get(written(&symbol.name)).map_or(&[][..], |mentions| mentions);
+        let outside = |m: &&Mention| {
+            let is_own = m.file.is_some_and(|f| f.id == symbol.file_id);
+            !is_own || m.first_line < symbol.start_line || m.last_line > symbol.end_line
+        };
+        mentions.iter().filter(outside).map(|m| m.file)
     }
 }
 
-/// Where the code of the repository has each of `names`, comments left out.
-pub(crate) fn find<'n>(repo_root: &Path, names: &'n [String], indexed: &HashMap<i64, FileRecord>) -> Mentions<'n> {
+/// Where the code of the repository has each of `names`, comments left out. A name that two files outside of tests have is
+/// used, whichever file its symbol is in, so the others are left out.
+pub(crate) fn find<'n>(repo_root: &Path, names: &'n [String], indexed: &'n HashMap<i64, FileRecord>) -> Mentions<'n> {
     let mut texts: Vec<&str> = names.iter().map(|name| written(name)).collect();
     texts.sort_unstable();
     texts.dedup();
     if texts.is_empty() {
         return Mentions(FastMap::default());
     }
+    let users: Vec<AtomicUsize> = texts.iter().map(|_| AtomicUsize::new(0)).collect();
     let is_plain = |text: &str| text.strip_prefix(['$', '#']).unwrap_or(text).trim_end_matches(['?', '!']).bytes().all(is_word);
-    let (plain, others): (Vec<_>, Vec<_>) = texts.iter().enumerate().map(|(i, text)| (*text, i)).partition(|(text, _)| is_plain(text));
-    let words: FastMap<&str, usize> = plain.into_iter().collect();
+    let (plain, others): (Vec<_>, Vec<_>) = texts.iter().enumerate().map(|(i, text)| (text.as_bytes(), i)).partition(|(_, i)| is_plain(texts[*i]));
+    let words: FastMap<&[u8], usize> = plain.into_iter().collect();
+    let others: Vec<(memmem::Finder, usize)> = others.into_iter().map(|(text, i)| (memmem::Finder::new(text), i)).collect();
 
-    let mut files: Vec<(Option<i64>, PathBuf, Language)> =
-        indexed.values().filter(|f| f.language.is_code()).map(|f| (Some(f.id), repo_root.join(&f.path), f.language)).collect();
+    let mut files: Vec<(Option<&FileRecord>, PathBuf, Language)> =
+        indexed.values().filter(|f| f.language.is_code()).map(|f| (Some(f), repo_root.join(&f.path), f.language)).collect();
     files.extend(other_code(repo_root, indexed).into_iter().map(|path| (None, path, Language::Unknown)));
     let mentions: Vec<Vec<(usize, Mention)>> = files
         .par_iter()
-        .map(|(file_id, path, language)| {
+        .map(|(file, path, language)| {
+            let is_test = file.is_some_and(is_test_file);
             let bytes = std::fs::read(path).unwrap_or_default();
-            let mut lines: FastMap<usize, Vec<usize>> = FastMap::default();
-            for (at, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+            let others: Vec<_> = others.iter().filter(|(text, _)| text.find(&bytes).is_some()).collect();
+            let mut found: FastMap<usize, Mention> = FastMap::default();
+            for (at, line) in bytes.split(|b| *b == b'\n').enumerate() {
                 let code = without_comment(line, *language);
-                words_in(code, &words, |name| lines.entry(name).or_default().push(at + 1));
-                for &(_, name) in others.iter().filter(|(text, _)| code.contains(text)) {
-                    lines.entry(name).or_default().push(at + 1);
-                }
+                let mut add = |name: usize| match found.get_mut(&name) {
+                    Some(mention) => mention.last_line = at + 1,
+                    None if users[name].load(Ordering::Relaxed) >= 2 => {}
+                    None => {
+                        users[name].fetch_add(!is_test as usize, Ordering::Relaxed);
+                        found.insert(name, Mention { file: *file, first_line: at + 1, last_line: at + 1 });
+                    }
+                };
+                words_in(code, &words, &mut add);
+                others.iter().filter(|(text, _)| text.find(code).is_some()).for_each(|(_, name)| add(*name));
             }
-            lines.into_iter().map(|(name, lines)| (name, Mention { file_id: *file_id, lines })).collect()
+            found.into_iter().collect()
         })
         .collect();
     let mut by_text: FastMap<&str, Vec<Mention>> = FastMap::default();
@@ -145,9 +184,9 @@ mod tests {
     use super::*;
 
     fn found(code: &str, names: &[&str]) -> Vec<String> {
-        let words: FastMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+        let words: FastMap<&[u8], usize> = names.iter().enumerate().map(|(i, n)| (n.as_bytes(), i)).collect();
         let mut out = Vec::new();
-        words_in(code, &words, |i| out.push(names[i].to_string()));
+        words_in(code.as_bytes(), &words, |i| out.push(names[i].to_string()));
         out
     }
 
@@ -164,15 +203,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("page.erb"), "<% user.name = 'x' %>\n").unwrap();
         let names = ["name".to_string(), "name=".to_string(), "age=".to_string()];
-        let mentions = find(&dir, &names, &HashMap::new());
+        let none = HashMap::new();
+        let mentions = find(&dir, &names, &none);
         std::fs::remove_dir_all(&dir).unwrap();
-        let lines = |name: &str| mentions.of(name).iter().flat_map(|m| m.lines.clone()).collect::<Vec<_>>();
-        assert_eq!((lines("name"), lines("name="), lines("age=")), (vec![1], vec![1], vec![]));
+        let lines = |name: &str| mentions.0.get(written(name)).map_or(0, |m| m[0].first_line);
+        assert_eq!((lines("name"), lines("name="), lines("age=")), (1, 1, 0));
     }
 
     #[test]
     fn comments_name_nothing() {
-        let code = |line, language| without_comment(line, language);
+        let code = |line: &'static str, language| std::str::from_utf8(without_comment(line.as_bytes(), language)).unwrap();
         assert_eq!(code("x = f() # calls g", Language::Python), "x = f()");
         assert_eq!(code("  # g", Language::Ruby), "");
         assert_eq!(code("puts \"#{g}\"", Language::Ruby), "puts \"#{g}\"");

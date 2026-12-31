@@ -1135,6 +1135,15 @@ pub struct SymbolLiteRow<'a> {
     pub is_test: bool,
 }
 
+/// Which exported symbols an audit of unused code has.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ExportedCode {
+    None,
+    /// Those that nothing uses, without those that only tests use.
+    Unused,
+    All,
+}
+
 pub struct GraphStore {
     conn: Connection,
     pub db_path: PathBuf,
@@ -8591,20 +8600,21 @@ impl GraphStore {
         std::collections::HashSet<String>,
         std::collections::HashSet<String>,
     )> {
-        self.compute_dead_code_sql_inner(path_prefix, include_exported, kind_filter, false)
+        let exported = if include_exported { ExportedCode::All } else { ExportedCode::None };
+        self.compute_dead_code_sql_inner(path_prefix, exported, kind_filter, false)
     }
 
     /// Q1-backed `dead` summary for `run_report` matching `CodeGraph::find_dead_symbols(None, false, None)`
     /// byte-for-byte without loading `all_edges()` or building `CodeGraph`.
     pub(crate) fn compute_dead_code_for_report(&self) -> Result<crate::graph::DeadCodeReport> {
-        let (rep, _, _, _) = self.compute_dead_code_sql_inner(None, false, None, true)?;
+        let (rep, _, _, _) = self.compute_dead_code_sql_inner(None, ExportedCode::None, None, true)?;
         Ok(rep)
     }
 
-    fn compute_dead_code_sql_inner(
+    pub(crate) fn compute_dead_code_sql_inner(
         &self,
         path_prefix: Option<&str>,
-        include_exported: bool,
+        exported_code: ExportedCode,
         kind_filter: Option<SymbolKind>,
         report_mode: bool,
     ) -> Result<(
@@ -8839,7 +8849,7 @@ impl GraphStore {
                    AND s.kind NOT IN ('heading', 'module')
                    AND f.language != 'sql'",
             );
-            if !include_exported {
+            if exported_code == ExportedCode::None {
                 sql.push_str(" AND s.exported = 0");
             }
             if let Some(kf) = kind_filter {
@@ -8912,6 +8922,9 @@ impl GraphStore {
                 let test_direct: i64 = r.get(14)?;
                 let test_import: i64 = r.get(15)?;
                 let has_test = test_direct > 0 || (is_type_or_const && test_import > 0);
+                if has_test && exported && exported_code != ExportedCode::All {
+                    continue;
+                }
                 let sym = Symbol {
                     id,
                     file_id,

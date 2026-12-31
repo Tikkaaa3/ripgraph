@@ -4424,8 +4424,9 @@ pub fn run_dead_with_limit(
     if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
         return Ok(cached);
     }
+    let exported = if include_exported { store::ExportedCode::All } else { store::ExportedCode::Unused };
     let (mut rep, files_by_id, known_py_classes, known_ts_classes) =
-        store.compute_dead_code_sql(path_prefix, true, kind_filter)?;
+        store.compute_dead_code_sql_inner(path_prefix, exported, kind_filter, false)?;
     let mut unused = Vec::with_capacity(rep.unused.len());
     for entry in std::mem::take(&mut rep.unused) {
         let s = &entry.symbol;
@@ -5165,15 +5166,10 @@ pub fn run_dead_with_limit(
     rep.unused = Vec::new();
     for entry in prefiltered_unused {
         let s = &entry.symbol;
-        let outside = |m: &&mentions::Mention| m.file_id != Some(s.file_id) || m.lines.iter().any(|&l| l < s.start_line || l > s.end_line);
         let mut tests: Vec<String> = Vec::new();
         let mut is_used = false;
-        for mention in mentions.of(&s.name).iter().filter(outside) {
-            let test = mention.file_id.and_then(|id| files_by_id.get(&id)).filter(|f| {
-                let path = f.path.to_ascii_lowercase();
-                f.is_test || path.starts_with("testing/") || path.contains("/testing/")
-            });
-            match test {
+        for file in mentions.files_of(s) {
+            match file.filter(|f| mentions::is_test_file(f)) {
                 Some(test) => tests.push(test.path.clone()),
                 None => is_used = true,
             }
