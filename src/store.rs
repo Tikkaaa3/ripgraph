@@ -5384,6 +5384,11 @@ impl GraphStore {
             .unwrap_or(0))
     }
 
+    /// Another version of the program may answer differently, so each has its own saved answers.
+    fn versioned(key: &str) -> String {
+        format!("{}|{key}", env!("CARGO_PKG_VERSION"))
+    }
+
     /// Look up a cached command output valid for the current `graph_gen` (Phase 5.4).
     pub fn get_cmd_cache(&self, key: &str) -> Result<Option<String>> {
         let gen = self.graph_gen()?;
@@ -5394,7 +5399,7 @@ impl GraphStore {
             .conn
             .query_row(
                 "SELECT payload FROM cmd_cache WHERE key = ?1 AND graph_gen = ?2",
-                params![key, gen],
+                params![Self::versioned(key), gen],
                 |r| r.get(0),
             )
             .optional()?;
@@ -5418,7 +5423,7 @@ impl GraphStore {
         self.conn.execute(
             "INSERT INTO cmd_cache (key, graph_gen, payload) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET graph_gen = excluded.graph_gen, payload = excluded.payload",
-            params![key, gen, payload.as_bytes()],
+            params![Self::versioned(key), gen, payload.as_bytes()],
         )?;
         Ok(())
     }
