@@ -660,3 +660,38 @@ fn sync_follows_the_types_that_fit_a_go_interface() {
     assert!(!change("step/step.go", &step("Step()")), "the interface in the interface asks for another method");
     assert!(change("step/step.go", &step("")), "it asks for nothing");
 }
+
+/// TypeScript: a call on a declared type reaches the functions of its objects, in files that do not name what changed.
+#[test]
+fn sync_follows_the_declared_type_of_a_typescript_object() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let types = |member: &str| format!("export interface Control {{\n  {member}\n}}\n");
+    let made = |from: &str, of: &str, body: &str| {
+        format!("import type {{ Control }} from './{from}'\n\nexport const made{of} = {{ {body} }}\n\nfunction begin() {{}}\n\nexport const other: Control = {{}}\n")
+    };
+    write(root, "types.ts", &types("start: () => void"));
+    write(root, "dial.ts", &types("start: () => void"));
+    let user = "import type { Control } from './types'\n\nexport function use(control: Control) {\n  control.start()\n}\n";
+    write(root, "use.ts", user);
+    write(root, "made.ts", &made("types", "", "start() {}"));
+    index_repo(root, 0, true).unwrap();
+    let reached = |calls: Vec<(String, String, String)>| {
+        let mut to: Vec<String> = calls.into_iter().filter(|(from, ..)| from == "use.ts").map(|(.., to)| to).collect();
+        to.sort();
+        to
+    };
+    let change = |file: &str, text: &str| {
+        write(root, file, text);
+        reached(synced_calls(root, &[file]))
+    };
+    assert_eq!(reached(edges(root, "calls")), ["Control::start"]);
+    assert_eq!(change("made.ts", &made("types", ": Control", "start() {}")), ["Control::start", "made::start"].map(String::from));
+    assert_eq!(change("use.ts", &format!("{user}\n// edited\n")), ["Control::start", "made::start"].map(String::from), "only the call changed");
+    assert_eq!(change("made.ts", &made("dial", ": Control", "start() {}")), ["Control::start"], "the type of another file");
+    assert_eq!(change("made.ts", &made("types", ": Control", "start: begin")), ["Control::start", "begin"].map(String::from));
+    assert_eq!(change("made.ts", &made("types", ": Control", "stop: begin")), ["Control::start"]);
+    assert_eq!(change("made.ts", &made("types", ": Control", "start: () => {}")), ["Control::start", "made::start"].map(String::from));
+    change("types.ts", &types("stop: () => void"));
+    assert_eq!(change("types.ts", &types("start(): void")), ["Control::start", "made::start"].map(String::from));
+}

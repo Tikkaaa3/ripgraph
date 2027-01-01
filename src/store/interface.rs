@@ -370,12 +370,13 @@ pub(super) fn php_return_type(sig: &str, doc: &str) -> Option<String> {
         .then(|| ty.to_owned())
 }
 
-/// Whether it is a method that a Go interface or a Rust trait declares without a body.
+/// Whether it is a method that a Go interface, a Rust trait or a TypeScript `type` declares without a body, or a member of
+/// a TypeScript interface that holds a function.
 pub(super) fn is_abstract(lang: Language, kind: SymbolKind, sig: &str) -> bool {
     kind == SymbolKind::Method
         && match lang {
             Language::Go => !sig.starts_with("func "),
-            Language::Rust => sig.ends_with(';'),
+            Language::Rust | Language::TypeScript | Language::Tsx => sig.ends_with(';'),
             _ => false,
         }
 }

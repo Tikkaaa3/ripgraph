@@ -125,6 +125,18 @@ impl<'a> Repo<'a> {
     }
 }
 
+impl<'a> Repo<'a> {
+    /// TypeScript: the functions that objects have for the method `of` of the type `class`, or for one that a type below it
+    /// inherits: `useValue` in `const by: OverrideBy = { useValue () {} }`. `file` has the call.
+    fn in_ts_objects(&self, file: i64, class: Option<i64>, of: &'a ResolverSymbol) -> impl Iterator<Item = &'a ResolverSymbol> + use<'_, 'a> {
+        let mut types: Vec<i64> = class.into_iter().collect();
+        add_all(&mut types, self.resolved_subs_by_sym_id);
+        let types = types.into_iter().filter_map(|id| self.sym_by_id.get(&id));
+        let functions = types.flat_map(|ty| self.ts_members.get(&(ty.file_id, ty.qualified_name(), of.name()))).flatten();
+        functions.filter_map(move |(id, is_local)| self.sym_by_id.get(id).copied().filter(|function| !is_local || function.file_id == file))
+    }
+}
+
 /// The overrides in subclasses that a call of a base method can reach.
 pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let &Call { file, src_sym, src_sym_id, src_is_test, anon_super, .. } = cx;
@@ -207,7 +219,8 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 if existing_ids.contains(&ov.id) || Some(ov.id) == src_sym_id || ov.is_kt_ext() || other_overload(dst, ov) || is_on_self && is_beside(ov) {
                     return true;
                 }
-                let Some(df) = file_by_id.get(&ov.file_id) else {
+                // `interface Shop extends Store { open: () => void }` has no code for it.
+                let Some(df) = file_by_id.get(&ov.file_id).filter(|_| !ov.is_abstract) else {
                     return true;
                 };
                 if !languages_compatible(src_file.language, df.language) || (!src_is_test && (ov.is_test || df.is_test)) {
@@ -218,6 +231,10 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // C++: the name of a class in a namespace is not the one a subclass gives.
             let by_owner = by_name || src_file.language.is_c() && found.dispatch_type.is_none();
             let root = found.dispatch_class_id.filter(|_| !by_name).or_else(|| by_owner.then(|| repo.cpp_owner(dst)).flatten());
+            if src_file.language.is_js() && !repo.ts_members.is_empty() {
+                let owner = || repo.sym_by_file_qname.get(&(dst.file_id, base_owner)).map(|owner| owner.id);
+                repo.in_ts_objects(*file.file_id, found.dispatch_class_id.or_else(owner), dst).all(&mut add);
+            }
             if is_rust {
                 // A type that has the trait runs its own method, and here it has none.
                 let is_trait = |id: i64| repo.sym_by_id.get(&id).is_none_or(|class| class.kind == SymbolKind::Trait);
@@ -225,12 +242,12 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                     repo.rust_implementations(dst, base_owner).all(add);
                 }
             } else if let Some(root_cls_id) = root {
-                if !resolved_subs_by_sym_id.contains_key(&root_cls_id) {
-                    continue;
-                }
-                let mut classes: Vec<(i64, usize)> = vec![(root_cls_id, 0)];
+                let mut classes: Vec<(i64, usize)> = Vec::new();
                 let mut visited_ids: HashSet<i64> = HashSet::new();
-                visited_ids.insert(root_cls_id);
+                if resolved_subs_by_sym_id.contains_key(&root_cls_id) {
+                    classes.push((root_cls_id, 0));
+                    visited_ids.insert(root_cls_id);
+                }
                 let mut at = 0;
                 'walk: while let Some(&(cur_id, depth)) = classes.get(at) {
                     at += 1;
@@ -248,11 +265,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                         classes.push((sub_id, depth + 1));
                     }
                 }
-            } else {
-                let root_type = found.dispatch_type.as_deref().unwrap_or(base_owner);
-                let Some(classes) = repo.subclasses_below.of(root_type, subclasses_by_base) else {
-                    continue;
-                };
+            } else if let Some(classes) = repo.subclasses_below.of(found.dispatch_type.as_deref().unwrap_or(base_owner), subclasses_by_base) {
                 // A test class has thousands of subclasses, and few of them have a method of the name.
                 // A Ruby `name=` is only known by its class.
                 let named = syms_by_name.get(dst.name()).unwrap_or_default();

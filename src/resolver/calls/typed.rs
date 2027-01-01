@@ -1480,6 +1480,10 @@ pub(super) fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mu
             };
             let mut prod_list = prod_list;
             narrow(&mut prod_list);
+            // TypeScript: of a class and a `type` with this name in other files, the class has the code.
+            if src_file.language.is_js() && prod_list.iter().any(|s| !s.is_abstract) {
+                prod_list.retain(|s| !s.is_abstract);
+            }
             let exported_prod: Vec<&&ResolverSymbol> = prod_list
                 .iter()
                 .copied()

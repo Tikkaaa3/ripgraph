@@ -60,6 +60,12 @@ pub fn is_nested_sig(sig: &str) -> bool {
     sig.starts_with("@nested ") || sig.starts_with("@escaping ")
 }
 
+/// Whether a method in this file is only a header: in Rust and TypeScript the signature ends with `;` then.
+pub(crate) fn is_header_only(path: &str, signature: &str) -> bool {
+    let language = || path.rsplit_once('.').map_or(Language::Unknown, |(_, ending)| Language::from_extension(ending));
+    signature.ends_with(';') && matches!(language(), Language::Rust | Language::TypeScript | Language::Tsx)
+}
+
 /// `@overloads:4 ` before the signature of a TypeScript function: its overload headers begin 4 lines above it.
 pub(crate) const OVERLOADS: &str = "@overloads:";
 
@@ -583,6 +589,15 @@ impl ParsedSymbol {
         };
         let marker = self.signature.len().checked_sub(*cut_len).and_then(|n| self.signature.get(..n));
         std::borrow::Cow::Owned(format!("{}{full}", marker.unwrap_or("")))
+    }
+
+    /// Ends a TypeScript header without code as `is_header_only` wants it.
+    pub(crate) fn mark_header_only(&mut self) {
+        self.signature.push(';');
+        if let Some((cut_len, full)) = self.long_header.as_deref_mut() {
+            *cut_len += 1;
+            full.push(';');
+        }
     }
 }
 

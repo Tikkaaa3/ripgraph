@@ -21,7 +21,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "183";
+const SCHEMA_VERSION: &str = "184";
 
 /// `Symbol::first_line` of the row `s`. The number comes after `OVERLOADS`.
 const FIRST_LINE: &str = "s.start_line - CASE WHEN s.signature GLOB '@overloads:*' THEN CAST(substr(s.signature, 12) AS INTEGER) ELSE 0 END";
@@ -8457,7 +8457,7 @@ impl GraphStore {
                     || (kind == SymbolKind::Method
                         && (sig.starts_with("override ") || sig.contains(" override ")))
                     || file_path.ends_with(".d.ts")
-                    || (kind == SymbolKind::Method && file_path.ends_with(".rs") && sig.ends_with(';'))
+                    || (kind == SymbolKind::Method && crate::model::is_header_only(file_path, sig))
                     || name == "_"
                     || (name.starts_with('[') && name.ends_with(']'))
                 {

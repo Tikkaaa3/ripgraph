@@ -3207,7 +3207,7 @@ fn a_js_object_is_known_where_it_is_made() {
     assert_eq!(to("quit"), ["made.js:made::api::quit"]);
 }
 
-/// JS: `const app = make()` is the object that the function `make` gives, when nothing else says its type.
+/// JS: `const app = make()` is the object that the function `make` gives. With a declared type it is one of that type.
 #[test]
 fn a_js_value_is_what_the_function_that_made_it_gives() {
     let app = "function app () {\n  const app = { get: function _get () {}, ready () {} }\n  return app\n}\nmodule.exports = app\n";
@@ -3217,7 +3217,7 @@ fn a_js_value_is_what_the_function_that_made_it_gives() {
     let files = [("app.js", app), ("cache.js", other), ("use.js", used), ("typed.ts", typed)];
     let to: Vec<_> = links(&files, "use.js", "get").into_iter().map(|(to, _)| to.join(",")).collect();
     assert_eq!(to, ["app.js:app::app::get", "app.js:app::app::get", "", "cache.js:Cache::get"]);
-    assert_eq!(links(&files, "typed.ts", "get")[0].0, ["typed.ts:Shown::get"]);
+    assert_eq!(links(&files, "typed.ts", "get")[0].0, ["typed.ts:Shown::get", "typed.ts:made::get"]);
 }
 
 /// JS: `require('..')` opens the `main` of the `package.json` there, `require('./part')` first of all the file `part.js`.

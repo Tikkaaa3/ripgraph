@@ -1110,6 +1110,7 @@ fn parse_file_from_bytes_inner(
         returned: FastMap::default(),
         local_obj_return_idents: FastMap::default(),
         js_given: Default::default(),
+        ts_members: Vec::new(),
         ts_method_last_idx: FastMap::default(),
         ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),
         ancestors: Vec::with_capacity(64),
@@ -1393,6 +1394,16 @@ fn parse_file_from_bytes_inner(
     }));
     if language == Language::Rust {
         bind_rust_parameters(&mut ctx.field_types);
+    }
+    if !ctx.ts_members.is_empty() {
+        add_ts_members(std::mem::take(&mut ctx.ts_members), &ctx.symbols, &mut ctx.field_types);
+    }
+    if is_test && language.is_js() {
+        let mut exported = tree.root_node().walk();
+        if !tree.root_node().named_children(&mut exported).any(|part| ctx.kind_of(part) == "export_statement") {
+            let of_objects = ctx.field_types.iter_mut().filter(|(_, field, _)| field.starts_with(TS_MEMBER_OF));
+            of_objects.for_each(|(.., ty)| ty.insert(0, TS_ONLY_HERE));
+        }
     }
 
     ParseOutcome::Parsed(ParsedFile {
@@ -2173,6 +2184,7 @@ struct ExtractCtx<'a, 't> {
     local_obj_return_idents: FastMap<(String, String), Vec<String>>,
     /// JS: the names that the `return`s of the last block give, by its node (`is_js_object_of_function`).
     js_given: std::cell::RefCell<(usize, Vec<String>)>,
+    ts_members: Vec<TsMember<'a>>,
     ts_method_last_idx: FastMap<String, usize>,
     ts_class_body_methods: std::cell::RefCell<FastMap<usize, FastSet<String>>>,
     // `(node, sib_start, child_idx, sib_end)` where `sibling_arena[sib_start..sib_end]` holds
@@ -4006,6 +4018,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             ) {
                 extract_ts_value_ref(node, kind, ctx, &mut cursor);
             }
+            if kind == "object" {
+                note_ts_members(node, ctx);
+            }
             if !ctx.active_fn_stack.is_empty() {
                 if kind == "variable_declarator" {
                     if let (Some(name_node), Some(val_node)) = (
@@ -4266,6 +4281,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             ctx.py_inner.insert(name.clone());
         }
         let is_nested_sym = sym.signature.starts_with("@nested ");
+        if matches!(kind, "pair" | "method_definition") {
+            if let Some(ty) = ctx.parent_of(node).and_then(|object| ts_object_type(object, ctx)) {
+                ctx.field_types.push((qname.clone(), format!("{TS_MEMBER_OF}{name}"), ty));
+            }
+        }
         if is_nested_sym {
             ctx.local_fn_lines.insert(qname.clone(), sym.start_line);
             if kind == "pair" {
@@ -4844,6 +4864,7 @@ fn extract_symbol<'a, 't>(
                         }
                         match ctx.kind_of(parent) {
                             "interface_body" => {}
+                            "object_type" if ts_type_declared_by(parent, ctx).is_some() => {}
                             "class_body" => {
                                 let has_impl_body = {
                                     let mut map = ctx.ts_class_body_methods.borrow_mut();
@@ -4883,6 +4904,21 @@ fn extract_symbol<'a, 't>(
                     if let Some(acc_prefix) = ts_method_accessor_prefix(node, name_node, ctx) {
                         sym.signature = format!("{}{}", acc_prefix, sym.signature);
                     }
+                    if ctx.parent_of(node).is_some_and(|parent| ctx.kind_of(parent) == "object_type") {
+                        sym.mark_header_only();
+                    }
+                    Some((finalize_ts(sym), false, false))
+                }
+                // `clear: (kind: string) => void` in an interface or in the object type of a `type`
+                "property_signature" => {
+                    let name = ctx.text(node.child_by_field_id(ctx.ids.f_name)?).trim();
+                    let is_function = node.child_by_field_id(ctx.ids.f_type).is_some_and(|ty| ts_is_function_type(ty, ctx));
+                    let members = ctx.parent_of(node).filter(|_| is_function && is_ident(name))?;
+                    if ctx.kind_of(members) != "interface_body" && ts_type_declared_by(members, ctx).is_none() {
+                        return None;
+                    }
+                    let mut sym = make_sym(name, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx);
+                    sym.mark_header_only();
                     Some((finalize_ts(sym), false, false))
                 }
                 "public_field_definition" | "field_definition" => {
@@ -4981,7 +5017,7 @@ fn extract_symbol<'a, 't>(
                             node,
                             ctx,
                         )),
-                        false,
+                        node.child_by_field_id(ctx.ids.f_value).is_some_and(|ty| ts_has_members(ty, ctx)),
                         false,
                     ))
                 }
@@ -10913,6 +10949,43 @@ fn ts_is_component_wrapper_call(val: Node, ctx: &ExtractCtx, depth: usize) -> bo
     }
 }
 
+/// The `type` whose members an object type has: `Hooks` for the braces of `type Hooks = Base & { load(): void }`.
+fn ts_type_declared_by<'t>(object: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t>> {
+    let mut around = ctx.parent_of(object).filter(|_| ctx.kind_of(object) == "object_type")?;
+    while matches!(ctx.kind_of(around), "intersection_type" | "union_type" | "parenthesized_type") {
+        around = ctx.parent_of(around)?;
+    }
+    (ctx.kind_of(around) == "type_alias_declaration").then_some(around)
+}
+
+/// Whether the value of a `type` has braces with the members of the type, see `ts_type_declared_by`.
+fn ts_has_members(ty: Node, ctx: &ExtractCtx) -> bool {
+    match ctx.kind_of(ty) {
+        "object_type" => true,
+        "intersection_type" | "union_type" | "parenthesized_type" => {
+            let mut cursor = ty.walk();
+            let has_members = ty.named_children(&mut cursor).any(|part| ts_has_members(part, ctx));
+            has_members
+        }
+        _ => false,
+    }
+}
+
+/// Whether a value of this type is only called: `(kind: string) => void`, also with `| undefined`.
+fn ts_is_function_type(ty: Node, ctx: &ExtractCtx) -> bool {
+    match ctx.kind_of(ty) {
+        "function_type" => true,
+        "type_annotation" | "parenthesized_type" => ty.named_child(0).is_some_and(|inner| ts_is_function_type(inner, ctx)),
+        "union_type" => {
+            let mut cursor = ty.walk();
+            let parts: Vec<Node> = ty.named_children(&mut cursor).collect();
+            let is_literal = |part: &Node| ctx.kind_of(*part) == "literal_type";
+            parts.iter().any(|part| ts_is_function_type(*part, ctx)) && parts.iter().all(|part| is_literal(part) || ts_is_function_type(*part, ctx))
+        }
+        _ => false,
+    }
+}
+
 fn ts_member_is_private(node: Node, name: &str, ctx: &ExtractCtx) -> bool {
     if name.starts_with('#') {
         return true;
@@ -11015,6 +11088,81 @@ fn is_js_object_of_function(object: Node, ctx: &ExtractCtx) -> bool {
     }
     let given = ctx.js_given.borrow();
     given.1.iter().any(|given| given == name)
+}
+
+/// In front of the name of a member that a TypeScript object has for a declared type, with this type: `useValue` and
+/// `OverrideBy` for `const by: OverrideBy = { useValue () {} }`. The owner is the function.
+pub(crate) const TS_MEMBER_OF: &str = "@of:";
+
+/// In front of this type in a test that exports nothing: only the calls of the file can have the object.
+pub(crate) const TS_ONLY_HERE: char = '!';
+
+/// A function that an object with a declared type names: `cancel` in `{ cancel }` and `cleanUp` in `{ cancel: cleanUp }`.
+struct TsMember<'a> {
+    /// The function around the object.
+    scope: Option<String>,
+    function: &'a str,
+    name: &'a str,
+    of: String,
+}
+
+/// TypeScript: the type that an object has by a declaration: `App` in `const app: App = { .. }` and `{ .. } satisfies App`,
+/// and for an object that a function with the result `App` or `Promise<App>` returns.
+fn ts_object_type(object: Node, ctx: &ExtractCtx) -> Option<String> {
+    if !matches!(ctx.language, Language::TypeScript | Language::Tsx) || ctx.kind_of(object) != "object" {
+        return None;
+    }
+    let (mut holder, mut ty) = (ctx.parent_of(object)?, None);
+    while matches!(ctx.kind_of(holder), "parenthesized_expression" | "as_expression" | "satisfies_expression") {
+        ty = holder.named_child(1).or(ty);
+        holder = ctx.parent_of(holder)?;
+    }
+    let declared = || match ctx.kind_of(holder) {
+        "variable_declarator" | "public_field_definition" => holder.child_by_field_id(ctx.ids.f_type),
+        "arrow_function" => holder.child_by_field_name("return_type"),
+        "return_statement" => {
+            let mut around = ctx.parent_of(holder)?;
+            while !matches!(ctx.kind_of(around), "function_declaration" | "function_expression" | "arrow_function" | "method_definition") {
+                around = ctx.parent_of(around)?;
+            }
+            around.child_by_field_name("return_type")
+        }
+        _ => None,
+    };
+    let ty = clean_type_name(ctx.text(ty.or_else(declared)?));
+    (is_ident(&ty) && ty.starts_with(|c: char| c.is_ascii_uppercase())).then_some(ty)
+}
+
+/// Keeps the functions that a TypeScript object names, when its type is declared.
+fn note_ts_members<'a>(object: Node, ctx: &mut ExtractCtx<'a, '_>) {
+    let Some(of) = ts_object_type(object, ctx) else { return };
+    let mut cursor = object.walk();
+    for part in object.named_children(&mut cursor) {
+        let (name, function) = match ctx.kind_of(part) {
+            "shorthand_property_identifier" => (ctx.text(part), ctx.text(part)),
+            "pair" => {
+                let [key, value] = [ctx.ids.f_key, ctx.ids.f_value].map(|field| part.child_by_field_id(field));
+                let Some(value) = value.filter(|value| ctx.kind_of(*value) == "identifier") else { continue };
+                (key.map_or("", |key| ctx.text(key)), ctx.text(value))
+            }
+            _ => continue,
+        };
+        if is_ident(name) {
+            ctx.ts_members.push(TsMember { scope: ctx.active_fn_stack.last().cloned(), function, name, of: of.clone() });
+        }
+    }
+}
+
+/// `cancel` in the function `start` is `start::cancel`, else that of a function around `start`, else that of the file.
+fn add_ts_members(members: Vec<TsMember>, symbols: &[ParsedSymbol], field_types: &mut Vec<(String, String, String)>) {
+    let functions: FastSet<&str> = symbols.iter().filter(|s| s.kind == SymbolKind::Function).map(|s| s.qualified_name.as_str()).collect();
+    for TsMember { scope, function, name, of } in members {
+        let around = std::iter::successors(scope.as_deref(), |scope| Some(scope.rsplit_once_cc()?.0));
+        let mut names = around.map(|scope| format!("{scope}::{function}")).chain([function.to_string()]);
+        if let Some(found) = names.find(|name| functions.contains(name.as_str())) {
+            field_types.push((found, format!("{TS_MEMBER_OF}{name}"), of));
+        }
+    }
 }
 
 /// Whether nothing but the engine calls the method `name` of the JS object: `get` in
@@ -18824,6 +18972,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         returned: FastMap::default(),
         local_obj_return_idents: FastMap::default(),
         js_given: Default::default(),
+        ts_members: Vec::new(),
         ts_method_last_idx: FastMap::default(),
         ts_class_body_methods: std::cell::RefCell::new(FastMap::default()),
         ancestors: Vec::with_capacity(64),

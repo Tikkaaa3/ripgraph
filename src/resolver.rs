@@ -1148,6 +1148,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             *base = ty.to_string();
         }
     }
+    let mut ts_given: Vec<(i64, &str, &str, &str)> = Vec::new();
     // `Signing::Checks` and `Checks` are one type.
     let mut kotlin_values: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
     let same_type = |a: &str, b: &str| a == b || (a.contains("::") != b.contains("::") && short_type_name(a) == short_type_name(b));
@@ -1174,6 +1175,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         if let Some(function) = fname.strip_prefix(crate::parser::RETURNED) {
             returned.push((*fid, owner.as_str(), function, fty));
+            continue;
+        }
+        if let Some(member) = fname.strip_prefix(crate::parser::TS_MEMBER_OF) {
+            ts_given.push((*fid, owner.as_str(), member, fty));
             continue;
         }
         if fname == crate::parser::RUBY_OWN_NEW {
@@ -2471,6 +2476,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         if targets.iter().any(is_go) {
             missing.extend(files.iter().filter(|f| f.language == Language::Go && !targets.contains(&f.id)).map(|f| f.id));
         }
+        // TypeScript: an import can give an object its type.
+        missing.extend(ts_given.iter().map(|given| given.0).filter(|fid| !targets.contains(fid)));
         extra = RawImports::from_rows(
             reader.raw_imports_for_file_ids(&missing.into_iter().collect::<Vec<_>>())?,
         );
@@ -3657,6 +3664,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 kotlin_properties.insert(name);
             }
         }
+        // TypeScript: a member of a type is only found by this type.
+        let is_ts = matches!(language_of(file_id), Language::TypeScript | Language::Tsx);
+        if is_ts && sym_by_file_qname.get(&(*file_id, qname)).is_some_and(|s| s.is_abstract) {
+            continue;
+        }
         let entry = fn_return_types_by_name.entry(name).or_default();
         if !entry.iter().any(|(fid, t)| *fid == *file_id && *t == rty) {
             entry.push((*file_id, rty));
@@ -3708,6 +3720,23 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
     for subs in subclasses_by_base.values_mut() {
         subs.sort_unstable();
+    }
+
+    // TypeScript: the functions that objects have for a member of their declared type, by the file and name of the type.
+    let mut ts_members: HashMap<(i64, &str, &str), Vec<(i64, bool)>> = HashMap::new();
+    let mut barrel_cache = BarrelCache::new();
+    for (fid, function, member, ty) in ts_given {
+        let (is_local, ty) = ty.strip_prefix(crate::parser::TS_ONLY_HERE).map_or((false, ty), |ty| (true, ty));
+        // What is cast to a class is no object of it: `{ isStatic: () => true } as Wrapper`.
+        let is_type = |s: &ResolverSymbol| matches!(s.kind, SymbolKind::Interface | SymbolKind::TypeAlias);
+        let own = syms_by_file_name.get(&(fid, ty)).into_iter().flatten().copied().find(|s| is_type(s));
+        let imported = || {
+            let (file, name) = import_bindings.get(&fid).or_else(|| Some(&defining_scope(&fid)?.imp_binds))?.get(ty)?;
+            let (_, id) = resolve_through_barrels(file, name.as_deref().unwrap_or(ty), &syms_by_file_name, &barrel_star, &barrel_named, &mut barrel_cache)?;
+            sym_by_id.get(&id).copied().filter(|s| is_type(s))
+        };
+        let Some((of, function)) = own.or_else(imported).zip(sym_by_file_qname.get(&(fid, function))) else { continue };
+        ts_members.entry((of.file_id, of.qualified_name(), member)).or_default().push((function.id, is_local));
     }
 
     let mut rust_impls: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
@@ -3830,6 +3859,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         subclasses_by_base: &subclasses_by_base,
         subclasses_below: SubclassesBelow::default(),
         rust_impls: &rust_impls,
+        ts_members: &ts_members,
         rust_traits: &rust_traits,
         go_shapes: &headers,
         go_targets: GoTargets::default(),
@@ -4237,15 +4267,21 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         let mut notable_syms: HashMap<&str, Vec<&ResolverSymbol>> = HashMap::new();
         if !heading_tokens.is_empty() {
-            for s in &symbols {
-                if s.kind != SymbolKind::Heading
+            let is_notable = |s: &&ResolverSymbol| {
+                s.kind != SymbolKind::Heading
                     && s.name().len() >= 6
                     && s.exported
                     && !(s.is_test && s.is_nested_local())
                     && heading_tokens.contains(s.name())
-                {
-                    notable_syms.entry(s.name()).or_default().push(s);
-                }
+            };
+            for s in symbols.iter().filter(|s| !s.is_abstract && is_notable(s)) {
+                notable_syms.entry(s.name()).or_default().push(s);
+            }
+            // A method without code is only meant when nothing else has the name, and the name is no plain word.
+            let is_word = |name: &str| !name.bytes().skip(1).any(|b| b.is_ascii_uppercase() || b == b'_');
+            let declared = symbols.iter().filter(|s| s.is_abstract && is_notable(s) && !is_word(s.name()) && !notable_syms.contains_key(s.name()));
+            for s in declared.collect::<Vec<_>>() {
+                notable_syms.entry(s.name()).or_default().push(s);
             }
         }
         let mut doc_edges: Vec<ResolvedEdge> = Vec::new();

@@ -66,6 +66,9 @@ pub(super) struct Repo<'a> {
     // Classes
     pub(super) supertypes_by_class: &'a ByFamily<HashMap<&'a str, Vec<&'a str>>>,
     pub(super) subclasses_by_base: &'a HashMap<&'a str, Vec<&'a str>>,
+    /// TypeScript: the functions that objects have for a member of their declared type, by the file and name of the type.
+    /// `true`: only the file of the function calls it.
+    pub(super) ts_members: &'a HashMap<(i64, &'a str, &'a str), Vec<(i64, bool)>>,
     /// Rust: the types that have a trait of this name, each with the file of its `impl`.
     pub(super) rust_impls: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) rust_traits: &'a HashSet<&'a str>,

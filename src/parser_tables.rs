@@ -609,6 +609,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "method_definition"
             | "abstract_method_signature"
             | "method_signature"
+            | "property_signature"
             | "public_field_definition"
             | "field_definition"
             | "class_declaration"

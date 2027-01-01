@@ -1264,3 +1264,206 @@ impl<'a> IntoUrl for &'a str {
     // What the field is depends on the caller.
     assert_eq!(at("index.val.into_url"), ["src/unit.rs:str::into_url"]);
 }
+
+const TS_TYPES: &str = "\
+import { Server } from './server'
+
+export interface Hooks {
+  load(id: string): string
+  clear: (kind: string) => void
+  readonly onError?: (error: Error) => void
+  onClose: ((code: number) => void) | undefined
+  onEverythingThatHappens: (
+    this: Server, aLongName: Map<string, Server>, anotherLongName: Map<string, Server>, oneMoreLongName: Map<string, Server>,
+    last?: number
+  ) => void
+  done: Handler
+  make: new () => Server
+  either: string | (() => void)
+  nested: { close(): void; open: () => void }
+  server: Server
+}
+
+export type Transaction = Sender & {
+  on(event: 'a'): void
+  on(event: 'b'): void
+  commit(): Promise<void>
+  isActive: () => boolean
+  server: Server
+  nested: { stop(): void }
+}
+
+export interface Sender {
+  send(text: string): void
+}
+
+export type Handler = (kind: string) => void
+";
+
+#[test]
+fn the_functions_in_a_typescript_type_are_symbols_and_never_dead() {
+    let server = "export class Server {\n  close(): void {}\n}\n";
+    let p = project(&[("src/types.ts", TS_TYPES), ("src/server.ts", server), ("src/types.d.ts", "export interface Plain {\n  clear: () => void\n}\n")]);
+    let members = ["Hooks::load:4", "Hooks::clear:5", "Hooks::onError:6", "Hooks::onClose:7", "Hooks::onEverythingThatHappens:8"];
+    let others = ["Transaction:19", "Transaction::on:20", "Transaction::commit:22", "Transaction::isActive:23", "Sender:28", "Sender::send:29", "Handler:32"];
+    assert_eq!(p.symbols("src/types.ts"), [&["Hooks:3"], &members[..], &others].concat());
+    assert_eq!(p.symbols("src/types.d.ts"), ["Plain:1", "Plain::clear:2"]);
+    let (dead, ..) = p.1.compute_dead_code_sql(None, true, None).unwrap();
+    let dead = dead.unused.iter().chain(&dead.exported_unused).map(|e| &e.symbol);
+    let dead: Vec<&str> = dead.filter(|s| s.kind == ripgraph::model::SymbolKind::Method).map(|s| s.qualified_name.as_str()).collect();
+    assert_eq!(dead, ["Server::close"]);
+}
+
+#[test]
+fn a_call_on_a_typescript_type_leads_to_its_member() {
+    let app = "\
+import type { Hooks, Transaction } from './types'
+import { Logger } from '@lib/log'
+
+export function run(hooks: Hooks, tx: Transaction, any) {
+  hooks.load('a')
+  hooks.clear('b')
+  hooks.onError?.(new Error())
+  hooks.onEverythingThatHappens(new Map(), new Map(), new Map())
+  hooks.server.close()
+  tx.commit()
+  tx.isActive()
+  tx.server.close() // of a type
+  any.isActive()
+  any.onError()
+}
+
+export class Mine implements Hooks {
+  logger = new Logger()
+  load(id: string) { return id }
+  clear(kind: string) { this.logger.error(kind) }
+}
+
+export interface Small extends Hooks {
+  clear: (kind: string) => void
+}
+";
+    let server = "export class Server {\n  close(): void {}\n}\n";
+    let logger = "export class Logger {\n  error(text: string) {}\n}\n";
+    let other = "export type Logger = {\n  error: (text: string) => void\n}\n";
+    let p = project(&[("src/types.ts", TS_TYPES), ("src/app.ts", app), ("src/server.ts", server), ("log/logger.ts", logger), ("src/kafka.ts", other)]);
+    let at = |text: &str| p.links_at("src/app.ts", text);
+    assert_eq!(at("hooks.load('a')"), ["src/app.ts:Mine::load", "src/types.ts:Hooks::load"]);
+    assert_eq!(at("hooks.clear('b')"), ["src/app.ts:Mine::clear", "src/types.ts:Hooks::clear"], "the one of `Small` has no code");
+    assert_eq!(at("hooks.onError?.("), ["src/types.ts:Hooks::onError"]);
+    assert_eq!(at("hooks.onEverythingThatHappens("), ["src/types.ts:Hooks::onEverythingThatHappens"]);
+    assert_eq!(at("hooks.server.close()"), ["src/server.ts:Server::close"]);
+    assert_eq!(at("tx.commit()"), ["src/types.ts:Transaction::commit"]);
+    assert_eq!(at("tx.isActive()"), ["src/types.ts:Transaction::isActive"]);
+    assert_eq!(at("tx.server.close()"), ["src/server.ts:Server::close"]);
+    assert_eq!(at("any.isActive()"), [""; 0], "only the type of the value leads to a member without code");
+    assert_eq!(at("any.onError()"), [""; 0]);
+    assert_eq!(at("this.logger.error(kind)"), ["log/logger.ts:Logger::error"], "the class has the code");
+}
+
+#[test]
+fn a_typescript_object_has_the_functions_of_its_type() {
+    let control = "\
+export interface Control {
+  start: (x: number) => void
+  stop(): void
+  other?: () => void
+}
+
+export declare function pick(): any
+
+export function use(control: Control) {
+  control.start(1)
+  control.stop()
+  control.other?.()
+}
+";
+    let made = "\
+import type { Control } from './control'
+import type { Control as Dial } from './dial'
+import { Wrapper } from './wrapper'
+
+export class Maker {
+  kept: Control = { start() {}, stop() {} }
+  make(): Control {
+    return {
+      start: (x: number) => this.go(x),
+      stop() {},
+      other: helper,
+    }
+  }
+  go(x: number) {}
+}
+
+function helper() {}
+
+export async function build(): Promise<Control | undefined> {
+  const made: Control = { start() {}, stop, other: () => {} }
+  return made
+  function stop() {}
+}
+
+export const arrow = (): Control => ({ start() {}, stop() {} })
+
+export const dial: Dial = { start() {}, stop() {} }
+
+export const wrapper = { start() {}, stop() {} } as Wrapper
+
+export const plain = { start() {}, stop() {} }
+";
+    let dial = "export interface Control {\n  start(): void\n  stop(): void\n}\n";
+    let wrapper = "export class Wrapper {\n  start() {}\n  stop() {}\n}\n\nexport function wrapped(wrapper: Wrapper) {\n  wrapper.start()\n}\n";
+    let test = "\
+import { use, pick, type Control } from '../src/control'
+
+test('uses it', () => {
+  const fake: Control = { start() {}, stop() {} }
+  const some: Control = pick()
+  some.start(2)
+  fake.stop()
+})
+";
+    let shared = "import type { Control } from '../src/control'\n\nexport const shared: Control = { start() {}, stop() {} }\n";
+    let other = "\
+import { shared } from './shared'
+import { pick, type Control } from '../src/control'
+
+test('shares it', () => {
+  const some: Control = pick()
+  some.start(3)
+  shared.stop()
+})
+";
+    let p = project(&[
+        ("src/control.ts", control),
+        ("src/made.ts", made),
+        ("src/dial.ts", dial),
+        ("src/wrapper.ts", wrapper),
+        ("test/control.test.ts", test),
+        ("test/shared.ts", shared),
+        ("test/other.test.ts", other),
+    ]);
+    let at = |text: &str| p.links_at("src/control.ts", text);
+    let started = ["src/control.ts:Control::start", "src/made.ts:Maker::kept::start", "src/made.ts:Maker::make::start", "src/made.ts:arrow::start", "src/made.ts:build::made::start"];
+    assert_eq!(at("control.start(1)"), started, "not the objects of another type with this name, of a class, and of no type");
+    let stopped = ["src/control.ts:Control::stop", "src/made.ts:Maker::kept::stop", "src/made.ts:Maker::make::stop", "src/made.ts:arrow::stop", "src/made.ts:build::stop"];
+    assert_eq!(at("control.stop()"), stopped);
+    assert_eq!(at("control.other?.()"), ["src/control.ts:Control::other", "src/made.ts:build::made::other", "src/made.ts:helper"]);
+    assert_eq!(p.links_at("src/wrapper.ts", "wrapper.start()"), ["src/wrapper.ts:Wrapper::start"]);
+    // A test has its own objects and those of the files that tests import.
+    let in_test = [&started[..], &["test/control.test.ts:test(\"uses it\")::fake::start", "test/shared.ts:shared::start"]].concat();
+    assert_eq!(p.links_at("test/control.test.ts", "some.start(2)"), in_test);
+    assert_eq!(p.links_at("test/control.test.ts", "fake.stop()"), ["test/control.test.ts:test(\"uses it\")::fake::stop"]);
+    assert_eq!(p.links_at("test/other.test.ts", "some.start(3)"), [&started[..], &["test/shared.ts:shared::start"]].concat());
+    assert_eq!(p.links_at("test/other.test.ts", "shared.stop()"), ["test/shared.ts:shared::stop"]);
+}
+
+#[test]
+fn a_heading_names_a_typescript_member_only_by_a_name_of_its_own() {
+    let types = "export interface Options {\n  timeout: () => number\n  onClose: () => void\n  onOpen: () => void\n}\n\nexport class Door {\n  onOpen() {}\n}\n";
+    let docs = "# Options\n\n## timeout\n\nText.\n\n## onClose\n\nText.\n\n## onOpen\n\nText.\n";
+    let p = project(&[("src/types.ts", types), ("docs/options.md", docs)]);
+    assert_eq!(p.links("docs/options.md", 3), [""; 0], "a plain word");
+    assert_eq!(p.links("docs/options.md", 7), ["src/types.ts:Options::onClose:3"]);
+    assert_eq!(p.links("docs/options.md", 11), ["src/types.ts:Door::onOpen:8"], "the one with code");
+}

@@ -10,7 +10,8 @@ pub(crate) struct SyncInputs {
     receiver_types: HashMap<String, Vec<(i64, String, String)>>,
     /// The types that C and C++ `using` and `typedef` names stand for.
     aliases: HashMap<String, Vec<(i64, String)>>,
-    /// The default arguments that C++ prototypes give, by the name of the function.
+    /// The default arguments that C++ prototypes give, by the name of the function, and the functions that TypeScript
+    /// objects have for a declared type, by the name of the member.
     defaults: HashMap<String, Vec<(i64, String, String)>>,
     /// What Rust iterators give, and smart pointers point to, by their name.
     items: HashMap<String, Vec<(i64, String)>>,
@@ -114,6 +115,13 @@ impl GraphStore {
                     }
                     if field == crate::parser::CPP_DEFAULTS {
                         inputs.defaults.entry(last_segment(&owner).to_owned()).or_default().push((file, owner, ty));
+                        continue;
+                    }
+                    if let Some(member) = field.strip_prefix(crate::parser::TS_MEMBER_OF) {
+                        // An import gives the type its meaning.
+                        let from = imports.query_map([file], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+                        let ty = format!("{ty} {}", from.join(" "));
+                        inputs.defaults.entry(member.to_owned()).or_default().push((file, owner, ty));
                         continue;
                     }
                     if matches!(field.as_str(), crate::parser::RUST_ITEM | crate::parser::RUST_DEREF) {
