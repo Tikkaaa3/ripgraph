@@ -777,29 +777,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             raw_imports.sort_by_file_key(r);
             raw_field_types.par_sort_by_cached_key(|x| r(x.0));
             raw_supertypes.par_sort_by_cached_key(|x| r(x.0));
-            // Populate SYM_FLAG_TEST_NESTED for legacy fallback so downstream checks are uniform.
-            let fmap: HashMap<i64, &FileRecord> = files.iter().map(|f| (f.id, f)).collect();
-            let mut by_file: HashMap<i64, Vec<usize>> = HashMap::new();
-            for (idx, s) in symbols.iter().enumerate() {
-                by_file.entry(s.file_id).or_default().push(idx);
-            }
-            for (fid, idxs) in by_file {
-                if let Some(f) = fmap.get(&fid) {
-                    let nested = crate::store::interface::nested_test_functions(
-                        f.language,
-                        f.is_test,
-                        idxs.iter().map(|&i| {
-                            let s = &symbols[i];
-                            (s.id, s.kind, s.start_line as usize, s.end_line as usize, s.qualified_name())
-                        }),
-                    );
-                    for i in idxs {
-                        if nested.contains(&symbols[i].id) {
-                            symbols[i].flags |= crate::store::SYM_FLAG_TEST_NESTED;
-                        }
-                    }
-                }
-            }
         }
         symbols.retain(|s| !resolver_ignores(s));
         symbols.shrink_to_fit();
@@ -916,7 +893,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 escaping_by_file_name,
                 nested_name_counts,
                 known_class_names,
-                has_any_test_nested,
             ),
         ),
         ((sym_by_file_qname, syms_by_file_name), (syms_by_name, syms_by_type_method)),
@@ -983,7 +959,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     let mut nested_name_counts: HashMap<&str, usize> = HashMap::new();
                     let mut known_class_names: calls::ByFamily<HashSet<&str>> = Default::default();
                     let language_of: crate::graph::IdMap<Language> = files.iter().map(|f| (f.id, f.language)).collect();
-                    let mut has_any_test_nested = false;
                     for s in &symbols {
                         if matches!(
                             s.kind,
@@ -1000,9 +975,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         {
                             known_class_names.of_mut(language_of.get(&s.file_id).copied().unwrap_or(Language::Unknown)).insert(s.name());
                         }
-                        if s.is_test_nested() {
-                            has_any_test_nested = true;
-                        }
                         if s.is_type_checking() {
                             continue;
                         }
@@ -1017,7 +989,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         escaping_by_file_name,
                         nested_name_counts,
                         known_class_names,
-                        has_any_test_nested,
                     )
                 },
             )
@@ -3897,7 +3868,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         rust_crates,
         library_types,
         mixed_languages,
-        has_any_test_nested,
         defining_scope: &defining_scope,
         defining_imports: &defining_imports,
     };
@@ -4232,6 +4202,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 if s.kind != SymbolKind::Heading
                     && s.name().len() >= 6
                     && s.exported
+                    && !(s.is_test && s.is_nested_local())
                     && heading_tokens.contains(s.name())
                 {
                     notable_syms.entry(s.name()).or_default().push(s);

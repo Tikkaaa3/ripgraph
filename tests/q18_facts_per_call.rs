@@ -1385,7 +1385,8 @@ describe('b', () => {
 ");
     let to = |name: &str| (vec![format!("lib.ts:{name}")], CallResult::Linked);
     assert_eq!(links(&[lib, from], from.0, "go"), [to("One::go"), to("Two::go"), to("One::go")]);
-    assert_eq!(links(&[lib, from], from.0, "make"), [(vec![], CallResult::LocalValue), to("make")]);
+    let own = (vec!["a.test.ts:describe:a::it(\"makes\")::make".to_string()], CallResult::Linked);
+    assert_eq!(links(&[lib, from], from.0, "make"), [own, to("make")]);
 }
 
 /// JS: a function that is declared in a closure hides a variable of that name around it.

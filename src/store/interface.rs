@@ -1,7 +1,6 @@
 //! Hash only data used to resolve graph edges. The first digest describes
 //! what peers can see. The second includes file-local inputs and positions.
 use super::*;
-use std::collections::HashSet;
 
 /// A Kotlin extension function's signature: `fun <T> Receiver<T>.name(...)`.
 pub(crate) fn is_kotlin_extension(sig: &str) -> bool {
@@ -628,39 +627,6 @@ fn count_params(sig: &str) -> Option<(u8, u8)> {
         max_p = u8::MAX;
     }
     Some((min_p, max_p))
-}
-
-// Shared by the parser-side digest and the resolver. Moving a function into
-// a test helper changes visibility even if its qualified name stays the same.
-pub(crate) fn nested_test_functions<'a>(
-    language: Language,
-    test: bool,
-    items: impl Iterator<Item = (i64, SymbolKind, usize, usize, &'a str)>,
-) -> HashSet<i64> {
-    let mut nested = HashSet::new();
-    if !test
-        || !matches!(
-            language,
-            Language::TypeScript | Language::Tsx | Language::JavaScript
-        )
-    {
-        return nested;
-    }
-    let mut fns: Vec<_> = items
-        .filter(|(_, kind, ..)| matches!(kind, SymbolKind::Function | SymbolKind::Method))
-        .collect();
-    fns.sort_by_key(|s| (s.2, std::cmp::Reverse(s.3), s.4));
-    let mut open: Vec<(usize, usize)> = Vec::new();
-    for (id, kind, start, end, _) in fns {
-        while open.last().is_some_and(|o| o.1 < start) {
-            open.pop();
-        }
-        if kind == SymbolKind::Function && open.last().is_some_and(|o| o.0 < start && end <= o.1) {
-            nested.insert(id);
-        }
-        open.push((start, end));
-    }
-    nested
 }
 
 #[derive(Clone, Debug)]

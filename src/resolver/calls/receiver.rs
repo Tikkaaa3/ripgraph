@@ -612,6 +612,10 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                         imp_hits.extend(list.iter().copied().filter(|dst| cx.can_have_js_object_of(dst, recv_tail)));
                     }
                 }
+                // `session.submit()` with a `submit` given by an imported hook and one given by a fixture.
+                if !imp_hits.iter().all(|dst| dst.is_test) {
+                    imp_hits.retain(|dst| !dst.is_test);
+                }
             }
             if let Some(root) = found.recv_member_root.as_deref() {
                 let owned_by_root = imp_hits.iter().any(|d| {

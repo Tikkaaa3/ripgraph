@@ -97,8 +97,12 @@ impl GraphStore {
                 let id: Option<i64> = self.conn.query_row(first, [path], |r| r.get(0)).optional()?;
                 Ok(self.symbols_by_ids_slim(&id.into_iter().collect::<Vec<_>>(), all_files)?.pop())
             };
+            let around: HashMap<i64, Symbol> = self.tests_around_locals(callers.iter().filter_map(|c| c.symbol.as_ref()))?.into_iter().collect();
             for caller in callers.iter().filter(|c| is_test(c)) {
-                let test = if caller.symbol.is_some() { caller.symbol.clone() } else { first_symbol(&caller.file_path)? };
+                let test = match &caller.symbol {
+                    Some(s) => Some(around.get(&s.id).unwrap_or(s).clone()),
+                    None => first_symbol(&caller.file_path)?,
+                };
                 report.tests.extend(test.filter(|t| seen_tests.insert(t.id)));
             }
             steps[hop - 2] = callers.clone();

@@ -125,26 +125,12 @@ pub(crate) fn encode_with_fingerprints(
     binding_blob: &[u8],
     call_blob: &[u8],
 ) -> (Vec<u8>, interface::Fingerprints) {
-    let nested = interface::nested_test_functions(
-        pf.language,
-        pf.is_test,
-        pf.symbols.iter().enumerate().map(|(i, s)| {
-            (
-                i as i64,
-                s.kind,
-                s.start_line,
-                s.end_line,
-                s.qualified_name.as_str(),
-            )
-        }),
-    );
-
     // Precompute signature flags and optional return types once on the parse worker.
     let mut sym_precomp: Vec<(u16, Option<String>)> = Vec::with_capacity(pf.symbols.len());
     let headers: Vec<std::borrow::Cow<'_, str>> = pf.symbols.iter().map(|s| s.header()).collect();
     for (i, s) in pf.symbols.iter().enumerate() {
         let header = headers[i].as_ref();
-        let (mut flags, rty) = interface::signature_inputs(s.kind, header);
+        let (flags, rty) = interface::signature_inputs(s.kind, header);
         let is_function = matches!(s.kind, SymbolKind::Function | SymbolKind::Method);
         let rty = if pf.language == Language::Swift && is_function { interface::swift_return_type(header) } else { rty };
         let rty = if rty.is_none() && pf.language == Language::Php && matches!(s.kind, SymbolKind::Function | SymbolKind::Method) {
@@ -159,9 +145,6 @@ pub(crate) fn encode_with_fingerprints(
         } else if rty.is_none() && pf.language == Language::Kotlin && s.kind == SymbolKind::Variable && !s.qualified_name.contains("::") {
             interface::kotlin_val_type(header, &s.name)
         } else { rty };
-        if nested.contains(&(i as i64)) {
-            flags |= SYM_FLAG_TEST_NESTED;
-        }
         sym_precomp.push((flags, rty));
     }
     if matches!(pf.language, Language::Java | Language::Kotlin) {

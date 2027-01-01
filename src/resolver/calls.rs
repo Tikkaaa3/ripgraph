@@ -162,28 +162,12 @@ pub(super) struct Repo<'a> {
     // Flags
     /// Some file's code can't call some other's (a Rust core with TypeScript bindings).
     pub(super) mixed_languages: bool,
-    pub(super) has_any_test_nested: bool,
     // What a file outside a partial sync imports, worked out when it is asked for
     pub(super) defining_scope: &'a (dyn Fn(&i64) -> Option<&'a FileLayer1Out> + Sync),
     pub(super) defining_imports: &'a (dyn Fn(&i64) -> Option<&'a HashSet<i64>> + Sync),
 }
 
 impl<'a> Repo<'a> {
-    fn test_nested_by_file_name(&self, fid: i64, name: &str) -> Vec<&'a ResolverSymbol> {
-        if !self.has_any_test_nested {
-            return Vec::new();
-        }
-        self.syms_by_file_name
-            .get(&(fid, name))
-            .map(|list| {
-                list.iter()
-                    .copied()
-                    .filter(|s| s.is_test_nested())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     pub(super) fn is_class_like(&self, s: &ResolverSymbol) -> bool {
         is_class_like(self.file_by_id, s)
     }
@@ -289,19 +273,14 @@ impl<'a> Repo<'a> {
                 SymbolKind::Function | SymbolKind::Constant | SymbolKind::Class
             )
             && !s.qualified_name().contains("::")
-            && !s.is_test_nested()
             && self.file_by_id.get(&s.file_id).is_some_and(|f| f.is_module)
     }
 
-    // The bare-name global tiers (Priority-5, `global_type_ref`) also never reach a function nested
-    // inside a test callback of another file: it is a local of that callback. (Tier 1c keeps them:
-    // there they stand in for escaping closures returned from an imported fixture factory.)
+    // What the bare-name global tiers (Priority-5, `global_type_ref`) never reach.
     fn hidden_from_global(&self, src: &FileRecord, s: &ResolverSymbol) -> bool {
         self.invisible_to_ts_caller(src, s)
             || (s.file_private && s.file_id != src.id)
             || self.py_locals.contains(s)
-            || (src.language.is_js() && s.file_id != src.id
-                && s.is_test_nested())
             || (src.language == Language::Ruby && s.file_id != src.id && self.in_ruby_test_block(s))
             // A Kotlin function or class outside of all types is in the package or imported.
             || (src.language == Language::Kotlin

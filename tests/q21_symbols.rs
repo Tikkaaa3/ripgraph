@@ -1,5 +1,8 @@
 //! Q21: which functions are in the index, where they start, and which calls lead to them.
 
+use ripgraph::graph::ImpactOptions;
+use ripgraph::packer::OutputFormat;
+use ripgraph::reranker::ClassifierBackend;
 use ripgraph::store::GraphStore;
 use std::fs;
 use tempfile::TempDir;
@@ -182,4 +185,112 @@ fn a_local_js_function_can_call_itself() {
   }
   walk(n)
   step(n)
+}
+";
+    for path in ["setup.js", "setup.ts"] {
+        let p = project(&[(path, text)]);
+        for (line, to) in [(3, "walk:2"), (6, "step:5"), (8, "walk:2"), (9, "step:5")] {
+            assert_eq!(p.links(path, line), [format!("{path}:setup::{to}")], "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_local_function_of_a_test_is_a_symbol_of_that_test() {
+    let text = "const { test } = require('node:test')
+const { waitFor } = require('./helper')
+test('one', () => {
+  const el = () => 1
+  function run () { return el() }
+  run()
+})
+test('two', () => {
+  const el = (x) => x
+  el(2)
+  function Store () {}
+  const store = new Store()
+  const completion = waitFor()
+  completion.stepIn(store)
+  outside()
+})
+function outside () {
+  if (one) {
+    const load = () => 1
+    load()
+  } else {
+    const load = () => 2
+    load()
+  }
+}
+";
+    let helper = "function waitFor () {
+  function stepIn (x) { return keep(x) }
+  const keep = (x) => x
+  return { stepIn }
+}
+module.exports = { waitFor }
+";
+    // No other file sees a local function.
+    let other = "test('three', () => {\n  el(3)\n  keep(3)\n  load()\n})\n";
+    let p = project(&[("test/el.test.js", text), ("test/helper.js", helper), ("test/other.test.js", other)]);
+    let (one, two) = ("test(\"one\")", "test(\"two\")");
+    assert_eq!(
+        p.symbols("test/el.test.js"),
+        [
+            format!("{one}:3"), format!("{one}::el:4"), format!("{one}::run:5"), format!("{two}:8"), format!("{two}::el:9"),
+            format!("{two}::Store:11"), "outside:17".into(), "outside::load:19".into(), "outside::load#L22:22".into()
+        ]
+    );
+    let link = |line: usize, to: &str| assert_eq!(p.links("test/el.test.js", line), [to], "{line}");
+    link(5, &format!("test/el.test.js:{one}::el:4"));
+    link(6, &format!("test/el.test.js:{one}::run:5"));
+    link(10, &format!("test/el.test.js:{two}::el:9"));
+    link(12, &format!("test/el.test.js:{two}::Store:11"));
+    link(13, "test/helper.js:waitFor:1");
+    link(14, "test/helper.js:waitFor::stepIn:2");
+    link(15, "test/el.test.js:outside:17");
+    link(20, "test/el.test.js:outside::load:19");
+    link(23, "test/el.test.js:outside::load#L22:22");
+    assert_eq!(p.links("test/helper.js", 2), ["test/helper.js:waitFor::keep:3"]);
+    for line in [2, 3, 4] {
+        assert_eq!(p.links("test/other.test.js", line), [""; 0], "{line}");
+    }
+}
+
+#[test]
+fn the_tests_of_a_function_are_tests_and_not_their_local_functions() {
+    let app = "export function build(x) { return x }\nexport function start() { return build(1) }\n";
+    let text = "import { build, start } from '../app'
+it('builds', () => {
+  const make = () => build(1)
+  make()
+})
+it('starts', () => {
+  function run() {
+    const again = () => start()
+    return again()
+  }
+  run()
+})
+";
+    let p = project(&[("src/app.ts", app), ("src/__tests__/app.spec.ts", text)]);
+    let tests = |of: &str| {
+        let part = p.1.load_impact_subgraph(of, 2, ripgraph::model::ImpactDirection::Both).unwrap();
+        let mut names: Vec<_> = part.compute_impact(of, 2).unwrap().tests.into_iter().map(|t| t.qualified_name).collect();
+        names.sort();
+        names
+    };
+    // The first two of a file that imports the one of the function are in the list too.
+    for of in ["build", "start"] {
+        assert_eq!(tests(of), ["it(\"builds\")", "it(\"starts\")"], "{of}");
+    }
+    // `impact --full`
+    let options = ImpactOptions { full: true, ..ImpactOptions::new(3) };
+    let asked = ["build".to_string()];
+    let answer = ripgraph::run_multi_impact_with_options(
+        p.0.path(), &asked, None, options, 10, 9000, false, ClassifierBackend::None, OutputFormat::Json, false,
+    );
+    let answer: serde_json::Value = serde_json::from_str(&answer.unwrap()).unwrap();
+    let named = answer["report"]["tests"].as_array().unwrap().iter().map(|t| t["qualified_name"].as_str().unwrap());
+    assert_eq!(named.collect::<std::collections::BTreeSet<_>>().len(), 2, "{answer}");
 }

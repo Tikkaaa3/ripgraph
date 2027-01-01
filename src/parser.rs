@@ -1097,7 +1097,7 @@ fn parse_file_from_bytes_inner(
         local_reexports: FastSet::default(),
         ts_value_idents: FastSet::default(),
         ts_decorated_param_types: FastSet::default(),
-        seen_nested_qnames: FastSet::default(),
+        local_fn_lines: FastMap::default(),
         nested_spans: Vec::new(),
         cs_mock_types: HashMap::new(),
         cs_type_aliases: HashMap::new(),
@@ -2141,7 +2141,8 @@ struct ExtractCtx<'a, 't> {
     local_reexports: FastSet<&'a str>,
     ts_value_idents: FastSet<&'a str>,
     ts_decorated_param_types: FastSet<&'a str>,
-    seen_nested_qnames: FastSet<String>,
+    /// JS: the lines on which the local functions of the file start, by their qualified names.
+    local_fn_lines: FastMap<String, usize>,
     nested_spans: Vec<NestedSpan>,
     /// C# Moq mocks of this file: variable or field name -> mocked type (`Mock<IFoo> foo`).
     cs_mock_types: HashMap<String, String>,
@@ -2561,15 +2562,11 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     }
 
     /// JS: a function that is declared in a closure or block outside of every indexed function. It hides
-    /// the variables of that name around it. One in a test is indexed by its name alone too (`ts_nested_fn_info`).
+    /// the variables of that name around it.
     fn bind_js_symbol(&mut self, name: &str) {
-        let lines = self.js_block_lines().filter(|_| is_ident(name));
-        if self.active_fn_stack.is_empty() {
-            if lines.is_some() {
-                self.bind_js_local(name, BLOCK_SYMBOL.to_string(), lines);
-            }
-        } else if let Some(lines) = lines.or(self.fn_nodes.last().map(|(_, lines)| *lines)).filter(|_| is_ident(name)) {
-            self.bind_symbol_of_block(name, lines);
+        let lines = self.js_block_lines().filter(|_| is_ident(name) && self.active_fn_stack.is_empty());
+        if lines.is_some() {
+            self.bind_js_local(name, BLOCK_SYMBOL.to_string(), lines);
         }
     }
 
@@ -3938,7 +3935,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             ) {
                 extract_ts_value_ref(node, kind, ctx, &mut cursor);
             }
-            if !ctx.active_fn_stack.is_empty() && !ctx.file_is_test && ctx.in_test_depth == 0 {
+            if !ctx.active_fn_stack.is_empty() {
                 if kind == "variable_declarator" {
                     if let (Some(name_node), Some(val_node)) = (
                         ctx.field(node, ctx.ids.f_name),
@@ -4194,7 +4191,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         }
         let is_nested_sym = sym.signature.starts_with("@nested ");
         if is_nested_sym {
-            ctx.seen_nested_qnames.insert(qname.clone());
+            ctx.local_fn_lines.insert(qname.clone(), sym.start_line);
         }
         // Fold consecutive/multiple bodyless TS overload signatures (`abstract resolve(...)` x5
         // or overloaded interface methods) into a single symbol spanning all overload lines.
@@ -4642,7 +4639,7 @@ fn extract_symbol<'a, 't>(
             match kind {
                 "function_declaration" | "generator_function_declaration" => {
                     if let Some((name, qname)) = ts_nested_fn_info(node, ctx) {
-                        if ctx.seen_nested_qnames.contains(&qname) {
+                        if ctx.local_fn_lines.contains_key(&qname) {
                             return None;
                         }
                         let mut sym = make_sym_nested(
@@ -4915,13 +4912,8 @@ fn extract_symbol<'a, 't>(
                 "variable_declarator" => {
                     // Capture nested functions inside TS/TSX/JS functions/components (`@nested `)
                     if !ctx.active_fn_stack.is_empty() {
-                        let (name, qname) = if ts_test_factory_local_fn(node, ctx) {
-                            let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
-                            (name, format!("{}::{}", ctx.active_fn_stack.last()?, name))
-                        } else {
-                            ts_nested_fn_info(node, ctx)?
-                        };
-                        if ctx.seen_nested_qnames.contains(&qname) {
+                        let (name, qname) = ts_nested_fn_info(node, ctx)?;
+                        if ctx.local_fn_lines.contains_key(&qname) {
                             return None;
                         }
                         let mut sym = make_sym_nested(
@@ -10666,91 +10658,28 @@ fn ts_unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     node
 }
 
-/// Test files skip `@nested` symbols, but an arrow/function const declared directly in the body of
-/// a top-level factory (`const createWrapper = () => { const Wrapper = (p) => ...; return { Wrapper } }`)
-/// and RETURNED by it is a declaration callers reach through `const { Wrapper } = createWrapper()`:
-/// index it as `@nested` `owner::name` (never promoted to `@escaping` in a test file, so no name,
-/// import or method tier sees it; only the same-file factory-destructuring rule does). Every other
-/// nested arrow in a test file (not returned, or inside `it(...)` / `test(...)`) stays unindexed.
-fn ts_test_factory_local_fn(node: Node, ctx: &ExtractCtx) -> bool {
-    if !ctx.file_is_test
-        || ctx.in_test_depth > 0
-        || ctx.active_fn_stack.len() != 1
-        || !matches!(ctx.language, Language::TypeScript | Language::Tsx | Language::JavaScript)
-    {
-        return false;
-    }
-    if !node.child_by_field_id(ctx.ids.f_name).is_some_and(|n| ctx.kind_of(n) == "identifier") {
-        return false;
-    }
-    let is_fn_value = node
-        .child_by_field_id(ctx.ids.f_value)
-        .is_some_and(|v| matches!(ts_unwrap_parens(v).kind(), "arrow_function" | "function_expression"));
-    if !is_fn_value {
-        return false;
-    }
-    let Some(decl) = node.parent().filter(|d| matches!(ctx.kind_of(d), "lexical_declaration" | "variable_declaration")) else {
-        return false;
-    };
-    let Some(block) = decl.parent().filter(|b| ctx.kind_of(b) == "statement_block") else {
-        return false;
-    };
-    let Some(func) = block.parent() else {
-        return false;
-    };
-    let owner_stmt = match ctx.kind_of(func) {
-        "function_declaration" => Some(func),
-        "arrow_function" | "function_expression" => func
-            .parent()
-            .filter(|d| ctx.kind_of(d) == "variable_declarator")
-            .and_then(|d| d.parent())
-            .filter(|d| matches!(ctx.kind_of(d), "lexical_declaration" | "variable_declaration")),
-        _ => None,
-    };
-    let Some(owner_stmt) = owner_stmt else {
-        return false;
-    };
-    let top = match owner_stmt.parent() {
-        Some(p) if ctx.kind_of(p) == "export_statement" => p.parent(),
-        p => p,
-    };
-    if !top.is_some_and(|t| ctx.kind_of(t) == "program") {
-        return false;
-    }
-    // Only a local the factory returns (`return { Wrapper, queryClient }`) is reachable by callers.
-    let Some(name) = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim()) else {
-        return false;
-    };
-    let mut bc = block.walk();
-    let returned = block.named_children(&mut bc).filter(|st| ctx.kind_of(st) == "return_statement").any(|st| {
-        let mut idents = Vec::new();
-        let mut rc = st.walk();
-        for ch in st.named_children(&mut rc) {
-            collect_ts_returned_idents(ch, ctx, 0, &mut idents);
-        }
-        idents.iter().any(|i| i == name)
-    });
-    returned
-}
-
 fn ts_nested_fn_info<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<(&'a str, String)> {
     if !matches!(
         ctx.language,
         Language::TypeScript | Language::Tsx | Language::JavaScript
     ) || ctx.active_fn_stack.is_empty()
-        || ctx.file_is_test
-        || ctx.in_test_depth > 0
     {
         return None;
     }
     let owner = ctx.active_fn_stack.last()?;
+    // A second `run` in another block of the function is `app::run#L20`.
+    let qname_of = |name: &str| {
+        let (qname, line) = (format!("{owner}::{name}"), node.start_position().row + 1);
+        let is_second = ctx.local_fn_lines.get(&qname).is_some_and(|first| *first != line);
+        if is_second { format!("{qname}#L{line}") } else { qname }
+    };
     match ctx.kind_of(node) {
         "function_declaration" | "generator_function_declaration" => {
             let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
             if !is_ident(name) {
                 return None;
             }
-            Some((name, format!("{}::{}", owner, name)))
+            Some((name, qname_of(name)))
         }
         "variable_declarator" => {
             let name_node = node.child_by_field_id(ctx.ids.f_name)?;
@@ -10814,7 +10743,7 @@ fn ts_nested_fn_info<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option
                 _ => false,
             };
             if is_fn_val {
-                Some((name, format!("{}::{}", owner, name)))
+                Some((name, qname_of(name)))
             } else {
                 None
             }
@@ -10934,12 +10863,9 @@ fn js_member_qname(object: Node, name: &str, ctx: &ExtractCtx) -> String {
     parts.join("::")
 }
 
-/// Whether a function, outside of the tests, gives the JS object: `return { .. }`, `() => ({ .. })` and
+/// Whether a function gives the JS object: `return { .. }`, `() => ({ .. })` and
 /// `const app = { .. }` with a `return app` behind it.
 fn is_js_object_of_function(object: Node, ctx: &ExtractCtx) -> bool {
-    if ctx.file_is_test || ctx.in_test_depth > 0 {
-        return false;
-    }
     let Some(mut holder) = ctx.parent_of(object) else { return false };
     let is_wrapped = |node: Node| matches!(ctx.kind_of(node), "parenthesized_expression" | "as_expression" | "satisfies_expression");
     while is_wrapped(holder) {
@@ -13372,14 +13298,6 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             if let Some((fn_name, qname)) = ts_nested_fn_info(node, ctx) {
                 ctx.bind_local(fn_name, format!("@fn:{}", qname));
                 return;
-            }
-            if ts_test_factory_local_fn(node, ctx) {
-                if let (Some(n), Some(owner)) = (node.child_by_field_id(ctx.ids.f_name), ctx.active_fn_stack.last()) {
-                    let fn_name = ctx.text(n).trim();
-                    let tag = format!("@fn:{}::{}", owner, fn_name);
-                    ctx.bind_local(fn_name, tag);
-                    return;
-                }
             }
             // Destructuring declarators (`const { mutate: del } = useX()`, `const [v, setV] = useState()`),
             // in functions and at module level. Names loaded from `require(...)` / `await import(...)`
@@ -18785,7 +18703,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         local_reexports: FastSet::default(),
         ts_value_idents: FastSet::default(),
         ts_decorated_param_types: FastSet::default(),
-        seen_nested_qnames: FastSet::default(),
+        local_fn_lines: FastMap::default(),
         nested_spans: Vec::new(),
         cs_mock_types: HashMap::new(),
         cs_type_aliases: HashMap::new(),

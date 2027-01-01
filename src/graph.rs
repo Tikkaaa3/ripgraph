@@ -2847,9 +2847,9 @@ impl CodeGraph {
                     src_file.is_test || src_sym.as_ref().map(|s| s.is_test).unwrap_or(false);
 
                 if (e.kind == EdgeKind::TestOf || caller_is_test) && !is_recursive {
-                    if let Some(ts) = src_sym.clone() {
+                    if let Some(ts) = src_sym.as_ref().map(|s| self.test_around(s)) {
                         if test_ids.insert(ts.id) {
-                            tests.push(ts);
+                            tests.push(ts.clone());
                         }
                     } else if let Some(first_sid) =
                         self.symbols_by_file.get(&src_file.id).and_then(|v| v.first())
@@ -3000,10 +3000,9 @@ impl CodeGraph {
                 } else if e.kind == EdgeKind::TestOf {
                     if let Some(sids) = self.symbols_by_file.get(&e.src_file_id) {
                         for &sid in sids.iter().take(2) {
-                            if test_ids.insert(sid) {
-                                if let Some(ts) = self.symbols.get(&sid) {
-                                    tests.push(ts.clone());
-                                }
+                            let test = self.symbols.get(&sid).map(|s| self.test_around(s));
+                            if let Some(ts) = test.filter(|ts| test_ids.insert(ts.id)) {
+                                tests.push(ts.clone());
                             }
                         }
                     }
@@ -3320,8 +3319,9 @@ impl CodeGraph {
                                 .map(|f| f.is_test)
                                 .unwrap_or(false);
                         if is_t {
-                            if test_ids.insert(h2_sid) {
-                                tests.push(h2_sym.clone());
+                            let ts = self.test_around(h2_sym);
+                            if test_ids.insert(ts.id) {
+                                tests.push(ts.clone());
                             }
                             return false;
                         }
@@ -4237,6 +4237,18 @@ impl CodeGraph {
             .map(|s| format!("{} (L{}-{})", s.qualified_name, s.start_line, s.end_line))
             .collect();
         Some(labels.join(", "))
+    }
+
+    /// The test with that local function in it: nobody can run the function alone.
+    fn test_around<'s>(&'s self, local: &'s Symbol) -> &'s Symbol {
+        if !crate::model::is_nested_sig(&local.signature) {
+            return local;
+        }
+        let of_file = self.symbols_by_file.get(&local.file_id).into_iter().flatten().filter_map(|id| self.symbols.get(id));
+        let around = |s: &&Symbol| {
+            !crate::model::is_nested_sig(&s.signature) && s.start_line <= local.start_line && local.end_line <= s.end_line
+        };
+        of_file.filter(around).min_by_key(|s| (s.end_line - s.start_line, s.id)).unwrap_or(local)
     }
 
     /// Map a `(rel_path, line)` to its narrowest enclosing AST symbol.

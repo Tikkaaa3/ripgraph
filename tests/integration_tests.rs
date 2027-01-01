@@ -10912,7 +10912,7 @@ export function callOutsider() {
 "#,
     );
 
-    // Test file with nested functions (MUST NOT be indexed as `@nested`)
+    // Test file with nested functions
     write_test_file(
         &tmp,
         "src/FolderRow.test.tsx",
@@ -10936,7 +10936,7 @@ export function renderSuite() {
     )
     .with_raw_calls(store.raw_calls().unwrap());
 
-    // 8. Exact symbol set check: nested allowed shapes indexed, disallowed shapes + test-file nested excluded
+    // 8. Exact symbol set check: nested allowed shapes indexed, disallowed shapes excluded
     let folder_syms: Vec<String> = store
         .all_symbols()
         .unwrap()
@@ -10952,6 +10952,7 @@ export function renderSuite() {
         "FolderRow::formatItem",
         "FolderRow::unusedLocalHandler",
         "FolderRow::load",
+        "FolderRow::load#L33",
         "OtherRow",
         "OtherRow::handleToggleExpand",
         "Svc",
@@ -10968,11 +10969,10 @@ export function renderSuite() {
             folder_syms
         );
     }
-    // Duplicate `load` must produce exactly 1 symbol
     assert_eq!(
-        folder_syms.iter().filter(|q| q.as_str() == "FolderRow::load").count(),
-        1,
-        "duplicate nested `load` must deduplicate to 1 symbol: {:?}",
+        folder_syms.iter().filter(|q| q.contains("::load")).count(),
+        2,
+        "each `load` must be one symbol: {:?}",
         folder_syms
     );
     // `derived` (useMemo), `obj`, `pairFn`, `mapped`, `bag` must NOT be indexed
@@ -10984,26 +10984,13 @@ export function renderSuite() {
             folder_syms
         );
     }
-    // Test file nested functions must NOT be indexed as `@nested`, and nested arrows in tests stay unindexed
-    // (while nested `function` declarations in test files preserve base behavior so test suites keep their helpers).
-    let test_syms: Vec<_> = store
-        .all_symbols()
-        .unwrap()
-        .into_iter()
-        .filter(|s| s.file_path == "src/FolderRow.test.tsx")
-        .collect();
-    assert!(
-        !test_syms
-            .iter()
-            .any(|s| ripgraph::model::is_nested_sig(&s.signature)),
-        "test files must never contain @nested/@escaping symbols: {:?}",
-        test_syms.iter().map(|s| &s.qualified_name).collect::<Vec<_>>()
-    );
-    assert!(
-        !test_syms.iter().any(|s| s.name == "localTestArrow"),
-        "nested arrow inside test file must not be indexed: {:?}",
-        test_syms.iter().map(|s| &s.qualified_name).collect::<Vec<_>>()
-    );
+    // The local functions of a test file are `@nested` like those of other files.
+    for name in ["renderSuite::localTestArrow", "renderSuite::localTestDecl"] {
+        let of_tests = store.all_symbols().unwrap().into_iter().filter(|s| s.file_path == "src/FolderRow.test.tsx");
+        let found: Vec<_> = of_tests.filter(|s| s.qualified_name == name).collect();
+        assert_eq!(found.len(), 1, "{name}");
+        assert!(ripgraph::model::is_nested_sig(&found[0].signature), "{name}");
+    }
 
     // 1. All 4 target forms resolve + bare name loses to top-level exported `handleToggleExpand`
     for q in [
@@ -12881,7 +12868,7 @@ export function use() { listed(1); dflt(); barrelFn(); relisted(2); scriptGlobal
         "test-nested helper must not be reached by name from another file"
     );
     assert!(
-        !prec_find(&e, "tests/one.test.tsx", "setup", "tests/one.test.tsx", "NestedOnly").is_empty(),
+        !prec_find(&e, "tests/one.test.tsx", "setup", "tests/one.test.tsx", "setup::NestedOnly").is_empty(),
         "same-file call to the nested helper must stay"
     );
     prec_assert_absent(&e, "t/typeuse.ts", "typeUse", "t/hidcls.ts", "HiddenKlass");
@@ -13252,6 +13239,7 @@ it('a', () => {
     ]);
     prec_assert_absent(&e, "src/__tests__/session.spec.ts", "*", "src/__tests__/fixtures/transport.ts", "createTransport::submit");
     prec_assert_absent(&e, "src/__tests__/session.spec.ts", "*", "src/__tests__/fixtures/transport.ts", "submit");
+    prec_assert_present(&e, "src/__tests__/session.spec.ts", "*", "src/use-session.ts", "useSession::submit", None);
 }
 
 /// `import Welcome from './comp/Welcome'; export { Welcome }` is a barrel re-export of a default export.

@@ -254,6 +254,11 @@ pub(super) fn link_new(
         }
     }
     let is_guess = class_hits.is_empty() && !matches!(js_owner, JsOwner::None) || is_unsure;
+    // `function Store () {}` in the JS function around the call.
+    if src_file.language.is_js() && class_hits.is_empty() {
+        let local = cx.lookup_local_bind(callee_name).and_then(|tag| repo.sym_by_file_qname.get(&(*file_id, tag.strip_prefix("@fn:")?)));
+        class_hits.extend(local.map(|s| (*s, 0.94, "new_same_file")));
+    }
     // 1. Same-file class/constructor
     if let Some(list) = syms_by_file_name.get(&(*file_id, callee_name.as_str())).filter(|_| class_hits.is_empty()) {
         for s in list {

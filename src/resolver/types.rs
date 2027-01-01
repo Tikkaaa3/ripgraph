@@ -1041,8 +1041,7 @@ pub(super) fn same_file_factory_hits<'a>(
     let Some(h) = hint else {
         return Vec::new();
     };
-    // A test file indexes the factory's local `Wrapper` as the non-escaping `@nested`
-    // `createWrapper::Wrapper`, which only this rule reaches.
+    // The factory's local `Wrapper` is the `@nested` symbol `createWrapper::Wrapper`.
     if let Some(nested) = nested_by_file.get(&file_id) {
         for name in names {
             let hits: Vec<&ResolverSymbol> = nested

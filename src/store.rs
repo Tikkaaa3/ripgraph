@@ -21,7 +21,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "172";
+const SCHEMA_VERSION: &str = "173";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -415,7 +415,6 @@ pub const SYM_FLAG_NESTED_LOCAL: u16 = 1 << 6;
 pub const SYM_FLAG_ESCAPING: u16 = 1 << 7;
 /// TS ambient declaration (`declare ...`, incl. members of `declare global {}` / `declare module`).
 pub const SYM_FLAG_AMBIENT: u16 = 1 << 8;
-pub const SYM_FLAG_TEST_NESTED: u16 = 1 << 9;
 pub const SYM_FLAG_HAS_ARITY: u16 = 1 << 10;
 pub const SYM_FLAG_KT_EXPECT: u16 = 1 << 11;
 pub const SYM_FLAG_KT_ACTUAL: u16 = 1 << 12;
@@ -597,10 +596,6 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_escaping_nested(&self) -> bool {
         (self.flags & SYM_FLAG_ESCAPING) != 0
-    }
-    #[inline]
-    pub fn is_test_nested(&self) -> bool {
-        (self.flags & SYM_FLAG_TEST_NESTED) != 0
     }
     #[inline]
     pub fn is_kt_expect(&self) -> bool {
@@ -6609,6 +6604,25 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// The functions around the local functions of tests among those, with the ids of these (`CodeGraph::test_around`).
+    fn tests_around_locals<'s>(&self, symbols: impl Iterator<Item = &'s Symbol>) -> Result<Vec<(i64, Symbol)>> {
+        let locals = symbols.filter(|s| s.is_test && crate::model::is_nested_sig(&s.signature));
+        let mut find = self.conn.prepare_cached(
+            "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.file_id = ?1 AND s.start_line <= ?2 AND s.end_line >= ?3
+               AND s.signature NOT LIKE '@nested %' AND s.signature NOT LIKE '@escaping %'
+             ORDER BY s.end_line - s.start_line, s.id
+             LIMIT 1",
+        )?;
+        let mut around = Vec::new();
+        for s in locals {
+            let test = find.query_row(params![s.file_id, s.start_line as i64, s.end_line as i64], Self::row_to_symbol).optional()?;
+            around.extend(test.map(|test| (s.id, test)));
+        }
+        Ok(around)
+    }
+
     /// The other declarations of a C# `partial` class.
     fn other_class_parts(&self, target: &Symbol) -> Result<Vec<i64>> {
         let is_part = |s: &Symbol| interface::is_partial_class(Language::CSharp, s.kind, &s.signature);
@@ -7703,6 +7717,9 @@ impl GraphStore {
             for s in self.symbols_by_ids_slim(&final_missing_sids, file_cache)? {
                 sym_map.insert(s.id, s);
             }
+        }
+        for (_, s) in self.tests_around_locals(sym_map.values())? {
+            sym_map.entry(s.id).or_insert(s);
         }
 
         let module_files = match target_lang {

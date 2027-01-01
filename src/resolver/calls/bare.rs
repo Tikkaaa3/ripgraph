@@ -335,14 +335,6 @@ pub(super) fn without_receiver<'a>(
                 .unwrap_or_default();
             narrow_to_source(&mut esc_same_f);
             let mut esc_same: Vec<&ResolverSymbol> = esc_same_f.into_iter().map(|(_, d)| d).collect();
-            let test_nested_same: Vec<&ResolverSymbol> = if esc_same.is_empty() {
-                repo.test_nested_by_file_name(*file_id, key)
-                    .into_iter()
-                    .filter(|dst| Some(dst.id) != src_sym_id)
-                    .collect()
-            } else {
-                Vec::new()
-            };
             let factory_same: Vec<&ResolverSymbol> = if esc_same.len() == 1 || !from_value {
                 Vec::new()
             } else {
@@ -365,12 +357,6 @@ pub(super) fn without_receiver<'a>(
                 for dst in factory_same {
                     found.resolved.push((dst, 0.92, "same_file"));
                 }
-            } else if !test_nested_same.is_empty() && few(&test_nested_same) {
-                // Test-nested helpers sit in `syms_by_file_name`, so the plain
-                // same-file tier would give them 0.92; keep that weight.
-                for dst in test_nested_same {
-                    found.resolved.push((dst, 0.92, "same_file"));
-                }
             } else if !ignored_calls.contains(key)
                 && !ignored_calls.contains(key.to_ascii_lowercase().as_str())
             {
@@ -383,9 +369,6 @@ pub(super) fn without_receiver<'a>(
                         if let Some(list) = escaping_by_file_name.get(&(*dst_fid, key)) {
                             imp_hits_f.extend(list.iter().copied().filter(can_be).map(|d| (*dst_fid, d)));
                         }
-                        imp_hits_f.extend(
-                            repo.test_nested_by_file_name(*dst_fid, key).into_iter().map(|d| (*dst_fid, d)),
-                        );
                     }
                     narrow_to_source(&mut imp_hits_f);
                     let mut imp_hits: Vec<&ResolverSymbol> =
