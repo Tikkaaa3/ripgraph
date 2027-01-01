@@ -1,5 +1,5 @@
 use super::{resblob, GraphStore};
-use crate::model::StrCc;
+use crate::model::{Language, StrCc};
 use anyhow::Result;
 use rusqlite::OptionalExtension;
 use std::collections::{HashMap, HashSet};
@@ -29,7 +29,7 @@ struct Definition {
     exported: bool,
     test: bool,
     module: bool,
-    cpp: bool,
+    language: Language,
 }
 
 fn changed_keys<T: PartialEq>(a: &HashMap<String, T>, b: &HashMap<String, T>) -> Vec<String> {
@@ -50,16 +50,24 @@ fn last_segment(name: &str) -> &str {
 
 /// Every name reached from `start` over `steps`, `start` itself only if a step leads back to it.
 fn reach<'p>(start: &HashSet<String>, steps: impl Iterator<Item = (&'p String, &'p String)>) -> HashSet<String> {
+    let start = start.iter().map(String::as_str).collect();
+    walk(start, &by_start(steps)).into_iter().map(str::to_owned).collect()
+}
+
+fn by_start<'p>(steps: impl Iterator<Item = (&'p String, &'p String)>) -> HashMap<&'p str, Vec<&'p str>> {
     let mut next: HashMap<&str, Vec<&str>> = HashMap::new();
     for (from, to) in steps {
         next.entry(from).or_default().push(to);
     }
+    next
+}
+
+fn walk<'p>(mut open: Vec<&'p str>, next: &HashMap<&'p str, Vec<&'p str>>) -> HashSet<&'p str> {
     let mut seen = HashSet::new();
-    let mut stack: Vec<&str> = start.iter().map(String::as_str).collect();
-    while let Some(name) = stack.pop() {
+    while let Some(name) = open.pop() {
         for &to in next.get(name).into_iter().flatten() {
-            if seen.insert(to.to_owned()) {
-                stack.push(to);
+            if seen.insert(to) {
+                open.push(to);
             }
         }
     }
@@ -76,7 +84,7 @@ impl GraphStore {
     pub(crate) fn sync_inputs(&self, fids: &[i64]) -> Result<SyncInputs> {
         let mut inputs = SyncInputs::default();
         let mut symbols = self.conn.prepare(
-            "SELECT s.name, s.qualified_name, s.kind, s.signature, s.exported, s.is_test, f.is_module, f.language='cpp'
+            "SELECT s.name, s.qualified_name, s.kind, s.signature, s.exported, s.is_test, f.is_module, f.language
              FROM symbols s JOIN files f ON f.id=s.file_id WHERE s.file_id=?1 ORDER BY s.id")?;
         let mut resolver_input = match self.has_resolver_inputs()? {
             true => Some(self.conn.prepare("SELECT blob FROM resolver_inputs WHERE file_id=?1")?),
@@ -141,7 +149,7 @@ impl GraphStore {
                     exported: row.get(4)?,
                     test: row.get(5)?,
                     module: row.get(6)?,
-                    cpp: row.get(7)?,
+                    language: Language::from_str(row.get_ref(7)?.as_str()?),
                 };
                 if crate::model::is_nested_sig(&def.signature) {
                     continue;
@@ -189,14 +197,22 @@ impl GraphStore {
             .collect();
         // C++ `X() : rng(seed)` builds the type of the field `rng`.
         let cpp_built: HashSet<String> = changed_defs()
-            .filter(|d| d.cpp)
+            .filter(|d| d.language == Language::Cpp)
             .filter_map(|d| d.qualified_name.rsplit_once_cc())
             .filter(|(owner, name)| last_segment(owner) == *name)
             .map(|(_, name)| name.to_owned())
             .collect();
+        let go_methods: HashSet<(String, String)> = changed_defs()
+            .filter(|d| d.language == Language::Go && d.kind == "method")
+            .filter_map(|d| d.qualified_name.rsplit_once_cc())
+            .map(|(owner, name)| (owner.to_owned(), name.to_owned()))
+            .collect();
         names.extend(changed_keys(&old.defaults, &new.defaults));
         // `using Input = A;`: another type of that name.
         let mut renamed: HashSet<String> = changed_keys(&old.aliases, &new.aliases).into_iter().collect();
+        if [old, new].iter().any(|i| i.symbols.values().flatten().any(|d| d.language == Language::Go)) {
+            affected.extend(self.file_ids_of_go_interfaces(go_methods, &renamed, &rebased, &old.supertypes)?);
+        }
         classes.extend(renamed.iter().cloned());
         if !classes.is_empty() || !built.is_empty() {
             let aliases = self.cpp_aliases(old)?;
@@ -431,7 +447,7 @@ impl GraphStore {
     fn bare_interfaces(&self, mut names: HashSet<String>) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT 1 FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 COLLATE NOCASE AND s.kind = 'interface' AND f.language IN ('go', 'typescript', 'tsx')",
+             WHERE s.name = ?1 COLLATE NOCASE AND s.kind = 'interface' AND f.language IN ('typescript', 'tsx')",
         )?;
         let mut kept = HashSet::new();
         for name in names.drain() {
@@ -479,6 +495,79 @@ impl GraphStore {
         }
         pairs.extend(aliases);
         Ok(pairs)
+    }
+
+    /// Go: a type fits an interface by its methods, so with one more or less the calls of the others reach it too or no more.
+    /// The files with such calls after a change of these methods (type and name), of what these aliases stand for, or of the
+    /// types in these. By name, so each type stands for its namesakes too.
+    fn file_ids_of_go_interfaces(
+        &self,
+        mut changed: HashSet<(String, String)>,
+        aliases: &HashSet<String>,
+        rebased: &HashSet<String>,
+        old_bases: &[(String, String)],
+    ) -> Result<HashSet<i64>> {
+        let mut out = HashSet::new();
+        if !aliases.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.qualified_name, s.signature FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.language = 'go' AND s.kind = 'method'",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let (method, signature) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
+                let named = method.rsplit_once_cc().filter(|_| names_any(signature, aliases));
+                changed.extend(named.map(|(owner, name)| (owner.to_owned(), name.to_owned())));
+            }
+        }
+        if changed.is_empty() && rebased.is_empty() {
+            return Ok(out);
+        }
+        // The methods that the interfaces declare.
+        let mut declared: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT s.qualified_name, s.id FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.language = 'go' AND s.kind = 'method' AND s.signature NOT LIKE 'func %'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some((interface, name)) = row.get_ref(0)?.as_str()?.rsplit_once_cc() {
+                declared.entry(interface.to_owned()).or_default().push((row.get(1)?, name.to_owned()));
+            }
+        }
+        let bases = self.supertype_pairs(old_bases)?;
+        let (above, below) = (by_start(bases.iter().map(|(ty, base)| (ty, base))), by_start(bases.iter().map(|(ty, base)| (base, ty))));
+        let with_above = |ty: &str| walk(vec![ty], &above).into_iter().map(str::to_owned).chain([ty.to_owned()]).collect::<Vec<_>>();
+        let mut own = self.conn.prepare("SELECT name FROM symbols WHERE qualified_name COLLATE NOCASE BETWEEN ?1 || '::' AND ?1 || ':;' AND kind = 'method'")?;
+        let mut methods_of = |ty: &str| -> Result<HashSet<String>> {
+            let mut methods = HashSet::new();
+            for ty in with_above(ty) {
+                for name in own.query_map([ty], |row| row.get(0))? {
+                    methods.insert(name?);
+                }
+            }
+            Ok(methods)
+        };
+        let mut changed_names: HashSet<String> = changed.iter().map(|(_, name)| name.clone()).collect();
+        for ty in rebased {
+            changed_names.extend(methods_of(ty)?);
+        }
+        let changed_types: Vec<&str> = changed.iter().map(|(ty, _)| ty).chain(rebased).map(String::as_str).collect();
+        let mut types = walk(changed_types.clone(), &below);
+        types.extend(changed_types);
+        // What each of these types has now or had before.
+        let has = types.iter().map(|ty| Ok(&methods_of(ty)? | &changed_names)).collect::<Result<Vec<_>>>()?;
+        let mut callers = self.conn.prepare("SELECT DISTINCT src_file_id FROM edges WHERE dst_symbol_id = ?1 AND kind = 0")?;
+        for interface in declared.keys() {
+            let needed: Vec<&(i64, String)> = with_above(interface).iter().filter_map(|i| declared.get(i)).flatten().collect();
+            let fits = |has: &HashSet<String>| needed.iter().all(|(_, name)| has.contains(name));
+            let may_change = needed.iter().any(|(_, name)| changed_names.contains(name)) && has.iter().any(fits);
+            for (id, _) in needed.iter().filter(|_| may_change || types.contains(interface.as_str())) {
+                for file in callers.query_map([id], |row| row.get(0))? {
+                    out.insert(file?);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Functions that return one of these classes, and fields that hold one.

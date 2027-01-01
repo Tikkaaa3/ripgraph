@@ -628,6 +628,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::Go,
             "function_declaration"
             | "method_declaration"
+            | "method_elem"
             | "type_spec"
             | "type_alias"
             | "const_spec"

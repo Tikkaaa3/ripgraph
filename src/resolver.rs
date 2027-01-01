@@ -570,7 +570,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     };
     // Swift parameter lists from the S2 blobs; the legacy loader reads stored signatures.
     let mut swift_sigs_s2: Option<Vec<(i64, crate::swift_args::SwiftSig)>> = None;
-    let mut java_headers: HashMap<i64, String> = HashMap::default();
+    // Of Java and Go methods (`DecodedResolverFile::headers`).
+    let mut headers: HashMap<i64, String> = HashMap::default();
     let mut csharp_returns: HashMap<i64, String> = HashMap::default();
     let (
         files,
@@ -646,7 +647,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 ));
                 symbols.extend(std::mem::take(&mut d.symbols).into_iter().filter(|s| !resolver_ignores(s)));
                 swift_sigs.extend(std::mem::take(&mut d.swift_sigs));
-                java_headers.extend(std::mem::take(&mut d.java_headers));
+                headers.extend(std::mem::take(&mut d.headers));
                 csharp_returns.extend(std::mem::take(&mut d.csharp_returns));
                 headings.append(&mut d.headings);
                 fn_returns.append(&mut d.fn_returns);
@@ -715,6 +716,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         let files = reader.all_files()?;
         let (mut symbols, mut headings, mut fn_returns, returns) = reader.load_resolver_symbols()?;
         csharp_returns.extend(returns);
+        headers.extend(reader.go_method_shapes()?);
         let (raw_def, raw_mem, raw_mod) = reader.raw_crossfile_bindings()?;
         let mut default_exports: HashMap<i64, String> = HashMap::with_capacity(raw_def.len());
         default_exports.extend(raw_def);
@@ -1026,6 +1028,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             SymsByFileName::build(symbols.iter().filter(|s| {
                                 !(s.is_type_checking()
                                     || s.is_nested_local()
+                                    || s.is_abstract
                                     || py_locals.contains(s)
                                     || s.kind.is_non_callable_member())
                             }))
@@ -1038,6 +1041,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             SymsByName::build(symbols.iter().filter(|s| {
                                 !(s.is_type_checking()
                                     || s.is_nested_local()
+                                    || s.is_abstract
                                     || s.kind.is_non_callable_member())
                             }))
                         },
@@ -2638,7 +2642,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .signatures_for_ids(&ids)?
                 .into_iter()
                 .filter_map(|(id, sig)| {
-                    let sig = java_headers.get(&id).unwrap_or(&sig);
+                    let sig = headers.get(&id).unwrap_or(&sig);
                     Some((id, crate::java_overload::param_types(sig)?))
                 })
                 .collect()
@@ -3799,6 +3803,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         supertypes_by_class: &supertypes_by_class,
         subclasses_by_base: &subclasses_by_base,
         subclasses_below: SubclassesBelow::default(),
+        go_shapes: &headers,
+        go_targets: GoTargets::default(),
         class_bases: &class_bases,
         resolved_bases_by_sym_id: &resolved_bases_by_sym_id,
         resolved_subs_by_sym_id: &resolved_subs_by_sym_id,

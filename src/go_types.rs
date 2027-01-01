@@ -56,16 +56,38 @@ pub(crate) fn anonymous_struct(text: &str) -> String {
 /// The types of what the function with this signature gives (`written_type`), with a comma between them: `Server,Client`.
 /// The last ones without a name are left out.
 pub(crate) fn result_types(sig: &str) -> Option<String> {
-    let mut rest = sig.trim().strip_prefix("func ")?.trim_start();
-    if rest.starts_with('(') {
-        rest = after_brackets(rest)?;
+    results_behind(from_params(sig)?).filter(|types| !types.is_empty())
+}
+
+/// What a method takes and gives: `(http/ResponseWriter,*http/Request)(error)`, without the names of the parameters. `?` is a
+/// type parameter. Empty when the signature is cut.
+pub(crate) fn method_shape(sig: &str) -> String {
+    let lists = from_params(sig).and_then(|params| Some((inside_brackets(params)?, result_list(params)?)));
+    let Some((takes, gives)) = lists else { return String::new() };
+    // `func (s *Set[Elem]) Add(elem Elem)`
+    let receiver = sig.trim().strip_prefix("func ").and_then(inside_brackets).unwrap_or("");
+    let of_receiver = receiver.find('[').and_then(|at| inside_brackets(&receiver[at..])).map(split_list).unwrap_or_default();
+    format!("({})({})", type_list(takes, &of_receiver), type_list(gives, &of_receiver))
+}
+
+/// A `method_shape` as a number, for `same_shape`. `name_of` gives the name that a type has in every file. 0 when nothing is known.
+pub(crate) fn shape_number(shape: &str, name_of: impl Fn(&str) -> String) -> u32 {
+    let Some((takes, gives)) = inside_brackets(shape).zip(after_brackets(shape).and_then(inside_brackets)) else { return 0 };
+    let count = split_list(takes).len().min(15) << 4 | split_list(gives).len().min(15);
+    let is_name = |c: char| is_word(c) || c == '/';
+    let mut types = String::new();
+    for part in shape.split_inclusive(|c: char| !is_name(c)).filter(|_| !shape.contains('?')) {
+        let name = part.trim_end_matches(|c| !is_name(c));
+        types.push_str(&if name.is_empty() { String::new() } else { name_of(name) });
+        types.push_str(&part[name.len()..]);
     }
-    // `Map[K comparable, V any](m map[K]V) []V`
-    rest = &rest[rest.find(['(', '['])?..];
-    if rest.starts_with('[') {
-        rest = after_brackets(rest)?.trim_start();
-    }
-    results_behind(rest).filter(|types| !types.is_empty())
+    let hash = if types.is_empty() { 0 } else { (crate::parser::name_hash(&types) >> 40).max(1) as u32 };
+    hash << 8 | count as u32
+}
+
+/// Whether two methods take and give the same. A type parameter can stand for any type, so then only their number counts.
+pub(crate) fn same_shape(a: u32, b: u32) -> bool {
+    a == b || a == 0 || b == 0 || a & 0xff == b & 0xff && (a >> 8 == 0 || b >> 8 == 0)
 }
 
 /// Result number `at` of `Server,Client`.
@@ -73,14 +95,45 @@ pub(crate) fn nth(types: &str, at: usize) -> &str {
     split_list(types).get(at).copied().unwrap_or("")
 }
 
+/// `(port int) (*Server, error)`: a signature from its parameters on. A method that an interface declares has no `func`.
+fn from_params(sig: &str) -> Option<&str> {
+    let mut rest = sig.trim();
+    if let Some(func) = rest.strip_prefix("func ") {
+        rest = func.trim_start();
+        if rest.starts_with('(') {
+            rest = after_brackets(rest)?;
+        }
+    }
+    // `Map[K comparable, V any](m map[K]V) []V`
+    rest = &rest[rest.find(['(', '['])?..];
+    if rest.starts_with('[') {
+        rest = after_brackets(rest)?.trim_start();
+    }
+    Some(rest)
+}
+
 /// The types behind the parameters at the start of `(port int) (*Server, error)`.
 fn results_behind(params: &str) -> Option<String> {
-    let results = after_brackets(params.trim_start())?.trim();
-    let results = match results.starts_with('(') {
-        true => inside_brackets(results)?,
-        false => results.strip_suffix('{').unwrap_or(results),
-    };
-    let parts = split_list(results);
+    let mut types = types_in(result_list(params.trim_start())?, written_type);
+    while types.last().is_some_and(String::is_empty) {
+        types.pop();
+    }
+    Some(types.join(","))
+}
+
+/// `*Server, error` of `(port int) (*Server, error)`.
+fn result_list(params: &str) -> Option<&str> {
+    let results = after_brackets(params)?.trim();
+    match results.starts_with('(') {
+        true => inside_brackets(results),
+        false => Some(results.strip_suffix('{').unwrap_or(results).trim()),
+    }
+}
+
+/// The types in `int, error` or `a, b int, next Handler`.
+fn types_in(list: &str, text: impl Fn(&str) -> String) -> Vec<String> {
+    let mut parts = split_list(list);
+    parts.retain(|part| !part.is_empty());
     // `(server *Server, err error)`, `(a, b *Server)`
     let named = |part: &str| {
         let (name, ty) = part.split_once(char::is_whitespace)?;
@@ -88,15 +141,47 @@ fn results_behind(params: &str) -> Option<String> {
         is_name.then(|| ty.trim().to_string())
     };
     let has_names = parts.iter().any(|part| named(part).is_some());
-    let mut types: Vec<String> = Vec::new();
-    for at in 0..parts.len() {
-        let ty = if has_names { parts[at..].iter().find_map(|part| named(part)) } else { Some(parts[at].to_string()) };
-        types.push(written_type(&ty.unwrap_or_default()));
+    let of = |at: usize| if has_names { parts[at..].iter().find_map(|part| named(part)) } else { Some(parts[at].to_string()) };
+    (0..parts.len()).map(|at| text(&of(at).unwrap_or_default())).collect()
+}
+
+/// `Context,func(int)(error)` for `ctx context.Context, f func(at int) error`.
+fn type_list(list: &str, variables: &[&str]) -> String {
+    types_in(list, |ty| type_text(ty, variables)).join(",")
+}
+
+/// A type without spaces and names of parameters: `*http/Request` for `*http.Request`.
+fn type_text(ty: &str, variables: &[&str]) -> String {
+    let mut out = String::new();
+    let mut rest = ty;
+    while let Some(c) = rest.chars().next() {
+        let word = &rest[..rest.find(|c| !is_word(c)).unwrap_or(rest.len())];
+        rest = &rest[word.len().max(c.len_utf8())..];
+        if word.is_empty() {
+            out.extend(Some(c).filter(|c| !c.is_whitespace()));
+            continue;
+        }
+        if out.ends_with(is_word) {
+            out.push(' ');
+        }
+        if let Some(name) = rest.strip_prefix('.') {
+            out.push_str(&format!("{word}/"));
+            rest = name;
+            continue;
+        }
+        if let Some((takes, gives)) = inside_brackets(rest).zip(result_list(rest)).filter(|_| word == "func") {
+            return format!("{out}func({})({})", type_list(takes, variables), type_list(gives, variables));
+        }
+        // `T` and `K2`, but not `testing.T`
+        let digits = word.strip_prefix(|c: char| c.is_ascii_uppercase());
+        let is_variable = variables.contains(&word) || digits.is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()));
+        out.push_str(if is_variable && !out.ends_with('/') { "?" } else { word });
     }
-    while types.last().is_some_and(String::is_empty) {
-        types.pop();
-    }
-    Some(types.join(","))
+    out.replace("interface{}", "any")
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The text behind the bracket that closes the one at the start.
@@ -183,6 +268,31 @@ mod tests {
     }
 
     #[test]
+    fn shapes() {
+        for (sig, shape) in [
+            ("func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request, next Handler) error {", "(http/ResponseWriter,*http/Request,Handler)(error)"),
+            ("ServeHTTP(http.ResponseWriter, *http.Request) error", "(http/ResponseWriter,*http/Request)(error)"),
+            ("func (q querier) Get(a, b int, m map[string]func(x int)) (n int, err error)", "(int,int,map[string]func(int)())(int,error)"),
+            ("Each(f func(x int) (a string, err error), v ...interface{})", "(func(int)(string,error),...any)()"),
+            ("All(\tctx context.Context, ) <-chan *Event", "(context/Context)(<-chan*Event)"),
+            ("Close()", "()()"),
+            ("func (q *Queue) Push(v T, t *testing.T)", "(?,*testing/T)()"),
+            ("func (s *Set[Elem]) Add(e []Elem) chan int", "([]?)(chan int)"),
+            ("func (s *Set) Add(e Elem)", "(Elem)()"),
+            ("Run(a int, b strin", ""),
+        ] {
+            assert_eq!(method_shape(sig), shape, "{sig}");
+        }
+        let name_of = |name: &str| if name == "store/AOptions" { "Options" } else { name }.to_string();
+        let same = |a, b| same_shape(shape_number(a, name_of), shape_number(b, name_of));
+        assert!(same("(int)(error)", "(int)(error)") && same("(*store/AOptions)()", "(*Options)()"));
+        assert!(!same("(Context)()", "(Options)()") && !same("(int)()", "()(int)") && !same("()(*Entry)", "()(Entry)"));
+        // A type parameter can be any type, but it is one.
+        assert!(same("(?)()", "(string)()") && !same("(?)()", "()()") && !same("(?)()", "(string)(error)"));
+        assert!(same("", "(int)()"), "a cut signature says nothing");
+    }
+
+    #[test]
     fn results() {
         assert_eq!((nth("Server,(A,B),Client", 2), nth("Server", 1), nth(",Client", 1)), ("Client", "", "Client"));
         for (sig, types) in [
@@ -197,6 +307,7 @@ mod tests {
             ("func (s *Server) Stop()", None),
             ("func Name() string", None),
             ("func Flush() func(a, b *Server)", Some("()")),
+            ("Labels(metric int) labels.Labels", Some("labels/Labels")),
         ] {
             let found = result_types(sig);
             match types {

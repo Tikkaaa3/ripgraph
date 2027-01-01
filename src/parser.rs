@@ -5514,6 +5514,15 @@ fn extract_symbol<'a, 't>(
                 }
                 Some((sym, false, true))
             }
+            // A method that an interface declares, and not one in `w.(interface{ Flush() })`.
+            "method_elem" => {
+                let interface = ctx.parent_of(node)?;
+                let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
+                let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                ctx.parent_of(interface).filter(|owner| ctx.kind_of(*owner) == "type_spec")?;
+                let sym = make_sym(name, SymbolKind::Method, start_line, end_line, exported, Vec::new(), node, ctx);
+                Some((sym, false, false))
+            }
             "type_spec" | "type_alias" => {
                 let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
                 let exported = name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
@@ -5528,9 +5537,10 @@ fn extract_symbol<'a, 't>(
                     .unwrap_or(SymbolKind::TypeAlias);
                 let supertypes = match ty_node {
                     Some(ty) if ty_kind == SymbolKind::Struct => extract_go_embedded_types(ty, ctx),
+                    Some(ty) if ty_kind == SymbolKind::Interface => go_embedded_interfaces(ty, ctx),
                     _ => Vec::new(),
                 };
-                let enters_scope = ty_kind == SymbolKind::Struct;
+                let enters_scope = matches!(ty_kind, SymbolKind::Struct | SymbolKind::Interface);
                 Some((
                     make_sym(name, ty_kind, start_line, end_line, exported, supertypes, node, ctx),
                     enters_scope,
@@ -11612,9 +11622,9 @@ fn extract_go_receiver(node: Node, ctx: &ExtractCtx) -> Option<(Option<String>, 
     None
 }
 
-/// The name of a type in a struct that has no other name there, with its package: `io.Closer`.
+/// The name of a type in a struct or interface that has no other name there, with its package: `io.Closer`.
 fn go_embedded_type(ty: &str) -> Option<String> {
-    let name = written_type(ty).trim_end_lit(TYPE_ARGS).replace('/', ".");
+    let name = if ty == "error" { ty.to_string() } else { written_type(ty).trim_end_lit(TYPE_ARGS).replace('/', ".") };
     (!name.is_empty()).then_some(name)
 }
 
@@ -11630,6 +11640,20 @@ fn extract_go_embedded_types(struct_node: Node, ctx: &ExtractCtx) -> Vec<String>
                     out.extend(ty.filter(|ty| !out.contains(ty)));
                 }
             }
+        }
+    }
+    out
+}
+
+/// The interfaces in a Go interface: `io.Closer`, `Queryable`. Not the types of a constraint: `~int | ~string`.
+fn go_embedded_interfaces(interface: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut cursor = interface.walk();
+    let parts = interface.named_children(&mut cursor).filter(|part| ctx.kind_of(*part) == "type_elem" && part.named_child_count() == 1);
+    let named = parts.filter_map(|part| part.named_child(0)).filter(|ty| ctx.kind_of(*ty) != "negated_type");
+    let mut out: Vec<String> = Vec::new();
+    for ty in named.filter_map(|ty| go_embedded_type(ctx.text(ty))) {
+        if !out.contains(&ty) {
+            out.push(ty);
         }
     }
     out
@@ -18425,7 +18449,11 @@ fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
             if matches!(ctx.kind_of(tn), "struct_type" | "interface_type") {
                 return;
             }
-            let ty = written_type(ctx.text(tn));
+            let ty = match ctx.kind_of(tn) {
+                // Also `type Key = string`.
+                "type_identifier" if kind == "type_alias" => ctx.text(tn).to_string(),
+                _ => written_type(ctx.text(tn)),
+            };
             let mark = match ty.get(..2) {
                 _ if kind == "type_alias" => "=",
                 Some(mark @ ("[]" | "<-")) => mark,

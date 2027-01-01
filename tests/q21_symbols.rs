@@ -721,3 +721,169 @@ func TestLoad(t *testing.T) {
     assert_eq!(at("NewPool()"), ["web/web.go:NewPool"], "taken in by the import");
     assert_eq!(at("contains(nil"), [""; 0], "the test is another package");
 }
+
+const GO_STORE: &str = "package store
+
+import \"io\"
+
+type Entry struct{}
+
+func (e *Entry) Size() int { return 0 }
+
+type Key = string
+
+type Store interface {
+\tGet(key string) (*Entry, error)
+\tFirst() *Entry
+}
+
+type Wide interface {
+\tStore
+\tWalk(each func(name string) bool)
+}
+
+type Closing interface {
+\tio.Closer
+\tFirst() *Entry
+}
+
+type Closer interface {
+\tClose() error
+}
+
+type Disk struct{}
+
+func (d *Disk) Get(k Key) (*Entry, error) { return nil, nil }
+
+func (d *Disk) First() *Entry { return nil }
+
+func (d *Disk) Walk(each func(string) bool) {}
+
+// Half has one of the two.
+type Half struct{}
+
+func (h Half) Get(key string) (e *Entry, err error) { return }
+
+// Whole has the other one.
+type Whole struct {
+\tHalf
+}
+
+func (w *Whole) First() *Entry { return nil }
+
+// Numbered takes something else.
+type Numbered struct{}
+
+func (n *Numbered) Get(key int) (*Entry, error) { return nil, nil }
+
+func (n *Numbered) First() *Entry { return nil }
+
+func (n *Numbered) Close() error { return nil }
+";
+
+#[test]
+fn a_call_on_a_go_interface_reaches_the_types_that_have_all_its_methods() {
+    let other = "package other
+
+import \"example.com/app/store\"
+
+type Entry struct{}
+
+// Remote gives the entry of the store.
+type Remote struct{}
+
+func (r Remote) Get(key string) (*store.Entry, error) { return nil, nil }
+
+func (r Remote) First() *store.Entry { return nil }
+
+// Foreign gives its own.
+type Foreign struct{}
+
+func (f Foreign) Get(key string) (*Entry, error) { return nil, nil }
+
+func (f Foreign) First() *Entry { return nil }
+
+func (f Foreign) secret() {}
+";
+    let app = "package app
+
+import \"example.com/app/store\"
+
+type guarded interface {
+\tsecret()
+}
+
+type own struct{}
+
+func (o own) secret() {}
+
+type server struct {
+\tstore.Store
+\tclosing store.Closing
+}
+
+func (s *server) run(any store.Store, wide store.Wide, closer store.Closer, hidden guarded, value interface{}) {
+\tany.Get(\"a\")
+\tany.First().Size()
+\twide.Get(\"b\")
+\twide.Walk(nil)
+\ts.Get(\"c\")
+\ts.closing.Close()
+\ts.closing.First()
+\tcloser.Close()
+\thidden.secret()
+\tvalue.(interface{ Get(key string) int }).Get(\"d\")
+}
+";
+    let test = "package app
+
+import \"example.com/app/store\"
+
+type fake struct {
+\tstore.Half
+}
+
+func (f fake) First() *store.Entry { return nil }
+
+func check(any store.Store) {
+\tany.First() // in a test
+}
+";
+    let p = project(&[
+        ("go.mod", "module example.com/app\n"),
+        ("app/app.go", app),
+        ("app/app_test.go", test),
+        ("other/other.go", other),
+        ("store/store.go", GO_STORE),
+    ]);
+    let at = |text: &str| p.links_at("app/app.go", text);
+    let get = ["other/other.go:Remote::Get", "store/store.go:Disk::Get", "store/store.go:Half::Get", "store/store.go:Store::Get"];
+    assert_eq!(at("any.Get"), get);
+    let first = ["other/other.go:Remote::First", "store/store.go:Disk::First", "store/store.go:Entry::Size", "store/store.go:Store::First", "store/store.go:Whole::First"];
+    assert_eq!(at("any.First().Size()"), first);
+    assert_eq!(at("wide.Get"), ["store/store.go:Disk::Get", "store/store.go:Store::Get"], "the others have no `Walk`");
+    assert_eq!(at("wide.Walk"), ["store/store.go:Disk::Walk", "store/store.go:Wide::Walk"]);
+    assert_eq!(at("s.Get"), get, "the interface in the struct");
+    assert_eq!(at("s.closing.Close()"), [""; 0], "of a library, and not the own `Closer`");
+    assert!(at("s.closing.First()").contains(&"store/store.go:Closing::First".to_string()));
+    assert_eq!(at("closer.Close()"), ["store/store.go:Closer::Close", "store/store.go:Numbered::Close"]);
+    assert_eq!(at("hidden.secret()"), ["app/app.go:guarded::secret", "app/app.go:own::secret"], "a name with a small letter stays in its package");
+    assert_eq!(at("value.(interface"), [""; 0], "an interface without a name has no symbols");
+    let in_test = p.links_at("app/app_test.go", "any.First() // in a test");
+    assert!(in_test.contains(&"app/app_test.go:fake::First".to_string()), "{in_test:?}");
+}
+
+#[test]
+fn a_go_interface_method_is_a_symbol_and_never_dead() {
+    let many: String = (0..11).map(|at| format!("\ntype T{at} struct{{}}\n\nfunc (t T{at}) Run() {{}}\n")).collect();
+    let app = format!("package app\n\ntype Runner interface {{\n\t// Run starts it.\n\tRun()\n\tunused()\n}}\n\ntype Any interface {{\n\tRun()\n}}\n\nfunc start(r Any) {{\n\tr.Run()\n}}\n{many}\nfunc (t T0) Stop() {{}}\n");
+    let p = project(&[("go.mod", "module example.com/app\n"), ("app.go", &app)]);
+    assert_eq!(p.symbols("app.go")[..5], ["Runner:3", "Runner::Run:5", "Runner::unused:6", "Any:9", "Any::Run:10"]);
+    assert_eq!(p.links("app.go", 14), ["app.go:Any::Run:10"], "too many types to name them");
+    let result = p.1.raw_calls().unwrap().into_iter().find(|call| call.callee == "Run").unwrap().result;
+    assert_eq!(result, ripgraph::call_result::CallResult::Capped);
+    let (dead, ..) = p.1.compute_dead_code_sql(None, true, None).unwrap();
+    let dead = dead.unused.iter().chain(&dead.exported_unused).map(|e| &e.symbol);
+    let dead: Vec<&str> = dead.filter(|s| s.kind == ripgraph::model::SymbolKind::Method).map(|s| s.qualified_name.as_str()).collect();
+    assert_eq!(dead, ["T0::Stop"]);
+}

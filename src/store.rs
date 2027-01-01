@@ -21,7 +21,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "178";
+const SCHEMA_VERSION: &str = "179";
 
 /// `Symbol::first_line` of the row `s`. The number comes after `OVERLOADS`.
 const FIRST_LINE: &str = "s.start_line - CASE WHEN s.signature GLOB '@overloads:*' THEN CAST(substr(s.signature, 12) AS INTEGER) ELSE 0 END";
@@ -448,6 +448,8 @@ pub struct ResolverSymbol {
     pub file_private: bool,
     /// One declaration of a C# `partial` class.
     pub is_partial: bool,
+    /// A method without a body that a call finds only by the type of its receiver (`interface::is_abstract`).
+    pub is_abstract: bool,
     /// How many type parameters a C# type or method has: `Policy<TResult>` is another class than `Policy`.
     /// With `NAMES_ITS_TYPES` when a call of the method has to name them.
     pub type_params: u8,
@@ -3605,7 +3607,7 @@ impl GraphStore {
                 headings.push((file_id, id, start_line, name.clone(), doc));
             }
 
-            let (mut flags, return_type) = interface::signature_inputs(kind, &sig);
+            let (mut flags, return_type) = interface::signature_inputs(lang, kind, &sig);
         let return_type = if lang == Language::Swift && matches!(kind, SymbolKind::Function | SymbolKind::Method) {
             interface::swift_return_type(&sig)
         } else { return_type };
@@ -3657,6 +3659,7 @@ impl GraphStore {
             }
             syms.push(ResolverSymbol {
                 is_partial,
+                is_abstract: interface::is_abstract(lang, kind, &sig),
                 type_params: interface::csharp_type_params(lang, kind, &sig, &name),
                 file_private: interface::closed_to_other_files(lang, &sig),
                 id,
@@ -5105,6 +5108,15 @@ impl GraphStore {
              WHERE f.language = 'swift' AND s.kind IN ('function', 'method')",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// What each Go method takes and gives (`go_types::method_shape`).
+    pub(crate) fn go_method_shapes(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.signature FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.language = 'go' AND s.kind = 'method'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, crate::go_types::method_shape(r.get_ref(1)?.as_str()?))))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 

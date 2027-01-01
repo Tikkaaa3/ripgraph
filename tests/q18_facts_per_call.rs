@@ -2633,7 +2633,7 @@ fn a_go_type_is_that_of_its_package() {
     let to = |callee: &str| links(&files, "push/push.go", callee).into_iter().map(|(to, _)| to).collect::<Vec<_>>();
     let (web, agent, own) = ("web/web.go:Table::Show", "agent/table.go:Table::Show", "push/push.go:Table::Show");
     assert_eq!(to("Show"), [web, agent, own, web, web, agent, web].map(|to| vec![to.to_string()]));
-    assert_eq!(to("ServeHTTP"), [none.clone()]);
+    assert_eq!(to("ServeHTTP"), [["web/web.go:Handler::ServeHTTP"]]);
     assert_eq!(to("Flush"), [none]);
 }
 
@@ -2650,9 +2650,9 @@ fn a_go_type_of_a_number_has_its_methods() {
     assert_eq!(to("String"), ["rec/rec.go:Kind::String", "rec/rec.go:Kind::String"]);
 }
 
-/// Go: the only method of a name is a guess for a call on an interface of the repo, but not with two of them.
+/// Go: a call on an interface of the repo leads to the types with all its methods, and not to others with one of them.
 #[test]
-fn a_go_interface_leads_to_the_only_method_of_that_name() {
+fn a_go_interface_leads_to_the_types_with_all_its_methods() {
     let files = [
         ("go.mod", "module example.com/app\n"),
         ("conf/conf.go", "package conf\n\ntype Adapter interface {\n\tAdapt(n int)\n\tLoad(n int)\n}\n\nfunc Get() Adapter { return nil }\n"),
@@ -2661,8 +2661,8 @@ fn a_go_interface_leads_to_the_only_method_of_that_name() {
         ("cmd/cmd.go", "package cmd\n\nimport \"example.com/app/conf\"\n\nfunc run(some conf.Adapter) {\n\tsome.Adapt(1)\n\tsome.Load(1)\n\tother := conf.Get()\n\tother.Adapt(1)\n}\n"),
     ];
     let to = |callee: &str| links(&files, "cmd/cmd.go", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
-    assert_eq!(to("Adapt"), ["file/file.go:Adapter::Adapt", "file/file.go:Adapter::Adapt"]);
-    assert_eq!(to("Load"), [""]);
+    assert_eq!(to("Adapt"), ["conf/conf.go:Adapter::Adapt,file/file.go:Adapter::Adapt"; 2]);
+    assert_eq!(to("Load"), ["conf/conf.go:Adapter::Load,file/file.go:Adapter::Load"]);
 }
 
 /// Go: a type in a signature or a literal is the one of its package too.

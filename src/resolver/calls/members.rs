@@ -50,8 +50,6 @@ pub(super) struct Found<'a> {
     pub(super) member_is_below: bool,
     /// More overrides, or C# extension methods that fit, than are linked.
     pub(super) overrides_left_out: bool,
-    /// Go: the receiver is an interface of the repo. Which types have its methods is not known.
-    pub(super) on_go_interface: bool,
     /// Go: the call is on a value, not on a package, though its type is not known.
     pub(super) is_go_value: bool,
 }
@@ -126,22 +124,13 @@ pub(super) fn link_call<'c>(
         results.set(CallResult::Capped);
     } else if found.member_is_below {
         results.set(CallResult::Guessed);
-    } else if found.member_missing && !(is_go_interface(cx, &found) && !another_class_has(cx, &found))
+    } else if found.member_missing
         || language == Language::Cpp && (is_by(&found, "same_file_method") || is_by(&found, "imported_file_method"))
         || (found.type_by_name || language.is_js() && is_by(&found, "imported_file_method")) && another_class_has_it(cx, &found)
     {
         results.set(CallResult::Guessed);
     }
     write_links(cx, &found, edges);
-}
-
-/// Go: whether the receiver is an interface, or a struct with one in it. Their methods are not indexed,
-/// so it says nothing that this one was not found there.
-fn is_go_interface(cx: &Call, found: &Found) -> bool {
-    let &File { repo, src_file, .. } = cx.file;
-    let name = cx.callee_name.as_str();
-    let may_have = |class| repo.may_have_member(class, name, Language::Go) && !repo.has_member(class, name, Language::Go);
-    src_file.language == Language::Go && found.dispatch_class_id.is_some_and(may_have)
 }
 
 /// Whether the call may be one of another class's method: the receiver is typed by its name alone, or by

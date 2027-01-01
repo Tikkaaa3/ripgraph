@@ -619,24 +619,44 @@ fn sync_reads_go_types_through_files_that_it_leaves_alone() {
     assert_eq!(to(synced_calls(root, &["log/log.go"])), all);
 }
 
+/// Go: a type fits an interface by its methods. With one more or less, calls of the others reach it too or no more, in files
+/// that do not name what changed.
 #[test]
-fn sync_follows_the_interface_that_a_go_type_embeds() {
+fn sync_follows_the_types_that_fit_a_go_interface() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
-    let drain = |package: &str| format!("package {package}\n\ntype Iterator interface {{\n\tNext() bool\n}}\n\nfunc Drain(it Iterator) {{\n\tit.Next()\n}}\n");
-    let guard = |package: &str| format!("package guard\n\nimport \"example.com/m/{package}\"\n\ntype Guard struct {{\n\t{package}.Iterator\n}}\n\nfunc (g *Guard) Next() bool {{\n\treturn true\n}}\n");
-    for folder in ["one", "two", "guard"] {
+    for folder in ["base", "guard", "iter", "step", "use"] {
         std::fs::create_dir(root.join(folder)).unwrap();
     }
-    write(root, "go.mod", "module example.com/m\n\ngo 1.22\n");
-    write(root, "one/one.go", &drain("one"));
-    write(root, "two/two.go", &drain("two"));
-    write(root, "guard/guard.go", &guard("one"));
-    index_repo(root, 0, true).unwrap();
-    let to = |calls: Vec<(String, String, String)>| -> Vec<String> {
-        calls.into_iter().filter(|(.., to)| to == "Guard::Next").map(|(from, ..)| from).collect()
+    let guard = |fields: &str, more: &str| {
+        let import = if fields.contains("base.") { "import \"example.com/m/base\"\n\n" } else { "" };
+        format!("package guard\n\n{import}type Guard struct {{\n\t{fields}\n}}\n\nfunc (g *Guard) Next() bool {{\n\treturn true\n}}\n{more}")
     };
-    assert_eq!(to(edges(root, "calls")), ["one/one.go"]);
-    write(root, "guard/guard.go", &guard("two"));
-    assert_eq!(to(synced_calls(root, &["guard/guard.go"])), ["two/two.go"]);
+    let base = |method: &str, params: &str| format!("package base\n\ntype Opts = Options\n\ntype Options struct{{}}\n\ntype Errs struct{{}}\n\nfunc (e *Errs) {method}({params}) error {{\n\treturn nil\n}}\n");
+    let step = |methods: &str| format!("package step\n\ntype Stepper interface {{\n\t{methods}\n}}\n");
+    write(root, "go.mod", "module example.com/m\n\ngo 1.22\n");
+    write(root, "base/base.go", &base("Err", "o *Opts"));
+    write(root, "step/step.go", &step("Err(o *base.Options) error").replace("type S", "import \"example.com/m/base\"\n\ntype S"));
+    write(root, "iter/iter.go", "package iter\n\nimport \"example.com/m/step\"\n\ntype Iterator interface {\n\tNext() bool\n\tstep.Stepper\n}\n");
+    write(root, "use/use.go", "package use\n\nimport \"example.com/m/iter\"\n\nfunc Drain(it iter.Iterator) {\n\tit.Next()\n}\n");
+    write(root, "guard/guard.go", &guard("id int", ""));
+    index_repo(root, 0, true).unwrap();
+    let reaches = |calls: Vec<(String, String, String)>| calls.iter().any(|(from, _, to)| from == "use/use.go" && to == "Guard::Next");
+    let change = |file: &str, text: &str| {
+        write(root, file, text);
+        reaches(synced_calls(root, &[file]))
+    };
+    assert!(!reaches(edges(root, "calls")));
+    let import = "\nimport \"example.com/m/base\"\n";
+    let own = |params: &str| guard("id int", &format!("\nfunc (g *Guard) Err({params}) error {{\n\treturn nil\n}}\n")).replacen("\n", import, 1);
+    assert!(change("guard/guard.go", &own("o *base.Options")), "it has all methods now");
+    assert!(!change("guard/guard.go", &own("o int")), "the method takes something else");
+    assert!(change("guard/guard.go", &guard("base.Errs", "")), "it gets the method from the type in it");
+    assert!(!change("base/base.go", &base("Errors", "o *Opts")), "the type in it has lost the method");
+    assert!(change("base/base.go", &base("Err", "o *Opts")));
+    let other = base("Err", "o *Opts").replace("type Opts = Options", "type Opts = Errs");
+    assert!(!change("base/base.go", &other), "the alias stands for another type");
+    assert!(change("base/base.go", &base("Err", "o *Opts")));
+    assert!(!change("step/step.go", &step("Step()")), "the interface in the interface asks for another method");
+    assert!(change("step/step.go", &step("")), "it asks for nothing");
 }

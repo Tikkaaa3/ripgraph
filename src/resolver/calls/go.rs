@@ -35,6 +35,8 @@ pub(crate) struct GoPackages<'a> {
     /// In the order of package, type and name.
     fields: Vec<Row<'a>>,
     results: Vec<Row<'a>>,
+    /// The methods that interfaces declare, in the order of package and interface.
+    declared: Vec<(u32, &'a str, &'a ResolverSymbol)>,
 }
 
 impl<'a> GoPackages<'a> {
@@ -67,6 +69,9 @@ impl<'a> GoPackages<'a> {
         });
         go.results = rows.collect();
         go.results.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        let declared = symbols.iter().filter(|s| s.is_abstract);
+        go.declared = declared.filter_map(|s| Some((go.package_of(s.file_id)?, s.qualified_name().rsplit_once_cc()?.0, s))).collect();
+        go.declared.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         go
     }
 
@@ -79,6 +84,13 @@ impl<'a> GoPackages<'a> {
         let key = (self.package_of(file), name.to_string());
         let from = self.types.partition_point(|(package, ty)| (Some(*package), ty.name()) < (key.0, key.1.as_str()));
         self.types[from..].iter().take_while(move |(package, ty)| (Some(*package), ty.name()) == (key.0, key.1.as_str())).map(|(_, ty)| *ty)
+    }
+
+    /// The methods that an interface itself declares.
+    pub(super) fn declared_in(&self, file: i64, interface: &str) -> impl Iterator<Item = &'a ResolverSymbol> + '_ {
+        let key = (self.package_of(file), interface.to_string());
+        let from = self.declared.partition_point(|(package, of, _)| (Some(*package), *of) < (key.0, key.1.as_str()));
+        self.declared[from..].iter().take_while(move |(package, of, _)| (Some(*package), *of) == (key.0, key.1.as_str())).map(|(_, _, method)| *method)
     }
 
     /// The row for a member of the type in `file`. `None` when several say different things.
@@ -169,6 +181,22 @@ impl<'a> Repo<'a> {
         ty.or(Some(LIBRARY))
     }
 
+    /// The name of a type that is the same in every file: its package comes first, and an alias has that of the type.
+    pub(super) fn go_name_of(&self, text: &str, file: i64) -> String {
+        let (mut text, mut file) = (text, file);
+        for _ in 0..6 {
+            if let Some(GoType::Repo { file, name, lists }) = self.go_written(text, file, 0) {
+                return format!("{lists}{}.{name}", self.go.package_of(file).unwrap_or(0));
+            }
+            // `type Context = context.Context`, `type Key = string`
+            let (package, name) = text.split_once('/').map_or((None, text), |(package, name)| (Some(package), name));
+            let alias = self.go_types(package, name, file).first().and_then(|ty| self.go.field(ty.file_id, name, "="));
+            let Some(stands_for) = alias else { break };
+            (file, text) = stands_for;
+        }
+        text.rsplit('/').next().unwrap_or(text).to_string()
+    }
+
     /// The types that a file means by `Config`, or by `store.Config` with its package: several when each is for another build.
     pub(super) fn go_types(&self, package: Option<&str>, name: &str, file: i64) -> Vec<&'a ResolverSymbol> {
         let files = match package {
@@ -187,7 +215,7 @@ impl<'a> Repo<'a> {
     }
 
     /// The types without a name in a struct or interface, with the names that they have as its fields.
-    fn go_embedded<'t>(&'t self, file: i64, name: &str, depth: usize) -> Vec<(&'t str, GoType<'t>)> {
+    pub(super) fn go_embedded<'t>(&'t self, file: i64, name: &str, depth: usize) -> Vec<(&'t str, GoType<'t>)> {
         let mut types: Vec<(&str, GoType)> = Vec::new();
         for class in self.go.types_named(file, name) {
             let bases = self.resolved_bases_by_sym_id.get(&class.id).into_iter().flatten().filter_map(|base| self.sym_by_id.get(base));
@@ -320,7 +348,7 @@ impl<'a> Repo<'a> {
     }
 
     /// The methods of a type, or else those of the types without a name in it.
-    fn go_methods(&self, file: i64, name: &str, method: &str) -> (Vec<&'a ResolverSymbol>, &'static str) {
+    pub(super) fn go_methods(&self, file: i64, name: &str, method: &str) -> (Vec<&'a ResolverSymbol>, &'static str) {
         let own = self.go_own_methods(file, name, method);
         if !own.is_empty() {
             return (own, "typed_recv_scoped");
@@ -405,22 +433,12 @@ pub(super) fn on_go_value<'c, 'a>(cx: &Call<'c, 'a>, receiver: &Receiver<'c>, fo
         GoType::Repo { file, name, lists: "" } => (file, name),
         GoType::Repo { .. } | GoType::Function { .. } => return Some(CallResult::UnclearType),
     };
-    let class = repo.go.types_named(file, name).next();
     found.dispatch_type = Some(name.to_string());
-    found.dispatch_class_id = class.map(|class| class.id);
+    found.dispatch_class_id = repo.go.types_named(file, name).next().map(|class| class.id);
     found.type_is_declared = true;
     let (methods, rule) = repo.go_methods(file, name, callee);
     found.resolved.extend(methods.into_iter().map(|method| (method, 0.96, rule)));
     if !found.resolved.is_empty() {
-        return None;
-    }
-    if let Some(class) = class.filter(|class| class.kind == SymbolKind::Interface) {
-        found.on_go_interface = true;
-        found.member_missing = true;
-        // Which types have the methods of one in another file is not known.
-        if class.file_id == *cx.file.file_id {
-            in_implementations(cx, class, found);
-        }
         return None;
     }
     // A function in a field: `h.next(w, r)`.

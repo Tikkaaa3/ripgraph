@@ -370,8 +370,21 @@ pub(super) fn php_return_type(sig: &str, doc: &str) -> Option<String> {
         .then(|| ty.to_owned())
 }
 
-pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<String>) {
+/// Whether it is a method that a Go interface declares.
+pub(super) fn is_abstract(lang: Language, kind: SymbolKind, sig: &str) -> bool {
+    lang == Language::Go && kind == SymbolKind::Method && !sig.starts_with("func ")
+}
+
+/// What a Go method takes and gives.
+pub(super) fn go_shape(lang: Language, kind: SymbolKind, sig: &str) -> Option<String> {
+    (lang == Language::Go && kind == SymbolKind::Method).then(|| crate::go_types::method_shape(sig))
+}
+
+pub(super) fn signature_inputs(lang: Language, kind: SymbolKind, sig: &str) -> (u16, Option<String>) {
     let mut flags = 0u16;
+    if is_abstract(lang, kind, sig) {
+        return (flags, crate::go_types::result_types(sig));
+    }
     if sig.starts_with("@type_checking ") {
         flags |= SYM_FLAG_TYPE_CHECKING;
     }

@@ -7,8 +7,11 @@ mod construct;
 mod cpp;
 mod csharp;
 mod go;
+mod go_interfaces;
 use go::{on_go_name, on_go_value};
 pub(super) use go::GoPackages;
+use go_interfaces::add_go_targets;
+pub(super) use go_interfaces::GoTargets;
 pub(super) use csharp::csharp_either;
 use csharp::{csharp_known_args, csharp_sure};
 mod guesses;
@@ -106,6 +109,9 @@ pub(super) struct Repo<'a> {
     pub(super) ts_external_bindings: &'a HashMap<i64, NameSet>,
     // Go
     pub(super) go: &'a GoPackages<'a>,
+    /// What each method takes and gives (`go_types::method_shape`).
+    pub(super) go_shapes: &'a HashMap<i64, String>,
+    pub(super) go_targets: GoTargets<'a>,
     pub(super) go_pkg_import_bindings: &'a HashMap<i64, HashMap<String, Vec<i64>>>,
     pub(super) go_external_pkg_bindings: &'a HashMap<i64, NameSet>,
     // Rust
@@ -311,7 +317,7 @@ impl<'a> Repo<'a> {
         self.finds_member(class, name, lang, false)
     }
 
-    /// As `has_member`, or it may have an abstract one, which Rust and Go do not index.
+    /// As `has_member`, or it may have an abstract one, which Rust does not index.
     fn may_have_member(&self, class: i64, name: &str, lang: Language) -> bool {
         self.finds_member(class, name, lang, true)
     }
@@ -319,9 +325,9 @@ impl<'a> Repo<'a> {
     fn finds_member(&self, class: i64, name: &str, lang: Language, or_abstract: bool) -> bool {
         let has_it = |id: i64| {
             let Some(sym) = self.sym_by_id.get(&id) else { return false };
-            let is_abstract = or_abstract && matches!(sym.kind, SymbolKind::Interface | SymbolKind::Trait);
+            let is_abstract = or_abstract && sym.kind == SymbolKind::Trait;
             self.methods_by_class_id.contains_key(&(id, name))
-                || (is_abstract && (lang == Language::Go || (lang == Language::Rust && id == class)))
+                || (is_abstract && lang == Language::Rust && id == class)
                 || (lang != Language::Java
                     && (self.field_type_by_owner.contains_key(&(sym.name(), name))
                         || self.go.field(sym.file_id, sym.name(), name).is_some()
