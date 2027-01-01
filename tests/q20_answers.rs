@@ -204,6 +204,21 @@ fn the_callees_of_a_type_in_several_files_are_in_the_order_of_the_files() {
 }
 
 #[test]
+fn a_call_in_a_part_of_a_class_has_the_file_of_the_part() {
+    let tool = "static class Tool {\n    public static int One() { return 1; }\n    public static int Two() { return 2; }\n}\n";
+    let tmp = index(&[
+        ("src/Tool.cs", tool),
+        ("src/Page.cs", "partial class Page {\n    int a = 1;\n    int b = Tool.One();\n}\n"),
+        ("src/Page.More.cs", "partial class Page {\n    int c = Tool.Two();\n    int d = Tool.One();\n    int Run() { return Tool.Two(); }\n}\n"),
+    ]);
+    let answer: Value = serde_json::from_str(&impact(tmp.path(), "src/Page.cs:Page", ImpactDirection::Callees, false, OutputFormat::Json)).unwrap();
+    let of = |file, line, name, at| format!("[hop1] {file}:Page:L{line} -> src/Tool.cs:Tool::{name} (L{at}-{at})");
+    // Both files have a call on line 3.
+    let calls = [of("src/Page.More.cs", 2, "Two", 3), of("src/Page.More.cs", 3, "One", 2), of("src/Page.cs", 3, "One", 2)];
+    assert_eq!(answer["report"]["forward_chains"], serde_json::json!(calls));
+}
+
+#[test]
 fn a_function_that_calls_itself_is_its_own_callee() {
     let tmp = index(&[("a.py", "def walk(n):\n    if n:\n        walk(n - 1)\n    stop()\n\ndef stop():\n    pass\n")]);
     assert_eq!(callees(tmp.path(), "walk", false), ["3 walk", "4 stop"]);

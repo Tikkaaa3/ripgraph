@@ -3744,11 +3744,11 @@ impl CodeGraph {
             let mut scored_fwd: Vec<(f64, &Symbol)> = Vec::new();
             // At a site linked to its static method, the override links are dispatch guesses
             // for callers of the overrides, not callees of this function (see the hop list).
-            let static_sites: HashSet<(Option<i64>, usize)> = out_edges
+            let static_sites: HashSet<(i64, usize)> = out_edges
                 .iter()
                 .map(|&i| &self.edges[i])
                 .filter(|e| e.kind == EdgeKind::Calls && e.detail != "polymorphic_override")
-                .filter_map(|e| e.line.map(|l| (e.src_symbol_id, l)))
+                .filter_map(|e| e.line.map(|l| (e.src_file_id, l)))
                 .collect();
             for &eidx in out_edges {
                 let e = &self.edges[eidx];
@@ -3756,7 +3756,7 @@ impl CodeGraph {
                     continue;
                 }
                 if e.detail == "polymorphic_override"
-                    && e.line.is_some_and(|l| static_sites.contains(&(e.src_symbol_id, l)))
+                    && e.line.is_some_and(|l| static_sites.contains(&(e.src_file_id, l)))
                     && !self.dispatch_keeps_overrides(e.src_file_id)
                 {
                     continue;
@@ -3797,25 +3797,26 @@ impl CodeGraph {
         let with_tests = options.include_tests || is_test(&target);
         {
             let mut visited_fwd: HashSet<i64> = fwd_srcs.iter().copied().collect();
+            // Each with the way to it. On the first step that is its name: the parts of a type can be in several files.
             let mut fwd_frontier: Vec<(i64, String)> = fwd_srcs
                 .iter()
                 .filter_map(|sid| self.symbols.get(sid))
-                .map(|s| (s.id, format!("{}:{}", s.file_path, s.qualified_name)))
+                .map(|s| (s.id, s.qualified_name.clone()))
                 .collect();
             let mut deeper_lines = 0usize;
             for hop in 1..=max_depth.min(3) {
                 let mut next_frontier: Vec<(i64, String)> = Vec::new();
                 for (cur_sid, cur_chain) in &fwd_frontier {
                     let out_edges: Vec<usize> = calls_from(*cur_sid).collect();
-                    let mut cands: Vec<(f64, usize, &Symbol)> = Vec::new();
+                    let mut cands: Vec<(f64, (&str, usize), &Symbol)> = Vec::new();
                     // A call the resolver linked to its static method also links to that method's
                     // overrides (`polymorphic_override`, for callers of an override). As a callee
                     // the call names the static method: list only that one at such a site.
-                    let static_lines: HashSet<usize> = out_edges
+                    let static_sites: HashSet<(i64, usize)> = out_edges
                         .iter()
                         .map(|&i| &self.edges[i])
                         .filter(|e| e.kind == EdgeKind::Calls && e.detail != "polymorphic_override")
-                        .filter_map(|e| e.line)
+                        .filter_map(|e| e.line.map(|l| (e.src_file_id, l)))
                         .collect();
                     for eidx in out_edges {
                         let e = &self.edges[eidx];
@@ -3823,7 +3824,7 @@ impl CodeGraph {
                             continue;
                         }
                         if e.detail == "polymorphic_override"
-                            && e.line.is_some_and(|l| static_lines.contains(&l))
+                            && e.line.is_some_and(|l| static_sites.contains(&(e.src_file_id, l)))
                             && !self.dispatch_keeps_overrides(e.src_file_id)
                         {
                             continue;
@@ -3844,7 +3845,10 @@ impl CodeGraph {
                             }
                             continue;
                         }
-                        cands.push((e.weight, e.line.unwrap_or(dst_sym.start_line), dst_sym));
+                        let Some(file) = self.files.get(&e.src_file_id).map(|f| f.path.as_str()) else {
+                            continue;
+                        };
+                        cands.push((e.weight, (file, e.line.unwrap_or(dst_sym.start_line)), dst_sym));
                     }
                     cands.sort_by(|a, b| {
                         b.0.partial_cmp(&a.0)
@@ -3854,8 +3858,8 @@ impl CodeGraph {
                             .then_with(|| a.2.qualified_name.cmp(&b.2.qualified_name))
                     });
                     let mut sites = HashSet::new();
-                    for (_, call_line, dst_sym) in cands.into_iter()
-                        .filter(|(_, line, dst)| sites.insert((*line, dst.id)))
+                    for (_, (file, call_line), dst_sym) in cands.into_iter()
+                        .filter(|(_, site, dst)| sites.insert((*site, dst.id)))
                         .take(if hop == 1 { usize::MAX } else { 6 })
                     {
                         // Every line with a call of a direct callee, each deeper one once.
@@ -3863,8 +3867,9 @@ impl CodeGraph {
                         if !is_new && hop > 1 {
                             continue;
                         }
+                        let file = if hop == 1 { format!("{file}:") } else { String::new() };
                         let next_chain = format!(
-                            "{}:L{} -> {}:{} (L{}-{})",
+                            "{file}{}:L{} -> {}:{} (L{}-{})",
                             cur_chain,
                             call_line,
                             dst_sym.file_path,
