@@ -118,6 +118,28 @@ fn what_no_code_can_call_is_not_called_unused() {
 }
 
 #[test]
+fn a_function_that_is_given_to_other_code_is_not_called_unused() {
+    let tmp = index(&[
+        (
+            "src/conn.rs",
+            "pub struct Conn;\n\n#[uniffi::export(\n    async_runtime = \"tokio\",\n)]\nimpl Conn {\n    /// Tells it.\n    pub fn register_observer(&self) {}\n}\n\nimpl Conn {\n    #[inline]\n    pub fn spare(&self) {}\n}\n\n#[pyfunction]\nfn add_it() {}\n\n#[no_mangle]\npub extern \"C\" fn conn_open() {}\n\n#[must_use]\n#[tracing::instrument]\nfn left() -> i32 { 1 }\n\n#[tauri::command]\nfn greet() {}\n",
+        ),
+        ("src/tests.rs", "#[test]\nfn greets() {\n    crate::conn::greet();\n}\n"),
+        (
+            "src/Conf.java",
+            "class Conf {\n    @Bean(\"main\") Object source() { return null; }\n    @DoNotCall(\"Only for scripts.\")\n    @JsMethod(name = \"of\")\n    static int jsOf(int a) { return a; }\n    @org.acme.GetMapping(\"/a\") Object page() { return null; }\n    @Nullable @VisibleForTesting Object peek() { return null; }\n    Object last() {\n        return new Object() { @Subscribe void on() {} };\n    }\n}\n",
+        ),
+        ("src/Api.kt", "@JsExport\nfun shown(): Int = 1\n\n@Deprecated(\"old\")\nfun hidden(): Int = 1\n"),
+    ]);
+    let answer = dead(tmp.path(), true);
+    assert_eq!(listed(&answer, "unused"), ["Conf", "Conf::last", "Conf::peek", "Conn::spare", "hidden", "left"]);
+    assert_eq!(listed(&answer, "test_only"), [""; 0]);
+    // The same for a part of the repository.
+    let part = ripgraph::run_dead_with_limit(tmp.path(), Some("src/conn.rs"), true, None, 0, OutputFormat::Json, false).unwrap();
+    assert_eq!(listed(&serde_json::from_str(&part).unwrap(), "unused"), ["Conn::spare", "left"]);
+}
+
+#[test]
 fn a_use_that_no_parser_sees_counts() {
     let long_spec = format!("describe Api do\n{}  it do\n    use Chunked\n  end\nend\n", "  it { expect(1).to eq(1) }\n".repeat(400));
     let tmp = index(&[

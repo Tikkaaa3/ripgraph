@@ -333,16 +333,16 @@ A program without a file ending (`exe/rubocop`, `scripts/build`) is indexed too 
 
 | Language | Extensions | Highlights |
 | :--- | :--- | :--- |
-| **Rust** | `.rs` | `impl` methods, `pub` vs `pub(crate)`, struct/enum/type & GPUI `actions!` references, Cargo workspaces & `tests/`, `cfg_*!` / `pin_project!` re-parsing, `#[cfg(test)]` isolation |
+| **Rust** | `.rs` | `impl` methods, `pub` vs `pub(crate)`, struct/enum/type & GPUI `actions!` references, Cargo workspaces & `tests/`, `cfg_*!` / `pin_project!` re-parsing, `#[cfg(test)]` isolation, macro-aware `dead` (`#[pyfunction]`, `#[no_mangle]`) |
 | **TypeScript / TSX** | `.ts`, `.mts`, `.cts`, `.tsx` | Nested `tsconfig.json`/`jsconfig.json` aliases + `"extends"` + JSONC trailing commas, monorepo workspaces, barrels, nested local functions & returned/escaping closures, `memo`/`forwardRef`/`observer` components, JSX & compound components, handler props, abstract/interface/overload folding, getters, DI constructor properties, type-only import elision, Jest/Vitest blocks |
 | **JavaScript / JSX** | `.js`, `.mjs`, `.cjs`, `.jsx` | ES/CommonJS imports, barrels, nested functions & returned closures, object-literal namespaces, test blocks |
 | **Python** | `.py`, `.pyi` | Monorepo `pyproject.toml`/`src/` roots, `__init__.py` & facade barrels, `self.*`/`cls.*`/`super().*` inheritance, callbacks/default params/value refs, Celery `.delay()`/`.apply_async()`, static class refs, framework-aware `dead` decorators |
 | **Go** | `.go` | Receiver methods, `go.mod` module prefixes, same-package sibling visibility, embedded struct fields, sentinels |
 | **C / C++** | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `#include`, pointer/reference declarators, namespaces, `Class::method`, `ptr->method()` calls |
-| **C# / Java** | `.cs`, `.java` | Classes, records, structs, interfaces, enums, `using`/`import`, method invocations |
+| **C# / Java** | `.cs`, `.java` | Classes, records, structs, interfaces, enums, `using`/`import`, method invocations, framework-aware `dead` annotations in Java (`@Bean`) |
 | **Ruby** | `.rb` | Classes with superclass inheritance & mixins, modules, bare/reopened/self calls, `attr_*`/delegators/`Struct`/`Data`, `require`/`require_relative` |
 | **PHP** | `.php` | Classes, interfaces, traits, enums, properties/promoted params/constants, `use` namespace imports, `parent::`/`static::`/`new`/`?->` calls |
-| **Kotlin** | `.kt` | Classes, interfaces, enums, objects, companions, extension functions, `expect`/`actual`, packages, Java/Kotlin interop |
+| **Kotlin** | `.kt` | Classes, interfaces, enums, objects, companions, extension functions, `expect`/`actual`, packages, Java/Kotlin interop, framework-aware `dead` annotations |
 | **Swift** | `.swift` | Classes, structs, enums, actors, protocols, scope-only extensions, `init`/`deinit`/subscripts/properties, Swift 6 `throws(T)`, SPM targets, property wrappers |
 | **PowerShell / Shell** | `.ps1`, `.psm1`, `.sh`, `.bash`, `.zsh` | Function/filter outlines, body FTS5 search, and intra-script call edges |
 | **SQL** | `.sql` | `CREATE TABLE/VIEW/INDEX/TRIGGER/FUNCTION/PROCEDURE` and `ALTER TABLE` outlines & search |

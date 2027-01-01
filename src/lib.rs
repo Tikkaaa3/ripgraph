@@ -20,6 +20,7 @@ pub mod packer;
 mod loopback;
 mod java_overload;
 mod kotlin_overload;
+mod marks;
 pub mod parser;
 pub(crate) mod parser_tables;
 pub mod reranker;
@@ -4460,71 +4461,31 @@ pub fn run_dead_with_limit(
     //     `pub use foo::canvas_file_name`, or `#[serde(default = "...")]`)
     // checked via `files_fts` + exact whole-word non-comment occurrences outside the symbol's own lines!
     let is_rust_trait_impl_method = |lines: &[&str], start_line: usize| -> bool {
-        if start_line <= 1 || lines.is_empty() {
+        let Some(at) = marks::block_around(lines, start_line.saturating_sub(1)) else {
+            return false;
+        };
+        // Up to 6 lines of the enclosing header (`impl<...> Trait for Type {`)
+        let header: Vec<&str> = lines[at.saturating_sub(5)..=at].iter().map(|l| l.split("//").next().unwrap_or(l).trim()).collect();
+        let header = header.join(" ");
+        let before_brace = header.rsplit_once('{').map(|(a, _)| a).unwrap_or(&header);
+        let Some(impl_pos) = before_brace.rfind("impl") else {
+            return false;
+        };
+        let after_impl = &before_brace[impl_pos + 4..];
+        // Ensure `impl` was a standalone keyword (followed by whitespace or `<`)
+        if !after_impl.starts_with(|c: char| c.is_ascii_whitespace() || c == '<') {
             return false;
         }
-        let mut depth: i32 = 0;
-        let mut idx = (start_line - 1).min(lines.len());
-        while idx > 0 {
-            idx -= 1;
-            let raw = lines[idx];
-            let code = raw.split("//").next().unwrap_or(raw);
-            for ch in code.chars().rev() {
-                if ch == '}' {
-                    depth += 1;
-                } else if ch == '{' {
-                    depth -= 1;
-                    if depth < 0 {
-                        // Collect up to 6 lines of the enclosing header (`impl<...> Trait for Type {`)
-                        let hdr_start = idx.saturating_sub(5);
-                        let mut hdr = String::new();
-                        for l in &lines[hdr_start..=idx] {
-                            let c = l.split("//").next().unwrap_or(l).trim();
-                            if !hdr.is_empty() {
-                                hdr.push(' ');
-                            }
-                            hdr.push_str(c);
-                        }
-                        let before_brace = hdr.rsplit_once('{').map(|(a, _)| a).unwrap_or(&hdr);
-                        let Some(impl_pos) = before_brace.rfind("impl") else {
-                            return false;
-                        };
-                        let after_impl = &before_brace[impl_pos + 4..];
-                        // Ensure `impl` was a standalone keyword (followed by whitespace or `<`)
-                        if !after_impl
-                            .chars()
-                            .next()
-                            .map(|c| c.is_ascii_whitespace() || c == '<')
-                            .unwrap_or(false)
-                        {
-                            return false;
-                        }
-                        let before_where = after_impl
-                            .split(" where ")
-                            .next()
-                            .unwrap_or(after_impl);
-                        // Check for ` for ` at angle-bracket depth 0 (`impl<T> Trait<T> for Type`)
-                        let bytes = before_where.as_bytes();
-                        let mut angle: i32 = 0;
-                        let mut i = 0;
-                        while i < bytes.len() {
-                            match bytes[i] {
-                                b'<' => angle += 1,
-                                b'>' => angle = (angle - 1).max(0),
-                                _ => {
-                                    if angle == 0
-                                        && i + 5 <= bytes.len()
-                                        && &bytes[i..i + 5] == b" for "
-                                    {
-                                        return true;
-                                    }
-                                }
-                            }
-                            i += 1;
-                        }
-                        return false;
-                    }
-                }
+        let before_where = after_impl.split(" where ").next().unwrap_or(after_impl);
+        // Check for ` for ` at angle-bracket depth 0 (`impl<T> Trait<T> for Type`)
+        let bytes = before_where.as_bytes();
+        let mut angle: i32 = 0;
+        for (i, b) in bytes.iter().enumerate() {
+            match b {
+                b'<' => angle += 1,
+                b'>' => angle = (angle - 1).max(0),
+                _ if angle == 0 && bytes[i..].starts_with(b" for ") => return true,
+                _ => {}
             }
         }
         false
@@ -5082,6 +5043,7 @@ pub fn run_dead_with_limit(
         }
         false
     };
+    let language_of = |s: &model::Symbol| files_by_id.get(&s.file_id).map_or(model::Language::Unknown, |f| f.language);
     // Q4: Group own-file heuristic checks by `file_id` and run in parallel, reading each file ONCE
     // and dropping its text immediately (eliminates the ~200 MB `file_text_cache` in RAM).
     let check_unused_file = |entries: Vec<(usize, crate::graph::DeadSymbolEntry)>| -> Vec<(usize, crate::graph::DeadSymbolEntry)> {
@@ -5089,12 +5051,12 @@ pub fn run_dead_with_limit(
             return Vec::new();
         };
         let is_program = script::may_be(&first.symbol.file_path);
-        let is_c = files_by_id
-            .get(&first.symbol.file_id)
-            .is_some_and(|f| matches!(f.language, model::Language::C | model::Language::Cpp));
+        let language = language_of(&first.symbol);
+        let is_c = matches!(language, model::Language::C | model::Language::Cpp);
         let is_c_type = |s: &model::Symbol| is_c && matches!(s.kind, model::SymbolKind::Struct | model::SymbolKind::Enum);
         let needs_read = path_prefix.is_none()
             || is_program
+            || marks::are_read_in(language)
             || entries.iter().any(|(_, e)| {
                 e.symbol.kind == crate::model::SymbolKind::Method
                     && (e.symbol.file_path.ends_with(".rs")
@@ -5126,6 +5088,9 @@ pub fn run_dead_with_limit(
             let s = &entry.symbol;
             // `typedef struct Meter_ { .. } Meter;`: the others say `Meter`.
             if is_c_type(s) && own_lines.get(s.start_line - 1).is_some_and(|l| l.trim_start().starts_with("typedef ")) {
+                continue;
+            }
+            if marks::give_away(s, language, &own_lines) {
                 continue;
             }
             if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
@@ -5213,8 +5178,10 @@ pub fn run_dead_with_limit(
             return Vec::new();
         };
         let is_program = script::may_be(&first.symbol.file_path);
+        let language = language_of(&first.symbol);
         let needs_read = path_prefix.is_none()
             || is_program
+            || marks::are_read_in(language)
             || entries.iter().any(|(_, e)| {
                 e.symbol.kind == crate::model::SymbolKind::Method
                     && (e.symbol.file_path.ends_with(".rs")
@@ -5235,6 +5202,9 @@ pub fn run_dead_with_limit(
         let mut kept = Vec::with_capacity(entries.len());
         for (orig_idx, entry) in entries {
             let s = &entry.symbol;
+            if marks::give_away(s, language, &own_lines) {
+                continue;
+            }
             if s.kind == crate::model::SymbolKind::Method && s.file_path.ends_with(".rs") {
                 if is_rust_trait_impl_method(&own_lines, s.start_line) {
                     continue;
