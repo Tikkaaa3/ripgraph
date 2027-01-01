@@ -1076,11 +1076,12 @@ pub fn pack_impact_result(
                 // `[match=name]`: linked by name only (unique/low-conf global match), not by an
                 // import, receiver type or same-file scope.
                 let row = format!(
-                    "    {}{}: {}{}\n",
+                    "    {}{}: {}{}{}\n",
                     g.caller_qname,
                     def_str,
                     lines.join(", "),
-                    if g.name_only { " [match=name]" } else { "" }
+                    if g.name_only { " [match=name]" } else { "" },
+                    if g.recursive { " [recursive]" } else { "" }
                 );
                 if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > sec_cap
                     || used + estimate_tokens(&sec) + estimate_tokens(&row) + 20 > hard_limit

@@ -394,6 +394,27 @@ fn each_calling_function_has_a_row_of_its_own() {
 }
 
 #[test]
+fn a_function_is_one_of_its_own_callers() {
+    let tmp = index(&[
+        (
+            "src/walk.js",
+            "export function walk(n) {\n  const next = () => walk(n - 1);\n  return n > 2 ? next() : walk(0);\n}\nexport function start() {\n  return walk(3);\n}\n",
+        ),
+        ("tests/fold.test.js", "function fold(n) {\n  return n ? fold(n - 1) : 0;\n}\nfunction twice(n) {\n  return fold(n) + fold(n);\n}\n"),
+        ("src/test/java/KindTest.java", "class KindTest {\n    enum Kind {\n        ONE(1), TWO(2);\n        Kind(int n) {}\n    }\n}\n"),
+    ]);
+    let text = |symbol| impact(tmp.path(), symbol, ImpactDirection::Callers, true, OutputFormat::Xml);
+    let rows = |symbol| text(symbol).split_once("</all_caller_files>").unwrap().0.split_once("<all_caller_files").unwrap().1.split_once('\n').unwrap().1.to_string();
+    assert_eq!(rows("walk"), "  src/walk.js\n    walk::next (L2-2): L2 [recursive]\n    walk (L1-4): L3 [recursive]\n    start (L5-7): L6\n");
+    assert_eq!(rows("fold"), "  tests/fold.test.js [test]\n    fold (L1-3): L2 [recursive]\n    twice (L4-6): L5\n");
+    assert_eq!(rows("src/test/java/KindTest.java:2"), "  src/test/java/KindTest.java [test]\n    KindTest::Kind (L2-5): L3\n");
+
+    let report = |symbol| -> Value { serde_json::from_str(&impact(tmp.path(), symbol, ImpactDirection::Callers, true, OutputFormat::Json)).unwrap() };
+    let names = |list: &Value| -> Vec<String> { list.as_array().unwrap().iter().map(|s| s["qualified_name"].as_str().unwrap().to_string()).collect() };
+    assert_eq!(names(&report("fold")["report"]["tests"]), ["twice"]);
+}
+
+#[test]
 fn full_impact_has_every_caller() {
     let tmp = many_callers();
     let report = |full| -> Value {

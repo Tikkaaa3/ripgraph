@@ -2806,12 +2806,9 @@ impl CodeGraph {
             for &eidx in eidxs {
                 let e = &self.edges[eidx];
                 let caller = self.caller_of(e);
-                // A recursive call is a real call site of the target: list it (the target as its
-                // own hop-1 caller) but never expand it to deeper hops or count it as a test.
-                let is_recursive = caller == Some(target.id)
-                    && matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
-                    && !target.is_test;
-                if is_self_or_nested_desc(caller) && !is_recursive || e.detail == OBJECT_ENTRY {
+                // The target, or a function in it, calls it. That leads to no other callers, and no test tests itself.
+                let is_recursive = is_self_or_nested_desc(caller);
+                if is_recursive && !matches!(e.kind, EdgeKind::Calls | EdgeKind::References) || e.detail == OBJECT_ENTRY {
                     continue;
                 }
                 let src_file = match self.files.get(&e.src_file_id) {
@@ -2822,7 +2819,7 @@ impl CodeGraph {
                 let caller_is_test =
                     src_file.is_test || src_sym.as_ref().map(|s| s.is_test).unwrap_or(false);
 
-                if e.kind == EdgeKind::TestOf || caller_is_test {
+                if (e.kind == EdgeKind::TestOf || caller_is_test) && !is_recursive {
                     if let Some(ts) = src_sym.clone() {
                         if test_ids.insert(ts.id) {
                             tests.push(ts);
@@ -2909,6 +2906,7 @@ impl CodeGraph {
                         row.call_lines.push(line);
                     }
                     row.name_only |= name_only;
+                    row.recursive = is_recursive && !is_type_or_const;
                 }
 
                 if let Some(ref s) = src_sym {

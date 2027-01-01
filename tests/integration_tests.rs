@@ -11173,13 +11173,10 @@ export function renderSuite() {
         local_fmt_callers
     );
 
-    // Recursive `Tree` -> `Tree::renderNode` -> `<Tree />`: treated as self-edge in both `impact` and `dead`
+    // Recursive `Tree` -> `Tree::renderNode` -> `<Tree />`: a call of its own code in `impact`, and no use in `dead`
     let tree_rep = full_graph.compute_impact("src/FolderRow.tsx:Tree", 2).unwrap();
-    assert!(
-        tree_rep.all_hop1_files.is_empty(),
-        "recursive Tree::renderNode -> Tree must be treated as self-edge in impact: {:?}",
-        tree_rep.all_hop1_files
-    );
+    let rows: Vec<(&str, bool)> = tree_rep.all_hop1_files.iter().flat_map(|f| &f.groups).map(|g| (g.caller_qname.as_str(), g.recursive)).collect();
+    assert_eq!(rows, [("Tree::renderNode", true)]);
     let dead_sql = store.compute_dead_code_sql(None, true, None).unwrap();
     let dead_graph = full_graph.find_dead_symbols(None, true, None);
     let sql_unused: Vec<String> = dead_sql

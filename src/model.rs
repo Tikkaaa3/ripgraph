@@ -821,6 +821,9 @@ pub struct CallerFunctionGroup {
     /// At least one of these call sites links to the target by name only (see `ImpactCaller::name_only`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_only: bool,
+    /// The function is the target, or a function in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
     /// Lines where this caller (a class) extends or implements the target: a subclass, not a
     /// call site, so it is listed apart from `call_lines`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
