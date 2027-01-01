@@ -216,7 +216,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
                     for dst in list {
                         if (dst.qualified_name() == candidate_qname_colon
                             || dst.qualified_name() == candidate_qname_dot)
-                            && (src_file.language == Language::Swift
+                            && (src_file.language == Language::Swift && !cx.leaves_out(dst)
                                 || cx.takes(dst))
                             && !dst.is_kt_ext()
                         {
@@ -228,6 +228,7 @@ fn on_own_class<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<'a
             if found.resolved.is_empty() {
                 if let Some(dst) = sym_by_file_qname.get(&(*file_id, candidate_qname_colon.as_str()))
                     .or_else(|| sym_by_file_qname.get(&(*file_id, candidate_qname_dot.as_str())))
+                    .filter(|dst| !cx.leaves_out(dst))
                 {
                     found.resolved.push((*dst, 0.96, "self_method"));
                 }

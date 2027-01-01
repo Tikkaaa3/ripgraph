@@ -720,6 +720,8 @@ pub(super) struct Call<'c, 'a> {
     line: usize,
     arg_count: Option<u8>,
     call_labels: Option<&'c str>,
+    /// The call means another function than the one around it, which has the same name (`parser::NOT_ITSELF`).
+    not_itself: bool,
     /// C#: how many types the call names, for the method and for the class before it or made by it.
     type_args: (u8, u8),
     src_sym: Option<&'a ResolverSymbol>,
@@ -765,6 +767,7 @@ impl<'c, 'a> Call<'c, 'a> {
     /// Call number `number` of the file.
     fn new(file: &'c File<'c, 'a>, raw: crate::callblob::BorrowedCall<'c>, number: usize) -> Self {
         let (caller_qname_s, receiver_s, callee_name_s, line_val, arg_count, call_labels) = raw;
+        let (call_labels, is_marked) = crate::callblob::split_labels(call_labels);
         let (plain_receiver, path) = receiver_s.map(crate::callblob::split_receiver).unzip();
         let receiver_s = plain_receiver;
         let path = path.flatten();
@@ -950,6 +953,12 @@ impl<'c, 'a> Call<'c, 'a> {
             }
             (caller == caller_qname_s && made_by == callee && made_on <= line_val).then_some(number + 1)
         });
+        // Where one name has one function, `self.run()` in `run` is a call of itself that never ends.
+        let has_overloads = matches!(
+            src_file.language,
+            Language::Java | Language::Kotlin | Language::CSharp | Language::Swift | Language::Cpp | Language::Rust
+        );
+        let on_itself = receiver.as_deref().is_none_or(|r| matches!(r, "this" | "self" | "Self"));
         Call {
             file,
             caller_qname: *caller_qname,
@@ -958,6 +967,7 @@ impl<'c, 'a> Call<'c, 'a> {
             line: line_val,
             arg_count,
             call_labels,
+            not_itself: is_marked && (has_overloads || !on_itself),
             type_args: call_labels.filter(|_| src_file.language == Language::CSharp).map_or((0, 0), named_types),
             src_sym,
             src_sym_id,
@@ -1025,10 +1035,12 @@ impl<'c, 'a> Call<'c, 'a> {
 
     /// The declarations that the call can reach. The result when the search ends here.
     fn find(&self, found: &mut Found<'a>, barrel_cache: &mut BarrelCache) -> Option<CallResult> {
-        match self.receiver {
+        let ended = match self.receiver {
             Some(recv) => on_receiver(self, recv, found, barrel_cache),
             None => without_receiver(self, found, barrel_cache),
-        }
+        };
+        found.resolved.retain(|(dst, ..)| !self.leaves_out(dst));
+        ended
     }
 
     fn returned_type(&self, found: &Found<'a>) -> Option<String> {
@@ -1145,18 +1157,31 @@ impl<'c, 'a> Call<'c, 'a> {
     /// Whether a function takes the arguments of the call, in a language that picks one of several
     /// functions by them.
     pub(super) fn takes(&self, dst: &ResolverSymbol) -> bool {
-        !picks_by_arg_count(self.file.src_file.language)
-            || self.fits_args(dst) && self.takes_types(dst)
+        !self.leaves_out(dst) && (!picks_by_arg_count(self.file.src_file.language) || self.fits_args(dst) && self.takes_types(dst))
+    }
+
+    /// Whether the function is the one around the call, and the call cannot mean that.
+    pub(super) fn leaves_out(&self, dst: &ResolverSymbol) -> bool {
+        self.not_itself && Some(dst.id) == self.src_sym_id
+    }
+
+    /// Whether each of these functions, which take the arguments, may be linked as a guess: there are at most three, with the
+    /// one around the call, which the call cannot mean.
+    pub(super) fn few_fit(&self, hits: &[&ResolverSymbol]) -> bool {
+        let is_overload = |own: &ResolverSymbol| {
+            self.arg_count.is_none_or(|k| own.matches_arity(k)) && hits.iter().any(|s| s.qualified_name() == own.qualified_name())
+        };
+        at_most(if self.not_itself && self.src_sym.is_some_and(is_overload) { 2 } else { 3 }, hits)
     }
 
     /// Whether the number of the arguments and, in Kotlin, what they show of their types fit the parameters.
     pub(super) fn fits_args(&self, dst: &ResolverSymbol) -> bool {
-        self.arg_count.is_none_or(|k| dst.matches_arity(k)) && self.kotlin_fit(dst).is_none_or(|fit| fit.is_some())
+        !self.leaves_out(dst) && self.arg_count.is_none_or(|k| dst.matches_arity(k)) && self.kotlin_fit(dst).is_none_or(|fit| fit.is_some())
     }
 
     /// The same for a C# extension method, whose first parameter is the receiver.
     pub(super) fn extension_takes(&self, dst: &ResolverSymbol) -> bool {
-        self.arg_count.is_none_or(|k| dst.matches_arity(k.saturating_add(1))) && self.takes_types(dst)
+        !self.leaves_out(dst) && self.arg_count.is_none_or(|k| dst.matches_arity(k.saturating_add(1))) && self.takes_types(dst)
     }
 
     /// C#: `NoOp()` is another method than `NoOp<T>()`.

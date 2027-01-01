@@ -2381,6 +2381,84 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         self.fn_nodes.push((node.id(), (node.start_position().row + 1, node.end_position().row + 1)));
     }
 
+    /// Whether the function around calls `name` in `call` each time it runs: no condition, loop or closure is before it, and
+    /// nothing that can leave the function.
+    fn always_calls(&self, call: Node<'t>, name: &str) -> bool {
+        let Some(&(function, _)) = self.fn_nodes.last() else { return false };
+        let Some(at) = self.ancestors.iter().rposition(|(node, ..)| node.id() == function) else { return false };
+        let around: Vec<Node<'t>> = self.ancestors[at..].iter().map(|(node, ..)| *node).collect();
+        let is_body = |pair: &[Node<'t>]| {
+            self.kind_of(pair[1]) == "function_body" || pair[0].child_by_field_id(self.ids.f_body).is_some_and(|body| body.id() == pair[1].id())
+        };
+        let Some(first) = around.windows(2).position(is_body) else { return false };
+        let around = &around[first + 1..];
+        // `x.run() if x`, `[x.run() for x in all]`: the condition is behind the call.
+        let has_condition_behind = |node: &Node<'t>| match self.language {
+            Language::Python => {
+                let kind = self.kind_of(*node);
+                kind == "conditional_expression" || kind == "generator_expression" || kind.ends_with("comprehension")
+            }
+            Language::Ruby => self.kind_of(*node).ends_with("_modifier"),
+            _ => false,
+        };
+        if around.iter().any(has_condition_behind) {
+            return false;
+        }
+        let holds_call = |node: Option<Node<'t>>| node.is_some_and(|node| around.iter().any(|around| around.id() == node.id()));
+        let mut cursor = around[0].walk();
+        loop {
+            let node = cursor.node();
+            let kind = self.kind_of(node);
+            let is_text = (kind.contains("comment") || kind.contains("string")) && !holds_call(Some(node));
+            if !is_text && cursor.goto_first_child() {
+                continue;
+            }
+            let word = if is_text { "" } else { self.text(node) };
+            let is_in_call = node.start_byte() >= call.start_byte();
+            if is_in_call && word == name {
+                return true;
+            }
+            let is_start = node.start_byte() == around[0].start_byte();
+            let stops = match word {
+                "if" | "else" | "elif" | "elsif" | "unless" | "switch" | "case" | "when" | "match" | "for" | "foreach" | "while" | "until"
+                | "loop" | "do" | "catch" | "except" | "rescue" | "ensure" | "finally" | "select" | "guard" | "break" | "continue" | "goto" => true,
+                // Swift `try load()` is no block.
+                "try" => self.language != Language::Swift,
+                "return" | "throw" | "raise" | "yield" | "co_return" => !holds_call(node.parent()),
+                // `a?.run()`
+                "?." | "&." | "?->" => is_in_call,
+                "?" => self.language == Language::Rust || is_in_call || holds_call(node.parent()),
+                "|" => self.language == Language::Rust || holds_call(node.parent()),
+                "{" | "=>" => !is_start && holds_call(node.parent()),
+                "->" => self.language == Language::Java && holds_call(node.parent()),
+                "&&" | "||" | "??" | "?:" | "and" | "or" | "function" | "fn" | "func" | "lambda" => holds_call(node.parent()),
+                _ => false,
+            };
+            if stops || node.start_byte() >= call.end_byte() {
+                return false;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// C++: `Print<N - 1>::run()` and `run(rest...)` in a template run the same code for other types, until another template
+    /// ends it. In `template <> struct Print<Row>`, `Print<int>::run()` is another function.
+    fn is_template_step(&self, call: Node<'t>) -> bool {
+        if self.language != Language::Cpp {
+            return false;
+        }
+        let text = |field| call.child_by_field_id(field).map_or("", |node| self.text(node));
+        let (function, args) = (text(self.ids.f_function), text(self.ids.f_arguments));
+        let of_template = function.rsplit_once("::").is_some_and(|(scope, _)| scope.contains('<'));
+        let class = self.ancestors.iter().rev().find(|(node, ..)| matches!(self.kind_of(*node), "class_specifier" | "struct_specifier"));
+        let is_special = class.and_then(|(class, ..)| class.child_by_field_id(self.ids.f_name)).is_some_and(|name| self.kind_of(name) == "template_type");
+        of_template && !is_special || args.contains("...") || function.contains("...") || function.replace("->", "").contains('-')
+    }
+
     /// JS: the lines of the closure or block that a name declared here belongs to, when that is less
     /// than the indexed function around it. `None`: the name holds in that whole function, or file.
     fn js_block_lines(&self) -> Option<(usize, usize)> {
@@ -3794,6 +3872,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         let before = ctx.calls.len();
         extract_call(node, kind, ctx, &mut cursor);
         for i in before..ctx.calls.len() {
+            let own_name = ctx.active_fn_stack.last().map(|name| name.rsplit_once_cc().map_or(name.as_str(), |(_, name)| name));
+            if own_name == Some(&ctx.calls[i].callee_name) && ctx.always_calls(node, &ctx.calls[i].callee_name) && !ctx.is_template_step(node) {
+                let labels = ctx.calls[i].labels.take().map_or(String::new(), |labels| format!(":{labels}"));
+                ctx.calls[i].labels = Some(format!("{NOT_ITSELF}{labels}").into());
+            }
             if matches!(ctx.calls[i].receiver.as_deref(), Some("super" | "parent")) {
                 if let Some(base) = anonymous_class_base(node, ctx) {
                     ctx.calls[i].receiver = Some(format!("super@{base}"));
@@ -16338,6 +16421,10 @@ fn extract_rust_macro_calls(macro_node: Node, ctx: &mut ExtractCtx) {
         }
     }
 }
+
+/// At the start of `ParsedCall::labels`, with a `:` before those: the function around the call has the same name and makes
+/// it each time it runs. It would never end if that were a call of itself.
+pub(crate) const NOT_ITSELF: char = '!';
 
 /// A receiver the parser has no name for: `[a, b].map(..)` in a Rust macro. The call is one of a
 /// value of unknown type, not one of a bare name.

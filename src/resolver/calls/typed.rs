@@ -1074,13 +1074,13 @@ pub(super) fn in_class<'a>(
                 found.resolved.push((matched[i], 0.94, "typed_recv_scoped"));
             } else {
                 found.java_own_overloads = true;
-                if matched.len() <= 3 {
+                if cx.few_fit(&matched) {
                     found.java_overloads = matched;
                 }
             }
         } else if src_file.language == Language::CSharp && matched.len() > 1 {
             // The argument count alone does not tell which overload is called.
-            if few(&matched) {
+            if cx.few_fit(&matched) {
                 found.resolved.extend(matched.into_iter().map(|dst| (dst, 0.6, "overload_ambiguous")));
             }
         } else {

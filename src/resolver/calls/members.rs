@@ -117,6 +117,7 @@ pub(super) fn link_call<'c>(
         fids.dedup();
         kt_last_resolved.insert(cx.callee_name.as_str(), fids);
     }
+    found.resolved.retain(|(dst, ..)| !cx.leaves_out(dst));
     if found.resolved.is_empty() {
         results.set(why_no_link(cx, &found));
     } else if found.overrides_left_out {

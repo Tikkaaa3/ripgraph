@@ -96,11 +96,15 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         resolved_subs_by_sym_id, java_overload_params,
         ..
     } = repo;
+    // Swift: `self.isFile(path.url)` in the `isFile` of an extension is one of the protocol, which is no symbol.
+    let is_on_self = cx.not_itself && (found.is_self_recv_call || cx.receiver.is_none());
+    let of_protocol = src_sym.filter(|_| is_on_self && src_file.language == Language::Swift && found.resolved.is_empty());
+    let of_protocol = of_protocol.map(|own| (own, 0.0, "self_method"));
     // Polymorphic dispatch: when a call resolves to a base-class method (e.g.
     // `transport.handle_request(...)` -> `BaseTransport::handle_request`), also link to
     // subclass overrides (`MockTransport::handle_request`, `WSGITransport::handle_request`, ...)
     // at weight 0.78 (< 0.80 cycle gate so cycles stays cycle-free while impact/dead see overrides).
-    if !found.resolved.is_empty() {
+    if !found.resolved.is_empty() || of_protocol.is_some() {
         // Java: a subclass method with other parameter types is another overload.
         let other_overload = |base: &ResolverSymbol, sub: &ResolverSymbol| {
             let params = |m: &ResolverSymbol| java_overload_params.get(&m.id);
@@ -111,7 +115,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
         let mut existing_ids: HashSet<i64> = found.resolved.iter().map(|(s, _, _)| s.id).collect();
         // `fun Sink.done() { close() }` calls what the class of the sink has, as `sink.close()` does.
         let in_extension = src_sym.is_some_and(|s| s.is_kt_ext());
-        for (dst, _w, reason) in &found.resolved {
+        for (dst, _w, reason) in found.resolved.iter().chain(&of_protocol) {
             // C++: the name led to the method, whatever type the receiver seemed to have.
             let by_name = src_file.language.is_c() && matches!(*reason, "imported_file_method" | "same_file_method" | "unique_global");
             // A Java static method (`ImmutableMultiset.copyOf`) is hidden by a subclass's
@@ -121,7 +125,9 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 || dst.is_kt_ext()
                 || anon_super.is_some()
                 || (dst.is_static() && src_file.language == Language::Java)
-                || !by_name && !(in_extension && matches!(*reason, "split_impl_self_method" | "same_file")) && !matches!(
+                || !by_name && !(in_extension && matches!(*reason, "split_impl_self_method" | "same_file"))
+                    // Swift: an extension and its type can be in two files.
+                    && !(src_file.language == Language::Swift && *reason == "split_impl_self_method") && !matches!(
                     *reason,
                     "typed_recv_scoped"
                         | "typed_recv_global"

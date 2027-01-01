@@ -632,7 +632,7 @@ impl<'a> Call<'_, 'a> {
     pub(super) fn kotlin_scope_links(&self, found: &mut Found<'a>) -> Option<CallResult> {
         let mut hits = self.kotlin_in_scope();
         hits.retain(|s| Some(s.id) != self.src_sym_id);
-        if !few(&hits) {
+        if !self.few_fit(&hits) {
             return Some(CallResult::Capped);
         }
         let (weight, rule) = if at_most(1, &hits) { (0.9, "kotlin_visible_fn") } else { (0.6, "overload_ambiguous") };
@@ -667,7 +667,7 @@ pub(super) fn on_kotlin_package<'a>(cx: &Call<'_, 'a>, written: &str, found: &mu
                 _ => repo.is_class_like(s),
             });
             cx.kotlin_own_module(&mut hits);
-            if hits.is_empty() || !few(&hits) {
+            if hits.is_empty() || !cx.few_fit(&hits) {
                 return None;
             }
             let (weight, rule) = if at_most(1, &hits) { (0.9, "kotlin_visible_fn") } else { (0.6, "overload_ambiguous") };

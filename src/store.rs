@@ -21,7 +21,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "161";
+const SCHEMA_VERSION: &str = "162";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -5274,7 +5274,7 @@ impl GraphStore {
         callee_names: &[&str],
     ) -> Result<Vec<RawCall>> {
         let mut out = Vec::new();
-        self.visit_raw_calls_for_callees(callee_names, |file_id, (caller, recv, callee, line, args, _), result| {
+        self.visit_raw_calls_for_callees(callee_names, |file_id, (caller, recv, callee, line, args, labels), result| {
             out.push(RawCall {
                 file_id,
                 caller: caller.to_string(),
@@ -5282,6 +5282,7 @@ impl GraphStore {
                 callee: callee.to_string(),
                 line,
                 args,
+                not_itself: crate::callblob::split_labels(labels).1,
                 result,
             });
         })?;

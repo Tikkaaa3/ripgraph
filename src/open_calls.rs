@@ -151,6 +151,9 @@ impl<'a> OpenCalls<'a> {
         if !same_file && (self.own_file_only || !self.visible_in(from)) {
             return false;
         }
+        if call.not_itself && same_file && (self.target.start_line..=self.target.end_line).contains(&call.line) && call.caller == self.target.qualified_name {
+            return false;
+        }
         // Swift `.init(..)` builds a type that the code does not name.
         if call.callee == "init" && self.shape == Shape::Type && from.language == Language::Swift {
             return receiver == "@implicit" && (same_file || self.module_files.contains(&call.file_id));

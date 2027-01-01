@@ -207,6 +207,14 @@ pub(crate) fn uses_receiver(blob: &[u8], names: &std::collections::HashSet<&str>
     Ok(false)
 }
 
+/// What the labels of a call say of its arguments, and whether it cannot mean the function that makes it.
+pub(crate) fn split_labels(labels: Option<&str>) -> (Option<&str>, bool) {
+    match labels.and_then(|labels| labels.strip_prefix(crate::parser::NOT_ITSELF)) {
+        Some(labels) => (labels.strip_prefix(':'), true),
+        None => (labels, false),
+    }
+}
+
 /// One decoded call: (caller qname, receiver, callee name, line, argument count, Swift argument
 /// labels as described on `ParsedCall::labels`).
 pub type BorrowedCall<'a> = (&'a str, Option<&'a str>, &'a str, usize, Option<u8>, Option<&'a str>);
@@ -347,6 +355,8 @@ pub struct RawCall {
     pub line: usize,
     /// Number of arguments, where the parser counts them.
     pub args: Option<u8>,
+    /// Calls another function than the one around it, which has the same name.
+    pub not_itself: bool,
     pub result: CallResult,
 }
 
@@ -368,7 +378,7 @@ pub fn decode(
         let caller_sid = read_varint(blob, &mut pos)?;
         let recv_plus1 = read_varint(blob, &mut pos)?;
         let callee_sid = read_varint(blob, &mut pos)?;
-        let (line, args, _) = read_line_and_arity(blob, &mut pos, ver)?;
+        let (line, args, labels) = read_line_and_arity(blob, &mut pos, ver)?;
         let caller = *strings
             .get(caller_sid)
             .ok_or_else(|| anyhow::anyhow!("invalid caller_sid {} in call blob", caller_sid))?;
@@ -390,6 +400,7 @@ pub fn decode(
             callee: callee.to_string(),
             line,
             args,
+            not_itself: split_labels(labels.and_then(|l| strings.get(l).copied())).1,
             result: CallResult::Unknown,
         });
     }
@@ -515,6 +526,7 @@ mod tests {
             callee: callee.into(),
             line,
             args: None,
+            not_itself: false,
             result: CallResult::Unknown,
         }
     }

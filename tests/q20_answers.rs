@@ -470,6 +470,59 @@ fn a_function_is_one_of_its_own_callers() {
 }
 
 #[test]
+fn a_function_does_not_call_itself_each_time_it_runs() {
+    let tmp = index(&[
+        (
+            "src/Shop.cs",
+            "class Shop {\n    int Sum(int n) { return Sum(\"\" + n); }\n    int Sum(string s) { return 1; }\n    int Tax(int n) { return n > 1 ? Tax(n - 1) : 0; }\n}\n",
+        ),
+        ("src/Reader.java", "class Reader {\n    int depth(Object o) { if (o == null) return 0; return depth(o); }\n    void later() { run(() -> later()); }\n}\n"),
+        (
+            "src/tool.rs",
+            "pub struct Tool { n: u32 }\nimpl Tool {\n    pub fn env(&mut self, k: &str) -> &mut Self { self }\n}\npub trait Env { fn env(&mut self, k: &str) -> &mut Self; }\nimpl Env for Tool {\n    fn env(&mut self, k: &str) -> &mut Self { self.env(k) }\n}\npub fn hard_link(a: &str) { use std::fs::hard_link; hard_link(a); }\npub fn fact(n: u32) -> u32 { match n { 0 => 1, _ => n * fact(n - 1) } }\n",
+        ),
+        (
+            "src/steps.cpp",
+            "template <int N> struct Steps {\n  static int run(int x) { return Steps<N - 1>::run(x); }\n};\ntemplate <> struct Steps<0> { static int run(int x) { return x; } };\ntemplate <typename T> struct Show {\n  static int text(T x) { return 1; }\n};\ntemplate <> struct Show<char> {\n  static int text(char x) { return Show<int>::text(x); }\n};\n",
+        ),
+        ("src/issuer.go", "package issuer\n\nimport \"example.com/lib\"\n\ntype Issuer struct{ issuer *lib.Issuer }\n\nfunc (iss Issuer) Issue() int { return iss.issuer.Issue() }\n"),
+        ("src/conn.py", "class Conn:\n    def close(self):\n        self.socket.close()\n    def spin(self):\n        self.spin()\n"),
+        (
+            "src/Channel.kt",
+            "interface Channel\nfun Channel(bytes: ByteArray, from: Int = 0): Channel = Channel(bytes.source())\nfun Channel(text: String, size: Int = 0): Channel = TextChannel(text)\nfun Channel(source: Source): Channel = SourceChannel(source)\nfun Channel(raw: RawSource, limit: Int = 1): Channel = RawChannel(raw)\n",
+        ),
+        ("Sources/App/Disk.swift", "import Library\n\nextension FileSystem {\n    func isFile(_ path: Path) -> Bool {\n        self.isFile(path.text)\n    }\n}\n\nclass Memory: FileSystem {\n    func isFile(_ path: String) -> Bool { true }\n}\n"),
+        ("Sources/App/Store.swift", "protocol Store {\n    func get(name: String, log: Log) -> Int\n}\n\nclass Files: Store {\n    func get(name: String, log: Log) -> Int { 1 }\n}\n"),
+        ("Tests/AppTests/StoreTests.swift", "@testable import App\n\nextension Store {\n    func get(name: String) -> Int {\n        self.get(name: name, log: none)\n    }\n}\n"),
+    ]);
+    let text = |symbol: &str| impact(tmp.path(), symbol, ImpactDirection::Callers, true, OutputFormat::Xml);
+    // An overload, the method of the type next to that of a trait, a function of a library, the template for another type and a
+    // method of another object.
+    for symbol in ["src/Shop.cs:2", "src/tool.rs:7", "src/tool.rs:9", "src/steps.cpp:9", "src/issuer.go:7", "src/conn.py:2"] {
+        assert!(!text(symbol).contains("[recursive]"), "{}", text(symbol));
+    }
+    assert!(text("src/Shop.cs:3").contains("Shop::Sum (L2-2): L2\n"), "{}", text("src/Shop.cs:3"));
+    assert!(text("src/tool.rs:3").contains("Tool::env (L7-7): L7\n"), "{}", text("src/tool.rs:3"));
+    assert!(text("src/steps.cpp:6").contains("Show::text (L9-9): L9\n"), "{}", text("src/steps.cpp:6"));
+    // `self.socket.close()` may be one of any `close`, but not of the one it is in.
+    assert!(text("src/conn.py:2").contains("coverage=\"exact\""), "{}", text("src/conn.py:2"));
+    // Behind a condition, in a closure, in a step of a template, and where a class has one method of a name.
+    for symbol in ["src/Shop.cs:4", "src/Reader.java:2", "src/Reader.java:3", "src/tool.rs:10", "src/steps.cpp:2", "src/conn.py:4"] {
+        assert!(text(symbol).contains("[recursive]"), "{}", text(symbol));
+    }
+    // Swift: in an extension of a protocol, also of a library's, it is the method of each type that has the protocol.
+    assert!(text("Sources/App/Disk.swift:10").contains("FileSystem::isFile (L4-6): L5"), "{}", text("Sources/App/Disk.swift:10"));
+    assert!(text("Sources/App/Store.swift:6").contains("Store::get (L4-6): L5"), "{}", text("Sources/App/Store.swift:6"));
+    for symbol in ["Sources/App/Disk.swift:4", "Tests/AppTests/StoreTests.swift:4"] {
+        assert!(!text(symbol).contains("[recursive]"), "{}", text(symbol));
+    }
+    // Of more than three functions none is guessed, also when one of them is the caller.
+    for symbol in ["src/Channel.kt:3", "src/Channel.kt:4", "src/Channel.kt:5"] {
+        assert!(text(symbol).contains("coverage=\"partial\"") && !text(symbol).contains("): L2"), "{}", text(symbol));
+    }
+}
+
+#[test]
 fn the_count_of_callers_is_that_of_the_list() {
     let tmp = index(&[
         ("base.py", "class Base:\n    pass\n\nclass Shape:\n    pass\n"),

@@ -207,7 +207,7 @@ pub(super) fn link_new(
                 hits.retain(|s| own(s));
             }
         }
-        if !few(&hits) {
+        if !cx.few_fit(&hits) {
             results.set(CallResult::Capped);
             return;
         }

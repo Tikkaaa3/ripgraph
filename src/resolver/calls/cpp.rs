@@ -240,6 +240,7 @@ impl<'a> Call<'_, 'a> {
             let rule = if own.is_empty() { (0.94, "inherited_self_method") } else { (0.96, "self_method") };
             let mut hits = if own.is_empty() { repo.resolve_method_in_base_ids(class, callee, |_| true) } else { own };
             self.cpp_overloads(&mut hits);
+            hits.retain(|s| !self.leaves_out(s));
             if hits.iter().any(|s| Some(s.id) != self.src_sym_id) {
                 hits.retain(|s| Some(s.id) != self.src_sym_id);
             } else if let Some(this) = hits.first() {

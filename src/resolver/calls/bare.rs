@@ -641,6 +641,9 @@ pub(super) fn without_receiver<'a>(
                 {
                     continue;
                 }
+                if cx.leaves_out(dst) {
+                    continue;
+                }
                 if Some(dst.id) == src_sym_id {
                     if src_sym.is_some_and(|s| s.kind != SymbolKind::Method)
                         || picks_by_arg_count(src_file.language)
