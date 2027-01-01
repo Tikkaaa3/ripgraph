@@ -2,6 +2,7 @@
 //! lists it.
 
 use super::*;
+use crate::go_types::{may_be_same, method_shape};
 use crate::graph::{closest_at, is_owner_type_kind, is_name_only_detail, narrow_path_candidates, shared_dir_prefix_depth};
 use crate::model::{FastMap, FastSet};
 use std::collections::hash_map::Entry;
@@ -149,6 +150,17 @@ impl Method {
         head.split_whitespace().chain(end.split_whitespace()).any(|w| w == word)
     }
 
+    /// Go: whether an interface declares it.
+    fn is_abstract(&self) -> bool {
+        interface::is_abstract(self.language, self.symbol.kind, &self.symbol.signature)
+    }
+
+    /// Go: whether it is the method `of` that an interface asks for. A name with a small letter belongs to its package.
+    fn fits(&self, of: &Method) -> bool {
+        let [own, needed] = [self, of].map(|m| method_shape(&m.symbol.signature));
+        may_be_same(&own, &needed) && (of.symbol.exported || dir_of(&self.symbol) == dir_of(&of.symbol))
+    }
+
     /// Whether a call of `of`, a method of this name in a type above, can run this one.
     fn overrides(&self, of: &Method) -> bool {
         if [self, of].iter().any(|m| m.says("static") || m.says("private") || interface::is_kotlin_extension(&m.symbol.signature)) {
@@ -212,6 +224,10 @@ impl Method {
         };
         Some(Parameters { types: params.iter().map(type_of).collect::<Option<_>>()?, is_cut })
     }
+}
+
+fn dir_of(symbol: &Symbol) -> &str {
+    symbol.file_path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
 /// The parameters of a method, as far as its signature says them.
@@ -347,7 +363,8 @@ impl<'s> Search<'s> {
         self.with_types(self.symbols(&format!("{which} AND s.kind = 'method'"), of)?)
     }
 
-    /// The methods with their types: the one around it, else the only one of the name, as for an extension.
+    /// The methods with their types: the one around it, else the only one of the name, as for an extension. In Go that of its
+    /// package.
     fn with_types(&self, methods: Vec<(Symbol, Language)>) -> Result<Vec<Method>> {
         fn of_name(s: &Symbol) -> &str {
             s.qualified_name.rsplit_once("::").map_or("", |(of, _)| of)
@@ -356,7 +373,7 @@ impl<'s> Search<'s> {
         names.sort_unstable();
         names.dedup();
         let mut types: FastMap<String, Vec<(Symbol, Language)>> = FastMap::default();
-        let is_type = "s.kind IN ('class', 'struct', 'enum', 'interface', 'trait')";
+        let is_type = "(s.kind IN ('class', 'struct', 'enum', 'interface', 'trait') OR s.kind = 'type' AND f.language = 'go')";
         for ty in self.symbols(&format!("s.qualified_name COLLATE NOCASE IN ({{}}) AND {is_type}"), &names)? {
             types.entry(ty.0.qualified_name.clone()).or_default().push(ty);
         }
@@ -364,8 +381,9 @@ impl<'s> Search<'s> {
             let types = types.get(of_name(&symbol))?;
             let is_around = |t: &Symbol| t.file_id == symbol.file_id && t.start_line <= symbol.start_line && symbol.end_line <= t.end_line;
             let around = types.iter().filter(|(t, _)| is_around(t)).max_by_key(|(t, _)| t.start_line);
-            let mut others = types.iter().filter(|(_, l)| language.can_call(*l));
-            let (ty, _) = around.or_else(|| others.next().filter(|_| others.next().is_none()))?;
+            let is_go = language == Language::Go;
+            let mut others = types.iter().filter(|(t, l)| language.can_call(*l) && (!is_go || dir_of(t) == dir_of(&symbol)));
+            let (ty, _) = around.or_else(|| others.next().filter(|_| is_go || others.next().is_none()))?;
             Some(Method { of: ty.id, of_kind: ty.kind, symbol, language })
         };
         Ok(methods.into_iter().filter_map(with_type).collect())
@@ -566,23 +584,15 @@ impl<'s> Search<'s> {
     /// Each method with its overrides in the types below, or with the methods in the types above that it overrides.
     fn overrides(&mut self, mut methods: Vec<Method>, is_below: bool) -> Result<Vec<(i64, i64)>> {
         methods.retain(|m| !m.is_constructor());
+        let (of_go, mut methods): (Vec<_>, Vec<_>) = methods.into_iter().partition(|m| m.language == Language::Go);
+        let mut out = self.go_overrides(&of_go, is_below)?;
         let of: Vec<i64> = methods.iter().map(|m| m.of).collect();
         let mut family: FastMap<i64, FastSet<i64>> = FastMap::default();
         for (of, all) in self.family(&of, is_below)? {
             family.insert(of, all.into_iter().skip(1).collect());
         }
         methods.retain(|m| !family[&m.of].is_empty());
-        let mut names: Vec<String> = methods.iter().map(|m| m.symbol.name.clone()).filter(|name| !self.named.contains_key(name)).collect();
-        names.sort_unstable();
-        names.dedup();
-        let mut named = self.methods("s.name COLLATE NOCASE IN ({})", &names)?;
-        named.sort_by(Method::by_place);
-        self.named.extend(names.into_iter().map(|name| (name, Vec::new())));
-        for method in named {
-            if let Some(named) = self.named.get_mut(&method.symbol.name) {
-                named.push(method);
-            }
-        }
+        self.load_named(&methods)?;
         let named = std::mem::take(&mut self.named);
         let mut pairs: Vec<(&Method, &Method)> = Vec::new();
         for method in &methods {
@@ -595,9 +605,65 @@ impl<'s> Search<'s> {
         }
         self.load_places(pairs.iter().flat_map(|(a, b)| [a.symbol.file_id, b.symbol.file_id]))?;
         pairs.retain(|(a, b)| self.is_of_type(a) && self.is_of_type(b));
-        let out = pairs.iter().map(|(a, b)| (a.symbol.id, b.symbol.id)).collect();
+        out.extend(pairs.iter().map(|(a, b)| (a.symbol.id, b.symbol.id)));
         self.named = named;
         Ok(out)
+    }
+
+    /// Loads all methods with the names of these.
+    fn load_named(&mut self, like: &[Method]) -> Result<()> {
+        let mut names: Vec<String> = like.iter().map(|m| m.symbol.name.clone()).filter(|name| !self.named.contains_key(name)).collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut named = self.methods("s.name COLLATE NOCASE IN ({})", &names)?;
+        named.sort_by(Method::by_place);
+        self.named.extend(names.into_iter().map(|name| (name, Vec::new())));
+        for method in named {
+            if let Some(named) = self.named.get_mut(&method.symbol.name) {
+                named.push(method);
+            }
+        }
+        Ok(())
+    }
+
+    /// `overrides` for Go: each method of an interface with those that a call of it can run, or the reverse. The code never
+    /// says which types implement an interface: they have all its methods. A type in another one overrides nothing.
+    fn go_overrides(&mut self, methods: &[Method], is_below: bool) -> Result<Vec<(i64, i64)>> {
+        self.load_named(methods)?;
+        let named = std::mem::take(&mut self.named);
+        let mut pairs: Vec<(&Method, &Method)> = Vec::new();
+        for method in methods {
+            for other in &named[&method.symbol.name] {
+                let (of, by) = if is_below { (method, other) } else { (other, method) };
+                if of.is_abstract() && !by.is_abstract() && by.fits(of) && (self.with_tests || !by.symbol.is_test) {
+                    pairs.push((of, by));
+                }
+            }
+        }
+        // The methods of each interface and of those in it.
+        let in_interface = self.family(&pairs.iter().map(|(of, _)| of.of).collect::<Vec<_>>(), false)?;
+        let inner: FastSet<i64> = in_interface.values().flatten().copied().collect();
+        let files = self.rows("SELECT DISTINCT file_id FROM symbols WHERE id IN ({})", &inner.iter().copied().collect::<Vec<_>>(), |r| r.get::<_, i64>(0))?;
+        let mut needed = self.methods("s.file_id IN ({})", &files)?;
+        needed.retain(|m| m.is_abstract() && inner.contains(&m.of));
+        // The types, those with one of them in it, and all types in these.
+        let around = self.family(&pairs.iter().map(|(_, by)| by.of).collect::<Vec<_>>(), true)?;
+        let in_type = self.family(&around.values().flatten().copied().collect::<Vec<_>>(), false)?;
+        let found: Vec<(i64, i64, i64, i64)> = pairs.iter().map(|(of, by)| (of.symbol.id, of.of, by.symbol.id, by.of)).collect();
+        self.named = named;
+        self.load_named(&needed)?;
+        let mut has: FastMap<(i64, &str), Vec<&Method>> = FastMap::default();
+        for name in needed.iter().map(|m| &m.symbol.name).collect::<FastSet<_>>() {
+            for method in &self.named[name] {
+                has.entry((method.of, name)).or_default().push(method);
+            }
+        }
+        let has_all = |ty: i64, interface: i64| {
+            let has = |needed: &Method| in_type[&ty].iter().filter_map(|ty| has.get(&(*ty, needed.symbol.name.as_str()))).flatten().any(|m| m.fits(needed));
+            needed.iter().filter(|m| in_interface[&interface].contains(&m.of)).all(has)
+        };
+        let fits = |&&(_, interface, _, ty): &&(i64, i64, i64, i64)| around[&ty].iter().any(|ty| has_all(*ty, interface));
+        Ok(found.iter().filter(fits).map(|&(of, _, by, _)| if is_below { (of, by) } else { (by, of) }).collect())
     }
 
     /// Whether the method is one of its type, and not of an object that a function of the type makes:

@@ -358,8 +358,10 @@ impl<'a> Repo<'a> {
             let named = types.iter().filter_map(|(_, ty)| if let GoType::Repo { file, name, lists: "" } = ty { Some((*file, *name)) } else { None });
             let named: Vec<(i64, &str)> = named.collect();
             let found: Vec<_> = named.iter().flat_map(|(file, name)| self.go_own_methods(*file, name, method)).collect();
-            if !found.is_empty() {
-                return (found, "typed_recv_inherited");
+            if let Some(method) = found.first() {
+                // An interface has the methods of those in it as its own.
+                let rule = if method.is_abstract { "typed_recv_scoped" } else { "typed_recv_inherited" };
+                return (found, rule);
             }
             types = named.iter().flat_map(|(file, name)| self.go_embedded(*file, name, 0)).collect();
         }

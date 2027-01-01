@@ -766,6 +766,31 @@ fn a_path_goes_through_an_override() {
     assert_eq!(way("Task::start", "hide"), "");
 }
 
+/// Go never says which types implement an interface: they have all its methods.
+#[test]
+fn a_go_path_goes_through_an_interface() {
+    let store = "package store\n\ntype Series interface {\n\tNext() bool\n\tErr() error\n}\n\ntype List interface {\n\tSeries\n}\n\nfunc Drain(s Series) { s.Next() }\n\nfunc Each(list List) { list.Next() }\n\nfunc Open(p *Part) { p.Next() }\n\ntype Base struct{}\n\nfunc (b *Base) Err() error { return nil }\n\nfunc (b *Base) Close() { base() }\n\ntype Part struct {\n\tBase\n}\n\nfunc (p *Part) Next() bool { return part() }\n\nfunc (p *Part) Close() { closed() }\n\ntype Half struct{}\n\nfunc (h *Half) Next() bool { return half() }\n\ntype Other struct {\n\tBase\n}\n\nfunc (o *Other) Next() int { return other() }\n\nfunc stop(b *Base) { b.Close() }\n\nfunc part() bool { return true }\n\nfunc half() bool { return true }\n\nfunc other() int { return 1 }\n\nfunc base() {}\n\nfunc closed() {}\n";
+    let mut files = vec![("go.mod".to_string(), "module example.com/app\n".to_string()), ("store/store.go".to_string(), store.to_string())];
+    // The index has no links to so many.
+    for n in 1..=11 {
+        let text = format!("package mem{n}\n\ntype Reader struct{{}}\n\nfunc (r *Reader) Next() bool {{ return step{n}() }}\n\nfunc (r *Reader) Err() error {{ return nil }}\n\nfunc step{n}() bool {{ return true }}\n");
+        files.push((format!("mem{n}/mem.go"), text));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let tmp = index(&files);
+    let way = |from, to| path(tmp.path(), from, to);
+    assert_eq!(way("Drain", "step7"), "Drain -> Series::Next@12 -> Reader::Next (override) -> step7@5");
+    assert_eq!(way("Series::Next", "step7"), "Series::Next -> Reader::Next (override) -> step7@5");
+    // With a method that comes from the type in it.
+    assert_eq!(way("Each", "part"), "Each -> Series::Next@14 -> Part::Next (override) -> part@28");
+    assert_eq!(way("Open", "part"), "Open -> Part::Next@16 -> part@28");
+    // One method is missing, another gives a number, and a type around another one overrides nothing.
+    assert_eq!(way("Drain", "half"), "");
+    assert_eq!(way("Drain", "other"), "");
+    assert_eq!(way("stop", "base"), "stop -> Base::Close@42 -> base@22");
+    assert_eq!(way("stop", "closed"), "");
+}
+
 #[test]
 fn an_override_has_the_same_parameters() {
     let long = "string pathOfTheSourceFile, string pathOfTheTargetFile, IReadOnlyList<string> allowedExtensions, bool withCaseOfTheExtensions, bool withLinksToOtherFolders, bool deep";

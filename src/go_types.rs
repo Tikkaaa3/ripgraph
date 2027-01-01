@@ -90,6 +90,21 @@ pub(crate) fn same_shape(a: u32, b: u32) -> bool {
     a == b || a == 0 || b == 0 || a & 0xff == b & 0xff && (a >> 8 == 0 || b >> 8 == 0)
 }
 
+/// `same_shape` by the text alone: `Iterator` can be `chunks.Iterator`, but that is not `chunkenc.Iterator`.
+pub(crate) fn may_be_same(a: &str, b: &str) -> bool {
+    if [a, b].iter().any(|shape| shape.is_empty() || shape.contains('?')) {
+        return same_shape(shape_number(a, str::to_string), shape_number(b, str::to_string));
+    }
+    let parts = |shape| str::split_inclusive(shape, |c: char| !is_word(c) && c != '/').collect::<Vec<_>>();
+    let is_same = |(a, b): (&&str, &&str)| match (a.split_once('/'), b.split_once('/')) {
+        (Some((_, name)), None) => name == *b,
+        (None, Some((_, name))) => name == *a,
+        _ => a == b,
+    };
+    let (a, b) = (parts(a), parts(b));
+    a.len() == b.len() && a.iter().zip(&b).all(is_same)
+}
+
 /// Result number `at` of `Server,Client`.
 pub(crate) fn nth(types: &str, at: usize) -> &str {
     split_list(types).get(at).copied().unwrap_or("")
@@ -290,6 +305,8 @@ mod tests {
         // A type parameter can be any type, but it is one.
         assert!(same("(?)()", "(string)()") && !same("(?)()", "()()") && !same("(?)()", "(string)(error)"));
         assert!(same("", "(int)()"), "a cut signature says nothing");
+        assert!(may_be_same("(chan<-chunks/Iterator,int)()", "(chan<-Iterator,int)()") && may_be_same("(?)()", "(int)()") && may_be_same("", "()()"));
+        assert!(!may_be_same("(chunks/Iterator)()", "(chunkenc/Iterator)()") && !may_be_same("(int)()", "(int,int)()") && !may_be_same("(?)()", "()()"));
     }
 
     #[test]
