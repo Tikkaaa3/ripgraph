@@ -21,7 +21,10 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "175";
+const SCHEMA_VERSION: &str = "176";
+
+/// `Symbol::first_line` of the row `s`. The number comes after `OVERLOADS`.
+const FIRST_LINE: &str = "s.start_line - CASE WHEN s.signature GLOB '@overloads:*' THEN CAST(substr(s.signature, 12) AS INTEGER) ELSE 0 END";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -1050,7 +1053,7 @@ pub fn prepare_parsed_file(mut pf: ParsedFile) -> PreparedParsedFile {
                 split_code_tokens_into(&s.qualified_name, &mut name_q);
                 (
                     name_q,
-                    split_code_tokens(&s.signature),
+                    split_code_tokens(crate::model::split_overloads(&s.signature).1),
                     split_code_tokens(&s.body_snippet),
                 )
             };
@@ -6063,14 +6066,14 @@ impl GraphStore {
             if !line_str.is_empty() && line_str.chars().all(|c| c.is_ascii_digit()) {
                 if let Ok(target_line) = line_str.parse::<usize>() {
                     let pat = format!("%{}%", escape_like(pf));
-                    let mut stmt = self.conn.prepare(
+                    let mut stmt = self.conn.prepare(&format!(
                         "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind,
                                 s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
                          FROM symbols s
                          JOIN files f ON f.id = s.file_id
                          WHERE lower(f.path) LIKE ?1 ESCAPE '\\'
-                           AND s.start_line <= ?2 AND s.end_line >= ?2",
-                    )?;
+                           AND {FIRST_LINE} <= ?2 AND s.end_line >= ?2",
+                    ))?;
                     let mut rows = stmt.query(params![pat, target_line as i64])?;
                     let mut line_hits: Vec<(u8, usize, usize, usize, Symbol)> = Vec::new();
                     while let Some(r) = rows.next()? {
@@ -6890,7 +6893,7 @@ impl GraphStore {
                         let sql = format!(
                             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind, s.start_line, s.end_line, s.signature, s.doc, s.exported, s.is_test
                              FROM symbols s JOIN files f ON f.id = s.file_id
-                             WHERE s.file_id IN ({}) AND s.start_line <= ? AND s.end_line >= ?
+                             WHERE s.file_id IN ({}) AND {FIRST_LINE} <= ? AND s.end_line >= ?
                              ORDER BY (s.end_line - s.start_line), s.start_line DESC, s.id",
                             ph
                         );

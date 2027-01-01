@@ -4688,20 +4688,10 @@ fn extract_symbol<'a, 't>(
                         start_line,
                         ctx,
                     );
-                    Some((
-                        finalize_ts(make_sym(
-                            name,
-                            SymbolKind::Function,
-                            eff_start,
-                            end_line,
-                            parent_is_export,
-                            Vec::new(),
-                            node,
-                            ctx,
-                        )),
-                        false,
-                        true,
-                    ))
+                    let mut sym =
+                        make_sym(name, SymbolKind::Function, eff_start, end_line, parent_is_export, Vec::new(), node, ctx);
+                    note_overloads(&mut sym, start_line);
+                    Some((finalize_ts(sym), false, true))
                 }
                 "method_definition" => {
                     let name_node = node.child_by_field_id(ctx.ids.f_name)?;
@@ -4738,6 +4728,7 @@ fn extract_symbol<'a, 't>(
                         node,
                         ctx,
                     );
+                    note_overloads(&mut sym, start_line);
                     // A shorthand method inside a nested object literal within a function/method body
                     // (e.g. `FastifyAdapter::versionConstraint::storage` returning `{ get() {} }`)
                     // must carry its enclosing callable/object path instead of clashing with `FastifyAdapter::get`!
@@ -10513,6 +10504,15 @@ fn make_sym_nested<'a, 't>(
         exported: false,
         is_test: sym_is_test,
         supertypes: Vec::new(),
+    }
+}
+
+/// The function starts where its body does. Its doc comment is above the first header.
+fn note_overloads(sym: &mut ParsedSymbol, start_line: usize) {
+    let headers = start_line - sym.start_line;
+    if headers > 0 {
+        sym.start_line = start_line;
+        sym.signature.insert_str(0, &format!("{}{headers} ", crate::model::OVERLOADS));
     }
 }
 

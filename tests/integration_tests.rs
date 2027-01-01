@@ -9017,7 +9017,8 @@ def test_close_and_error():
     .unwrap();
     assert!(
         imp_overload.contains("symbol=\"pointFrom\"")
-            && imp_overload.contains("lines=\"2-6\"")
+            && imp_overload.contains("lines=\"4-6\"")
+            && imp_overload.contains("2: export function pointFrom(x: number, y: number): GlobalPoint;")
             && imp_overload.contains("makeOrigin"),
         "Expected `impact packages/math/src/point.ts:2` on overload signature to resolve to pointFrom:\n{}",
         imp_overload

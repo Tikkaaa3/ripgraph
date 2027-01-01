@@ -60,6 +60,15 @@ pub fn is_nested_sig(sig: &str) -> bool {
     sig.starts_with("@nested ") || sig.starts_with("@escaping ")
 }
 
+/// `@overloads:4 ` before the signature of a TypeScript function: its overload headers begin 4 lines above it.
+pub(crate) const OVERLOADS: &str = "@overloads:";
+
+/// The lines of overload headers above a function, and its signature without the note about them.
+pub(crate) fn split_overloads(sig: &str) -> (usize, &str) {
+    let noted = sig.strip_prefix(OVERLOADS).and_then(|rest| rest.split_once(' '));
+    noted.and_then(|(lines, rest)| Some((lines.parse().ok()?, rest))).unwrap_or((0, sig))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
@@ -508,6 +517,11 @@ pub struct Symbol {
 }
 
 impl Symbol {
+    /// The line on which its text begins: for a TypeScript function that of its first overload header.
+    pub fn first_line(&self) -> usize {
+        self.start_line.saturating_sub(split_overloads(&self.signature).0)
+    }
+
     pub(crate) fn content_key(&self) -> (&str, usize, &str, &str, usize, &str, &str, &str, bool, bool) {
         (
             &self.file_path, self.start_line, &self.qualified_name, self.kind.as_str(),

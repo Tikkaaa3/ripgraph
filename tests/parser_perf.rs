@@ -114,7 +114,8 @@ export class Service {{
         .iter()
         .find(|s| s.name == "parseVal" && s.kind == SymbolKind::Function)
         .expect("parseVal symbol");
-    assert_eq!(parse_val.start_line, 3, "overload group should start at first signature line");
+    assert_eq!(parse_val.start_line, 6, "an overloaded function starts at its body");
+    assert!(parse_val.signature.starts_with("@overloads:3 "), "its first header is 3 lines above: {}", parse_val.signature);
     assert!(
         parse_val.body_snippet.chars().count() <= 4500,
         "body_snippet must respect 4500 char cap"
@@ -129,8 +130,6 @@ export class Service {{
         .iter()
         .find(|s| s.qualified_name == "Service::compute")
         .expect("Service::compute symbol");
-    assert_eq!(
-        compute.start_line, 12,
-        "class method overload group should start at first method_signature"
-    );
+    assert_eq!(compute.start_line, 15, "an overloaded method starts at its body");
+    assert!(compute.signature.starts_with("@overloads:3 "), "its first header is 3 lines above: {}", compute.signature);
 }

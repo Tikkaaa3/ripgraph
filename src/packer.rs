@@ -108,7 +108,7 @@ fn extract_symbol_slice(
         SymbolKind::Class | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Struct
     );
     if !is_container || line_span <= skeleton_threshold {
-        return extract_code_slice(repo_root, &sym.file_path, sym.start_line, sym.end_line, max_lines);
+        return extract_code_slice(repo_root, &sym.file_path, sym.first_line(), sym.end_line, max_lines);
     }
 
     let abs = repo_root.join(&sym.file_path);
@@ -256,8 +256,9 @@ fn extract_symbol_slice(
     out
 }
 
-/// Strip internal parser marker prefixes (`@nested ` / `@escaping `) when displaying a signature.
+/// Strip internal parser marker prefixes (`@nested ` / `@escaping ` / `@overloads:4 `) when displaying a signature.
 pub(crate) fn display_signature(sig: &str) -> &str {
+    let (_, sig) = crate::model::split_overloads(sig);
     sig.strip_prefix("@nested ")
         .or_else(|| sig.strip_prefix("@escaping "))
         .unwrap_or(sig)

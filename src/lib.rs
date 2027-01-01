@@ -2372,7 +2372,7 @@ fn score_top_file_symbols_by_lines(
             }
             let ln = idx0 + 1;
             // Find the innermost enclosing symbol covering `ln`
-            if let Some(enclosing) = syms.iter().find(|s| s.start_line <= ln && ln <= s.end_line) {
+            if let Some(enclosing) = syms.iter().find(|s| s.first_line() <= ln && ln <= s.end_line) {
                 let set = sym_needles.entry(enclosing.id).or_default();
                 let mut line_w = 0.0;
                 for &ni in &matched_idx {

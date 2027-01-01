@@ -379,3 +379,54 @@ handler()
     );
     assert_eq!(names(&report.hop2_callers), ["made", "setup"]);
 }
+
+#[test]
+fn an_overloaded_ts_function_starts_at_its_body() {
+    let text = "import { Foo, Bar } from './types';
+
+/** Opens a thing. */
+export function open(a: Foo): string;
+/** Opens another thing. */
+export function open(
+  a: Bar,
+): string;
+export function open(a: any): string {
+  return String(a);
+}
+
+export class Box {
+  size = 1;
+
+  get(a: Foo): string;
+  get(a: Bar): string;
+  get(a: any): string {
+    return open(a);
+  }
+
+  put(a: any) {
+    return this.get(a);
+  }
+}
+";
+    let p = project(&[("src/box.ts", text), ("src/types.ts", "export class Foo {}\nexport class Bar {}\n")]);
+    assert_eq!(p.symbols("src/box.ts"), ["open:9", "Box:13", "Box::get:18", "Box::put:22"]);
+    assert_eq!(p.links("src/box.ts", 19), ["src/box.ts:open:9"]);
+    assert_eq!(p.links("src/box.ts", 23), ["src/box.ts:Box::get:18"]);
+    let open = p.1.all_symbols().unwrap().into_iter().find(|s| s.name == "open").unwrap();
+    assert_eq!((open.doc.as_str(), open.first_line()), ("Opens a thing.", 4));
+
+    // A line of a header means its function, and the headers are part of what is shown of it.
+    let target = |query: &str| {
+        let part = p.1.load_impact_subgraph(query, 1, ripgraph::model::ImpactDirection::Callers).unwrap();
+        part.compute_impact(query, 1).unwrap().target.qualified_name
+    };
+    let names: Vec<String> = [4, 5, 7, 10, 14, 16, 17, 20].iter().map(|line| target(&format!("src/box.ts:{line}"))).collect();
+    assert_eq!(names, ["open", "open", "open", "open", "Box", "Box::get", "Box::get", "Box::get"]);
+    let slice = |spec: &str| ripgraph::run_slice(p.0.path(), &[spec.to_string()], 2000, OutputFormat::Xml, false).unwrap();
+    for spec in ["src/box.ts:open", "src/box.ts:5", "open"] {
+        let shown = slice(spec);
+        assert!(shown.contains("lines=\"4-11\" enclosing=\"open (L9-11)\""), "{spec}: {shown}");
+        assert!(shown.contains("4: export function open(a: Foo): string;") && !shown.contains("@overloads"), "{spec}: {shown}");
+    }
+    assert!(slice("Box::get").contains("lines=\"16-20\" enclosing=\"Box::get (L18-20)\""));
+}

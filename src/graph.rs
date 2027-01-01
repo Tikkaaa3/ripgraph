@@ -2353,7 +2353,7 @@ impl CodeGraph {
                         } else {
                             continue;
                         };
-                        if s.start_line <= target_line && target_line <= s.end_line {
+                        if s.first_line() <= target_line && target_line <= s.end_line {
                             let span = s.end_line.saturating_sub(s.start_line);
                             let dist = target_line.saturating_sub(s.start_line);
                             line_hits.push((path_tier, s.file_path.len(), span, dist, s));
@@ -3955,7 +3955,7 @@ impl CodeGraph {
                         out.push(ResolvedSlice {
                             label: spec.to_string(),
                             file_path: enc.file_path.clone(),
-                            start_line: enc.start_line,
+                            start_line: enc.first_line(),
                             end_line: enc.end_line,
                             enclosing_symbol: Some(format!(
                                 "{} (L{}-{})",
@@ -4008,7 +4008,7 @@ impl CodeGraph {
                     out.push(ResolvedSlice {
                         label: spec.to_string(),
                         file_path: sym.file_path.clone(),
-                        start_line: sym.start_line,
+                        start_line: sym.first_line(),
                         end_line: sym.end_line,
                         enclosing_symbol: Some(format!(
                             "{} (L{}-{})",
@@ -4214,7 +4214,7 @@ impl CodeGraph {
         // Return the narrowest (most specific) symbol enclosing `line`
         sids.iter()
             .filter_map(|id| self.symbols.get(id))
-            .filter(|s| s.start_line <= line && line <= s.end_line)
+            .filter(|s| s.first_line() <= line && line <= s.end_line)
             .min_by_key(|s| (s.end_line.saturating_sub(s.start_line), s.id))
     }
 
@@ -4224,7 +4224,7 @@ impl CodeGraph {
         let mut syms: Vec<&Symbol> = sids
             .iter()
             .filter_map(|id| self.symbols.get(id))
-            .filter(|s| s.start_line <= end && s.end_line >= start)
+            .filter(|s| s.first_line() <= end && s.end_line >= start)
             .collect();
         if syms.is_empty() {
             return None;
@@ -4262,7 +4262,7 @@ impl CodeGraph {
         let syms = self.symbols_by_file.get(&fid)?;
         syms.iter()
             .filter_map(|sid| self.symbols.get(sid))
-            .filter(|s| s.start_line <= line && line <= s.end_line)
+            .filter(|s| s.first_line() <= line && line <= s.end_line)
             .min_by_key(|s| (s.end_line.saturating_sub(s.start_line), s.id))
             .cloned()
     }
@@ -4281,7 +4281,7 @@ impl CodeGraph {
             .filter_map(|sid| self.symbols.get(sid))
             .filter(|s| {
                 !crate::model::is_nested_sig(&s.signature)
-                    && s.start_line <= line
+                    && s.first_line() <= line
                     && line <= s.end_line
             })
             .min_by_key(|s| (s.end_line.saturating_sub(s.start_line), s.id))
