@@ -536,6 +536,22 @@ fn a_swift_value_in_front_of_a_subscript_is_not_called() {
 }
 
 #[test]
+fn a_listed_place_is_not_open_too_in_a_file_with_tests() {
+    let class = |name: &str| format!("pub struct {name};\nimpl {name} {{\n    pub fn label_of(&self) {{}}\n}}\n");
+    let tmp = index(&[
+        ("src/size.rs", class("Size").as_str()),
+        ("src/color.rs", class("Color").as_str()),
+        (
+            "src/lib.rs",
+            "mod color;\nmod size;\nuse color::Color;\nuse size::Size;\npub fn show() {\n    for f in other::all() { f.label_of(); }\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    fn t(size: &Size) { size.label_of(); }\n}\n",
+        ),
+    ]);
+    let answer = impact(tmp.path(), "src/size.rs:3", ImpactDirection::Callers, true, OutputFormat::Xml);
+    assert!(answer.contains("show (L5-7): L6") && answer.contains("t (L11-11): L11"), "{answer}");
+    assert!(answer.contains("coverage=\"complete\"") && !answer.contains("<unresolved_same_name"), "{answer}");
+}
+
+#[test]
 fn the_count_of_callers_is_that_of_the_list() {
     let tmp = index(&[
         ("base.py", "class Base:\n    pass\n\nclass Shape:\n    pass\n"),

@@ -3082,8 +3082,11 @@ impl CodeGraph {
         let prod_subclasses = count(false, |g| g.inherit_lines.len());
 
         // The calls that may still reach the target. One that is linked as a guess can be among the callers already.
-        let calls_of = |file: &'_ CallerFileSummary| file.groups.iter().flat_map(|g| g.call_lines.clone()).collect::<HashSet<usize>>();
-        let listed: HashMap<&str, HashSet<usize>> = all_hop1_files.iter().map(|file| (file.file_path.as_str(), calls_of(file))).collect();
+        // A file with tests of its own is in the list twice.
+        let mut listed: HashMap<&str, HashSet<usize>> = HashMap::new();
+        for file in &all_hop1_files {
+            listed.entry(&file.file_path).or_default().extend(file.groups.iter().flat_map(|g| &g.call_lines));
+        }
         let is_listed = |path: &str, line: usize| listed.get(path).is_some_and(|lines| lines.contains(&line));
         let mut lists_guess = !name_only_caller_keys.is_empty();
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
