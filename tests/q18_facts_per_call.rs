@@ -2075,7 +2075,8 @@ fn a_cpp_overload_of_the_file_is_not_the_only_one() {
         calls
     };
     let both = |name: &str| (vec![format!("hex.cpp:{name}"), format!("hex.h:{name}")], CallResult::Linked);
-    assert_eq!(of("hex.h", "HexStr"), [both("HexStr")]);
+    // Each run of the one in the header makes this call, so that is the other one.
+    assert_eq!(of("hex.h", "HexStr"), [(vec!["hex.cpp:HexStr".to_owned()], CallResult::Linked)]);
     assert_eq!(of("hex.cpp", "ToUpper"), [both("ToUpper"), both("ToUpper")]);
     // A `static` helper is likely the one meant, and the others know that they may be.
     assert_eq!(of("helper.cpp", "HexStr"), [(vec!["helper.cpp:HexStr".to_owned()], CallResult::Capped)]);

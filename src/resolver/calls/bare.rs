@@ -824,7 +824,10 @@ pub(super) fn without_receiver<'a>(
             || !ignored_calls.contains(callee_name.as_str())
                 && !ignored_calls.contains(callee_name.to_ascii_lowercase().as_str()))
     {
-        if let Some(imps) = cx.file.imports_by_path() {
+        // A C++ header can include nothing and have a source file for what it declares.
+        let no_files = Vec::new();
+        let is_cpp = src_file.language == Language::Cpp;
+        if let Some(imps) = cx.file.imports_by_path().or(is_cpp.then_some(&no_files)) {
             let mut imp_hits: Vec<&ResolverSymbol> = Vec::new();
             for dst_fid in imps {
                 if let Some(list) = syms_by_file_name.get(&(*dst_fid, callee_name.as_str()))
