@@ -477,6 +477,11 @@ fn a_function_does_not_call_itself_each_time_it_runs() {
             "class Shop {\n    int Sum(int n) { return Sum(\"\" + n); }\n    int Sum(string s) { return 1; }\n    int Tax(int n) { return n > 1 ? Tax(n - 1) : 0; }\n}\n",
         ),
         ("src/Reader.java", "class Reader {\n    int depth(Object o) { if (o == null) return 0; return depth(o); }\n    void later() { run(() -> later()); }\n}\n"),
+        // A block in front of the call ends the function only by a word like `return`.
+        (
+            "src/Cart.java",
+            "class Cart {\n    int total(List<Item> items) { int sum = 0; for (Item i : items) { if (i.free) continue; sum += i.price; } return total(sum, 1); }\n    int total(int sum, int rate) { return sum * rate; }\n    int left(int n) { for (int i = 0; i < n; i++) { if (i > 3) return i; } return left(n - 1); }\n    int left(int n, int m) { return n - m; }\n    int next(int n) { switch (n) { case 0: break; default: next(n - 1); } return n; }\n}\n",
+        ),
         (
             "src/tool.rs",
             "pub struct Tool { n: u32 }\nimpl Tool {\n    pub fn env(&mut self, k: &str) -> &mut Self { self }\n}\npub trait Env { fn env(&mut self, k: &str) -> &mut Self; }\nimpl Env for Tool {\n    fn env(&mut self, k: &str) -> &mut Self { self.env(k) }\n}\npub fn hard_link(a: &str) { use std::fs::hard_link; hard_link(a); }\npub fn fact(n: u32) -> u32 { match n { 0 => 1, _ => n * fact(n - 1) } }\n",
@@ -503,7 +508,7 @@ fn a_function_does_not_call_itself_each_time_it_runs() {
     let text = |symbol: &str| impact(tmp.path(), symbol, ImpactDirection::Callers, true, OutputFormat::Xml);
     // An overload, the method of the type next to that of a trait, a function of a library, the template for another type and a
     // method of another object.
-    for symbol in ["src/Shop.cs:2", "src/tool.rs:7", "src/tool.rs:9", "src/steps.cpp:9", "src/issuer.go:7", "src/conn.py:2"] {
+    for symbol in ["src/Shop.cs:2", "src/tool.rs:7", "src/tool.rs:9", "src/steps.cpp:9", "src/issuer.go:7", "src/conn.py:2", "src/Cart.java:2"] {
         assert!(!text(symbol).contains("[recursive]"), "{}", text(symbol));
     }
     assert!(text("src/Shop.cs:3").contains("Shop::Sum (L2-2): L2\n"), "{}", text("src/Shop.cs:3"));
@@ -522,7 +527,7 @@ fn a_function_does_not_call_itself_each_time_it_runs() {
     for symbol in ["src/Tree.java:2", "src/Tree.java:3", "src/Branch.kt:2"] {
         assert!(text(symbol).contains("[recursive]"), "{}", text(symbol));
     }
-    for symbol in ["src/Shop.cs:4", "src/Reader.java:2", "src/Reader.java:3", "src/tool.rs:10", "src/steps.cpp:2", "src/conn.py:4"] {
+    for symbol in ["src/Shop.cs:4", "src/Reader.java:2", "src/Reader.java:3", "src/Cart.java:4", "src/Cart.java:6", "src/tool.rs:10", "src/steps.cpp:2", "src/conn.py:4"] {
         assert!(text(symbol).contains("[recursive]"), "{}", text(symbol));
     }
     // Swift: in an extension of a protocol, also of a library's, it is the method of each type that has the protocol.

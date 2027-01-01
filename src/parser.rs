@@ -2420,8 +2420,10 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             }
             let is_start = node.start_byte() == around[0].start_byte();
             let stops = match word {
+                // Without the call in it, a block can only end the function by one of the words below.
                 "if" | "else" | "elif" | "elsif" | "unless" | "switch" | "case" | "when" | "match" | "for" | "foreach" | "while" | "until"
-                | "loop" | "do" | "catch" | "except" | "rescue" | "ensure" | "finally" | "select" | "guard" | "break" | "continue" | "goto" => true,
+                | "loop" | "do" | "catch" | "except" | "rescue" | "ensure" | "finally" | "select" => holds_call(node.parent()),
+                "guard" | "goto" => true,
                 // Swift `try load()` is no block.
                 "try" => self.language != Language::Swift,
                 "return" | "throw" | "raise" | "yield" | "co_return" => !holds_call(node.parent()),
