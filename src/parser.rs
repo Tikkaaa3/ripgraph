@@ -1099,6 +1099,7 @@ fn parse_file_from_bytes_inner(
         ts_decorated_param_types: FastSet::default(),
         local_fn_lines: FastMap::default(),
         js_entries: FastSet::default(),
+        js_prototypes: FastMap::default(),
         nested_spans: Vec::new(),
         cs_mock_types: HashMap::new(),
         cs_type_aliases: HashMap::new(),
@@ -2150,6 +2151,8 @@ struct ExtractCtx<'a, 't> {
     local_fn_lines: FastMap<String, usize>,
     /// JS: the entries `handler: () => {}` of objects that go to something else, by their nodes. No call names such a function.
     js_entries: FastSet<usize>,
+    /// JS: the classes whose prototypes variables hold: `var proto = Parser.prototype`.
+    js_prototypes: FastMap<&'a str, &'a str>,
     nested_spans: Vec<NestedSpan>,
     /// C# Moq mocks of this file: variable or field name -> mocked type (`Mock<IFoo> foo`).
     cs_mock_types: HashMap<String, String>,
@@ -4006,6 +4009,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                             }
                         }
                     }
+                }
+            } else if kind == "variable_declarator" {
+                let held = ctx.field(node, ctx.ids.f_value).filter(|value| ctx.kind_of(*value) == "member_expression");
+                if let (Some(name), Some(class)) = (ctx.field(node, ctx.ids.f_name), held.and_then(|value| js_prototype_of(value, ctx))) {
+                    ctx.js_prototypes.insert(ctx.text(name).trim(), class);
                 }
             }
             }
@@ -10833,10 +10841,13 @@ fn ts_member_is_private(node: Node, name: &str, ctx: &ExtractCtx) -> bool {
     false
 }
 
-/// The class in `Reply.prototype` and `lib.Reply.prototype`.
+/// The class in `Reply.prototype` and `lib.Reply.prototype`, and in `proto` after `var proto = Reply.prototype`.
 fn js_prototype_of<'a>(node: Node, ctx: &ExtractCtx<'a, '_>) -> Option<&'a str> {
-    let class = ctx.text(node).strip_suffix(".prototype")?;
-    class.rsplit('.').next().filter(|class| is_ident(class))
+    let text = ctx.text(node);
+    match text.strip_suffix(".prototype") {
+        Some(class) => class.rsplit('.').next().filter(|class| is_ident(class)),
+        None => ctx.js_prototypes.get(text).copied(),
+    }
 }
 
 /// The class that gets the members of an object: `Reply` for `Reply.prototype = { .. }`, `Object.assign(Reply.prototype, { .. })`
@@ -18723,6 +18734,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ts_decorated_param_types: FastSet::default(),
         local_fn_lines: FastMap::default(),
         js_entries: FastSet::default(),
+        js_prototypes: FastMap::default(),
         nested_spans: Vec::new(),
         cs_mock_types: HashMap::new(),
         cs_type_aliases: HashMap::new(),

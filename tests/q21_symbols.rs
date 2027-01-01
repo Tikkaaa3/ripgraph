@@ -119,6 +119,30 @@ function answer (res) {
 }
 
 #[test]
+fn a_js_prototype_in_a_variable_is_that_of_the_class() {
+    let text = "(function () {
+  var Parser = function Parser (input) { this.input = input }
+  Parser.prototype.parse = function () { return this.parseTop() }
+  var pp = Parser.prototype
+  pp.parseTop = function () { return this.eat(1) }
+  Object.assign(pp, { eat (type) { return type } })
+  var opts = Parser.defaults
+  opts.eat = function () {}
+  const parser = new Parser('x')
+  parser.parseTop()
+})()
+";
+    let p = project(&[("parser.js", text)]);
+    assert_eq!(
+        p.symbols("parser.js"),
+        ["Parser:2", "Parser::parse:3", "Parser::parseTop:5", "Parser::eat:6", "opts::eat:8"]
+    );
+    assert_eq!(p.links("parser.js", 3), ["parser.js:Parser::parseTop:5"]);
+    assert_eq!(p.links("parser.js", 5), ["parser.js:Parser::eat:6"]);
+    assert_eq!(p.links("parser.js", 10), ["parser.js:Parser::parseTop:5"]);
+}
+
+#[test]
 fn a_method_named_then_is_not_the_one_of_a_promise() {
     let reply = "function Reply () {}
 Reply.prototype.then = function (done) { return done }
