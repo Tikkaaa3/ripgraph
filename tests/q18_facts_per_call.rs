@@ -21,7 +21,9 @@ fn index(root: &Path, files: &[(&str, &str)]) -> GraphStore {
 /// Every call of `callee` in `from`, by line: what it links to (`file:name`), and its result.
 fn links(files: &[(&str, &str)], from: &str, callee: &str) -> Vec<(Vec<String>, CallResult)> {
     let tmp = TempDir::new().unwrap();
-    links_in(&index(tmp.path(), files), from, callee)
+    // A name of its own: the index has to be closed before the folder goes, or Windows keeps the folder.
+    let store = index(tmp.path(), files);
+    links_in(&store, from, callee)
 }
 
 fn links_in(store: &GraphStore, from: &str, callee: &str) -> Vec<(Vec<String>, CallResult)> {

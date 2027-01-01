@@ -342,9 +342,11 @@ fn a_macro_for_try_or_catch_does_not_end_the_class() {
         let tmp = TempDir::new().unwrap();
         write_file(&tmp, "a.cpp", text);
         ripgraph::index_repo(tmp.path(), 0, true).unwrap();
-        GraphStore::open(tmp.path()).unwrap()
+        // The last name is dropped first: the index has to be closed before the folder goes, or Windows keeps the folder.
+        let store = GraphStore::open(tmp.path()).unwrap();
+        (tmp, store)
     };
-    let store = index(&source(
+    let (_tmp, store) = index(&source(
         "#ifdef LIB_EXCEPTIONS\n#  define LIB_TRY try\n#  define LIB_CATCH(x) catch (x)\n#else\n#  define LIB_TRY if (true)\n#  define LIB_CATCH(x) if (false)\n#endif",
     ));
     let symbols = store.all_symbols().unwrap();
@@ -355,6 +357,6 @@ fn a_macro_for_try_or_catch_does_not_end_the_class() {
     let size = symbols.iter().find(|s| s.name == "size").unwrap().id;
     assert!(store.all_edges().unwrap().iter().any(|e| e.dst_symbol_id == Some(size)), "this->size()");
     // A macro that only starts like `catch` is a call like any other.
-    let store = index("#define LIB_CATCH(x) catcher(x)\nvoid catcher(int x) {}\nvoid go() {\n  LIB_CATCH(1);\n}\n");
+    let (_tmp, store) = index("#define LIB_CATCH(x) catcher(x)\nvoid catcher(int x) {}\nvoid go() {\n  LIB_CATCH(1);\n}\n");
     assert!(store.raw_calls().unwrap().iter().any(|c| c.callee == "LIB_CATCH"));
 }
