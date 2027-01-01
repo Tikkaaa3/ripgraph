@@ -343,7 +343,7 @@ enum Commands {
 
     /// Filter symbols structurally by kind, path, name, and caller fan-in (ergonomic alternative to Cypher)
     ///
-    /// Orders by the sure callers first (no guesses by name), then by all callers.
+    /// Orders by the sure callers (no guesses by name). A place that only names, imports or extends a type counts a quarter.
     Find {
         /// Filter by symbol kind (function, method, struct, enum, trait, class, interface, type, const)
         #[arg(long)]

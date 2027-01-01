@@ -54,9 +54,19 @@ pub(crate) fn is_sure_call(detail: &str, weight: f64, to: SymbolKind) -> bool {
     }
 }
 
-/// How many subclasses count as much as one call in the order of `find`: it is a list of what is called, and a base class
-/// with many subclasses belongs in it, but not before all that is called more often.
-pub(crate) const SUBCLASSES_PER_CALL: usize = 4;
+/// How many mentions count as much as one call in the order of `find`. It is a list of what is called: a type with many
+/// subclasses, or one that many signatures name, belongs in it, but not before all that is called more often.
+pub(crate) const MENTIONS_PER_CALL: usize = 4;
+
+/// Whether a use only names a symbol. A function that is passed on is called somewhere else.
+#[inline]
+pub(crate) fn is_mention(kind: EdgeKind, is_function: bool) -> bool {
+    match kind {
+        EdgeKind::Inherits | EdgeKind::Imports => true,
+        EdgeKind::References => !is_function,
+        _ => false,
+    }
+}
 
 /// What an answer of `impact` holds.
 #[derive(Debug, Clone, Copy)]
@@ -373,11 +383,11 @@ pub struct FindResultItem {
     /// The calls among them.
     pub prod_calls: usize,
     pub test_callers: usize,
-    /// The uses that no `is_weak_use` is among, of the tests only when they are asked for. The answers are ordered by it.
+    /// The uses that no `is_weak_use` is among, of the tests only when they are asked for.
     pub sure_callers: usize,
-    /// The subclasses among those (`SUBCLASSES_PER_CALL`).
+    /// The mentions among those (`MENTIONS_PER_CALL`).
     #[serde(skip)]
-    pub subclasses: usize,
+    pub mentions: usize,
 }
 
 impl FindResultItem {
@@ -388,7 +398,7 @@ impl FindResultItem {
 
     /// The first ones have the most.
     pub(crate) fn order(&self, include_tests: bool) -> std::cmp::Reverse<(usize, usize)> {
-        let uses = self.sure_callers * SUBCLASSES_PER_CALL - self.subclasses * (SUBCLASSES_PER_CALL - 1);
+        let uses = self.sure_callers * MENTIONS_PER_CALL - self.mentions * (MENTIONS_PER_CALL - 1);
         std::cmp::Reverse((uses, self.callers(include_tests)))
     }
 }
@@ -5689,12 +5699,17 @@ impl CodeGraph {
     }
 
     /// The production calls that `symbol_caller_counts` counts, how many of the uses are weak ones (`is_weak_use`), and how
-    /// many are subclasses.
+    /// many of the others are mentions (`is_mention`).
     fn kinds_of_uses(&self, s: &Symbol, include_tests: bool) -> (usize, usize, usize) {
-        let (mut calls, mut weak, mut subclasses) = (0, 0, 0);
+        let is_function = matches!(s.kind, SymbolKind::Function | SymbolKind::Method);
+        let (mut calls, mut weak, mut mentions) = (0, 0, 0);
         for e in self.sym_in.get(&s.id).into_iter().flatten().map(|&i| &self.edges[i]) {
             let caller = e.src_symbol_id.and_then(|id| self.symbols.get(&id));
-            let is_use = matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits);
+            let is_use = match e.kind {
+                EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits => true,
+                EdgeKind::Imports => crate::store::readagg::is_type_or_const_kind(s.kind) || e.detail.starts_with("reexport:"),
+                _ => false,
+            };
             if !is_use || e.detail == OBJECT_ENTRY || e.src_symbol_id == Some(s.id) || caller.is_some_and(|c| is_nested_descendant_of(c, s)) {
                 continue;
             }
@@ -5702,12 +5717,12 @@ impl CodeGraph {
             calls += usize::from(e.kind == EdgeKind::Calls && !is_test);
             if include_tests || !is_test {
                 match e.kind {
-                    EdgeKind::Inherits => subclasses += 1,
-                    _ => weak += usize::from(is_weak_use(&e.detail, Some(s.kind))),
+                    EdgeKind::Calls | EdgeKind::References if is_weak_use(&e.detail, Some(s.kind)) => weak += 1,
+                    kind => mentions += usize::from(is_mention(kind, is_function)),
                 }
             }
         }
-        (calls, weak, subclasses)
+        (calls, weak, mentions)
     }
 
     /// Audit unreferenced (`unused`) vs `test_only` code symbols, automatically excluding common
@@ -6278,8 +6293,8 @@ impl CodeGraph {
                     continue;
                 }
             }
-            let (prod_calls, weak, subclasses) = self.kinds_of_uses(s, filter.include_tests);
-            let mut item = FindResultItem { symbol: s.clone(), prod_callers, prod_calls, test_callers, sure_callers: 0, subclasses };
+            let (prod_calls, weak, mentions) = self.kinds_of_uses(s, filter.include_tests);
+            let mut item = FindResultItem { symbol: s.clone(), prod_callers, prod_calls, test_callers, sure_callers: 0, mentions };
             item.sure_callers = item.callers(filter.include_tests) - weak;
             items.push(item);
         }

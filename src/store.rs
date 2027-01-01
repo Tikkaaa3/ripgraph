@@ -21,7 +21,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "158";
+const SCHEMA_VERSION: &str = "159";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -2099,8 +2099,8 @@ impl GraphStore {
                 total_in_deg INTEGER NOT NULL,
                 prod_weak INTEGER NOT NULL,
                 test_weak INTEGER NOT NULL,
-                prod_subclasses INTEGER NOT NULL,
-                test_subclasses INTEGER NOT NULL
+                prod_mentions INTEGER NOT NULL,
+                test_mentions INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS file_edge_agg (
@@ -7953,21 +7953,26 @@ impl GraphStore {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let prod_expr = "(COALESCE(cs.prod_direct, 0) + CASE WHEN s.kind IN ('class','interface','struct','trait','enum','type','const') THEN COALESCE(cs.prod_import, 0) ELSE 0 END)";
-        let test_expr = "(COALESCE(cs.test_direct, 0) + CASE WHEN s.kind IN ('class','interface','struct','trait','enum','type','const') THEN COALESCE(cs.test_import, 0) ELSE 0 END)";
+        // An import line is a use of a type, not of a function.
+        let of_type = |imports: &str| format!("CASE WHEN s.kind IN ('class','interface','struct','trait','enum','type','const') THEN COALESCE({imports}, 0) ELSE 0 END");
+        let prod_expr = format!("(COALESCE(cs.prod_direct, 0) + {})", of_type("cs.prod_import"));
+        let test_expr = format!("(COALESCE(cs.test_direct, 0) + {})", of_type("cs.test_import"));
 
         let callers = if filter.include_tests { "prod_callers + test_callers" } else { "prod_callers" };
         let sure_expr = match filter.include_tests {
             true => format!("{prod_expr} + {test_expr} - COALESCE(cs.prod_weak + cs.test_weak, 0)"),
             false => format!("{prod_expr} - COALESCE(cs.prod_weak, 0)"),
         };
-        let subclasses = if filter.include_tests { "COALESCE(cs.prod_subclasses + cs.test_subclasses, 0)" } else { "COALESCE(cs.prod_subclasses, 0)" };
+        let mentions = match filter.include_tests {
+            true => format!("(COALESCE(cs.prod_mentions + cs.test_mentions, 0) + {})", of_type("cs.prod_import + cs.test_import")),
+            false => format!("(COALESCE(cs.prod_mentions, 0) + {})", of_type("cs.prod_import")),
+        };
 
         let mut sql = format!(
             "SELECT s.id, s.file_id, f.path, s.name, s.qualified_name, s.kind,
                     s.start_line, s.end_line, s.signature, s.exported, s.is_test,
                     {prod_expr} AS prod_callers, {test_expr} AS test_callers, {sure_expr} AS sure_callers,
-                    {subclasses} AS subclasses
+                    {mentions} AS mentions
              FROM symbols s
              JOIN files f ON f.id = s.file_id
              LEFT JOIN symbol_caller_stats cs ON cs.symbol_id = s.id
@@ -8016,8 +8021,8 @@ impl GraphStore {
             sql.push_str(&format!(" AND {prod_expr} <= ?"));
             bind_vals.push(rusqlite::types::Value::Integer(max_c as i64));
         }
-        let each = crate::graph::SUBCLASSES_PER_CALL;
-        sql.push_str(&format!(" ORDER BY ({sure_expr}) * {each} - {subclasses} * ({each} - 1) DESC, {callers} DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC"));
+        let each = crate::graph::MENTIONS_PER_CALL;
+        sql.push_str(&format!(" ORDER BY ({sure_expr}) * {each} - {mentions} * ({each} - 1) DESC, {callers} DESC, f.path ASC, s.start_line ASC, s.qualified_name ASC, s.id ASC"));
         if filter.limit > 0 && name_l.is_none() {
             sql.push_str(" LIMIT ?");
             bind_vals.push(rusqlite::types::Value::Integer(filter.limit as i64));
@@ -8047,7 +8052,7 @@ impl GraphStore {
                 prod_calls: 0,
                 test_callers: r.get::<_, i64>(12)? as usize,
                 sure_callers: r.get::<_, i64>(13)? as usize,
-                subclasses: r.get::<_, i64>(14)? as usize,
+                mentions: r.get::<_, i64>(14)? as usize,
             });
         }
         if let Some(ref nl) = name_l {

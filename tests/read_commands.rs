@@ -511,35 +511,43 @@ fn find_counts_overloads_but_no_class_name_before_a_method() {
     assert_eq!(order, [("copy", 2), ("copy", 2), ("move", 1), ("Files", 0)], "{out}");
 }
 
-/// `find` is a list of what is called: four subclasses count as much as one call.
+/// `find` is a list of what is called: four mentions count as much as one call.
 #[test]
-fn find_counts_a_subclass_less_than_a_call() {
+fn find_counts_a_mention_less_than_a_call() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
-    write_file(root, "base.py", "class Many:\n    pass\nclass Few:\n    pass\ndef often():\n    pass\ndef twice():\n    pass\n");
-    let mut used = String::from("from base import Many, Few, often, twice\n");
+    write_file(
+        root,
+        "base.py",
+        "class Many:\n    pass\nclass Named:\n    pass\nclass Made:\n    pass\ndef often():\n    pass\ndef passed():\n    pass\ndef twice():\n    pass\n",
+    );
+    let mut used = String::from("from base import Many, Named, Made, often, passed, twice\n");
     (0..9).for_each(|at| used += &format!("class M{at}(Many):\n    pass\n"));
-    (0..3).for_each(|at| used += &format!("class F{at}(Few):\n    pass\n"));
-    used += "def run():\n    often()\n    often()\n    often()\n    often()\n    twice()\n    twice()\n";
+    (0..5).for_each(|at| used += &format!("def f{at}(a: Named) -> Named:\n    return run(passed)\n"));
+    used += "def run(what):\n    often()\n    often()\n    often()\n    often()\n    Made()\n    Made()\n    Made()\n    twice()\n    twice()\n";
     write_file(root, "use.py", &used);
+    write_file(root, "tests/test_use.py", "from base import Named, twice\ndef test_it(a: Named):\n    twice()\n    twice()\n    twice()\n");
     ripgraph::index_repo(root, 50, true).unwrap();
-    let filter = FindFilter {
-        kind: None,
-        path_prefix: Some("base.py"),
-        name_contains: None,
-        min_callers: None,
-        max_callers: None,
-        exported_only: false,
-        unused_only: false,
-        include_tests: false,
-        limit: 10,
+    let order = |include_tests: bool| -> Vec<String> {
+        let filter = FindFilter {
+            kind: None,
+            path_prefix: Some("base.py"),
+            name_contains: None,
+            min_callers: None,
+            max_callers: None,
+            exported_only: false,
+            unused_only: false,
+            include_tests,
+            limit: 10,
+        };
+        let out: serde_json::Value = serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
+        let items = out["items"].as_array().unwrap().iter();
+        items.map(|item| format!("{} {}", item["symbol"]["name"].as_str().unwrap(), item["sure_callers"])).collect()
     };
-    // Each class is imported too, which is a use like a call.
-    let out: serde_json::Value =
-        serde_json::from_str(&ripgraph::run_find(root, &filter, OutputFormat::Json, false).unwrap()).unwrap();
-    let order: Vec<_> = out["items"].as_array().unwrap().iter()
-        .map(|item| (item["symbol"]["name"].as_str().unwrap(), item["sure_callers"].as_u64().unwrap())).collect();
-    assert_eq!(order, [("often", 4), ("Many", 10), ("twice", 2), ("Few", 4)], "{out}");
+    // `Many` has 9 subclasses, `Named` is in 5 signatures, and both are imported. A function that is passed on counts like one
+    // that is called.
+    assert_eq!(order(false), ["passed 5", "often 4", "Made 4", "Many 10", "twice 2", "Named 6"]);
+    assert_eq!(order(true), ["passed 5", "twice 5", "often 4", "Made 4", "Many 10", "Named 8"]);
 }
 
 /// `find` lists a function that another one returns, but not among the unused ones, and no local one.

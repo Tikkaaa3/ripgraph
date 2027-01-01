@@ -65,9 +65,9 @@ pub(crate) struct SymbolCallerStats {
     /// How many of `prod_direct` and `test_direct` are weak (`is_weak_use`).
     pub prod_weak: u32,
     pub test_weak: u32,
-    /// How many of them are subclasses.
-    pub prod_subclasses: u32,
-    pub test_subclasses: u32,
+    /// How many of the others are mentions (`is_mention`).
+    pub prod_mentions: u32,
+    pub test_mentions: u32,
 }
 
 impl SymbolCallerStats {
@@ -76,16 +76,16 @@ impl SymbolCallerStats {
         self.total_in_deg == 0
     }
 
-    /// Counts a use as a weak one or as a subclass.
-    fn add_kind(&mut self, kind: EdgeKind, is_test: bool, is_weak: impl FnOnce() -> bool) {
-        let (weak, subclasses) = match is_test {
-            true => (&mut self.test_weak, &mut self.test_subclasses),
-            false => (&mut self.prod_weak, &mut self.prod_subclasses),
+    /// Whether a use is a weak one or a mention.
+    fn add_kind(&mut self, kind: EdgeKind, is_test: bool, detail: &str, to: Option<SymbolKind>) {
+        let (weak, mentions) = match is_test {
+            true => (&mut self.test_weak, &mut self.test_mentions),
+            false => (&mut self.prod_weak, &mut self.prod_mentions),
         };
+        let is_function = matches!(to, Some(SymbolKind::Function | SymbolKind::Method));
         match kind {
-            EdgeKind::Imports => {}
-            EdgeKind::Inherits => *subclasses += 1,
-            _ => *weak += u32::from(is_weak()),
+            EdgeKind::Calls | EdgeKind::References if crate::graph::is_weak_use(detail, to) => *weak += 1,
+            _ => *mentions += u32::from(crate::graph::is_mention(kind, is_function)),
         }
     }
 }
@@ -526,7 +526,9 @@ impl BulkAggAccumulator {
                     (true, true) => st.test_direct += 1,
                     (true, false) => st.test_import += 1,
                 }
-                st.add_kind(e.kind, is_test, || crate::graph::is_weak_use(&e.detail, to));
+                if is_direct_or_reexp {
+                    st.add_kind(e.kind, is_test, &e.detail, to);
+                }
             }
         }
 
@@ -579,7 +581,7 @@ impl BulkAggAccumulator {
         const SYM_BATCH: usize = 128;
         {
             let batch_sql = super::multi_insert_sql(
-                "INSERT INTO symbol_caller_stats (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_subclasses, test_subclasses)",
+                "INSERT INTO symbol_caller_stats (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_mentions, test_mentions)",
                 11,
                 SYM_BATCH,
             );
@@ -600,8 +602,8 @@ impl BulkAggAccumulator {
                         batch_stmt.raw_bind_parameter(b + 7, s.total_in_deg as i64)?;
                         batch_stmt.raw_bind_parameter(b + 8, s.prod_weak as i64)?;
                         batch_stmt.raw_bind_parameter(b + 9, s.test_weak as i64)?;
-                        batch_stmt.raw_bind_parameter(b + 10, s.prod_subclasses as i64)?;
-                        batch_stmt.raw_bind_parameter(b + 11, s.test_subclasses as i64)?;
+                        batch_stmt.raw_bind_parameter(b + 10, s.prod_mentions as i64)?;
+                        batch_stmt.raw_bind_parameter(b + 11, s.test_mentions as i64)?;
                     }
                     batch_stmt.raw_execute()?;
                     buf.clear();
@@ -633,7 +635,7 @@ impl BulkAggAccumulator {
             }
             if !buf.is_empty() {
                 let single = single_stmt.get_or_insert(tx.prepare(
-                    "INSERT INTO symbol_caller_stats (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_subclasses, test_subclasses)
+                    "INSERT INTO symbol_caller_stats (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_mentions, test_mentions)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )?);
                 for (sid, s) in buf {
@@ -647,8 +649,8 @@ impl BulkAggAccumulator {
                         s.total_in_deg as i64,
                         s.prod_weak as i64,
                         s.test_weak as i64,
-                        s.prod_subclasses as i64,
-                        s.test_subclasses as i64,
+                        s.prod_mentions as i64,
+                        s.test_mentions as i64,
                     ])?;
                 }
             }
@@ -852,8 +854,9 @@ pub(crate) fn recompute_symbol_caller_stats(
                         (true, true) => st.test_direct += 1,
                         (true, false) => st.test_import += 1,
                     }
-                    let to = SymbolKind::from_str(r.get_ref(12)?.as_str()?);
-                    st.add_kind(kind, is_test, || crate::graph::is_weak_use(detail_txt, Some(to)));
+                    if is_direct_or_reexp {
+                        st.add_kind(kind, is_test, detail_txt, Some(SymbolKind::from_str(r.get_ref(12)?.as_str()?)));
+                    }
                 }
             }
         }
@@ -862,7 +865,7 @@ pub(crate) fn recompute_symbol_caller_stats(
     let mut del_stmt = tx.prepare_cached("DELETE FROM symbol_caller_stats WHERE symbol_id = ?1")?;
     let mut ins_stmt = tx.prepare_cached(
         "INSERT INTO symbol_caller_stats
-             (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_subclasses, test_subclasses)
+             (symbol_id, prod_direct, prod_import, test_direct, test_import, prod_in_deg, total_in_deg, prod_weak, test_weak, prod_mentions, test_mentions)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(symbol_id) DO UPDATE SET
              prod_direct = excluded.prod_direct,
@@ -873,8 +876,8 @@ pub(crate) fn recompute_symbol_caller_stats(
              total_in_deg = excluded.total_in_deg,
              prod_weak = excluded.prod_weak,
              test_weak = excluded.test_weak,
-             prod_subclasses = excluded.prod_subclasses,
-             test_subclasses = excluded.test_subclasses",
+             prod_mentions = excluded.prod_mentions,
+             test_mentions = excluded.test_mentions",
     )?;
     for sid in sids {
         match stats.get(&sid) {
@@ -889,8 +892,8 @@ pub(crate) fn recompute_symbol_caller_stats(
                     s.total_in_deg as i64,
                     s.prod_weak as i64,
                     s.test_weak as i64,
-                    s.prod_subclasses as i64,
-                    s.test_subclasses as i64,
+                    s.prod_mentions as i64,
+                    s.test_mentions as i64,
                 ])?;
             }
             _ => {
