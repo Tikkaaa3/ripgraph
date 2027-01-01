@@ -4993,6 +4993,8 @@ impl GraphStore {
             let last = match decorators {
                 Some(d) if is_function => d.1 - 1,
                 _ if is_function => continue,
+                // `struct Pair { .. } *pairs = make(n);`: what is behind the body is no code of the type.
+                _ if matches!(language, Language::C | Language::Cpp) && part.end_line > part.start_line => part.end_line - 1,
                 _ => part.end_line,
             };
             let own = (part.start_line, part.end_line);

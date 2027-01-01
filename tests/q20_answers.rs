@@ -278,6 +278,17 @@ fn a_class_in_a_function_has_its_own_callees() {
 }
 
 #[test]
+fn what_is_behind_the_body_of_a_c_type_is_no_code_of_it() {
+    let tmp = index(&[
+        ("src/pairs.c", "int *make(int n) { return 0; }\nvoid fill(void) {\n  struct Pair {\n    int a;\n  } *pairs = make(2);\n}\n"),
+        ("src/local.cc", "int give(int n) { return n; }\nint run() {\n  struct Local {\n    int a = give(1);\n  } local = {give(2)};\n  return local.a;\n}\n"),
+    ]);
+    assert_eq!(callees(tmp.path(), "Pair", false), [""; 0]);
+    assert_eq!(callees(tmp.path(), "fill", false), ["5 make"]);
+    assert_eq!(callees(tmp.path(), "Local", false), ["4 give"]);
+}
+
+#[test]
 fn a_function_that_calls_itself_is_its_own_callee() {
     let tmp = index(&[("a.py", "def walk(n):\n    if n:\n        walk(n - 1)\n    stop()\n\ndef stop():\n    pass\n")]);
     assert_eq!(callees(tmp.path(), "walk", false), ["3 walk", "4 stop"]);
