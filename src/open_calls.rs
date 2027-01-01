@@ -5,6 +5,7 @@
 //! what follows from the declaration of the symbol itself and the rules of its language. A rule on
 //! the text of a call or its receiver belongs in the resolver, where it can also give a link.
 
+use crate::c_macros::InMacro;
 use crate::call_result::CallResult;
 use crate::callblob::RawCall;
 use crate::graph::is_owner_type_kind;
@@ -163,7 +164,8 @@ impl<'a> OpenCalls<'a> {
             // No other file can call a `static` function of a `.c` or `.cpp` file.
             let is_source = self.file.path.rsplit_once('.').is_some_and(|(_, extension)| extension.starts_with('c'));
             let is_closed = self.shape == Shape::Function && !self.target.exported && is_source;
-            return (same_file || !is_closed) && (receiver.starts_with(crate::parser::IN_MACRO) || self.shape == Shape::Member);
+            let is_member = InMacro::of(receiver).is_some_and(|call| call.is_member);
+            return (same_file || !is_closed) && (!is_member || self.shape == Shape::Member);
         }
         if call.not_itself && same_file && (self.target.start_line..=self.target.end_line).contains(&call.line) && call.caller == self.target.qualified_name {
             return false;

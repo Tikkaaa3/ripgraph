@@ -43,12 +43,17 @@ fn is_other_code(path: &str) -> bool {
     OTHER_CODE.contains(&ending.as_str()) || is_named_in || Language::from_extension(&ending).is_code()
 }
 
-/// The code that the index does not have, also because a file is too large for it.
-fn other_code(repo_root: &Path, indexed: &HashMap<i64, FileRecord>) -> Vec<PathBuf> {
-    let indexed: FastSet<&str> = indexed.values().map(|f| f.path.as_str()).collect();
+/// The same for what a C file can include, like the table `commands.def`.
+fn is_included_in_c(path: &str) -> bool {
+    let ending = path.rsplit_once('.').map_or("", |(_, ending)| ending).to_ascii_lowercase();
+    matches!(ending.as_str(), "def" | "inc" | "inl" | "ipp" | "l" | "m" | "mm" | "s" | "tbl" | "y") || Language::from_extension(&ending).is_c()
+}
+
+/// The code of a kind that the index does not have, also because a file is too large for it.
+fn other_code(repo_root: &Path, indexed: &FastSet<&str>, is_code: impl Fn(&str) -> bool + Sync) -> Vec<PathBuf> {
     let is_wanted = |entry: &ignore::DirEntry| {
         let path = entry.path().strip_prefix(repo_root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
-        entry.file_type().is_some_and(|t| t.is_file()) && is_other_code(&path) && !indexed.contains(path.as_str())
+        entry.file_type().is_some_and(|t| t.is_file()) && is_code(&path) && !indexed.contains(path.as_str())
     };
     let root = repo_root.to_path_buf();
     let walk = ignore::WalkBuilder::new(repo_root).hidden(false).filter_entry(move |entry| !crate::git::walk_skips(&root, entry)).build_parallel();
@@ -171,7 +176,8 @@ pub(crate) fn find<'n>(
 
     let mut files: Vec<(Option<&FileRecord>, PathBuf, Language)> =
         indexed.values().filter(|f| f.language.is_code()).map(|f| (Some(f), repo_root.join(&f.path), f.language)).collect();
-    files.extend(other_code(repo_root, indexed).into_iter().map(|path| (None, path, Language::Unknown)));
+    let known: FastSet<&str> = indexed.values().map(|f| f.path.as_str()).collect();
+    files.extend(other_code(repo_root, &known, is_other_code).into_iter().map(|path| (None, path, Language::Unknown)));
     let mentions: Vec<Vec<(usize, Mention)>> = files
         .par_iter()
         .map(|(file, path, language)| {
@@ -208,6 +214,78 @@ pub(crate) fn find<'n>(
     Mentions(by_text)
 }
 
+/// Blanks out the comments and the strings of C code. The lines stay.
+fn blank_c_texts(code: &mut [u8]) {
+    let mut at = 0;
+    while at < code.len() {
+        let from = at;
+        let end_of = |mark: &[u8]| memmem::find(&code[from + 1..], mark).map_or(code.len(), |end| from + 1 + end);
+        let to = match (code[at], code.get(at + 1)) {
+            (b'/', Some(b'/')) => end_of(b"\n"),
+            (b'/', Some(b'*')) => memmem::find(&code[at + 2..], b"*/").map_or(code.len(), |end| at + 4 + end),
+            (b'"', _) => {
+                let mut to = at + 1;
+                while to < code.len() && !matches!(code[to], b'"' | b'\n') {
+                    to += 1 + usize::from(code[to] == b'\\' && code.get(to + 1) != Some(&b'\n'));
+                }
+                code.len().min(to + usize::from(code.get(to) == Some(&b'"')))
+            }
+            // `'"'` is no start of a string, and `1'000` has no character.
+            (b'\'', Some(b'\\')) => code.len().min(memmem::find(&code[code.len().min(at + 3)..], b"'").map_or(at + 1, |end| at + 4 + end)),
+            (b'\'', _) if code.get(at + 2) == Some(&b'\'') => at + 3,
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        code[from..to].iter_mut().filter(|b| **b != b'\n').for_each(|b| *b = b' ');
+        at = to;
+    }
+}
+
+/// The code of a C file without its comments and the text of its strings.
+pub(crate) fn c_code(path: &Path) -> Vec<u8> {
+    let mut code = std::fs::read(path).unwrap_or_default();
+    blank_c_texts(&mut code);
+    code
+}
+
+/// The uses of these C macros, with the macro whose body has them, if they are in one. A test like `#ifdef NAME` is no use.
+/// `indexed`: the C files that the index has.
+pub(crate) fn macro_uses(repo_root: &Path, names: &[String], indexed: &FastSet<&str>) -> Vec<(String, Option<String>)> {
+    let words: FastMap<&[u8], usize> = names.iter().enumerate().map(|(i, name)| (name.as_bytes(), i)).collect();
+    let mut files = other_code(repo_root, indexed, is_included_in_c);
+    files.extend(indexed.iter().map(|path| repo_root.join(path)));
+    let uses_in = |path: &PathBuf| {
+        // A file that cannot be read may use them all. With `--global` the index is not in the repository.
+        let Ok(mut bytes) = std::fs::read(path) else { return names.iter().map(|name| (name.clone(), None)).collect() };
+        let (mut found, mut define, mut is_test, mut goes_on) = (Vec::new(), None, false, false);
+        if names.iter().all(|name| memmem::find(&bytes, name.as_bytes()).is_none()) {
+            return found;
+        }
+        blank_c_texts(&mut bytes);
+        for line in bytes.split(|b| *b == b'\n') {
+            let mut code = line;
+            if !goes_on {
+                let directive = line.trim_ascii().strip_prefix(b"#").map(|rest| rest.trim_ascii_start());
+                let defined = directive.and_then(|rest| rest.strip_prefix(b"define")).map(|rest| rest.trim_ascii_start());
+                is_test = directive.is_some() && defined.is_none();
+                define = defined.map(|rest| {
+                    let (name, body) = rest.split_at(rest.iter().position(|b| !is_word(*b)).unwrap_or(rest.len()));
+                    code = body;
+                    String::from_utf8_lossy(name).into_owned()
+                });
+            }
+            goes_on = line.trim_ascii_end().ends_with(b"\\");
+            if !is_test {
+                words_in(code, &words, |name| found.push((names[name].clone(), define.clone())));
+            }
+        }
+        found
+    };
+    files.par_iter().flat_map_iter(uses_in).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +302,18 @@ mod tests {
         assert_eq!(found("run(rerun, run_all)", &["run"]), ["run"]);
         assert_eq!(found("this.#run() || $emit(x)", &["#run", "$emit", "emit"]), ["#run", "emit", "$emit"]);
         assert_eq!(found("return if valid? && !valid", &["valid?", "valid"]), ["valid", "valid?", "valid"]);
+    }
+
+    #[test]
+    fn a_c_text_names_nothing() {
+        let code = |text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            blank_c_texts(&mut bytes);
+            String::from_utf8(bytes).unwrap().split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(code("f(\"RUN \\\" RUN\"); // RUN\ng(); /* RUN\nRUN */ h();"), "f( ); g(); h();");
+        assert_eq!(code("f('\"', RUN, '\\'','\"', RUN2, 1'000, RUN3, \"\");"), "f( , RUN, , , RUN2, 1'000, RUN3, );");
+        assert_eq!(code("f(\"never closed\nRUN();"), "f( RUN();");
     }
 
     #[test]
@@ -250,6 +340,13 @@ mod tests {
         assert_eq!(code("/* why */ g();", Language::C), " g();");
         assert_eq!(code("f(); // g", Language::Rust), "f(); ");
         assert_eq!(code("<a href=\"http://x\">{{ g }}</a>", Language::Unknown), "<a href=\"http://x\">{{ g }}</a>");
+    }
+
+    #[test]
+    fn a_table_is_included_in_c() {
+        for (path, expected) in [("src/commands.def", true), ("src/big.c", true), ("src/scan.l", true), ("docs/macros.md", false), ("src/app.py", false)] {
+            assert_eq!(is_included_in_c(path), expected, "{path}");
+        }
     }
 
     #[test]

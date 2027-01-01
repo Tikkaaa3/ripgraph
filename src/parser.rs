@@ -1,3 +1,4 @@
+use crate::c_macros;
 use crate::go_types::{anonymous_struct, nth, written_type, GO_VALUE, TYPE_ARGS};
 use crate::model::StrCc as _;
 use crate::model::{
@@ -16698,7 +16699,9 @@ fn extract_c_macro_calls(define: Node, ctx: &mut ExtractCtx) {
             continue;
         }
         at = body[start..].find(|c| !is_word(c)).map_or(body.len(), |end| start + end);
-        let (name, before, behind) = (&body[start..at], body[..start].trim_end_matches(is_space), body[at..].trim_start_matches(is_space));
+        let (name, behind) = (&body[start..at], body[at..].trim_start_matches(is_space));
+        let front = body[..start].trim_end_matches(is_space);
+        let (before, scope) = c_macros::cut_scope(front);
         if matches!(name, "__attribute__" | "__declspec" | "_Pragma" | "__pragma") {
             let mut depth = 0;
             let end = body[at..].find(|c| {
@@ -16708,16 +16711,16 @@ fn extract_c_macro_calls(define: Node, ctx: &mut ExtractCtx) {
             at = end.map_or(body.len(), |end| at + end);
             continue;
         }
-        let is_all = before.is_empty() && behind.is_empty();
-        // `a##b(x)` is another name, and `int next(void)` a declaration.
-        let word_before = before.rsplit(|c| !is_word(c)).next().unwrap_or("");
-        let is_declared = !word_before.is_empty() && !matches!(word_before, "return" | "else" | "do" | "throw" | "new" | "co_await" | "co_return" | "co_yield" | "and" | "or" | "not");
+        let is_all = front.is_empty() && behind.is_empty();
+        // `a##b(x)` is another name, and `int next(void)` or `void Row::next()` a declaration.
+        let is_declared = c_macros::is_type_word(c_macros::last_word(before).1);
+        let is_param = |name: &str| !name.is_empty() && params.split(|c| !is_word(c)).any(|param| param == name);
         if c.is_ascii_digit()
             || !(behind.starts_with('(') || is_all)
             || before.ends_with('#')
             || behind.starts_with("##")
             || is_declared
-            || params.split(|c| !is_word(c)).any(|param| param == name)
+            || is_param(name)
             || matches!(name, "if" | "for" | "while" | "switch" | "return" | "sizeof" | "defined" | "typeof" | "__typeof__" | "alignof" | "decltype" | "catch" | "noexcept")
         {
             continue;
@@ -16729,7 +16732,11 @@ fn extract_c_macro_calls(define: Node, ctx: &mut ExtractCtx) {
         }
         ctx.calls.push(ParsedCall {
             caller_qualified_name: "<module>".to_string(),
-            receiver: Some(format!("{}{of}", if is_member { MEMBER_IN_MACRO } else { IN_MACRO })),
+            receiver: Some(match scope.filter(|scope| !is_param(scope)) {
+                _ if is_member => format!("{}{of}", c_macros::MEMBER),
+                Some(scope) => format!("{}{of}::{scope}", c_macros::CALL),
+                None => format!("{}{of}", c_macros::CALL),
+            }),
             callee_name: name.to_string(),
             line,
             arg_count: None,
@@ -16737,11 +16744,6 @@ fn extract_c_macro_calls(define: Node, ctx: &mut ExtractCtx) {
         });
     }
 }
-
-/// The receiver of a call in the body of a C macro, before the name of the macro.
-pub(crate) const IN_MACRO: &str = "@macro:";
-/// The same for `x->run()` there.
-pub(crate) const MEMBER_IN_MACRO: &str = "@macro_member:";
 
 /// At the start of `ParsedCall::labels`, with a `:` before those: the function around the call has the same name and makes
 /// it each time it runs. It would never end if that were a call of itself.

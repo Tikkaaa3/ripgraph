@@ -1,3 +1,4 @@
+use crate::c_macros::InMacro;
 use crate::call_result::CallResult;
 use crate::callblob::RawCall;
 use crate::model::StrCc as _;
@@ -21,7 +22,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "186";
+const SCHEMA_VERSION: &str = "187";
 
 /// `Symbol::first_line` of the row `s`. The number comes after `OVERLOADS`.
 const FIRST_LINE: &str = "s.start_line - CASE WHEN s.signature GLOB '@overloads:*' THEN CAST(substr(s.signature, 12) AS INTEGER) ELSE 0 END";
@@ -5360,6 +5361,90 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Drops the calls in the bodies of C macros that never reach the target: those of a macro that no code uses, and those
+    /// of another function by the scope in front of the name, or of a macro beside them.
+    fn drop_idle_macro_calls(&self, calls: &mut Vec<RawCall>, target: &Symbol) -> Result<()> {
+        fn of(call: &RawCall) -> Option<InMacro<'_>> {
+            call.receiver.as_deref().filter(|_| call.result == CallResult::InMacro).and_then(InMacro::of)
+        }
+        if calls.iter().all(|call| of(call).is_none()) {
+            return Ok(());
+        }
+        let owner = |path: &str| path.rsplit_cc().nth(1).unwrap_or("").to_string();
+        // `Row()` runs the constructor `Row::Row`.
+        let class = target.qualified_name.rsplit_once_cc().filter(|(class, name)| class.rsplit_cc().next() == Some(*name));
+        let own = owner(class.map_or(&target.qualified_name, |(class, _)| class));
+        let mut stmt = self.conn.prepare_cached("SELECT qualified_name FROM symbols WHERE name = ?1 COLLATE NOCASE AND name = ?1")?;
+        let owners = stmt.query_map([&target.name], |r| Ok(owner(r.get_ref(0)?.as_str()?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let is_of_another = |scope: &str| scope != own && (scope == "std" || owners.iter().any(|owner| owner == scope));
+        calls.retain(|call| !of(call).and_then(|call| call.scope).is_some_and(is_of_another));
+
+        let Some(root) = self.db_path.parent().and_then(Path::parent) else { return Ok(()) };
+        let mut stmt = self.conn.prepare_cached("SELECT path FROM files WHERE id = ?1")?;
+        let mut hides: HashMap<i64, bool> = HashMap::new();
+        for call in calls.iter().filter(|call| of(call).is_some_and(|call| !call.is_member)) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = hides.entry(call.file_id) {
+                let path: String = stmt.query_row([call.file_id], |r| r.get(0))?;
+                let code = crate::mentions::c_code(&root.join(path));
+                entry.insert(crate::c_macros::hides(&String::from_utf8_lossy(&code), &call.callee));
+            }
+        }
+        calls.retain(|call| of(call).is_none_or(|by| by.is_member || by.name == call.callee || !hides[&call.file_id]));
+
+        let used = self.used_macros(root, calls.iter().filter_map(of).map(|call| call.name))?;
+        calls.retain(|call| of(call).is_none_or(|call| used.contains(call.name)));
+        Ok(())
+    }
+
+    /// Those of these C macros that some code uses, also in the body of another macro that is used.
+    fn used_macros<'n>(&self, root: &Path, macros: impl Iterator<Item = &'n str>) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, path FROM files WHERE language IN ('c', 'cpp')")?;
+        let files = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<HashMap<i64, String>>>()?;
+        let mut used = std::collections::HashSet::new();
+        // The macros that have each one in their bodies.
+        let mut users: HashMap<String, Vec<String>> = macros.map(|name| (name.to_string(), Vec::new())).collect();
+        let mut todo: Vec<String> = users.keys().cloned().collect();
+        while !todo.is_empty() {
+            let names: Vec<&str> = todo.iter().map(String::as_str).collect();
+            let mut found: Vec<(String, String)> = Vec::new();
+            self.visit_raw_calls_for_callees(&names, |file, (_, receiver, callee, ..), result| {
+                match receiver.filter(|_| result == CallResult::InMacro).and_then(InMacro::of) {
+                    Some(by) => found.push((callee.to_string(), by.name.to_string())),
+                    None if files.contains_key(&file) => drop(used.insert(callee.to_string())),
+                    None => {}
+                }
+            })?;
+            todo.clear();
+            for (name, by) in found.into_iter().filter(|(name, _)| !used.contains(name)) {
+                if !users.contains_key(&by) {
+                    users.insert(by.clone(), Vec::new());
+                    todo.push(by.clone());
+                }
+                users.entry(name).or_default().push(by);
+            }
+        }
+        let spread = |used: &mut std::collections::HashSet<String>, users: &HashMap<String, Vec<String>>| loop {
+            let more: Vec<String> = users.iter().filter(|(name, by)| !used.contains(*name) && by.iter().any(|by| used.contains(by))).map(|(name, _)| name.clone()).collect();
+            if more.is_empty() {
+                break;
+            }
+            used.extend(more);
+        };
+        spread(&mut used, &users);
+        // The index has no use without arguments (`return NOW;`), and not each `TEST(a, b) { .. }`.
+        let idle: Vec<String> = users.keys().filter(|name| !used.contains(*name)).cloned().collect();
+        if !idle.is_empty() {
+            for (name, by) in crate::mentions::macro_uses(root, &idle, &files.values().map(String::as_str).collect()) {
+                match by {
+                    Some(by) if users.contains_key(&by) => users.entry(name).or_default().push(by),
+                    _ => drop(used.insert(name)),
+                }
+            }
+            spread(&mut used, &users);
+        }
+        Ok(used)
+    }
+
     /// Indexed `file_calls` lookup by `file_id` (PRIMARY KEY) in input order.
     pub fn raw_calls_for_files(
         &self,
@@ -7698,6 +7783,7 @@ impl GraphStore {
                 raw_calls.extend(self.raw_calls_for_files(&files)?);
             }
             raw_calls.retain(|c| !matches!(c.result, CallResult::Linked | CallResult::Reference));
+            self.drop_idle_macro_calls(&mut raw_calls, &target)?;
         }
 
         // Final hydration of all referenced file IDs and symbol IDs (including `raw_calls` files!)

@@ -3,6 +3,7 @@ use crate::model::{
     EdgeKind, FastCollectionExt as _, FastMap as HashMap, FastSet as HashSet, FileRecord, Language,
     SymbolKind,
 };
+use crate::c_macros::InMacro;
 use crate::call_result::{CallResult, CallResults};
 use crate::store::{EdgeBatchWriter, GraphStore, ResolvedEdge, ResolverSymbol};
 use crate::symindex::{

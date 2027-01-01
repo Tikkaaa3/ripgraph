@@ -242,7 +242,7 @@ fn a_swift_helper_for_tuples_may_take_a_value() {
 fn a_call_in_the_body_of_a_c_macro_keeps_the_answer_open() {
     let header = "#include \"alloc.h\"\n#define s_malloc zmalloc\n#define CHECK(x, report) \\\n    if (!(x)) \\\n        report_bad(#x, \"quoted(1)\"); \\\n    report(x)\n#define ROW(a) a##_row(1)\n#define LOG(x) __attribute__((format(x, 1)))\n#define DECLARE int declared(int n);\n#define RUN hidden(1)\n";
     let source = "#include \"alloc.h\"\nvoid *zmalloc(int size) { return 0; }\nvoid report_bad(char *text, char *more) {}\nvoid quoted(int n) {}\nvoid report(int n) {}\nvoid _row(int n) {}\nvoid format(int n, int m) {}\nint declared(int n) { return n; }\nstatic void hidden(int n) {}\nstatic void nearby(int n) {}\n#define NEAR nearby(1)\n";
-    let user = "#include \"sds.h\"\nvoid *sdsnew(int n) { return s_malloc(n); }\n";
+    let user = "#include \"sds.h\"\nvoid *sdsnew(int n) { CHECK(n, nearby2); NEAR; return s_malloc(n); }\n";
     let files = [("alloc.h", "void *zmalloc(int size);\n"), ("sds.h", header), ("alloc.c", source), ("sds.c", user)];
     for (function, expected) in [
         ("zmalloc", "partial"),
@@ -259,6 +259,55 @@ fn a_call_in_the_body_of_a_c_macro_keeps_the_answer_open() {
         let line = source.lines().position(|line| line.contains(&format!("{function}("))).unwrap() + 1;
         assert_eq!(coverage(&files, &format!("alloc.c:{line}")), expected, "{function}");
     }
+}
+
+#[test]
+fn a_c_macro_that_no_code_uses_keeps_no_answer_open() {
+    let header = "int grow(int n);\n#define GROW(n) grow(n)\n#define ALL_GROW(n) do { \\\n    GROW(n); \\\n} while (0)\n";
+    let source = "#include \"grow.h\"\nint grow(int n) { return n; }\n";
+    let answer = |more: &str, table: &str| {
+        let user = format!("#include \"grow.h\"\n{more}\n");
+        coverage(&[("grow.h", header), ("grow.c", source), ("user.c", &user), ("table.def", table)], "grow.c:2")
+    };
+    // A comment, a string, a test for the macro, a part of another name and another macro that nobody uses are no use.
+    assert_eq!(answer("/* GROW(1) */\n#ifdef GROW\nconst char *s = \"GROW(1)\"; // ALL_GROW(2)\n#endif\nint REGROW(int);", ""), "exact");
+    assert_eq!(answer("int f(void) { return GROW(1); }", ""), "partial");
+    assert_eq!(answer("void f(void) { ALL_GROW(1); }", ""), "partial");
+    // Without arguments, at the top of a file, and in a file that only other code includes.
+    assert_eq!(answer("#define NEXT (GROW(1) + 1)\nint f(void) { return NEXT; }", ""), "partial");
+    assert_eq!(answer("int (*steps[])(int) = { GROW };", ""), "partial");
+    assert_eq!(answer("int f(void);", "ROW(1, GROW(2))\n"), "partial");
+}
+
+#[test]
+fn a_c_macro_calls_the_function_that_its_body_names() {
+    let header = "#pragma once\n#include \"rows.h\"\n#define size(x) ((x).n)\n#define ROUND(x) size(x)\n#define MAKE(x) ::rows::Table::create(x)\n#define TAKE(x) std::take(x)\n#define TITLE(x) ::title(x)\n#define OPEN(x) CLASS_OF(x)::open(x)\n#define BODY(a) void CLASS_OF(a)::body()\n#define DONE(x) (x)->done()\n#define BUILD(x) ::rows::Table(x)\n";
+    let rows = "#pragma once\nnamespace rows {\nstruct Table {\n  Table(int n) {}\n  static int create(int n) { return n; }\n  static int open(int n) { return n; }\n  void body() {}\n  void done() {}\n  int title(int n) { return n; }\n};\nstruct List {\n  List(int n) {}\n  static int create(int n) { return n; }\n  static int take(int n) { return n; }\n};\ninline int done(int n) { return n; }\n}\ninline int title(int n) { return n; }\n";
+    let other = "#include \"rows.h\"\nint size(int n) { return n; }\nint total(int n) { return n; }\n";
+    let user = "#include \"macros.h\"\nvoid use(rows::Table *t) { ROUND(t); MAKE(1); TAKE(1); TITLE(1); OPEN(t); DONE(t); BUILD(1); }\nBODY(x) {}\n";
+    let files = [("macros.h", header), ("rows.h", rows), ("other.cpp", other), ("user.cpp", user)];
+    for (place, expected) in [
+        // `Table::create` and not `List::create`, and `::title` is no method.
+        ("rows.h:5", "partial"),
+        ("rows.h:13", "exact"),
+        ("rows.h:18", "partial"),
+        ("rows.h:9", "exact"),
+        // `std::take`, and the macro `size` beside `ROUND`.
+        ("rows.h:14", "exact"),
+        ("other.cpp:2", "exact"),
+        // The class is not known, and `void X::body()` is a definition.
+        ("rows.h:6", "partial"),
+        ("rows.h:7", "exact"),
+        // A method of some object, no function.
+        ("rows.h:8", "partial"),
+        ("rows.h:16", "exact"),
+        ("rows.h:4", "partial"),
+    ] {
+        assert_eq!(coverage(&files, place), expected, "{place}");
+    }
+    // A header with the function and a macro of its name for two platforms.
+    let both = "int size(int n);\n#ifdef FAST\n#define size(x) (x)\n#endif\n#define ROUND(x) size(x)\n";
+    assert_eq!(coverage(&[("size.h", both), ("size.c", "#include \"size.h\"\nint size(int n) { return n; }\nint f(int n) { return ROUND(n); }\n")], "size.c:2"), "partial");
 }
 
 #[test]

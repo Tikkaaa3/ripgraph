@@ -1527,7 +1527,7 @@ pub(super) fn resolve_file<'a>(
         settle_call(&mut results, &edges[edges_before..]);
         edges_before = edges.len();
         results.next();
-        if raw.1.is_some_and(|receiver| receiver.starts_with(crate::parser::IN_MACRO) || receiver.starts_with(crate::parser::MEMBER_IN_MACRO)) {
+        if raw.1.is_some_and(|receiver| receiver.starts_with("@macro") && InMacro::of(receiver).is_some()) {
             results.set(CallResult::InMacro);
             continue;
         }

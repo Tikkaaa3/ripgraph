@@ -3101,7 +3101,7 @@ impl CodeGraph {
             for call in calls {
                 if let Some(from) = self.files.get(&call.file_id).filter(|from| open.may_reach(call, from)) {
                     if call.result == crate::call_result::CallResult::InMacro {
-                        macros.extend(call.receiver.as_deref().and_then(|receiver| receiver.split_once(':')).map(|(_, name)| name));
+                        macros.extend(call.receiver.as_deref().and_then(crate::c_macros::InMacro::of).map(|call| call.name));
                     }
                     if is_listed(&from.path, call.line) {
                         lists_guess |= !is_c_function;

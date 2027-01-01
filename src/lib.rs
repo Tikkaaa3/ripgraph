@@ -1,5 +1,6 @@
 use crate::model::StrCc as _;
 mod broken_files;
+mod c_macros;
 mod call_cycles;
 pub mod call_result;
 pub mod callblob;
