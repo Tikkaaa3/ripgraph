@@ -304,7 +304,7 @@ For the six C#, Kotlin and Swift repositories the first column is a development 
 
 - **The same input always gives the same output.** Two fresh indexes of each of 14 repos (Python, TS/TSX, JS, Rust, Go, Java, C#, C, C++, Ruby, PHP) give identical graphs and byte-identical output for 11 commands. Every ranking tie is broken by file path, line and name, never by database row order.
 - **Incremental sync matches a fresh index.** Randomized edit sequences (renames with cross-file callers, deletes, moves, new directories, barrel re-exports, config changes) on excalidraw, django and dify, each compared to a fresh `index --force`: 0 differences.
-- **Test suite:** 605 tests, including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
+- **Test suite:** about 700 tests, including call-graph precision/recall gates (`>= 0.95` F1 across Rust, TS, Python and Go), fuzzing, and the determinism and sync checks above.
 
 ### Public retrieval benchmark (SWE-bench Verified)
 
@@ -334,9 +334,9 @@ A program without a file ending (`exe/rubocop`, `scripts/build`) is indexed too 
 
 | Language | Extensions | Highlights |
 | :--- | :--- | :--- |
-| **Rust** | `.rs` | `impl` methods, `pub` vs `pub(crate)`, struct/enum/type & GPUI `actions!` references, Cargo workspaces & `tests/`, `cfg_*!` / `pin_project!` re-parsing, `#[cfg(test)]` isolation, macro-aware `dead` (`#[pyfunction]`, `#[no_mangle]`) |
-| **TypeScript / TSX** | `.ts`, `.mts`, `.cts`, `.tsx` | Nested `tsconfig.json`/`jsconfig.json` aliases + `"extends"` + JSONC trailing commas, monorepo workspaces, barrels, nested local functions & returned/escaping closures, `memo`/`forwardRef`/`observer` components, JSX & compound components, handler props, abstract/interface/overload folding, getters, DI constructor properties, type-only import elision, Jest/Vitest blocks |
-| **JavaScript / JSX** | `.js`, `.mjs`, `.cjs`, `.jsx` | ES/CommonJS imports, barrels, nested functions & returned closures, object-literal namespaces, test blocks |
+| **Rust** | `.rs` | `impl` methods, traits and the types that have them, `pub` vs `pub(crate)`, struct/enum/type & GPUI `actions!` references, Cargo workspaces & `tests/`, `cfg_*!` / `pin_project!` re-parsing, `#[cfg(test)]` isolation, macro-aware `dead` (`#[pyfunction]`, `#[no_mangle]`) |
+| **TypeScript / TSX** | `.ts`, `.mts`, `.cts`, `.tsx` | Nested `tsconfig.json`/`jsconfig.json` aliases + `"extends"` + JSONC trailing commas, monorepo workspaces, barrels, nested local functions & returned/escaping closures, functions in types and the objects that have them, `memo`/`forwardRef`/`observer` components, JSX & compound components, handler props, abstract/interface/overload folding, getters, DI constructor properties, type-only import elision, Jest/Vitest blocks |
+| **JavaScript / JSX** | `.js`, `.mjs`, `.cjs`, `.jsx` | ES/CommonJS imports, barrels, nested functions & returned closures, object-literal namespaces, prototype functions, `.d.ts` declarations of a JS file, test blocks |
 | **Python** | `.py`, `.pyi` | Monorepo `pyproject.toml`/`src/` roots, `__init__.py` & facade barrels, `self.*`/`cls.*`/`super().*` inheritance, callbacks/default params/value refs, Celery `.delay()`/`.apply_async()`, static class refs, framework-aware `dead` decorators |
 | **Go** | `.go` | Receiver methods, interface methods and the types that implement them, `go.mod` module prefixes, same-package sibling visibility, embedded struct fields, sentinels |
 | **C / C++** | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `#include`, pointer/reference declarators, namespaces, `Class::method`, `ptr->method()` calls |
