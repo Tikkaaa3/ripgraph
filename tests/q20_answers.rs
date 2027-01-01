@@ -381,6 +381,34 @@ fn a_call_that_fits_several_overloads_closes_no_circle() {
 }
 
 #[test]
+fn two_overloads_that_call_each_other_each_time_close_no_circle() {
+    // The `min` of two `Long`s is none of the repo.
+    let kotlin = "package app\n\nimport lib.*\n\nfun least(a: Long, b: Int): Long = least(a, b.toLong())\n\nfun least(a: Int, b: Long): Long = least(a.toLong(), b)\n\nfun use(): Long = least(1, 2L)\n";
+    // Both go to a third, which is in the library.
+    let swift = "import Library\n\nextension FileSystem {\n    func create(at root: RootPath, files: String...) {\n        self.create(at: LibraryPath(root), files: files)\n    }\n    func create(at root: RootPath, files: [String]) {\n        self.create(at: LibraryPath(root), files: files)\n    }\n}\n";
+    // By the number of their arguments each of these two can only mean the other: a subclass has one of them.
+    let java = "abstract class Filter {\n  boolean accept(File file) { return accept(file.getParentFile(), file.getName()); }\n  boolean accept(File dir, String name) { return accept(new File(dir, name)); }\n  long size(File file) { return size(file.toPath()); }\n  long size(Path path) { return path.length(); }\n}\n";
+    // No overloads: one is of the class and one of its objects.
+    let ruby = "class Endpoint\n  def self.call(env)\n    compile!.call(env)\n  end\n\n  def call(env)\n    @app.call(env)\n  end\nend\n";
+    let tmp = index(&[("src/Least.kt", kotlin), ("Sources/App/Files.swift", swift), ("src/Filter.java", java), ("lib/endpoint.rb", ruby)]);
+    let circles: Vec<Vec<String>> = call_cycles(tmp.path(), false).into_iter().map(|(functions, _)| functions).filter(|f| !f[0].starts_with("lib/")).collect();
+    assert_eq!(circles, [["src/Filter.java:2 Filter::accept", "src/Filter.java:3 Filter::accept"]]);
+
+    let text = |symbol: &str| impact(tmp.path(), symbol, ImpactDirection::Callers, true, OutputFormat::Xml);
+    let possible = [
+        ("src/Least.kt:5", "least (L7-7): L7 [match=name]\n"),
+        ("src/Least.kt:7", "least (L5-5): L5 [match=name]\n"),
+        ("Sources/App/Files.swift:4", "FileSystem::create (L7-9): L8 [match=name]\n"),
+        ("Sources/App/Files.swift:7", "FileSystem::create (L4-6): L5 [match=name]\n"),
+    ];
+    // `size` of a path calls nothing, and a class method of Ruby is no overload.
+    let sure = [("src/Filter.java:5", "Filter::size (L4-4): L4\n"), ("lib/endpoint.rb:6", "Endpoint::call (L2-4): L3\n")];
+    for (symbol, caller) in possible.into_iter().chain(sure) {
+        assert!(text(symbol).contains(caller), "{}", text(symbol));
+    }
+}
+
+#[test]
 fn a_guess_by_the_name_closes_no_circle() {
     let ruby = "class Error\n  def call(env)\n    respond(env)\n  end\n\n  def respond(env)\n    @app.call(env)\n  end\n\n  def one\n    two\n  end\n\n  def two\n    self.one\n  end\nend\n";
     assert_eq!(functions_in_cycles(&[("error.rb", ruby)]), [["error.rb:10 Error::one", "error.rb:14 Error::two"]]);

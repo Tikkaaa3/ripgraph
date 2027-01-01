@@ -939,10 +939,6 @@ impl<'c, 'a> Call<'c, 'a> {
             (caller == caller_qname_s && made_by == callee && made_on <= line_val).then_some(number + 1)
         });
         // Where one name has one function, `self.run()` in `run` is a call of itself that never ends.
-        let has_overloads = matches!(
-            src_file.language,
-            Language::Java | Language::Kotlin | Language::CSharp | Language::Swift | Language::Cpp | Language::Rust
-        );
         let on_itself = receiver.as_deref().is_none_or(|r| matches!(r, "this" | "self" | "Self"));
         // `children.forEach(this::walk)` hands the function over, and without children it is not called. It is this one,
         // unless the class has another.
@@ -961,7 +957,7 @@ impl<'c, 'a> Call<'c, 'a> {
             line: line_val,
             arg_count,
             call_labels,
-            not_itself: is_marked && if hands_over { !is_only_one() } else { has_overloads || !on_itself },
+            not_itself: is_marked && if hands_over { !is_only_one() } else { has_overloads(src_file.language) || !on_itself },
             type_args: call_labels.filter(|_| src_file.language == Language::CSharp).map_or((0, 0), named_types),
             src_sym,
             src_sym_id,
@@ -1524,6 +1520,9 @@ pub(super) fn resolve_file<'a>(
     // Kotlin: the declaring files of what each callee name last resolved to in this file,
     // for the receiver types of its trailing lambdas (`apiKey("k") { validate { } }`).
     let mut kt_last_resolved: HashMap<&str, Vec<i64>> = HashMap::new();
+    // The calls that a function makes each time it runs, that it takes the arguments of and that lead only to an overload
+    // beside it: their numbers and edges.
+    let mut of_overload: Vec<(usize, usize)> = Vec::new();
     for (number, raw) in calls.enumerate() {
         settle_call(&mut results, &edges[edges_before..]);
         edges_before = edges.len();
@@ -1561,9 +1560,31 @@ pub(super) fn resolve_file<'a>(
             link_task(&call, barrel_cache, &mut edges, &mut results);
         } else {
             link_call(&call, &mut kt_last_resolved, barrel_cache, &mut edges, &mut results);
+            let fits = |own: &&ResolverSymbol| {
+                call.not_itself && has_overloads(src_file.language) && call.arg_count.is_none_or(|count| own.matches_arity(count))
+            };
+            let mut links = (edges_before..edges.len()).filter(|link| edges[*link].kind == EdgeKind::Calls);
+            if let (Some(own), Some(link), None) = (call.src_sym.filter(fits), links.next(), links.next()) {
+                let other = edges[link].dst_symbol_id.and_then(|id| repo.sym_by_id.get(&id));
+                if other.is_some_and(|other| other.qualified_name() == own.qualified_name()) {
+                    of_overload.push((number, link));
+                }
+            }
         }
     }
     settle_call(&mut results, &edges[edges_before..]);
+    // Two overloads that call each other each time they run never end: one of these calls is of a third, which the repo may
+    // not have. It is the one that is a guess by the name, if only one is.
+    let is_sure = |link: usize| crate::graph::is_sure_call(&edges[link].detail, edges[link].weight, SymbolKind::Method);
+    let returns = |link: usize, other: usize| {
+        edges[link].src_symbol_id == edges[other].dst_symbol_id && edges[link].dst_symbol_id == edges[other].src_symbol_id
+    };
+    let is_unclear = |link: usize| of_overload.iter().any(|(_, other)| returns(link, *other) && (!is_sure(link) || is_sure(*other)));
+    let unclear: Vec<(usize, usize)> = of_overload.iter().copied().filter(|(_, link)| is_unclear(*link)).collect();
+    for (number, link) in unclear {
+        (edges[link].weight, edges[link].detail) = (edges[link].weight.min(0.6), Cow::Borrowed("overload_ambiguous"));
+        results.set_at(number, CallResult::Guessed);
+    }
     // Guaranteed direct-owner edge for every `@nested` symbol in this file so
     // enclosing components/functions are always reachable at hop 2 even if a
     // reference form wasn't explicitly matched above.

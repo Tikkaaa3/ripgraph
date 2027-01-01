@@ -142,6 +142,11 @@ pub(super) fn picks_by_arg_count(language: Language) -> bool {
     matches!(language, Language::CSharp | Language::Cpp | Language::Java | Language::Kotlin)
 }
 
+/// Whether a type can have several functions of one name that each take a call. In Rust they are those of its traits.
+pub(super) fn has_overloads(language: Language) -> bool {
+    picks_by_arg_count(language) || matches!(language, Language::Swift | Language::Rust)
+}
+
 /// Whether the members of one type can be in several files: `impl` blocks, extensions, partial and
 /// reopened classes, a header with its source file.
 pub(super) fn type_spans_files(language: Language) -> bool {

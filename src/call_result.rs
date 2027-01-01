@@ -73,6 +73,11 @@ impl CallResults {
         }
     }
 
+    /// The result of call `index` of the file.
+    pub(crate) fn set_at(&mut self, index: usize, result: CallResult) {
+        self.0[index + 1] = result as u8;
+    }
+
     pub(crate) fn last(&self) -> CallResult {
         if self.0.len() > 1 { CallResult::from_code(self.0[self.0.len() - 1]) } else { CallResult::Linked }
     }
