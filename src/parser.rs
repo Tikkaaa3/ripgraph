@@ -4415,7 +4415,8 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             ctx.field(node, ctx.ids.f_value),
         ) {
             if val_node.kind_id() == ctx.ids.k_object {
-                let obj_name = ctx.text(name_node).trim();
+                // `[kStore]: { .. }` in a class or an object.
+                let obj_name = ctx.text(name_node).trim().trim_start_matches('[').trim_end_matches(']');
                 if is_ident(obj_name) {
                     ctx.scope_stack.push(obj_name.to_string());
                     ctx.scope_is_namespace.push(false);
@@ -4423,6 +4424,10 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
             }
         }
+    } else if let Some(class) = js_prototype_object(node, kind, ctx) {
+        ctx.scope_stack.push(class);
+        ctx.scope_is_namespace.push(false);
+        pushed_scope = true;
     } else if ctx.file_is_test
         && matches!(
             ctx.language,
@@ -4686,6 +4691,9 @@ fn extract_symbol<'a, 't>(
                     let name = ctx.text(name_node).trim();
                     if name.is_empty() {
                         return None;
+                    }
+                    if let Some(sym) = js_described_member(node, name, ctx) {
+                        return Some((finalize_ts(sym), false, true));
                     }
                     let parent_opt = ctx.parent_of(node);
                     let eff_start = if parent_opt
@@ -5032,6 +5040,9 @@ fn extract_symbol<'a, 't>(
                     // Capture object-literal methods/arrows (`api = { submitItem: (idx) => invoke(...) }`)
                     let val = node.child_by_field_id(ctx.ids.f_value)?;
                     let is_function = matches!(ctx.kind_of(val), "arrow_function" | "function_expression");
+                    if let Some(sym) = node.child_by_field_id(ctx.ids.f_key).filter(|_| is_function).and_then(|key| js_described_member(node, ctx.text(key), ctx)) {
+                        return Some((finalize_ts(sym), false, true));
+                    }
                     if is_function && !ctx.active_fn_stack.is_empty() {
                         // In a function only those of an object that it gives.
                         let object = ctx.parent_of(node).filter(|object| is_js_object_of_function(*object, ctx))?;
@@ -5069,14 +5080,24 @@ fn extract_symbol<'a, 't>(
                     // Capture module-level inline compound-component / static member assignments
                     // (`Menu.Item = ({ text }) => <li>{text}</li>;`) AND JS CommonJS exports
                     // (`module.exports = function noopSet() {}`, `exports.foo = () => {}`, `module.exports.foo = ...`).
-                    if !ctx.active_fn_stack.is_empty() || !ctx.scope_stack.is_empty() {
+                    if !ctx.active_fn_stack.is_empty() {
                         return None;
                     }
                     let left = node.child_by_field_id(ctx.ids.f_left)?;
                     let right = node.child_by_field_id(ctx.ids.f_right)?;
                     if ctx.kind_of(left) != "member_expression"
-                        || !matches!(ctx.kind_of(right), "arrow_function" | "function_expression")
+                        || !matches!(ctx.kind_of(right), "arrow_function" | "function_expression" | "generator_function")
                     {
+                        return None;
+                    }
+                    // `Reply.prototype.send = function (payload) {}` is a method of `Reply`.
+                    let member = left.child_by_field_id(ctx.ids.f_property).map(|n| ctx.text(n).trim()).filter(|name| is_ident(name));
+                    if let (Some(class), Some(name)) = (left.child_by_field_id(ctx.ids.f_object).and_then(|of| js_prototype_of(of, ctx)), member) {
+                        let mut sym = make_sym(name, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx);
+                        sym.qualified_name = ctx.qualify(&format!("{class}::{name}"));
+                        return Some((finalize_ts(sym), false, true));
+                    }
+                    if !ctx.scope_stack.is_empty() || ctx.kind_of(right) == "generator_function" {
                         return None;
                     }
                     let lhs_txt = ctx.text(left).trim();
@@ -10865,6 +10886,38 @@ fn ts_member_is_private(node: Node, name: &str, ctx: &ExtractCtx) -> bool {
     false
 }
 
+/// The class in `Reply.prototype` and `lib.Reply.prototype`.
+fn js_prototype_of<'a>(node: Node, ctx: &ExtractCtx<'a, '_>) -> Option<&'a str> {
+    let class = ctx.text(node).strip_suffix(".prototype")?;
+    class.rsplit('.').next().filter(|class| is_ident(class))
+}
+
+/// The class that gets the members of an object: `Reply` for `Reply.prototype = { .. }`, `Object.assign(Reply.prototype, { .. })`
+/// and `Object.defineProperties(Reply.prototype, { .. })`. `Reply::type` for `Object.defineProperty(Reply.prototype, 'type', { .. })`.
+fn js_prototype_object(node: Node, kind: &str, ctx: &ExtractCtx) -> Option<String> {
+    if !ctx.language.is_js() || !ctx.active_fn_stack.is_empty() {
+        return None;
+    }
+    let (of, member, object) = match kind {
+        "assignment_expression" => (node.child_by_field_id(ctx.ids.f_left)?, None, node.child_by_field_id(ctx.ids.f_right)?),
+        "call_expression" => {
+            let called = node.child_by_field_id(ctx.ids.f_function).map(|called| ctx.text(called)).filter(|called| called.starts_with("Object."))?;
+            let arguments = node.child_by_field_id(ctx.ids.f_arguments)?;
+            match called {
+                "Object.assign" | "Object.defineProperties" => (arguments.named_child(0)?, None, arguments.named_child(1)?),
+                "Object.defineProperty" => {
+                    let member = ctx.text(arguments.named_child(1)?).trim_matches(['\'', '"', '`']);
+                    (arguments.named_child(0)?, Some(member).filter(|member| is_ident(member)), arguments.named_child(2)?)
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let class = js_prototype_of(of, ctx).filter(|_| object.kind_id() == ctx.ids.k_object)?;
+    Some(member.map_or_else(|| class.to_string(), |member| format!("{class}::{member}")))
+}
+
 /// The name of a function in the JS object `object` in another function: `app::routes::get` for `const routes = { get () {} }`
 /// in `app`, and `app::get` in an object without a name.
 fn js_member_qname(object: Node, name: &str, ctx: &ExtractCtx) -> String {
@@ -10925,20 +10978,39 @@ fn is_js_object_of_function(object: Node, ctx: &ExtractCtx) -> bool {
 /// `Object.defineProperty(app, 'port', { get () { .. } })` and in `Object.defineProperties(app, { port: { get () { .. } } })`,
 /// and all of `new Proxy(app, { has () { .. } })`.
 fn is_called_by_js_engine(name: &str, object: Node, ctx: &ExtractCtx) -> bool {
-    let Some(mut around) = ctx.parent_of(object) else { return false };
+    matches!(name, "get" | "set") && is_js_descriptor(object, ctx) || js_taker(object, ctx) == Some(("Proxy", false))
+}
+
+/// What is called with the JS object, and whether the object is one of several in an argument.
+fn js_taker<'a>(object: Node, ctx: &ExtractCtx<'a, '_>) -> Option<(&'a str, bool)> {
+    let mut around = ctx.parent_of(object)?;
     let is_one_of_many = ctx.kind_of(around) == "pair";
     if is_one_of_many {
-        let Some(arguments) = ctx.parent_of(around).and_then(|all| ctx.parent_of(all)) else { return false };
-        around = arguments;
+        around = ctx.parent_of(around).and_then(|all| ctx.parent_of(all))?;
     }
-    let Some(call) = Some(around).filter(|node| ctx.kind_of(*node) == "arguments").and_then(|node| ctx.parent_of(node)) else { return false };
-    let is_accessor = matches!(name, "get" | "set");
-    match call.child_by_field_id(ctx.ids.f_function).or_else(|| call.child_by_field_name("constructor")).map(|called| ctx.text(called)) {
-        Some("Object.defineProperties" | "Object.create") => is_accessor && is_one_of_many,
-        Some("Object.defineProperty" | "Reflect.defineProperty") => is_accessor && !is_one_of_many,
-        Some("Proxy") => !is_one_of_many && ctx.kind_of(call) == "new_expression",
-        _ => false,
-    }
+    let call = Some(around).filter(|node| ctx.kind_of(*node) == "arguments").and_then(|node| ctx.parent_of(node))?;
+    let called = call.child_by_field_id(ctx.ids.f_function).or_else(|| call.child_by_field_name("constructor"))?;
+    Some((ctx.text(called), is_one_of_many))
+}
+
+/// Whether the JS object says what a member is: `{ get () { .. } }` in both examples above.
+fn is_js_descriptor(object: Node, ctx: &ExtractCtx) -> bool {
+    matches!(
+        js_taker(object, ctx),
+        Some(("Object.defineProperties" | "Object.create", true) | ("Object.defineProperty" | "Reflect.defineProperty", false))
+    )
+}
+
+/// The member that a function is: `accepts` in `Object.defineProperties(Request.prototype, { accepts: { value: function () {} } })`.
+fn js_described_member(function: Node, key: &str, ctx: &ExtractCtx) -> Option<ParsedSymbol> {
+    let object = ctx.parent_of(function).filter(|_| key == "value" && ctx.active_fn_stack.is_empty())?;
+    let member = ctx.scope_stack.last().filter(|_| is_js_descriptor(object, ctx))?;
+    let start = ctx.parent_of(object).filter(|holder| ctx.kind_of(*holder) == "pair").unwrap_or(function);
+    let (from, to) = (start.start_position().row + 1, function.end_position().row + 1);
+    let name = member.rsplit_cc().next().unwrap_or(member);
+    let mut sym = make_sym(name, SymbolKind::Method, from, to, true, Vec::new(), function, ctx);
+    sym.qualified_name = ctx.scope_stack.join("::");
+    Some(sym)
 }
 
 fn ts_method_accessor_prefix(node: Node, name_node: Node, ctx: &ExtractCtx) -> Option<&'static str> {

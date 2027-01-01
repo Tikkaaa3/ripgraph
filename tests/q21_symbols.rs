@@ -1,0 +1,131 @@
+//! Q21: which functions are in the index, where they start, and which calls lead to them.
+
+use ripgraph::store::GraphStore;
+use std::fs;
+use tempfile::TempDir;
+
+struct Project(TempDir, GraphStore);
+
+fn project(files: &[(&str, &str)]) -> Project {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        let path = tmp.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    ripgraph::index_repo(tmp.path(), 0, true).unwrap();
+    let store = GraphStore::open(tmp.path()).unwrap();
+    Project(tmp, store)
+}
+
+impl Project {
+    fn path(&self, file: i64) -> String {
+        self.1.all_files().unwrap().into_iter().find(|f| f.id == file).unwrap().path
+    }
+
+    /// The symbols of a file as `name:line`, in the order of the file.
+    fn symbols(&self, file: &str) -> Vec<String> {
+        let mut all = self.1.all_symbols().unwrap();
+        all.retain(|s| self.path(s.file_id) == file);
+        all.sort_by_key(|s| (s.start_line, s.end_line, s.qualified_name.clone()));
+        all.iter().map(|s| format!("{}:{}", s.qualified_name, s.start_line)).collect()
+    }
+
+    /// What the code in a line of a file leads to, as `file:name:line`.
+    fn links(&self, file: &str, line: usize) -> Vec<String> {
+        let symbols = self.1.all_symbols().unwrap();
+        let edges = self.1.all_edges().unwrap();
+        let here = edges.iter().filter(|e| e.line == Some(line) && self.path(e.src_file_id) == file);
+        let mut to: Vec<String> = here
+            .filter_map(|e| symbols.iter().find(|s| Some(s.id) == e.dst_symbol_id))
+            .map(|s| format!("{}:{}:{}", self.path(s.file_id), s.qualified_name, s.start_line))
+            .collect();
+        to.sort();
+        to.dedup();
+        to
+    }
+}
+
+#[test]
+fn a_function_set_on_a_js_prototype_is_a_method_of_the_class() {
+    let reply = "function Reply (res) {
+  this.raw = res
+}
+
+Object.defineProperties(Reply.prototype, {
+  type: {
+    get () {
+      return this.header('type')
+    }
+  },
+  accepts: {
+    value: function (type) {
+      return this.header(type)
+    }
+  }
+})
+Object.defineProperty(Reply.prototype, 'size', { value () { return this.accepts('size') } })
+
+Reply.prototype.send = function (payload) {
+  this.header('length', payload.length)
+  return this
+}
+
+Reply.prototype.header = (key, value) => value
+
+Object.assign(Reply.prototype, {
+  redirect (url) {
+    return this.send(url)
+  }
+})
+
+function Hooks () {}
+Hooks.prototype = {
+  add: function (hook) { return this.check(hook) },
+  check (hook) { return hook }
+}
+Hooks.prototype.list = [1, 2]
+module.exports = { Reply, Hooks }
+";
+    let user = "const { Reply, Hooks } = require('./reply')
+function answer (res) {
+  const reply = new Reply(res)
+  reply.send('x')
+  reply.redirect('/')
+  const hooks = new Hooks()
+  hooks.add('end')
+}
+";
+    let p = project(&[("lib/reply.js", reply), ("lib/user.js", user)]);
+    assert_eq!(
+        p.symbols("lib/reply.js"),
+        [
+            "Reply:1", "Reply::type::get:7", "Reply::accepts:11", "Reply::size:17", "Reply::send:19", "Reply::header:24",
+            "Reply::redirect:27", "Hooks:32", "Hooks::add:34", "Hooks::check:35"
+        ]
+    );
+    for line in [8, 13, 20] {
+        assert_eq!(p.links("lib/reply.js", line), ["lib/reply.js:Reply::header:24"], "{line}");
+    }
+    assert_eq!(p.links("lib/reply.js", 17), ["lib/reply.js:Reply::accepts:11"]);
+    assert_eq!(p.links("lib/reply.js", 28), ["lib/reply.js:Reply::send:19"]);
+    assert_eq!(p.links("lib/reply.js", 34), ["lib/reply.js:Hooks::check:35"]);
+    assert_eq!(p.links("lib/user.js", 4), ["lib/reply.js:Reply::send:19"]);
+    assert_eq!(p.links("lib/user.js", 5), ["lib/reply.js:Reply::redirect:27"]);
+    assert_eq!(p.links("lib/user.js", 7), ["lib/reply.js:Hooks::add:34"]);
+}
+
+#[test]
+fn a_method_named_then_is_not_the_one_of_a_promise() {
+    let reply = "function Reply () {}
+Reply.prototype.then = function (done) { return done }
+function wait (stream) {
+  const reply = new Reply()
+  reply.then(stream)
+  stream.read().then(stream)
+}
+";
+    let p = project(&[("lib/reply.js", reply)]);
+    assert_eq!(p.links("lib/reply.js", 5), ["lib/reply.js:Reply::then:2"]);
+    assert_eq!(p.links("lib/reply.js", 6), [""; 0]);
+}

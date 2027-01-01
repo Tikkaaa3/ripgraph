@@ -52,7 +52,7 @@ const JAVASCRIPT_NAMES: &[&str] = &[
     "isFile", "isDirectory", "existsSync", "readFileSync", "writeFileSync", "statSync", "forEach",
     "toString", "valueOf", "require", "entries", "concat", "String", "assert", "default", "delete",
     "done", "endsWith", "err", "exists", "expect", "from", "match", "mkdir", "ok", "search", "some",
-    "startsWith", "super", "trace", "truncate", "type", "unlink",
+    "startsWith", "super", "trace", "truncate", "type", "unlink", "then", "catch", "finally",
 ];
 /// Besides Java's, whose objects Kotlin code uses.
 const KOTLIN_NAMES: &[&str] = &[
