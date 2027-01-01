@@ -76,16 +76,21 @@ fn code_that_is_used_without_its_name_is_not_called_unused() {
             "public static class Texts {\n    public static string Loud(this string s) { return s; }\n}\npublic static class Numbers {\n    public static int Twice(this int n) { return n; }\n}\npublic class Shop {\n    public string Name() { return \"a\".Loud(); }\n}\n",
         ),
         ("src/Program.cs", "class Program {\n    static void Main() { }\n}\n"),
+        ("src/Empty.java", "class Empty {\n    private Object readResolve() { return null; }\n    private Object readAgain() { return null; }\n}\n"),
+        ("src/Bag.php", "<?php\nclass Bag {\n    public function __get($name) { return 1; }\n    public function get2($name) { return 1; }\n}\n"),
+        ("src/Lines.swift", "@resultBuilder struct Lines {\n    static func buildBlock(_ lines: String...) -> String { \"\" }\n    static func buildLine(_ line: String) -> String { \"\" }\n}\n"),
     ]);
     let answer = dead(tmp.path(), false);
     let mut names = listed(&answer, "unused");
     names.extend(listed(&answer, "exported_unused"));
     // A destructor, a conversion, an operator, the tag of a typedef, a class whose extension method is called, the class
-    // that the program starts in.
-    for used in ["Box::~Box", "Box::operator bool() const", "Box::operator==", "Meter_", "Texts", "Texts::Loud", "Program"] {
+    // that the program starts in, methods that the language looks for.
+    let in_cpp = ["Box::~Box", "Box::operator bool() const", "Box::operator==", "Meter_"];
+    for used in in_cpp.iter().chain(&["Texts", "Texts::Loud", "Program", "Empty::readResolve", "Bag::__get", "Lines::buildBlock"]) {
         assert!(!names.contains(&used.to_string()), "{used} in {names:?}");
     }
-    for unused in ["Box::spare", "Gauge", "Numbers", "Numbers::Twice", "Shop::Name"] {
+    let named_alike = ["Empty::readAgain", "Bag::get2", "Lines::buildLine"];
+    for unused in ["Box::spare", "Gauge", "Numbers", "Numbers::Twice", "Shop::Name"].iter().chain(&named_alike) {
         assert!(names.contains(&unused.to_string()), "{unused} not in {names:?}");
     }
 }

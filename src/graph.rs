@@ -286,9 +286,28 @@ fn is_operator_function(target: &Symbol, lang: crate::model::Language) -> bool {
     }
 }
 
-/// Code can use the function without a call that names it: an operator (`a < b`), a conversion, a destructor.
+/// Code can use the function without a call that names it: an operator (`a < b`), a conversion, a destructor, or one that
+/// the language looks for.
 pub(crate) fn has_unnamed_uses(s: &Symbol, lang: crate::model::Language) -> bool {
-    is_operator_function(s, lang) || lang == crate::model::Language::Cpp && s.name.starts_with('~')
+    use crate::model::Language as L;
+    let name = s.name.as_str();
+    is_operator_function(s, lang)
+        || s.kind == SymbolKind::Method
+            && match lang {
+                L::Cpp => name.starts_with('~'),
+                L::Php => name.starts_with("__"),
+                // For writing an object to a stream and reading it.
+                L::Java | L::Kotlin => {
+                    matches!(name, "readObject" | "writeObject" | "readObjectNoData" | "readResolve" | "writeReplace")
+                }
+                // The parts of a result builder: a block of statements is `buildBlock(a, b)`.
+                L::Swift => matches!(
+                    name,
+                    "buildBlock" | "buildPartialBlock" | "buildExpression" | "buildOptional" | "buildEither" | "buildArray"
+                        | "buildLimitedAvailability" | "buildFinalResult"
+                ),
+                _ => false,
+            }
 }
 
 /// Only code that has its name can use the function. A method can also be called through a base class, an interface or a
