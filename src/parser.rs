@@ -1098,6 +1098,7 @@ fn parse_file_from_bytes_inner(
         ts_value_idents: FastSet::default(),
         ts_decorated_param_types: FastSet::default(),
         local_fn_lines: FastMap::default(),
+        js_entries: FastSet::default(),
         nested_spans: Vec::new(),
         cs_mock_types: HashMap::new(),
         cs_type_aliases: HashMap::new(),
@@ -1163,7 +1164,8 @@ fn parse_file_from_bytes_inner(
 
     // Disambiguate any `@nested ` / `@escaping ` symbol whose `qualified_name` collides with a
     // non-nested symbol in the same file (e.g., an object-literal `method_definition` with the
-    // same name defined later in the same owner, like `createTranslationApiResolver::resolve`).
+    // same name defined later in the same owner, like `createTranslationApiResolver::resolve`),
+    // and any `@nested ` one that collides with an `@escaping ` one.
     if !ctx.nested_spans.is_empty() {
         let mut non_nested_qnames: std::collections::HashSet<String> = ctx
             .symbols
@@ -1171,7 +1173,9 @@ fn parse_file_from_bytes_inner(
             .filter(|s| !crate::model::is_nested_sig(&s.signature))
             .map(|s| s.qualified_name.clone())
             .collect();
-        if !non_nested_qnames.is_empty() {
+        let given_qnames: FastSet<String> =
+            ctx.symbols.iter().filter(|s| s.signature.starts_with("@escaping ")).map(|s| s.qualified_name.clone()).collect();
+        if !non_nested_qnames.is_empty() || !given_qnames.is_empty() {
             let mut all_qnames: std::collections::HashSet<String> = ctx
                 .symbols
                 .iter()
@@ -1185,7 +1189,8 @@ fn parse_file_from_bytes_inner(
                     continue;
                 }
                 let old_q = sym.qualified_name.clone();
-                if !non_nested_qnames.contains(&old_q) {
+                let is_of_given = || sym.signature.starts_with("@nested ") && given_qnames.contains(&old_q);
+                if !non_nested_qnames.contains(&old_q) && !is_of_given() {
                     continue;
                 }
                 let start_line = sym.start_line;
@@ -2143,6 +2148,8 @@ struct ExtractCtx<'a, 't> {
     ts_decorated_param_types: FastSet<&'a str>,
     /// JS: the lines on which the local functions of the file start, by their qualified names.
     local_fn_lines: FastMap<String, usize>,
+    /// JS: the entries `handler: () => {}` of objects that go to something else, by their nodes. No call names such a function.
+    js_entries: FastSet<usize>,
     nested_spans: Vec<NestedSpan>,
     /// C# Moq mocks of this file: variable or field name -> mocked type (`Mock<IFoo> foo`).
     cs_mock_types: HashMap<String, String>,
@@ -4192,6 +4199,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         let is_nested_sym = sym.signature.starts_with("@nested ");
         if is_nested_sym {
             ctx.local_fn_lines.insert(qname.clone(), sym.start_line);
+            if kind == "pair" {
+                ctx.js_entries.insert(node.id());
+            }
         }
         // Fold consecutive/multiple bodyless TS overload signatures (`abstract resolve(...)` x5
         // or overloaded interface methods) into a single symbol spanning all overload lines.
@@ -4260,9 +4270,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             if kind == "local_function_statement" && ctx.language == Language::CSharp {
                 ctx.bind_local(&name, format!("@fn:{qname}"));
             }
-            if is_nested_sym {
+            if is_nested_sym || ctx.local_fn_lines.contains_key(&qname) {
                 // Another function of that name gets another one at the end of the file.
                 ctx.local_binding_index.remove(&qname);
+            }
+            if is_nested_sym {
                 nested_span_idx = Some(ctx.nested_spans.len());
                 ctx.nested_spans.push(NestedSpan {
                     sym_idx,
@@ -5035,16 +5047,21 @@ fn extract_symbol<'a, 't>(
                     if let Some(sym) = node.child_by_field_id(ctx.ids.f_key).filter(|_| is_function).and_then(|key| js_described_member(node, ctx.text(key), ctx)) {
                         return Some((finalize_ts(sym), false, true));
                     }
-                    if is_function && !ctx.active_fn_stack.is_empty() {
-                        // In a function only those of an object that it gives.
-                        let object = ctx.parent_of(node).filter(|object| is_js_object_of_function(*object, ctx))?;
+                    if is_function && (ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty()) {
+                        let object = ctx.parent_of(node)?;
                         let key = node.child_by_field_id(ctx.ids.f_key).map(|n| ctx.text(n).trim()).filter(|key| is_ident(key))?;
-                        let mut sym = make_sym(key, SymbolKind::Method, start_line, end_line, true, Vec::new(), node, ctx);
-                        sym.qualified_name = js_member_qname(object, key, ctx);
-                        sym.signature.insert_str(0, "@escaping ");
+                        // That of an object which goes to something else, `app.route({ handler: () => {} })`, is called there.
+                        let is_given = !ctx.active_fn_stack.is_empty() && is_js_object_of_function(object, ctx);
+                        if !is_given && is_called_by_js_engine(key, object, ctx) {
+                            return None;
+                        }
+                        let mut sym = make_sym(key, SymbolKind::Method, start_line, end_line, is_given, Vec::new(), node, ctx);
+                        let qname = js_member_qname(object, key, ctx);
+                        sym.qualified_name = if is_given { qname } else { js_local_qname(qname, start_line, ctx) };
+                        sym.signature.insert_str(0, if is_given { "@escaping " } else { "@nested " });
                         return Some((finalize_ts(sym), false, true));
                     }
-                    if ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty() {
+                    if ctx.scope_stack.is_empty() {
                         return None;
                     }
                     if is_function {
@@ -10658,6 +10675,12 @@ fn ts_unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     node
 }
 
+/// JS: a second local function `app::run`, which starts on line 20, is `app::run#L20`.
+fn js_local_qname(qname: String, line: usize, ctx: &ExtractCtx) -> String {
+    let is_second = ctx.local_fn_lines.get(&qname).is_some_and(|first| *first != line);
+    if is_second { format!("{qname}#L{line}") } else { qname }
+}
+
 fn ts_nested_fn_info<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option<(&'a str, String)> {
     if !matches!(
         ctx.language,
@@ -10667,12 +10690,7 @@ fn ts_nested_fn_info<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Option
         return None;
     }
     let owner = ctx.active_fn_stack.last()?;
-    // A second `run` in another block of the function is `app::run#L20`.
-    let qname_of = |name: &str| {
-        let (qname, line) = (format!("{owner}::{name}"), node.start_position().row + 1);
-        let is_second = ctx.local_fn_lines.get(&qname).is_some_and(|first| *first != line);
-        if is_second { format!("{qname}#L{line}") } else { qname }
-    };
+    let qname_of = |name: &str| js_local_qname(format!("{owner}::{name}"), node.start_position().row + 1, ctx);
     match ctx.kind_of(node) {
         "function_declaration" | "generator_function_declaration" => {
             let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n).trim())?;
@@ -16543,7 +16561,7 @@ fn record_returned<'t>(value: Option<Node<'t>>, ctx: &mut ExtractCtx<'_, 't>) {
                 | "method_definition" | "function_definition" | "lambda"
         )
     };
-    let Some(&(fn_id, _)) = ctx.fn_nodes.last() else { return };
+    let Some(&(fn_id, _)) = ctx.fn_nodes.last().filter(|(id, _)| !ctx.js_entries.contains(id)) else { return };
     // The one of a closure is none of the indexed function around it.
     let mut function = None;
     for &(outer, ..) in ctx.ancestors.iter().rev() {
@@ -18704,6 +18722,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         ts_value_idents: FastSet::default(),
         ts_decorated_param_types: FastSet::default(),
         local_fn_lines: FastMap::default(),
+        js_entries: FastSet::default(),
         nested_spans: Vec::new(),
         cs_mock_types: HashMap::new(),
         cs_type_aliases: HashMap::new(),

@@ -21,7 +21,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "173";
+const SCHEMA_VERSION: &str = "174";
 
 /// Decode one file's calls and their results into `out`.
 fn decode_calls(file_id: i64, calls: &[u8], results: Option<&[u8]>, out: &mut Vec<RawCall>) -> Result<()> {
@@ -415,6 +415,8 @@ pub const SYM_FLAG_NESTED_LOCAL: u16 = 1 << 6;
 pub const SYM_FLAG_ESCAPING: u16 = 1 << 7;
 /// TS ambient declaration (`declare ...`, incl. members of `declare global {}` / `declare module`).
 pub const SYM_FLAG_AMBIENT: u16 = 1 << 8;
+/// JS: the function of an entry `handler: () => {}` in an object that goes to something else.
+pub const SYM_FLAG_JS_ENTRY: u16 = 1 << 9;
 pub const SYM_FLAG_HAS_ARITY: u16 = 1 << 10;
 pub const SYM_FLAG_KT_EXPECT: u16 = 1 << 11;
 pub const SYM_FLAG_KT_ACTUAL: u16 = 1 << 12;
@@ -596,6 +598,10 @@ impl ResolverSymbol {
     #[inline]
     pub fn is_escaping_nested(&self) -> bool {
         (self.flags & SYM_FLAG_ESCAPING) != 0
+    }
+    #[inline]
+    pub fn is_js_entry(&self) -> bool {
+        (self.flags & SYM_FLAG_JS_ENTRY) != 0
     }
     #[inline]
     pub fn is_kt_expect(&self) -> bool {

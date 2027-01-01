@@ -381,8 +381,11 @@ pub(super) fn signature_inputs(kind: SymbolKind, sig: &str) -> (u16, Option<Stri
     if sig.starts_with("@setter ") {
         flags |= SYM_FLAG_SETTER;
     }
-    if sig.starts_with("@nested ") {
+    if let Some(head) = sig.strip_prefix("@nested ") {
         flags |= SYM_FLAG_NESTED_LOCAL;
+        if kind == SymbolKind::Method && head.split_whitespace().next().is_some_and(|name| name.ends_with(':')) {
+            flags |= SYM_FLAG_JS_ENTRY;
+        }
     } else if sig.starts_with("@escaping ") {
         flags |= SYM_FLAG_NESTED_LOCAL | SYM_FLAG_ESCAPING;
     }

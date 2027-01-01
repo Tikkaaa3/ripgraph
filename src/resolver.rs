@@ -978,7 +978,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         if s.is_type_checking() {
                             continue;
                         }
-                        if s.is_nested_local() {
+                        if s.is_nested_local() && !s.is_js_entry() {
                             *nested_name_counts.entry(s.name()).or_insert(0) += 1;
                         }
                     }

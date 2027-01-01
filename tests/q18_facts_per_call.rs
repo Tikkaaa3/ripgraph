@@ -3133,7 +3133,7 @@ fn a_js_function_in_an_entry_of_an_object_is_its_method() {
     let store = index(tmp.path(), &files);
     let mut names: Vec<_> = store.all_symbols().unwrap().into_iter().filter(|s| s.kind == SymbolKind::Method).map(|s| s.qualified_name).collect();
     names.sort();
-    assert_eq!(names, ["app::app::get", "app::app::post", "late::api::halt", "make::open"]);
+    assert_eq!(names, ["app::app::get", "app::app::post", "app::close", "app::own::stop", "late::api::halt", "make::open"]);
     assert_eq!(links_in(&store, "app.js", "halt")[0].0, ["app.js:late::api::halt"]);
     assert_eq!(links_in(&store, "use.js", "get")[0].0, ["app.js:app::app::get"]);
     assert_eq!(links_in(&store, "use.js", "post")[0].0, ["app.js:app::app::post"]);

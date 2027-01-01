@@ -294,3 +294,64 @@ it('starts', () => {
     let named = answer["report"]["tests"].as_array().unwrap().iter().map(|t| t["qualified_name"].as_str().unwrap());
     assert_eq!(named.collect::<std::collections::BTreeSet<_>>().len(), 2, "{answer}");
 }
+
+#[test]
+fn a_function_in_an_object_that_goes_to_a_call_is_a_symbol() {
+    let app = "const { save } = require('./store')
+function setup (app) {
+  app.route({ url: '/', handler: () => save(1) })
+  app.route({ url: '/b', handler: function (req) { return save(req) } })
+  const opts = { retry: () => save(2) }
+  opts.retry()
+  on({ close: () => save(3) })
+  return { close: () => save(4) }
+}
+server.route({
+  start: (log) => log.write(1)
+})
+function start () {
+  const log = new Log()
+  log.write()
+}
+class Log { write () {} }
+module.exports = { setup }
+";
+    let store = "function save (x) { return x }\nmodule.exports = { save }\n";
+    // No name leads to a function in such an object.
+    let user = "const { setup } = require('./app')
+const made = setup()
+made.close()
+made.handler()
+reply.handler()
+handler()
+";
+    let p = project(&[("src/app.js", app), ("src/store.js", store), ("src/user.js", user)]);
+    assert_eq!(
+        p.symbols("src/app.js"),
+        [
+            "setup:2", "setup::handler:3", "setup::handler#L4:4", "setup::opts::retry:5", "setup::close#L7:7", "setup::close:8",
+            "start#L11:11", "start:13", "Log:17", "Log::write:17"
+        ]
+    );
+    assert_eq!(p.links("src/app.js", 6), ["src/app.js:setup::opts::retry:5"]);
+    assert_eq!(p.links("src/user.js", 3), ["src/app.js:setup::close:8"]);
+    for line in [4, 5, 6] {
+        assert_eq!(p.links("src/user.js", line), [""; 0], "{line}");
+    }
+    // The two functions `start` have their own `log`.
+    assert_eq!(p.links("src/app.js", 15), ["src/app.js:Log::write:17"]);
+    // Who calls `save` are the functions in the objects, and then those who make these objects.
+    let part = p.1.load_impact_subgraph("src/store.js:save", 2, ripgraph::model::ImpactDirection::Callers).unwrap();
+    let report = part.compute_impact("src/store.js:save", 2).unwrap();
+    let names = |callers: &[ripgraph::model::ImpactCaller]| {
+        let mut names: Vec<_> = callers.iter().filter_map(|c| Some(c.symbol.as_ref()?.qualified_name.clone())).collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    assert_eq!(
+        names(&report.hop1_callers),
+        ["setup::close", "setup::close#L7", "setup::handler", "setup::handler#L4", "setup::opts::retry"]
+    );
+    assert_eq!(names(&report.hop2_callers), ["made", "setup"]);
+}

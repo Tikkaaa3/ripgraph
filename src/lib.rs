@@ -2688,8 +2688,8 @@ fn shown_callers(options: graph::ImpactOptions, hub_cap: usize, format: OutputFo
     }
 }
 
-/// When the asked line starts a function in the target that is no symbol (`handler: () => 1` in a test), the callees are
-/// those of that function.
+/// When the asked line starts a function in the target that is no symbol (`'on-end': () => 1`), the callees are those of
+/// that function.
 fn callees_of_asked_function(
     repo_root: &Path,
     graph: &mut CodeGraph,

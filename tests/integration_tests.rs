@@ -10953,6 +10953,7 @@ export function renderSuite() {
         "FolderRow::unusedLocalHandler",
         "FolderRow::load",
         "FolderRow::load#L33",
+        "FolderRow::obj::pairFn",
         "OtherRow",
         "OtherRow::handleToggleExpand",
         "Svc",
@@ -10975,8 +10976,8 @@ export function renderSuite() {
         "each `load` must be one symbol: {:?}",
         folder_syms
     );
-    // `derived` (useMemo), `obj`, `pairFn`, `mapped`, `bag` must NOT be indexed
-    for forbidden in ["derived", "obj", "pairFn", "mapped", "bag"] {
+    // `derived` (useMemo), `obj`, `mapped`, `bag` must NOT be indexed
+    for forbidden in ["derived", "obj", "mapped", "bag"] {
         assert!(
             !folder_syms.iter().any(|q| q.ends_with(forbidden)),
             "disallowed shape `{}` should not be indexed: {:?}",

@@ -1547,7 +1547,7 @@ pub(super) fn resolve_file<'a>(
         // Not the getter in `Object.defineProperty(this, 'x', { get () {} })`, which only the engine calls.
         let is_called = |s: &&&ResolverSymbol| !(src_file.language.is_js() && s.kind == SymbolKind::Method);
         // The function that gives an object leads to those in it: who calls it has them. That is no use of them.
-        for entry in nested_list.iter().filter(|s| !is_called(s) && s.is_escaping_nested()) {
+        for entry in nested_list.iter().filter(|s| !is_called(s) && (s.is_escaping_nested() || s.is_js_entry())) {
             let owners = std::iter::successors(entry.qualified_name().rsplit_once_cc(), |(owner, _)| owner.rsplit_once_cc());
             let mut owners = owners.filter_map(|(owner, _)| sym_by_file_qname.get(&(*file_id, owner)));
             let Some(maker) = owners.find(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method)) else { continue };
