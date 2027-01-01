@@ -1,5 +1,5 @@
 //! When `impact` may answer `exact`: no call without a link can reach the target. Each rule of
-//! `open_calls.rs` with an example and a near miss.
+//! `open_calls.rs` with an example and a near miss. A call that is linked as a guess makes it `complete`.
 
 use ripgraph::packer::OutputFormat;
 use ripgraph::reranker::ClassifierBackend;
@@ -25,7 +25,7 @@ fn coverage(files: &[(&str, &str)], spec: &str) -> String {
 fn a_receiver_without_a_type_leaves_the_answer_open() {
     let lib = "pub struct Color;\nimpl Color {\n    pub fn describe_flag(&self) {}\n}\npub struct Size;\nimpl Size {\n    pub fn describe_flag(&self) {}\n}\n";
     let untyped = ("src/lib.rs", "mod flags;\npub fn show() {\n    for f in other::all() { f.describe_flag(); }\n}\n");
-    assert_eq!(coverage(&[("src/flags.rs", lib), untyped], "src/flags.rs:3"), "partial");
+    assert_eq!(coverage(&[("src/flags.rs", lib), untyped], "src/flags.rs:3"), "complete");
     let listed = ("src/lib.rs", "mod flags;\npub fn show(all: Vec<flags::Size>) {\n    for f in all.iter() { f.describe_flag(); }\n}\n");
     assert_eq!(coverage(&[("src/flags.rs", lib), listed], "src/flags.rs:3"), "exact");
     let typed = ("src/lib.rs", "mod flags;\npub fn show(f: &flags::Size) {\n    f.describe_flag();\n}\n");
@@ -68,7 +68,7 @@ fn a_function_without_self_is_never_called_on_a_value() {
     let user = ("src/lib.rs", "mod a;\npub fn go(cx: Vec<u8>) {\n    for part in cx.iter() { part.make_view(1); }\n}\n");
     let with_self = ("src/a.rs", "pub struct View;\nimpl View {\n    pub fn make_view(&self, n: u8) {}\n}\npub struct Other;\nimpl Other {\n    pub fn make_view(&self, n: u8) {}\n}\n");
     let without = ("src/a.rs", "pub struct View;\nimpl View {\n    pub fn make_view(n: u8) {}\n}\npub struct Other;\nimpl Other {\n    pub fn make_view(&self, n: u8) {}\n}\n");
-    assert_eq!(coverage(&[with_self, user], "src/a.rs:3"), "partial");
+    assert_eq!(coverage(&[with_self, user], "src/a.rs:3"), "complete");
     assert_eq!(coverage(&[without, user], "src/a.rs:3"), "exact");
 }
 
@@ -115,7 +115,7 @@ fn a_free_function_is_not_called_on_a_value() {
 
 #[test]
 fn a_member_of_a_type_without_a_name_can_be_called_on_a_value() {
-    // The unlinked call may reach the member, so the answer stays open.
+    // The call may reach the member: it is linked as a guess, or the answer stays open.
     let rust = |target: &str| {
         let lib = "mod a;\nmod b;\npub fn go(cx: Vec<u8>) {\n    for part in cx.iter() { part.sort_key(); }\n}\n".to_string();
         let b = "pub struct One;\nimpl One {\n    pub fn sort_key(&self) {}\n}\n".to_string();
@@ -131,9 +131,9 @@ fn a_member_of_a_type_without_a_name_can_be_called_on_a_value() {
         vec![("A.kt", format!("package a\n{target}")), ("B.kt", b.to_string()), ("C.kt", c.to_string())]
     };
     for (files, spec, expected) in [
-        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for [u8] {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
-        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for &str {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
-        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for (u8, u8) {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "partial"),
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for [u8] {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "complete"),
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for &str {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "complete"),
+        (rust("pub trait Key {\n    fn len2(&self);\n}\nimpl Key for (u8, u8) {\n    fn sort_key(&self) {}\n}\n"), "src/a.rs:5", "complete"),
         (rust("\n\n\n\npub fn sort_key() {}\n"), "src/a.rs:5", "exact"),
         (ruby("Item = Class.new(Base) do\n  def sort_key\n  end\nend\n"), "a.rb:2", "partial"),
         (ruby("Item.class_eval do\n  def sort_key\n  end\nend\n"), "a.rb:2", "partial"),
@@ -156,7 +156,30 @@ fn a_function_of_a_rust_module_is_no_method() {
     // The function itself can be meant.
     let user = "mod text;\nmod other;\npub fn go(s: &str) {\n    library::from_text(s);\n}\n";
     let files = [("src/lib.rs", user), ("src/text.rs", "pub fn from_text(s: &str) {}\n"), ("src/other.rs", "pub fn from_text(s: &str) {}\n")];
-    assert_eq!(coverage(&files, "src/text.rs:1"), "partial");
+    assert_eq!(coverage(&files, "src/text.rs:1"), "complete");
+}
+
+#[test]
+fn a_c_function_is_known_by_its_name() {
+    let header = ("rows.h", "int draw_row(int n);\n");
+    let user = ("main.c", "#include \"rows.h\"\nint go(void) { return draw_row(1); }\n");
+    let one = ("rows.c", "int draw_row(int n) { return n; }\n");
+    let two = ("more/rows.c", "int draw_row(int n) { return n + 1; }\n");
+    let scripts = [("rows.js", "function drawRow(n) { return n; }\n"), ("main.js", "function go() { return drawRow(1); }\n")];
+    assert_eq!(coverage(&[header, user, one], "rows.c:1"), "exact");
+    // Two programs, or two systems. And scripts share their names with all the others of a page, if they are on one.
+    assert_eq!(coverage(&[header, user, one, two], "rows.c:1"), "complete");
+    assert_eq!(coverage(&scripts, "rows.js:1"), "complete");
+}
+
+#[test]
+fn a_guess_among_the_callers_is_not_open_too() {
+    let types = |n: usize| (0..n).map(|i| format!("pub struct T{i};\nimpl T{i} {{\n    pub fn paint(&self) {{}}\n}}\n")).collect::<String>();
+    let user = ("src/lib.rs", "mod a;\npub fn go(all: Vec<u8>) {\n    for one in all.iter() { one.paint(); }\n}\n");
+    // The call has a link to each of two methods, and to none of many.
+    for (n, expected) in [(2, "complete"), (40, "partial")] {
+        assert_eq!(coverage(&[user, ("src/a.rs", &types(n))], "src/a.rs:3"), expected, "{n}");
+    }
 }
 
 #[test]

@@ -898,13 +898,15 @@ pub struct UnresolvedVerdict {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactReport {
     pub target: Symbol,
+    /// `exact`: these are the callers. `complete`: none is missing, but some are guesses. `partial`: some may be missing.
+    /// `semantic-verified`: a classifier found that the open calls are of other symbols.
     pub coverage: String,
     /// Why coverage is `partial` when no listed site explains it (an operator target, or calls in
     /// a file the index skipped).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub coverage_note: String,
     /// Distinct hop-1 callers (caller symbol, or file for module-level code) linked only by name.
-    /// Any such caller makes `coverage` `partial`.
+    /// With any such caller `coverage` is not `exact`.
     #[serde(default)]
     pub name_only_callers: usize,
     pub unresolved_same_name: Vec<(String, Vec<usize>)>,

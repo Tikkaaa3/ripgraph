@@ -12969,7 +12969,7 @@ fn prec_module_script_flip_sync_matches_fresh_index() {
 /// Step 5: hop-1 callers linked only by name make `coverage` partial, are counted in
 /// `name_only_callers`, are marked `match="name"`, and the SQL subgraph path agrees with the full graph.
 #[test]
-fn prec_name_only_callers_make_coverage_partial() {
+fn prec_name_only_callers_make_coverage_complete() {
     let (tmp, e) = prec_index(&[
         // TS script global: its only callers link by name (unique_global)
         ("g/legacy.ts", "function scriptGlobal() { return 1; }\n"),
@@ -13017,7 +13017,7 @@ fn prec_name_only_callers_make_coverage_partial() {
 
     // two distinct callers (useA, useB), three call sites
     let rep = check_parity("g/legacy.ts:scriptGlobal");
-    assert_eq!(rep.coverage, "partial");
+    assert_eq!(rep.coverage, "complete");
     assert_eq!(rep.name_only_callers, 2);
     assert!(rep.hop1_callers.iter().all(|c| c.name_only));
     assert!(rep.all_hop1_files.iter().flat_map(|f| f.groups.iter()).all(|g| g.name_only));
@@ -13028,7 +13028,7 @@ fn prec_name_only_callers_make_coverage_partial() {
     assert!(rep.hop1_callers.iter().all(|c| !c.name_only));
 
     let rep = check_parity("g/mixed.ts:mixedFn");
-    assert_eq!(rep.coverage, "partial");
+    assert_eq!(rep.coverage, "complete");
     assert_eq!(rep.name_only_callers, 1);
     let marked: Vec<(&str, bool)> = rep.hop1_callers.iter().map(|c| (c.file_path.as_str(), c.name_only)).collect();
     assert!(marked.contains(&("h/use3.ts", false)) && marked.contains(&("h/use4.ts", true)), "{marked:?}");
@@ -13043,18 +13043,18 @@ fn prec_name_only_callers_make_coverage_partial() {
         ripgraph::run_impact(tmp.path(), q, None, 2, 10, 3000, ClassifierBackend::None, fmt, false).unwrap()
     };
     let xml = run("g/legacy.ts:scriptGlobal", OutputFormat::Xml);
-    assert!(xml.contains("coverage=\"partial\" name_only_callers=\"2\""), "{xml}");
+    assert!(xml.contains("coverage=\"complete\" name_only_callers=\"2\""), "{xml}");
     assert!(xml.contains("match=\"name\""), "{xml}");
     assert!(xml.contains("[match=name]"), "{xml}");
     let xml = run("g/list.ts:listed", OutputFormat::Xml);
     assert!(xml.contains("coverage=\"exact\" name_only_callers=\"0\""), "{xml}");
     assert!(!xml.contains("match=\"name\"") && !xml.contains("[match=name]"), "{xml}");
     let json: serde_json::Value = serde_json::from_str(&run("g/legacy.ts:scriptGlobal", OutputFormat::Json)).unwrap();
-    assert_eq!(json["report"]["coverage"], "partial");
+    assert_eq!(json["report"]["coverage"], "complete");
     assert_eq!(json["report"]["name_only_callers"], 2);
     assert_eq!(json["report"]["hop1_callers"][0]["name_only"], true);
     let md = run("g/legacy.ts:scriptGlobal", OutputFormat::Markdown);
-    assert!(md.contains("coverage: partial · name_only_callers: 2"), "{md}");
+    assert!(md.contains("coverage: complete · name_only_callers: 2"), "{md}");
 }
 
 #[test]
@@ -13157,7 +13157,7 @@ fn prec_unimportable_targets_report_exact_impact() {
         ("d/Watch.tsx", "export function Watch({ newId }: { newId: () => number }) {\n  return newId();\n}\n"),
         ("a/data-access.ts", "export function errorCodeOf(e: any, depth = 0): string {\n  if (!e) return '';\n  return errorCodeOf(e.cause, depth + 1);\n}\n"),
         ("b/data-access.ts", "export function errorCodeOf(e: any, depth = 0): string {\n  if (!e) return '';\n  return errorCodeOf(e.cause, depth + 1);\n}\n"),
-        // control: a script file (no import/export) is a real global, so a name-only call stays partial
+        // control: a script file (no import/export) is a real global, so a name-only call stays a guess
         ("g/legacy.ts", "function scriptGlobal() { return 1; }\n"),
         ("h/use.ts", "export function useA() { return scriptGlobal(); }\n"),
     ]);
@@ -13180,7 +13180,7 @@ fn prec_unimportable_targets_report_exact_impact() {
         assert!(rep.hop1_callers.iter().all(|c| c.file_path == own), "{q}");
     }
     let rep = prec_impact(t.path(), "g/legacy.ts:scriptGlobal");
-    assert_eq!(rep.coverage, "partial");
+    assert_eq!(rep.coverage, "complete");
     assert!(rep.hop1_callers.iter().any(|c| c.file_path == "h/use.ts"));
 }
 

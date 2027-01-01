@@ -408,7 +408,7 @@ pub struct CodeGraph {
     pub sym_in: IdMap<Vec<usize>>,
     pub file_out: IdMap<Vec<usize>>,
     pub file_in: IdMap<Vec<usize>>,
-    /// Raw AST calls indexed by `callee_name` for deterministic `coverage="exact"|"partial"` diagnostics.
+    /// Raw AST calls indexed by `callee_name` for deterministic `coverage="exact"|"complete"|"partial"` diagnostics.
     pub raw_calls_by_callee: HashMap<String, Vec<RawCall>>,
     /// Swift: the files that see the `impact` target through its module.
     pub module_files: HashSet<i64>,
@@ -2710,6 +2710,9 @@ impl CodeGraph {
         // Distinct hop-1 callers whose edge to `target` is a name-only match (no import, receiver
         // type or same-file scope backs it). Keyed by (caller file, caller symbol) for determinism.
         let mut name_only_caller_keys: HashSet<(i64, Option<i64>)> = HashSet::new();
+        // In C no two functions of a program have the same name, unless they are `static`.
+        let is_c_function = target.kind == SymbolKind::Function
+            && self.files.get(&target.file_id).is_some_and(|file| file.language == crate::model::Language::C);
         let mut tests: Vec<Symbol> = Vec::new();
         let mut test_ids: HashSet<i64> = HashSet::new();
 
@@ -2886,7 +2889,8 @@ impl CodeGraph {
                     EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
                 ) || (is_type_or_const && e.kind == EdgeKind::Imports);
                 let name_only = matches!(e.kind, EdgeKind::Calls | EdgeKind::References)
-                    && is_name_only_detail(&e.detail);
+                    && is_name_only_detail(&e.detail)
+                    && !(is_c_function && &*e.detail == "unique_global");
                 if name_only {
                     name_only_caller_keys.insert((src_file.id, caller));
                 }
@@ -3109,7 +3113,11 @@ impl CodeGraph {
                 .then_with(|| a.file_path.cmp(&b.file_path))
         });
 
-        // The calls that no link explains but that may still reach the target.
+        // The calls that may still reach the target. One that is linked as a guess can be among the callers already.
+        let calls_of = |file: &'_ CallerFileSummary| file.groups.iter().flat_map(|g| g.call_lines.clone()).collect::<HashSet<usize>>();
+        let listed: HashMap<&str, HashSet<usize>> = all_hop1_files.iter().map(|file| (file.file_path.as_str(), calls_of(file))).collect();
+        let is_listed = |path: &str, line: usize| listed.get(path).is_some_and(|lines| lines.contains(&line));
+        let mut lists_guess = !name_only_caller_keys.is_empty();
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
         let target_file = self.files.get(&target.file_id);
         let open_calls = target_file.map(|file| {
@@ -3121,14 +3129,19 @@ impl CodeGraph {
             let calls = named.iter().filter_map(|name| self.raw_calls_by_callee.get(*name)).flatten();
             for call in calls {
                 if let Some(from) = self.files.get(&call.file_id).filter(|from| open.may_reach(call, from)) {
-                    unres_by_file.entry(from.path.clone()).or_default().push(call.line);
+                    if is_listed(&from.path, call.line) {
+                        lists_guess |= !is_c_function;
+                    } else {
+                        unres_by_file.entry(from.path.clone()).or_default().push(call.line);
+                    }
                 }
             }
             // Python runs `__call__` under the name of the variable (`self._highlighter(text)`).
             if open.is_python_call() {
                 let importing: HashSet<i64> = self.importing_file_ids_for(target.file_id).into_iter().collect();
                 for call in self.raw_calls_by_callee.values().flatten().filter(|c| importing.contains(&c.file_id)) {
-                    if let Some(from) = self.files.get(&call.file_id).filter(|from| open.may_call_object(call, from)) {
+                    let from = self.files.get(&call.file_id).filter(|from| open.may_call_object(call, from));
+                    if let Some(from) = from.filter(|from| !is_listed(&from.path, call.line)) {
                         unres_by_file.entry(from.path.clone()).or_default().push(call.line);
                     }
                 }
@@ -3143,8 +3156,6 @@ impl CodeGraph {
             })
             .collect();
         unresolved_same_name.sort_by(|a, b| a.0.cmp(&b.0));
-        // Name-only hop-1 links are guesses, so they make coverage `partial` just like unresolved
-        // same-name call sites do.
         let name_only_callers = name_only_caller_keys.len();
         // Uses of an operator (`a < b`, `x[i]`, `x { }`) are not calls in the syntax tree and are
         // never recorded, so an empty or short caller list for one cannot be called complete.
@@ -3171,10 +3182,13 @@ impl CodeGraph {
         } else {
             String::new()
         };
-        let coverage = if unresolved_same_name.is_empty() && name_only_callers == 0 && coverage_note.is_empty() {
-            "exact".to_string()
-        } else {
+        // A guess can be wrong, but nothing is missing because of it.
+        let coverage = if !unresolved_same_name.is_empty() || !coverage_note.is_empty() {
             "partial".to_string()
+        } else if lists_guess {
+            "complete".to_string()
+        } else {
+            "exact".to_string()
         };
 
         // 2. Hop-2 callers (reverse callers of non-hub Hop-1 symbols)

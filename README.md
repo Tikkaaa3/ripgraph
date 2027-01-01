@@ -110,12 +110,13 @@ ripgraph impact Handle::current \
 
 Note the `coverage` attribute: `ripgraph` is explicit about static certainty:
 
-- `exact`: every direct caller is backed by an import, a receiver type or same-file scope, and no unresolved call site shares the target's name.
-  A non-exported function of an ES module can't be called from another file, so same-name call sites in other files never make it `partial`.
-- `partial`: at least one of these holds:
-  - `<unresolved_same_name>` lists dynamically typed call sites that could not be proven statically.
+- `exact`: these are the direct callers. Each one is backed by an import, a receiver type or same-file scope, and no other call site may reach the target.
+  A non-exported function of an ES module can't be called from another file, so same-name call sites in other files never make it `partial`. In C the only function of a name is certain too.
+- `complete`: no direct caller is missing, but some of them are guesses: one of several that fit, or linked **by name only** (a unique or low-confidence global name match in another file, with no import behind it). `name_only_callers="N"` counts those by name (a JSON field, and a line in Markdown output), and each one is marked `match="name"` (`[match=name]` in `<all_caller_files>`).
+- `partial`: direct callers may be missing, for at least one of these reasons:
+  - `<unresolved_same_name>` lists dynamically typed call sites that could not be proven statically. A call site that is already among the callers as a guess is not listed again.
   - A file the index skipped (over 1.5 MB, or the parser could not read it) calls something with the target's name. The `coverage_note` attribute names that file.
-  - Some direct callers are linked **by name only** (a unique or low-confidence global name match in another file, with no import behind it). `name_only_callers="N"` counts them (a JSON field, and a line in Markdown output), and each one is marked `match="name"` (`[match=name]` in `<all_caller_files>`).
+  - The target is an operator, and its uses (`a < b`) are not calls in the syntax tree. The `coverage_note` attribute says so.
 - `semantic-verified`: Laya confirmed that every unresolved same-name site is noise **and** there are no name-only callers. Laya never upgrades past name-only links.
 
 ---
@@ -362,7 +363,7 @@ SQLite may keep `-wal` and `-shm` files next to both index databases between run
 ## Design Principles
 
 1. **Zero daemon by default** — no background process eating RAM when you aren't using it.
-2. **Honest static coverage** — never silently pretend a dynamic call graph is 100% complete; report `exact`, `semantic-verified`, or `partial` with explicit `<unresolved_same_name>` pointers and a `name_only_callers` count of callers linked by name alone.
+2. **Honest static coverage** — never silently pretend a dynamic call graph is 100% complete; report `exact`, `complete`, `semantic-verified`, or `partial` with explicit `<unresolved_same_name>` pointers and a `name_only_callers` count of callers linked by name alone.
 3. **Hard token budgets** — every context-packing command respects `--budget` so agents never blow up context windows on large hubs or 1,000-line files.
 4. **Local-first privacy** — your source code never leaves your machine (including when Laya is enabled).
 
@@ -379,7 +380,7 @@ SQLite may keep `-wal` and `-shm` files next to both index databases between run
 | `src/resolver.rs` | Import/barrel/workspace/`go.mod`, inheritance, route/IPC, test & co-change resolver |
 | `src/resolver/calls/` | What each call refers to, one file per kind: receivers, known types, module paths, bare names, constructors, overrides |
 | `src/resolver/facts.rs` | What the resolver knows about each language: names too common to follow, overloads, types spread over files |
-| `src/call_result.rs` | Why each call has a link or not, which decides between `exact` and `partial` |
+| `src/call_result.rs` | Why each call has a link or not, which decides between `exact`, `complete` and `partial` |
 | `src/graph.rs` | Hybrid FTS5 + IDF/PageRank retrieval & Hop 0..4+ impact traversal |
 | `src/store/paths.rs` | `ripgraph path`: the shortest ways between two symbols, also through constructors and overrides |
 | `src/reranker.rs` | Calibrated Laya `/v1/systemone` `choice` engine (risk triage, intent search, call disambiguation, role labels) |
