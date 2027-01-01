@@ -415,6 +415,33 @@ fn a_function_is_one_of_its_own_callers() {
 }
 
 #[test]
+fn the_count_of_callers_is_that_of_the_list() {
+    let tmp = index(&[
+        ("base.py", "class Base:\n    pass\n\nclass Shape:\n    pass\n"),
+        ("more.py", "from base import Base, Shape\n\nclass One(Base):\n    pass\n\nclass Two(Base):\n    def copy(self):\n        return Base(), Shape()\n"),
+        ("names.py", "from base import Base\n"),
+        ("tests/test_base.py", "from base import Base, Shape\n\ndef test_base():\n    Base()\n\nclass Third(Shape):\n    pass\n"),
+        ("tests/test_more.py", "from more import One\n\ndef test_one():\n    One()\n"),
+        ("open.py", "class Plain:\n    pass\n\nclass Child(Plain):\n    pass\n"),
+        ("tests/test_open.py", "from open import Plain\n\ndef test_plain():\n    Plain()\n"),
+    ]);
+    let counts = |symbol: &str, cap: usize| -> Value {
+        let answer = ripgraph::run_multi_impact(tmp.path(), &[symbol.to_string()], None, 1, cap, 100_000, ClassifierBackend::None, OutputFormat::Json, false, true, ImpactDirection::Callers).unwrap();
+        let report = &serde_json::from_str::<Value>(&answer).unwrap()["report"];
+        serde_json::json!([report["prod_hop1_count"], report["test_hop1_count"], report["prod_subclasses"], report["hop1_truncated"]])
+    };
+    // `names.py` only imports it. The two subclasses are no callers, and an import line in the list is not left out of it.
+    assert_eq!(counts("Base", 10), serde_json::json!([2, 1, 2, 0]));
+    assert_eq!(counts("Base", 3), serde_json::json!([2, 1, 2, 2]));
+    assert_eq!(counts("Shape", 10), serde_json::json!([1, 0, null, 0]));
+    let text = |symbol| impact(tmp.path(), symbol, ImpactDirection::Callers, true, OutputFormat::Xml);
+    assert!(text("Base").contains(" prod_hop1=\"2\" prod_subclasses=\"2\" hop1_truncated=\"0\" test_hop1=\"1\" hop2="), "{}", text("Base"));
+    // A subclass outside of tests is a use as well.
+    assert!(text("Plain").contains(" prod_hop1=\"0\" prod_subclasses=\"1\" hop1_truncated=\"0\" test_hop1=\"1\" hop2="), "{}", text("Plain"));
+    assert!(text("One").contains(" prod_hop1=\"0\" hop1_truncated=\"0\" test_hop1=\"1\" test_only=\"true\" hop2="), "{}", text("One"));
+}
+
+#[test]
 fn full_impact_has_every_caller() {
     let tmp = many_callers();
     let report = |full| -> Value {

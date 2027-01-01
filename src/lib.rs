@@ -3829,7 +3829,7 @@ pub fn run_diff_with_options(
                         impacted_test_files.push(tf.clone());
                     }
                 }
-                entries.push((sym.clone(), rep.prod_hop1_count, prod_files, test_files, rep.coverage));
+                entries.push((sym.clone(), rep.prod_hop1_count + rep.prod_subclasses, prod_files, test_files, rep.coverage));
             }
         }
     }

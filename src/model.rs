@@ -926,8 +926,14 @@ pub struct ImpactReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_matches: Vec<(String, usize)>,
     pub hop1_callers: Vec<ImpactCaller>,
+    /// The places outside of tests that use the target, as many as `call_lines` in `all_hop1_files`.
     pub prod_hop1_count: usize,
+    /// The same for tests.
     pub test_hop1_count: usize,
+    /// The places outside of tests that extend or implement the target: `inherit_lines` in `all_hop1_files`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prod_subclasses: usize,
+    /// How many were left out of `hop1_callers`. `all_hop1_files` has them.
     pub hop1_truncated: usize,
     /// Complete deduplicated index of EVERY direct Hop-1 caller file grouped by enclosing function
     /// and its definition line range (populated before hub truncation).
@@ -996,7 +1002,12 @@ pub struct ConstantUsers {
 impl ImpactReport {
     /// No caller is linked, and the index cannot say that there is none.
     pub fn callers_unknown(&self) -> bool {
-        self.coverage == "partial" && self.prod_hop1_count == 0 && self.test_hop1_count == 0 && self.hop1_truncated == 0
+        self.coverage == "partial" && self.all_hop1_files.is_empty() && self.hop1_truncated == 0
+    }
+
+    /// Only tests use the target.
+    pub fn is_test_only(&self) -> bool {
+        self.test_hop1_count > 0 && self.prod_hop1_count + self.prod_subclasses == 0
     }
 }
 

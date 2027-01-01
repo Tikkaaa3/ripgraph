@@ -1189,12 +1189,6 @@ pub fn pack_impact_result(
             body.push_str(&sec);
         }
     }
-    // Production subclasses counted in `prod_hop1_count`; the call-site snippets exclude them.
-    let prod_subclass_sites: usize = subclasses
-        .iter()
-        .filter(|s| !s.1)
-        .map(|s| s.2.inherit_lines.len())
-        .sum();
 
     // 1c-bis. Laya Semantic Risk Triage (`--task` + Laya online): concise [HIGH]/[MEDIUM]/[SAFE]
     //         breakdown of Hop-1 production callers right after <all_caller_files>.
@@ -1367,19 +1361,18 @@ pub fn pack_impact_result(
             }
         }
         if emitted_total > 0 {
-            let prod_call_sites = report.prod_hop1_count.saturating_sub(prod_subclass_sites);
-            let omitted_prod = prod_call_sites.saturating_sub(emitted_prod);
+            let omitted_prod = report.prod_hop1_count.saturating_sub(emitted_prod);
             let mut sec = if format == OutputFormat::Xml {
                 format!(
                     "<hop1_callers prod_total=\"{}\" snippets_shown=\"{}\" omitted_prod_snippets=\"{}\" note=\"all call sites already listed in all_caller_files\">\n",
-                    prod_call_sites,
+                    report.prod_hop1_count,
                     emitted_total,
                     omitted_prod
                 )
             } else {
                 format!(
                     "### Hop 1 Call-Site Snippets (prod: {}, shown: {}, omitted: {} — all sites listed above)\n",
-                    prod_call_sites,
+                    report.prod_hop1_count,
                     emitted_total,
                     omitted_prod
                 )
@@ -1703,14 +1696,14 @@ pub fn pack_impact_result(
     }
 
     let final_used = estimate_tokens(&body) + 60;
-    let test_only_attr = if report.prod_hop1_count == 0 && report.test_hop1_count > 0 {
+    let test_only_attr = if report.is_test_only() {
         " test_only=\"true\""
     } else {
         ""
     };
     if format == OutputFormat::Xml {
         format!(
-            "<impact_pack target=\"{}:{}\" coverage=\"{}\"{}{} name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\" hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
+            "<impact_pack target=\"{}:{}\" coverage=\"{}\"{}{} name_only_callers=\"{}\" classifier=\"{}\" prod_hop1=\"{}\"{} hop1_truncated=\"{}\" test_hop1=\"{}\"{} hop2=\"{}\" hop3=\"{}\" deeper=\"{}\" budget=\"{}\" used_tokens=\"{}\">\n{}</impact_pack>\n",
             xml_escape_attr(&report.target.file_path),
             xml_escape_attr(&report.target.qualified_name),
             xml_escape_attr(&report.coverage),
@@ -1723,6 +1716,7 @@ pub fn pack_impact_result(
             report.name_only_callers,
             xml_escape_attr(classifier_used),
             report.prod_hop1_count,
+            if report.prod_subclasses > 0 { format!(" prod_subclasses=\"{}\"", report.prod_subclasses) } else { String::new() },
             report.hop1_truncated,
             report.test_hop1_count,
             test_only_attr,
@@ -1734,16 +1728,17 @@ pub fn pack_impact_result(
             body
         )
     } else {
-        let test_only_note = if report.prod_hop1_count == 0 && report.test_hop1_count > 0 {
+        let test_only_note = if report.is_test_only() {
             " · test-only callers!"
         } else {
             ""
         };
         format!(
-            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {}{}{} · name_only_callers: {}\n\n{}",
+            "## ripgraph Impact Pack (`{}:{}` · prod_hop1: {}{}, test_hop1: {}{} · classifier: `{}` · {}/{} tok)\n\ncoverage: {}{}{} · name_only_callers: {}\n\n{}",
             report.target.file_path,
             report.target.qualified_name,
             report.prod_hop1_count,
+            if report.prod_subclasses > 0 { format!(", prod_subclasses: {}", report.prod_subclasses) } else { String::new() },
             report.test_hop1_count,
             test_only_note,
             classifier_used,

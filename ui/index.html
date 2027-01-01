@@ -1421,7 +1421,7 @@ async function runImpact(){
   // Also show target code in Code Drawer immediately!
   viewSlice(`${rep.target.file_path}:${rep.target.qualified_name}`, rep.target.start_line);
 
-  const testOnly = rep.prod_hop1_count===0 && rep.test_hop1_count>0 ? '<span class="badge medium">TEST-ONLY CALLERS</span>' : '';
+  const testOnly = rep.prod_hop1_count===0 && !rep.prod_subclasses && rep.test_hop1_count>0 ? '<span class="badge medium">TEST-ONLY CALLERS</span>' : '';
   let html = `<div class="card">
     <h4>
       <span class="mono">${esc(rep.target.file_path)}:${esc(rep.target.qualified_name)}</span>

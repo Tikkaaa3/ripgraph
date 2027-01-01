@@ -3022,43 +3022,6 @@ impl CodeGraph {
                 .then_with(|| caller_qname_of(a).cmp(caller_qname_of(b)))
         });
 
-        let files_with_direct_usage: HashSet<&str> = hop1_callers
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.edge_kind,
-                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                )
-            })
-            .map(|c| c.file_path.as_str())
-            .collect();
-
-        let prod_hop1_count = hop1_callers
-            .iter()
-            .filter(|c| {
-                !is_caller_test(c)
-                    && (matches!(
-                        c.edge_kind,
-                        EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                    ) || (is_type_or_const
-                        && c.edge_kind == EdgeKind::Imports
-                        && !files_with_direct_usage.contains(c.file_path.as_str())))
-            })
-            .count();
-
-        let test_hop1_count = hop1_callers
-            .iter()
-            .filter(|c| {
-                is_caller_test(c)
-                    && (matches!(
-                        c.edge_kind,
-                        EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                    ) || (is_type_or_const
-                        && c.edge_kind == EdgeKind::Imports
-                        && !files_with_direct_usage.contains(c.file_path.as_str())))
-            })
-            .count();
-
         let mut all_hop1_files: Vec<CallerFileSummary> = all_hop1_map
             .into_iter()
             .map(|((file_path, is_test), rows)| {
@@ -3083,6 +3046,13 @@ impl CodeGraph {
                 .cmp(&b.is_test)
                 .then_with(|| a.file_path.cmp(&b.file_path))
         });
+        // Counted from the list, so that it has as many as the answer says.
+        let count = |tests: bool, lines: fn(&CallerFunctionGroup) -> usize| -> usize {
+            all_hop1_files.iter().filter(|f| f.is_test == tests).flat_map(|f| &f.groups).map(lines).sum()
+        };
+        let prod_hop1_count = count(false, |g| g.call_lines.len());
+        let test_hop1_count = count(true, |g| g.call_lines.len());
+        let prod_subclasses = count(false, |g| g.inherit_lines.len());
 
         // The calls that may still reach the target. One that is linked as a guess can be among the callers already.
         let calls_of = |file: &'_ CallerFileSummary| file.groups.iter().flat_map(|g| g.call_lines.clone()).collect::<HashSet<usize>>();
@@ -3854,6 +3824,7 @@ impl CodeGraph {
             hop1_callers,
             prod_hop1_count,
             test_hop1_count,
+            prod_subclasses,
             hop1_truncated: 0,
             all_hop1_files,
             hop2_callers,
@@ -6407,8 +6378,7 @@ pub(crate) fn tarjan_sccs(nodes: &[i64], adj: &HashMap<i64, Vec<i64>>) -> Vec<Ve
 }
 
 /// Apply hub caps after optional System-1 reranking so the highest-relevance callers survive,
-/// with round-robin file diversity first (1 top prod caller per distinct file before repeating)
-/// and accurate production-only truncation counts so agents don't retry when all sites are in `<all_caller_files>`.
+/// with round-robin file diversity first (1 top prod caller per distinct file before repeating).
 pub fn apply_impact_caps(report: &mut ImpactReport, hop1_cap: usize, hop2_cap: usize) {
     let test_paths: HashSet<&str> = report
         .all_hop1_files
@@ -6447,26 +6417,9 @@ pub fn apply_impact_caps(report: &mut ImpactReport, hop1_cap: usize, hop2_cap: u
     ordered.extend(prod_rest);
     ordered.extend(other);
 
-    let total_before = ordered.len();
-    if ordered.len() > hop1_cap {
-        ordered.truncate(hop1_cap);
-    }
+    report.hop1_truncated = ordered.len().saturating_sub(hop1_cap);
+    ordered.truncate(hop1_cap);
     report.hop1_callers = ordered;
-
-    let kept_prod = report
-        .hop1_callers
-        .iter()
-        .filter(|c| {
-            !is_test_caller(c)
-                && matches!(
-                    c.edge_kind,
-                    EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits
-                )
-        })
-        .count();
-    let prod_trunc = report.prod_hop1_count.saturating_sub(kept_prod);
-    let cap_trunc = total_before.saturating_sub(report.hop1_callers.len());
-    report.hop1_truncated = cap_trunc.max(prod_trunc);
 
     if report.hop2_callers.len() > hop2_cap {
         report.hop2_truncated = report.hop2_callers.len() - hop2_cap;
