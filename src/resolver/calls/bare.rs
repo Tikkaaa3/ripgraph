@@ -77,9 +77,7 @@ pub(super) fn without_receiver<'a>(
     if src_file.language == Language::CSharp {
         if let Some(target_q) = cx.lookup_local_bind(callee_name).and_then(|t| t.strip_prefix("@fn:")) {
             if let Some(dst) = sym_by_file_qname.get(&(*file_id, target_q)) {
-                if Some(dst.id) != src_sym_id {
-                    found.resolved.push((*dst, 0.96, "local_fn"));
-                }
+                found.resolved.push(cx.local_function(dst));
             }
         }
     }
@@ -104,11 +102,7 @@ pub(super) fn without_receiver<'a>(
         if let Some(local_tag) = cx.lookup_local_bind(callee_name) {
             if let Some(target_q) = local_tag.strip_prefix("@fn:") {
                 if let Some(dst) = sym_by_file_qname.get(&(*file_id, target_q)) {
-                    if Some(dst.id) != src_sym_id {
-                        found.resolved.push((*dst, 0.96, "local_fn"));
-                    } else {
-                        return Some(CallResult::Linked);
-                    }
+                    found.resolved.push(cx.local_function(dst));
                 } else {
                     return Some(CallResult::LocalValue);
                 }
@@ -1537,6 +1531,11 @@ pub(super) fn kotlin_extensions<'a>(
 }
 
 impl<'a> Call<'_, 'a> {
+    /// The link to the local function that the name means here.
+    fn local_function(&self, function: &'a ResolverSymbol) -> (&'a ResolverSymbol, f64, &'static str) {
+        if Some(function.id) == self.src_sym_id { (function, 0.95, "recursive") } else { (function, 0.96, "local_fn") }
+    }
+
     /// The function that another one gives, called by its name: `check = self.checker()`, then
     /// `check(1)`. Also in a test that gets it from the fixture `make`, a method that returns its `make`.
     pub(super) fn python_handed_out(&self) -> Option<&'a ResolverSymbol> {

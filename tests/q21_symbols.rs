@@ -170,3 +170,16 @@ fn js_code_calls_the_function_and_not_its_description() {
     let p = project(&[files[0], files[1], files[2], other]);
     assert_eq!(p.links("test/reply.test.js", 2), [""; 0]);
 }
+
+#[test]
+fn a_local_js_function_can_call_itself() {
+    let text = "function setup (n) {
+  function walk (x) {
+    if (x) walk(x - 1)
+  }
+  const step = (x) => {
+    if (x) step(x - 1)
+  }
+  walk(n)
+  step(n)
+}
