@@ -509,6 +509,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
     // 4c. Per-language extra walk_node work
     let is_lang_extra = match (language, kind) {
         (Language::Rust, "macro_invocation") => true,
+        (Language::C | Language::Cpp, "preproc_def" | "preproc_function_def") => true,
         (
             Language::TypeScript | Language::Tsx | Language::JavaScript,
             "jsx_opening_element"

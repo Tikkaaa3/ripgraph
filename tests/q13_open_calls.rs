@@ -237,3 +237,26 @@ fn a_swift_helper_for_tuples_may_take_a_value() {
     assert_eq!(answer("XCTAssertPairs([\"a\", \"b\"], a.x)", "2"), "exact");
     assert_eq!(answer("XCTAssertPairs([(\"a\", 1)], [\"a\": 1])", "2"), "exact");
 }
+
+#[test]
+fn a_call_in_the_body_of_a_c_macro_keeps_the_answer_open() {
+    let header = "#include \"alloc.h\"\n#define s_malloc zmalloc\n#define CHECK(x, report) \\\n    if (!(x)) \\\n        report_bad(#x, \"quoted(1)\"); \\\n    report(x)\n#define ROW(a) a##_row(1)\n#define LOG(x) __attribute__((format(x, 1)))\n#define DECLARE int declared(int n);\n#define RUN hidden(1)\n";
+    let source = "#include \"alloc.h\"\nvoid *zmalloc(int size) { return 0; }\nvoid report_bad(char *text, char *more) {}\nvoid quoted(int n) {}\nvoid report(int n) {}\nvoid _row(int n) {}\nvoid format(int n, int m) {}\nint declared(int n) { return n; }\nstatic void hidden(int n) {}\nstatic void nearby(int n) {}\n#define NEAR nearby(1)\n";
+    let user = "#include \"sds.h\"\nvoid *sdsnew(int n) { return s_malloc(n); }\n";
+    let files = [("alloc.h", "void *zmalloc(int size);\n"), ("sds.h", header), ("alloc.c", source), ("sds.c", user)];
+    for (function, expected) in [
+        ("zmalloc", "partial"),
+        ("report_bad", "partial"),
+        ("nearby", "partial"),
+        // In a string, a parameter, a part of a name, an attribute, a declaration, and a function of another file's own.
+        ("quoted", "exact"),
+        ("report", "exact"),
+        ("_row", "exact"),
+        ("format", "exact"),
+        ("declared", "exact"),
+        ("hidden", "exact"),
+    ] {
+        let line = source.lines().position(|line| line.contains(&format!("{function}("))).unwrap() + 1;
+        assert_eq!(coverage(&files, &format!("alloc.c:{line}")), expected, "{function}");
+    }
+}

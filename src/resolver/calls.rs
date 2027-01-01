@@ -1512,6 +1512,10 @@ pub(super) fn resolve_file<'a>(
         settle_call(&mut results, &edges[edges_before..]);
         edges_before = edges.len();
         results.next();
+        if raw.1.is_some_and(|receiver| receiver.starts_with(crate::parser::IN_MACRO) || receiver.starts_with(crate::parser::MEMBER_IN_MACRO)) {
+            results.set(CallResult::InMacro);
+            continue;
+        }
         let around = functions.iter().filter(|((from, to), _)| (*from..=*to).contains(&raw.3));
         let file = around.min_by_key(|((from, to), _)| to - from).map_or(&file, |(_, file)| file);
         let call = Call::new(file, raw, number);

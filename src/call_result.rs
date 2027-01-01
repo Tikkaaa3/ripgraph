@@ -36,6 +36,8 @@ pub enum CallResult {
     /// The class of the receiver is known and may have such a member, but not which one: overloads,
     /// a function in a field, an abstract member.
     MemberUnclear = 13,
+    /// In the body of a C macro: the places that name the macro make the call.
+    InMacro = 14,
 }
 
 impl CallResult {
@@ -43,7 +45,7 @@ impl CallResult {
         use CallResult::*;
         [
             Unknown, Linked, Guessed, Capped, Outside, OutsideGuess, LibraryMember, NoMember, LocalValue,
-            NoType, UnclearType, NotVisible, Reference, MemberUnclear,
+            NoType, UnclearType, NotVisible, Reference, MemberUnclear, InMacro,
         ]
         .get(code as usize)
         .copied()
@@ -92,15 +94,15 @@ pub fn at(blob: &[u8], index: usize) -> CallResult {
 fn stored_results_come_back() {
     let mut results = CallResults::new();
     results.set(CallResult::Outside);
-    for code in 0..15 {
+    for code in 0..16 {
         results.next();
         results.set(CallResult::from_code(code));
     }
     let blob = results.into_blob();
-    for code in 0..14 {
+    for code in 0..15 {
         assert_eq!(at(&blob, code) as usize, code);
     }
-    assert_eq!(at(&blob, 14), CallResult::Unknown);
+    assert_eq!(at(&blob, 15), CallResult::Unknown);
     assert_eq!(at(&blob, 99), CallResult::Unknown);
     assert_eq!(at(&[], 0), CallResult::Unknown);
 }

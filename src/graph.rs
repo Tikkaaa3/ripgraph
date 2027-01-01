@@ -3087,6 +3087,7 @@ impl CodeGraph {
         let is_listed = |path: &str, line: usize| listed.get(path).is_some_and(|lines| lines.contains(&line));
         let mut lists_guess = !name_only_caller_keys.is_empty();
         let mut unres_by_file: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut macros: std::collections::BTreeSet<&str> = Default::default();
         let target_file = self.files.get(&target.file_id);
         let open_calls = target_file.map(|file| {
             let any_receiver = self.any_receiver.unwrap_or_else(|| self.any_receiver_in_memory(&target, file.language));
@@ -3097,6 +3098,9 @@ impl CodeGraph {
             let calls = named.iter().filter_map(|name| self.raw_calls_by_callee.get(*name)).flatten();
             for call in calls {
                 if let Some(from) = self.files.get(&call.file_id).filter(|from| open.may_reach(call, from)) {
+                    if call.result == crate::call_result::CallResult::InMacro {
+                        macros.extend(call.receiver.as_deref().and_then(|receiver| receiver.split_once(':')).map(|(_, name)| name));
+                    }
                     if is_listed(&from.path, call.line) {
                         lists_guess |= !is_c_function;
                     } else {
@@ -3147,6 +3151,10 @@ impl CodeGraph {
                 n => format!(" and {n} more"),
             };
             format!("possible calls in a file the index skipped: {first}{more}")
+        } else if !macros.is_empty() {
+            let more = if macros.len() > 5 { format!(" and {} more", macros.len() - 5) } else { String::new() };
+            let names: Vec<&str> = macros.iter().take(5).copied().collect();
+            format!("macros call it, and the uses of a macro are not listed: {}{more}", names.join(", "))
         } else {
             String::new()
         };

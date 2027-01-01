@@ -151,6 +151,12 @@ impl<'a> OpenCalls<'a> {
         if !same_file && (self.own_file_only || !self.visible_in(from)) {
             return false;
         }
+        if call.result == CallResult::InMacro {
+            // No other file can call a `static` function of a `.c` or `.cpp` file.
+            let is_source = self.file.path.rsplit_once('.').is_some_and(|(_, extension)| extension.starts_with('c'));
+            let is_closed = self.shape == Shape::Function && !self.target.exported && is_source;
+            return (same_file || !is_closed) && (receiver.starts_with(crate::parser::IN_MACRO) || self.shape == Shape::Member);
+        }
         if call.not_itself && same_file && (self.target.start_line..=self.target.end_line).contains(&call.line) && call.caller == self.target.qualified_name {
             return false;
         }

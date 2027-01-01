@@ -119,6 +119,7 @@ Note the `coverage` attribute: `ripgraph` is explicit about static certainty:
   - `<unresolved_same_name>` lists dynamically typed call sites that could not be proven statically. A call site that is already among the callers as a guess is not listed again.
   - A file the index skipped (over 1.5 MB, or the parser could not read it) calls something with the target's name. The `coverage_note` attribute names that file.
   - The target is an operator, and its uses (`a < b`) are not calls in the syntax tree. The `coverage_note` attribute says so.
+  - A C or C++ macro calls it (`#define s_malloc zmalloc`). `<unresolved_same_name>` has the line of the `#define`, and the `coverage_note` attribute names the macro, whose uses are not listed.
 - `semantic-verified`: Laya confirmed that every unresolved same-name site is noise **and** there are no name-only callers. Laya never upgrades past name-only links.
 
 ---

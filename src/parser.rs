@@ -4042,6 +4042,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 extract_go_type_ref(node, kind, ctx);
             }
         }
+        Language::C | Language::Cpp => extract_c_macro_calls(node, ctx),
         _ => {}
     }
     }
@@ -16429,6 +16430,80 @@ fn extract_rust_macro_calls(macro_node: Node, ctx: &mut ExtractCtx) {
         }
     }
 }
+
+/// What a C macro calls in its body: `#define s_free zfree`, `#define CHECK(x) check_row(x, __LINE__)`. The lines that name
+/// the macro make the call, so this one is no caller. It says that the callers of `zfree` are not all known.
+fn extract_c_macro_calls(define: Node, ctx: &mut ExtractCtx) {
+    let Some(value) = define.child_by_field_id(ctx.ids.f_value) else { return };
+    let of = define.child_by_field_id(ctx.ids.f_name).map_or("", |name| ctx.text(name));
+    let params = define.child_by_field_id(ctx.ids.f_parameters).map_or("", |params| ctx.text(params));
+    let body = ctx.text(value);
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let is_space = |c: char| c.is_whitespace() || c == '\\';
+    let first = ctx.calls.len();
+    let mut at = 0;
+    while let Some(c) = body[at..].chars().next() {
+        let start = at;
+        at += c.len_utf8();
+        if c == '"' || c == '\'' {
+            let mut escaped = false;
+            let end = body[at..].find(|next| {
+                let ends = next == c && !escaped;
+                escaped = next == '\\' && !escaped;
+                ends
+            });
+            at = end.map_or(body.len(), |end| at + end + 1);
+        } else if body[start..].starts_with("//") {
+            return;
+        }
+        if !is_word(c) {
+            continue;
+        }
+        at = body[start..].find(|c| !is_word(c)).map_or(body.len(), |end| start + end);
+        let (name, before, behind) = (&body[start..at], body[..start].trim_end_matches(is_space), body[at..].trim_start_matches(is_space));
+        if matches!(name, "__attribute__" | "__declspec" | "_Pragma" | "__pragma") {
+            let mut depth = 0;
+            let end = body[at..].find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                c == ')' && depth == 0
+            });
+            at = end.map_or(body.len(), |end| at + end);
+            continue;
+        }
+        let is_all = before.is_empty() && behind.is_empty();
+        // `a##b(x)` is another name, and `int next(void)` a declaration.
+        let word_before = &before[before.rfind(|c| !is_word(c)).map_or(0, |end| end + 1)..];
+        let is_declared = !word_before.is_empty() && !matches!(word_before, "return" | "else" | "do" | "throw" | "new" | "co_await" | "co_return" | "co_yield" | "and" | "or" | "not");
+        if c.is_ascii_digit()
+            || !(behind.starts_with('(') || is_all)
+            || before.ends_with('#')
+            || behind.starts_with("##")
+            || is_declared
+            || params.split(|c| !is_word(c)).any(|param| param == name)
+            || matches!(name, "if" | "for" | "while" | "switch" | "return" | "sizeof" | "defined" | "typeof" | "__typeof__" | "alignof" | "decltype" | "catch" | "noexcept")
+        {
+            continue;
+        }
+        let is_member = before.ends_with("->") || before.ends_with('.') && !before.ends_with("..");
+        let line = value.start_position().row + 1 + body[..start].matches('\n').count();
+        if ctx.calls[first..].iter().any(|call| call.callee_name == name && call.line == line) {
+            continue;
+        }
+        ctx.calls.push(ParsedCall {
+            caller_qualified_name: "<module>".to_string(),
+            receiver: Some(format!("{}{of}", if is_member { MEMBER_IN_MACRO } else { IN_MACRO })),
+            callee_name: name.to_string(),
+            line,
+            arg_count: None,
+            labels: None,
+        });
+    }
+}
+
+/// The receiver of a call in the body of a C macro, before the name of the macro.
+pub(crate) const IN_MACRO: &str = "@macro:";
+/// The same for `x->run()` there.
+pub(crate) const MEMBER_IN_MACRO: &str = "@macro_member:";
 
 /// At the start of `ParsedCall::labels`, with a `:` before those: the function around the call has the same name and makes
 /// it each time it runs. It would never end if that were a call of itself.
