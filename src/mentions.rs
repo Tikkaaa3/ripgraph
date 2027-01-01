@@ -13,8 +13,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Mention<'f> {
     /// None: the index does not have the file.
     file: Option<&'f FileRecord>,
+    /// The lines define something of that name. Uses in the same file are a mention of their own.
+    defines: bool,
     first_line: usize,
     last_line: usize,
+}
+
+/// The lines of a symbol.
+pub(crate) struct Definition {
+    pub(crate) name: String,
+    pub(crate) file_id: i64,
+    pub(crate) first_line: usize,
+    pub(crate) last_line: usize,
 }
 
 /// Files that ripgraph has no parser for, but whose code can use that of the others: templates, build scripts, and the
@@ -120,20 +130,27 @@ fn written(name: &str) -> &str {
 pub(crate) struct Mentions<'n>(FastMap<&'n str, Vec<Mention<'n>>>);
 
 impl Mentions<'_> {
-    /// The files that name the symbol outside of its own lines. None: a file that the index does not have.
-    pub(crate) fn files_of<'a>(&'a self, symbol: &'a Symbol) -> impl Iterator<Item = Option<&'a FileRecord>> {
+    /// The files that name the symbol outside of its own lines, with `uses_only` not counting those that only define
+    /// another one of that name. None: a file that the index does not have.
+    pub(crate) fn files_of<'a>(&'a self, symbol: &'a Symbol, uses_only: bool) -> impl Iterator<Item = Option<&'a FileRecord>> {
         let mentions = self.0.get(written(&symbol.name)).map_or(&[][..], |mentions| mentions);
-        let outside = |m: &&Mention| {
+        let counts = move |m: &&Mention| {
             let is_own = m.file.is_some_and(|f| f.id == symbol.file_id);
-            !is_own || m.first_line < symbol.start_line || m.last_line > symbol.end_line
+            let outside = !is_own || m.first_line < symbol.start_line || m.last_line > symbol.end_line;
+            outside && !(uses_only && m.defines)
         };
-        mentions.iter().filter(outside).map(|m| m.file)
+        mentions.iter().filter(counts).map(|m| m.file)
     }
 }
 
-/// Where the code of the repository has each of `names`, comments left out. A name that two files outside of tests have is
-/// used, whichever file its symbol is in, so the others are left out.
-pub(crate) fn find<'n>(repo_root: &Path, names: &'n [String], indexed: &'n HashMap<i64, FileRecord>) -> Mentions<'n> {
+/// Where the code of the repository has each of `names`, comments left out. A name that two files outside of tests use is
+/// used, whichever file its symbol is in, so the others are left out. `definitions` are told apart from uses.
+pub(crate) fn find<'n>(
+    repo_root: &Path,
+    names: &'n [String],
+    indexed: &'n HashMap<i64, FileRecord>,
+    definitions: &[Definition],
+) -> Mentions<'n> {
     let mut texts: Vec<&str> = names.iter().map(|name| written(name)).collect();
     texts.sort_unstable();
     texts.dedup();
@@ -145,6 +162,12 @@ pub(crate) fn find<'n>(repo_root: &Path, names: &'n [String], indexed: &'n HashM
     let (plain, others): (Vec<_>, Vec<_>) = texts.iter().enumerate().map(|(i, text)| (text.as_bytes(), i)).partition(|(_, i)| is_plain(texts[*i]));
     let words: FastMap<&[u8], usize> = plain.into_iter().collect();
     let others: Vec<(memmem::Finder, usize)> = others.into_iter().map(|(text, i)| (memmem::Finder::new(text), i)).collect();
+    let mut defined: FastMap<i64, Vec<(usize, &Definition)>> = FastMap::default();
+    for definition in definitions {
+        if let Ok(name) = texts.binary_search(&written(&definition.name)) {
+            defined.entry(definition.file_id).or_default().push((name, definition));
+        }
+    }
 
     let mut files: Vec<(Option<&FileRecord>, PathBuf, Language)> =
         indexed.values().filter(|f| f.language.is_code()).map(|f| (Some(f), repo_root.join(&f.path), f.language)).collect();
@@ -155,21 +178,27 @@ pub(crate) fn find<'n>(repo_root: &Path, names: &'n [String], indexed: &'n HashM
             let is_test = file.is_some_and(is_test_file);
             let bytes = std::fs::read(path).unwrap_or_default();
             let others: Vec<_> = others.iter().filter(|(text, _)| text.find(&bytes).is_some()).collect();
-            let mut found: FastMap<usize, Mention> = FastMap::default();
-            for (at, line) in bytes.split(|b| *b == b'\n').enumerate() {
-                let code = without_comment(line, *language);
-                let mut add = |name: usize| match found.get_mut(&name) {
-                    Some(mention) => mention.last_line = at + 1,
-                    None if users[name].load(Ordering::Relaxed) >= 2 => {}
-                    None => {
-                        users[name].fetch_add(!is_test as usize, Ordering::Relaxed);
-                        found.insert(name, Mention { file: *file, first_line: at + 1, last_line: at + 1 });
+            let mut definitions = file.and_then(|f| defined.get(&f.id)).cloned().unwrap_or_default();
+            let mut found: FastMap<(usize, bool), Mention> = FastMap::default();
+            for (line, text) in (1..).zip(bytes.split(|b| *b == b'\n')) {
+                let code = without_comment(text, *language);
+                let mut add = |name: usize| {
+                    // A definition has its name once, before all that it contains.
+                    let definition = definitions.iter().position(|(n, d)| *n == name && (d.first_line..=d.last_line).contains(&line));
+                    let defines = definition.map(|i| definitions.swap_remove(i)).is_some();
+                    match found.get_mut(&(name, defines)) {
+                        Some(mention) => mention.last_line = line,
+                        None if !defines && users[name].load(Ordering::Relaxed) >= 2 => {}
+                        None => {
+                            users[name].fetch_add((!is_test && !defines) as usize, Ordering::Relaxed);
+                            found.insert((name, defines), Mention { file: *file, defines, first_line: line, last_line: line });
+                        }
                     }
                 };
                 words_in(code, &words, &mut add);
                 others.iter().filter(|(text, _)| text.find(code).is_some()).for_each(|(_, name)| add(*name));
             }
-            found.into_iter().collect()
+            found.into_iter().map(|((name, _), mention)| (name, mention)).collect()
         })
         .collect();
     let mut by_text: FastMap<&str, Vec<Mention>> = FastMap::default();
@@ -204,7 +233,7 @@ mod tests {
         std::fs::write(dir.join("page.erb"), "<% user.name = 'x' %>\n").unwrap();
         let names = ["name".to_string(), "name=".to_string(), "age=".to_string()];
         let none = HashMap::new();
-        let mentions = find(&dir, &names, &none);
+        let mentions = find(&dir, &names, &none, &[]);
         std::fs::remove_dir_all(&dir).unwrap();
         let lines = |name: &str| mentions.0.get(written(name)).map_or(0, |m| m[0].first_line);
         assert_eq!((lines("name"), lines("name="), lines("age=")), (1, 1, 0));

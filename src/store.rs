@@ -8571,6 +8571,22 @@ impl GraphStore {
         Ok(out)
     }
 
+    /// Where the symbols with one of the names are, also those that only differ in case.
+    pub(crate) fn definitions_of(&self, names: &[&str]) -> Result<Vec<crate::mentions::Definition>> {
+        let mut found = Vec::new();
+        for names in names.chunks(500) {
+            let marks = vec!["?"; names.len()].join(",");
+            let sql = format!("SELECT name, file_id, start_line, end_line FROM symbols WHERE name COLLATE NOCASE IN ({marks})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(names))?;
+            while let Some(r) = rows.next()? {
+                let (first_line, last_line) = (r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as usize);
+                found.push(crate::mentions::Definition { name: r.get(0)?, file_id: r.get(1)?, first_line, last_line });
+            }
+        }
+        Ok(found)
+    }
+
     /// Whether a class is used without its name: the program starts in it, or it is a C# `static class` and something
     /// calls a member, as calls of extension methods don't name the class.
     pub(crate) fn is_used_by_member(&self, class: &Symbol, language: Language) -> Result<bool> {

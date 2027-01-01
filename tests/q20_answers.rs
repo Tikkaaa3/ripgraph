@@ -106,6 +106,24 @@ fn a_use_that_no_parser_sees_counts() {
 }
 
 #[test]
+fn another_function_with_the_name_is_no_use() {
+    let cache = "class Cache {\n    int size() { return count(); }\n    private static RuntimeException failed() { return null; }\n    private static int count() { return 1; }\n    private Object onLoad() { return null; }\n}\n";
+    let tmp = index(&[
+        ("src/Cache.java", cache),
+        ("src/Table.java", &cache.replace("Cache", "Table")),
+        ("src/Texts.kt", "fun String.shorten(): String = this\nfun stub() = 1\nfun twice(n: Int) = twice(n, 2)\n"),
+        ("src/Lists.kt", "fun List<Int>.shorten(): Int = 1\nfun stub() = 2\nfun twice(n: Int, m: Int) = n * m\n"),
+        ("migrations/one.ts", "export function upgrade() {\n  return step();\n}\nfunction step() {\n  return 1;\n}\nfunction never() {\n  return 1;\n}\n"),
+        ("migrations/two.ts", "export function upgrade() {\n  return 1;\n}\nfunction never() {\n  return 2;\n}\n"),
+    ]);
+    let answer = dead(tmp.path(), true);
+    let mut names = listed(&answer, "unused");
+    names.retain(|n| !["Cache", "Table", "Cache::size", "Table::size"].contains(&n.as_str()));
+    // Something outside can ask each class for its `onLoad` and each file for its `upgrade`.
+    assert_eq!(names, ["Cache::failed", "List::shorten", "Table::failed", "never", "never", "shorten", "stub", "stub", "twice"]);
+}
+
+#[test]
 fn minified_code_is_not_audited() {
     let bundle = format!("function aa(){{return 1}}{}\n", "var b=1;".repeat(400));
     let tmp = index(&[("lib/bundle.js", &bundle), ("lib/plain.js", "function aa2() {\n  return 1;\n}\n")]);

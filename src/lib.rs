@@ -5162,13 +5162,15 @@ pub fn run_dead_with_limit(
     let mut names: Vec<String> = prefiltered_unused.iter().map(|e| e.symbol.name.clone()).collect();
     names.sort_unstable();
     names.dedup();
-    let mentions = mentions::find(repo_root, &names, &files_by_id);
+    let by_name_only = |s: &model::Symbol| files_by_id.get(&s.file_id).is_some_and(|f| graph::is_used_by_name_only(s, f.language));
+    let named: Vec<&str> = prefiltered_unused.iter().map(|e| &e.symbol).filter(|s| by_name_only(s)).map(|s| s.name.as_str()).collect();
+    let mentions = mentions::find(repo_root, &names, &files_by_id, &store.definitions_of(&named)?);
     rep.unused = Vec::new();
     for entry in prefiltered_unused {
         let s = &entry.symbol;
         let mut tests: Vec<String> = Vec::new();
         let mut is_used = false;
-        for file in mentions.files_of(s) {
+        for file in mentions.files_of(s, by_name_only(s)) {
             match file.filter(|f| mentions::is_test_file(f)) {
                 Some(test) => tests.push(test.path.clone()),
                 None => is_used = true,

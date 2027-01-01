@@ -291,6 +291,25 @@ pub(crate) fn has_unnamed_uses(s: &Symbol, lang: crate::model::Language) -> bool
     is_operator_function(s, lang) || lang == crate::model::Language::Cpp && s.name.starts_with('~')
 }
 
+/// Only code that has its name can use the function. A method can also be called through a base class, an interface or a
+/// framework, and an exported function of a scripting language by convention (`upgrade` of each database migration). So
+/// for them the same name in another place is a sign of use.
+pub(crate) fn is_used_by_name_only(s: &Symbol, lang: crate::model::Language) -> bool {
+    use crate::model::Language as L;
+    let before_name = s.signature.split(s.name.as_str()).next().unwrap_or("");
+    let is = |modifier: &str| before_name.split_whitespace().any(|word| word == modifier);
+    match (s.kind, lang) {
+        (SymbolKind::Function, L::Rust | L::Go | L::C | L::Cpp | L::Java | L::Kotlin | L::CSharp | L::Swift) => true,
+        (SymbolKind::Function, _) => !s.exported,
+        (SymbolKind::Method, L::Rust) => true,
+        (SymbolKind::Method, L::Java | L::CSharp | L::Cpp) => is("static"),
+        (SymbolKind::Method, L::Swift) => is("private") || is("fileprivate"),
+        // An extension function, `fun String.shorten()`.
+        (SymbolKind::Method, L::Kotlin) => before_name.ends_with('.'),
+        _ => false,
+    }
+}
+
 const STOP_WORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "this", "that", "into", "onto", "over", "under", "about",
     "what", "where", "when", "which", "how", "why", "who", "can", "should", "would", "could",
