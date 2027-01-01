@@ -2620,7 +2620,12 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         let Some(&(decl, ..)) = self.ancestors.last() else { return WHOLE_FUNCTION };
         let block = self.ancestors.iter().rev().find(|(node, ..)| holds_locals(self.language, self.kind_of(*node)));
         let to = block.map_or(WHOLE_FUNCTION.1, |(node, ..)| node.end_position().row + 1);
-        let from = decl.start_position().row + 1;
+        let mut from = decl.start_position().row + 1;
+        // `q.merge(func(q Querier) {`: the parameter starts with the body.
+        if self.language == Language::Go && self.kind_of(decl).ends_with("parameter_declaration") {
+            let body = block.and_then(|(function, ..)| function.child_by_field_id(self.ids.f_body));
+            from = body.and_then(|body| body.named_child(0)).map_or(from, |first| first.start_position().row + 1);
+        }
         // `let v = v.value()`: the value has the `v` from before.
         let is_condition = self.language == Language::Swift && matches!(self.kind_of(decl), "if_statement" | "while_statement" | "guard_statement");
         let value = match (self.language, self.kind_of(decl)) {
@@ -2740,15 +2745,21 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
     }
 
-    /// The node of the walk is in a function. Kotlin: or in a lambda outside of all functions,
-    /// `val PipeTest by testSuite { val pipe = Pipe(4) }`.
+    /// The node of the walk is in a function. Kotlin and Go: or in a lambda outside of all functions,
+    /// `val PipeTest by testSuite { val pipe = Pipe(4) }`, `var open = func(path string) { .. }`.
     fn is_among_locals(&self) -> bool {
         let is_loose = || {
             let around = self.ancestors.iter().rev().skip(1).map(|(node, ..)| self.kind_of(*node));
             let mut around = around.skip_while(|kind| !matches!(*kind, "lambda_literal" | "anonymous_function" | "class_body" | "enum_class_body"));
             matches!(around.next(), Some("lambda_literal" | "anonymous_function"))
         };
-        !self.active_fn_stack.is_empty() || self.language == Language::Kotlin && is_loose()
+        let is_in_literal = || self.ancestors.iter().rev().skip(1).any(|(node, ..)| self.kind_of(*node) == "func_literal");
+        match self.language {
+            _ if !self.active_fn_stack.is_empty() => true,
+            Language::Kotlin => is_loose(),
+            Language::Go => is_in_literal(),
+            _ => false,
+        }
     }
 
     /// `let path = path ?? home` keeps the type.
@@ -3032,11 +3043,12 @@ impl<'a, 't> ExtractCtx<'a, 't> {
 
     /// Go: the type of the variable `name` of a function on `line`, empty when it is not known.
     fn go_local(&self, name: &str, line: usize) -> Option<String> {
-        let known = self.local_binding_index.get(self.active_fn_stack.last()?).and_then(|names| names.get(name));
+        let scope = self.active_fn_stack.last().map_or(CPP_LOOSE_BLOCK, String::as_str);
+        let known = self.local_binding_index.get(scope).and_then(|names| names.get(name));
         if let Some(ty) = known.and_then(|&at| self.binding_on_line(at, line)) {
             return Some(if says_type(ty) { ty.to_string() } else { String::new() });
         }
-        let start = self.fn_nodes.first().map_or(usize::MAX, |(_, (from, _))| *from);
+        let start = self.fn_nodes.first().map_or(0, |(_, (from, _))| *from);
         let mut untyped = self.untyped_locals.iter().rev().take_while(|(_, _, (from, _))| start <= *from);
         let hash = name_hash(name);
         untyped.any(|(other, _, (from, to))| *other == hash && *from <= line && line <= *to).then(String::new)
@@ -11797,6 +11809,9 @@ fn go_given(call: Node, at: usize, ctx: &ExtractCtx) -> Option<String> {
         "selector_expression" => {
             let of = function.child_by_field_id(ctx.ids.f_operand)?;
             let name = ctx.text(function.child_by_field_id(ctx.ids.f_field)?);
+            if let Some(ty) = go_list_function(call, ctx) {
+                return Some(ty);
+            }
             // `store.Open()`, mostly of a package: `store/Open`.
             if ctx.kind_of(of) == "identifier" && known(ctx.text(of)).is_none() {
                 return Some(of_name(&format!("{}/{name}", ctx.text(of))));
@@ -11810,6 +11825,32 @@ fn go_given(call: Node, at: usize, ctx: &ExtractCtx) -> Option<String> {
         "func_literal" | "call_expression" | "parenthesized_expression" => go_result(go_value(function, ctx)?, at),
         _ => None,
     }
+}
+
+/// The function of `slices` or `maps` that a call names, with its first argument.
+fn go_list_call<'t>(call: Node<'t>, ctx: &ExtractCtx) -> Option<(String, Node<'t>)> {
+    let (package, function) = ctx.text(call.child_by_field_id(ctx.ids.f_function)?).split_once('.')?;
+    let is_it = |module: &str| module.strip_prefix("golang.org/x/exp/").unwrap_or(module) == package;
+    let is_known = matches!(package, "slices" | "maps") && ctx.imports.iter().any(|import| is_it(&import.raw_module));
+    Some((function.to_string(), call.child_by_field_id(ctx.ids.f_arguments)?.named_child(0)?)).filter(|_| is_known)
+}
+
+/// What a function of `slices` or `maps` gives that hands on a list or what is in it: `slices.Clone(routes)`.
+fn go_list_function(call: Node, ctx: &ExtractCtx) -> Option<String> {
+    let (function, list) = go_list_call(call, ctx)?;
+    match function.as_str() {
+        "All" | "Backward" | "Clip" | "Clone" | "Compact" | "CompactFunc" | "Concat" | "Delete" | "DeleteFunc" | "Grow" | "Insert"
+        | "Replace" => go_value(list, ctx),
+        "Collect" | "Sorted" | "SortedFunc" | "SortedStableFunc" => go_iterated(list, ctx),
+        "Max" | "MaxFunc" | "Min" | "MinFunc" => go_step(go_value(list, ctx)?, "[]"),
+        _ => None,
+    }
+}
+
+/// The list behind an iterator of its elements: `routes` of `slices.Values(routes)`.
+fn go_iterated(iterator: Node, ctx: &ExtractCtx) -> Option<String> {
+    let (function, list) = go_list_call(iterator, ctx).filter(|_| ctx.kind_of(iterator) == "call_expression")?;
+    (function == "Values").then(|| go_value(list, ctx)).flatten()
 }
 
 /// The value of name number `at` in `a, b := values`.
@@ -13872,7 +13913,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
         (Language::Go, "parameter_declaration" | "variadic_parameter_declaration") => {
             // The names in a type are none: `emit func(labels Labels) error`.
             let of = ctx.parent_of(node).and_then(|list| ctx.parent_of(list));
-            if ctx.active_fn_stack.is_empty() || of.is_some_and(|of| matches!(ctx.kind_of(of), "function_type" | "method_elem")) {
+            if !ctx.is_among_locals() || of.is_some_and(|of| matches!(ctx.kind_of(of), "function_type" | "method_elem")) {
                 return;
             }
             if let Some(t) = node.child_by_field_id(ctx.ids.f_type) {
@@ -13922,11 +13963,14 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             if !node.child(1).is_some_and(|sign| ctx.text(sign) == ":=") {
                 return;
             }
-            let list = node.child_by_field_id(ctx.ids.f_right).and_then(|list| go_value(list, ctx));
+            let Some(list) = node.child_by_field_id(ctx.ids.f_right) else { return };
+            let iterated = go_iterated(list, ctx);
+            let of_first = if iterated.is_some() { "[]" } else { "<-" };
+            let list = iterated.or_else(|| go_value(list, ctx));
             let mut cursor = names.walk();
             for (at, name) in names.named_children(&mut cursor).enumerate() {
-                // The first name has a value only for a channel.
-                let ty = list.clone().and_then(|list| go_step(list, if at == 0 { "<-" } else { "[]" }));
+                // The first name has a value only for a channel and for an iterator.
+                let ty = list.clone().and_then(|list| go_step(list, if at == 0 { of_first } else { "[]" }));
                 ctx.bind_local(ctx.text(name).trim(), ty.unwrap_or_default());
             }
         }

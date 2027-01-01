@@ -2650,6 +2650,41 @@ fn a_go_type_of_a_number_has_its_methods() {
     assert_eq!(to("String"), ["rec/rec.go:Kind::String", "rec/rec.go:Kind::String"]);
 }
 
+/// Go: what a loop over an iterator gives, and what the functions of `slices` and `maps` hand on.
+#[test]
+fn a_go_iterator_gives_the_elements_of_its_list() {
+    let types = "package app\n\ntype Route struct{}\n\nfunc (r *Route) Show() {}\n\ntype Other struct{}\n\nfunc (o *Other) Show() {}\n";
+    let app = "package app\n\nimport (\n\t\"iter\"\n\t\"maps\"\n\t\"slices\"\n)\n\nfunc run(routes []*Route, named map[string]*Other, each iter.Seq[*Route], pairs iter.Seq2[int, *Other]) {\n\tfor _, a := range slices.Backward(routes) {\n\t\ta.Show()\n\t}\n\tfor b := range slices.Values(routes) {\n\t\tb.Show()\n\t}\n\tfor c := range maps.Values(named) {\n\t\tc.Show()\n\t}\n\tfor d := range each {\n\t\td.Show()\n\t}\n\tfor _, e := range pairs {\n\t\te.Show()\n\t}\n\tslices.Clone(routes)[0].Show()\n\tslices.MaxFunc(routes, nil).Show()\n\tslices.Collect(maps.Values(named))[0].Show()\n}\n";
+    // A package of the repo with that name.
+    let own = "package app\n\nimport \"example.com/app/slices\"\n\nfunc own(routes []*Route) {\n\tslices.Max(routes).Show()\n}\n";
+    let slices = "package slices\n\ntype Item struct{}\n\nfunc (i Item) Show() {}\n\nfunc Max(all any) Item { return Item{} }\n";
+    let files = [("go.mod", "module example.com/app\n"), ("types.go", types), ("app.go", app), ("own.go", own), ("slices/slices.go", slices)];
+    let to = |file: &str| links(&files, file, "Show").into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    let (route, other) = ("types.go:Route::Show", "types.go:Other::Show");
+    assert_eq!(to("app.go"), [route, route, other, route, other, route, route, other]);
+    assert_eq!(to("own.go"), ["slices/slices.go:Item::Show"]);
+}
+
+/// Go: the parameters of a function literal hold in its body, also outside of all functions.
+#[test]
+fn a_go_literal_has_its_own_parameters() {
+    let app = "package app\n\ntype Route struct{}\n\nfunc (r *Route) Show() {}\n\nfunc (r *Route) each(run func(r *Other)) {}\n\ntype Other struct{}\n\nfunc (o *Other) Show() {}\n\nfunc (o *Other) each() {}\n\nvar show = func(r *Route) {\n\tr.Show()\n}\n\nvar shows = map[string]func(r *Other){\n\t\"a\": func(r *Other) { r.Show() },\n\t\"b\": func(r *Other) {\n\t\tnext := &Route{}\n\t\tnext.Show()\n\t\tr.Show()\n\t},\n}\n\nfunc run(r *Route) {\n\tr.each(func(r *Other) {\n\t\tr.Show()\n\t})\n\tr.Show()\n}\n";
+    let files = [("go.mod", "module example.com/app\n"), ("app.go", app)];
+    let to = |callee: &str| links(&files, "app.go", callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    let (route, other) = ("app.go:Route::Show", "app.go:Other::Show");
+    assert_eq!(to("Show"), [route, other, route, other, other, route]);
+    assert_eq!(to("each"), ["app.go:Route::each"]);
+}
+
+/// Go: a type in a struct is nearer than a field of that name in another one beside it.
+#[test]
+fn a_go_type_in_a_struct_is_nearer_than_a_field_of_another() {
+    let app = "package app\n\ntype Family struct {\n\tMetric []*Other\n\tOwner *Other\n}\n\ntype Metric struct{}\n\nfunc (m *Metric) Show() {}\n\ntype Other struct{}\n\nfunc (o *Other) Show() {}\n\ntype Decoder struct {\n\t*Family\n\t*Metric\n}\n\nfunc run(d *Decoder) {\n\td.Metric.Show()\n\td.Owner.Show()\n}\n";
+    let files = [("go.mod", "module example.com/app\n"), ("app.go", app)];
+    let found: Vec<_> = links(&files, "app.go", "Show").into_iter().map(|(to, _)| to.join(",")).collect();
+    assert_eq!(found, ["app.go:Metric::Show", "app.go:Other::Show"]);
+}
+
 /// Go: only a `_test.go` file is none of its package. A helper for tests with another name is a part that others import.
 #[test]
 fn a_go_helper_for_tests_is_part_of_its_package() {

@@ -22,6 +22,11 @@ pub(crate) fn written_type(raw: &str) -> String {
             ("[]", after_brackets(ty))
         } else if is_word("map") {
             ("[]", after_brackets(ty[3..].trim_start()))
+        } else if let Some(element) = ty.strip_prefix("iter.Seq[") {
+            // A loop takes its values as those of a channel.
+            ("<-", element.strip_suffix(']'))
+        } else if let Some(pair) = ty.strip_prefix("iter.Seq2[") {
+            ("[]", pair.strip_suffix(']').and_then(|pair| split_list(pair).get(1).copied()))
         } else if let Some(inner) = ty.strip_prefix("<-chan") {
             ("<-", Some(inner))
         } else if is_word("chan") {

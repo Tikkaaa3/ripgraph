@@ -268,10 +268,11 @@ impl<'a> Repo<'a> {
                 return self.go_step(self.go_written(text, file, depth + 1)?, step, depth + 1);
             },
         }
-        for (field, ty) in self.go_embedded(file, name, depth) {
-            if let Some(found) = (field == step).then_some(ty).or_else(|| self.go_step(ty, step, depth + 1)) {
-                return Some(found);
-            }
+        // `d.Metric` is the `*Metric` in the struct, and not the field of the `*Family` beside it.
+        let embedded = self.go_embedded(file, name, depth);
+        let named = embedded.iter().find(|(field, _)| *field == step).map(|(_, ty)| *ty);
+        if let Some(found) = named.or_else(|| embedded.into_iter().find_map(|(_, ty)| self.go_step(ty, step, depth + 1))) {
+            return Some(found);
         }
         (!matches!(step, "[]" | "<-") && self.go_has_library(file, name)).then_some(LIBRARY)
     }

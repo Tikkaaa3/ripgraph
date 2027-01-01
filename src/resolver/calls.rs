@@ -926,7 +926,7 @@ impl<'c, 'a> Call<'c, 'a> {
             }
             cur
         };
-        let has_blocks = src_file.language == Language::Cpp || src_file.language.is_js();
+        let has_blocks = matches!(src_file.language, Language::Cpp | Language::Go) || src_file.language.is_js();
         let scope = if has_blocks && caller_qname == "<module>" { crate::parser::CPP_LOOSE_BLOCK } else { caller_qname.as_str() };
         let fn_local_binds = file_fn_scopes.and_then(|m| m.get(scope));
         // The parser records `a.b().c()` as `c` and then `b`.
