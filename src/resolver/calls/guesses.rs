@@ -77,6 +77,11 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                     if is_rust_module && s.kind == SymbolKind::Method {
                         return false;
                     }
+                    // C#: the members of the classes around the call were looked up above, and a class is
+                    // made with `new`. What is left is a `using static`, also one of the whole project.
+                    if receiver.is_none() && src_file.language == Language::CSharp && !(s.kind == SymbolKind::Method && s.is_static()) {
+                        return false;
+                    }
                     if receiver.is_none() && src_file.language.is_c() && !cx.cpp_names_bare(s) && !cpp::is_cpp_constructor(s) {
                         return false;
                     }

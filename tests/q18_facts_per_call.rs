@@ -279,6 +279,26 @@ fn a_csharp_keyword_names_a_type_of_the_library() {
 }
 
 #[test]
+fn a_csharp_name_alone_is_no_member_of_another_class() {
+    let other = ("O.cs", "public class Other {\n  public void CopyTo(int a) {}\n  public static int Only(int a) => a;\n}\n");
+    let call = |class: &str, callee: &str| {
+        let text = format!("class {class} {{\n  void Go() {{\n    {callee}(1);\n  }}\n}}\n");
+        links(&[other, ("U.cs", text.as_str())], "U.cs", callee)
+    };
+    assert_eq!(call("Use", "CopyTo"), [(vec![], CallResult::NotVisible)]);
+    // The base can have it.
+    assert_ne!(call("Use : List<int>", "CopyTo")[0].1, CallResult::Linked);
+    assert_eq!(call("Use : Other", "CopyTo")[0].0, ["O.cs:Other::CopyTo"]);
+    // A `using static` of the project file.
+    assert_eq!(call("Use", "Only")[0].0, ["O.cs:Other::Only"]);
+    // What a property holds is called: a class is made with `new`.
+    let class = ("M.cs", "public class Maker {\n  public Maker(int a) {}\n}\n");
+    let text = "class Use {\n  Func<int, int> Maker { get; }\n  void Go() {\n    Maker(1);\n    new Maker(1);\n  }\n}\n";
+    let made: Vec<_> = links(&[class, ("U.cs", text)], "U.cs", "Maker").into_iter().map(|(to, _)| to).collect();
+    assert_eq!(made, [vec![], vec!["M.cs:Maker", "M.cs:Maker::Maker"]]);
+}
+
+#[test]
 fn a_call_in_a_rust_macro_keeps_its_receiver() {
     let source = |call: &str| {
         format!(
