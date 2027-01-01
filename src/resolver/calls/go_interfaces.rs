@@ -92,7 +92,7 @@ impl<'a> Repo<'a> {
             }
             if self.go_has_all(of, all) {
                 targets.push(Target { method, of });
-                if !self.path_of(of).ends_with("_test.go") {
+                if !is_go_test(self.path_of(of)) {
                     return;
                 }
             }
@@ -129,8 +129,8 @@ impl<'a> Call<'_, 'a> {
     /// Whether the code around the call can meet a value of a type: what tests declare stays in their package.
     fn go_sees_type(&self, ty: &ResolverSymbol) -> bool {
         let File { repo, src_file, .. } = self.file;
-        match repo.path_of(ty).ends_with("_test.go") {
-            true => src_file.path.ends_with("_test.go") && repo.go.package_of(ty.file_id) == repo.go.package_of(src_file.id),
+        match is_go_test(repo.path_of(ty)) {
+            true => is_go_test(&src_file.path) && repo.go.package_of(ty.file_id) == repo.go.package_of(src_file.id),
             false => self.src_is_test || !repo.file_by_id.get(&ty.file_id).is_some_and(|f| f.is_test),
         }
     }

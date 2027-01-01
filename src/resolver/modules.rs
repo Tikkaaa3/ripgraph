@@ -341,6 +341,12 @@ pub(super) fn is_program(path: &str) -> bool {
     !path.rsplit('/').next().unwrap_or(path).contains('.')
 }
 
+/// Go: whether the file is none of the package that others import. Helpers as `test_utils.go` and those in a folder `testutil`
+/// are parts of theirs.
+pub(super) fn is_go_test(path: &str) -> bool {
+    path.ends_with("_test.go")
+}
+
 pub(super) fn try_match_file(candidate_base: &str, path_to_id: &HashMap<&str, i64>) -> Option<i64> {
     let norm = normalize_rel_path(candidate_base);
     if norm.is_empty() {

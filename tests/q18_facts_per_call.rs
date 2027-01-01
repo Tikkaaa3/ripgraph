@@ -2650,6 +2650,24 @@ fn a_go_type_of_a_number_has_its_methods() {
     assert_eq!(to("String"), ["rec/rec.go:Kind::String", "rec/rec.go:Kind::String"]);
 }
 
+/// Go: only a `_test.go` file is none of its package. A helper for tests with another name is a part that others import.
+#[test]
+fn a_go_helper_for_tests_is_part_of_its_package() {
+    let files = [
+        ("go.mod", "module example.com/app\n"),
+        ("labels/labels.go", "package labels\n\nfunc New() int { return Seed() }\n\nfunc Name() int { return only() }\n"),
+        ("labels/test_utils.go", "package labels\n\nfunc Seed() int { return 1 }\n\nfunc Read() int { return 1 }\n"),
+        ("labels/labels_test.go", "package labels\n\nfunc Only() int { return Seed() }\n\nfunc only() int { return 1 }\n"),
+        ("app/app.go", "package app\n\nimport \"example.com/app/labels\"\n\nfunc run() {\n\tlabels.Read()\n\tlabels.Only()\n}\n"),
+    ];
+    let to = |file: &str, callee: &str| links(&files, file, callee).into_iter().map(|(to, _)| to.join(",")).collect::<Vec<_>>();
+    assert_eq!(to("labels/labels.go", "Seed"), ["labels/test_utils.go:Seed"]);
+    assert_eq!(to("labels/labels_test.go", "Seed"), ["labels/test_utils.go:Seed"]);
+    assert_eq!(to("app/app.go", "Read"), ["labels/test_utils.go:Read"]);
+    assert_eq!(to("app/app.go", "Only"), [""]);
+    assert_eq!(to("labels/labels.go", "only"), [""]);
+}
+
 /// Go: a call on an interface of the repo leads to the types with all its methods, and not to others with one of them.
 #[test]
 fn a_go_interface_leads_to_the_types_with_all_its_methods() {

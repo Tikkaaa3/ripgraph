@@ -400,14 +400,15 @@ impl<'c, 'a> Call<'c, 'a> {
 
 /// `Open()`: a function of the package, a type of it (`Kind(1)`), or what `import . "store"` brings. A method is never called like that.
 pub(super) fn on_go_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) -> Option<CallResult> {
-    let &File { repo, file_id, .. } = cx.file;
+    let &File { repo, src_file, file_id, .. } = cx.file;
     if cx.call_labels == Some(crate::parser::UNTYPED_LOCAL) {
         return Some(CallResult::LocalValue);
     }
+    let sees = |s: &ResolverSymbol| is_go_test(&src_file.path) || !is_go_test(repo.path_of(s));
     for file in std::iter::once(*file_id).chain(repo.go_taken_in(*file_id)) {
         let package = repo.go.package_of(file);
         let named = repo.syms_by_name.get(cx.callee_name.as_str()).into_iter().flatten().copied();
-        let declared = named.filter(|s| s.kind != SymbolKind::Method && repo.go.package_of(s.file_id) == package && cx.sees(s));
+        let declared = named.filter(|s| s.kind != SymbolKind::Method && repo.go.package_of(s.file_id) == package && sees(s));
         found.resolved.extend(declared.map(|s| match s.file_id {
             _ if Some(s.id) == cx.src_sym_id => (s, 0.95, "recursive"),
             id if id == *file_id => (s, 0.92, "same_file"),

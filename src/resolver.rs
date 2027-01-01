@@ -935,8 +935,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 .rsplit_once('/')
                                 .map(|(d, _)| d)
                                 .unwrap_or("");
-                            let by_dir =
-                                if f.is_test { &mut go_test_files_by_dir } else { &mut go_pkg_files_by_dir };
+                            let by_dir = if is_go_test(&f.path) { &mut go_test_files_by_dir } else { &mut go_pkg_files_by_dir };
                             by_dir.entry(dir).or_default().push(f.id);
                         }
                     }
@@ -1692,8 +1691,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // name (a package whose source root nothing declares): they may well be the repo's.
     let mut unsure_bindings: HashMap<i64, NameSet> = HashMap::new();
 
-    // Every Go file implicitly sees all non-test sibling `.go` files in the same package directory,
-    // and a test file the other test files there.
+    // Every Go file implicitly sees all sibling files of its package, and a `_test.go` file the other ones of these there.
     {
         let mut go_test_edges: Vec<ResolvedEdge> = Vec::new();
         for f in &files {
@@ -1707,7 +1705,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .rsplit_once('/')
                     .map(|(d, _)| d)
                     .unwrap_or("");
-                if let Some(tests) = go_test_files_by_dir.get(dir).filter(|_| f.is_test) {
+                let is_test = is_go_test(&f.path);
+                if let Some(tests) = go_test_files_by_dir.get(dir).filter(|_| is_test) {
                     let is_outside = go_outside_tests.contains(&f.id);
                     let others = tests.iter().copied().filter(|id| *id != f.id && go_outside_tests.contains(id) == is_outside);
                     imported_files.entry(f.id).or_default().extend(others);
@@ -1716,7 +1715,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     for &sib_id in siblings {
                         if sib_id != f.id {
                             imported_files.entry(f.id).or_default().insert(sib_id);
-                            if f.is_test && emit_here {
+                            if is_test && emit_here {
                                 go_test_edges.push(ResolvedEdge {
                                     src_file_id: f.id,
                                     dst_file_id: sib_id,
