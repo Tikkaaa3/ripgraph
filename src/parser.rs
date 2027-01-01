@@ -1391,6 +1391,9 @@ fn parse_file_from_bytes_inner(
         let (owner, name) = function.rsplit_once_cc().unwrap_or(("", &function));
         (owner.to_string(), format!("{RETURNED}{name}"), ty)
     }));
+    if language == Language::Rust {
+        bind_rust_parameters(&mut ctx.field_types);
+    }
 
     ParseOutcome::Parsed(ParsedFile {
         rel_path: rel_path.to_string(),
@@ -3188,6 +3191,10 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         if cut > 260 && !signature.ends_with('…') && !cleaned[cut..].trim_start().starts_with('{') && !cleaned[cut..].trim().is_empty() {
             signature.push('…');
         }
+        // The sign of a method without a body, see `interface::is_abstract`.
+        if signature.ends_with('…') && self.kind_of(node) == "function_signature_item" {
+            signature.push(';');
+        }
         signature
     }
 
@@ -3222,7 +3229,7 @@ fn header_is_cut(signature: &str) -> bool {
         b')' => d - 1,
         _ => d,
     });
-    depth > 0 || (signature.ends_with('…') && !signature.rsplit(')').next().unwrap_or("").contains('='))
+    depth > 0 || (signature.trim_end_matches(';').ends_with('…') && !signature.rsplit(')').next().unwrap_or("").contains('='))
 }
 
 /// `raw` up to its body, with comments dropped and white space collapsed. None when it is longer
@@ -3934,6 +3941,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             if own_name == Some(&ctx.calls[i].callee_name) && ctx.always_calls(node, &ctx.calls[i].callee_name) && !ctx.is_template_step(node) {
                 let labels = ctx.calls[i].labels.take().map_or(String::new(), |labels| format!(":{labels}"));
                 ctx.calls[i].labels = Some(format!("{NOT_ITSELF}{labels}").into());
+                if ctx.language == Language::Rust && ctx.calls[i].receiver.as_deref() == Some("self") {
+                    if let Some(class) = ctx.scope_stack.last().cloned() {
+                        ctx.field_types.push((class, format!("{RUST_OWN}{}", ctx.calls[i].callee_name), "@own".to_string()));
+                    }
+                }
             }
             if matches!(ctx.calls[i].receiver.as_deref(), Some("super" | "parent")) {
                 if let Some(base) = anonymous_class_base(node, ctx) {
@@ -4455,6 +4467,16 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
             }
             if !ty_name.is_empty() {
+                let class = ctx.qualify(&ty_name);
+                // `struct Core<S> { sink: S }` and `impl<S: Sink> Core<S>`
+                for (parameter, bound) in rust_bounds(&[node], ctx) {
+                    if bound.strip_suffix(crate::rust_types::BOUND) != Some(parameter) {
+                        ctx.field_types.push((class.clone(), format!("{RUST_PARAMETER}{parameter}"), bound));
+                    }
+                }
+                if let Some(of) = node.child_by_field_name("trait") {
+                    emit_rust_impl(of, class, ctx);
+                }
                 ctx.scope_stack.push(ty_name);
                 ctx.scope_is_namespace.push(false);
                 pushed_scope = true;
@@ -4624,6 +4646,17 @@ fn extract_symbol<'a, 't>(
                         make_sym(name, sym_kind, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
                         false,
                         true,
+                    ))
+                }
+                // A method that a trait declares without a body, and not one of an `extern` block.
+                "function_signature_item" => {
+                    let name = node.child_by_field_id(ctx.ids.f_name).map(|n| ctx.text(n))?;
+                    let owner = ctx.parent_of(node).and_then(|members| ctx.parent_of(members));
+                    owner.filter(|owner| ctx.kind_of(*owner) == "trait_item")?;
+                    Some((
+                        make_sym(name, SymbolKind::Method, start_line, end_line, is_rust_pub(), Vec::new(), node, ctx),
+                        false,
+                        false,
                     ))
                 }
                 "struct_item" => {
@@ -16633,6 +16666,12 @@ fn js_given_type(call: Node, ctx: &ExtractCtx) -> Option<String> {
 
 /// The field that names what an iterator gives: `type Item = Ignore;`.
 pub(crate) const RUST_ITEM: &str = "@item";
+/// The same with the name of a type parameter behind it, for what the parameter is in an `impl` of the type. Only until the
+/// end of the file (`bind_rust_parameters`).
+const RUST_PARAMETER: &str = "<";
+/// The same with the name of a method behind it: in `impl Env for Command { fn env(self) -> Self { self.env() } }` the type
+/// has an `env` itself.
+pub(crate) const RUST_OWN: &str = "@own:";
 
 /// The field that names the type whose members a value has too: `type Target = UnitInner;`.
 pub(crate) const RUST_DEREF: &str = "@deref";
@@ -17158,6 +17197,9 @@ fn bind_rust_macro_closure_params(children: &[Node], ctx: &mut ExtractCtx) {
     }
 }
 
+/// The labels of the use of a trait in `impl Trait for Type`, in front of the type.
+pub(crate) const RUST_IMPL: &str = "impl ";
+
 fn is_ignored_rust_type_ref(name: &str) -> bool {
     if name.len() < 3 {
         return true;
@@ -17314,7 +17356,30 @@ fn emit_rust_type_ref(name: &str, line: usize, ctx: &mut ExtractCtx) {
     emit_type_ref(name, None, line, ctx);
 }
 
-/// `package`: that of a Go type (`caddyhttp.Handler`), as the labels of the call.
+/// `impl Matcher for RegexMatcher`: the type has the trait as a base, and the use of the trait says of which type.
+fn emit_rust_impl(of: Node, class: String, ctx: &mut ExtractCtx) {
+    let mut last = of;
+    while let Some(part) = match ctx.kind_of(last) {
+        "generic_type" => last.child_by_field_name("type"),
+        "scoped_type_identifier" => last.child_by_field_name("name"),
+        _ => None,
+    } {
+        last = part;
+    }
+    let (path, name) = (ctx.text(of).trim_start_matches("::"), ctx.text(last));
+    let is_library = ["std::", "core::", "alloc::"].iter().any(|library| path.starts_with(library));
+    if is_library || !is_ident(name) || is_ignored_rust_type_ref(name) {
+        return;
+    }
+    let line = last.start_position().row + 1;
+    emit_type_ref(name, Some(&format!("{RUST_IMPL}{class}")), line, ctx);
+    ctx.extension_bases.push((class, name.to_string()));
+    let caller = ctx.current_caller();
+    ctx.seen_type_refs.insert((caller, name.to_string(), line));
+}
+
+/// `package`: that of a Go type (`caddyhttp.Handler`), as the labels of the call. In Rust the type that an `impl` gives
+/// the trait, after `RUST_IMPL`.
 fn emit_type_ref(name: &str, package: Option<&str>, line: usize, ctx: &mut ExtractCtx) {
     let clean = name.split('<').next().unwrap_or(name).trim();
     if !is_ident(clean) || is_ignored_rust_type_ref(clean) {
@@ -18846,12 +18911,90 @@ fn rust_unwrapped(pattern: &str) -> &str {
     inner.unwrap_or(pattern).trim().trim_start_lit("ref ").trim_start_lit("mut ").trim()
 }
 
-/// The name of a type that a Rust variable is declared with. `Self` is the type of the `impl`.
+/// The name of a type that a Rust variable is declared with. `Self` is the type of the `impl`, and a type parameter stands
+/// for the trait that it has.
 fn rust_local_type(raw: &str, ctx: &ExtractCtx) -> String {
     let ty = crate::rust_types::type_name(raw);
     match (ty.strip_suffix("Self"), ctx.scope_stack.last()) {
-        (Some(held_by), Some(class)) if held_by.is_empty() || held_by.ends_with('<') => format!("{held_by}{class}"),
-        _ => ty,
+        (Some(held_by), Some(class)) if held_by.is_empty() || held_by.ends_with('<') => return format!("{held_by}{class}"),
+        _ => {}
+    }
+    let is_item = |node: &Node| node.child_by_field_name("type_parameters").is_some();
+    let items: Vec<Node> = ctx.ancestors.iter().rev().map(|(around, ..)| *around).filter(is_item).collect();
+    if items.is_empty() { ty } else { rust_bound_names(&ty, &rust_bounds(&items, ctx)) }
+}
+
+/// Rust: what the type parameters of these items are for a call on them, the innermost item first: `S` and `S+Sink+` for
+/// `fn search<S>(..) where S: Send + Sink`.
+fn rust_bounds<'a>(items: &[Node], ctx: &ExtractCtx<'a, '_>) -> Vec<(&'a str, String)> {
+    let mut found: Vec<(&str, String)> = Vec::new();
+    for item in items {
+        let mut cursor = item.walk();
+        let lists = item.named_children(&mut cursor).filter(|part| matches!(ctx.kind_of(*part), "type_parameters" | "where_clause"));
+        for list in lists {
+            let mut cursor = list.walk();
+            for parameter in list.named_children(&mut cursor) {
+                // `<S: Sink>` and `where S: Sink`
+                let name = parameter.child_by_field_id(ctx.ids.f_name).or_else(|| parameter.child_by_field_name("left"));
+                let Some(name) = name.filter(|_| matches!(ctx.kind_of(parameter), "type_parameter" | "where_predicate")) else { continue };
+                let bounds = parameter.child_by_field_name("bounds");
+                let is_trait = |bound: &Node| matches!(ctx.kind_of(*bound), "type_identifier" | "scoped_type_identifier" | "generic_type" | "function_type");
+                let traits = (0..bounds.map_or(0, |bounds| bounds.named_child_count())).filter_map(|at| bounds?.named_child(at as u32));
+                let name = ctx.text(name);
+                let bound = crate::rust_types::bound_type(name, traits.filter(is_trait).map(|bound| ctx.text(bound)));
+                match found.iter_mut().find(|(known, _)| *known == name) {
+                    // `fn run<S>(..) where S: Sink`
+                    Some((_, known)) if known.len() == name.len() + 1 => *known = bound,
+                    Some(_) => {}
+                    None => found.push((name, bound)),
+                }
+            }
+        }
+    }
+    // `I: IntoIterator<Item = G>, G: AsRef<Glob>`
+    for _ in 0..2 {
+        let whole = found.clone();
+        for (_, bound) in &mut found {
+            *bound = rust_bound_names(bound, &whole);
+        }
+    }
+    found
+}
+
+/// Rust: `Vec<S+Sink+` for `Vec<S`, with what the type parameters in it are.
+fn rust_bound_names(ty: &str, bounds: &[(&str, String)]) -> String {
+    let is_sign = |c: char| matches!(c, '<' | '(' | ',');
+    let parts = ty.split_inclusive(is_sign).map(|part| {
+        let name = part.trim_end_matches(is_sign);
+        let plain = name.strip_suffix(crate::rust_types::BOUND).unwrap_or(name);
+        let bound = bounds.iter().find(|(parameter, _)| *parameter == plain).map_or(name, |(_, bound)| bound);
+        [bound, &part[name.len()..]].concat()
+    });
+    parts.collect()
+}
+
+/// Rust: a field whose type is a type parameter without a bound in the `struct` has the traits that the parameter has in
+/// the `impl` blocks of the type: `struct Core<S> { sink: S }` and `impl<S: Sink> Core<S>`.
+fn bind_rust_parameters(field_types: &mut Vec<(String, String, String)>) {
+    let mut bounds: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    field_types.retain(|(class, field, bound)| {
+        let Some(parameter) = field.strip_prefix(RUST_PARAMETER) else { return true };
+        let known = bounds.entry(class.clone()).or_default();
+        let is_traits = |bound: &str| bound.ends_with(crate::rust_types::BOUND);
+        match known.iter_mut().find(|(name, _)| name == parameter) {
+            Some((_, other)) if other == bound => {}
+            // `impl<S: Read> Core<S>` and `impl<S: Sink> Core<S>`
+            Some((_, other)) if is_traits(other) && is_traits(bound) => other.push_str(&bound[parameter.len() + 1..]),
+            Some((_, other)) => *other = format!("{parameter}{}", crate::rust_types::BOUND),
+            None => known.push((parameter.to_string(), bound.clone())),
+        }
+        false
+    });
+    for (class, _, ty) in field_types {
+        if let Some(bounds) = bounds.get(class) {
+            let bounds: Vec<_> = bounds.iter().map(|(name, bound)| (name.as_str(), bound.clone())).collect();
+            *ty = rust_bound_names(ty, &bounds);
+        }
     }
 }
 

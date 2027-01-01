@@ -66,6 +66,9 @@ pub(super) struct Repo<'a> {
     // Classes
     pub(super) supertypes_by_class: &'a ByFamily<HashMap<&'a str, Vec<&'a str>>>,
     pub(super) subclasses_by_base: &'a HashMap<&'a str, Vec<&'a str>>,
+    /// Rust: the types that have a trait of this name, each with the file of its `impl`.
+    pub(super) rust_impls: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
+    pub(super) rust_traits: &'a HashSet<&'a str>,
     pub(super) subclasses_below: SubclassesBelow<'a>,
     pub(super) class_bases: &'a HashMap<&'a str, Vec<(i64, &'a str, Vec<&'a str>)>>,
     pub(super) resolved_bases_by_sym_id: &'a HashMap<i64, Vec<i64>>,
@@ -312,22 +315,16 @@ impl<'a> Repo<'a> {
         })
     }
 
+    /// Rust: a type with the traits of its type parameters that the repo has.
+    pub(super) fn open_bounds(&self, ty: &str) -> String {
+        crate::rust_types::open_bounds(ty, |name| self.rust_traits.contains(name))
+    }
+
     /// Whether a class or one of its bases has a member `name`, a function in a field included.
     fn has_member(&self, class: i64, name: &str, lang: Language) -> bool {
-        self.finds_member(class, name, lang, false)
-    }
-
-    /// As `has_member`, or it may have an abstract one, which Rust does not index.
-    fn may_have_member(&self, class: i64, name: &str, lang: Language) -> bool {
-        self.finds_member(class, name, lang, true)
-    }
-
-    fn finds_member(&self, class: i64, name: &str, lang: Language, or_abstract: bool) -> bool {
         let has_it = |id: i64| {
             let Some(sym) = self.sym_by_id.get(&id) else { return false };
-            let is_abstract = or_abstract && sym.kind == SymbolKind::Trait;
             self.methods_by_class_id.contains_key(&(id, name))
-                || (is_abstract && lang == Language::Rust && id == class)
                 || (lang != Language::Java
                     && (self.field_type_by_owner.contains_key(&(sym.name(), name))
                         || self.go.field(sym.file_id, sym.name(), name).is_some()
@@ -1360,6 +1357,7 @@ impl<'c, 'a> Call<'c, 'a> {
         match self.file.src_file.language {
             Language::Swift => swift_plain(ty, self.file.known_class_names, swift_aliases),
             Language::Kotlin => kotlin_aliases.get(ty).copied().unwrap_or(ty),
+            Language::Rust => crate::rust_types::open_result(ty, |name| self.file.known_class_names.contains(name)),
             _ => ty,
         }
     }
@@ -1443,12 +1441,20 @@ pub(super) fn resolve_file<'a>(
     let Ok(calls) = crate::callblob::calls_borrowed(call_blob) else {
         return None;
     };
+    let opened: Vec<String>;
     let mut decoded_fn_scopes: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
     if !bind_blob.is_empty() {
         let _ = crate::store::bindblob::decode_borrowed_into(
             bind_blob,
             &mut decoded_fn_scopes,
         );
+    }
+    if src_file.language == Language::Rust {
+        let has_bound = |ty: &&str| ty.contains(crate::rust_types::BOUND);
+        let types = decoded_fn_scopes.values().flat_map(|scope| scope.values().copied());
+        opened = types.filter(has_bound).map(|ty| repo.open_bounds(ty)).collect();
+        let types = decoded_fn_scopes.values_mut().flat_map(|scope| scope.values_mut());
+        types.filter(|ty| has_bound(ty)).zip(&opened).for_each(|(ty, opened)| *ty = opened);
     }
     let file_fn_scopes = (!decoded_fn_scopes.is_empty()).then_some(&decoded_fn_scopes);
     // Grown as edges resolve: most calls resolve to nothing, so one slot per call would

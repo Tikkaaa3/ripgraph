@@ -1084,6 +1084,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let language_of = |fid: &i64| file_by_id.get(fid).map_or(Language::Unknown, |f| f.language);
     let classes_of = |fid: &i64| known_class_names.of(language_of(fid));
     let is_swift = |fid: &i64| file_by_id.get(fid).is_some_and(|f| f.language == Language::Swift);
+    let is_rust = |fid: &i64| language_of(fid) == Language::Rust;
+    let rust_traits: HashSet<&str> = symbols.iter().filter(|s| s.kind == SymbolKind::Trait && is_rust(&s.file_id)).map(|s| s.name()).collect();
+    let mut raw_field_types = raw_field_types;
+    let is_rust_class = |name: &str| known_class_names.of(Language::Rust).contains(name);
+    for (_, _, _, ty) in raw_field_types.iter_mut().filter(|row| is_rust(&row.0) && row.3.contains(crate::rust_types::BOUND)) {
+        *ty = crate::rust_types::open_bounds(ty, |name| rust_traits.contains(name));
+    }
     for (fid, owner, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_swift(&f.0)) {
         swift_aliases.entry(short_type_name(owner)).or_default().push((*fid, owner, ty));
         let names = swift_alias_names.entry(short_type_name(ty)).or_default();
@@ -1118,6 +1125,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let kotlin_type = |fid: &i64, ty: &'_ str| kotlin_aliases.get(ty).copied().filter(|_| is_kotlin(fid));
     // `extension Store: Client.Delegate` with `typealias Delegate = ClientDelegate` in `Client`.
     let mut raw_supertypes = raw_supertypes;
+    // Rust: `impl Serialize for Unit` with the trait of a library says nothing about the repo.
+    raw_supertypes.retain(|(fid, _, base)| !is_rust(fid) || rust_traits.contains(base.as_str()));
     for (_, _, base) in raw_supertypes.iter_mut().filter(|row| !kotlin_aliases.is_empty() && is_kotlin(&row.0)) {
         if let Some(ty) = kotlin_aliases.get(base.as_str()) {
             *base = ty.to_string();
@@ -1153,6 +1162,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         }
         let fty = if fty.contains("::") && is_swift(fid) { calls::swift_plain(fty, known_class_names.of(Language::Swift), &swift_aliases) } else { fty };
         let fty = kotlin_type(fid, fty).unwrap_or(fty);
+        let fty = if is_rust(fid) { crate::rust_types::open_result(fty, is_rust_class) } else { fty };
         if fname == "=" {
             if file_by_id.get(fid).is_some_and(|f| f.language.is_c()) {
                 cpp_names.add(*fid, owner, fty);
@@ -3030,7 +3040,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
             let (own_types, types_of_base) = base_types.get(at).copied().unwrap_or((0, 0));
             let twin = methods_by_class_id.twin_with(*file_id, sym_qname, own_types);
-            let src_sym = twin.or_else(|| sym_by_file_qname.get(&(*file_id, sym_qname.as_str())).copied());
+            let mut src_sym = twin.or_else(|| sym_by_file_qname.get(&(*file_id, sym_qname.as_str())).copied());
+            // `impl Store for Disk` with a `Disk` that the file imports.
+            if src_sym.is_none() && is_rust(file_id) {
+                let imported = import_bindings.get(file_id).and_then(|binds| binds.get(sym_qname.as_str()));
+                let found = imported.and_then(|(fid, name)| {
+                    let name = name.as_deref().unwrap_or(sym_qname);
+                    resolve_through_barrels(fid, name, &syms_by_file_name, &barrel_star, &barrel_named, &mut barrel_cache)
+                });
+                src_sym = found.and_then(|(_, id)| sym_by_id.get(&id).copied()).filter(|s| is_class_like(s));
+            }
             let src_sym_id = src_sym.map(|s| s.id);
             let src_line = src_sym.map(|s| s.start_line as usize);
             let file_id = extended_in.unwrap_or(file_id);
@@ -3292,6 +3311,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     }
                 }
             }
+            scoped_chosen.retain(|s| s.kind == SymbolKind::Trait || !is_rust(file_id));
             let (chosen, inh_weight) = if !scoped_chosen.is_empty() {
                 (scoped_chosen, 0.94)
             } else if let Some(targets) = syms_by_name.get(short_sup) {
@@ -3305,7 +3325,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 (Some(sf), Some(df)) => {
                                     languages_compatible(sf.language, df.language)
                                         && (sf.language != Language::Rust
-                                            || rust_ws.can_reach(&sf.path, &df.path, src_is_t))
+                                            || s.kind == SymbolKind::Trait && rust_ws.can_reach(&sf.path, &df.path, src_is_t))
                                 }
                                 _ => false,
                             }
@@ -3372,8 +3392,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         s_entry.push(sid);
                     }
                 }
-                // A stored link belongs to the file of the class, which a sync may not read.
-                if extended_in.is_some() {
+                // A stored link belongs to the file of the class, which a sync may not read. In Rust it comes from the
+                // use of the trait, which has the line (`link_type_ref`).
+                if extended_in.is_some() || is_rust(file_id) {
                     continue;
                 }
                 inh_edges.push(ResolvedEdge {
@@ -3558,7 +3579,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // Kotlin: what the overloads of a method give, when that is not the same.
     let mut kotlin_overloads: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
     // Java, Kotlin: methods that return the type they are called on (`B setFile(..)` of
-    // `AbstractBuilder<T, B extends AbstractBuilder<T, B>>`), by owner and name.
+    // `AbstractBuilder<T, B extends AbstractBuilder<T, B>>`), by owner and name. Rust: those of a trait that
+    // return `Self`.
     let mut returns_receiver: HashSet<(&str, &str)> = HashSet::new();
     // Return types of free functions only (no owner): `redirect()->route()` in PHP.
     let mut free_fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
@@ -3594,7 +3616,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     .unwrap_or(false)
                 {
                     rty = clean_owner;
-                    if file_by_id.get(file_id).is_some_and(|f| f.language.is_jvm()) {
+                    if file_by_id.get(file_id).is_some_and(|f| f.language.is_jvm()) || is_rust(file_id) && rust_traits.contains(clean_owner) {
                         returns_receiver.insert((clean_owner, name));
                     }
                 } else {
@@ -3686,6 +3708,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
     for subs in subclasses_by_base.values_mut() {
         subs.sort_unstable();
+    }
+
+    let mut rust_impls: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
+    for (fid, class, of) in raw_supertypes.iter().filter(|row| is_rust(&row.0)) {
+        rust_impls.entry(of).or_default().push((*fid, class));
     }
 
     let mut py_property_ids: HashSet<i64> = HashSet::new();
@@ -3802,6 +3829,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         supertypes_by_class: &supertypes_by_class,
         subclasses_by_base: &subclasses_by_base,
         subclasses_below: SubclassesBelow::default(),
+        rust_impls: &rust_impls,
+        rust_traits: &rust_traits,
         go_shapes: &headers,
         go_targets: GoTargets::default(),
         class_bases: &class_bases,

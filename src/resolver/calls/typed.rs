@@ -109,6 +109,7 @@ pub(super) fn on_type<'a>(
         in_class(cx, cls, &clean_type, ty_src, found, barrel_cache);
     } else if !is_library_call {
         in_types_named(cx, &clean_type, found);
+        cx.keep_traits_in_scope(&clean_type, found, barrel_cache);
     }
     on_enum_case(cx, &clean_type, lex_cls, found);
     if let Some(class) = lex_cls.filter(|_| found.resolved.is_empty()) {
@@ -140,7 +141,10 @@ pub(super) fn on_type<'a>(
     // never fall through to untyped Priority 2d or Priority 5 and match an unrelated repo method!
     // A guessed external type blocks them too, except in PHP, where a closure
     // parameter or chain typed by name only is often the wrong class.
+    // Rust: the `index.val` of a `Value<T>` is a `String` for one caller and something else for the next.
+    let is_given = clean_type.ends_with(crate::rust_types::BOUND) && cx.path.is_some_and(|path| !path.starts_with("self."));
     if found.resolved.is_empty()
+        && !is_given
         && (ty_src != TySource::Guess || src_file.language != Language::Php)
         && clean_type
             .chars()
@@ -149,7 +153,7 @@ pub(super) fn on_type<'a>(
             .unwrap_or(false)
         // A type that is only a guess is no better known because just another language has its name.
         && !syms_by_name.get(clean_type.as_str()).into_iter().flatten().any(|s| ty_src == TySource::Guess || cx.file.can_mean(s))
-        && !supertypes_by_class.contains_key(clean_type.as_str())
+        && (src_file.language == Language::Rust || !supertypes_by_class.contains_key(clean_type.as_str()))
     {
         // Rust, Java and Kotlin only: in Swift a local of a library type (`let
         // container = try decoder.container(...)`) and in JS a DOM object
@@ -493,6 +497,12 @@ fn receiver_type<'a>(
         let from = cx.file.file_imp_binds.and_then(|binds| binds.get(class)).map_or(*file_id, |(from, _)| from);
         repo.rust_external_bindings.get(&from).filter(|names| names.contains(class)).map(|_| (class, more.is_empty()))
     };
+    // `impl CommandExt for Command` gives it a method.
+    let has_trait = |class: &str| {
+        let is_class = || cx.path.and_then(|path| cx.path_type(path, caller_owner_ref, 0)).is_some_and(|ty| ty == class);
+        repo.traits_with(class, callee_name.as_str()).next().is_some() && is_class()
+    };
+    let outside_class = || outside_class().filter(|(class, _)| !has_trait(class));
     if let Some((class, is_only)) = outside_class().filter(|_| found.resolved.is_empty() && !found.has_known_external_type) {
         found.has_known_external_type = true;
         found.external_type_unproven = !is_only || cx.file.outside(&[class]) != CallResult::Outside;
@@ -1021,13 +1031,18 @@ pub(super) fn in_class<'a>(
     if let Some(mlist) =
         methods_by_class_id.get(&(cls.id, callee_name.as_str()))
     {
-        let matched: Vec<&ResolverSymbol> = mlist
+        let mut matched: Vec<&ResolverSymbol> = mlist
             .iter()
             .copied()
             .filter(|dst| {
                 !cx.closed_here(dst) && cx.takes(dst)
             })
             .collect();
+        // Rust: a type's own `arg` comes before the one that it has for a trait, which is never `pub`.
+        let is_own = |m: &&ResolverSymbol| m.exported || m.is_pub_vis();
+        if src_file.language == Language::Rust && matched.iter().any(is_own) {
+            matched.retain(is_own);
+        }
         // Java same-arity overloads (`IOUtils.consume(in)` for `consume(InputStream)`
         // and `consume(Reader)`): the one the arguments prove. Otherwise up to
         // three are all linked and marked ambiguous, so coverage reads partial;
@@ -1057,8 +1072,11 @@ pub(super) fn in_class<'a>(
     in_other_files(cx, cls, clean_type, found);
     // Walk ONLY this exact class's resolved base `sym_id`s (never another file's `Model`!)
     if found.resolved.is_empty() && !found.java_own_overloads {
+        let needs_trait = src_file.language == Language::Rust && cls.kind != SymbolKind::Trait;
         for dst in repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)) {
-            found.resolved.push((dst, 0.92, "typed_recv_inherited"));
+            if !needs_trait || cx.sees_method(dst, true, barrel_cache) {
+                found.resolved.push((dst, 0.92, "typed_recv_inherited"));
+            }
         }
     }
     if found.resolved.is_empty() && src_file.language == Language::Kotlin {
@@ -1099,6 +1117,11 @@ fn in_other_files<'a>(
                 .get(&cls.file_id)
                 .map(|f| f.path.as_str())
                 .unwrap_or("");
+            // Rust: an `enum Source` has nothing of the `trait Source` of another file.
+            let of_trait = |s: &ResolverSymbol| {
+                let owner = s.qualified_name().rsplit_once_cc().and_then(|(owner, _)| repo.sym_by_file_qname.get(&(s.file_id, owner)));
+                cls.kind != SymbolKind::Trait && owner.is_some_and(|owner| owner.kind == SymbolKind::Trait)
+            };
             let mut same_scope: Vec<&&ResolverSymbol> = list
                 .iter()
                 .filter(|s| {
@@ -1106,7 +1129,8 @@ fn in_other_files<'a>(
                         .get(&s.file_id)
                         .map(|f| f.path.as_str())
                         .unwrap_or("");
-                    cx.file.extension_visible(s)
+                    !(src_file.language == Language::Rust && of_trait(s))
+                        && cx.file.extension_visible(s)
                         && cx.fits_args(s)
                         && cx.takes_types(s)
                         && (s.file_id == cls.file_id
@@ -1238,6 +1262,58 @@ pub(super) fn behind_pointer<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     }
 }
 
+impl<'a> Repo<'a> {
+    /// Rust: the traits of the repo with a method `name` that a type has, each with the file of its `impl`.
+    pub(super) fn traits_with<'n>(&'n self, ty: &'n str, name: &'n str) -> impl Iterator<Item = (i64, &'a ResolverSymbol)> + use<'n, 'a> {
+        let short = ty.rsplit_cc().next().unwrap_or(ty);
+        let rows = self.class_bases.get(short).into_iter().flatten().filter(move |(_, of, _)| *of == ty);
+        rows.flat_map(move |(file, _, traits)| {
+            let named = traits.iter().flat_map(|of| self.syms_by_name.get(*of).into_iter().flatten().copied());
+            let has_it = move |of: &&ResolverSymbol| of.kind == SymbolKind::Trait && self.methods_by_class_id.contains_key(&(of.id, name));
+            named.filter(has_it).map(|of| (*file, of))
+        })
+    }
+}
+
+impl<'a> Call<'_, 'a> {
+    /// Rust: a type of a library has from the repo only the methods of the traits that the file sees, and none that it has
+    /// itself. So does one that a macro of the repo declares, whose own methods are in an `impl` without a trait.
+    fn keep_traits_in_scope(&self, ty: &str, found: &mut Found<'a>, barrel_cache: &mut BarrelCache) {
+        let &File { repo, src_file, known_class_names, .. } = self.file;
+        if src_file.language != Language::Rust || found.resolved.is_empty() || known_class_names.contains(ty) {
+            return;
+        }
+        let own = format!("{}{}", crate::parser::RUST_OWN, self.callee_name.as_str());
+        let has_it = repo.field_type_by_owner.contains_key(&(ty, own.as_str()));
+        found.resolved.retain(|(method, ..)| self.sees_method(method, !has_it, barrel_cache));
+    }
+
+    /// Rust: whether the file sees the trait that declares a method, or that gives it to a type. Without `or_trait` only a
+    /// method of the type itself counts.
+    fn sees_method(&self, method: &ResolverSymbol, or_trait: bool, barrel_cache: &mut BarrelCache) -> bool {
+        let repo = self.file.repo;
+        let Some((owner, name)) = method.qualified_name().rsplit_once_cc() else { return false };
+        if let Some(of) = repo.sym_by_file_qname.get(&(method.file_id, owner)) {
+            return of.kind != SymbolKind::Trait || or_trait && self.sees_trait(of, barrel_cache);
+        }
+        let mut traits = repo.traits_with(owner, name).filter(|(file, _)| *file == method.file_id).map(|(_, of)| of).peekable();
+        let is_own = method.exported || method.is_pub_vis() || traits.peek().is_none();
+        is_own || or_trait && traits.any(|of| self.sees_trait(of, barrel_cache))
+    }
+
+    fn sees_trait(&self, of: &ResolverSymbol, barrel_cache: &mut BarrelCache) -> bool {
+        let &File { repo, file_id, file_imports, .. } = self.file;
+        let &Repo { syms_by_file_name, star_imported_files, barrel_star, barrel_named, .. } = repo;
+        let mut stars = star_imported_files.get(file_id).into_iter().flatten();
+        of.file_id == *file_id
+            || file_imports.is_some_and(|files| files.contains(&of.file_id))
+            || stars.any(|star| {
+                let found = resolve_through_barrels(*star, of.name(), syms_by_file_name, barrel_star, barrel_named, barrel_cache);
+                found.is_some_and(|(_, id)| id == of.id)
+            })
+    }
+}
+
 /// Rust: a default method of a trait in scope.
 fn in_rust_traits<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>, barrel_cache: &mut BarrelCache) {
     let &Call { file, ref callee_name, arg_count, .. } = cx;
@@ -1256,7 +1332,7 @@ fn in_rust_traits<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>, barrel_cache: &m
                 sym_by_file_qname
                     .get(&(m.file_id, owner))
                     .is_some_and(|o| o.kind == SymbolKind::Trait)
-            }) && arg_count.map_or(true, |k| m.matches_arity(k))
+            }) && !m.is_abstract && arg_count.map_or(true, |k| m.matches_arity(k))
         };
         let mut in_scope: Vec<&ResolverSymbol> = Vec::new();
         for fid in std::iter::once(file_id)

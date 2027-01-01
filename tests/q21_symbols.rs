@@ -887,3 +887,380 @@ fn a_go_interface_method_is_a_symbol_and_never_dead() {
     let dead: Vec<&str> = dead.filter(|s| s.kind == ripgraph::model::SymbolKind::Method).map(|s| s.qualified_name.as_str()).collect();
     assert_eq!(dead, ["T0::Stop"]);
 }
+
+const RUST_STORE: &str = "\
+pub trait Store {
+    fn save(&self);
+    fn load(&self) -> u32 {
+        1
+    }
+    fn opened(self) -> Self
+    where
+        Self: Sized;
+}
+
+pub struct Disk;
+
+impl Disk {
+    pub fn size(&self) -> u32 {
+        2
+    }
+}
+
+impl Store for Disk {
+    fn save(&self) {}
+    fn opened(self) -> Self {
+        self
+    }
+}
+
+pub struct Pen;
+
+impl Pen {
+    pub fn save(&self) {}
+}
+
+extern \"C\" {
+    fn strlen(text: *const u8) -> usize;
+}
+";
+
+#[test]
+fn a_rust_trait_method_without_a_body_is_a_symbol_and_never_dead() {
+    let many: String = (0..11).map(|at| format!("\npub struct T{at};\n\nimpl Stage for T{at} {{\n    fn run(&self) {{}}\n}}\n")).collect();
+    let app = format!("pub trait Stage {{\n    fn run(&self);\n    fn unused(&self);\n}}\n\nfn start(stage: &dyn Stage) {{\n    stage.run();\n}}\n{many}\nimpl T0 {{\n    fn stop(&self) {{}}\n}}\n");
+    let p = project(&[("Cargo.toml", "[package]\nname = \"app\"\n"), ("src/store.rs", RUST_STORE), ("src/lib.rs", &app)]);
+    let store = ["Store:1", "Store::save:2", "Store::load:3", "Store::opened:6", "Disk:11", "Disk::size:14", "Disk::save:20", "Disk::opened:21", "Pen:26", "Pen::save:29"];
+    assert_eq!(p.symbols("src/store.rs"), store, "a function of another language is not one of the repo");
+    assert_eq!(p.links("src/lib.rs", 7), ["src/lib.rs:Stage::run:2"], "too many types to name them");
+    let result = p.1.raw_calls().unwrap().into_iter().find(|call| call.callee == "run").unwrap().result;
+    assert_eq!(result, ripgraph::call_result::CallResult::Capped);
+    let (dead, ..) = p.1.compute_dead_code_sql(None, true, None).unwrap();
+    let dead = dead.unused.iter().chain(&dead.exported_unused).map(|e| &e.symbol);
+    let dead: Vec<&str> = dead.filter(|s| s.file_path == "src/lib.rs" && s.name != "start").map(|s| s.qualified_name.as_str()).collect();
+    assert!(dead.contains(&"T0::stop") && !dead.iter().any(|name| name.starts_with("Stage") || name.ends_with("::run")), "{dead:?}");
+}
+
+#[test]
+fn a_call_on_a_rust_trait_reaches_the_types_that_have_it() {
+    let app = "\
+use crate::store::{Disk, Store};
+use std::fmt::Display;
+
+pub struct Core<S, T> {
+    store: S,
+    all: Vec<S>,
+    value: T,
+}
+
+impl<S: Store, T: Display> Core<S, T> {
+    fn run(&self) {
+        self.store.save();
+        self.all[0].save();
+        self.value.size();
+    }
+}
+
+impl<S, T> Core<S, T> {
+    fn new(store: S, value: T) -> Self {
+        Core { store, all: Vec::new(), value }
+    }
+}
+
+fn of_trait(any: &dyn Store, boxed: Box<dyn Store>, disk: Disk) {
+    any.save();
+    boxed.load();
+    disk.load();
+    disk.save();
+    disk.opened().size();
+}
+
+fn of_parameter<S: Clone + Store, I, G>(one: &S, many: I, make: impl Fn() -> G)
+where
+    I: IntoIterator<Item = G>,
+    G: AsRef<Disk> + Send,
+{
+    one.save();
+    for each in many {
+        each.size();
+    }
+}
+";
+    let near = "\
+use serde::de::Visitor;
+
+pub struct T;
+
+impl T {
+    pub fn get(&self) {}
+}
+
+pub struct Value<T> {
+    inner: T,
+}
+
+fn of_library<V: Visitor>(visitor: V) {
+    visitor.visit();
+}
+
+fn of_any<T>(value: T, held: Value<T>) {
+    value.get();
+}
+";
+    let p = project(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        ("src/lib.rs", "pub mod app;\npub mod near;\npub mod store;\npub mod visit;\n"),
+        ("src/store.rs", RUST_STORE),
+        ("src/visit.rs", "pub struct Visitor;\n\nimpl Visitor {\n    pub fn visit(&self) {}\n}\n"),
+        ("src/app.rs", app),
+        ("src/near.rs", near),
+    ]);
+    let at = |text: &str| p.links_at("src/app.rs", text);
+    let save = ["src/store.rs:Disk::save", "src/store.rs:Store::save"];
+    assert_eq!(at("any.save"), save, "and not the one of `Pen`");
+    assert_eq!(at("self.store.save"), save, "a type parameter has the trait of the `impl` block");
+    assert_eq!(at("self.all[0].save"), save);
+    assert_eq!(at("one.save"), save);
+    assert_eq!(at("each.size"), ["src/store.rs:Disk::size"], "the parameter in the bound of another one");
+    assert_eq!(at("self.value.size"), [""; 0], "`Display` is no trait of the repo");
+    assert_eq!(at("boxed.load"), ["src/store.rs:Store::load"]);
+    assert_eq!(at("disk.load"), ["src/store.rs:Store::load"], "the type has none itself");
+    assert_eq!(at("disk.save"), ["src/store.rs:Disk::save"]);
+    assert_eq!(at("disk.opened"), ["src/store.rs:Disk::opened", "src/store.rs:Disk::size"]);
+    let near = |text: &str| p.links_at("src/near.rs", text);
+    assert_eq!(near("visitor.visit"), [""; 0], "a `struct` with the name of a trait of a library");
+    assert_eq!(near("value.get"), [""; 0], "a `struct` with the name of the type parameter");
+}
+
+#[test]
+fn a_library_type_has_the_methods_of_a_rust_trait_in_scope() {
+    let ext = "\
+use std::process::Command;
+
+pub trait CommandExt: Sized {
+    fn line(self, text: &str) -> Self {
+        self.word(text)
+    }
+    fn word(self, text: &str) -> Self;
+    fn quiet(self) -> Self;
+}
+
+impl CommandExt for Command {
+    fn word(self, text: &str) -> Self {
+        self.word(text)
+    }
+    fn quiet(self) -> Self {
+        self
+    }
+}
+
+pub struct Execs;
+
+impl Execs {
+    pub fn word(&mut self, text: &str) -> &mut Self {
+        self
+    }
+}
+
+impl CommandExt for &mut Execs {
+    fn word(self, text: &str) -> Self {
+        self.word(text)
+    }
+    fn quiet(self) -> Self {
+        self
+    }
+}
+
+macro_rules! rooted {
+    ($name:ident) => {
+        pub struct $name(String);
+    };
+}
+
+rooted!(Root);
+
+impl Root {
+    pub fn resolve(&self) -> String {
+        String::new()
+    }
+}
+
+pub trait Resolve {
+    fn resolve(&self) -> String;
+}
+
+impl Resolve for Root {
+    fn resolve(&self) -> String {
+        self.resolve()
+    }
+}
+";
+    let app = "\
+use crate::ext::{CommandExt, Execs, Resolve, Root};
+use std::process::Command;
+
+fn run(execs: &mut Execs, root: &Root) {
+    Command::new(\"a\").line(\"b\").quiet();
+    Command::new(\"a\").word(\"b\");
+    execs.word(\"c\");
+    execs.line(\"d\");
+    root.resolve();
+}
+";
+    let p = project(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        ("src/lib.rs", "pub mod app;\npub mod ext;\npub mod far;\n"),
+        ("src/ext.rs", ext),
+        ("src/app.rs", app),
+        ("src/far.rs", "use std::process::Command;\n\nfn run() {\n    Command::new(\"a\").line(\"b\");\n}\n"),
+    ]);
+    assert_eq!(p.links("src/app.rs", 5), ["src/ext.rs:Command::quiet:15", "src/ext.rs:CommandExt::line:4"], "`line` gives a `Command` again");
+    assert_eq!(p.links("src/app.rs", 6), [""; 0], "a `Command` has a `word` itself, as the one of the trait shows");
+    assert_eq!(p.links("src/app.rs", 7), ["src/ext.rs:Execs::word:23"], "its own one comes before that of the trait");
+    assert_eq!(p.links("src/app.rs", 8), ["src/ext.rs:CommandExt::line:4"]);
+    assert_eq!(p.links("src/app.rs", 9), ["src/ext.rs:Root::resolve:46"], "a macro declares the type");
+    assert_eq!(p.links("src/far.rs", 4), [""; 0], "the file does not see the trait");
+    let word = ["src/ext.rs:Command::word:12", "src/ext.rs:CommandExt::word:7", "src/ext.rs:Execs::word:29"];
+    assert_eq!(p.links("src/ext.rs", 5), word);
+}
+
+#[test]
+fn a_rust_type_has_nothing_of_a_trait_with_its_name_in_another_file() {
+    let editor = "\
+pub struct PathSource;
+
+impl PathSource {
+    pub fn id(&self) -> u32 {
+        2
+    }
+}
+
+pub enum Source {
+    Path(PathSource),
+    Other,
+}
+
+pub struct Dependency {
+    pub source: Source,
+}
+
+impl Dependency {
+    pub fn id_of(&self) -> u32 {
+        match &self.source {
+            Source::Path(source) => source.id(),
+            Source::Other => 1,
+        }
+    }
+}
+";
+    let source = "pub trait Source {\n    fn id(&self) -> u32;\n}\n\npub struct Git;\n\nimpl Source for Git {\n    fn id(&self) -> u32 {\n        1\n    }\n}\n\nfn show(source: &dyn Source) {\n    source.id();\n}\n";
+    let p = project(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        ("src/lib.rs", "pub mod editor;\npub mod source;\n"),
+        ("src/editor.rs", editor),
+        ("src/source.rs", source),
+    ]);
+    assert_eq!(p.links_at("src/source.rs", "source.id()"), ["src/source.rs:Git::id", "src/source.rs:Source::id"]);
+    let links = p.links_at("src/editor.rs", "source.id()");
+    assert!(!links.iter().any(|link| link.starts_with("src/source.rs")), "{links:?}");
+}
+
+#[test]
+fn a_rust_type_has_the_traits_of_its_impl_blocks() {
+    let p = project(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        ("src/lib.rs", "pub mod disk;\npub mod far;\npub mod show;\npub mod store;\n"),
+        ("src/store.rs", RUST_STORE),
+        ("src/disk.rs", "pub struct Cloud<T>(T);\n"),
+        ("src/show.rs", "pub struct Display;\n"),
+        ("src/far.rs", "use crate::disk::Cloud;\nuse crate::store::Store;\nuse std::fmt::Display;\n\nimpl<T: Clone> Store for Cloud<T> {\n    fn save(&self) {}\n}\n\nimpl<T> Display for Cloud<T> {\n}\n"),
+    ]);
+    let symbols = p.1.all_symbols().unwrap();
+    let name = |id: Option<i64>| symbols.iter().find(|s| Some(s.id) == id).map_or("", |s| s.qualified_name.as_str());
+    let edges = p.1.all_edges().unwrap();
+    let bases = edges.iter().filter(|e| e.kind == ripgraph::model::EdgeKind::Inherits);
+    let mut bases: Vec<String> = bases.map(|e| format!("{} {} {}:{}", name(e.src_symbol_id), name(e.dst_symbol_id), p.path(e.src_file_id), e.line.unwrap_or(0))).collect();
+    bases.sort();
+    assert_eq!(bases, ["Cloud Store src/far.rs:5", "Disk Store src/store.rs:19"]);
+}
+
+#[test]
+fn a_rust_type_parameter_is_what_its_bounds_say() {
+    let app = "\
+use crate::unit::{Glob, IntoUrl, Packages, Result, Unit, Value};
+
+fn each<I, G>(globs: I)
+where
+    I: IntoIterator<Item = G>,
+    G: AsRef<Glob>,
+{
+    for glob in globs {
+        glob.as_ref().matches();
+    }
+}
+
+fn with<F>(mut make: F)
+where
+    F: FnMut(&str) -> Result<Vec<Unit>>,
+{
+    for unit in make(\"a\").unwrap() {
+        unit.build();
+    }
+}
+
+fn of_value(index: Value<String>, url: String) {
+    index.val.into_url();
+}
+
+fn of_closure(make: impl Fn() -> Packages) {
+    make().build();
+}
+";
+    let unit = "\
+pub type Result<T> = std::result::Result<T, String>;
+
+pub struct Glob;
+
+impl Glob {
+    pub fn matches(&self) {}
+}
+
+pub struct Unit;
+
+impl Unit {
+    pub fn build(&self) {}
+}
+
+pub struct Packages;
+
+impl Packages {
+    pub fn build(&self) {}
+}
+
+pub struct Value<T> {
+    pub val: T,
+}
+
+pub trait IntoUrl {
+    fn into_url(self) -> Result<String>;
+}
+
+impl<'a> IntoUrl for &'a str {
+    fn into_url(self) -> Result<String> {
+        Ok(String::new())
+    }
+}
+";
+    let p = project(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        ("src/lib.rs", "pub mod app;\npub mod unit;\n"),
+        ("src/unit.rs", unit),
+        ("src/app.rs", app),
+    ]);
+    let at = |text: &str| p.links_at("src/app.rs", text);
+    assert_eq!(at("glob.as_ref().matches"), ["src/unit.rs:Glob::matches"]);
+    assert_eq!(at("unit.build"), ["src/unit.rs:Unit::build"]);
+    assert_eq!(at("make().build"), ["src/unit.rs:Packages::build"]);
+    // What the field is depends on the caller.
+    assert_eq!(at("index.val.into_url"), ["src/unit.rs:str::into_url"]);
+}

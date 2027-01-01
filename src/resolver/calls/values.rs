@@ -19,6 +19,7 @@ impl<'c, 'a> Call<'c, 'a> {
         let first = steps.next().filter(|first| !first.is_empty())?;
         let is_class = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase()) && self.file.known_class_names.contains(name);
         let mut ty = match first.strip_suffix("()") {
+            _ if first.starts_with('=') && src_file.language == Language::Rust => self.file.repo.open_bounds(&first[1..]),
             _ if first.starts_with('=') => first[1..].to_string(),
             None if matches!(first, "self" | "this" | "cls" | "Self") => owner?.to_string(),
             None => match self.lookup_recv_bind(first) {
@@ -41,7 +42,7 @@ impl<'c, 'a> Call<'c, 'a> {
                 None if is_class(name) => name.to_string(),
                 // `let run = |x| -> Report { .. }`, not `let matcher = matcher("a").build();`
                 None if src_file.language == Language::Rust => {
-                    let closure = || self.bound_type(self.lookup_local_bind(name)?, owner, depth);
+                    let closure = || self.bound_type(self.plain_bind(self.lookup_local_bind(name)?), owner, depth);
                     self.function_result(name).or_else(closure)?
                 }
                 // `Concrete = Model[int]` and `Concrete()`.
@@ -156,6 +157,12 @@ impl<'c, 'a> Call<'c, 'a> {
         let short = class.rsplit_cc().next().unwrap_or(class);
         let sure = |(ty, src): (&str, TySource)| (src == TySource::Hierarchy).then(|| ty.to_string());
         let result = |name: &str| {
+            // Rust: `fn arg_line(self, ..) -> Self` of a trait gives the type that has the trait.
+            let is_own = || repo.fn_return_type_by_owner.contains_key(&(short, name));
+            let of_trait = |class: &&str| repo.returns_receiver.contains(&(*class, name));
+            if src_file.language == Language::Rust && !is_own() && recv_types.above(class).iter().any(of_trait) {
+                return Some(class.to_string());
+            }
             let is_sure = !fn_return_owner_conflicts.contains(&(short, name));
             let own = repo.fn_return_paths.get(&(short, name)).filter(|_| is_sure);
             if let Some(path) = own {

@@ -120,7 +120,7 @@ impl GraphStore {
                         inputs.items.entry(last_segment(&owner).to_owned()).or_default().push((file, ty));
                         continue;
                     }
-                    let field = field.trim_start_lit(crate::parser::CPP_CLASS_LIKE_FIELD).trim_start_lit(crate::parser::RETURNED).to_owned();
+                    let field = field.trim_start_lit(crate::parser::CPP_CLASS_LIKE_FIELD).trim_start_lit(crate::parser::RETURNED).trim_start_lit(crate::parser::RUST_OWN).to_owned();
                     inputs.receiver_types.entry(field).or_default().push((file, owner, ty));
                 }
                 for (var, ty) in decoded.module_bindings {

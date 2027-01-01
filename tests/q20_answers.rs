@@ -792,6 +792,29 @@ fn a_go_path_goes_through_an_interface() {
 }
 
 #[test]
+fn a_rust_path_goes_through_a_trait() {
+    let lib = "mod far;\n\npub trait Stage {\n    fn run(&self);\n    fn twice(&self) {\n        self.run();\n    }\n}\n\npub struct Twin;\n\nimpl Stage for Twin {\n    fn run(&self) {\n        near();\n    }\n}\n\nfn start(stage: &dyn Stage) {\n    stage.run();\n}\n\nfn of<S: Stage>(stage: S) {\n    stage.twice();\n}\n\nfn on(twin: &Twin) {\n    twin.twice();\n}\n\nfn near() {}\n";
+    let mut files = vec![
+        ("Cargo.toml".to_string(), "[package]\nname = \"app\"\n".to_string()),
+        ("src/lib.rs".to_string(), lib.to_string()),
+        ("src/far.rs".to_string(), "pub struct Twin;\n\nimpl Twin {\n    fn run(&self) {\n        hidden();\n    }\n}\n\nfn hidden() {}\n".to_string()),
+    ];
+    // The index has no links to so many.
+    for n in 1..=11 {
+        let text = format!("use crate::Stage;\n\npub struct Job{n};\n\nimpl Stage for Job{n} {{\n    fn run(&self) {{\n        step{n}();\n    }}\n}}\n\nfn step{n}() {{}}\n");
+        files.push((format!("src/job{n}.rs"), text));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let tmp = index(&files);
+    let way = |from, to| path(tmp.path(), from, to);
+    assert_eq!(way("start", "step7"), "start -> Stage::run@19 -> Job7::run (override) -> step7@7");
+    assert_eq!(way("of", "step7"), "of -> Stage::twice@23 -> Stage::run@6 -> Job7::run (override) -> step7@7");
+    assert_eq!(way("start", "near"), "start -> Stage::run@19 -> Twin::run (override) -> near@14");
+    // A type of that name in another file does not have the trait.
+    assert_eq!(way("start", "hidden"), "");
+}
+
+#[test]
 fn an_override_has_the_same_parameters() {
     let long = "string pathOfTheSourceFile, string pathOfTheTargetFile, IReadOnlyList<string> allowedExtensions, bool withCaseOfTheExtensions, bool withLinksToOtherFolders, bool deep";
     let tmp = index(&[

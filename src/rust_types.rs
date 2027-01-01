@@ -142,6 +142,58 @@ pub(crate) fn type_name(raw: &str) -> String {
     String::new()
 }
 
+/// Behind the name of a type parameter and of each of its traits: `S+Read+Sink+`. After `open_bounds` only a type parameter
+/// has it that has no trait of the repo.
+pub(crate) const BOUND: char = '+';
+
+/// What a type parameter with these bounds is for a call on it: `S+Sink+` for `S: Send + Sink`, `Path` for
+/// `S: AsRef<Path>` and `Iterator<Unit` for `S: Iterator<Item = Unit>`. What most types have is left out: `S+` for `S: Clone`.
+pub(crate) fn bound_type<'t>(parameter: &str, bounds: impl Iterator<Item = &'t str>) -> String {
+    let mut bound = format!("{parameter}{BOUND}");
+    for of in bounds {
+        let (path, given) = of.split_once('<').unwrap_or((of, ""));
+        let name = path.rsplit("::").next().unwrap_or(path).trim();
+        let is_common = matches!(
+            name,
+            "Send" | "Sync" | "Sized" | "Unpin" | "Copy" | "Clone" | "Default" | "Debug" | "Display" | "Hash" | "Eq" | "PartialEq"
+                | "Ord" | "PartialOrd" | "Any" | "ToString" | "UnwindSafe" | "RefUnwindSafe"
+        );
+        let held = given.strip_suffix('>').filter(|_| matches!(name, "AsRef" | "AsMut" | "Borrow" | "BorrowMut" | "Into"));
+        let ty = type_name(held.unwrap_or(of));
+        if is_common || ty.is_empty() || matches!(ty.as_str(), "Fn" | "FnMut" | "FnOnce") {
+            continue;
+        }
+        if ty != name {
+            return ty;
+        }
+        bound.push_str(name);
+        bound.push(BOUND);
+    }
+    bound
+}
+
+/// `Vec<Sink` for `Vec<S+Read+Sink+`: a type parameter is the first of its traits that is one of the repo. Without one it
+/// is `S+`, which is not the `struct S` of a test.
+pub(crate) fn open_bounds(ty: &str, is_trait: impl Fn(&str) -> bool) -> String {
+    let in_name = |c: char| c.is_alphanumeric() || c == '_' || c == BOUND;
+    let mut opened = String::with_capacity(ty.len());
+    for part in ty.split_inclusive(|c: char| !in_name(c)) {
+        let names = part.trim_end_matches(|c: char| !in_name(c));
+        let parameter = &names[..names.find(BOUND).map_or(names.len(), |at| at + 1)];
+        let traits = &names[parameter.len()..];
+        opened.push_str(traits.split(BOUND).find(|name| is_trait(name)).unwrap_or(parameter));
+        opened.push_str(&part[names.len()..]);
+    }
+    opened
+}
+
+/// `Package` for `CargoResult<Package`, when that is only a name: `type CargoResult<T> = Result<T, Error>`.
+pub(crate) fn open_result(ty: &str, is_class: impl Fn(&str) -> bool) -> &str {
+    let is_name = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let held = ty.split_once('<').filter(|(name, _)| name.ends_with("Result") && is_name(name) && !is_class(name));
+    held.map_or(ty, |(_, held)| held)
+}
+
 /// Methods of the standard library: a function of that name in the program says nothing about what they give.
 pub(crate) fn is_common_step(name: &str) -> bool {
     matches!(
@@ -245,6 +297,39 @@ pub(crate) fn step(ty: &str, step: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_type_parameter_is_the_first_of_its_traits_that_the_repo_has() {
+        for (bounds, bound) in [
+            (&[][..], "S+"),
+            (&["Send", "std::fmt::Debug", "'static"], "S+"),
+            (&["io::Read", "Clone", "crate::Sink"], "S+Read+Sink+"),
+            (&["AsRef<Path>"], "Path"),
+            (&["Into<Vec<Unit>>", "Sink"], "Vec<Unit"),
+            (&["IntoIterator<Item = G>"], "Iterator<G"),
+            (&["Send", "FnMut(&str) -> Report"], "Report"),
+            (&["Fn(&str)"], "S+"),
+        ] {
+            assert_eq!(bound_type("S", bounds.iter().copied()), bound, "{bounds:?}");
+        }
+        let is_trait = |name: &str| name == "Sink" || name == "Source";
+        for (ty, opened) in [
+            ("S+Read+Sink+", "Sink"),
+            ("S+Read+Sink+Source+", "Sink"),
+            ("S+Read+", "S+"),
+            ("S+", "S+"),
+            ("Sink", "Sink"),
+            ("Vec<S+Sink+", "Vec<Sink"),
+            ("Map<K+Hash+,V+Source+", "Map<K+,Source"),
+            ("S+Sink+@4-9;T+Source+@12-20", "Sink@4-9;Source@12-20"),
+        ] {
+            assert_eq!(open_bounds(ty, is_trait), opened, "{ty}");
+        }
+        let is_class = |name: &str| name == "TestResult";
+        for (ty, opened) in [("CargoResult<Package", "Package"), ("CargoResult<Vec<Package", "Vec<Package"), ("TestResult<Package", "TestResult<Package"), ("Vec<IoResult<Package", "Vec<IoResult<Package"), ("Package", "Package")] {
+            assert_eq!(open_result(ty, is_class), opened);
+        }
+    }
 
     #[test]
     fn a_type_is_named_by_what_a_call_on_it_reaches() {

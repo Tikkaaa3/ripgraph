@@ -592,6 +592,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
         (
             Language::Rust,
             "function_item"
+            | "function_signature_item"
             | "struct_item"
             | "enum_item"
             | "trait_item"

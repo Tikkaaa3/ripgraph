@@ -6035,7 +6035,7 @@ impl CodeGraph {
             }
             // Skip Python `if TYPE_CHECKING:` stubs, TypeScript ambient `declare` / `.d.ts` declarations,
             // computed runtime method names (`[self.staticMethodKey]`, `[Symbol.iterator]`),
-            // throwaway `_` names (`type _ = Assert<...>`), and interface method signatures.
+            // throwaway `_` names (`type _ = Assert<...>`), and the methods that an interface or a Rust trait declares.
             if crate::model::is_nested_sig(&s.signature)
                 || s.signature.starts_with("@type_checking ")
                 || s.signature.contains("@registered ")
@@ -6045,6 +6045,7 @@ impl CodeGraph {
                     && (s.signature.starts_with("override ")
                         || s.signature.contains(" override ")))
                 || s.file_path.ends_with(".d.ts")
+                || (s.kind == SymbolKind::Method && s.file_path.ends_with(".rs") && s.signature.ends_with(';'))
                 || s.name == "_"
                 || (s.name.starts_with('[') && s.name.ends_with(']'))
             {

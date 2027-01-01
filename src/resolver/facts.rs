@@ -167,6 +167,7 @@ pub(super) fn languages_compatible(a: Language, b: Language) -> bool {
 /// is the receiver's own text (`Files.copy(..)`), not a declared type.
 pub(super) fn names_library_type(language: Language, name: &str, from_receiver: bool) -> bool {
     // A type parameter: `T`, `K2`, `TModel`.
+    let name = name.strip_suffix(crate::rust_types::BOUND).unwrap_or(name);
     let mut chars = name.chars();
     let parameter = (name.len() <= 2 && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
         || (chars.next() == Some('T')

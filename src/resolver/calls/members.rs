@@ -233,7 +233,7 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
         CallResult::OutsideGuess
     } else if let Some(class) = found.super_of {
         let bases = resolved_bases_by_sym_id.get(&class).into_iter().flatten();
-        if bases.into_iter().any(|&base| repo.may_have_member(base, callee_name.as_str(), src_file.language)) {
+        if bases.into_iter().any(|&base| repo.has_member(base, callee_name.as_str(), src_file.language)) {
             CallResult::MemberUnclear
         } else if library_below.contains(&class) {
             CallResult::LibraryMember
@@ -241,7 +241,7 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
             CallResult::NoMember
         }
     } else if let Some(class) = found.dispatch_class_id.filter(|_| found.is_self_recv_call || found.has_known_external_type || found.member_missing || found.type_is_declared) {
-        if repo.may_have_member(class, callee_name.as_str(), src_file.language) {
+        if repo.has_member(class, callee_name.as_str(), src_file.language) {
             CallResult::MemberUnclear
         } else if library_below.contains(&class) {
             CallResult::LibraryMember

@@ -36,6 +36,15 @@ pub(super) fn link_type_ref(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &
             return;
         }
     }
+    // Rust: `impl Store for Disk` is a link from `Disk`.
+    let implemented = cx.call_labels.and_then(|labels| labels.strip_prefix(crate::parser::RUST_IMPL)).and_then(|class| cx.rust_impl(class));
+    let (src_sym_id, kind) = match implemented {
+        Some((class, of)) => {
+            type_hits.push((of, 0.94, "trait_impl"));
+            (Some(class), EdgeKind::Inherits)
+        }
+        None => (src_sym_id, EdgeKind::References),
+    };
     let locals = repo.py_locals.seen_from(&cx.caller_qname, *file_id, callee_name).into_iter();
     type_hits.extend(locals.filter(|s| is_type_sym(s) && Some(s.id) != src_sym_id).map(|s| (s, 0.92, "same_file_type_ref")));
     // 1. Explicit imported symbol binding
@@ -142,7 +151,7 @@ pub(super) fn link_type_ref(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &
             dst_file_id: dst.file_id,
             src_symbol_id: src_sym_id,
             dst_symbol_id: Some(dst.id),
-            kind: EdgeKind::References,
+            kind,
             weight,
             line: Some(*line),
             detail: Cow::Borrowed(reason),
@@ -168,6 +177,26 @@ pub(super) fn link_type_ref(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &
         }
     }
     results.set(CallResult::Reference);
+}
+
+impl<'a> Call<'_, 'a> {
+    /// Rust: the type `class` of `impl Trait for class`, and the trait that the call is a use of.
+    fn rust_impl(&self, class: &str) -> Option<(i64, &'a ResolverSymbol)> {
+        let &File { repo, file_id, file_imports, file_imp_binds, .. } = self.file;
+        let of = |id: i64| {
+            let above = repo.resolved_bases_by_sym_id.get(&id)?.iter().filter_map(|id| repo.sym_by_id.get(id).copied());
+            let named = above.filter(|s| *s.name() == *self.callee_name);
+            // Two traits of one name can be for the same type.
+            let nearest = named.min_by_key(|s| (s.file_id != *file_id, !file_imports.is_some_and(|files| files.contains(&s.file_id))));
+            Some((id, nearest?))
+        };
+        if let Some(own) = repo.sym_by_file_qname.get(&(*file_id, class)) {
+            return of(own.id);
+        }
+        let (file, name) = file_imp_binds?.get(class)?;
+        let imported = repo.syms_by_file_name.get(&(file, name.as_deref().unwrap_or(class)))?.iter().find(|s| repo.is_class_like(s))?;
+        of(imported.id)
+    }
 }
 
 /// Dedicated path for Python `@property` / `@cached_property` and TypeScript `get x()` reads (`@prop:<recv>`)

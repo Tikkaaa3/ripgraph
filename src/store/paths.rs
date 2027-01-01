@@ -363,8 +363,8 @@ impl<'s> Search<'s> {
         self.with_types(self.symbols(&format!("{which} AND s.kind = 'method'"), of)?)
     }
 
-    /// The methods with their types: the one around it, else the only one of the name, as for an extension. In Go that of its
-    /// package.
+    /// The methods with their types: the one around it, else the only one of the name in the file, as for an `impl`, or in
+    /// the repo, as for an extension. In Go that of its package.
     fn with_types(&self, methods: Vec<(Symbol, Language)>) -> Result<Vec<Method>> {
         fn of_name(s: &Symbol) -> &str {
             s.qualified_name.rsplit_once("::").map_or("", |(of, _)| of)
@@ -382,7 +382,9 @@ impl<'s> Search<'s> {
             let is_around = |t: &Symbol| t.file_id == symbol.file_id && t.start_line <= symbol.start_line && symbol.end_line <= t.end_line;
             let around = types.iter().filter(|(t, _)| is_around(t)).max_by_key(|(t, _)| t.start_line);
             let is_go = language == Language::Go;
+            let mut here = types.iter().filter(|(t, _)| t.file_id == symbol.file_id);
             let mut others = types.iter().filter(|(t, l)| language.can_call(*l) && (!is_go || dir_of(t) == dir_of(&symbol)));
+            let around = around.or_else(|| here.next().filter(|_| here.next().is_none()));
             let (ty, _) = around.or_else(|| others.next().filter(|_| is_go || others.next().is_none()))?;
             Some(Method { of: ty.id, of_kind: ty.kind, symbol, language })
         };

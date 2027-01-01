@@ -111,6 +111,20 @@ impl<'a> Call<'_, 'a> {
     }
 }
 
+impl<'a> Repo<'a> {
+    /// Rust: the methods that types have for the method `of` of the trait `of_trait`. They have no `pub`.
+    fn rust_implementations(&self, of: &'a ResolverSymbol, of_trait: &str) -> impl Iterator<Item = &'a ResolverSymbol> + use<'_, 'a> {
+        let name = of.name();
+        let owner = self.sym_by_file_qname.get(&(of.file_id, of_trait)).filter(|owner| owner.kind == SymbolKind::Trait);
+        let types = owner.and_then(|owner| self.rust_impls.get(owner.name())).into_iter().flatten();
+        types.flat_map(move |&(file, class)| {
+            let is_own = move |m: &&ResolverSymbol| m.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| owner == class);
+            let named = self.syms_by_file_name.get(&(file, name)).into_iter().flatten().copied();
+            named.filter(is_own).filter(|m| !m.exported && !m.is_pub_vis())
+        })
+    }
+}
+
 /// The overrides in subclasses that a call of a base method can reach.
 pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let &Call { file, src_sym, src_sym_id, src_is_test, anon_super, .. } = cx;
@@ -180,6 +194,7 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // overrides in subclasses of `T` ONLY — never sibling subclasses of `T`'s base!
             // Prefer exact `dispatch_class_id` traversal over `resolved_subs_by_sym_id` so
             // same-named test classes (`Model`) never inherit subclasses from unrelated files.
+            let is_rust = src_file.language == Language::Rust;
             let mut below = Overrides { most: 10, ..Default::default() };
             // `run()` of the base of a class is a call on its own object: never one of a class beside it.
             let is_on_self = *reason == "inherited_self_method" && found.dispatch_class_id.is_none();
@@ -203,7 +218,13 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // C++: the name of a class in a namespace is not the one a subclass gives.
             let by_owner = by_name || src_file.language.is_c() && found.dispatch_type.is_none();
             let root = found.dispatch_class_id.filter(|_| !by_name).or_else(|| by_owner.then(|| repo.cpp_owner(dst)).flatten());
-            if let Some(root_cls_id) = root {
+            if is_rust {
+                // A type that has the trait runs its own method, and here it has none.
+                let is_trait = |id: i64| repo.sym_by_id.get(&id).is_none_or(|class| class.kind == SymbolKind::Trait);
+                if found.dispatch_class_id.is_none_or(is_trait) {
+                    repo.rust_implementations(dst, base_owner).all(add);
+                }
+            } else if let Some(root_cls_id) = root {
                 if !resolved_subs_by_sym_id.contains_key(&root_cls_id) {
                     continue;
                 }

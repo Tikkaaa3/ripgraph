@@ -100,7 +100,8 @@ pub(super) fn on_rust_path<'a>(
                 .is_none();
         if (is_rust_stdlib_root && !is_value)
             || is_inline_ext_crate
-            || (!has_local_shadow && !is_value && (is_ext_binding || is_rust_stdlib_mod))
+            || (!has_local_shadow && !is_value && (is_ext_binding || is_rust_stdlib_mod)
+                && repo.traits_with(recv_tail, callee_name.as_str()).next().is_none())
         {
             return Some(CallResult::Outside);
         }
@@ -318,7 +319,9 @@ pub(super) fn on_imported_name<'a>(
                                 .filter(|s| repo.is_class_like(s))
                             });
                         rust_type = imp_cls.filter(|_| src_file.language == Language::Rust);
-                        if let Some(cls) = imp_cls {
+                        // Rust: an `impl` in another file than that of the type comes before its traits.
+                        let has_own = rust_type.is_some() && syms_by_type_method.contains_key(&(orig, callee_name.as_str()));
+                        if let Some(cls) = imp_cls.filter(|_| !has_own) {
                             for dst in repo.resolve_method_in_base_ids(cls.id, callee_name, |m| cx.takes(m)) {
                                 found.resolved.push((dst, 0.94, "imported_type_inherited_method"));
                             }
