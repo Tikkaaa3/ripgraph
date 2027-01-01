@@ -165,10 +165,8 @@ impl Method {
             // No overloads.
             _ => return true,
         }
-        // A type variable stands for any type.
-        let fits = |a: &String, b: &String| a == b || [a, b].iter().any(|t| is_type_variable(t));
         match (self.parameters(), of.parameters()) {
-            (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| fits(a, b)) && self.type_parameters() == of.type_parameters(),
+            (Some(a), Some(b)) => a.can_be(&b) && self.type_parameters() == of.type_parameters(),
             _ => true,
         }
     }
@@ -177,9 +175,8 @@ impl Method {
         interface::csharp_type_params(self.language, self.symbol.kind, &self.symbol.signature, &self.symbol.name)
     }
 
-    /// The types of the parameters without type arguments and packages, in Swift their labels: `["Action", "Context"]`. None:
-    /// the signature does not say it.
-    fn parameters(&self) -> Option<Vec<String>> {
+    /// None: the signature does not say them.
+    fn parameters(&self) -> Option<Parameters> {
         let signature = &self.symbol.signature;
         let from_name = &signature[signature.find(&self.symbol.name)?..];
         let list = &from_name[from_name.find('(')? + 1..];
@@ -198,22 +195,53 @@ impl Method {
             before = c;
             false
         });
-        end?;
-        if !param.trim().is_empty() {
+        let is_cut = end.is_none();
+        if !is_cut && !param.trim().is_empty() {
             params.push(param);
         }
         let type_of = |param: &String| {
             let param = param.split('=').next().unwrap_or(param).trim();
-            let ty = match self.language {
-                Language::Swift => param.split([' ', ':']).next()?,
-                Language::Kotlin => param.split_once(':')?.1,
-                _ => param.rsplit_once(char::is_whitespace)?.0,
+            let (ty, is_list) = match self.language {
+                Language::Swift => (param.split([' ', ':']).next()?, false),
+                Language::Kotlin => param.split_once(':').map(|(name, ty)| (ty, name.split_whitespace().any(|word| word == "vararg")))?,
+                _ => param.rsplit_once(char::is_whitespace).map(|(ty, _)| (ty, ty.ends_with("...")))?,
             };
             let ty = ty.trim().trim_end_matches(['.', '?', '*', '&']);
-            ty.rsplit(|c: char| c.is_whitespace() || c == '.').next().map(str::to_string)
+            let ty = ty.rsplit(|c: char| c.is_whitespace() || c == '.').next()?;
+            Some(if is_list { format!("{ty}[]") } else { ty.to_string() })
         };
-        params.iter().map(type_of).collect()
+        Some(Parameters { types: params.iter().map(type_of).collect::<Option<_>>()?, is_cut })
     }
+}
+
+/// The parameters of a method, as far as its signature says them.
+struct Parameters {
+    /// Without type arguments and packages, in Swift the labels: `["Action", "Context"]`.
+    types: Vec<String>,
+    /// A long signature has no end: there is at least one more.
+    is_cut: bool,
+}
+
+impl Parameters {
+    /// Whether they can be those of the same method.
+    fn can_be(&self, other: &Parameters) -> bool {
+        let (here, there) = (self.types.len(), other.types.len());
+        let is_as_long = match (self.is_cut, other.is_cut) {
+            (false, false) => here == there,
+            (true, false) => here < there,
+            (false, true) => there < here,
+            (true, true) => true,
+        };
+        is_as_long && self.types.iter().zip(&other.types).all(|(a, b)| is_same_type(a, b))
+    }
+}
+
+/// Whether two types of a parameter can be the same: a type variable stands for any type, but not `E...` for a `List`.
+fn is_same_type(mut a: &str, mut b: &str) -> bool {
+    while let (Some(of_a), Some(of_b)) = (a.strip_suffix("[]"), b.strip_suffix("[]")) {
+        (a, b) = (of_a, of_b);
+    }
+    a == b || is_type_variable(a) || is_type_variable(b)
 }
 
 /// `T`, `K2`, `TResult`

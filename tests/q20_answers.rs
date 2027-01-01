@@ -642,6 +642,32 @@ fn a_path_goes_through_an_override() {
 }
 
 #[test]
+fn an_override_has_the_same_parameters() {
+    let long = "string pathOfTheSourceFile, string pathOfTheTargetFile, IReadOnlyList<string> allowedExtensions, bool withCaseOfTheExtensions, bool withLinksToOtherFolders, bool deep";
+    let tmp = index(&[
+        (
+            "Disk.cs",
+            &format!(
+                "interface IDisk {{\n  void List(string path, bool deep);\n  void Copy({long});\n}}\nclass Disk : IDisk {{\n  public void List(string path, bool deep) {{ One(); }}\n  public virtual void List({long}) {{ Two(); }}\n  public virtual async void Copy({long}) {{ Three(); }}\n  void One() {{ }}\n  void Two() {{ }}\n  void Three() {{ }}\n}}\n"
+            ),
+        ),
+        (
+            "Box.java",
+            "class Box<E> {\n  void fill(E... all) { List<E> list = null; fill(list); }\n  void fill(List<E> all) { }\n  void put(E one) { }\n  void take(E[] some) { }\n}\nclass Names extends Box<String> {\n  void fill(List<String> all) { full(); }\n  void put(String one) { in(); }\n  void take(String[] some) { out(); }\n  void full() { }\n  void in() { }\n  void out() { }\n}\nclass User {\n  void go(Box<String> box) { box.fill(\"a\", \"b\"); }\n}\n",
+        ),
+    ]);
+    let way = |from, to| path(tmp.path(), from, to);
+    // The index keeps only the start of a long signature.
+    assert_eq!(way("Disk.cs:2", "One"), "IDisk::List -> Disk::List (override) -> Disk::One@6");
+    assert_eq!(way("Disk.cs:2", "Two"), "");
+    assert_eq!(way("Disk.cs:3", "Three"), "IDisk::Copy -> Disk::Copy (override) -> Disk::Three@8");
+    // `E` can be any type, `E...` is a list of them.
+    assert_eq!(way("User::go", "Names::full"), "User::go -> Box::fill@16 -> Names::fill@2 -> Names::full@8");
+    assert_eq!(way("Box.java:4", "Names::in"), "Box::put -> Names::put (override) -> Names::in@9");
+    assert_eq!(way("Box.java:5", "Names::out"), "Box::take -> Names::take (override) -> Names::out@10");
+}
+
+#[test]
 fn a_path_starts_at_a_constant_or_a_decorated_function() {
     let tmp = index(&[
         ("a.go", "package a\n\nvar cache = newCache()\n\nfunc newCache() int { return size() }\n\nfunc size() int { return 1 }\n\nfunc read() int { return cache }\n"),
