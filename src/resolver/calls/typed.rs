@@ -32,24 +32,6 @@ pub(super) fn on_type<'a>(
             chain_cls = Some(class);
         }
     }
-    let mut go_class = None;
-    if src_file.language == Language::Go {
-        let Ok(class) = cx.go_class(&type_name) else {
-            // `next http.Handler`: a library's, though the repo has a type of that name.
-            found.has_known_external_type = true;
-            return;
-        };
-        type_name = crate::parser::go_type_leaf(&type_name).to_string();
-        // Which types have the methods of an interface is not known, and one that happens to have its
-        // name is none of them.
-        let is_interface = class.is_some_and(|class| class.kind == SymbolKind::Interface && class.file_id != *file_id);
-        if is_interface {
-            found.dispatch_type = Some(type_name);
-            found.on_go_interface = true;
-            return;
-        }
-        go_class = class;
-    }
     if src_file.language == Language::Cpp {
         // Two files use the name for different types.
         if file.cpp_name(&type_name) == Some(None) {
@@ -109,7 +91,7 @@ pub(super) fn on_type<'a>(
         }
     }
     found.dispatch_type = Some(clean_type.clone());
-    let mut lex_cls = go_class.or_else(|| class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache));
+    let mut lex_cls = class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache);
     if src_file.language == Language::CSharp && found.type_from_receiver.get() {
         // `User.GetUserId()`: a property named like a class that has no such member.
         let named = cx.csharp_class_named(&clean_type, cx.type_args.1);
@@ -166,10 +148,7 @@ pub(super) fn on_type<'a>(
             .map(|c| c.is_ascii_uppercase())
             .unwrap_or(false)
         // A type that is only a guess is no better known because just another language has its name.
-        && !syms_by_name.get(clean_type.as_str()).into_iter().flatten().filter(|s| ty_src == TySource::Guess || cx.file.can_mean(s)).any(|s| {
-            // Go: the method `Logger` is not the type of the field `logger *zap.Logger`.
-            src_file.language != Language::Go || !recv.contains('.') || !matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
-        })
+        && !syms_by_name.get(clean_type.as_str()).into_iter().flatten().any(|s| ty_src == TySource::Guess || cx.file.can_mean(s))
         && !supertypes_by_class.contains_key(clean_type.as_str())
     {
         // Rust, Java and Kotlin only: in Swift a local of a library type (`let
@@ -231,7 +210,7 @@ fn receiver_type<'a>(
     found: &mut Found<'a>,
     barrel_cache: &mut BarrelCache,
 ) -> Option<(String, TySource, Option<&'a ResolverSymbol>)> {
-    let &Receiver { recv_raw, recv_tail, is_super_recv, go_elem_recv, .. } = receiver;
+    let &Receiver { recv_raw, recv_tail, is_super_recv, .. } = receiver;
     let &Call { file, ref callee_name, ref closure_ty, owner_caller, recv_is_call, recv_fn_call, .. } = cx;
     let &File { repo, src_file, file_id, ref recv_types, .. } = file;
     let &Repo {
@@ -256,12 +235,10 @@ fn receiver_type<'a>(
     };
 
     // A call result (`$this->compiler()`) is never a local variable.
-    // Nor is the field of a Go value (`tt.policy.M()`).
-    let is_go_field = src_file.language == Language::Go && recv_raw.contains('.');
     let is_swift_path = src_file.language == Language::Swift && (cx.swift_value.is_some() || recv_raw.contains('.'));
     // Nor is the member of a value: `self.store.load()` with a local `store`.
     let is_member = cx.path.is_some();
-    let raw_local_bind = if recv_is_call || is_member || cx.recv_is_scope || is_go_field || is_swift_path {
+    let raw_local_bind = if recv_is_call || is_member || cx.recv_is_scope || is_swift_path {
         None
     } else if cx.kt_value.is_some() {
         cx.lookup_file_bind(recv_tail)
@@ -333,9 +310,6 @@ fn receiver_type<'a>(
         }
         Some(s) if s.starts_with(crate::parser::JS_LIKELY) => {
             Some((s[crate::parser::JS_LIKELY.len()..].to_string(), TySource::Guess))
-        }
-        Some(s) if src_file.language == Language::Go && (s.starts_with("@ret:") || s.starts_with(crate::parser::GO_VALUE)) => {
-            cx.go_bound_type(s, caller_owner_ref, callee_name.as_str())
         }
         Some(s) if s.starts_with("@ret:") => resolve_fn_ret(&s[5..]),
         Some(s) if s.starts_with("@field:") => resolve_field_ty(&s[7..]),
@@ -489,7 +463,6 @@ fn receiver_type<'a>(
     let member_type = || {
         let path = cx.path?;
         let ty = match src_file.language {
-            Language::Go => return cx.go_bound_type(path, caller_owner_ref, callee_name.as_str()),
             Language::Rust | Language::Python => cx.path_type(path, caller_owner_ref, 0)?,
             language if language.is_js() => cx.path_type(path, caller_owner_ref, 0)?,
             Language::Kotlin => {
@@ -552,8 +525,6 @@ fn receiver_type<'a>(
                 let ty = cx.kotlin_path_type(&path, caller_owner_ref, 0, Some(callee_name.as_str()))?;
                 Some((ty, TySource::Hierarchy))
             })
-            // Go `tt.policy.M()`
-            .or_else(|| is_go_field.then(|| cx.go_path_type(&recv_raw, caller_owner_ref)).flatten())
             .or_else(|| {
                 if src_file.language != Language::Cpp || cx.recv_is_scope || !recv_raw.contains('.') {
                     return None;
@@ -745,12 +716,6 @@ fn receiver_type<'a>(
 
     let inferred_type = if cx.is_element {
         inferred_type.and_then(|found| cx.element_type(found))
-    } else if go_elem_recv {
-        inferred_type.map(|(ty, src)| {
-            let short = crate::parser::go_type_leaf(&ty);
-            let element = cx.go_element(short, callee_name.as_str());
-            (if element == short { ty } else { element.to_string() }, src)
-        })
     } else {
         inferred_type
     };
@@ -1123,7 +1088,7 @@ fn in_other_files<'a>(
     let &Call { file, ref callee_name, .. } = cx;
     let &File { repo, src_file, .. } = file;
     let &Repo { file_by_id, syms_by_type_method, rust_ws, .. } = repo;
-    // Allow split-file `impl Type` / Go package / C++ header+source / C# partial / Ruby / Kotlin / Swift extension methods
+    // Allow split-file `impl Type` / C++ header+source / C# partial / Ruby / Kotlin / Swift extension methods
     if found.resolved.is_empty()
         && type_spans_files(src_file.language)
     {
@@ -1153,8 +1118,6 @@ fn in_other_files<'a>(
                             // in the caller's crate).
                             || (src_file.language == Language::Rust
                                 && rust_ws.same_target_or_lib(sp, &src_file.path))
-                            || (src_file.language == Language::Go
-                                && parent_dir(sp) == parent_dir(cls_path))
                             || (matches!(
                                 src_file.language,
                                 Language::Cpp

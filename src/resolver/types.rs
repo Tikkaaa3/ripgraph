@@ -750,71 +750,11 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
     if trimmed_sig.contains("fn ") && trimmed_sig.contains("->") {
         return crate::rust_types::returned_type(trimmed_sig);
     }
-    let is_go_sig = trimmed_sig.starts_with("func ");
+    if trimmed_sig.starts_with("func ") {
+        return crate::go_types::result_types(trimmed_sig);
+    }
     let is_py_sig = trimmed_sig.starts_with("def ") || trimmed_sig.contains(" def ");
-    let raw_ret = if let Some(after_func) = trimmed_sig.strip_prefix("func ") {
-        // Go: skip optional receiver `(...)`, then skip parameter list `(...)` to reach return type
-        let mut rest = after_func.trim_start();
-        if rest.starts_with('(') {
-            let mut depth = 0usize;
-            let mut end_idx = None;
-            for (i, ch) in rest.char_indices() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            end_idx = Some(i);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            rest = rest[end_idx? + 1..].trim_start();
-        }
-        let param_open = rest.find('(')?;
-        let mut depth = 0usize;
-        let mut param_close = None;
-        for (i, ch) in rest[param_open..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        param_close = Some(param_open + i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let after_params = rest[param_close? + 1..].trim();
-        let after_params = after_params.split('{').next().unwrap_or(after_params).trim();
-        if after_params.is_empty() {
-            return None;
-        }
-        // Multi-return tuple `(*Server, error)` or named `(srv *Server, err error)` -> take first return type `Server`
-        let unwrapped_tuple = after_params
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .unwrap_or(after_params);
-        let first_ret = unwrapped_tuple
-            .split(',')
-            .next()
-            .unwrap_or(unwrapped_tuple)
-            .trim();
-        let ret_ty = first_ret.split_whitespace().last().unwrap_or(first_ret);
-        // `[]*Block` and `map[string]*Block`: a value of these is used by its elements.
-        let named = crate::parser::go_variable_type(ret_ty);
-        if !named.is_empty() {
-            return Some(named);
-        }
-        ret_ty
-            .trim_start_matches('*')
-            .trim_start_lit("[]")
-            .trim()
-    } else if let Some(declared) = crate::store::interface::kotlin_declared_return(trimmed_sig) {
+    let raw_ret = if let Some(declared) = crate::store::interface::kotlin_declared_return(trimmed_sig) {
         declared
     } else if let Some(paren_end) = trimmed_sig.rfind(')') {
         let after = trimmed_sig[paren_end + 1..].trim();
@@ -931,48 +871,13 @@ pub(crate) fn extract_signature_return_type(sig: &str) -> Option<String> {
         .unwrap_or(no_generics)
         .trim();
 
-    if let Some(open) = if is_go_sig || is_py_sig { None } else { given_type(trimmed_sig, leaf) } {
+    if let Some(open) = if is_py_sig { None } else { given_type(trimmed_sig, leaf) } {
         return Some(open);
     }
-    let valid_first = leaf
-        .chars()
-        .next()
-        .map(|c| {
-            c.is_ascii_uppercase() || (is_go_sig && (c.is_ascii_lowercase() || c == '_'))
-        })
-        .unwrap_or(false);
+    let valid_first = leaf.starts_with(|c: char| c.is_ascii_uppercase());
     if leaf.len() < 2
         || !valid_first
         || !leaf.chars().all(|c| c.is_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    if is_go_sig
-        && matches!(
-            leaf,
-            "any"
-                | "bool"
-                | "byte"
-                | "comparable"
-                | "complex64"
-                | "complex128"
-                | "error"
-                | "float32"
-                | "float64"
-                | "int"
-                | "int8"
-                | "int16"
-                | "int32"
-                | "int64"
-                | "rune"
-                | "string"
-                | "uint"
-                | "uint8"
-                | "uint16"
-                | "uint32"
-                | "uint64"
-                | "uintptr"
-        )
     {
         return None;
     }

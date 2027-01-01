@@ -22,15 +22,18 @@ pub(super) fn link_type_ref(cx: &Call, edges: &mut Vec<ResolvedEdge>, results: &
         )
     };
     let mut type_hits: Vec<(&ResolverSymbol, f64, &'static str)> = Vec::new();
-    // Go: `caddyhttp.Handler` is the one of that package, whatever the own one has.
-    if let Some(package) = cx.call_labels.filter(|_| src_file.language == Language::Go) {
-        if repo.go_external_pkg_bindings.get(file_id).is_some_and(|names| names.contains(package)) {
+    // Go: `caddyhttp.Handler` is the one of that package, `Handler` the own one.
+    if src_file.language == Language::Go {
+        for s in repo.go_types(cx.call_labels, callee_name, *file_id) {
+            if s.file_id != *file_id {
+                type_hits.push((s, 0.88, "imported_file_type_ref"));
+            } else if !s.spans(*line) {
+                type_hits.push((s, 0.92, "same_file_type_ref"));
+            }
+        }
+        if type_hits.is_empty() {
             results.set(CallResult::Reference);
             return;
-        }
-        for file in repo.go_pkg_import_bindings.get(file_id).and_then(|m| m.get(package)).into_iter().flatten() {
-            let types = syms_by_file_name.get(&(*file, callee_name.as_str())).into_iter().flatten();
-            type_hits.extend(types.filter(|s| is_type_sym(s)).map(|s| (*s, 0.88, "imported_file_type_ref")));
         }
     }
     let locals = repo.py_locals.seen_from(&cx.caller_qname, *file_id, callee_name).into_iter();
@@ -414,15 +417,14 @@ fn property_owner(cx: &Call, name: &str, owner: Option<&str>) -> Option<(String,
     let types = &cx.file.recv_types;
     let named = |found: Option<(&str, TySource)>| found.map(|(ty, src)| (ty.to_string(), src == TySource::Guess));
     let bound = match cx.lookup_recv_bind(name) {
-        Some(bound) if bound.starts_with("@ret:") => named(types.ret(owner, bound[5..].rsplit('/').next().unwrap_or_default())),
+        Some(bound) if bound.starts_with("@ret:") => named(types.ret(owner, &bound[5..])),
         Some(bound) if bound.starts_with("@field:") => named(types.field(owner, &bound[7..])),
         Some(bound) if bound.starts_with(crate::parser::VALUE_PATH) => {
             let found = cx.value_type(&bound[crate::parser::VALUE_PATH.len()..], owner);
             found.map(|(ty, src)| (ty, src != TySource::Hierarchy))
         }
         Some(bound) if bound.starts_with(crate::parser::JS_LIKELY) => Some((bound[crate::parser::JS_LIKELY.len()..].to_string(), true)),
-        Some(bound) if bound == "@local" || bound.starts_with("@fn:") || bound.starts_with(crate::parser::GO_VALUE) => None,
-        Some(bound) if cx.file.src_file.language == Language::Go => Some((crate::parser::go_type_leaf(bound).to_string(), false)),
+        Some(bound) if bound == "@local" || bound.starts_with("@fn:") => None,
         other => other.map(|ty| (ty.to_string(), false)),
     };
     bound.or_else(|| named(types.field(owner, name))).or_else(|| named(types.ret(owner, name)))
@@ -688,7 +690,6 @@ pub(super) fn link_value(
             }
         } else if let Some(ty) = cx.lookup_recv_bind(val_tail)
             .filter(|t| !t.starts_with('@'))
-            .map(|ty| if src_file.language == Language::Go { crate::parser::go_type_leaf(ty) } else { ty })
             .or_else(|| {
                 caller_owner
                     .as_ref()

@@ -5,6 +5,7 @@ pub mod call_result;
 pub mod callblob;
 pub mod cpp_prepass;
 pub mod git;
+mod go_types;
 pub mod graph;
 pub mod laya;
 mod mentions;

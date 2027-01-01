@@ -19,13 +19,15 @@ pub(super) fn without_receiver<'a>(
         file_by_id, sym_by_id, sym_by_file_qname, syms_by_name, syms_by_file_name,
         escaping_by_file_name, nested_by_file, syms_by_type_method, methods_by_class_id,
         class_bases, resolved_bases_by_sym_id, field_type_by_owner,
-        star_imported_files, barrel_star, barrel_named, ts_external_bindings, go_pkg_files_by_dir,
-        go_test_files_by_dir, go_outside_tests, declared, php_functions,
+        star_imported_files, barrel_star, barrel_named, ts_external_bindings, declared, php_functions,
         rust_external_bindings, py_external_bindings, ruby_alias_names, ruby_attrs, swift_targets,
         swift_sigs,
         ..
     } = repo;
     let supertypes_by_class = file.supertypes_by_class;
+    if src_file.language == Language::Go {
+        return on_go_name(cx, found);
+    }
     if src_file.language == Language::Cpp {
         cx.cpp_own_members(found);
     }
@@ -734,34 +736,6 @@ pub(super) fn without_receiver<'a>(
         }
         found.resolved.extend(hits.into_iter().filter(|s| Some(s.id) != src_sym_id).map(|s| (s, 0.9, "php_function")));
     }
-    if found.resolved.is_empty() && src_file.language == Language::Go {
-        let src_dir = src_file
-            .path
-            .rsplit_once('/')
-            .map(|(d, _)| d)
-            .unwrap_or("");
-        let tests = go_test_files_by_dir.get(src_dir).filter(|_| src_file.is_test);
-        let is_outside = go_outside_tests.contains(file_id);
-        for own_package in [true, false] {
-            // `package a_test` sees nothing of `package a`, but `import . "a"` may bring it.
-            if !own_package && (!is_outside || !found.resolved.is_empty()) {
-                break;
-            }
-            for &sib_fid in go_pkg_files_by_dir.get(src_dir).into_iter().chain(tests).flatten() {
-                if sib_fid == *file_id || (go_outside_tests.contains(&sib_fid) == is_outside) != own_package {
-                    continue;
-                }
-                if let Some(list) = syms_by_file_name.get(&(sib_fid, callee_name.as_str())) {
-                    for dst in list {
-                        if Some(dst.id) != src_sym_id {
-                            found.resolved.push((*dst, 0.92, "go_same_package"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // 1c: Wildcard/file-level imported symbol
     // In Python, `import rich` or `from rich.console import Console` does NOT bring
     // `rich.print` or `Console.print` into bare local scope — ONLY explicit `from mod import *`

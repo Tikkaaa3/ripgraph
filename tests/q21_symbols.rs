@@ -47,6 +47,15 @@ impl Project {
         to.dedup();
         to
     }
+
+    /// `links` of the one line with this text, without the lines that they lead to.
+    fn links_at(&self, file: &str, text: &str) -> Vec<String> {
+        let code = fs::read_to_string(self.0.path().join(file)).unwrap();
+        let lines: Vec<usize> = code.lines().enumerate().filter(|(_, line)| line.contains(text)).map(|(at, _)| at + 1).collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        let links = self.links(file, lines[0]);
+        links.iter().map(|link| link.rsplit_once(':').unwrap().0.to_string()).collect()
+    }
 }
 
 #[test]
@@ -473,4 +482,242 @@ func run(a *app.App, own *App) {
     assert_eq!(p.links("cmd/main.go", 20), [""; 0]);
     assert_eq!(p.links("cmd/main.go", 21), [""; 0]);
     assert_eq!(p.links("cmd/main.go", 22), ["app.go:App::Stop:5", "app.go:Open:7"]);
+}
+
+const GO_WEB: &str = "package web
+
+type Handler struct{}
+
+func (h *Handler) ServeHTTP() {}
+
+func (h *Handler) Close() {}
+
+type Pool struct{ first *Handler }
+
+func NewPool() (*Pool, *Handler, error) { return nil, nil, nil }
+
+func (p *Pool) Get() *Handler { return p.first }
+
+var Default = &Handler{}
+
+type Routes []*Handler
+
+type Events chan *Handler
+
+type Maker func() (*Handler, error)
+";
+
+#[test]
+fn a_go_type_is_the_one_of_its_package() {
+    let app = "package app
+
+import (
+\t\"net/http\"
+\t\"sync/atomic\"
+
+\t\"example.com/app/web\"
+)
+
+type Handler struct{}
+
+func (h *Handler) ServeHTTP() {}
+
+func (h *Handler) Close() {}
+
+type Pool struct{}
+
+func (p *Pool) Get() *Handler { return nil }
+
+func NewPool() *Pool { return nil }
+
+type T struct{}
+
+func (t T) Close() {}
+
+type Page = web.Handler
+
+type server struct {
+\t*web.Pool
+\tinner   http.Handler
+\thandler *web.Handler
+\town     *Handler
+\troutes  web.Routes
+\tbyName  map[string][]*web.Handler
+\tevents  web.Events
+\tmaker   web.Maker
+\topen    func() (*web.Pool, error)
+\tt       T
+\tpage    Page
+\tcurrent atomic.Pointer[Handler]
+}
+
+func (s *server) fields() {
+\ts.inner.ServeHTTP()
+\ts.handler.ServeHTTP()
+\ts.own.ServeHTTP()
+\ts.routes[0].Close()
+\ts.byName[\"a\"][1].Close()
+\ts.t.Close()
+\ts.page.Close()
+}
+
+func (s *server) steps(given any) {
+\tfor _, list := range s.byName {
+\t\tlist[0].Close()
+\t}
+\tfor event := range s.events {
+\t\tevent.Close()
+\t}
+\tselect {
+\tcase received := <-s.events:
+\t\treceived.Close()
+\t}
+\tmade, _ := s.maker()
+\tmade.Close()
+\tpool, _ := s.open()
+\tpool.Get().Close()
+\ts.Get().Close() // of the type in it
+\ts.Pool.Get()
+\tweb.Default.Close()
+\t_, second, _ := web.NewPool()
+\tsecond.Close()
+\tNewPool().Get().Close() // the own one
+\tgiven.(*web.Handler).Close()
+\t(&web.Handler{}).ServeHTTP()
+\tclosure := func() *web.Pool { return nil }
+\tclosure().Get()
+}
+
+func request(r *http.Request, s *server) {
+\tr.Close()
+\tr.Body.Close()
+\ts.current.Load().ServeHTTP()
+}
+";
+    let p = project(&[("go.mod", "module example.com/app\n"), ("web/web.go", GO_WEB), ("app/app.go", app)]);
+    let (web, own) = ("web/web.go:Handler::Close", "app/app.go:Handler::Close");
+    let at = |text: &str| p.links_at("app/app.go", text);
+    assert_eq!(at("s.inner.ServeHTTP()"), [""; 0], "of net/http");
+    assert_eq!(at("s.handler.ServeHTTP()"), ["web/web.go:Handler::ServeHTTP"]);
+    assert_eq!(at("s.own.ServeHTTP()"), ["app/app.go:Handler::ServeHTTP"]);
+    for text in ["s.routes[0].", "s.byName[\"a\"][1].", "s.page.Close", "list[0].", "event.Close", "received.Close", "made.Close", "web.Default.", "second.Close"] {
+        assert_eq!(at(text), [web], "{text}");
+    }
+    assert_eq!(at("s.t.Close()"), ["app/app.go:T::Close"]);
+    assert_eq!(at("pool.Get().Close()"), [web, "web/web.go:Pool::Get"]);
+    assert_eq!(at("s.Get().Close()"), [web, "web/web.go:Pool::Get"]);
+    assert_eq!(at("s.Pool.Get()"), ["web/web.go:Pool::Get"]);
+    assert_eq!(at("NewPool().Get().Close()"), [own, "app/app.go:NewPool", "app/app.go:Pool::Get"]);
+    assert_eq!(at("given.(*web.Handler)"), ["web/web.go:Handler", web]);
+    assert_eq!(at("(&web.Handler{}).ServeHTTP()"), ["web/web.go:Handler", "web/web.go:Handler::ServeHTTP"]);
+    assert_eq!(at("closure().Get()"), ["web/web.go:Pool::Get"]);
+    assert_eq!(at("r.Close()"), [""; 0]);
+    assert_eq!(at("r.Body.Close()"), [""; 0]);
+}
+
+#[test]
+fn a_go_name_is_a_local_or_one_of_the_package() {
+    let level = "package app
+
+type Level int
+
+func (l Level) String() string { return \"\" }
+
+func (l Level) next() Level { return l }
+
+const (
+\tLow Level = iota
+\tHigh
+)
+
+func contains(list []string, x string) bool { return false }
+
+func load() Level { return Low }
+";
+    let app = "package app
+
+import (
+\t\"net/url\"
+
+\t\"example.com/app/web\"
+)
+
+type Page struct{}
+
+func (p *Page) Open() {}
+
+func (p *Page) ServeHTTP() {}
+
+func (p *Page) Error() string { return \"\" }
+
+func names(web *Page, load func() *Page) {
+\tweb.ServeHTTP()
+\tload() // the parameter
+\tload().Open()
+}
+
+func calls(xs []string) {
+\tcontains(xs, \"a\")
+\tnext() // no method
+\tload().next()
+\tHigh.String()
+\tLevel.String(Low)
+\tLevel(2).next()
+}
+
+func hidden(list []string) {
+\turl, err := list[0]
+\turl.Open()
+\terr.Error()
+}
+
+func packages() {
+\turl.Parse(\"/\")
+\tweb.NewPool()
+\tload := load()
+\tload.String()
+}
+";
+    let test = "package app_test
+
+import (
+\t\"testing\"
+
+\t. \"example.com/app/web\"
+)
+
+func load() *Handler { return nil }
+
+func TestLoad(t *testing.T) {
+\tload().ServeHTTP()
+\tNewPool()
+\tcontains(nil, \"\")
+}
+";
+    let p = project(&[
+        ("go.mod", "module example.com/app\n"),
+        ("web/web.go", GO_WEB),
+        ("app/level.go", level),
+        ("app/app.go", app),
+        ("app/app_test.go", test),
+    ]);
+    let at = |text: &str| p.links_at("app/app.go", text);
+    assert_eq!(at("web.ServeHTTP()"), ["app/app.go:Page::ServeHTTP"], "a parameter hides the package");
+    assert_eq!(at("load() // the parameter"), [""; 0]);
+    assert_eq!(at("load().Open()"), ["app/app.go:Page::Open"]);
+    assert_eq!(at("contains(xs"), ["app/level.go:contains"]);
+    assert_eq!(at("next() // no method"), [""; 0]);
+    assert_eq!(at("load().next()"), ["app/level.go:Level::next", "app/level.go:load"]);
+    assert_eq!(at("High.String()"), ["app/level.go:Level::String"]);
+    assert_eq!(at("Level.String(Low)"), ["app/level.go:Level::String"]);
+    assert_eq!(at("Level(2).next()"), ["app/level.go:Level", "app/level.go:Level::next"]);
+    assert_eq!(at("err.Error()"), [""; 0]);
+    assert_eq!(at("url.Parse"), [""; 0]);
+    assert_eq!(at("web.NewPool()"), ["web/web.go:NewPool"]);
+    assert_eq!(at("load := load()"), ["app/level.go:load"]);
+    assert_eq!(at("load.String()"), ["app/level.go:Level::String"]);
+    let at = |text: &str| p.links_at("app/app_test.go", text);
+    assert_eq!(at("load().ServeHTTP()"), ["app/app_test.go:load", "web/web.go:Handler::ServeHTTP"]);
+    assert_eq!(at("NewPool()"), ["web/web.go:NewPool"], "taken in by the import");
+    assert_eq!(at("contains(nil"), [""; 0], "the test is another package");
 }

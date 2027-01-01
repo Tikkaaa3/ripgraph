@@ -1,196 +1,435 @@
-//! Go: the type of a value, field by field and call by call.
+//! Go: the type of a value, step by step. Several packages have a `Handler`, so a type is known by its file and its name,
+//! and the text of a type is read with the imports of the file that holds it.
 
 use super::*;
-use crate::parser::{go_type_leaf, GO_VALUE};
+use crate::go_types::{nth, GO_VALUE, TYPE_ARGS};
+
+/// The type of a value.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum GoType<'t> {
+    /// A type of the repo, which `file` declares. `lists` stands around it: `[]` for a list, `<-` for a channel.
+    Repo { file: i64, name: &'t str, lists: &'t str },
+    /// A function, by the types that it gives: `Server,Client`.
+    Function { file: i64, gives: &'t str, lists: &'t str },
+    /// A type of a library. What one with type arguments gives may be of the repo: `atomic.Pointer[Config]`.
+    /// `is_written`: the repo names it. What a library gives can be an interface that holds a type of the repo.
+    Library { has_args: bool, is_written: bool },
+}
+
+/// Of something in a library, or of a file that is not indexed.
+const LIBRARY: GoType = GoType::Library { has_args: false, is_written: false };
+
+/// A text with the file that it is from: the type of a field, or those that a function gives.
+type Written<'a> = (i64, &'a str);
+
+/// Package, type, member, file and text.
+type Row<'a> = (u32, &'a str, &'a str, i64, &'a str);
+
+/// What the Go packages of the repo declare.
+#[derive(Default)]
+pub(crate) struct GoPackages<'a> {
+    /// The package of each file: the files of a folder, without the tests that have a package of their own.
+    of_file: crate::graph::IdMap<u32>,
+    /// In the order of package and name. A type has one for each build that it is declared for.
+    types: Vec<(u32, &'a ResolverSymbol)>,
+    /// In the order of package, type and name.
+    fields: Vec<Row<'a>>,
+    results: Vec<Row<'a>>,
+}
+
+impl<'a> GoPackages<'a> {
+    pub(crate) fn new(
+        file_by_id: &HashMap<i64, &'a FileRecord>,
+        symbols: &'a [ResolverSymbol],
+        fields: &'a [(i64, String, String, String)],
+        results: &'a [crate::store::FnReturn],
+        outside_tests: &HashSet<i64>,
+    ) -> Self {
+        let mut go = Self::default();
+        let mut numbers: HashMap<(&str, bool), u32> = HashMap::new();
+        for (id, file) in file_by_id.iter().filter(|(_, file)| file.language == Language::Go) {
+            let next = numbers.len() as u32;
+            let package = *numbers.entry((parent_dir(&file.path), outside_tests.contains(id))).or_insert(next);
+            go.of_file.insert(*id, package);
+        }
+        if go.of_file.is_empty() {
+            return go;
+        }
+        let is_type = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Struct | SymbolKind::Interface | SymbolKind::TypeAlias);
+        go.types = symbols.iter().filter(is_type).filter_map(|s| Some((go.package_of(s.file_id)?, s))).collect();
+        go.types.sort_by(|a, b| (a.0, a.1.name()).cmp(&(b.0, b.1.name())));
+        let rows = fields.iter().filter_map(|(file, owner, name, ty)| Some((*go.of_file.get(file)?, owner.as_str(), name.as_str(), *file, ty.as_str())));
+        go.fields = rows.collect();
+        go.fields.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        let rows = results.iter().filter_map(|f| {
+            let owner = f.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner.rsplit_cc().next().unwrap_or(owner));
+            Some((*go.of_file.get(&f.file_id)?, owner, f.name(), f.file_id, f.return_type()))
+        });
+        go.results = rows.collect();
+        go.results.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        go
+    }
+
+    pub(super) fn package_of(&self, file: i64) -> Option<u32> {
+        self.of_file.get(&file).copied()
+    }
+
+    /// The types of that name in the package of `file`.
+    pub(crate) fn types_named(&self, file: i64, name: &str) -> impl Iterator<Item = &'a ResolverSymbol> + Clone + '_ {
+        let key = (self.package_of(file), name.to_string());
+        let from = self.types.partition_point(|(package, ty)| (Some(*package), ty.name()) < (key.0, key.1.as_str()));
+        self.types[from..].iter().take_while(move |(package, ty)| (Some(*package), ty.name()) == (key.0, key.1.as_str())).map(|(_, ty)| *ty)
+    }
+
+    /// The row for a member of the type in `file`. `None` when several say different things.
+    fn row(&self, rows: &[Row<'a>], file: i64, of: &str, name: &str) -> Option<Written<'a>> {
+        let key = (self.package_of(file)?, of, name);
+        let from = rows.partition_point(|row| (row.0, row.1, row.2) < key);
+        let rows = || rows[from..].iter().take_while(|row| (row.0, row.1, row.2) == key);
+        let is_own = rows().any(|row| row.3 == file);
+        let mut rows = rows().filter(|row| !is_own || row.3 == file);
+        let first = rows.next()?;
+        rows.all(|row| row.4 == first.4).then_some((first.3, first.4))
+    }
+
+    /// The type of a field as its file writes it.
+    pub(super) fn field(&self, file: i64, of: &str, name: &str) -> Option<Written<'a>> {
+        self.row(&self.fields, file, of, name)
+    }
+
+    /// The types of what a method gives, or a function when `of` is empty.
+    fn results(&self, file: i64, of: &str, name: &str) -> Option<Written<'a>> {
+        self.row(&self.results, file, of, name)
+    }
+}
+
+/// The type of result number `#1` in `Server,Client`.
+fn place<'a>(types: &'a str, place: &str) -> &'a str {
+    nth(types, place.strip_prefix('#').and_then(|at| at.parse().ok()).unwrap_or(0))
+}
+
+impl<'a> Repo<'a> {
+    /// The packages of the repo that `file` imports, and the names of the others.
+    fn go_imports(&self, file: i64) -> (Option<&HashMap<String, Vec<i64>>>, Option<&NameSet>) {
+        let known = (self.go_pkg_import_bindings.get(&file), self.go_external_pkg_bindings.get(&file));
+        if known.0.is_some() || known.1.is_some() {
+            return known;
+        }
+        // A file that this sync leaves alone.
+        (self.defining_scope)(&file).map_or(known, |scope| (Some(&scope.go_pkg_binds), Some(&scope.go_ext)))
+    }
+
+    /// A file of the package that `file` imports under that name. `Err` for one of a library.
+    pub(super) fn go_package(&self, package: &str, file: i64) -> Option<Result<i64, ()>> {
+        let (packages, outside) = self.go_imports(file);
+        match packages.and_then(|packages| packages.get(package)?.first()) {
+            Some(file) => Some(Ok(*file)),
+            None => outside.filter(|names| names.contains(package)).map(|_| Err(())),
+        }
+    }
+
+    /// The type of that name in the package of `file`. An alias is the type it stands for.
+    fn go_type_named<'t>(&'t self, name: &'t str, file: i64, lists: &'t str, depth: usize) -> Option<GoType<'t>> {
+        let types = self.go.types_named(file, name);
+        let Some(ty) = types.clone().find(|ty| ty.file_id == file).or_else(|| types.clone().next()) else {
+            // A struct without a name is no symbol.
+            return name.starts_with("struct_").then_some(GoType::Repo { file, name, lists });
+        };
+        let Some((file, stands_for)) = self.go.field(ty.file_id, name, "=") else {
+            return Some(GoType::Repo { file: ty.file_id, name: ty.name(), lists });
+        };
+        match self.go_written(stands_for, file, depth + 1)? {
+            GoType::Repo { file, name, lists: "" } => Some(GoType::Repo { file, name, lists }),
+            ty @ GoType::Library { .. } => Some(ty),
+            ty => lists.is_empty().then_some(ty),
+        }
+    }
+
+    /// The type that a file writes as `[]caddyhttp/Handler` (`go_types::written_type`).
+    fn go_written<'t>(&'t self, text: &'t str, file: i64, depth: usize) -> Option<GoType<'t>> {
+        let name = text.trim_start_matches(['[', ']', '<', '-']);
+        let (lists, _) = text.split_at(text.len() - name.len());
+        let (name, has_args) = name.strip_suffix(TYPE_ARGS).map_or((name, false), |name| (name, true));
+        if name.is_empty() || depth > 6 {
+            return None;
+        }
+        if let Some(gives) = name.strip_prefix('(').and_then(|types| types.strip_suffix(')')) {
+            return Some(GoType::Function { file, gives, lists });
+        }
+        let ty = match name.split_once('/') {
+            Some((package, name)) => match self.go_package(package, file)? {
+                Ok(file) => self.go_type_named(name, file, lists, depth),
+                Err(()) => return Some(GoType::Library { has_args, is_written: true }),
+            },
+            None => self.go_type_named(name, file, lists, depth).or_else(|| {
+                let taken_in = self.go_taken_in(file);
+                taken_in.into_iter().find_map(|file| self.go_type_named(name, file, lists, depth))
+            }),
+        };
+        ty.or(Some(LIBRARY))
+    }
+
+    /// The types that a file means by `Config`, or by `store.Config` with its package: several when each is for another build.
+    pub(super) fn go_types(&self, package: Option<&str>, name: &str, file: i64) -> Vec<&'a ResolverSymbol> {
+        let files = match package {
+            Some(package) => self.go_package(package, file).and_then(Result::ok).into_iter().collect(),
+            None => [vec![file], self.go_taken_in(file)].concat(),
+        };
+        let types = files.into_iter().map(|file| self.go.types_named(file, name).collect::<Vec<_>>());
+        types.into_iter().find(|types| !types.is_empty()).unwrap_or_default()
+    }
+
+    /// A file of each package that `file` takes in with `import . "store"`.
+    fn go_taken_in(&self, file: i64) -> Vec<i64> {
+        let mut files = self.go_imports(file).0.and_then(|packages| packages.get(".")).cloned().unwrap_or_default();
+        files.dedup_by_key(|file| self.go.package_of(*file));
+        files
+    }
+
+    /// The types without a name in a struct or interface, with the names that they have as its fields.
+    fn go_embedded<'t>(&'t self, file: i64, name: &str, depth: usize) -> Vec<(&'t str, GoType<'t>)> {
+        let mut types: Vec<(&str, GoType)> = Vec::new();
+        for class in self.go.types_named(file, name) {
+            let bases = self.resolved_bases_by_sym_id.get(&class.id).into_iter().flatten().filter_map(|base| self.sym_by_id.get(base));
+            for base in bases {
+                let ty = self.go_type_named(base.name(), base.file_id, "", depth + 1);
+                if let Some(ty) = ty.filter(|_| !types.iter().any(|(name, _)| *name == base.name())) {
+                    types.push((base.name(), ty));
+                }
+            }
+        }
+        types
+    }
+
+    /// Whether a type has one of a library in it, whose members are not known.
+    fn go_has_library(&self, file: i64, name: &str) -> bool {
+        self.go.types_named(file, name).any(|class| self.library_below.contains(&class.id))
+    }
+
+    /// What one more step gives: the field `name`, the result of `name()` or of the function itself, `()`, an element `[]` or what a
+    /// channel gives, `<-`.
+    fn go_step<'t>(&'t self, ty: GoType<'t>, step: &str, depth: usize) -> Option<GoType<'t>> {
+        let (file, name) = match ty {
+            GoType::Library { has_args: true, .. } => return None,
+            GoType::Library { .. } => return Some(if matches!(step, "[]" | "<-") { ty } else { LIBRARY }),
+            GoType::Repo { file, name, lists: "" } => (file, name),
+            GoType::Repo { file, name, lists } => return Some(GoType::Repo { file, name, lists: lists.strip_prefix(step)? }),
+            GoType::Function { file, gives, lists: "" } => return self.go_written(place(gives, step.strip_prefix("()")?), file, depth + 1),
+            GoType::Function { file, gives, lists } => return Some(GoType::Function { file, gives, lists: lists.strip_prefix(step)? }),
+        };
+        if depth > 6 {
+            return None;
+        }
+        let method = step.split_once("()").filter(|(method, _)| !method.is_empty());
+        let own = match method {
+            Some((method, at)) => self.go.results(file, name, method).map(|(file, types)| (file, place(types, at))),
+            None => self.go.field(file, name, step),
+        };
+        if let Some((file, text)) = own {
+            return self.go_written(text, file, depth + 1);
+        }
+        match method {
+            // It gives nothing with a name.
+            Some((method, _)) if !self.go_own_methods(file, name, method).is_empty() => return None,
+            // A function in a field.
+            Some((field, _)) => if let Some((file, text)) = self.go.field(file, name, field) {
+                return self.go_step(self.go_written(text, file, depth + 1)?, &step[field.len()..], depth + 1);
+            },
+            // `type Seconds time.Duration` has the fields and elements of the other type, and not its methods.
+            None => if let Some((file, text)) = self.go.field(file, name, "~") {
+                return self.go_step(self.go_written(text, file, depth + 1)?, step, depth + 1);
+            },
+        }
+        for (field, ty) in self.go_embedded(file, name, depth) {
+            if let Some(found) = (field == step).then_some(ty).or_else(|| self.go_step(ty, step, depth + 1)) {
+                return Some(found);
+            }
+        }
+        (!matches!(step, "[]" | "<-") && self.go_has_library(file, name)).then_some(LIBRARY)
+    }
+
+    /// What a function gives: `Open()`, `store/Open()` or its second result, `Open()#1`. Also the type of `Kind(1)`.
+    fn go_call<'t>(&'t self, call: &'t str, file: i64, depth: usize) -> Option<GoType<'t>> {
+        let (function, at) = call.split_once("()").unwrap_or((call, ""));
+        let (of, name) = match function.split_once('/') {
+            Some((package, name)) => match self.go_package(package, file) {
+                Some(Ok(of)) => (of, name),
+                Some(Err(())) => {
+                    let has_args = matches!(package, "slices" | "maps" | "atomic" | "sync");
+                    return Some(GoType::Library { has_args, is_written: false });
+                }
+                // `store.Open()` with a variable of the package.
+                None => return self.go_step(self.go_variable(package, file, depth + 1)?, &format!("{name}(){at}"), 0),
+            },
+            None => (file, function),
+        };
+        match self.go.results(of, "", name) {
+            Some((file, types)) => self.go_written(place(types, at), file, depth + 1),
+            None => match self.go_type_named(name, of, "", depth) {
+                Some(ty) => Some(ty).filter(|_| at.is_empty()),
+                // A function in a variable.
+                None => self.go_step(self.go_variable(name, of, depth + 1)?, &format!("(){at}"), 0),
+            },
+        }
+    }
+
+    /// The type of a variable of the package that `file` belongs to.
+    fn go_variable<'t>(&'t self, name: &str, file: i64, depth: usize) -> Option<GoType<'t>> {
+        let package = self.go.package_of(file)?;
+        let is_it = |s: &&&ResolverSymbol| s.kind == SymbolKind::Constant && self.go.package_of(s.file_id) == Some(package);
+        let declared = self.syms_by_name.get(name)?.iter().find(is_it)?;
+        self.go_value(self.module_bindings.get(&declared.file_id)?.get(name)?, declared.file_id, depth + 1)
+    }
+
+    /// The type of a value as its file writes it (`parser::go_value`).
+    fn go_value<'t>(&'t self, value: &'t str, file: i64, depth: usize) -> Option<GoType<'t>> {
+        if depth > 6 {
+            return None;
+        }
+        if let Some(name) = value.strip_prefix("@ret:") {
+            return self.go_call(name, file, depth);
+        }
+        if let Some(name) = value.strip_prefix("@field:") {
+            return self.go_variable(name, file, depth);
+        }
+        let Some(path) = value.strip_prefix(GO_VALUE) else {
+            return if value.starts_with('@') { None } else { self.go_written(value, file, depth) };
+        };
+        let mut steps = path.split('.');
+        let first = steps.next()?;
+        let mut ty = match first.strip_prefix('?') {
+            Some(name) => match self.go_package(name, file) {
+                Some(Ok(of)) => self.go_variable(steps.next()?, of, depth),
+                Some(Err(())) => return Some(LIBRARY),
+                None => self.go_variable(name, file, depth),
+            },
+            None if first.contains("()") => self.go_call(first, file, depth),
+            None => self.go_written(first, file, depth),
+        }?;
+        for step in steps {
+            ty = self.go_step(ty, step, 0)?;
+        }
+        Some(ty)
+    }
+
+    /// The methods that a type has itself: several when each is for another build.
+    fn go_own_methods(&self, file: i64, name: &str, method: &str) -> Vec<&'a ResolverSymbol> {
+        let package = self.go.package_of(file);
+        let named = self.syms_by_type_method.get(&(name, method)).into_iter().flatten().copied();
+        named.filter(|s| s.kind == SymbolKind::Method && self.go.package_of(s.file_id) == package).collect()
+    }
+
+    /// The methods of a type, or else those of the types without a name in it.
+    fn go_methods(&self, file: i64, name: &str, method: &str) -> (Vec<&'a ResolverSymbol>, &'static str) {
+        let own = self.go_own_methods(file, name, method);
+        if !own.is_empty() {
+            return (own, "typed_recv_scoped");
+        }
+        let mut types = self.go_embedded(file, name, 0);
+        for _ in 0..5 {
+            let named = types.iter().filter_map(|(_, ty)| if let GoType::Repo { file, name, lists: "" } = ty { Some((*file, *name)) } else { None });
+            let named: Vec<(i64, &str)> = named.collect();
+            let found: Vec<_> = named.iter().flat_map(|(file, name)| self.go_own_methods(*file, name, method)).collect();
+            if !found.is_empty() {
+                return (found, "typed_recv_inherited");
+            }
+            types = named.iter().flat_map(|(file, name)| self.go_embedded(*file, name, 0)).collect();
+        }
+        (Vec::new(), "")
+    }
+}
 
 impl<'c, 'a> Call<'c, 'a> {
-    /// The type of `tt.policy` or `routes[].handler` where the call is: from the variable, or from
-    /// one of a package.
-    pub(super) fn go_path_type(&self, path: &str, owner: Option<&str>) -> Option<(String, TySource)> {
+    /// The type of `tt.policy` or `routes[].handler` where the call is.
+    fn go_receiver(&self, receiver: &Receiver<'c>) -> Option<GoType<'c>> {
         let &File { repo, file_id, .. } = self.file;
-        let mut steps = path.split_inclusive('.').flat_map(|step| {
-            let step = step.trim_end_matches('.');
-            let list = step.strip_suffix("[]");
-            [Some(list.unwrap_or(step)), list.map(|_| "[]")].into_iter().flatten()
+        if let Some(path) = self.path {
+            return repo.go_value(path, *file_id, 0);
+        }
+        let elements = std::iter::repeat_n("[]", receiver.go_elements);
+        let mut steps = receiver.recv_raw.0.split('.').flat_map(|step| {
+            let name = step.trim_end_lit("[]");
+            std::iter::once(name).chain(std::iter::repeat_n("[]", (step.len() - name.len()) / 2))
         });
         let first = steps.next()?;
-        let mut steps = steps.peekable();
-        let ty = match self.lookup_recv_bind(first) {
-            Some(bound) => {
-                let next = steps.peek().copied().unwrap_or(self.callee_name.as_str());
-                self.go_bound_type(bound, owner, next)?
-            }
-            None => {
-                let files = repo.go_pkg_import_bindings.get(file_id)?.get(first)?;
-                let var = steps.next()?;
-                let ty = files.iter().find_map(|file| repo.module_bindings.get(file)?.get(var)).filter(|ty| !ty.starts_with('@'))?;
-                (go_type_leaf(ty).to_string(), TySource::Hierarchy)
-            }
-        };
-        self.go_walk(ty, steps, self.callee_name.as_str())
-    }
-
-    /// The type `caddyhttp/Handler` where the call is: its class, or `Err` when it is one of a library.
-    /// Without a package, the one class of that name.
-    pub(super) fn go_class(&self, ty: &str) -> Result<Option<&'a ResolverSymbol>, ()> {
-        let &File { repo, file_id, .. } = self.file;
-        let name = go_type_leaf(ty);
-        let is_type = |s: &ResolverSymbol| repo.is_class_like(s) || s.kind == SymbolKind::TypeAlias;
-        let is_go = |s: &&ResolverSymbol| is_type(s) && repo.file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::Go);
-        let mut classes: Vec<&ResolverSymbol> = repo.syms_by_name.get(name).into_iter().flatten().copied().filter(is_go).collect();
-        if let Some((package, _)) = ty.split_once('/') {
-            match repo.go_pkg_import_bindings.get(file_id).and_then(|m| m.get(package)) {
-                Some(files) => classes.retain(|class| files.contains(&class.file_id)),
-                None if !classes.is_empty() && repo.go_external_pkg_bindings.get(file_id).is_some_and(|m| m.contains(package)) => return Err(()),
-                None => {}
-            }
+        let mut ty = match self.lookup_recv_bind(first) {
+            Some(bound) => repo.go_value(bound, *file_id, 0),
+            None => match repo.go_package(first, *file_id) {
+                Some(Ok(of)) => repo.go_variable(steps.next()?, of, 0),
+                Some(Err(())) => return Some(LIBRARY),
+                // `Store.Open(store)`
+                None => repo.go_variable(first, *file_id, 0).or_else(|| repo.go_type_named(first, *file_id, "", 0)),
+            },
+        }?;
+        for step in steps.chain(elements) {
+            ty = repo.go_step(ty, step, 0)?;
         }
-        // One of another package's tests is not to be seen here.
-        let folder = parent_dir(&self.file.src_file.path);
-        classes.retain(|class| repo.file_by_id.get(&class.file_id).is_none_or(|f| !f.is_test || parent_dir(&f.path) == folder));
-        // `type Kind uint8` has methods too, but no class symbol: the rules by name find them.
-        Ok(if let [class] = classes.as_slice() { Some(*class).filter(|class| repo.is_class_like(class)) } else { None })
+        Some(ty)
     }
+}
 
-    /// The type that the parser found for a variable, or the steps to it (`go_value`). `next` is the member
-    /// that the code asks it for.
-    pub(super) fn go_bound_type(&self, bound: &str, owner: Option<&str>, next: &str) -> Option<(String, TySource)> {
-        let types = &self.file.recv_types;
-        let own = |(ty, src): (&str, TySource)| (ty.to_string(), src);
-        if let Some(name) = bound.strip_prefix("@ret:") {
-            return self.go_result(name, owner);
-        }
-        if let Some(name) = bound.strip_prefix("@field:") {
-            return types.field(owner, name).map(own);
-        }
-        let Some(value) = bound.strip_prefix(GO_VALUE) else {
-            return (!bound.starts_with('@')).then(|| (bound.to_string(), TySource::Hierarchy));
-        };
-        // A step of which nothing is known, `iterator.Next()` of an interface: what a member of that name
-        // gives elsewhere. Not after a start of which nothing is known: `time.Now().Add(..)`.
-        let by_name = || {
-            let last = value.rsplit('.').next()?;
-            let ty = last.strip_suffix("()").map_or_else(|| types.field(None, last), |name| types.ret(None, name));
-            ty.map(own)
-        };
-        let mut steps = value.split('.');
-        let first = steps.next()?;
-        let ty = match (first.strip_suffix("()"), first.strip_prefix('?')) {
-            (Some(name), _) => self.go_result(name, owner),
-            (_, Some(name)) => types.field(owner, name).map(own),
-            _ => Some((first.to_string(), TySource::Hierarchy)),
-        };
-        let ty = ty?;
-        self.go_walk(ty, steps, next).or_else(by_name)
+/// `Open()`: a function of the package, a type of it (`Kind(1)`), or what `import . "store"` brings. A method is never called like that.
+pub(super) fn on_go_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) -> Option<CallResult> {
+    let &File { repo, file_id, .. } = cx.file;
+    if cx.call_labels == Some(crate::parser::UNTYPED_LOCAL) {
+        return Some(CallResult::LocalValue);
     }
-
-    /// What `Open()` gives, or `store.Open()` as `store/Open`.
-    fn go_result(&self, name: &str, owner: Option<&str>) -> Option<(String, TySource)> {
-        let (package, name) = name.split_once('/').map_or((None, name), |(package, name)| (Some(package), name));
-        let of_package = self.go_result_of(self.file.repo.free_fn_return_types_by_name, package, name);
-        // `*DB` of `tsdb.Open()` is `tsdb/DB`.
-        let of_package = of_package.map(|ty| match package.map(|package| format!("{package}/{ty}")) {
-            Some(full) if matches!(self.go_class(&full), Ok(Some(_))) => full,
-            _ => ty,
-        });
-        of_package.map(|ty| (ty, TySource::Hierarchy))
-            .or_else(|| self.file.recv_types.ret(owner, name).map(|(ty, src)| (ty.to_string(), src)))
-    }
-
-    /// The one type that the functions of that name in `package` give, or in the own package.
-    fn go_result_of(&self, results: &HashMap<&str, Vec<(i64, &str)>>, package: Option<&str>, name: &str) -> Option<String> {
-        let &File { repo, src_file, file_id, file_imports, .. } = self.file;
-        let results = results.get(name)?;
-        let folder = parent_dir(&src_file.path);
-        let is_own = |file: &i64| {
-            file == file_id
-                || file_imports.is_some_and(|imports| imports.contains(file))
-                    && repo.file_by_id.get(file).is_some_and(|file| parent_dir(&file.path) == folder)
-        };
-        let files = match package {
-            Some(package) => Some(repo.go_pkg_import_bindings.get(file_id)?.get(package)?),
-            None => None,
-        };
-        let mut types = results.iter().filter(|(file, _)| files.map_or_else(|| is_own(file), |files| files.contains(file))).map(|(_, ty)| *ty);
-        let first = types.next()?;
-        types.all(|ty| ty == first).then(|| first.to_string())
-    }
-
-    fn go_walk<'p>(&self, start: (String, TySource), steps: impl Iterator<Item = &'p str>, next: &str) -> Option<(String, TySource)> {
-        let (mut ty, src) = start;
-        let mut steps = steps.peekable();
-        while let Some(step) = steps.next() {
-            let class = go_type_leaf(&ty);
-            ty = match step.strip_suffix("()") {
-                _ if step == "[]" => self.go_element(class, steps.peek().copied().unwrap_or(next)).to_string(),
-                Some(name) => {
-                    if self.file.repo.fn_return_owner_conflicts.contains(&(class, name)) {
-                        ty = self.go_result_of(self.file.repo.fn_return_types_by_name, None, name)?;
-                        continue;
-                    }
-                    let given = self.file.recv_types.ret(Some(class), name);
-                    given.filter(|(_, src)| *src == TySource::Hierarchy)?.0.to_string()
-                }
-                None => self.go_field(class, step, 0)?,
-            };
-        }
-        Some((ty, src))
-    }
-
-    /// The type of a field, also of one without a name (`tt.Base`), or of one of its fields (`tt.Base.x`
-    /// is `tt.x` too).
-    fn go_field(&self, class: &str, name: &str, depth: usize) -> Option<String> {
-        let &File { repo, src_file, file_imports, ref recv_types, .. } = self.file;
-        let &Repo { file_by_id, syms_by_name, field_owner_conflicts, go_fields, .. } = repo;
-        let supertypes_by_class = self.file.supertypes_by_class;
-        let embedded = || {
-            let short = |above: &&&str| above.rsplit('.').next().unwrap_or(above).to_string();
-            let above = || supertypes_by_class.get(class).into_iter().flatten();
-            let of_embedded = || above().filter(|_| depth < 4).find_map(|above| self.go_field(&short(&above), name, depth + 1));
-            above().find(|above| short(above) == name).map(|above| above.to_string()).or_else(of_embedded)
-        };
-        if !field_owner_conflicts.contains(&(class, name)) {
-            let field = recv_types.field(Some(class), name).filter(|(_, src)| *src == TySource::Hierarchy);
-            return field.map(|(ty, _)| ty.to_string()).or_else(embedded);
-        }
-        // Several structs of that name: the one of this package, or of an imported one.
-        let structs = || syms_by_name.get(class).into_iter().flatten().filter(|s| s.kind == SymbolKind::Struct);
-        let folder = |file: &i64| file_by_id.get(file).map(|f| parent_dir(&f.path));
-        let here = |s: &&&ResolverSymbol| folder(&s.file_id) == Some(parent_dir(&src_file.path));
-        let seen = |s: &&&ResolverSymbol| file_imports.is_some_and(|imports| imports.contains(&s.file_id));
-        let of = if structs().any(|s| here(&s)) { structs().filter(here).collect::<Vec<_>>() } else { structs().filter(seen).collect() };
-        let types = go_fields.get(&(class, name)).into_iter().flatten().filter(|(file, _)| of.iter().any(|s| s.file_id == *file));
-        let mut types: Vec<&str> = types.map(|(_, ty)| *ty).collect();
-        types.dedup();
-        match types.as_slice() {
-            [ty] => Some(ty.to_string()),
-            _ => None,
+    for file in std::iter::once(*file_id).chain(repo.go_taken_in(*file_id)) {
+        let package = repo.go.package_of(file);
+        let named = repo.syms_by_name.get(cx.callee_name.as_str()).into_iter().flatten().copied();
+        let declared = named.filter(|s| s.kind != SymbolKind::Method && repo.go.package_of(s.file_id) == package && cx.sees(s));
+        found.resolved.extend(declared.map(|s| match s.file_id {
+            _ if Some(s.id) == cx.src_sym_id => (s, 0.95, "recursive"),
+            id if id == *file_id => (s, 0.92, "same_file"),
+            _ => (s, 0.92, "go_same_package"),
+        }));
+        if !found.resolved.is_empty() {
+            return None;
         }
     }
+    Some(CallResult::NotVisible)
+}
 
-    /// The type of an element of `class`, a named slice, array or map (`type RouteList []Route`). A type
-    /// with no element entry is already the element's: a `[]Segment` field or local is bound as
-    /// `Segment`. So is a `[]labels.Labels` one (`type Labels []Label`): when the element is a repo
-    /// struct that can't have the member `next` (it embeds nothing) and the bound type has it, the
-    /// binding already named the element. An interface or library element may have it.
-    pub(super) fn go_element<'t>(&self, class: &'t str, next: &str) -> &'t str
-    where
-        'a: 't,
-    {
-        let &Repo { field_type_by_owner, syms_by_type_method, syms_by_name, .. } = self.file.repo;
-        let supertypes_by_class = self.file.supertypes_by_class;
-        let member = next.trim_end_matches("()");
-        let has = |ty: &str| syms_by_type_method.contains_key(&(ty, member)) || field_type_by_owner.contains_key(&(ty, member));
-        let plain_struct = |ty: &str| {
-            !supertypes_by_class.contains_key(ty)
-                && syms_by_name.get(ty).is_some_and(|v| {
-                    let mut types = v.iter().filter(|s| self.file.repo.is_class_like(s) || s.kind == SymbolKind::Interface).peekable();
-                    types.peek().is_some() && types.all(|s| s.kind == SymbolKind::Struct)
-                })
-        };
-        match field_type_by_owner.get(&(class, "[]")) {
-            Some(element) if has(element) || !has(class) || !plain_struct(element) => element,
-            _ => class,
-        }
+/// A call on a value whose type is known. The result when the search ends here.
+pub(super) fn on_go_value<'c, 'a>(cx: &Call<'c, 'a>, receiver: &Receiver<'c>, found: &mut Found<'a>) -> Option<CallResult> {
+    let repo = cx.file.repo;
+    let callee = cx.callee_name.as_str();
+    let Some(ty) = cx.go_receiver(receiver) else {
+        let first = receiver.recv_raw.0.split(['.', '[']).next().unwrap_or("");
+        found.is_go_value = cx.path.is_some() || cx.lookup_recv_bind(first).is_some();
+        // `err.Error()`
+        return (callee == "Error").then_some(CallResult::Outside);
+    };
+    let (file, name) = match ty {
+        GoType::Library { is_written, .. } => return Some(if is_written { CallResult::Outside } else { CallResult::OutsideGuess }),
+        GoType::Repo { file, name, lists: "" } => (file, name),
+        GoType::Repo { .. } | GoType::Function { .. } => return Some(CallResult::UnclearType),
+    };
+    let class = repo.go.types_named(file, name).next();
+    found.dispatch_type = Some(name.to_string());
+    found.dispatch_class_id = class.map(|class| class.id);
+    found.type_is_declared = true;
+    let (methods, rule) = repo.go_methods(file, name, callee);
+    found.resolved.extend(methods.into_iter().map(|method| (method, 0.96, rule)));
+    if !found.resolved.is_empty() {
+        return None;
     }
+    if let Some(class) = class.filter(|class| class.kind == SymbolKind::Interface) {
+        found.on_go_interface = true;
+        found.member_missing = true;
+        // Which types have the methods of one in another file is not known.
+        if class.file_id == *cx.file.file_id {
+            in_implementations(cx, class, found);
+        }
+        return None;
+    }
+    // A function in a field: `h.next(w, r)`.
+    let is_field = repo.go.field(file, name, callee).is_some() || repo.go_step(GoType::Repo { file, name, lists: "" }, callee, 0).is_some();
+    Some(if repo.go_has_library(file, name) {
+        CallResult::LibraryMember
+    } else if is_field {
+        CallResult::MemberUnclear
+    } else {
+        CallResult::NoMember
+    })
 }

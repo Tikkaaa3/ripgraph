@@ -27,7 +27,7 @@ pub enum CallResult {
     LocalValue = 8,
     /// The type of the receiver is not known.
     NoType = 9,
-    /// The receiver's type is known by name only: no class, or several, fit it.
+    /// The receiver's type is known by name only: no class, or several, fit it. In Go a value of a type that is not known.
     UnclearType = 10,
     /// A bare name, and nothing of that name is visible to the caller.
     NotVisible = 11,

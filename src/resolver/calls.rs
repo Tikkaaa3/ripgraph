@@ -7,6 +7,8 @@ mod construct;
 mod cpp;
 mod csharp;
 mod go;
+use go::{on_go_name, on_go_value};
+pub(super) use go::GoPackages;
 pub(super) use csharp::csharp_either;
 use csharp::{csharp_known_args, csharp_sure};
 mod guesses;
@@ -70,7 +72,6 @@ pub(super) struct Repo<'a> {
     // Types of fields and results
     pub(super) field_type_by_owner: &'a HashMap<(&'a str, &'a str), &'a str>,
     pub(super) field_owner_conflicts: &'a HashSet<(&'a str, &'a str)>,
-    pub(super) go_fields: &'a HashMap<(&'a str, &'a str), Vec<(i64, &'a str)>>,
     pub(super) field_types_by_name: &'a HashMap<&'a str, Vec<(i64, &'a str)>>,
     pub(super) fn_return_type_by_owner: &'a HashMap<(&'a str, &'a str), &'a str>,
     /// JS, Python: the path to what a method returns, from its class on: `this.copy()`.
@@ -104,11 +105,9 @@ pub(super) struct Repo<'a> {
     pub(super) tsconfig: &'a TsConfigPaths,
     pub(super) ts_external_bindings: &'a HashMap<i64, NameSet>,
     // Go
+    pub(super) go: &'a GoPackages<'a>,
     pub(super) go_pkg_import_bindings: &'a HashMap<i64, HashMap<String, Vec<i64>>>,
     pub(super) go_external_pkg_bindings: &'a HashMap<i64, NameSet>,
-    pub(super) go_pkg_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
-    pub(super) go_test_files_by_dir: &'a HashMap<&'a str, Vec<i64>>,
-    pub(super) go_outside_tests: &'a HashSet<i64>,
     // Rust
     pub(super) rust_ws: &'a RustWorkspaceGraph,
     pub(super) rust_crates: &'a HashMap<String, String>,
@@ -325,6 +324,7 @@ impl<'a> Repo<'a> {
                 || (is_abstract && (lang == Language::Go || (lang == Language::Rust && id == class)))
                 || (lang != Language::Java
                     && (self.field_type_by_owner.contains_key(&(sym.name(), name))
+                        || self.go.field(sym.file_id, sym.name(), name).is_some()
                         || self.syms_by_file_name.get(&(sym.file_id, name)).into_iter().flatten().any(|member| {
                             member.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| *owner == *sym.qualified_name())
                         })))
@@ -1119,6 +1119,11 @@ impl<'c, 'a> Call<'c, 'a> {
     pub(super) fn names_type(&self) -> bool {
         self.recv_new_obj.is_none() && !self.recv_literal && self.receiver
         .as_deref()
+        // Go: `web.Pool` is the type, `s.Pool` a field.
+        .filter(|r| {
+            let is_type = || self.path.is_none() && r.rsplit_once('.').is_none_or(|(of, _)| self.file.repo.go_package(of, *self.file.file_id).is_some());
+            self.file.src_file.language != Language::Go || is_type()
+        })
         .map(|r| {
             let tail = r
                 .trim()

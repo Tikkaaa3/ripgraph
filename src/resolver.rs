@@ -1139,7 +1139,15 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // `Signing::Checks` and `Checks` are one type.
     let mut kotlin_values: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
     let same_type = |a: &str, b: &str| a == b || (a.contains("::") != b.contains("::") && short_type_name(a) == short_type_name(b));
+    let is_go = |fid: &i64| file_by_id.get(fid).is_some_and(|f| f.language == Language::Go);
     for (fid, owner, fname, fty) in &raw_field_types {
+        // `GoPackages` has the others.
+        if is_go(fid) {
+            if owner == crate::parser::GO_OUTSIDE_TEST {
+                go_outside_tests.insert(*fid);
+            }
+            continue;
+        }
         let fty = if fty.contains("::") && is_swift(fid) { calls::swift_plain(fty, known_class_names.of(Language::Swift), &swift_aliases) } else { fty };
         let fty = kotlin_type(fid, fty).unwrap_or(fty);
         if fname == "=" {
@@ -1149,10 +1157,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             continue;
         }
         if fname == crate::parser::CPP_DEFAULTS {
-            continue;
-        }
-        if owner == crate::parser::GO_OUTSIDE_TEST {
-            go_outside_tests.insert(*fid);
             continue;
         }
         if let Some(function) = fname.strip_prefix(crate::parser::RETURNED) {
@@ -1247,17 +1251,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             .entry(fname.as_str())
             .or_default()
             .push((*fid, fty));
-    }
-
-    // Go: a field that structs of one name have with different types, by the file of the struct.
-    let mut go_fields: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
-    if files.iter().any(|f| f.language == Language::Go) {
-        for (fid, owner, fname, fty) in &raw_field_types {
-            let key = (owner.as_str(), fname.as_str());
-            if field_owner_conflicts.contains(&key) && file_by_id.get(fid).is_some_and(|f| f.language == Language::Go) {
-                go_fields.entry(key).or_default().push((*fid, fty));
-            }
-        }
     }
 
     timer.mark("resolver_maps", &[]);
@@ -1880,7 +1873,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                                 }
                             }
                         }
-                        if !is_dot_import && !pkg_key.is_empty() && !valid_fids.is_empty() {
+                        if is_dot_import {
+                            f_go_pkg_binds.entry(".".to_string()).or_default().extend(valid_fids);
+                        } else if !pkg_key.is_empty() && !valid_fids.is_empty() {
                             f_go_pkg_binds.insert(pkg_key, valid_fids);
                         }
                     } else if !is_dot_import && !pkg_key.is_empty() && alias.as_deref() != Some("_") {
@@ -2458,7 +2453,11 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     // workers can resolve their imports on demand without touching SQLite.
     let mut deferred = HashMap::new();
     let mut extra = RawImports::default();
-    if scoped_set.is_some() {
+    if let Some(targets) = &scoped_set {
+        // Go: the type of a value can lead from one package to the next.
+        if targets.iter().any(is_go) {
+            missing.extend(files.iter().filter(|f| f.language == Language::Go && !targets.contains(&f.id)).map(|f| f.id));
+        }
         extra = RawImports::from_rows(
             reader.raw_imports_for_file_ids(&missing.into_iter().collect::<Vec<_>>())?,
         );
@@ -2992,6 +2991,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
     let first_extended = raw_supertypes.len() - extended_in.len();
     let base_types = named_types_of_bases(&raw_supertypes, csharp_generic_bases);
+    let go = GoPackages::new(&file_by_id, &symbols, &raw_field_types, &fn_returns, &go_outside_tests);
     let mut resolved_bases_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut resolved_subs_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     if let Some(ref sset) = scoped_set {
@@ -3078,6 +3078,19 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     continue;
                 }
             }
+            // Go: `io.Closer` is a type of that package, `Closer` one of the own.
+            if is_go(file_id) {
+                scoped_chosen = match supertype_name.rsplit_once('.') {
+                    Some((package, _)) => {
+                        let file = go_pkg_import_bindings.get(file_id).and_then(|packages| packages.get(package)?.first());
+                        file.into_iter().flat_map(|file| go.types_named(*file, short_sup)).collect()
+                    }
+                    None => go.types_named(*file_id, short_sup).collect(),
+                };
+                if scoped_chosen.is_empty() {
+                    continue;
+                }
+            }
             let java_file = src_file_opt.filter(|f| f.language == Language::Java);
             if let (Some(file), Some((outer, inner))) = (java_file, supertype_name.rsplit_once('.')) {
                 // `Outer.Inner` of a library has no class here.
@@ -3085,6 +3098,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     continue;
                 }
                 scoped_chosen.extend(java_nested_class(outer, inner, file, file_imps, &syms_by_name, &file_by_id));
+            } else if !scoped_chosen.is_empty() {
+                // Ruby and Go: found above.
             } else if let Some((ns_part, cls_part)) = supertype_name.rsplit_once('.') {
                 let ns_tail = ns_part.rsplit('.').next().unwrap_or(ns_part);
                 if let Some((dst_fid, _)) = file_imp_binds.and_then(|m| m.get(ns_tail)) {
@@ -3546,7 +3561,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut free_fn_return_types_by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     // Kotlin: the properties outside of all classes, which stand among the functions here.
     let mut kotlin_properties: HashSet<&str> = HashSet::new();
-    for fr in &fn_returns {
+    for fr in fn_returns.iter().filter(|fr| !is_go(&fr.file_id)) {
         let (file_id, name, qname) = (&fr.file_id, fr.name(), fr.qualified_name());
         let mut rty = fr.return_type();
         if rty.starts_with(crate::parser::GIVEN_TYPE) {
@@ -3791,7 +3806,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         field_type_by_owner: &field_type_by_owner,
         field_owner_conflicts: &field_owner_conflicts,
         field_types_by_name: &field_types_by_name,
-        go_fields: &go_fields,
+        go: &go,
         fn_return_type_by_owner: &fn_return_type_by_owner,
         fn_return_paths: &fn_return_paths,
         kotlin_values: &kotlin_values,
@@ -3817,9 +3832,6 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         ts_external_bindings: &ts_external_bindings,
         go_pkg_import_bindings: &go_pkg_import_bindings,
         go_external_pkg_bindings: &go_external_pkg_bindings,
-        go_pkg_files_by_dir: &go_pkg_files_by_dir,
-        go_test_files_by_dir: &go_test_files_by_dir,
-        go_outside_tests: &go_outside_tests,
         rust_ws: &rust_ws,
         rust_external_bindings: &rust_external_bindings,
         py_roots: &py_roots,

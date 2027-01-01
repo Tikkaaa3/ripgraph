@@ -52,6 +52,8 @@ pub(super) struct Found<'a> {
     pub(super) overrides_left_out: bool,
     /// Go: the receiver is an interface of the repo. Which types have its methods is not known.
     pub(super) on_go_interface: bool,
+    /// Go: the call is on a value, not on a package, though its type is not known.
+    pub(super) is_go_value: bool,
 }
 
 /// Links a call by name, on a receiver or without one: `x.m()`, `T::m()`, `m()`.
@@ -263,6 +265,8 @@ pub(super) fn why_no_link(cx: &Call, found: &Found) -> CallResult {
         CallResult::Outside
     } else if let Some(ty) = found.dispatch_type.as_deref() {
         if known_class_names.contains(ty) { CallResult::UnclearType } else { CallResult::OutsideGuess }
+    } else if found.is_go_value {
+        CallResult::UnclearType
     } else if receiver.is_some() || kt_infix || kt_lambdas.into_iter().flat_map(lambdas_from).any(|(lambda, _)| !lambda.ends_with("/this")) {
         CallResult::NoType
     } else if src_file.language.is_c() && repo.has_c_function(callee_name.as_str()) {

@@ -1,4 +1,5 @@
 use ripgraph::{index_repo, store::GraphStore, sync_files};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -597,6 +598,27 @@ fn sync_follows_the_constructors_of_a_cpp_field() {
 
 /// Go: a call on an interface goes to the types that embed it. When a type embeds another one, the
 /// files with calls on either change, though no link led from them to anything that did.
+#[test]
+fn sync_reads_go_types_through_files_that_it_leaves_alone() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for folder in ["app", "box", "conn", "log"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    write(root, "go.mod", "module example.com/m\n\ngo 1.22\n");
+    write(root, "log/log.go", "package log\n\nfunc Start() {}\n");
+    write(root, "app/app.go", "package app\n\nimport \"example.com/m/log\"\n\nfunc use() {\n\tlog.Start()\n\topen().Conn().Close()\n}\n");
+    write(root, "app/open.go", "package app\n\nimport \"example.com/m/box\"\n\nfunc open() *box.Box { return nil }\n");
+    write(root, "box/box.go", "package box\n\nimport \"example.com/m/conn\"\n\ntype Box struct{}\n\nfunc (b *Box) Conn() *conn.Conn { return nil }\n");
+    write(root, "conn/conn.go", "package conn\n\ntype Conn struct{}\n\nfunc (c *Conn) Close() {}\n\ntype Other struct{}\n\nfunc (o *Other) Close() {}\n");
+    index_repo(root, 0, true).unwrap();
+    let to = |calls: Vec<(String, String, String)>| -> HashSet<String> { calls.into_iter().map(|(.., to)| to).collect() };
+    let all = ["Box::Conn", "Conn::Close", "Start", "open"].map(String::from).into();
+    assert_eq!(to(edges(root, "calls")), all);
+    write(root, "log/log.go", "package log\n\ntype Log struct{}\n\nfunc Start() *Log { return nil }\n");
+    assert_eq!(to(synced_calls(root, &["log/log.go"])), all);
+}
+
 #[test]
 fn sync_follows_the_interface_that_a_go_type_embeds() {
     let dir = TempDir::new().unwrap();

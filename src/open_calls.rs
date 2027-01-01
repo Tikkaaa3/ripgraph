@@ -147,6 +147,9 @@ impl<'a> OpenCalls<'a> {
             CallResult::Outside | CallResult::LibraryMember if !any_receiver => return false,
             CallResult::NoMember if !self.any_receiver && members_are_declared(from.language) => return false,
             CallResult::NotVisible if receiver.is_empty() && scope_is_known(from.language) && !self.is_handed_out() => return false,
+            // On a value, and only a package holds functions.
+            CallResult::OutsideGuess | CallResult::NoMember | CallResult::UnclearType | CallResult::MemberUnclear
+                if self.file.language == Language::Go && self.shape == Shape::Function => return false,
             _ => {}
         }
         if !from.language.can_call(self.file.language) {

@@ -681,8 +681,9 @@ fn a_go_test_in_its_own_package_sees_only_that_one() {
     assert_eq!(go("p", "helper"), ["p/b_test.go:helper"]);
     assert_eq!(go("p_test", "helper"), ["p/h_test.go:helper"]);
     assert_eq!(go("p", "Run"), ["p/p.go:Run"]);
-    // Only with `import . "p"`.
-    assert_eq!(go("p_test", "Run"), ["p/p.go:Run"]);
+    assert!(go("p_test", "Run").is_empty());
+    let taken_in = ("p/a_test.go", "package p_test\n\nimport . \"example.com/m/p\"\n\nfunc TestIt() { Run() }\n");
+    assert_eq!(link(&[("go.mod", "module example.com/m\n"), code, taken_in], "p/a_test.go", "Run").0, ["p/p.go:Run"]);
 }
 
 #[test]

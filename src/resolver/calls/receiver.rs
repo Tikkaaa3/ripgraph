@@ -4,23 +4,24 @@ use super::*;
 
 /// The receiver of a call.
 pub(super) struct Receiver<'c> {
-    /// As the parser wrote it, without the `[]` of a Go element.
+    /// As the parser wrote it, without each `[]` of a Go element.
     pub(super) recv_raw: StrRef<'c>,
     /// Without `this.` and `self.` in front.
     pub(super) recv: &'c str,
     /// The last name: `store` in `self.app.store`.
     pub(super) recv_tail: &'c str,
     pub(super) is_super_recv: bool,
-    pub(super) go_elem_recv: bool,
+    /// Go `routes[i].M()`: how many `[i]` there are.
+    pub(super) go_elements: usize,
 }
 
 impl<'c> Receiver<'c> {
     fn new(cx: &Call, recv_raw: StrRef<'c>) -> Self {
         let &Call { file, recv_is_call, .. } = cx;
         let &File { src_file, .. } = file;
-        // Go `routes[]`: an element of `routes` (see the parser), typed by the element type.
-        let go_elem_recv = src_file.language == Language::Go && recv_raw.ends_with("[]");
-        let recv_raw = if go_elem_recv { StrRef(&recv_raw.0[..recv_raw.len() - 2]) } else { recv_raw };
+        let list = if src_file.language == Language::Go { recv_raw.0.trim_end_lit("[]") } else { recv_raw.0 };
+        let go_elements = (recv_raw.len() - list.len()) / 2;
+        let recv_raw = StrRef(list);
         let recv = recv_raw
             .0
             .trim()
@@ -41,15 +42,15 @@ impl<'c> Receiver<'c> {
             || recv_raw.starts_with("super(")
             || (src_file.language == Language::CSharp && recv_raw == "base")
             || (src_file.language == Language::Php && recv_raw == "parent" && !recv_is_call);
-        Self { recv_raw, recv, recv_tail, is_super_recv, go_elem_recv }
+        Self { recv_raw, recv, recv_tail, is_super_recv, go_elements }
     }
 }
 
 /// What `recv.callee(..)` calls: a module, a package, a type or an object of a known type.
 /// The result when the search ends here: `None` leaves the call to the next rules.
-pub(super) fn on_receiver<'a>(
-    cx: &Call<'_, 'a>,
-    recv_raw: StrRef,
+pub(super) fn on_receiver<'c, 'a>(
+    cx: &Call<'c, 'a>,
+    recv_raw: StrRef<'c>,
     found: &mut Found<'a>,
     barrel_cache: &mut BarrelCache,
 ) -> Option<CallResult> {
@@ -73,6 +74,14 @@ pub(super) fn on_receiver<'a>(
     if cx.file.src_file.language == Language::CSharp && crate::parser::is_csharp_type_keyword(recv_raw.0) {
         return Some(CallResult::Outside);
     }
+    if cx.file.src_file.language == Language::Go {
+        let ended = on_go_package(cx, receiver, found);
+        let ended = ended.or_else(|| if found.resolved.is_empty() { on_go_value(cx, receiver, found) } else { None });
+        if ended.is_none() {
+            by_name_nearby(cx, receiver, found);
+        }
+        return ended;
+    }
     ruby_writer(cx, receiver, found);
     if let Some(ended) = on_cpp_namespace(cx, receiver, found) {
         return ended;
@@ -85,9 +94,6 @@ pub(super) fn on_receiver<'a>(
         return Some(result);
     }
     if let Some(result) = on_rust_path(cx, receiver, found, barrel_cache) {
-        return Some(result);
-    }
-    if let Some(result) = on_go_package(cx, receiver, found) {
         return Some(result);
     }
     if let Some(result) = on_swift_module(cx, receiver, found, barrel_cache) {

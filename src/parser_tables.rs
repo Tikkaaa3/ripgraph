@@ -326,9 +326,11 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             Language::Go,
             "parameter_declaration"
                 | "variadic_parameter_declaration"
+                | "const_spec"
                 | "var_spec"
                 | "short_var_declaration"
                 | "range_clause"
+                | "receive_statement"
                 | "type_switch_statement"
                 | "type_case",
         ) => true,
@@ -440,6 +442,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             "new_expression" | "field_initializer" | "init_declarator" | "compound_literal_expression" | "function_declarator"
                 | "binary_expression" | "assignment_expression" | "subscript_expression" | "unary_expression" | "update_expression"
         )
+            | (Language::Go, "type_conversion_expression")
             | (Language::Python, "call")
             | (Language::Ruby, "call" | "identifier" | "super")
             | (
@@ -499,7 +502,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             "type_identifier" | "new_expression",
         ) => true,
         (Language::Python, "type" | "except_clause" | "raise_statement") => true,
-        (Language::Go, "type_identifier" | "composite_literal" | "type_spec") => true,
+        (Language::Go, "type_identifier" | "type_spec" | "type_alias") => true,
         _ => false,
     };
     if is_type_ref {
@@ -626,6 +629,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             "function_declaration"
             | "method_declaration"
             | "type_spec"
+            | "type_alias"
             | "const_spec"
             | "var_spec",
         ) => true,
