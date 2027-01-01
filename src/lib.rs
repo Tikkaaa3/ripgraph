@@ -4448,7 +4448,7 @@ pub fn run_dead_with_limit(
         let is_used = graph::has_unnamed_uses(s, language)
             || graph::is_for_object_streams(s, language) && !store.is_in_enum(s)?
             || store.is_used_by_member(s, language)?;
-        if !is_used {
+        if !is_used && !graph::cannot_be_called(s, language) {
             unused.push(entry);
         }
     }

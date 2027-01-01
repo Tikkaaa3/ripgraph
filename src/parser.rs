@@ -14360,7 +14360,7 @@ fn is_c_prototype_param<'t>(param: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
     false
 }
 
-fn is_c_macro_name(name: &str) -> bool {
+pub(crate) fn is_c_macro_name(name: &str) -> bool {
     name.len() > 3 && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 

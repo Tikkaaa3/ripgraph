@@ -106,6 +106,18 @@ fn an_enum_is_not_written_with_its_own_methods() {
 }
 
 #[test]
+fn what_no_code_can_call_is_not_called_unused() {
+    let tmp = index(&[
+        (
+            "src/box_cases.cc",
+            "TYPED_TEST_P(BoxTest, IsFull) {\n  int a = 1;\n}\nBENCHMARK_DEFINE_F(BoxMark, Fill)(State& state) {\n  int b = 1;\n}\nstatic int LOUD(int a) { return a; }\n",
+        ),
+        ("src/box.hpp", "struct Box {\n  static int size(int a) = delete; // unused\n  static int width(int a) =delete;\n  static int depth(int a) { return a; }\n};\n"),
+    ]);
+    assert_eq!(listed(&dead(tmp.path(), true), "unused"), ["Box", "Box::depth", "LOUD"]);
+}
+
+#[test]
 fn a_use_that_no_parser_sees_counts() {
     let long_spec = format!("describe Api do\n{}  it do\n    use Chunked\n  end\nend\n", "  it { expect(1).to eq(1) }\n".repeat(400));
     let tmp = index(&[

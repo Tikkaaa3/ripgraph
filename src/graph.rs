@@ -260,6 +260,19 @@ pub(crate) fn is_for_object_streams(s: &Symbol, lang: crate::model::Language) ->
     matches!(lang, L::Java | L::Kotlin) && s.kind == SymbolKind::Method && is_one()
 }
 
+/// In C and C++, what is no function to call: the use of a macro that is written like one (`TYPED_TEST_P(Box, IsFull) {`),
+/// and a deleted one (`int size() = delete;`).
+pub(crate) fn cannot_be_called(s: &Symbol, lang: crate::model::Language) -> bool {
+    use crate::model::Language as L;
+    let has_no_type = || s.signature.starts_with(s.name.as_str());
+    let is_deleted = || {
+        let end = s.signature.trim_end_matches([';', ' ']).strip_suffix("delete");
+        end.is_some_and(|before| before.trim_end().ends_with('='))
+    };
+    matches!(lang, L::C | L::Cpp)
+        && (s.kind == SymbolKind::Function && crate::parser::is_c_macro_name(&s.name) && has_no_type() || is_deleted())
+}
+
 /// Only code that has its name can use the function. A method can also be called through a base class, an interface or a
 /// framework, and an exported function of a scripting language by convention (`upgrade` of each database migration). So
 /// for them the same name in another place is a sign of use.
