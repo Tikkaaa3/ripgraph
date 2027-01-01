@@ -87,6 +87,30 @@ impl<'a> SubclassesBelow<'a> {
     }
 }
 
+/// Adds all the classes that `next` leads to from those in the list.
+fn add_all(classes: &mut Vec<i64>, next: &HashMap<i64, Vec<i64>>) {
+    let mut known: HashSet<i64> = classes.iter().copied().collect();
+    let mut at = 0;
+    while let Some(class) = classes.get(at) {
+        at += 1;
+        classes.extend(next.get(class).into_iter().flatten().filter(|class| known.insert(**class)));
+    }
+}
+
+impl<'a> Call<'_, 'a> {
+    /// The names of the classes that the object around the call can have, and of all their bases: each class below the one
+    /// that holds the call. Empty when that one is not known. By name, since a class can have a copy in another source tree.
+    fn classes_of_self(&self) -> HashSet<&'a str> {
+        let &File { repo, file_id, .. } = self.file;
+        let around = std::iter::successors(self.caller_qname.as_str().rsplit_once_cc(), |(owner, _)| owner.rsplit_once_cc());
+        let around = around.filter_map(|(owner, _)| repo.sym_by_file_qname.get(&(*file_id, owner)).filter(|s| repo.is_class_like(s)));
+        let mut classes: Vec<i64> = around.map(|s| s.id).collect();
+        add_all(&mut classes, repo.resolved_subs_by_sym_id);
+        add_all(&mut classes, repo.resolved_bases_by_sym_id);
+        classes.iter().filter_map(|class| Some(repo.sym_by_id.get(class)?.qualified_name())).collect()
+    }
+}
+
 /// The overrides in subclasses that a call of a base method can reach.
 pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let &Call { file, src_sym, src_sym_id, src_is_test, anon_super, .. } = cx;
@@ -154,8 +178,15 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
             // Prefer exact `dispatch_class_id` traversal over `resolved_subs_by_sym_id` so
             // same-named test classes (`Model`) never inherit subclasses from unrelated files.
             let mut below = Overrides { most: 10, ..Default::default() };
+            // `run()` of the base of a class is a call on its own object: never one of a class beside it.
+            let is_on_self = *reason == "inherited_self_method" && found.dispatch_class_id.is_none();
+            let of_self = std::cell::OnceCell::new();
+            let is_beside = |ov: &ResolverSymbol| {
+                let of_self = of_self.get_or_init(|| cx.classes_of_self());
+                !of_self.is_empty() && ov.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| !of_self.contains(owner))
+            };
             let mut add = |ov: &'a ResolverSymbol| {
-                if existing_ids.contains(&ov.id) || Some(ov.id) == src_sym_id || ov.is_kt_ext() || other_overload(dst, ov) {
+                if existing_ids.contains(&ov.id) || Some(ov.id) == src_sym_id || ov.is_kt_ext() || other_overload(dst, ov) || is_on_self && is_beside(ov) {
                     return true;
                 }
                 let Some(df) = file_by_id.get(&ov.file_id) else {

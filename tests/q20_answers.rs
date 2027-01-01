@@ -536,6 +536,29 @@ fn a_swift_value_in_front_of_a_subscript_is_not_called() {
 }
 
 #[test]
+fn a_call_on_the_own_object_is_none_of_a_class_beside_it() {
+    let tmp = index(&[
+        ("src/p/Base.java", "package p;\nabstract class Base {\n  void step() {}\n}\n"),
+        ("src/p/One.java", "package p;\nclass One extends Base {\n  void run() { step(); }\n}\n"),
+        ("src/p/Below.java", "package p;\nclass Below extends One {\n  void step() {}\n}\n"),
+        ("src/p/Beside.java", "package p;\nclass Beside extends Base {\n  void step() {}\n}\n"),
+        // A class below `Plan` has its `open` from another base.
+        ("src/p/Opens.java", "package p;\ninterface Opens {\n  void open();\n}\n"),
+        ("src/p/Plan.java", "package p;\ninterface Plan extends Opens {\n  default void go() { open(); }\n}\n"),
+        ("src/p/Opener.java", "package p;\nclass Opener implements Opens {\n  public void open() {}\n}\n"),
+        ("src/p/Trip.java", "package p;\nclass Trip extends Opener implements Plan {}\n"),
+        ("src/app/Base.kt", "package app\nopen class Root {\n    open fun tick() {}\n}\nclass Left : Root() {\n    fun run() { tick() }\n}\nclass Right : Root() {\n    override fun tick() {}\n}\n"),
+    ]);
+    let text = |symbol: &str| impact(tmp.path(), symbol, ImpactDirection::Callers, true, OutputFormat::Xml);
+    for (symbol, caller) in [("src/p/Base.java:3", "One::run"), ("src/p/Below.java:3", "One::run"), ("src/p/Opener.java:3", "Plan::go"), ("src/app/Base.kt:3", "Left::run")] {
+        assert!(text(symbol).contains(caller), "{}", text(symbol));
+    }
+    for symbol in ["src/p/Beside.java:3", "src/app/Base.kt:9"] {
+        assert!(!text(symbol).contains("::run"), "{}", text(symbol));
+    }
+}
+
+#[test]
 fn a_listed_place_is_not_open_too_in_a_file_with_tests() {
     let class = |name: &str| format!("pub struct {name};\nimpl {name} {{\n    pub fn label_of(&self) {{}}\n}}\n");
     let tmp = index(&[
