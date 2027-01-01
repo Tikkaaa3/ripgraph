@@ -491,6 +491,11 @@ fn a_function_does_not_call_itself_each_time_it_runs() {
             "src/Channel.kt",
             "interface Channel\nfun Channel(bytes: ByteArray, from: Int = 0): Channel = Channel(bytes.source())\nfun Channel(text: String, size: Int = 0): Channel = TextChannel(text)\nfun Channel(source: Source): Channel = SourceChannel(source)\nfun Channel(raw: RawSource, limit: Int = 1): Channel = RawChannel(raw)\n",
         ),
+        (
+            "src/Tree.java",
+            "class Tree {\n    int size() { return 1 + below.stream().mapToInt(Tree::size).sum(); }\n    void walk(Tree tree) { tree.below.forEach(this::walk); }\n    void add(Tree... all) { Stream.of(all).forEach(this::add); }\n    void add(Tree one) { below.add(one); }\n    void close() { sockets.forEach(Socket::close); }\n}\nclass Socket {\n    void close() {}\n}\n",
+        ),
+        ("src/Branch.kt", "class Branch {\n    fun visit(branch: Branch) { branch.below.forEach(::visit) }\n    fun put(vararg all: Branch) { all.forEach(::put) }\n    fun put(one: Branch) { below.add(one) }\n}\n"),
         ("Sources/App/Disk.swift", "import Library\n\nextension FileSystem {\n    func isFile(_ path: Path) -> Bool {\n        self.isFile(path.text)\n    }\n}\n\nclass Memory: FileSystem {\n    func isFile(_ path: String) -> Bool { true }\n}\n"),
         ("Sources/App/Store.swift", "protocol Store {\n    func get(name: String, log: Log) -> Int\n}\n\nclass Files: Store {\n    func get(name: String, log: Log) -> Int { 1 }\n}\n"),
         ("Tests/AppTests/StoreTests.swift", "@testable import App\n\nextension Store {\n    func get(name: String) -> Int {\n        self.get(name: name, log: none)\n    }\n}\n"),
@@ -506,7 +511,17 @@ fn a_function_does_not_call_itself_each_time_it_runs() {
     assert!(text("src/steps.cpp:6").contains("Show::text (L9-9): L9\n"), "{}", text("src/steps.cpp:6"));
     // `self.socket.close()` may be one of any `close`, but not of the one it is in.
     assert!(text("src/conn.py:2").contains("coverage=\"exact\""), "{}", text("src/conn.py:2"));
-    // Behind a condition, in a closure, in a step of a template, and where a class has one method of a name.
+    // `this::add` is the other `add`, `this::walk` the only one.
+    for (symbol, caller) in [("src/Tree.java:5", "Tree::add (L4-4): L4\n"), ("src/Tree.java:9", "Tree::close (L6-6): L6\n"), ("src/Branch.kt:4", "Branch::put (L3-3): L3\n")] {
+        assert!(text(symbol).contains(caller), "{}", text(symbol));
+    }
+    for symbol in ["src/Tree.java:4", "src/Tree.java:6", "src/Branch.kt:3"] {
+        assert!(!text(symbol).contains("[recursive]"), "{}", text(symbol));
+    }
+    // Behind a condition, in a closure, in a step of a template, handed over, and where a class has one method of a name.
+    for symbol in ["src/Tree.java:2", "src/Tree.java:3", "src/Branch.kt:2"] {
+        assert!(text(symbol).contains("[recursive]"), "{}", text(symbol));
+    }
     for symbol in ["src/Shop.cs:4", "src/Reader.java:2", "src/Reader.java:3", "src/tool.rs:10", "src/steps.cpp:2", "src/conn.py:4"] {
         assert!(text(symbol).contains("[recursive]"), "{}", text(symbol));
     }

@@ -959,6 +959,15 @@ impl<'c, 'a> Call<'c, 'a> {
             Language::Java | Language::Kotlin | Language::CSharp | Language::Swift | Language::Cpp | Language::Rust
         );
         let on_itself = receiver.as_deref().is_none_or(|r| matches!(r, "this" | "self" | "Self"));
+        // `children.forEach(this::walk)` hands the function over, and without children it is not called. It is this one,
+        // unless the class has another.
+        let hands_over = arg_count.is_none() && matches!(src_file.language, Language::Java | Language::Kotlin);
+        let is_only_one = || {
+            let class = caller_qname.rsplit_once_cc().map(|(class, _)| class);
+            let is_other = |s: &&ResolverSymbol| Some(s.id) != src_sym_id && s.qualified_name() == caller_qname.as_str();
+            (on_itself || class.is_some_and(|class| receiver.as_deref() == class.rsplit_cc().next()))
+                && !syms_by_file_name.get(&(*file_id, callee_name.as_str())).is_some_and(|named| named.iter().any(is_other))
+        };
         Call {
             file,
             caller_qname: *caller_qname,
@@ -967,7 +976,7 @@ impl<'c, 'a> Call<'c, 'a> {
             line: line_val,
             arg_count,
             call_labels,
-            not_itself: is_marked && (has_overloads || !on_itself),
+            not_itself: is_marked && if hands_over { !is_only_one() } else { has_overloads || !on_itself },
             type_args: call_labels.filter(|_| src_file.language == Language::CSharp).map_or((0, 0), named_types),
             src_sym,
             src_sym_id,
