@@ -523,6 +523,19 @@ fn a_function_does_not_call_itself_each_time_it_runs() {
 }
 
 #[test]
+fn a_swift_value_in_front_of_a_subscript_is_not_called() {
+    let tmp = index(&[(
+        "Sources/App/Table.swift",
+        "enum Settings {\n    static subscript(key: String) -> Int { 1 }\n}\n\nstruct Table {\n    let rows: [Int]\n    func rows(from index: Int) -> Int { rows[index] }\n    func last() -> Int { 1 + self.rows[9] + Settings[\"size\"] }\n    func all() -> Int { self.rows(from: 0) }\n}\n",
+    )]);
+    let text = |symbol: &str| impact(tmp.path(), symbol, ImpactDirection::Callers, true, OutputFormat::Xml);
+    let rows = text("Sources/App/Table.swift:7");
+    assert!(rows.contains("Table::all (L9-9): L9\n") && !rows.contains("L8") && !rows.contains("[recursive]"), "{rows}");
+    // A type has code of its own for it.
+    assert!(text("Settings").contains("Table::last (L8-8): L8"), "{}", text("Settings"));
+}
+
+#[test]
 fn the_count_of_callers_is_that_of_the_list() {
     let tmp = index(&[
         ("base.py", "class Base:\n    pass\n\nclass Shape:\n    pass\n"),

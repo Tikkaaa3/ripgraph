@@ -7652,6 +7652,14 @@ fn extract_swift_call<'a, 't>(node: Node<'t>, fallback_line: usize, ctx: &mut Ex
             None => return,
         }
     }
+    // `values[0]` has the same kind of node, and calls no `values`. `Environment[.shell]` runs code of the type.
+    let suffix = node.named_child(1).filter(|n| ctx.kind_of(*n) == "call_suffix");
+    if suffix.and_then(|n| n.child(0)).is_some_and(|args| ctx.text(args).starts_with('[')) {
+        let name = ctx.text(first).rsplit('.').next().unwrap_or_default().trim_start();
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return;
+        }
+    }
     let labels = swift_call_labels(node, ctx);
     let fk = ctx.kind_of(first);
     if fk == "prefix_expression" {
