@@ -1840,15 +1840,8 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                     let pkg_key = alias
                         .as_deref()
                         .filter(|a| *a != "." && *a != "_")
-                        .map(|a| a.to_string())
-                        .unwrap_or_else(|| {
-                            raw_module
-                                .trim_end_matches('/')
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(raw_module)
-                                .to_string()
-                        });
+                        .unwrap_or_else(|| go_package_name(raw_module))
+                        .to_string();
                     let is_dot_import = alias.as_deref() == Some(".");
                     if let Some(pkg_fids) = resolve_go_package_dir(
                         raw_module,

@@ -1485,6 +1485,17 @@ pub(super) fn resolve_py_submodule(
     None
 }
 
+/// The name of a Go package where no other is given: `caddy` for `github.com/caddyserver/caddy/v2`, `yaml` for
+/// `gopkg.in/yaml.v3`, `humanize` for `github.com/dustin/go-humanize`.
+pub(super) fn go_package_name(path: &str) -> &str {
+    let is_version = |part: &&str| part.strip_prefix('v').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let mut parts = path.trim_end_matches('/').rsplit('/').skip_while(is_version);
+    let name = parts.next().unwrap_or(path);
+    let name = name.strip_prefix("go-").unwrap_or(name);
+    let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(name.len());
+    &name[..end]
+}
+
 pub(super) fn resolve_go_package_dir(
     raw_module: &str,
     go_module_path: Option<&str>,

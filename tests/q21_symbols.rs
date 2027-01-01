@@ -430,3 +430,47 @@ export class Box {
     }
     assert!(slice("Box::get").contains("lines=\"16-20\" enclosing=\"Box::get (L18-20)\""));
 }
+
+#[test]
+fn a_go_package_has_the_name_before_its_version() {
+    let p = project(&[
+        ("go.mod", "module example.com/app/v2\n"),
+        ("app.go", "package app\n\ntype App struct{}\n\nfunc (a *App) Stop() {}\n\nfunc Open() *App { return &App{} }\n"),
+        ("api/v2/api.go", "package api\n\nfunc Serve() {}\n"),
+        ("codec/codec.go", "package codec\n\nfunc Marshal(v any) []byte { return nil }\n"),
+        (
+            "cmd/main.go",
+            "package main
+
+import (
+\t\"example.com/app/v2\"
+\t\"example.com/app/v2/api/v2\"
+\t\"example.com/app/v2/codec\"
+\t\"github.com/other/go-words/v3\"
+\t\"gopkg.in/yaml.v3\"
+)
+
+type App struct{}
+
+func (a *App) Stop() {}
+
+func run(a *app.App, own *App) {
+\ta.Stop()
+\town.Stop()
+\tapi.Serve()
+\tcodec.Marshal(a)
+\tyaml.Marshal(a)
+\twords.Marshal(a)
+\tapp.Open().Stop()
+}
+",
+        ),
+    ]);
+    assert_eq!(p.links("cmd/main.go", 16), ["app.go:App::Stop:5"]);
+    assert_eq!(p.links("cmd/main.go", 17), ["cmd/main.go:App::Stop:13"]);
+    assert_eq!(p.links("cmd/main.go", 18), ["api/v2/api.go:Serve:3"]);
+    assert_eq!(p.links("cmd/main.go", 19), ["codec/codec.go:Marshal:3"]);
+    assert_eq!(p.links("cmd/main.go", 20), [""; 0]);
+    assert_eq!(p.links("cmd/main.go", 21), [""; 0]);
+    assert_eq!(p.links("cmd/main.go", 22), ["app.go:App::Stop:5", "app.go:Open:7"]);
+}
