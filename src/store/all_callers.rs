@@ -19,6 +19,10 @@ struct Link {
     to: usize,
 }
 
+fn place_of(c: &ImpactCaller) -> (&str, usize, Option<(usize, &str)>) {
+    (&c.file_path, c.line, c.symbol.as_ref().map(|s| (s.start_line, s.qualified_name.as_str())))
+}
+
 impl GraphStore {
     /// Puts all callers in the later steps of the report, each function once and on a shortest way, and all test code among
     /// them in `tests`.
@@ -51,6 +55,8 @@ impl GraphStore {
                 Some(id) => !seen.contains(&id) && symbols.get(&id).is_some_and(|s| !is_nested_descendant_of(s, &target)),
                 None => files.get(&link.file).is_some_and(|f| !seen_files.contains(&f.path)),
             });
+            // Their order in the index is by chance.
+            links.sort_by_key(|link| (link.to, link.kind.as_str()));
             let mut callers: Vec<ImpactCaller> = links
                 .iter()
                 .filter_map(|link| {
@@ -69,9 +75,8 @@ impl GraphStore {
                     Some(ImpactCaller { symbol, file_path: path, line, hop, edge_kind, edge_weight: weight, relevance: weight, call_path, name_only: false })
                 })
                 .collect();
-            // The strongest link of each, then by place.
-            let key = |c: &ImpactCaller| c.symbol.as_ref().map_or(0, |s| s.id);
-            callers.sort_by(|a, b| b.edge_weight.total_cmp(&a.edge_weight).then_with(|| (&a.file_path, a.line, key(a)).cmp(&(&b.file_path, b.line, key(b)))));
+            // The strongest link of each, then by place, then to the first in the list before.
+            callers.sort_by(|a, b| b.edge_weight.total_cmp(&a.edge_weight).then_with(|| place_of(a).cmp(&place_of(b))));
             callers.retain(|c| match &c.symbol {
                 Some(s) => seen.insert(s.id),
                 None => seen_files.insert(c.file_path.clone()),

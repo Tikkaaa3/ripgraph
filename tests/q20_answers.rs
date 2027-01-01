@@ -357,6 +357,30 @@ fn full_impact_has_every_caller() {
 }
 
 #[test]
+fn full_impact_shows_the_same_way_each_time() {
+    let step = |name: &str| format!("import {{ target }} from './core';\nexport function {name}(n: number) {{\n  return target(n);\n}}\n");
+    let one = step("one");
+    let tmp = index(&[
+        ("core.ts", "export function target(n: number) {\n  return n;\n}\n"),
+        ("one.ts", &one),
+        ("two.ts", &step("two")),
+        ("top.ts", "import { one } from './one';\nimport { two } from './two';\nexport function top() {\n  return one(two(1));\n}\n"),
+    ]);
+    let ways = || -> Vec<String> {
+        let answer: Value = serde_json::from_str(&full_impact(tmp.path(), "target", true, 3500, OutputFormat::Json)).unwrap();
+        answer["report"]["hop2_callers"].as_array().unwrap().iter().map(|c| c["call_path"].as_str().unwrap().to_string()).collect()
+    };
+    let before = ways();
+    assert_eq!(before, ["top.ts:top:L4 -> one.ts:one:3 -> core.ts:target"]);
+    // `one` gets another place in the index.
+    for text in [format!("{one}// more\n"), one] {
+        fs::write(tmp.path().join("one.ts"), text).unwrap();
+        ripgraph::index_repo(tmp.path(), 0, false).unwrap();
+    }
+    assert_eq!(ways(), before);
+}
+
+#[test]
 fn the_text_of_impact_says_what_it_leaves_out() {
     let tmp = many_callers();
     let text = |symbol, full, budget| full_impact(tmp.path(), symbol, full, budget, OutputFormat::Xml);
