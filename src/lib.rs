@@ -4445,7 +4445,10 @@ pub fn run_dead_with_limit(
     for entry in std::mem::take(&mut rep.unused) {
         let s = &entry.symbol;
         let Some(language) = files_by_id.get(&s.file_id).map(|f| f.language) else { continue };
-        if !graph::has_unnamed_uses(s, language) && !store.is_used_by_member(s, language)? {
+        let is_used = graph::has_unnamed_uses(s, language)
+            || graph::is_for_object_streams(s, language) && !store.is_in_enum(s)?
+            || store.is_used_by_member(s, language)?;
+        if !is_used {
             unused.push(entry);
         }
     }

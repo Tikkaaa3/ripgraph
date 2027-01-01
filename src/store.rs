@@ -8214,6 +8214,14 @@ impl GraphStore {
         Ok(found)
     }
 
+    pub(crate) fn is_in_enum(&self, method: &Symbol) -> Result<bool> {
+        let Some((owner, _)) = method.qualified_name.rsplit_once("::") else { return Ok(false) };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM symbols WHERE file_id = ?1 AND kind = 'enum' AND qualified_name = ?2)",
+        )?;
+        Ok(stmt.query_row(params![method.file_id, owner], |r| r.get(0))?)
+    }
+
     /// Whether a class is used without its name: the program starts in it, or it is a C# `static class` and something
     /// calls a member, as calls of extension methods don't name the class.
     pub(crate) fn is_used_by_member(&self, class: &Symbol, language: Language) -> Result<bool> {

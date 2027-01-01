@@ -242,10 +242,6 @@ pub(crate) fn has_unnamed_uses(s: &Symbol, lang: crate::model::Language) -> bool
             && match lang {
                 L::Cpp => name.starts_with('~'),
                 L::Php => name.starts_with("__"),
-                // For writing an object to a stream and reading it.
-                L::Java | L::Kotlin => {
-                    matches!(name, "readObject" | "writeObject" | "readObjectNoData" | "readResolve" | "writeReplace")
-                }
                 // The parts of a result builder: a block of statements is `buildBlock(a, b)`.
                 L::Swift => matches!(
                     name,
@@ -254,6 +250,14 @@ pub(crate) fn has_unnamed_uses(s: &Symbol, lang: crate::model::Language) -> bool
                 ),
                 _ => false,
             }
+}
+
+/// What Java and Kotlin look for in a class to write its objects to a stream and to read them. An enum is written and read
+/// by its name, whatever it has.
+pub(crate) fn is_for_object_streams(s: &Symbol, lang: crate::model::Language) -> bool {
+    use crate::model::Language as L;
+    let is_one = || matches!(s.name.as_str(), "readObject" | "writeObject" | "readObjectNoData" | "readResolve" | "writeReplace");
+    matches!(lang, L::Java | L::Kotlin) && s.kind == SymbolKind::Method && is_one()
 }
 
 /// Only code that has its name can use the function. A method can also be called through a base class, an interface or a

@@ -96,6 +96,16 @@ fn code_that_is_used_without_its_name_is_not_called_unused() {
 }
 
 #[test]
+fn an_enum_is_not_written_with_its_own_methods() {
+    let tmp = index(&[
+        ("src/Mode.java", "enum Mode {\n    ON;\n    private Object readResolve() { return null; }\n}\n"),
+        ("src/Level.kt", "enum class Level {\n    LOW;\n    private fun writeReplace(): Any = LOW\n}\n"),
+        ("src/Sound.java", "class Sound {\n    enum Kind { A }\n    private void readObject(Object in) { }\n}\n"),
+    ]);
+    assert_eq!(listed(&dead(tmp.path(), true), "unused"), ["Level", "Level::writeReplace", "Mode", "Mode::readResolve", "Sound", "Sound::Kind"]);
+}
+
+#[test]
 fn a_use_that_no_parser_sees_counts() {
     let long_spec = format!("describe Api do\n{}  it do\n    use Chunked\n  end\nend\n", "  it { expect(1).to eq(1) }\n".repeat(400));
     let tmp = index(&[
