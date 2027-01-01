@@ -812,7 +812,8 @@ pub struct ImpactCaller {
     pub name_only: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One function that uses the target, or the code of a file outside of functions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CallerFunctionGroup {
     pub caller_qname: String,
     pub def_lines: Option<(usize, usize)>,

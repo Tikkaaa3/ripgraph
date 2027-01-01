@@ -2702,11 +2702,8 @@ impl CodeGraph {
         let mut hop1_callers: Vec<ImpactCaller> = Vec::new();
         let mut hop1_seen: HashSet<(Option<i64>, i64, usize)> = HashSet::new();
         let mut hop1_sym_ids: HashSet<i64> = HashSet::new();
-        // (file_path, is_test) -> caller_qname -> (def_lines, call lines, name_only, inherit lines)
-        let mut all_hop1_map: HashMap<
-            (String, bool),
-            HashMap<String, (Option<(usize, usize)>, Vec<usize>, bool, Vec<usize>)>,
-        > = HashMap::new();
+        // (file_path, is_test) -> (caller, whether it is an import outside of functions) -> its row
+        let mut all_hop1_map: HashMap<(String, bool), HashMap<(Option<i64>, bool), CallerFunctionGroup>> = HashMap::new();
         // Distinct hop-1 callers whose edge to `target` is a name-only match (no import, receiver
         // type or same-file scope backs it). Keyed by (caller file, caller symbol) for determinism.
         let mut name_only_caller_keys: HashSet<(i64, Option<i64>)> = HashSet::new();
@@ -2895,29 +2892,23 @@ impl CodeGraph {
                     name_only_caller_keys.insert((src_file.id, caller));
                 }
                 if count_as_direct_consumer {
-                    let (qname, def_lines) = match &src_sym {
-                        Some(s) => (s.qualified_name.clone(), Some((s.start_line, s.end_line))),
-                        None => (
-                            if e.kind == EdgeKind::Imports {
-                                "<import>".to_string()
-                            } else {
-                                "<module>".to_string()
-                            },
-                            None,
-                        ),
-                    };
-                    let f_entry = all_hop1_map
-                        .entry((src_file.path.clone(), caller_is_test))
-                        .or_default();
-                    let g_entry = f_entry
-                        .entry(qname)
-                        .or_insert_with(|| (def_lines, Vec::new(), false, Vec::new()));
+                    let is_import = src_sym.is_none() && e.kind == EdgeKind::Imports;
+                    let rows = all_hop1_map.entry((src_file.path.clone(), caller_is_test)).or_default();
+                    let row = rows.entry((caller, is_import)).or_insert_with(|| CallerFunctionGroup {
+                        caller_qname: match &src_sym {
+                            Some(s) => s.qualified_name.clone(),
+                            None if is_import => "<import>".to_string(),
+                            None => "<module>".to_string(),
+                        },
+                        def_lines: src_sym.as_ref().map(|s| (s.start_line, s.end_line)),
+                        ..Default::default()
+                    });
                     if e.kind == EdgeKind::Inherits {
-                        g_entry.3.push(line);
+                        row.inherit_lines.push(line);
                     } else {
-                        g_entry.1.push(line);
+                        row.call_lines.push(line);
                     }
-                    g_entry.2 |= name_only;
+                    row.name_only |= name_only;
                 }
 
                 if let Some(ref s) = src_sym {
@@ -3072,33 +3063,15 @@ impl CodeGraph {
 
         let mut all_hop1_files: Vec<CallerFileSummary> = all_hop1_map
             .into_iter()
-            .map(|((file_path, is_test), grp_map)| {
-                let mut groups: Vec<CallerFunctionGroup> = grp_map
-                    .into_iter()
-                    .map(|(caller_qname, (def_lines, mut call_lines, name_only, mut inherit_lines))| {
-                        call_lines.sort_unstable();
-                        call_lines.dedup();
-                        inherit_lines.sort_unstable();
-                        inherit_lines.dedup();
-                        CallerFunctionGroup {
-                            caller_qname,
-                            def_lines,
-                            call_lines,
-                            name_only,
-                            inherit_lines,
-                        }
-                    })
-                    .collect();
-                let first_line = |g: &CallerFunctionGroup| {
-                    let c = g.call_lines.first().copied().unwrap_or(usize::MAX);
-                    let i = g.inherit_lines.first().copied().unwrap_or(usize::MAX);
-                    c.min(i)
-                };
-                groups.sort_by(|a, b| {
-                    first_line(a)
-                        .cmp(&first_line(b))
-                        .then_with(|| a.caller_qname.cmp(&b.caller_qname))
-                        .then_with(|| a.def_lines.cmp(&b.def_lines))
+            .map(|((file_path, is_test), rows)| {
+                let mut groups: Vec<CallerFunctionGroup> = rows.into_values().collect();
+                for lines in groups.iter_mut().flat_map(|g| [&mut g.call_lines, &mut g.inherit_lines]) {
+                    lines.sort_unstable();
+                    lines.dedup();
+                }
+                groups.sort_by_cached_key(|g| {
+                    let first = g.call_lines.iter().chain(&g.inherit_lines).min().copied();
+                    (first, g.caller_qname.clone(), g.def_lines, g.call_lines.clone(), g.inherit_lines.clone())
                 });
                 CallerFileSummary {
                     file_path,

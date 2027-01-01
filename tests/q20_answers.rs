@@ -372,6 +372,27 @@ fn full_impact(root: &Path, symbol: &str, full: bool, budget: usize, format: Out
     ripgraph::run_multi_impact_with_options(root, &[symbol.to_string()], None, options, 10, budget, false, ClassifierBackend::None, format, false).unwrap()
 }
 
+/// The rows of the caller list: the function, its lines, and the lines of its calls.
+fn caller_rows(root: &Path, symbol: &str) -> Vec<String> {
+    let answer: Value = serde_json::from_str(&impact(root, symbol, ImpactDirection::Callers, false, OutputFormat::Json)).unwrap();
+    let files = answer["report"]["all_hop1_files"].as_array().unwrap().iter();
+    let rows = files.flat_map(|file| file["groups"].as_array().unwrap());
+    rows.map(|row| format!("{} {} {}", row["caller_qname"].as_str().unwrap(), row["def_lines"], row["call_lines"])).collect()
+}
+
+#[test]
+fn each_calling_function_has_a_row_of_its_own() {
+    let tmp = index(&[
+        ("Log.java", "class Log {\n    static void write(int n) {}\n}\n"),
+        ("Copier.java", "class Copier {\n    static void copy(int a) {\n        Log.write(a);\n        Log.write(1);\n    }\n    static void copy(int a, int b) { Log.write(b); }\n}\n"),
+        ("core.py", "class Core:\n    pass\n"),
+        ("main.py", "from core import Core\n\ndef start():\n    return 1\n"),
+        ("more.py", "import core\n\ncore.Core()\n\ndef start():\n    return core.Core()\n\ncore.Core()\n"),
+    ]);
+    assert_eq!(caller_rows(tmp.path(), "Log::write"), ["Copier::copy [2,5] [3,4]", "Copier::copy [6,6] [6]"]);
+    assert_eq!(caller_rows(tmp.path(), "Core"), ["<import> null [1]", "<module> null [3,8]", "start [5,6] [6]"]);
+}
+
 #[test]
 fn full_impact_has_every_caller() {
     let tmp = many_callers();
