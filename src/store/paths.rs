@@ -276,6 +276,8 @@ struct Search<'s> {
     /// What a use of the symbol can run without naming it, and the reverse.
     runs: FastMap<i64, Vec<(i64, Via)>>,
     run_by: FastMap<i64, Vec<(i64, Via)>>,
+    /// The constructors among the symbols on both sides of a use, each with its type.
+    builds: FastMap<i64, i64>,
     places: FastMap<i64, Places>,
     types_below: FastMap<i64, Vec<i64>>,
     types_above: FastMap<i64, Vec<i64>>,
@@ -312,6 +314,7 @@ impl<'s> Search<'s> {
             users: Default::default(),
             runs: Default::default(),
             run_by: Default::default(),
+            builds: Default::default(),
             places: Default::default(),
             types_below: Default::default(),
             types_above: Default::default(),
@@ -473,6 +476,7 @@ impl<'s> Search<'s> {
             self.runs.entry(of).or_default().push((constructor, Via::Constructor));
         }
         let methods = self.with_types(methods)?;
+        self.builds.extend(methods.iter().filter(|m| m.is_constructor()).map(|m| (m.symbol.id, m.of)));
         for (method, by) in self.overrides(methods, true)? {
             self.runs.entry(method).or_default().push((by, Via::Override));
         }
@@ -483,6 +487,7 @@ impl<'s> Search<'s> {
     fn load_run_by(&mut self, of: &[i64]) -> Result<()> {
         let new = new_in(&mut self.run_by, of.iter().copied());
         let methods = self.methods("s.id IN ({})", &new)?;
+        self.builds.extend(methods.iter().filter(|m| m.is_constructor()).map(|m| (m.symbol.id, m.of)));
         let constructors: Vec<&Method> = methods.iter().filter(|m| hides_constructor(m.language) && m.is_constructor()).collect();
         let of: Vec<i64> = constructors.iter().map(|m| m.of).collect();
         let below: Vec<i64> = self.family(&of, true)?.into_values().flatten().collect::<FastSet<_>>().into_iter().collect();
@@ -611,14 +616,22 @@ impl<'s> Search<'s> {
         !symbols.iter().any(is_between)
     }
 
-    /// What the symbols use, or what uses them.
-    fn next_step(&mut self, ids: &[i64], forward: bool) -> Result<Vec<i64>> {
+    /// What the symbols use, or what uses them, on a way from one of `starts`.
+    fn next_step(&mut self, ids: &[i64], forward: bool, starts: &[i64]) -> Result<Vec<i64>> {
         if forward {
             self.load_links(ids)?;
-            return Ok(ids.iter().flat_map(|id| &self.links[id]).map(|link| link.to).collect());
+            let links = ids.iter().flat_map(|id| self.links[id].iter().map(move |link| (*id, link.to)));
+            return Ok(links.filter(|(from, to)| self.is_step(*from, *to, starts)).map(|(_, to)| to).collect());
         }
         self.load_users(ids)?;
-        Ok(ids.iter().flat_map(|id| &self.users[id]).copied().collect())
+        let users = ids.iter().flat_map(|id| self.users[id].iter().map(move |from| (*from, *id)));
+        Ok(users.filter(|(from, to)| self.is_step(*from, *to, starts)).map(|(from, _)| from).collect())
+    }
+
+    /// Whether a way goes from a symbol to another one that it uses. Not from a class to its constructor, if the class is not
+    /// the start: a class with `static final Range ALL = new Range()` is not built by who names it.
+    fn is_step(&self, from: i64, to: i64, starts: &[i64]) -> bool {
+        self.builds.get(&to) != Some(&from) || starts.contains(&from)
     }
 
     /// The steps of the shortest ways, and how many are left from each symbol on them. None: there are more than `most`.
@@ -640,7 +653,7 @@ impl<'s> Search<'s> {
                 return Ok(None);
             }
             this.at += 1;
-            let mut next = self.next_step(&this.last, forward)?;
+            let mut next = self.next_step(&this.last, forward, from)?;
             next.retain(|id| match this.steps.entry(*id) {
                 Entry::Vacant(entry) => {
                     entry.insert(this.at);
@@ -657,7 +670,7 @@ impl<'s> Search<'s> {
         last.retain(|id| front.steps.get(id) == Some(&front.at));
         let mut left = back.steps;
         for at in back.at + 1..=steps {
-            last = self.next_step(&last, false)?;
+            last = self.next_step(&last, false, from)?;
             last.retain(|id| front.steps.get(id) == Some(&(steps - at)) && left.insert(*id, at).is_none());
         }
         Ok(Some((steps, left)))
@@ -669,7 +682,7 @@ impl<'s> Search<'s> {
         let mut layers = vec![vec![from]];
         let mut seen: FastSet<i64> = FastSet::default();
         for at in (0..steps).rev() {
-            let mut next = self.next_step(&layers[layers.len() - 1], true)?;
+            let mut next = self.next_step(&layers[layers.len() - 1], true, &[from])?;
             next.retain(|id| left.get(id) == Some(&at) && seen.insert(*id));
             layers.push(next);
         }
@@ -687,7 +700,7 @@ impl<'s> Search<'s> {
         let mut after: FastMap<i64, Vec<Link>> = FastMap::default();
         for (at, layer) in layers.iter().rev().enumerate().skip(1) {
             for &id in layer {
-                let on_way = |link: &&Link| left.get(&link.to) == Some(&(at - 1)) && doubt.contains_key(&link.to);
+                let on_way = |link: &&Link| left.get(&link.to) == Some(&(at - 1)) && doubt.contains_key(&link.to) && self.is_step(id, link.to, &[from]);
                 let mut links: Vec<Link> = self.links[&id].iter().filter(on_way).copied().collect();
                 links.sort_by_cached_key(|link| {
                     let near = |other: i64| std::cmp::Reverse(shared_dir_prefix_depth(path_of(link.to), path_of(other)));

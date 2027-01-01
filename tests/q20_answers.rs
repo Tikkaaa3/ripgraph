@@ -722,6 +722,22 @@ fn of_two_short_paths_the_one_of_calls_comes_first() {
 }
 
 #[test]
+fn to_name_a_class_is_no_way_to_its_constructor() {
+    let tmp = index(&[
+        ("src/Range.java", "class Range extends Base {\n  static final Range ALL = new Range(0);\n  static int compare(int a) { return a; }\n  Range(int a) { }\n}\nclass Base { }\n"),
+        ("src/Cut.java", "class Cut {\n  int go() { return Range.compare(1); }\n  Object make() { return new Range(2); }\n}\n"),
+        ("Color.kt", "class Shade(val code: Int) {\n    constructor(name: String) : this(name.length)\n    companion object {\n        val RED = Shade(\"red\")\n        fun size() = 1\n    }\n}\nfun count() = Shade.size()\n"),
+    ]);
+    let way = |from, to| path(tmp.path(), from, to);
+    assert_eq!(way("Cut::go", "src/Range.java:4"), "");
+    assert_eq!(way("Cut::make", "src/Range.java:4"), "Cut::make -> Range::Range@3");
+    assert_eq!(way("src/Range.java:1", "src/Range.java:4"), "Range -> Range::Range@2");
+    // The class it names has one above it.
+    assert_eq!(way("Cut::go", "Base"), "Cut::go -> Range@2 -> Base@1");
+    assert_eq!(way("count", "Color.kt:2"), "");
+}
+
+#[test]
 fn an_answer_saved_by_another_version_is_not_used() {
     let tmp = index(&[("a.py", "def f():\n    pass\n")]);
     let store = GraphStore::open(tmp.path()).unwrap();
