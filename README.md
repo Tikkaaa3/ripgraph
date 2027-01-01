@@ -108,6 +108,8 @@ ripgraph impact Handle::current \
 </impact_pack>
 ```
 
+`<all_caller_files>` has every direct caller, tests included: one row per calling function, with the lines of its calls. `[recursive]` marks a call in the function's own code. `prod_hop1` counts the calls outside of tests. When the target is a type, `prod_subclasses` counts the places outside of tests that extend it.
+
 Note the `coverage` attribute: `ripgraph` is explicit about static certainty:
 
 - `exact`: these are the direct callers. Each one is backed by an import, a receiver type or same-file scope, and no other call site may reach the target.
