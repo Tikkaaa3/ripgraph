@@ -260,3 +260,14 @@ fn a_call_in_the_body_of_a_c_macro_keeps_the_answer_open() {
         assert_eq!(coverage(&files, &format!("alloc.c:{line}")), expected, "{function}");
     }
 }
+
+#[test]
+fn a_base_of_a_library_can_use_a_php_trait_of_the_repo() {
+    let clock = |kind: &str| format!("<?php\nnamespace App;\n{kind} Clock {{\n    function freeze() {{}}\n}}\n");
+    let user = |call: &str| format!("<?php\nnamespace App;\nuse Lib\\TestCase;\nuse Lib\\Mail;\nclass MailTest extends TestCase {{\n    function testIt(Mail $mail) {{ {call}; }}\n}}\n");
+    let answer = |kind: &str, call: &str| coverage(&[("src/Clock.php", clock(kind).as_str()), ("tests/MailTest.php", user(call).as_str())], "src/Clock.php:4");
+    assert_eq!(answer("trait", "$this->freeze()"), "partial");
+    // A value of the library, and a method of a class that is no base.
+    assert_eq!(answer("trait", "$mail->freeze()"), "exact");
+    assert_eq!(answer("class", "$this->freeze()"), "exact");
+}

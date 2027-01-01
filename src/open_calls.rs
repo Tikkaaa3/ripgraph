@@ -137,9 +137,14 @@ impl<'a> OpenCalls<'a> {
 
     pub(crate) fn may_reach(&self, call: &RawCall, from: &FileRecord) -> bool {
         let receiver = call.receiver.as_deref().unwrap_or("").trim();
+        // PHP: of these values only `$this` in a class with a base of a library, which can use the trait.
+        let any_receiver = match self.file.language {
+            Language::Php => self.any_receiver && call.result == CallResult::LibraryMember && matches!(receiver, "this" | "self" | "static"),
+            _ => self.any_receiver,
+        };
         match call.result {
             CallResult::Linked | CallResult::Reference | CallResult::LocalValue => return false,
-            CallResult::Outside | CallResult::LibraryMember if !self.any_receiver => return false,
+            CallResult::Outside | CallResult::LibraryMember if !any_receiver => return false,
             CallResult::NoMember if !self.any_receiver && members_are_declared(from.language) => return false,
             CallResult::NotVisible if receiver.is_empty() && scope_is_known(from.language) && !self.is_handed_out() => return false,
             _ => {}
@@ -250,7 +255,7 @@ pub(crate) fn is_python_call(target: &Symbol, lang: Language) -> bool {
 }
 
 /// Whether a value of any type may have the target as a member: it belongs to a Swift protocol or a
-/// Rust trait, or extends a type the repo does not declare. `file_syms`: those of the target's file.
+/// Rust or PHP trait, or extends a type the repo does not declare. `file_syms`: those of the target's file.
 pub(crate) fn any_receiver<'a>(
     target: &Symbol,
     lang: Language,
@@ -258,10 +263,13 @@ pub(crate) fn any_receiver<'a>(
     type_is_declared: impl FnOnce(&str) -> bool,
 ) -> bool {
     let Some((owner, _)) = target.qualified_name.rsplit_once("::") else { return false };
-    if !matches!(lang, Language::Swift | Language::Rust) {
+    if !matches!(lang, Language::Swift | Language::Rust | Language::Php) {
         return false;
     }
     let mut kinds = file_syms.filter(|s| s.qualified_name == owner && is_owner_type_kind(s.kind)).map(|s| s.kind).peekable();
+    if lang == Language::Php {
+        return kinds.any(|kind| kind == SymbolKind::Trait);
+    }
     if kinds.peek().is_none() {
         return !type_is_declared(owner.rsplit("::").next().unwrap_or(owner));
     }
