@@ -190,6 +190,20 @@ fn callees_in_tests_are_listed_or_counted() {
 }
 
 #[test]
+fn the_callees_of_a_type_in_several_files_are_in_the_order_of_the_files() {
+    let part = |name: &str| format!("extension Page {{\n  var {name}: Int {{ make{name}() }}\n}}\nfunc make{name}() -> Int {{ 1 }}\n");
+    let tmp = index(&[("page.swift", "struct Page {\n}\n"), ("one.swift", &part("One")), ("two.swift", &part("Two"))]);
+    // `one.swift` gets another place in the index.
+    for text in [format!("{}// more\n", part("One")), part("One")] {
+        fs::write(tmp.path().join("one.swift"), text).unwrap();
+        ripgraph::index_repo(tmp.path(), 0, false).unwrap();
+    }
+    let answer: Value = serde_json::from_str(&impact(tmp.path(), "Page", ImpactDirection::Callees, false, OutputFormat::Json)).unwrap();
+    let of = |file, name| format!("[hop1] {file}:Page::{name}:L2 -> {file}:make{name} (L4-4)");
+    assert_eq!(answer["report"]["forward_chains"], serde_json::json!([of("one.swift", "One"), of("two.swift", "Two")]));
+}
+
+#[test]
 fn a_function_that_calls_itself_is_its_own_callee() {
     let tmp = index(&[("a.py", "def walk(n):\n    if n:\n        walk(n - 1)\n    stop()\n\ndef stop():\n    pass\n")]);
     assert_eq!(callees(tmp.path(), "walk", false), ["3 walk", "4 stop"]);

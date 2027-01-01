@@ -5047,7 +5047,7 @@ impl GraphStore {
         let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, s.file_id, s.start_line FROM symbols s JOIN files f ON f.id = s.file_id
              WHERE s.qualified_name = ?1 COLLATE NOCASE AND s.qualified_name = ?1 AND s.kind = 'method'
-               AND f.language IN (?2, ?3) ORDER BY s.id",
+               AND f.language IN (?2, ?3) ORDER BY f.path, s.start_line",
         )?;
         let named = params![format!("{type_name}::{name}"), languages[0].as_str(), languages[1].as_str()];
         let mut members: Vec<_> = stmt.query_map(named, row)?.collect::<rusqlite::Result<_>>()?;
@@ -5055,7 +5055,7 @@ impl GraphStore {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT s.id, s.file_id, s.start_line, s.qualified_name FROM symbols s JOIN files f ON f.id = s.file_id
                  WHERE s.qualified_name >= ?1 COLLATE NOCASE AND s.qualified_name < ?2 COLLATE NOCASE
-                   AND s.kind = 'property' AND f.language = 'swift' ORDER BY s.id",
+                   AND s.kind = 'property' AND f.language = 'swift' ORDER BY f.path, s.start_line",
             )?;
             let prefix = format!("{type_name}::");
             let rows = stmt.query_map([&prefix, &format!("{type_name}:;")], |r| Ok((row(r)?, r.get::<_, String>(3)?)))?;
