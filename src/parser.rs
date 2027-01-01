@@ -16691,6 +16691,8 @@ fn with_path(receiver: String, on: Option<Node>, ctx: &ExtractCtx) -> String {
         return receiver;
     }
     match on.and_then(|on| receiver_path(on, ctx)) {
+        // `this[kStore]` is not `this`.
+        Some(path) if receiver == "this" && path.ends_with(']') => LOST_RECEIVER.to_string(),
         Some(path) => {
             // `new App().store` is not `App`. `new App().setPath()` mostly is.
             let last = path.rsplit_once('.').map(|(_, last)| last).filter(|last| ctx.language.is_js() && !last.ends_with([')', ']']) && !last.starts_with('@'));

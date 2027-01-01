@@ -129,3 +129,27 @@ function wait (stream) {
     assert_eq!(p.links("lib/reply.js", 5), ["lib/reply.js:Reply::then:2"]);
     assert_eq!(p.links("lib/reply.js", 6), [""; 0]);
 }
+
+#[test]
+fn a_member_with_a_symbol_as_its_name_is_not_the_object_itself() {
+    let stores = |word: &str| {
+        format!(
+            "const kStore = Symbol('store')
+class Stores {{
+  get (x) {{ return x }}
+  fill (x) {{
+    this[kStore].get(x)
+    this[kStore][0]{word}.get(x)
+    this.get(x)
+  }}
+}}
+"
+        )
+    };
+    for (path, text) in [("stores.js", stores("?")), ("stores.ts", stores("!"))] {
+        let p = project(&[(path, &text)]);
+        assert_eq!(p.links(path, 5), [""; 0], "{path}");
+        assert_eq!(p.links(path, 6), [""; 0], "{path}");
+        assert_eq!(p.links(path, 7), [format!("{path}:Stores::get:3")]);
+    }
+}
