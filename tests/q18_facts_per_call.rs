@@ -98,7 +98,7 @@ fn a_bare_name_is_the_nearest_member_in_kotlin_and_swift() {
     let kotlin = "package a
 class A {
     fun walk(n: Int) {
-        walk(n - 1)
+        if (n > 0) walk(n - 1)
     }
     fun close() {
         close(null)
@@ -132,7 +132,7 @@ fun stop() {}
 
     let swift = "struct A {
     func walk(n: Int) {
-        walk(n: n - 1)
+        if n > 0 { walk(n: n - 1) }
     }
     func close() {
         close(cause: nil)
@@ -329,7 +329,7 @@ fn a_ruby_method_without_a_class_calls_itself() {
 
 #[test]
 fn a_php_function_with_a_namespace_is_the_one_of_that_namespace() {
-    let helpers = "<?php\nif (! function_exists('route')) {\n    function route($name) { return \\route($name); }\n}\n";
+    let helpers = "<?php\nif (! function_exists('route')) {\n    function route($name) { return $name ? \\route('') : ''; }\n}\n";
     let support = "<?php\nnamespace App\\Support;\nfunction route($x) { return $x; }\nfunction helper($x) { return $x; }\n";
     let http = "<?php\nnamespace App\\Http;\nfunction route($x) { return $x; }\n";
     for (call, target) in [
