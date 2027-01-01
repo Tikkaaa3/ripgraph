@@ -1361,8 +1361,16 @@ impl<'c, 'a> Call<'c, 'a> {
             Language::Swift => swift_plain(ty, self.file.known_class_names, swift_aliases),
             Language::Kotlin => kotlin_aliases.get(ty).copied().unwrap_or(ty),
             Language::Rust => crate::rust_types::open_result(ty, |name| self.file.known_class_names.contains(name)),
+            Language::TypeScript | Language::Tsx => ty.strip_prefix(crate::parser::TS_OBJECT).and_then(|object| object.split_once(':')).map_or(ty, |(ty, _)| ty),
             _ => ty,
         }
+    }
+
+    /// TypeScript: the called function in the object that the variable `var` of a declared type holds.
+    pub(super) fn in_typed_object(&self, var: &str) -> Option<&'a ResolverSymbol> {
+        let (_, object) = self.recv_bind_on(self.line, var)?.strip_prefix(crate::parser::TS_OBJECT)?.split_once(':')?;
+        let name = format!("{object}::{}", self.callee_name);
+        self.file.repo.sym_by_file_qname.get(&(*self.file.file_id, name.as_str())).copied()
     }
 
     /// `lookup_recv_bind` as if the call were on `line`.

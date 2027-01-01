@@ -4282,7 +4282,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
         }
         let is_nested_sym = sym.signature.starts_with("@nested ");
         if matches!(kind, "pair" | "method_definition") {
-            if let Some(ty) = ctx.parent_of(node).and_then(|object| ts_object_type(object, ctx)) {
+            if let Some(ty) = ctx.parent_of(node).and_then(|object| ts_object_type(object, true, ctx)).filter(|ty| is_type_name(ty)) {
                 ctx.field_types.push((qname.clone(), format!("{TS_MEMBER_OF}{name}"), ty));
             }
         }
@@ -4522,7 +4522,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             ctx.field(node, name_fid),
             ctx.field(node, ctx.ids.f_value),
         ) {
-            if val_node.kind_id() == ctx.ids.k_object {
+            if js_object_in(val_node, ctx).is_some() {
                 // `[kStore]: { .. }` in a class or an object.
                 let obj_name = ctx.text(name_node).trim().trim_start_matches('[').trim_end_matches(']');
                 if is_ident(obj_name) {
@@ -5110,7 +5110,7 @@ fn extract_symbol<'a, 't>(
                         ));
                     }
                     if exported {
-                        let enters_obj = ctx.kind_of(val) == "object";
+                        let enters_obj = js_object_in(val, ctx).is_some();
                         return Some((
                             finalize_ts(make_sym(
                                 name,
@@ -5151,7 +5151,7 @@ fn extract_symbol<'a, 't>(
                                 node,
                                 ctx,
                             ),
-                            ctx.kind_of(val) == "object",
+                            js_object_in(val, ctx).is_some(),
                             false,
                         ));
                     }
@@ -11041,7 +11041,7 @@ fn js_prototype_object(node: Node, kind: &str, ctx: &ExtractCtx) -> Option<Strin
 /// in `app`, and `app::get` in an object without a name.
 fn js_member_qname(object: Node, name: &str, ctx: &ExtractCtx) -> String {
     let mut parts: Vec<&str> = ctx.active_fn_stack.last().map(|function| function.as_str()).into_iter().collect();
-    if let Some(holder) = ctx.parent_of(object) {
+    if let Some(holder) = js_holder(object, ctx) {
         let label = match ctx.kind_of(holder) {
             "variable_declarator" | "public_field_definition" | "field_definition" => holder.child_by_field_id(ctx.ids.f_name),
             "pair" => holder.child_by_field_id(ctx.ids.f_key),
@@ -11053,15 +11053,32 @@ fn js_member_qname(object: Node, name: &str, ctx: &ExtractCtx) -> String {
     parts.join("::")
 }
 
+/// `( .. )`, `.. as App` and `.. satisfies App` give the value in them.
+fn is_js_wrapper(node: Node, ctx: &ExtractCtx) -> bool {
+    matches!(ctx.kind_of(node), "parenthesized_expression" | "as_expression" | "satisfies_expression")
+}
+
+/// The object that `{ .. }` and `({ .. } as App)` give.
+fn js_object_in<'t>(mut value: Node<'t>, ctx: &ExtractCtx) -> Option<Node<'t>> {
+    while is_js_wrapper(value, ctx) {
+        value = value.named_child(0)?;
+    }
+    (value.kind_id() == ctx.ids.k_object).then_some(value)
+}
+
+/// What gets a JS value: `app = ..` for the braces of `const app = { .. } as App`.
+fn js_holder<'t>(value: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t>> {
+    let mut holder = ctx.parent_of(value)?;
+    while is_js_wrapper(holder, ctx) {
+        holder = ctx.parent_of(holder)?;
+    }
+    Some(holder)
+}
+
 /// Whether a function gives the JS object: `return { .. }`, `() => ({ .. })` and
 /// `const app = { .. }` with a `return app` behind it.
 fn is_js_object_of_function(object: Node, ctx: &ExtractCtx) -> bool {
-    let Some(mut holder) = ctx.parent_of(object) else { return false };
-    let is_wrapped = |node: Node| matches!(ctx.kind_of(node), "parenthesized_expression" | "as_expression" | "satisfies_expression");
-    while is_wrapped(holder) {
-        let Some(outer) = ctx.parent_of(holder) else { return false };
-        holder = outer;
-    }
+    let Some(holder) = js_holder(object, ctx) else { return false };
     if ctx.kind_of(holder) != "variable_declarator" {
         return matches!(ctx.kind_of(holder), "return_statement" | "arrow_function");
     }
@@ -11090,6 +11107,12 @@ fn is_js_object_of_function(object: Node, ctx: &ExtractCtx) -> bool {
     given.1.iter().any(|given| given == name)
 }
 
+/// In front of the name of the JS object that a variable holds.
+pub(crate) const JS_OBJECT: &str = "@obj:";
+
+/// The same with the declared type of the variable: `@obj=Control:fake` for `const fake: Control = { .. }`.
+pub(crate) const TS_OBJECT: &str = "@obj=";
+
 /// In front of the name of a member that a TypeScript object has for a declared type, with this type: `useValue` and
 /// `OverrideBy` for `const by: OverrideBy = { useValue () {} }`. The owner is the function.
 pub(crate) const TS_MEMBER_OF: &str = "@of:";
@@ -11106,18 +11129,18 @@ struct TsMember<'a> {
     of: String,
 }
 
-/// TypeScript: the type that an object has by a declaration: `App` in `const app: App = { .. }` and `{ .. } satisfies App`,
-/// and for an object that a function with the result `App` or `Promise<App>` returns.
-fn ts_object_type(object: Node, ctx: &ExtractCtx) -> Option<String> {
+/// TypeScript: the type that an object has by a declaration: `App` in `const app: App = { .. }` and `{ .. } as App`, and for
+/// an object that a function with the result `App` or `Promise<App>` returns. Or the one it has to fit: `{ .. } satisfies App`.
+fn ts_object_type(object: Node, or_fits: bool, ctx: &ExtractCtx) -> Option<String> {
     if !matches!(ctx.language, Language::TypeScript | Language::Tsx) || ctx.kind_of(object) != "object" {
         return None;
     }
     let (mut holder, mut ty) = (ctx.parent_of(object)?, None);
-    while matches!(ctx.kind_of(holder), "parenthesized_expression" | "as_expression" | "satisfies_expression") {
-        ty = holder.named_child(1).or(ty);
+    while is_js_wrapper(holder, ctx) {
+        ty = holder.named_child(1).filter(|_| or_fits || ctx.kind_of(holder) != "satisfies_expression").or(ty);
         holder = ctx.parent_of(holder)?;
     }
-    let declared = || match ctx.kind_of(holder) {
+    let declared = match ctx.kind_of(holder) {
         "variable_declarator" | "public_field_definition" => holder.child_by_field_id(ctx.ids.f_type),
         "arrow_function" => holder.child_by_field_name("return_type"),
         "return_statement" => {
@@ -11129,13 +11152,19 @@ fn ts_object_type(object: Node, ctx: &ExtractCtx) -> Option<String> {
         }
         _ => None,
     };
-    let ty = clean_type_name(ctx.text(ty.or_else(declared)?));
-    (is_ident(&ty) && ty.starts_with(|c: char| c.is_ascii_uppercase())).then_some(ty)
+    // `const app: App = {} as any`
+    let ty = clean_type_name(ctx.text(declared.or(ty)?));
+    is_ident(&ty).then_some(ty)
+}
+
+/// Not `any` or `unknown`.
+fn is_type_name(ty: &str) -> bool {
+    ty.starts_with(|c: char| c.is_ascii_uppercase())
 }
 
 /// Keeps the functions that a TypeScript object names, when its type is declared.
 fn note_ts_members<'a>(object: Node, ctx: &mut ExtractCtx<'a, '_>) {
-    let Some(of) = ts_object_type(object, ctx) else { return };
+    let Some(of) = ts_object_type(object, true, ctx).filter(|ty| is_type_name(ty)) else { return };
     let mut cursor = object.walk();
     for part in object.named_children(&mut cursor) {
         let (name, function) = match ctx.kind_of(part) {
@@ -13578,13 +13607,14 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                         }
                     }
                 }
-                if ctx.kind_of(val) == "object" {
+                if let Some(object) = js_object_in(val, ctx) {
                     // The name that its functions have (`js_member_qname`).
-                    let obj_bind = match ctx.active_fn_stack.last() {
-                        Some(function) => format!("@obj:{function}::{var_name}"),
-                        None => format!("@obj:{}", ctx.qualify(var_name)),
+                    let name = match ctx.active_fn_stack.last() {
+                        Some(function) => format!("{function}::{var_name}"),
+                        None => ctx.qualify(var_name),
                     };
-                    ctx.bind_local(var_name, obj_bind);
+                    let bind = ts_object_type(object, false, ctx).map_or_else(|| format!("{JS_OBJECT}{name}"), |ty| format!("{TS_OBJECT}{ty}:{name}"));
+                    ctx.bind_local(var_name, bind);
                     return;
                 }
             }

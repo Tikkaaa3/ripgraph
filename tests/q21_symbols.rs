@@ -1453,9 +1453,58 @@ test('shares it', () => {
     // A test has its own objects and those of the files that tests import.
     let in_test = [&started[..], &["test/control.test.ts:test(\"uses it\")::fake::start", "test/shared.ts:shared::start"]].concat();
     assert_eq!(p.links_at("test/control.test.ts", "some.start(2)"), in_test);
-    assert_eq!(p.links_at("test/control.test.ts", "fake.stop()"), ["test/control.test.ts:test(\"uses it\")::fake::stop"]);
+    assert_eq!(p.links_at("test/control.test.ts", "fake.stop()"), ["src/control.ts:Control::stop", "test/control.test.ts:test(\"uses it\")::fake::stop"]);
     assert_eq!(p.links_at("test/other.test.ts", "some.start(3)"), [&started[..], &["test/shared.ts:shared::start"]].concat());
     assert_eq!(p.links_at("test/other.test.ts", "shared.stop()"), ["test/shared.ts:shared::stop"]);
+}
+
+#[test]
+fn a_typescript_object_keeps_its_name_and_its_declared_type() {
+    let control = "\
+export interface Control {
+  start(x: number): void
+  stop(): void
+}
+
+export class Wrapper {
+  start() {}
+  stop() {}
+}
+
+export const base = { start() {}, stop() {} }
+";
+    let app = "\
+import { base, Wrapper, type Control } from './control'
+
+export const more = { start() {} } satisfies Partial<Control>
+export const fixed = { start() {}, inner: { deep() {} } } as const
+const wrapped = ({ start() {} } as unknown) as Wrapper
+const empty: Control = {} as any
+const open: any = {} as any
+
+function run() {
+  const spread: Control = { ...base, stop: () => {} }
+  more.start(1)
+  fixed.start(2)
+  wrapped.start(3)
+  wrapped.stop()
+  empty.start(4)
+  spread.start(5)
+  spread.stop()
+  open.deep()
+}
+";
+    let p = project(&[("src/control.ts", control), ("src/app.ts", app)]);
+    let names = ["more:3", "more::start:3", "fixed:4", "fixed::inner::deep:4", "fixed::start:4", "wrapped::start:5", "run:9", "run::spread::stop:10"];
+    assert_eq!(p.symbols("src/app.ts"), names);
+    let at = |text: &str| p.links_at("src/app.ts", text);
+    assert_eq!(at("more.start(1)"), ["src/app.ts:more::start"], "it only has to fit the type");
+    assert_eq!(at("fixed.start(2)"), ["src/app.ts:fixed::start"]);
+    assert_eq!(at("wrapped.start(3)"), ["src/app.ts:wrapped::start", "src/control.ts:Wrapper::start"]);
+    assert_eq!(at("wrapped.stop()"), ["src/control.ts:Wrapper::stop"]);
+    assert_eq!(at("empty.start(4)"), ["src/app.ts:more::start", "src/control.ts:Control::start"]);
+    assert_eq!(at("spread.start(5)"), ["src/app.ts:more::start", "src/control.ts:Control::start"]);
+    assert_eq!(at("spread.stop()"), ["src/app.ts:run::spread::stop", "src/control.ts:Control::stop"], "no other object than this one");
 }
 
 #[test]

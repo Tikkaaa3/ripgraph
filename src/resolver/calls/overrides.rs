@@ -144,6 +144,10 @@ pub(super) fn add_overrides<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     if src_file.language == Language::Go {
         return add_go_targets(cx, found);
     }
+    // No other object than this one.
+    if found.in_object.is_some() {
+        return;
+    }
     let &Repo {
         file_by_id, syms_by_name, syms_by_type_method, methods_by_class_id, subclasses_by_base,
         resolved_subs_by_sym_id, java_overload_params,

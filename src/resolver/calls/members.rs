@@ -15,6 +15,8 @@ pub(super) struct Found<'a> {
     pub(super) external_type_is_guess: bool,
     /// A local object literal or function, not a library type.
     pub(super) local_object: bool,
+    /// The function that the object in the receiver has for the member of its declared type.
+    pub(super) in_object: Option<&'a ResolverSymbol>,
     /// The unknown type may be something of the repo after all (see `names_library_type`).
     pub(super) external_type_unproven: bool,
     pub(super) type_from_receiver: std::cell::Cell<bool>,

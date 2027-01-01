@@ -15,7 +15,7 @@ pub(super) fn on_type<'a>(
     let &Repo { syms_by_name, library_types, ts_external_bindings, .. } = repo;
     let supertypes_by_class = file.supertypes_by_class;
     let Some((mut type_name, ty_src, mut chain_cls)) = receiver_type(cx, receiver, found, barrel_cache) else {
-        return;
+        return add_own_of_object(found);
     };
     // Kotlin: `Any` has three members. For another one the type was narrowed, and the parser did not see how.
     if src_file.language == Language::Kotlin && type_name == "Any" && !matches!(cx.callee_name.as_str(), "equals" | "hashCode" | "toString") {
@@ -205,6 +205,15 @@ pub(super) fn on_type<'a>(
         found.external_type_is_guess = false;
         found.external_type_unproven = ty_src != TySource::Hierarchy || cx.file.outside(&[clean_type.as_str()]) != CallResult::Outside;
     }
+    add_own_of_object(found);
+}
+
+/// TypeScript: `const fake: Service = { ping() {} }; fake.ping()` runs this `ping`.
+fn add_own_of_object(found: &mut Found) {
+    if let Some(own) = found.in_object {
+        found.resolved.retain(|(d, ..)| d.id != own.id);
+        found.resolved.push((own, 0.96, "local_object_method"));
+    }
 }
 
 /// The type of the receiver, with the class a chain of calls ends in.
@@ -276,7 +285,7 @@ fn receiver_type<'a>(
     if let Some(ref obj_tag) = raw_local_bind {
         if obj_tag.starts_with("@obj") {
             // `mock[key].ping()` is on what the object holds.
-            if let Some(obj_qname) = obj_tag.strip_prefix("@obj:").filter(|_| !cx.is_element) {
+            if let Some(obj_qname) = obj_tag.strip_prefix(crate::parser::JS_OBJECT).filter(|_| !cx.is_element) {
                 let target_q = format!("{}::{}", obj_qname, callee_name);
                 if let Some(dst) = sym_by_file_qname.get(&(*file_id, target_q.as_str())) {
                     found.resolved.push((*dst, 0.96, "local_object_method"));
@@ -289,6 +298,9 @@ fn receiver_type<'a>(
         } else if obj_tag.starts_with("@fn:") {
             found.has_known_external_type = true;
             found.local_object = true;
+        } else if src_file.language.is_js() && !cx.is_element {
+            // `const mock: Service = { .. }; mock.ping()` is a call of `Service::ping` too.
+            found.in_object = cx.in_typed_object(recv_tail);
         }
     }
 
