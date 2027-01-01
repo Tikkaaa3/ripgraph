@@ -16474,7 +16474,7 @@ fn extract_c_macro_calls(define: Node, ctx: &mut ExtractCtx) {
         }
         let is_all = before.is_empty() && behind.is_empty();
         // `a##b(x)` is another name, and `int next(void)` a declaration.
-        let word_before = &before[before.rfind(|c| !is_word(c)).map_or(0, |end| end + 1)..];
+        let word_before = before.rsplit(|c| !is_word(c)).next().unwrap_or("");
         let is_declared = !word_before.is_empty() && !matches!(word_before, "return" | "else" | "do" | "throw" | "new" | "co_await" | "co_return" | "co_yield" | "and" | "or" | "not");
         if c.is_ascii_digit()
             || !(behind.starts_with('(') || is_all)
