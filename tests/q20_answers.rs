@@ -219,6 +219,21 @@ fn a_call_in_a_part_of_a_class_has_the_file_of_the_part() {
 }
 
 #[test]
+fn a_class_in_a_function_has_its_own_callees() {
+    let tmp = index(&[
+        (
+            "tests_of.py",
+            "def make(n):\n    return n\n\ndef mark(c):\n    return c\n\ndef outer():\n    make(1)\n\n    @mark\n    class Shelf:\n        a = make(2)\n\n        def go(self):\n            return make(3)\n\n    make(4)\n    return Shelf\n",
+        ),
+        ("desk.ts", "function make(n: number) {\n  return n;\n}\nexport function outer2() {\n  make(1);\n  class Desk {\n    a = make(2);\n    go() {\n      return make(3);\n    }\n  }\n  return make(4) ? Desk : null;\n}\n"),
+    ]);
+    assert_eq!(callees(tmp.path(), "Shelf", false), ["10 mark", "12 make"]);
+    assert_eq!(callees(tmp.path(), "Desk", false), ["7 make"]);
+    // The function runs them too, when it makes the class.
+    assert_eq!(callees(tmp.path(), "outer", false), ["10 mark", "12 make", "17 make", "8 make"]);
+}
+
+#[test]
 fn a_function_that_calls_itself_is_its_own_callee() {
     let tmp = index(&[("a.py", "def walk(n):\n    if n:\n        walk(n - 1)\n    stop()\n\ndef stop():\n    pass\n")]);
     assert_eq!(callees(tmp.path(), "walk", false), ["3 walk", "4 stop"]);

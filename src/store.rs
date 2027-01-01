@@ -4995,17 +4995,22 @@ impl GraphStore {
                 _ if is_function => continue,
                 _ => part.end_line,
             };
+            let own = (part.start_line, part.end_line);
+            let declared: Vec<Declared> = declared_in(part.file_id)?.into_iter().filter(|d| d.id != part.id).collect();
+            // The function around it has its calls too, as it runs them.
+            let is_around = |d: &&Declared| !d.is_type && d.lines != own && is_in(own.0, d.lines) && is_in(own.1, d.lines);
+            let around: Vec<i64> = declared.iter().filter(is_around).map(|d| d.id).collect();
             // The lines of its members. A Python function has its decorators in its lines. The first line of one in another
             // language can have more code: `run = wrap(() => { .. })`.
             let mut inner: Vec<(usize, usize)> = Vec::new();
             if is_type {
-                let own = (part.start_line, part.end_line);
-                let members = declared_in(part.file_id)?.into_iter().filter(|d| d.id != part.id && is_in(d.lines.0, own) && is_in(d.lines.1, own));
+                let members = declared.iter().filter(|d| is_in(d.lines.0, own) && is_in(d.lines.1, own));
                 inner.extend(members.map(|d| (d.lines.0 + usize::from(!d.is_type && language != Language::Python), d.lines.1)));
                 inner.extend(decorated.iter().filter(|d| Some(*d) != decorators).map(|d| (d.0, d.1 - 1)));
             }
             let is_own = |e: &GraphEdge| {
-                e.src_symbol_id.is_none() && e.line.is_some_and(|l| is_in(l, (first, last)) && !inner.iter().any(|lines| is_in(l, *lines)))
+                let has_lines = |l| is_in(l, (first, last)) && !inner.iter().any(|lines| is_in(l, *lines));
+                e.src_symbol_id.is_none_or(|id| around.contains(&id)) && e.line.is_some_and(has_lines)
             };
             calls.extend(self.edges_by_id_col_where("src_file_id", &[part.file_id], Some("0"), &is_own)?);
         }
