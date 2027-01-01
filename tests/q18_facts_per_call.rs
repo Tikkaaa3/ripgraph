@@ -262,6 +262,23 @@ fn a_call_on_a_literal_is_one_of_the_type_of_the_literal() {
 }
 
 #[test]
+fn a_csharp_keyword_names_a_type_of_the_library() {
+    let ext = ("E.cs", "public static class Ext {\n  public static bool IsEmpty(this Guid g) => true;\n  public static string Cut(this string s) => s;\n  public static int Parse(string s) => 1;\n}\n");
+    let call = |line: &str, callee: &str| {
+        let text = format!("class Use {{\n  void Go(object o, string s, Guid g) {{\n    {line}\n  }}\n}}\n");
+        links(&[ext, ("U.cs", text.as_str())], "U.cs", callee)
+    };
+    for (line, callee) in [("string.IsEmpty(s);", "IsEmpty"), ("string.Cut(s);", "Cut"), ("int.Parse(s);", "Parse")] {
+        assert_eq!(call(line, callee), [(vec![], CallResult::Outside)], "{line}");
+    }
+    assert_eq!(call("g.IsEmpty();", "IsEmpty")[0].0, ["E.cs:Ext::IsEmpty"]);
+    // Values of such a type.
+    for value in ["s", "(o as string)", "((string)o)", "string.Empty", "string.Concat(s, s)", "default(string)"] {
+        assert_eq!(call(&format!("{value}.Cut();"), "Cut")[0].0, ["E.cs:Ext::Cut"], "{value}");
+    }
+}
+
+#[test]
 fn a_call_in_a_rust_macro_keeps_its_receiver() {
     let source = |call: &str| {
         format!(

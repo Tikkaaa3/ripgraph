@@ -69,6 +69,10 @@ pub(super) fn on_receiver<'a>(
         found.has_known_external_type = found.resolved.is_empty();
         return None;
     }
+    // C# `string.IsNullOrEmpty(s)`: a keyword is no variable, and the type it names is not the repo's.
+    if cx.file.src_file.language == Language::CSharp && crate::parser::is_csharp_type_keyword(recv_raw.0) {
+        return Some(CallResult::Outside);
+    }
     ruby_writer(cx, receiver, found);
     if let Some(ended) = on_cpp_namespace(cx, receiver, found) {
         return ended;

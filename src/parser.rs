@@ -8968,35 +8968,37 @@ fn clean_java_csharp_type_name(raw: &str) -> String {
     let tail = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
     if tail.is_empty()
         || !is_ident(tail)
-        || matches!(
-            tail,
-            "void"
-                | "var"
-                | "int"
-                | "long"
-                | "short"
-                | "byte"
-                | "sbyte"
-                | "char"
-                | "boolean"
-                | "bool"
-                | "float"
-                | "double"
-                | "decimal"
-                | "uint"
-                | "ulong"
-                | "ushort"
-                | "nint"
-                | "nuint"
-                | "string"
-                | "object"
-                | "dynamic"
-        )
+        || is_csharp_type_keyword(tail)
+        || matches!(tail, "void" | "var" | "boolean" | "dynamic")
     {
         String::new()
     } else {
         tail.to_string()
     }
+}
+
+/// `string` in `string.Join(..)`: the keywords of C# that name a type of its library.
+pub(crate) fn is_csharp_type_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "string"
+            | "object"
+            | "bool"
+            | "char"
+            | "byte"
+            | "sbyte"
+            | "short"
+            | "ushort"
+            | "int"
+            | "uint"
+            | "long"
+            | "ulong"
+            | "nint"
+            | "nuint"
+            | "float"
+            | "double"
+            | "decimal"
+    )
 }
 
 /// The class a nested Java type is written with: `ImmutableList` in `ImmutableList.Builder<E>`. The
@@ -15500,7 +15502,11 @@ fn extract_call<'a, 't>(
                                 value.map(|value| format!("{CSHARP_VALUE}{value}"))
                             })
                             .or_else(|| expr_n.map(|n| clean_java_csharp_receiver(ctx.text(n))))
-                            .map(|r| if r.is_empty() { LOST_RECEIVER.to_string() } else { r }),
+                            .map(|r| {
+                                // `(x as string).Trim()` is no call on the type, as `string.Join(..)` is.
+                                let is_cast = is_csharp_type_keyword(&r) && expr_n.is_some_and(|n| ctx.kind_of(n) != "predefined_type");
+                                if r.is_empty() || is_cast { LOST_RECEIVER.to_string() } else { r }
+                            }),
                     };
                     let raw_c = name_n.map(|n| ctx.text(n).trim()).unwrap_or("");
                     let c = strip_cpp_template_args(raw_c);
