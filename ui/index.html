@@ -1538,6 +1538,8 @@ async function runPath(){
   const maxLen = Math.max(...paths.map(p => p.length));
   const cols = Array.from({length: maxLen}, () => []);
   const seen = new Set();
+  // What a call runs without naming it (a constructor, an override) is no hop.
+  const stepName = (p, i) => p[i].via || `Hop ${p.slice(1, i + 1).filter(s => !s.via).length}`;
   paths.forEach(p => {
     for(let i=0; i<p.length; i++){
       const step = p[i];
@@ -1548,7 +1550,7 @@ async function runPath(){
           id, col: i, title: step.symbol, sub: `${step.file} (L${step.lines})`,
           spec: `${step.file}:${step.symbol}`, hl: step.call_line || null,
           tone: i===0 ? 'hop3' : (i===p.length-1 ? 'target' : 'prod'),
-          badge: i===0 ? 'START' : (i===p.length-1 ? 'GOAL' : `HOP ${i}`)
+          badge: i===0 ? 'START' : (i===p.length-1 ? 'GOAL' : stepName(p, i).toUpperCase())
         });
       }
       if(i > 0){
@@ -1557,7 +1559,7 @@ async function runPath(){
       }
     }
   });
-  layoutSwimlanes(cols, cols.map((_,i)=> i===0?'Source':(i===cols.length-1?'Destination':`Hop ${i}`)));
+  layoutSwimlanes(cols, cols.map((_,i)=> i===0?'Source':(i===cols.length-1?'Destination':stepName(paths.find(p => p.length > i), i))));
   fitDag();
   drawDag();
   det.innerHTML = `<div class="card"><h4><span>Shortest Call Paths (${paths.length} found · ${j.hops} hops)</span></h4>` +

@@ -37,6 +37,7 @@ use crate::graph::{apply_impact_caps, CodeGraph};
 use crate::model::{EdgeKind, ImpactDirection};
 use crate::packer::OutputFormat;
 use crate::reranker::ClassifierBackend;
+use crate::store::paths::{PathNode, Via};
 use crate::store::GraphStore;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -3586,21 +3587,28 @@ pub fn run_path(
     if let Ok(Some(cached)) = store.get_cmd_cache(&cache_key) {
         return Ok(cached);
     }
-    let (from_sym, to_sym, paths) =
-        store.find_shortest_paths_sql(from_query, to_query, max_hops)?;
+    let (from_sym, to_sym, paths) = store.shortest_paths(from_query, to_query, max_hops)?;
+    // What a use runs without naming it is no step.
+    let hops = |path: &[PathNode]| path.iter().filter(|n| n.via.name().is_none()).count().saturating_sub(1);
+    let line_of = |node: &PathNode| if let Via::Use(line) = node.via { line } else { None };
 
     if format == OutputFormat::Json {
         let json_paths: Vec<Vec<serde_json::Value>> = paths
             .iter()
             .map(|p| {
                 p.iter()
-                    .map(|(s, ln)| {
-                        serde_json::json!({
+                    .map(|node| {
+                        let s = &node.symbol;
+                        let mut out = serde_json::json!({
                             "file": s.file_path,
                             "symbol": s.qualified_name,
                             "lines": format!("{}-{}", s.start_line, s.end_line),
-                            "call_line": ln,
-                        })
+                            "call_line": line_of(node),
+                        });
+                        if let Some(via) = node.via.name() {
+                            out["via"] = via.into();
+                        }
+                        out
                     })
                     .collect()
             })
@@ -3609,7 +3617,7 @@ pub fn run_path(
             "from": format!("{}:{}", from_sym.file_path, from_sym.qualified_name),
             "to": format!("{}:{}", to_sym.file_path, to_sym.qualified_name),
             "found": !paths.is_empty(),
-            "hops": paths.first().map(|p| p.len().saturating_sub(1)),
+            "hops": paths.first().map(|p| hops(p)),
             "paths": json_paths,
         }))?;
         let _ = store.put_cmd_cache(&cache_key, &out);
@@ -3631,18 +3639,21 @@ pub fn run_path(
             out.push_str("  <!-- No directed call path found within max_hops. -->\n");
         }
         for (idx, p) in paths.iter().enumerate() {
-            let hops = p.len().saturating_sub(1);
             let chain: Vec<String> = p
                 .iter()
-                .map(|(s, ln)| match ln {
-                    Some(l) => format!("{}:{} (via L{})", s.file_path, s.qualified_name, l),
-                    None => format!("{}:{} (L{}-{})", s.file_path, s.qualified_name, s.start_line, s.end_line),
+                .map(|node| {
+                    let s = &node.symbol;
+                    match (node.via.name(), line_of(node)) {
+                        (Some(via), _) => format!("{}:{} ({via})", s.file_path, s.qualified_name),
+                        (_, Some(l)) => format!("{}:{} (via L{})", s.file_path, s.qualified_name, l),
+                        _ => format!("{}:{} (L{}-{})", s.file_path, s.qualified_name, s.start_line, s.end_line),
+                    }
                 })
                 .collect();
             out.push_str(&format!(
                 "  <path index=\"{}\" hops=\"{}\">{}</path>\n",
                 idx + 1,
-                hops,
+                hops(p),
                 chain.join(" -> ")
             ));
         }
@@ -3656,15 +3667,18 @@ pub fn run_path(
             out.push_str("_No directed call path found within max_hops._\n");
         } else {
             for (idx, p) in paths.iter().enumerate() {
-                let hops = p.len().saturating_sub(1);
                 let chain: Vec<String> = p
                     .iter()
-                    .map(|(s, ln)| match ln {
-                        Some(l) => format!("`{}:{}` (L{})", s.file_path, s.qualified_name, l),
-                        None => format!("`{}:{}`", s.file_path, s.qualified_name),
+                    .map(|node| {
+                        let s = &node.symbol;
+                        match (node.via.name(), line_of(node)) {
+                            (Some(via), _) => format!("`{}:{}` ({via})", s.file_path, s.qualified_name),
+                            (_, Some(l)) => format!("`{}:{}` (L{})", s.file_path, s.qualified_name, l),
+                            _ => format!("`{}:{}`", s.file_path, s.qualified_name),
+                        }
                     })
                     .collect();
-                out.push_str(&format!("{}. ({} hops) {}\n", idx + 1, hops, chain.join(" → ")));
+                out.push_str(&format!("{}. ({} hops) {}\n", idx + 1, hops(p), chain.join(" → ")));
             }
         }
     }

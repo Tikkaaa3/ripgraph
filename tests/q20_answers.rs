@@ -443,6 +443,119 @@ fn the_text_of_impact_says_what_it_leaves_out() {
     assert!(smallest.contains("files=\"1\" test_files=\"1\">\n  ... (+1 more files; a larger --budget or --format json has all)\n</hop3_callers>"), "{smallest}");
 }
 
+/// The best way of `path`: `run -> Shop@2 -> Shop::constructor (constructor) -> open@5`. Empty when there is none.
+fn path(root: &Path, from: &str, to: &str) -> String {
+    let answer = ripgraph::run_path(root, from, to, 6, OutputFormat::Json, false).unwrap();
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    let Some(way) = answer["paths"].get(0).and_then(Value::as_array) else { return String::new() };
+    let steps = way.iter().skip(1).filter(|node| node["via"].is_null()).count();
+    assert_eq!(answer["hops"], steps, "{answer}");
+    let node = |node: &Value| {
+        let name = node["symbol"].as_str().unwrap();
+        match (node["via"].as_str(), node["call_line"].as_i64()) {
+            (Some(via), None) => format!("{name} ({via})"),
+            (None, Some(line)) => format!("{name}@{line}"),
+            (None, None) => name.to_string(),
+            _ => panic!("{node}"),
+        }
+    };
+    way.iter().map(node).collect::<Vec<_>>().join(" -> ")
+}
+
+#[test]
+fn a_path_goes_through_the_constructor_of_a_class() {
+    let tmp = index(&[
+        (
+            "a.ts",
+            "export class Shop {\n  stock = load();\n  constructor() {\n    this.open();\n  }\n  open() {}\n  static title() {}\n}\nexport class Kiosk extends Shop {}\nfunction load() {}\nexport function build() {\n  return new Kiosk();\n}\nexport function show(shop: Shop) {\n  return shop instanceof Shop && Shop.title();\n}\n",
+        ),
+        (
+            "b.py",
+            "class Base:\n    def __init__(self):\n        self.fill()\n\n    def fill(self):\n        pass\n\n\nclass Crate(Base):\n    pass\n\n\nclass Box(Base):\n    def __init__(self):\n        pass\n\n\ndef crate():\n    return Crate()\n\n\ndef box():\n    return Box()\n\n\ndef check(it):\n    return isinstance(it, Crate)\n",
+        ),
+    ]);
+    let way = |from, to| path(tmp.path(), from, to);
+    assert_eq!(way("Shop", "Shop::open"), "Shop -> Shop::constructor (constructor) -> Shop::open@4");
+    assert_eq!(way("Shop", "load"), "Shop -> load@2");
+    // The constructor of the nearest class above that has one.
+    assert_eq!(way("build", "Shop::open"), "build -> Kiosk@12 -> Shop::constructor (constructor) -> Shop::open@4");
+    assert_eq!(way("crate", "fill"), "crate -> Crate@19 -> Base::__init__ (constructor) -> Base::fill@3");
+    // `Box` has its own, which does not call the other. To name a class is not to build it.
+    assert_eq!(way("box", "fill"), "");
+    assert_eq!(way("check", "fill"), "");
+    assert_eq!(way("show", "Shop::open"), "");
+}
+
+#[test]
+fn a_path_goes_through_an_override() {
+    // The index has no links to so many.
+    let mut files = vec![(
+        "src/Job.java".to_string(),
+        "interface Job {\n  void run();\n}\nclass Runner {\n  void all(Job job) { job.run(); }\n}\nclass Base implements Job {\n  public void run() { }\n}\nclass Near extends Base { }\nclass User {\n  void go(Near near) { near.run(); }\n}\n".to_string(),
+    )];
+    for n in 1..=11 {
+        files.push((
+            format!("src/Job{n}.java"),
+            format!("class Job{n} extends Base {{\n  public void run() {{ super.run(); step{n}(); }}\n  public void run(int times) {{ more{n}(); }}\n  void step{n}() {{ }}\n  void more{n}() {{ }}\n}}\n"),
+        ));
+    }
+    files.push((
+        "b.php".to_string(),
+        "<?php\nclass Task {\n    public function start() {}\n}\nclass Loud extends Task {\n    public function start() { ring(); }\n}\nclass Maker extends Task {\n    public function make() {\n        return new class {\n            public function start() { hide(); }\n        };\n    }\n}\nfunction ring() {}\nfunction hide() {}\nfunction begin(Task $task) { $task->start(); }\n".to_string(),
+    ));
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let tmp = index(&files);
+    let way = |from, to| path(tmp.path(), from, to);
+    assert_eq!(way("Runner::all", "step7"), "Runner::all -> Job::run@5 -> Job7::run (override) -> Job7::step7@2");
+    assert_eq!(way("src/Job.java:Job::run", "step7"), "Job::run -> Job7::run (override) -> Job7::step7@2");
+    // Another overload, a call of the method above from `super`, and an object of a class beside it.
+    assert_eq!(way("Runner::all", "more7"), "");
+    assert_eq!(way("src/Job3.java:2", "step7"), "");
+    assert_eq!(way("User::go", "step7"), "");
+    // `Maker` has no `start`: it makes an object with one.
+    assert_eq!(way("Task::start", "ring"), "Task::start -> Loud::start (override) -> ring@6");
+    assert_eq!(way("Task::start", "hide"), "");
+}
+
+#[test]
+fn a_path_starts_at_a_constant_or_a_decorated_function() {
+    let tmp = index(&[
+        ("a.go", "package a\n\nvar cache = newCache()\n\nfunc newCache() int { return size() }\n\nfunc size() int { return 1 }\n\nfunc read() int { return cache }\n"),
+        ("b.py", "def hook(f):\n    return wrap(f)\n\n\ndef wrap(f):\n    return f\n\n\n@hook\ndef load():\n    pass\n"),
+    ]);
+    assert_eq!(path(tmp.path(), "cache", "size"), "cache -> newCache@3 -> size@5");
+    assert_eq!(path(tmp.path(), "load", "wrap"), "load -> hook@9 -> wrap@2");
+    assert_eq!(path(tmp.path(), "size", "cache"), "");
+}
+
+#[test]
+fn a_path_from_a_class_can_be_one_from_its_methods() {
+    let tmp = index(&[(
+        "A.java",
+        "class Shop {\n  void open() { Lamp.on(); }\n  void close() { }\n}\nclass Lamp {\n  static void on() { }\n}\nclass Guest {\n  void visit(Shop shop) { shop.close(); }\n}\n",
+    )]);
+    let way = |from, to| path(tmp.path(), from, to);
+    assert_eq!(way("Shop", "Lamp::on"), "Shop -> Shop::open (member) -> Lamp::on@2");
+    assert_eq!(way("Guest::visit", "Shop"), "Guest::visit -> Shop::close@9 -> Shop (type)");
+    assert_eq!(way("Shop::open", "Shop"), "Shop::open -> Shop (type)");
+    assert_eq!(way("Shop", "Shop::open"), "Shop -> Shop::open (member)");
+    // Only at the ends: who calls `close` does not call `open`.
+    assert_eq!(way("Guest::visit", "Lamp::on"), "");
+
+    let text = |format| ripgraph::run_path(tmp.path(), "Shop", "Lamp::on", 6, format, false).unwrap();
+    assert!(text(OutputFormat::Xml).contains("hops=\"1\">A.java:Shop (L1-4) -> A.java:Shop::open (member) -> A.java:Lamp::on (via L2)</path>"), "{}", text(OutputFormat::Xml));
+    assert!(text(OutputFormat::Markdown).contains("1. (1 hops) `A.java:Shop` → `A.java:Shop::open` (member) → `A.java:Lamp::on` (L2)"), "{}", text(OutputFormat::Markdown));
+}
+
+#[test]
+fn of_two_short_paths_the_one_of_calls_comes_first() {
+    let tmp = index(&[
+        ("src/Abc.java", "class Abc {\n  static final int SIZE = Zed.make();\n  static int first() { return Zed.make(); }\n}\nclass Zed {\n  static int make() { return 1; }\n}\n"),
+        ("src/User.java", "class User {\n  int go() { return Abc.first(); }\n}\n"),
+    ]);
+    assert_eq!(path(tmp.path(), "User::go", "make"), "User::go -> Abc::first@2 -> Zed::make@3");
+}
+
 #[test]
 fn an_answer_saved_by_another_version_is_not_used() {
     let tmp = index(&[("a.py", "def f():\n    pass\n")]);

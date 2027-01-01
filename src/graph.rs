@@ -58,15 +58,6 @@ pub(crate) fn is_sure_call(detail: &str, weight: f64, to: SymbolKind) -> bool {
 /// with many subclasses belongs in it, but not before all that is called more often.
 pub(crate) const SUBCLASSES_PER_CALL: usize = 4;
 
-/// A link of the `path` search: the symbol it leads to, whether it is a guess, and its line.
-pub(crate) type PathLink = (i64, bool, Option<usize>);
-
-/// Leaves one link to each symbol: a proven one if there is one, then the first line.
-pub(crate) fn one_link_each(links: &mut Vec<PathLink>) {
-    links.sort_unstable();
-    links.dedup_by_key(|l| l.0);
-}
-
 /// What an answer of `impact` holds.
 #[derive(Debug, Clone, Copy)]
 pub struct ImpactOptions {
@@ -97,65 +88,6 @@ pub(crate) fn followed_calls<T>(
     let mut files: HashSet<String> = first.iter().map(&file).collect();
     let more = calls.filter(|call| able(call) && files.insert(file(call))).take(24).collect();
     (first, more)
-}
-
-/// Up to three of the shortest paths from `from` to `to`. Of two equally long ones, that with fewer
-/// guessed links comes first, then the one that stays in the directory (`guava/` or
-/// `android/guava/`). `left` says how many links the target is away.
-pub(crate) fn first_paths<'s>(
-    from: i64,
-    to: i64,
-    left: &crate::model::FastMap<i64, usize>,
-    links: impl Fn(i64) -> Vec<PathLink>,
-    symbol: impl Fn(i64) -> Option<&'s Symbol>,
-) -> Vec<Vec<(i64, Option<usize>)>> {
-    let Some(&hops) = left.get(&from) else {
-        return Vec::new();
-    };
-    // The symbols of the shortest paths by their distance, then the fewest guesses from each.
-    let mut layers: Vec<Vec<(i64, Vec<PathLink>)>> = Vec::new();
-    let mut next = vec![from];
-    let mut seen: HashSet<i64> = HashSet::from([from]);
-    for hop in 0..hops {
-        let mut layer = Vec::new();
-        for id in std::mem::take(&mut next) {
-            let mut nearer = links(id);
-            nearer.retain(|l| left.get(&l.0) == Some(&(hops - hop - 1)));
-            one_link_each(&mut nearer);
-            next.extend(nearer.iter().map(|l| l.0).filter(|id| seen.insert(*id)));
-            layer.push((id, nearer));
-        }
-        layers.push(layer);
-    }
-    let path_of = |id: i64| symbol(id).map_or("", |s| s.file_path.as_str());
-    let mut guesses: HashMap<i64, usize> = HashMap::from([(to, 0)]);
-    let mut ways: HashMap<i64, Vec<PathLink>> = HashMap::new();
-    for (id, mut nearer) in layers.into_iter().rev().flatten() {
-        nearer.retain(|l| guesses.contains_key(&l.0));
-        nearer.sort_by_cached_key(|&(next, guess, line)| {
-            let path = path_of(next);
-            let near = |other: i64| std::cmp::Reverse(shared_dir_prefix_depth(path, path_of(other)));
-            let key = symbol(next).map(|s| (s.file_path.clone(), s.start_line, s.qualified_name.clone()));
-            (guesses[&next] + usize::from(guess), near(id), near(to), key, line)
-        });
-        if let Some(&(next, guess, _)) = nearer.first() {
-            guesses.insert(id, guesses[&next] + usize::from(guess));
-        }
-        ways.insert(id, nearer);
-    }
-    let mut found = Vec::new();
-    let mut open = vec![vec![(from, None)]];
-    while let Some(path) = open.pop().filter(|_| found.len() < 3) {
-        let id = path[path.len() - 1].0;
-        if id == to {
-            found.push(path);
-            continue;
-        }
-        for &(next, _, line) in ways.get(&id).into_iter().flatten().rev() {
-            open.push([path.as_slice(), &[(next, line)]].concat());
-        }
-    }
-    found
 }
 
 /// Count matching leading directory segments between two repo-relative file paths
@@ -205,20 +137,24 @@ pub(crate) fn rank_bare_name<'s, T>(query: &str, found: &mut [T], rank: impl for
     }
 }
 
-/// The constant, variable, field or property whose value the line is in, by `(id, kind, first line,
-/// last line)` of the symbols of the file. None when a function or class is closer, or when two
-/// share the line.
-pub(crate) fn value_at(symbols: impl Iterator<Item = (i64, SymbolKind, usize, usize)>, line: usize) -> Option<i64> {
-    let mut closest: Option<(usize, Option<i64>)> = None;
+/// The symbol with the fewest lines around this one, by `(id, kind, first line, last line)` of the symbols of the file. None
+/// when two share the lines.
+pub(crate) fn closest_at(symbols: impl Iterator<Item = (i64, SymbolKind, usize, usize)>, line: usize) -> Option<(i64, SymbolKind)> {
+    let mut closest: Option<(usize, Option<(i64, SymbolKind)>)> = None;
     for (id, kind, first, last) in symbols.filter(|s| s.2 <= line && line <= s.3) {
         let lines = last - first;
         match &mut closest {
             Some((of, _)) if *of < lines => {}
             Some((of, found)) if *of == lines => *found = None,
-            _ => closest = Some((lines, kind.has_value().then_some(id))),
+            _ => closest = Some((lines, Some((id, kind)))),
         }
     }
     closest?.1
+}
+
+/// The constant, variable, field or property whose value the line is in. None when a function or class is closer.
+pub(crate) fn value_at(symbols: impl Iterator<Item = (i64, SymbolKind, usize, usize)>, line: usize) -> Option<i64> {
+    closest_at(symbols, line).filter(|(_, kind)| kind.has_value()).map(|(id, _)| id)
 }
 
 /// The symbols of `value_at` by file and line, for the edges that a part of the graph has.
@@ -4307,114 +4243,6 @@ impl CodeGraph {
             .map(|s| format!("{} (L{}-{})", s.qualified_name, s.start_line, s.end_line))
             .collect();
         Some(labels.join(", "))
-    }
-
-    /// Find up to 3 shortest directed call/inheritance paths between two symbols (`from_query` -> `to_query`)
-    /// using BFS up to `max_hops`. When `from_query` or `to_query` is ambiguous (e.g. multiple `main`
-    /// functions in a Cargo workspace), checks the top matching pair first and automatically falls back
-    /// across other matching candidates so `path main target_fn` finds the connected `main`!
-    pub fn find_shortest_paths(
-        &self,
-        from_query: &str,
-        to_query: &str,
-        max_hops: usize,
-    ) -> anyhow::Result<(Symbol, Symbol, Vec<Vec<(Symbol, Option<usize>)>>)> {
-        let from_cands: Vec<Symbol> = narrow_path_candidates(
-            self.find_target_symbols(from_query)
-                .into_iter()
-                .take(32)
-                .collect(),
-            from_query,
-        );
-        if from_cands.is_empty() {
-            bail!("No source symbol matched '{}'", from_query);
-        }
-        let mut to_cands: Vec<Symbol> = narrow_path_candidates(
-            self.find_target_symbols(to_query)
-                .into_iter()
-                .take(32)
-                .collect(),
-            to_query,
-        );
-        if to_cands.is_empty() {
-            bail!("No destination symbol matched '{}'", to_query);
-        }
-        let allow_self_path = from_query.trim().eq_ignore_ascii_case(to_query.trim());
-        if from_cands.len() == 1 && to_cands.len() > 1 {
-            let from_p = from_cands[0].file_path.clone();
-            to_cands.sort_by_key(|s| std::cmp::Reverse(shared_dir_prefix_depth(&s.file_path, &from_p)));
-        }
-
-        let limit = max_hops.clamp(1, 10);
-        let bfs_pair = |src_id: i64, dst_id: i64| -> Vec<Vec<(i64, Option<usize>)>> {
-            if src_id == dst_id {
-                return if allow_self_path {
-                    vec![vec![(src_id, None)]]
-                } else {
-                    Vec::new()
-                };
-            }
-            let on_path = |e: &&GraphEdge| {
-                matches!(e.kind, EdgeKind::Calls | EdgeKind::References | EdgeKind::Inherits) && e.detail != "nested_def"
-            };
-            let edges = |of: &IdMap<Vec<usize>>, id: i64| -> Vec<&GraphEdge> {
-                of.get(&id).into_iter().flatten().map(|&i| &self.edges[i]).filter(on_path).collect()
-            };
-            let mut left: crate::model::FastMap<i64, usize> = [(dst_id, 0)].into_iter().collect();
-            let mut front = vec![dst_id];
-            for hops in 1..=limit {
-                let into = std::mem::take(&mut front).into_iter().flat_map(|id| edges(&self.sym_in, id));
-                for id in into.filter_map(|e| e.src_symbol_id) {
-                    if let std::collections::hash_map::Entry::Vacant(at) = left.entry(id) {
-                        at.insert(hops);
-                        front.push(id);
-                    }
-                }
-            }
-            let links = |id: i64| -> Vec<PathLink> {
-                let to = |e: &GraphEdge| Some((e.dst_symbol_id?, is_name_only_detail(&e.detail), e.line));
-                edges(&self.sym_out, id).into_iter().filter_map(to).collect()
-            };
-            first_paths(src_id, dst_id, &left, links, |id| self.symbols.get(&id))
-        };
-
-        // 1. Try top-ranked pair first; if connected, return immediately
-        let mut chosen_from = from_cands[0].clone();
-        let mut chosen_to = to_cands[0].clone();
-        let mut best_found = bfs_pair(chosen_from.id, chosen_to.id);
-
-        // 2. If top pair has no directed path, search remaining matching candidates (preferring shortest hop count)
-        if best_found.is_empty() && (from_cands.len() > 1 || to_cands.len() > 1) {
-            let mut best_hops = usize::MAX;
-            for f in &from_cands {
-                for t in &to_cands {
-                    if (f.id == chosen_from.id && t.id == chosen_to.id) || f.id == t.id {
-                        continue;
-                    }
-                    let paths = bfs_pair(f.id, t.id);
-                    if let Some(first_p) = paths.first() {
-                        let hops = first_p.len().saturating_sub(1);
-                        if hops < best_hops {
-                            best_hops = hops;
-                            chosen_from = f.clone();
-                            chosen_to = t.clone();
-                            best_found = paths;
-                        }
-                    }
-                }
-            }
-        }
-
-        let resolved_paths: Vec<Vec<(Symbol, Option<usize>)>> = best_found
-            .into_iter()
-            .map(|p| {
-                p.into_iter()
-                    .filter_map(|(sid, ln)| self.symbols.get(&sid).cloned().map(|s| (s, ln)))
-                    .collect()
-            })
-            .collect();
-
-        Ok((chosen_from, chosen_to, resolved_paths))
     }
 
     /// Map a `(rel_path, line)` to its narrowest enclosing AST symbol.

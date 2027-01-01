@@ -258,11 +258,12 @@ enum Commands {
 
     /// Find shortest directed call/inheritance path(s) between two symbols
     Path {
-        /// Source symbol name or file:symbol
+        /// Source symbol: name, file:symbol or file:line. The line tells overloads in one file apart
         from: String,
-        /// Destination symbol name or file:symbol
+        /// Destination symbol: name, file:symbol or file:line
         to: String,
-        /// Maximum call hops to traverse (default 6)
+        /// Maximum call hops to traverse (default 6). What a call runs without naming it, such as the constructor of a class
+        /// or an override, is no hop of its own
         #[arg(long, default_value_t = 6)]
         max_hops: usize,
         /// Output format: xml, md, json

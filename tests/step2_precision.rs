@@ -33,28 +33,21 @@ fn tied_paths_files_and_dead_symbols_ignore_ids() {
     }
     std::fs::write(
         root.join("paths.rs"),
-        "fn origin() {} fn delta() {} fn charlie() {} fn bravo() {} fn alpha() {} fn finish() {}",
+        "fn origin() { delta(); charlie(); bravo(); alpha() } fn delta() { finish() } fn charlie() { finish() } \
+         fn bravo() { finish() } fn alpha() { finish() } fn finish() {}",
     )
     .unwrap();
     index_repo(root, 0, true).unwrap();
     let db = GraphStore::open(root).unwrap();
+    let (_, _, paths) = db.shortest_paths("origin", "finish", 3).unwrap();
+    assert_eq!(
+        paths.iter().map(|p| p[1].symbol.name.as_str()).collect::<Vec<_>>(),
+        ["alpha", "bravo", "charlie"]
+    );
     let mut files = db.all_files().unwrap();
     let mut symbols = db.all_symbols().unwrap();
     for _ in 0..2 {
-        let find = |n: &str| symbols.iter().find(|s| s.name == n).unwrap();
-        let edges = ["delta", "charlie", "bravo", "alpha"]
-            .into_iter()
-            .flat_map(|n| [call(find("origin"), find(n)), call(find(n), find("finish"))])
-            .collect();
-        let graph = CodeGraph::build(files.clone(), symbols.clone(), edges);
-        let (_, _, paths) = graph.find_shortest_paths("origin", "finish", 3).unwrap();
-        assert_eq!(
-            paths
-                .iter()
-                .map(|p| p[1].0.name.as_str())
-                .collect::<Vec<_>>(),
-            ["alpha", "bravo", "charlie"]
-        );
+        let graph = CodeGraph::build(files.clone(), symbols.clone(), Vec::new());
         let outlines = graph.resolve_file_outlines(&["item.rs".into()]);
         assert_eq!(outlines[0].0.path, "a/item.rs");
         assert_eq!(outlines[0].1[0].name, "amber");

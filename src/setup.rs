@@ -29,7 +29,7 @@ Use `ripgraph` first for structured code navigation, symbol reading, and blast-r
   `ripgraph impact <SymbolName> --task "<planned change>" --budget 3500` (`--full` lists every caller within 3 steps by file)
 - **Audit unused code (internal, exported but unused here, used by tests only):** `ripgraph dead`
 - **Trace forward call pipeline:** `ripgraph impact <SymbolName> --direction callees`
-- **Shortest call chain between two symbols:** `ripgraph path <FromSymbol> <ToSymbol>`
+- **Shortest call chain between two symbols:** `ripgraph path <FromSymbol> <ToSymbol>` (or `file:line`, for one of several overloads)
 
 ### Honest Boundary
 - Use `rg` / grep for exact arbitrary string literals, external dependencies outside the repo, or non-code config text.

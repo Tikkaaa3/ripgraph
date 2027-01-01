@@ -216,27 +216,6 @@ fn q1_q2_read_outputs_match_between_synced_and_fresh_across_edits_and_deletions(
             name_s
         );
     }
-
-    // Also verify Q3 SQL `run_path` matches full-graph `CodeGraph::find_shortest_paths`.
-    let store = GraphStore::open(root).unwrap();
-    let full_graph = CodeGraph::build(
-        store.all_files().unwrap(),
-        store.all_symbols().unwrap(),
-        store.all_edges().unwrap(),
-    );
-    let (gf, gt, gpaths) = full_graph.find_shortest_paths("entry", "leaf", 6).unwrap();
-    let json_path: serde_json::Value =
-        serde_json::from_str(&ripgraph::run_path(root, "entry", "leaf", 6, OutputFormat::Json, false).unwrap())
-            .unwrap();
-    assert_eq!(
-        json_path["from"].as_str().unwrap(),
-        format!("{}:{}", gf.file_path, gf.qualified_name)
-    );
-    assert_eq!(
-        json_path["to"].as_str().unwrap(),
-        format!("{}:{}", gt.file_path, gt.qualified_name)
-    );
-    assert_eq!(json_path["paths"].as_array().unwrap().len(), gpaths.len());
 }
 
 #[test]
@@ -406,10 +385,8 @@ fn a_path_through_proven_links_comes_before_one_through_a_guess() {
     ripgraph::index_repo(root, 50, true).unwrap();
     let out = ripgraph::run_path(root, "origin", "finish_all", 4, OutputFormat::Xml, false).unwrap();
     assert!(out.find("b_known.py:omega").unwrap() < out.find("a_guess.py:alpha").unwrap(), "{out}");
-    let store = GraphStore::open(root).unwrap();
-    let whole = CodeGraph::build(store.all_files().unwrap(), store.all_symbols().unwrap(), store.all_edges().unwrap());
-    let (_, _, paths) = whole.find_shortest_paths("origin", "finish_all", 4).unwrap();
-    let through: Vec<&str> = paths.iter().map(|p| p[1].0.name.as_str()).collect();
+    let (_, _, paths) = GraphStore::open(root).unwrap().shortest_paths("origin", "finish_all", 4).unwrap();
+    let through: Vec<&str> = paths.iter().map(|p| p[1].symbol.name.as_str()).collect();
     assert_eq!(through, ["omega", "alpha"]);
 }
 
@@ -633,7 +610,7 @@ fn a_change_reaches_those_who_have_the_object_that_calls_it() {
         assert_eq!(names(&report.hop3_callers), ["main"]);
     }
     assert!(whole.compute_impact("items.js:drop", 1).unwrap().hop1_callers.is_empty());
-    let (_, _, paths) = whole.find_shortest_paths("page.js:page", "items.js:remove", 6).unwrap();
+    let (_, _, paths) = store.shortest_paths("page.js:page", "items.js:remove", 6).unwrap();
     assert_eq!(paths[0].len(), 4);
     let filter = FindFilter {
         kind: None,

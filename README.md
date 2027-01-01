@@ -145,6 +145,7 @@ ripgraph diff --tests --format plain   # pipe directly into cargo test / pytest 
 
 # Shortest directed call / inheritance paths between two symbols (multi-candidate across workspaces)
 ripgraph path handle_http_post save_row --max-hops 6
+ripgraph path src/Shop.java:42 src/Stock.java:17   # file:line tells overloads in one file apart
 
 # Architecture, Louvain communities, God Nodes, cycles, dead code & structural finder
 ripgraph arch --clusters --semantic
@@ -379,7 +380,8 @@ SQLite may keep `-wal` and `-shm` files next to both index databases between run
 | `src/resolver/calls/` | What each call refers to, one file per kind: receivers, known types, module paths, bare names, constructors, overrides |
 | `src/resolver/facts.rs` | What the resolver knows about each language: names too common to follow, overloads, types spread over files |
 | `src/call_result.rs` | Why each call has a link or not, which decides between `exact` and `partial` |
-| `src/graph.rs` | Hybrid FTS5 + IDF/PageRank retrieval, Hop 0..4+ impact traversal & BFS `find_shortest_paths` |
+| `src/graph.rs` | Hybrid FTS5 + IDF/PageRank retrieval & Hop 0..4+ impact traversal |
+| `src/store/paths.rs` | `ripgraph path`: the shortest ways between two symbols, also through constructors and overrides |
 | `src/reranker.rs` | Calibrated Laya `/v1/systemone` `choice` engine (risk triage, intent search, call disambiguation, role labels) |
 | `src/laya.rs` | 1-command Laya lifecycle manager (`install`, `start`, `stop`, `status`, `logs`) |
 | `src/setup.rs` | `ripgraph install` (agent docs + `PostToolUse` hook), `ripgraph hooks`, and `ripgraph doctor` |
