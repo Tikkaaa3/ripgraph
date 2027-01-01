@@ -6477,9 +6477,13 @@ pub(crate) fn narrow_path_candidates(cands: Vec<Symbol>, query: &str) -> Vec<Sym
         .next()
         .unwrap_or("");
     if !line_str.is_empty() && line_str.chars().all(|c| c.is_ascii_digit()) {
-        // `path:line` query: keep only symbols matching the top candidate's file.
-        let top_fp = cands[0].file_path.clone();
-        return cands.into_iter().filter(|s| s.file_path == top_fp).collect();
+        // `path:line`, in the file that fits the path best: what starts in the line, else what is closest around it.
+        let line = line_str.parse().unwrap_or(0);
+        let (file, lines) = (cands[0].file_id, (cands[0].start_line, cands[0].end_line));
+        let starts = |s: &Symbol| s.file_id == file && s.start_line == line;
+        let some_start = cands.iter().any(starts);
+        let is_meant = |s: &Symbol| if some_start { starts(s) } else { s.file_id == file && (s.start_line, s.end_line) == lines };
+        return cands.into_iter().filter(is_meant).collect();
     }
     let sym_canon = canonical_ident(&sym_l);
     let tier_of = |s: &Symbol| -> u8 {

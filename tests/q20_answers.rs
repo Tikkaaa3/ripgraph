@@ -672,6 +672,21 @@ fn a_path_from_a_class_can_be_one_from_its_methods() {
 }
 
 #[test]
+fn a_path_asked_by_line_is_about_what_starts_there() {
+    let tmp = index(&[
+        ("A.java", "class Shop {\n  void open() {\n    Lamp.on();\n  }\n  void close() { }\n}\nclass Lamp {\n  static void on() { }\n}\n"),
+        ("B.java", "class Kiosk { void shut() { } void light() { Lamp.on(); } }\n"),
+    ]);
+    let way = |from, to| path(tmp.path(), from, to);
+    // `close` calls nothing: another method of the class does.
+    assert_eq!(way("A.java:5", "A.java:8"), "");
+    assert_eq!(way("A.java:1", "A.java:8"), "Shop -> Shop::open (member) -> Lamp::on@3");
+    // Nothing starts in a line of a body.
+    assert_eq!(way("A.java:3", "A.java:8"), "Shop::open -> Lamp::on@3");
+    assert_eq!(way("B.java:1", "A.java:8"), "Kiosk::light -> Lamp::on@1");
+}
+
+#[test]
 fn of_two_short_paths_the_one_of_calls_comes_first() {
     let tmp = index(&[
         ("src/Abc.java", "class Abc {\n  static final int SIZE = Zed.make();\n  static int first() { return Zed.make(); }\n}\nclass Zed {\n  static int make() { return 1; }\n}\n"),
