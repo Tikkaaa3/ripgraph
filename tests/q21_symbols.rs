@@ -153,3 +153,20 @@ class Stores {{
         assert_eq!(p.links(path, 7), [format!("{path}:Stores::get:3")]);
     }
 }
+
+#[test]
+fn js_code_calls_the_function_and_not_its_description() {
+    let files = [
+        ("lib/reply.js", "class Reply {\n  callNotFound () {}\n}\nmodule.exports = Reply\n"),
+        ("types/reply.d.ts", "export interface FastifyReply {\n  callNotFound(): void;\n}\n"),
+        ("test/reply.test.js", "function answer (reply) {\n  reply.callNotFound()\n}\n"),
+        ("test/reply.test-d.ts", "function answer(reply: any) {\n  reply.callNotFound();\n}\n"),
+    ];
+    let p = project(&files);
+    assert_eq!(p.links("test/reply.test.js", 2), ["lib/reply.js:Reply::callNotFound:2"]);
+    assert_eq!(p.links("test/reply.test-d.ts", 2), ["types/reply.d.ts:FastifyReply::callNotFound:2"]);
+    // Two of them in JS files: nothing says which.
+    let other = ("lib/request.js", "class Request {\n  callNotFound () {}\n}\nmodule.exports = Request\n");
+    let p = project(&[files[0], files[1], files[2], other]);
+    assert_eq!(p.links("test/reply.test.js", 2), [""; 0]);
+}

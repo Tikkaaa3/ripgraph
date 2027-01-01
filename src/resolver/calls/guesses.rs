@@ -145,6 +145,16 @@ pub(super) fn by_unique_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
                 code_hits
             };
             repo.without_cpp_overrides(src_file, &mut effective_hits);
+            // A `.d.ts` file describes what a JS file has: JS code calls the function itself, TS code sees the description.
+            if src_file.language.is_js() && effective_hits.len() > 1 {
+                let is_js = |s: &ResolverSymbol| file_by_id.get(&s.file_id).is_some_and(|f| f.language == Language::JavaScript);
+                let is_description = |s: &ResolverSymbol| repo.path_of(s).ends_with(".d.ts");
+                let in_js = src_file.language == Language::JavaScript;
+                let is_seen = |s: &ResolverSymbol| if in_js { !is_description(s) } else { !is_js(s) };
+                if effective_hits.iter().any(|s| is_js(s)) && effective_hits.iter().any(|s| is_description(s)) {
+                    effective_hits.retain(|s| is_seen(s));
+                }
+            }
             let nested_comp = if receiver.is_none()
                 && src_file.language.is_js()
             {
