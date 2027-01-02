@@ -100,6 +100,14 @@ impl<'c, 'a> Call<'c, 'a> {
         }
         let is_rust = self.file.src_file.language == Language::Rust;
         let is_js = self.file.src_file.language.is_js();
+        // What a type of a library has is one of that library: `Koa["session"]`.
+        if let Some((of, _)) = path.strip_prefix('=').filter(|_| is_js).and_then(|path| path.split_once('.')) {
+            let File { repo, file_id, file_imp_binds, .. } = self.file;
+            let is_outside = repo.ts_external_bindings.get(file_id).is_some_and(|names| names.contains(of));
+            if is_outside && file_imp_binds.is_none_or(|binds| binds.get(of).is_none()) {
+                return Some((of.to_string(), TySource::Hierarchy));
+            }
+        }
         let mut steps = path.rsplit('.').skip_while(|step| step.starts_with('@') || is_rust && step.strip_suffix("()").is_some_and(crate::parser::rust_step_keeps_type));
         let last = steps.next().filter(|_| steps.next().is_some())?;
         if is_rust && crate::rust_types::is_common_step(last.trim_end_matches("()")) || last.ends_with("(|)") {

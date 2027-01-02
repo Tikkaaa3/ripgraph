@@ -1953,6 +1953,21 @@ export function go (api: Api | null) {
     assert!(names.contains(&"machine.ts:name".to_string()) && !names.contains(&"machine.ts:Machine::name".to_string()), "{names:?}");
 }
 
+/// `Koa["session"]` is a type of the library, whatever a type of the project has under that name.
+#[test]
+fn a_member_of_a_type_of_a_library_is_one_of_the_library() {
+    let session = "export class Session {\n  save() {}\n}\n\nexport interface App { session: Session }\n";
+    let using = "import type { Koa } from 'koa'
+import type { App } from './session'
+
+export const one = (s: Koa['session']) => s.save()
+export const two = (t: App['session']) => t.save()
+";
+    let p = project(&[("package.json", "{}"), ("session.ts", session), ("use.ts", using)]);
+    assert_eq!(p.links_at("use.ts", "s.save()"), [""; 0]);
+    assert_eq!(p.links_at("use.ts", "t.save()"), ["session.ts:Session::save"]);
+}
+
 #[test]
 fn a_typescript_function_with_the_type_of_a_member_is_that_function() {
     let app = "export class App {\n  inject(url: string) {}\n}\n";

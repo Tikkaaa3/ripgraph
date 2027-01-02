@@ -22,7 +22,7 @@ pub(crate) mod resblob;
 use interface::Fingerprints;
 pub(crate) use interface::kotlin_from_name;
 
-const SCHEMA_VERSION: &str = "201";
+const SCHEMA_VERSION: &str = "202";
 
 /// `Symbol::first_line` of the row `s`. The number comes after `OVERLOADS`.
 const FIRST_LINE: &str = "s.start_line - CASE WHEN s.signature GLOB '@overloads:*' THEN CAST(substr(s.signature, 12) AS INTEGER) ELSE 0 END";
