@@ -2105,6 +2105,18 @@ export class Other {
     assert_eq!(p.links_at("a.ts", "wait(4)"), [""; 0]);
 }
 
+#[test]
+fn a_function_handed_to_a_constructor_is_used() {
+    let text = "export const LIMIT = 3
+export function main() {
+  const change = () => 1
+  return new Panel(LIMIT, change, { change }, 'main')
+}
+";
+    let p = project(&[("package.json", "{}"), ("a.ts", text)]);
+    assert_eq!(p.links_at("a.ts", "new Panel"), ["a.ts:LIMIT", "a.ts:main::change"]);
+}
+
 /// `setUp.call(this)` runs `setUp`; `() => Orders` and `make<App>` hand it on.
 #[test]
 fn a_typescript_function_is_used_by_call_and_as_an_arrow_body() {

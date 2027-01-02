@@ -4071,6 +4071,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 kind,
                 "call_expression"
                     | "arrow_function"
+                    | "new_expression"
                     | "pair"
                     | "object"
                     | "array"
@@ -18204,6 +18205,13 @@ fn extract_ts_value_ref<'a, 't>(
     cursor: &mut tree_sitter::TreeCursor<'t>,
 ) {
     match kind {
+        "new_expression" => {
+            if let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) {
+                for ch in args.named_children(cursor) {
+                    emit_ts_value_expr(ch, ctx, 0);
+                }
+            }
+        }
         "call_expression" => {
             if let Some(args) = node.child_by_field_id(ctx.ids.f_arguments) {
                 for ch in args.named_children(cursor) {

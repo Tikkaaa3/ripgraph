@@ -521,6 +521,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "variable_declarator"
             | "call_expression"
             | "arrow_function"
+            | "new_expression"
             | "pair"
             | "object"
             | "array"
