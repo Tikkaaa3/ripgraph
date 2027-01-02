@@ -2,6 +2,62 @@
 
 use super::*;
 
+/// The member `name` of the type `of` in `file` that may stand for a function of a class.
+pub(super) struct TsMember {
+    pub(super) file: i64,
+    pub(super) of: String,
+    pub(super) name: String,
+    pub(super) class: String,
+    pub(super) function: String,
+}
+
+/// TypeScript: the field `scene: App["scene"]` has the type that `App` gives its own `scene`. Without one it has none, and
+/// for `getFiles: App["getFiles"]` it may be a function.
+pub(super) fn follow_ts_members(fields: &mut Vec<(i64, String, String, String)>, is_js: impl Fn(&i64) -> bool) -> Vec<TsMember> {
+    let mut functions = Vec::new();
+    let path_of = |(file, _, name, ty): &(i64, String, String, String)| {
+        let path = ty.strip_prefix(crate::parser::VALUE_PATH)?.strip_prefix('=')?;
+        (!name.starts_with('@') && is_js(file)).then(|| path.to_string())
+    };
+    if !fields.iter().any(|row| path_of(row).is_some()) {
+        return functions;
+    }
+    let mut types: HashMap<(&str, &str), Option<&str>> = HashMap::new();
+    for (_, owner, name, ty) in fields.iter().filter(|row| is_js(&row.0)) {
+        let known = types.entry((owner.rsplit_cc().next().unwrap_or(owner), name)).or_insert(Some(ty));
+        *known = known.filter(|known| known == ty);
+    }
+    let follow = |mut path: String| {
+        for _ in 0..8 {
+            let Some((of, steps)) = path.split_once('.') else { break };
+            let (member, rest) = steps.split_once('.').map_or((steps, None), |(member, rest)| (member, Some(rest)));
+            // `type Editor = InstanceType<typeof App>`
+            if let Some(Some(class)) = types.get(&(of, "=")).filter(|_| !types.contains_key(&(of, member))) {
+                path = format!("{class}.{steps}");
+                continue;
+            }
+            let Some(Some(ty)) = types.get(&(of, member)) else { break };
+            let ty = ty.strip_prefix(crate::parser::VALUE_PATH).map_or(Some(*ty), |path| path.strip_prefix('='));
+            let Some(ty) = ty else { break };
+            path = rest.map_or(ty.to_string(), |rest| format!("{ty}.{rest}"));
+        }
+        path
+    };
+    let found: Vec<Option<String>> = fields.iter().map(|row| path_of(row).map(&follow)).collect();
+    let mut found = found.into_iter();
+    fields.retain_mut(|(file, of, name, ty)| {
+        let Some(path) = found.next().flatten() else { return true };
+        if let Some((class, function)) = path.split_once('.') {
+            let (of, name) = (std::mem::take(of), std::mem::take(name));
+            functions.push(TsMember { file: *file, of, name, class: class.to_string(), function: function.to_string() });
+            return false;
+        }
+        *ty = path;
+        true
+    });
+    functions
+}
+
 /// True if a Rust function/method signature declares a `self` receiver as its first parameter
 /// (`&self`, `&mut self`, `&'a self`, `self`, `mut self`, `self: Pin<&mut Self>`).
 /// Used to ensure dot-method calls (`cx.new(...)`, `x.from_json(...)`) NEVER match Rust

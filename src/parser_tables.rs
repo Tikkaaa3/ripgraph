@@ -528,7 +528,8 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "assignment_expression"
             | "return_statement"
             | "public_field_definition"
-            | "field_definition",
+            | "field_definition"
+            | "type_alias_declaration",
         ) => true,
         (
             Language::Python,

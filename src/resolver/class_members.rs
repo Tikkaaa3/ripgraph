@@ -108,7 +108,11 @@ impl<'a> ClassMembers<'a> {
     }
 
     pub(super) fn add(&mut self, class: i64, member: &'a ResolverSymbol) {
-        self.by_class.entry((self.partial.main_part(class), member.name())).or_default().push(member);
+        self.add_as(class, member.name(), member);
+    }
+
+    pub(super) fn add_as(&mut self, class: i64, name: &'a str, member: &'a ResolverSymbol) {
+        self.by_class.entry((self.partial.main_part(class), name)).or_default().push(member);
     }
 
     pub(super) fn get<'s>(&'s self, &(class, name): &(i64, &'s str)) -> Option<&'s Vec<&'a ResolverSymbol>> {

@@ -372,12 +372,14 @@ impl GraphStore {
             types.extend(classes.iter().cloned());
         }
         // `clone()` returns `this.copy()`, and `copy()` gives another type now.
-        let mut found: HashSet<String> = types.iter().cloned().collect();
+        // `getFiles: App["getFiles"]` is a function that is another one now.
+        let js_members = names.iter().filter(|name| [old, new].iter().any(|i| i.symbols.get(*name).is_some_and(|defs| defs.iter().any(|d| d.language.is_js() && d.kind == "method"))));
+        let mut found: HashSet<String> = types.iter().chain(js_members).cloned().collect();
         for _ in 0..4 {
             if found.is_empty() {
                 break;
             }
-            let more = self.functions_returning(&found)?;
+            let more = self.members_by_path(&found)?;
             found = more.into_iter().filter(|name| !types.contains(name)).collect();
             types.extend(found.iter().cloned());
         }
@@ -674,8 +676,9 @@ impl GraphStore {
         Ok(out)
     }
 
-    /// JS, Python: functions that return the member `names` of something: `return this.copy()`.
-    fn functions_returning(&self, names: &HashSet<String>) -> Result<HashSet<String>> {
+    /// JS, Python: functions that return the member `names` of something: `return this.copy()`, and TypeScript fields with its
+    /// type: `view: App["scene"]`.
+    fn members_by_path(&self, names: &HashSet<String>) -> Result<HashSet<String>> {
         let mut out = HashSet::new();
         if !self.has_resolver_inputs()? {
             return Ok(out);
@@ -687,7 +690,7 @@ impl GraphStore {
         while let Some(row) = rows.next()? {
             let is_path = |ty: &str| ty.starts_with(crate::parser::VALUE_PATH) && names_any(ty, names);
             let found = resblob::members_of_type(row.get_ref(0)?.as_blob()?, is_path)?;
-            out.extend(found.into_iter().filter_map(|name| Some(name.strip_prefix(crate::parser::RETURNED)?.to_owned())));
+            out.extend(found.into_iter().map(|name| name.trim_start_lit(crate::parser::RETURNED).to_owned()));
         }
         Ok(out)
     }

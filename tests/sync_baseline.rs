@@ -790,6 +790,30 @@ fn sync_follows_the_types_that_fit_a_go_interface() {
     assert!(change("step/step.go", &step("")), "it asks for nothing");
 }
 
+/// TypeScript: `App["scene"]` has another type when `App` changes, in files that did not change.
+#[test]
+fn sync_follows_a_typescript_type_named_by_a_member() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let app = |scene: &str, more: &str| format!("import {{ Scene, Other }} from './scene'\n\nexport default class App {{\n  public scene: {scene}\n  {more}\n}}\n");
+    let types = |editor: &str| format!("import type App from './app'\n\ntype Editor = {editor}\n\nexport type Props = {{ stage: App['scene']; files: Editor['getFiles'] }}\n");
+    write(root, "scene.ts", "export class Scene {\n  get() {}\n  getFiles() {}\n}\n\nexport class Other {\n  get() {}\n}\n");
+    write(root, "app.ts", &app("Scene", "getFiles() {}"));
+    write(root, "types.ts", &types("InstanceType<typeof App>"));
+    write(root, "use.ts", "import type { Props } from './types'\n\nexport function use(props: Props) {\n  props.stage.get()\n  props.files()\n}\n");
+    index_repo(root, 0, true).unwrap();
+    let reached = |calls: Vec<(String, String, String)>| calls.into_iter().filter(|(from, ..)| from == "use.ts").map(|(.., to)| to).collect::<Vec<_>>();
+    let change = |file: &str, text: &str| {
+        write(root, file, text);
+        reached(synced_calls(root, &[file]))
+    };
+    assert_eq!(reached(edges(root, "calls")), ["App::getFiles", "Scene::get"]);
+    assert_eq!(change("app.ts", &app("Other", "getFiles() {}")), ["App::getFiles", "Other::get"]);
+    assert_eq!(change("app.ts", &app("Other", "")), ["Other::get"]);
+    assert_eq!(change("app.ts", &app("Scene", "getFiles() {}")), ["App::getFiles", "Scene::get"]);
+    assert_eq!(change("types.ts", &types("Scene")), ["Scene::get", "Scene::getFiles"]);
+}
+
 /// TypeScript: a call on a declared type reaches the functions of its objects, in files that do not name what changed.
 #[test]
 fn sync_follows_the_declared_type_of_a_typescript_object() {

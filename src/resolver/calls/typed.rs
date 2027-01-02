@@ -641,11 +641,24 @@ fn receiver_type<'a>(
                     let above = supertypes_by_class.get(class).into_iter().flatten().copied();
                     above.chain([class]).any(|class| syms_by_type_method.contains_key(&(class, callee_name.as_str())))
                 };
-                let by_name = recv_types.receiver(tail_owner, recv_tail, is_result);
+                // `controller.begin()` in the file with `const begin = ..`: the `controller: AbortController` of a type elsewhere
+                // says nothing of this variable.
+                let in_file = (*file_id, callee_name.as_str());
+                let has_own = src_file.language.is_js() && is_local && (repo.syms_by_file_name.contains_key(&in_file) || repo.escaping_by_file_name.contains_key(&in_file));
+                let is_known = |ty: &str| !has_own || known_class_names.contains(ty);
+                let by_name = recv_types.receiver(tail_owner, recv_tail, is_result).filter(|(ty, src)| *src != TySource::Guess || is_known(ty));
+                // `app.viewport.move()`, where several types have a `viewport`, but only one of these has a `move()`.
+                let fitting = || {
+                    let types = repo.field_types_by_name.get(recv_tail).filter(|_| src_file.language.is_js() && !is_result)?;
+                    let mut types = types.iter().map(|(_, ty)| *ty).filter(|ty| has_it(ty));
+                    let first = types.next()?;
+                    types.all(|ty| ty == first).then_some((first, TySource::Guess))
+                };
                 by_name
                     .filter(|(ty, src)| !is_member || *src != TySource::Guess || has_it(ty))
                     .or_else(of_other_owner)
                     .or(by_name)
+                    .or_else(fitting)
                     // A Java call result (`BoundedInputStream.builder().m()`) typed as a
                     // library type by a same-named field of another class
                     // (`StringBuilderWriter.builder`) when repo methods carry the name.
@@ -1531,6 +1544,10 @@ pub(super) fn in_types_named<'a>(cx: &Call<'_, 'a>, clean_type: &str, found: &mu
                 }
             }
         }
+    }
+    let named = repo.ts_path_members.get(&(clean_type, callee_name.as_str())).copied().flatten();
+    if let Some(function) = named.filter(|_| found.resolved.is_empty() && src_file.language.is_js()) {
+        found.resolved.push((function, 0.88, "typed_recv_global"));
     }
     // Also traverse embedded structs / superclasses (`s.BaseMethod()`, `child.inherited()`)
     if found.resolved.is_empty() {

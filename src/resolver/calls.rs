@@ -51,6 +51,8 @@ pub(super) struct Repo<'a> {
     pub(super) escaping_by_file_name: &'a SymsByFileName<'a>,
     pub(super) nested_by_file: &'a SymsByFile<'a>,
     pub(super) syms_by_type_method: &'a SymsByTypeMethod<'a>,
+    /// TypeScript: `getFiles: App["getFiles"]` of a type and the function that it stands for, if it is one.
+    pub(super) ts_path_members: &'a HashMap<(&'a str, &'a str), Option<&'a ResolverSymbol>>,
     pub(super) methods_by_class_id: &'a ClassMembers<'a>,
     /// C++: the class of a method that is defined outside it. `None` for a function that is written
     /// with its namespace: `std::string util::ThreadName() {..}`.
@@ -330,6 +332,7 @@ impl<'a> Repo<'a> {
             self.methods_by_class_id.contains_key(&(id, name))
                 || (lang != Language::Java
                     && (self.field_type_by_owner.contains_key(&(sym.name(), name))
+                        || self.ts_path_members.contains_key(&(sym.qualified_name(), name))
                         || self.go.field(sym.file_id, sym.name(), name).is_some()
                         || self.syms_by_file_name.get(&(sym.file_id, name)).into_iter().flatten().any(|member| {
                             member.qualified_name().rsplit_once_cc().is_some_and(|(owner, _)| *owner == *sym.qualified_name())

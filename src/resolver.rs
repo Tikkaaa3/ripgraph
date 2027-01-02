@@ -1098,6 +1098,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     for (_, _, _, ty) in raw_field_types.iter_mut().filter(|row| is_rust(&row.0) && row.3.contains(crate::rust_types::BOUND)) {
         *ty = crate::rust_types::open_bounds(ty, |name| rust_traits.contains(name));
     }
+    let ts_function_members = follow_ts_members(&mut raw_field_types, |fid| language_of(fid).is_js());
     for (fid, owner, _, ty) in raw_field_types.iter().filter(|f| f.2 == "=" && is_swift(&f.0)) {
         swift_aliases.entry(short_type_name(owner)).or_default().push((*fid, owner, ty));
         let names = swift_alias_names.entry(short_type_name(ty)).or_default();
@@ -2953,6 +2954,16 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             }
         }
     }
+    let mut ts_path_members: HashMap<(&str, &str), Option<&ResolverSymbol>> = HashMap::new();
+    for TsMember { file, of, name, class, function } in &ts_function_members {
+        let functions = syms_by_type_method.get(&(class.as_str(), function.as_str())).into_iter().flatten().filter(|s| language_of(&s.file_id).is_js());
+        let function = ts_path_members.entry((of, name)).or_default();
+        let of = sym_by_file_qname.get(&(*file, of)).filter(|of| matches!(of.kind, SymbolKind::Interface | SymbolKind::TypeAlias));
+        if let (Some(of), [only]) = (of, functions.collect::<Vec<_>>().as_slice()) {
+            methods_by_class_id.add_as(of.id, name, only);
+            *function = Some(only);
+        }
+    }
     let mut cpp_class_of: HashMap<i64, Option<i64>> = HashMap::new();
     if !outside.is_empty() {
         let mut headers: Option<(i64, HashSet<i64>)> = None;
@@ -3866,6 +3877,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         escaping_by_file_name: &escaping_by_file_name,
         nested_by_file: &nested_by_file,
         syms_by_type_method: &syms_by_type_method,
+        ts_path_members: &ts_path_members,
         methods_by_class_id: &methods_by_class_id,
         cpp_class_of: &cpp_class_of,
         cpp_names: &cpp_names,

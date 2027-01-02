@@ -1616,6 +1616,114 @@ function run() {
     assert_eq!(at("spread.stop()"), ["src/app.ts:run::spread::stop", "src/control.ts:Control::stop"], "no other object than this one");
 }
 
+/// TypeScript: `App["scene"]` is what `App` gives its `scene`: a type, or a function of the class.
+#[test]
+fn a_typescript_type_named_by_a_member_is_followed() {
+    let app = "import { Scene } from './scene'
+
+export default class App {
+  public scene: Scene
+  public theme = load()
+  public getName: Api['getName'] = () => 'app'
+  constructor() {
+    this.scene = new Scene()
+  }
+  getFiles() {
+    return 1
+  }
+}
+";
+    let types = "import type App from './app'
+import type { Scene } from './scene'
+
+type Editor = InstanceType<typeof App>
+
+export type Props = {
+  scene: App[\"scene\"]
+  part: Pick<Scene, 'getSelected' | 'move'> | null
+  whole: Omit<Scene, 'move'>
+}
+
+export interface Api {
+  getFiles: InstanceType<typeof App>['getFiles']
+  files: Editor[\"getFiles\"]
+  view: Editor['scene']
+  theme: App['theme']
+  getName: () => string
+}
+
+export interface Shown {
+  viewport: string
+  scene: 'light' | 'dark'
+}
+";
+    let using = "import { getSelected, getFiles } from './selection'
+import type { Api, Props } from './types'
+import type App from './app'
+
+export function use(props: Props, api: Api, scene: App['scene'], view: App['scene'] | undefined) {
+  props.scene.getSelected(1)
+  props.part.getSelected(2)
+  props.whole.getSelected(3)
+  api.getFiles()
+  api.files()
+  api.view.getSelected(4)
+  api.theme()
+  scene.getSelected(5)
+  view.getSelected(6)
+  getSelected(7)
+}
+";
+    let p = project(&[
+        ("package.json", "{}"),
+        ("app.ts", app),
+        ("types.ts", types),
+        ("use.ts", using),
+        ("scene.ts", "export class Scene {\n  getSelected(id: number) {\n    return id\n  }\n  move() {}\n}\n"),
+        ("selection.ts", "export const getSelected = (id: number) => id\n\nexport const getFiles = () => 2\n"),
+        ("other.ts", "export class Other {\n  theme() {}\n}\n"),
+    ]);
+    for at in 1..=6 {
+        assert_eq!(p.links_at("use.ts", &format!("getSelected({at})")), ["scene.ts:Scene::getSelected"], "{at}");
+    }
+    assert_eq!(p.links_at("use.ts", "getSelected(7)"), ["selection.ts:getSelected"]);
+    assert_eq!(p.links_at("use.ts", "api.getFiles()"), ["app.ts:App::getFiles"]);
+    assert_eq!(p.links_at("use.ts", "api.files()"), ["app.ts:App::getFiles"]);
+    assert_eq!(p.links_at("use.ts", "api.theme()"), [""; 0], "a member without a known type is no function of another class");
+}
+
+/// TypeScript: of the types that a member has in several places, the one with the called function. A variable has the name of a
+/// member elsewhere by chance, when its file has the function.
+#[test]
+fn a_typescript_member_has_the_type_that_fits_the_call() {
+    let view = "export class View {\n  move() {}\n}\n\nexport class Small {\n  draw() {}\n}\n";
+    let types = "import type { View, Small } from './view'
+
+export type Host = { viewport: View; controller: AbortController }
+
+export type Theme = { viewport: string }
+
+export type Map = { viewport: Small | null }
+";
+    let using = "export const drag = () => {
+  const controller = memo(() => {
+    const begin = (at: number) => at
+    return { begin }
+  })
+  const other = memo(() => 1)
+  return () => {
+    controller.begin(1)
+    other.app.viewport.move()
+    other.app.viewport.stop()
+  }
+}
+";
+    let p = project(&[("package.json", "{}"), ("view.ts", view), ("types.ts", types), ("use.ts", using), ("stop.ts", "export class Stopper {\n  move() {}\n}\n")]);
+    assert_eq!(p.links_at("use.ts", "viewport.move()"), ["view.ts:View::move"]);
+    assert_eq!(p.links_at("use.ts", "viewport.stop()"), [""; 0]);
+    assert_eq!(p.links_at("use.ts", "controller.begin(1)"), ["use.ts:drag::begin"]);
+}
+
 #[test]
 fn a_heading_names_a_typescript_member_only_by_a_name_of_its_own() {
     let types = "export interface Options {\n  timeout: () => number\n  onClose: () => void\n  onOpen: () => void\n}\n\nexport class Door {\n  onOpen() {}\n}\n";

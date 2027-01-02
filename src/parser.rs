@@ -4028,6 +4028,13 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             if kind == "object" {
                 note_ts_members(node, ctx);
             }
+            if kind == "type_alias_declaration" {
+                // `type Editor = InstanceType<typeof App>`
+                let of = node.child_by_field_id(ctx.ids.f_value).and_then(|ty| ts_named_type(ty, ctx)).filter(|of| is_ident(of));
+                if let Some((name, of)) = node.child_by_field_id(ctx.ids.f_name).zip(of) {
+                    ctx.field_types.push((ctx.text(name).to_string(), "=".to_string(), of));
+                }
+            }
             if !ctx.active_fn_stack.is_empty() {
                 if kind == "variable_declarator" {
                     if let (Some(name_node), Some(val_node)) = (
@@ -12175,7 +12182,7 @@ fn extract_field_type<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<'
                 }
                 let fty = node
                     .child_by_field_id(ctx.ids.f_type)
-                    .map(|t| clean_type_name(ctx.text(t).trim_start_matches(':')))
+                    .map(|t| ts_type_name(t, ctx))
                     .filter(|s| !s.is_empty())
                     .map(|t| {
                         ctx.lookup_local_type(&t)
@@ -12865,11 +12872,64 @@ fn extract_ts_param_name_and_type(node: Node, ctx: &ExtractCtx) -> Option<(Strin
     if !is_ident(fname) {
         return None;
     }
-    let fty = clean_type_name(ctx.text(ty_node).trim_start_matches(':'));
+    let fty = ts_type_name(ty_node, ctx);
     if fty.is_empty() {
         return None;
     }
     Some((fname.to_string(), fty))
+}
+
+/// The type that a TypeScript value is declared with. `App["scene"]` is the path to what `App` gives its `scene`, and
+/// `Pick<Scene, "getElement">` a `Scene`.
+fn ts_type_name(ty: Node, ctx: &ExtractCtx) -> String {
+    let only = ts_only_type(ty, ctx);
+    let whole = only.filter(|ty| ctx.kind_of(*ty) == "generic_type").and_then(|ty| {
+        let is_part = matches!(ctx.text(ty.named_child(0)?), "Pick" | "Omit");
+        ty.named_child(1)?.named_child(0).filter(|_| is_part)
+    });
+    match (whole, only.and_then(|ty| ts_member_type(ty, ctx))) {
+        (Some(whole), _) => ts_type_name(whole, ctx),
+        (_, Some(path)) => format!("{VALUE_PATH}={path}"),
+        _ => clean_type_name(ctx.text(ty).trim_start_matches(':')),
+    }
+}
+
+/// `App` in `: (App | null)`.
+fn ts_only_type<'t>(ty: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t>> {
+    match ctx.kind_of(ty) {
+        "type_annotation" | "parenthesized_type" => ts_only_type(ty.named_child(0)?, ctx),
+        "union_type" => {
+            let mut cursor = ty.walk();
+            let mut parts = ty.named_children(&mut cursor).filter(|part| !matches!(ctx.text(*part), "null" | "undefined"));
+            let only = parts.next().filter(|_| parts.next().is_none())?;
+            ts_only_type(only, ctx)
+        }
+        _ => Some(ty),
+    }
+}
+
+/// `App` for `App`, `App<T>` and `InstanceType<typeof App>`.
+fn ts_named_type(ty: Node, ctx: &ExtractCtx) -> Option<String> {
+    let text = ctx.text(ty);
+    match ctx.kind_of(ty) {
+        "type_identifier" => Some(text.to_string()),
+        "generic_type" => {
+            let class = text.strip_prefix("InstanceType<").and_then(|of| of.trim_start().strip_prefix("typeof "));
+            Some(class.map_or_else(|| clean_type_name(text), |class| class.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '>')).to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// `App.scene` for `App["scene"]`.
+fn ts_member_type(ty: Node, ctx: &ExtractCtx) -> Option<String> {
+    if ctx.kind_of(ty) != "lookup_type" {
+        return None;
+    }
+    let (of, member) = (ty.named_child(0)?, ctx.text(ty.named_child(1)?));
+    let of = ts_named_type(of, ctx).or_else(|| ts_member_type(of, ctx))?;
+    let name = member.trim_matches(['"', '\'']);
+    (name != member && is_ident(name) && of.split('.').all(is_ident)).then(|| format!("{of}.{name}"))
 }
 
 /// ES-module detection for the cross-file visibility gate: a TS/TSX/JS file with at least one
@@ -13619,7 +13679,7 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
                 }
             }
             if let Some(ty) = node.child_by_field_id(ctx.ids.f_type) {
-                let mut t = clean_type_name(ctx.text(ty).trim_start_matches(':'));
+                let mut t = ts_type_name(ty, ctx);
                 if !t.is_empty() {
                     if let Some(bound) = ctx.lookup_local_type(&t).filter(|b| !b.starts_with('@')) {
                         t = bound;
