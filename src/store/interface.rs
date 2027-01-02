@@ -485,11 +485,14 @@ fn without_literals(sig: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Extract `(min_params, max_params)` from a Java/C#/C/C++ callable signature when the parameter
+/// Extract `(min_params, max_params)` from a Java/C#/C/C++/Go callable signature when the parameter
 /// list `(...)` is complete (not truncated). Varargs (`...`, `params `) yield `max = u8::MAX`.
 pub(crate) fn parse_param_arity(lang: Language, kind: SymbolKind, sig: &str) -> Option<(u8, u8)> {
     if !matches!(kind, SymbolKind::Function | SymbolKind::Method) {
         return None;
+    }
+    if lang == Language::Go {
+        return crate::go_types::takes(sig);
     }
     // `context(user: User) fun (() -> Unit).later(at: Int)` has the parameters after its name.
     let sig = match lang {

@@ -85,6 +85,23 @@ fn a_call_on_an_interface_of_a_library_stays_open() {
     assert_eq!(coverage(&[target, errors], "a/a.go:7"), "partial", "an error can be of any type");
 }
 
+/// Go has no overloads and no default values. A call can hand on all that another one gives.
+#[test]
+fn a_go_method_takes_a_number_of_arguments() {
+    let user = ("b/b.go", "package b\n\nfunc run(x any, more []int) {\n\ty := load()\n\ty.One(1, 2)\n\ty.Two(1, 2)\n\ty.Pair(both())\n\ty.Rest(1, more...)\n\ty.Least()\n\ty.Wait(nil, 1)\n}\n");
+    for (method, expected) in [
+        ("One(a int)", "exact"),
+        ("Two(a, b int)", "partial"),
+        ("Pair(a, b int)", "partial"),
+        ("Rest(a int, more ...int)", "partial"),
+        ("Least(a int, more ...int)", "exact"),
+        ("Wait(in <-chan int, count int)", "partial"),
+    ] {
+        let target = format!("package a\n\ntype Store struct{{}}\n\nfunc (s *Store) {method} {{}}\n");
+        assert_eq!(coverage(&[("a/a.go", &target), user], "a/a.go:5"), expected, "{method}");
+    }
+}
+
 #[test]
 fn a_function_without_self_is_never_called_on_a_value() {
     let user = ("src/lib.rs", "mod a;\npub fn go(cx: Vec<u8>) {\n    for part in cx.iter() { part.make_view(1); }\n}\n");

@@ -14945,7 +14945,7 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
     }
     if !matches!(
         ctx.language,
-        Language::Java | Language::CSharp | Language::Cpp | Language::C
+        Language::Java | Language::CSharp | Language::Cpp | Language::C | Language::Go
     ) {
         return None;
     }
@@ -14956,6 +14956,10 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
             .find(|ch| matches!(ctx.kind_of(*ch), "argument_list" | "arguments"));
         found
     })?;
+    // Go: `join(split(path))` hands on all that `split` gives.
+    if ctx.language == Language::Go && args.named_child_count() == 1 && args.named_child(0).is_some_and(|arg| ctx.kind_of(arg) == "call_expression") {
+        return None;
+    }
     Some(count_listed(args, ctx).min(254) as u8)
 }
 

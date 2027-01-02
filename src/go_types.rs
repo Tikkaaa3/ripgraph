@@ -144,6 +144,13 @@ pub(crate) fn result_types(sig: &str) -> Option<String> {
     results_behind(from_params(sig)?).filter(|types| !types.is_empty())
 }
 
+/// The fewest and the most arguments that the function with this signature takes.
+pub(crate) fn takes(sig: &str) -> Option<(u8, u8)> {
+    let params = split_list(inside_brackets(from_params(sig)?)?);
+    let count = params.iter().filter(|param| !param.trim().is_empty()).count().min(254) as u8;
+    Some(if params.iter().any(|param| param.contains("...")) { (count - 1, u8::MAX) } else { (count, count) })
+}
+
 /// What a method takes and gives: `(http/ResponseWriter,*http/Request)(error)`, without the names of the parameters. `?` is a
 /// type parameter. Empty when the signature is cut.
 pub(crate) fn method_shape(sig: &str) -> String {
@@ -405,6 +412,20 @@ mod tests {
         assert!(same("", "(int)()"), "a cut signature says nothing");
         assert!(may_be_same("(chan<-chunks/Iterator,int)()", "(chan<-Iterator,int)()") && may_be_same("(?)()", "(int)()") && may_be_same("", "()()"));
         assert!(!may_be_same("(chunks/Iterator)()", "(chunkenc/Iterator)()") && !may_be_same("(int)()", "(int,int)()") && !may_be_same("(?)()", "()()"));
+    }
+
+    #[test]
+    fn counts_of_arguments() {
+        for (sig, count) in [
+            ("func (s *Store) Swap(i, j int)", Some((2, 2))),
+            ("func (s *Store) Wait(in <-chan int, out chan<- string, done func(a, b int) (int, error)) error", Some((3, 3))),
+            ("func Join(sep string, parts ...string) string", Some((1, 255))),
+            ("func Map[K comparable, V any](m map[K]V, ) []V", Some((1, 1))),
+            ("Close() error", Some((0, 0))),
+            ("func Cut(a int, b strin", None),
+        ] {
+            assert_eq!(takes(sig), count, "{sig}");
+        }
     }
 
     #[test]

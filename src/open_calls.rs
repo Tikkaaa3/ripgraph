@@ -100,7 +100,7 @@ impl<'a> OpenCalls<'a> {
             own_file_only: not_exported
                 || target.signature.starts_with("@nested ")
                 || (lang != Language::CSharp && closed_to_other_files(lang, &target.signature)),
-            arity: matches!(lang, Language::Java | Language::CSharp)
+            arity: matches!(lang, Language::Java | Language::CSharp | Language::Go)
                 .then(|| parse_param_arity(lang, target.kind, &target.signature))
                 .flatten(),
             module_files,
