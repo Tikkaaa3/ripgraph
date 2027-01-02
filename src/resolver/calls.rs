@@ -1155,9 +1155,10 @@ impl<'c, 'a> Call<'c, 'a> {
         !self.leaves_out(dst) && (!picks_by_arg_count(self.file.src_file.language) || self.fits_args(dst) && self.takes_types(dst))
     }
 
-    /// Whether the function is the one around the call, and the call cannot mean that.
+    /// Whether the call cannot mean this function: it is the one around the call, or in Go one of another build.
     pub(super) fn leaves_out(&self, dst: &ResolverSymbol) -> bool {
-        self.not_itself && Some(dst.id) == self.src_sym_id
+        let File { repo, file_id, .. } = self.file;
+        self.not_itself && Some(dst.id) == self.src_sym_id || !repo.go.builds.has_both(**file_id, dst.file_id)
     }
 
     /// Whether each of these functions, which take the arguments, may be linked as a guess: there are at most three, with the

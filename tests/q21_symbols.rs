@@ -873,6 +873,39 @@ func check(any store.Store) {
     assert!(in_test.contains(&"app/app_test.go:fake::First".to_string()), "{in_test:?}");
 }
 
+/// `//go:build` and the name of a file say for which build it is. A call never reaches a file that is not in its build.
+#[test]
+fn a_go_call_stays_in_the_build_of_its_file() {
+    let list = |tag: &str, test: &str| format!("//go:build {tag}\n\npackage list\n\ntype Bag struct{{}}\n\nfunc New() *Bag {{ return nil }}\n\nfunc (l *Bag) Len() int {{ return 0 }}\n\nfunc {test}() {{\n\tnewest := New()\n\tnewest.Len()\n}}\n");
+    let project = project(&[
+        ("go.mod", "module example.com/m\n\ngo 1.22\n"),
+        ("list/fast.go", &list("fast", "useFast")),
+        ("list/small.go", &list("small", "useSmall")),
+        ("list/plain.go", &list("!fast && !small", "usePlain")),
+        ("list/all.go", "package list\n\nfunc Count() int { return New().Len() }\n"),
+        ("list/all_test.go", "//go:build !fast\n\npackage list\n\nfunc check() {\n\tNew()\n\tlock()\n}\n"),
+        ("list/lock_windows.go", "package list\n\nfunc lock() {}\n"),
+        ("list/lock_unix.go", "//go:build !windows\n\npackage list\n\nfunc lock() {}\n"),
+        ("list/call_windows.go", "package list\n\nfunc onWindows() { lock() }\n"),
+        ("list/call_linux_test.go", "package list\n\nfunc onLinux() { lock() }\n"),
+        ("use/fast.go", "//go:build fast\n\npackage use\n\nimport \"example.com/m/list\"\n\nfunc use(l list.Bag) {\n\tlist.New()\n\tl.Len()\n}\n"),
+    ]);
+    for name in ["fast", "small", "plain"] {
+        let file = format!("list/{name}.go");
+        assert_eq!(project.links_at(&file, "newest := "), [format!("{file}:New")]);
+        assert_eq!(project.links_at(&file, "newest.Len"), [format!("{file}:Bag::Len")]);
+    }
+    let all = |name: &str| ["fast", "plain", "small"].map(|file| format!("list/{file}.go:{name}")).to_vec();
+    assert_eq!(project.links_at("list/all.go", "New()"), [all("Bag::Len"), all("New")].concat().into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+    assert_eq!(project.links_at("list/all_test.go", "New()"), ["list/plain.go:New", "list/small.go:New"]);
+    assert_eq!(project.links_at("list/all_test.go", "lock()"), ["list/lock_unix.go:lock", "list/lock_windows.go:lock"]);
+    assert_eq!(project.links_at("list/call_windows.go", "lock()"), ["list/lock_windows.go:lock"]);
+    assert_eq!(project.links_at("list/call_linux_test.go", "lock()"), ["list/lock_unix.go:lock"]);
+    assert_eq!(project.links_at("use/fast.go", "list.New()"), ["list/fast.go:New"]);
+    assert_eq!(project.links_at("use/fast.go", "l.Len()"), ["list/fast.go:Bag::Len"]);
+    assert_eq!(project.links_at("use/fast.go", "func use"), ["list/fast.go:Bag"]);
+}
+
 #[test]
 fn a_go_interface_method_is_a_symbol_and_never_dead() {
     let many: String = (0..11).map(|at| format!("\ntype T{at} struct{{}}\n\nfunc (t T{at}) Run() {{}}\n")).collect();

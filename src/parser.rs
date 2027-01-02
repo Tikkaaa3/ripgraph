@@ -3703,6 +3703,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             if ctx.file_is_test && ctx.text(node).trim_end().ends_with("_test") {
                 ctx.field_types.push((GO_OUTSIDE_TEST.to_string(), String::new(), String::new()));
             }
+            if let Some(condition) = crate::go_builds::written_condition(&ctx.source[..node.start_byte()]) {
+                ctx.field_types.push((GO_BUILD.to_string(), String::new(), condition.to_string()));
+            }
         }
         // The file's namespace, for `impact` to tell which files see its types.
         (Language::CSharp, "namespace_declaration" | "file_scoped_namespace_declaration") => {
@@ -13202,6 +13205,9 @@ pub(crate) const JAVA_TYPE_VAR: char = '<';
 /// The owner of the entry that a Go test file has for its `package a_test`, which is not the `a` of
 /// the other files in its folder.
 pub(crate) const GO_OUTSIDE_TEST: &str = "@outside_test";
+
+/// The owner of the entry with the `//go:build` condition of a Go file.
+pub(crate) const GO_BUILD: &str = "@build";
 
 /// The variable with the classes of `cpp_test_classes`.
 pub(crate) const CPP_TEST_CLASSES: &str = "__test_classes";

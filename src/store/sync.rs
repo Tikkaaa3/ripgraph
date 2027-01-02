@@ -100,6 +100,8 @@ impl GraphStore {
         ids.sort_unstable();
         ids.dedup();
         for file in ids {
+            // Go: for which build the file is, which decides who can call what it declares.
+            let mut build = String::new();
             let blob: Option<Option<Vec<u8>>> =
                 resolver_input.as_mut().map(|q| q.query_row([file], |r| r.get(0)).optional()).transpose()?;
             if let Some(blob) = blob.flatten() {
@@ -109,6 +111,10 @@ impl GraphStore {
                     inputs.receiver_types.entry(f.name().to_owned()).or_default().push(entry);
                 }
                 for (_, owner, field, ty) in decoded.field_types {
+                    if owner == crate::parser::GO_BUILD {
+                        build = ty;
+                        continue;
+                    }
                     if field == "=" {
                         inputs.aliases.entry(last_segment(&owner).to_owned()).or_default().push((file, ty));
                         continue;
@@ -153,7 +159,7 @@ impl GraphStore {
                     file,
                     qualified_name: row.get(1)?,
                     kind: row.get(2)?,
-                    signature: row.get(3)?,
+                    signature: row.get::<_, String>(3)? + &build,
                     exported: row.get(4)?,
                     test: row.get(5)?,
                     module: row.get(6)?,

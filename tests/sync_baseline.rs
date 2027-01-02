@@ -619,6 +619,29 @@ fn sync_reads_go_types_through_files_that_it_leaves_alone() {
     assert_eq!(to(synced_calls(root, &["log/log.go"])), all);
 }
 
+/// Go: a file comes into the build of a call, or leaves it, by a line that says nothing else.
+#[test]
+fn sync_follows_the_build_of_a_go_file() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for folder in ["lock", "use"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    let lock = |tag: &str| format!("//go:build {tag}\n\npackage lock\n\nfunc Lock() {{}}\n");
+    write(root, "go.mod", "module example.com/m\n\ngo 1.22\n");
+    write(root, "lock/a.go", &lock("fast"));
+    write(root, "lock/b.go", &lock("!fast"));
+    write(root, "use/use.go", "//go:build fast\n\npackage use\n\nimport \"example.com/m/lock\"\n\nfunc use() {\n\tlock.Lock()\n}\n");
+    index_repo(root, 0, true).unwrap();
+    assert_eq!(edges(root, "calls"), [("use/use.go".to_string(), "lock/a.go".to_string(), "Lock".to_string())]);
+    write(root, "lock/a.go", &lock("small"));
+    assert!(synced_calls(root, &["lock/a.go"]).len() == 1, "both can have another tag");
+    write(root, "lock/a.go", &lock("!fast && small"));
+    assert_eq!(synced_calls(root, &["lock/a.go"]), []);
+    write(root, "lock/b.go", &lock("fast"));
+    assert_eq!(synced_calls(root, &["lock/b.go"]), [("use/use.go".to_string(), "lock/b.go".to_string(), "Lock".to_string())]);
+}
+
 /// Go: a type fits an interface by its methods. With one more or less, calls of the others reach it too or no more, in files
 /// that do not name what changed.
 #[test]

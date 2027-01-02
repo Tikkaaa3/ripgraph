@@ -2,6 +2,7 @@
 //! and the text of a type is read with the imports of the file that holds it.
 
 use super::*;
+use crate::go_builds::GoBuilds;
 use crate::go_types::{nth, GO_VALUE, TYPE_ARGS};
 
 /// The type of a value.
@@ -37,6 +38,7 @@ pub(crate) struct GoPackages<'a> {
     results: Vec<Row<'a>>,
     /// The methods that interfaces declare, in the order of package and interface.
     declared: Vec<(u32, &'a str, &'a ResolverSymbol)>,
+    pub(super) builds: GoBuilds,
 }
 
 impl<'a> GoPackages<'a> {
@@ -57,6 +59,10 @@ impl<'a> GoPackages<'a> {
         if go.of_file.is_empty() {
             return go;
         }
+        let conditions: HashMap<i64, &str> = fields.iter().filter(|row| row.1 == crate::parser::GO_BUILD).map(|row| (row.0, row.3.as_str())).collect();
+        go.builds = GoBuilds::new(go.of_file.keys().map(|id| (*id, file_by_id[id].path.as_str(), conditions.get(id).copied())));
+        let declared = symbols.iter().filter(|s| !s.is_abstract).filter_map(|s| Some((*go.of_file.get(&s.file_id)?, s.qualified_name(), s.file_id)));
+        go.builds.separate(declared);
         let is_type = |s: &&ResolverSymbol| matches!(s.kind, SymbolKind::Struct | SymbolKind::Interface | SymbolKind::TypeAlias);
         go.types = symbols.iter().filter(is_type).filter_map(|s| Some((go.package_of(s.file_id)?, s))).collect();
         go.types.sort_by(|a, b| (a.0, a.1.name()).cmp(&(b.0, b.1.name())));
@@ -143,7 +149,8 @@ impl<'a> Repo<'a> {
     /// The type of that name in the package of `file`. An alias is the type it stands for.
     fn go_type_named<'t>(&'t self, name: &'t str, file: i64, lists: &'t str, depth: usize) -> Option<GoType<'t>> {
         let types = self.go.types_named(file, name);
-        let Some(ty) = types.clone().find(|ty| ty.file_id == file).or_else(|| types.clone().next()) else {
+        let in_build = || types.clone().find(|ty| self.go.builds.has_both(ty.file_id, file));
+        let Some(ty) = types.clone().find(|ty| ty.file_id == file).or_else(in_build) else {
             // A struct without a name is no symbol.
             return name.starts_with("struct_").then_some(GoType::Repo { file, name, lists });
         };
@@ -203,7 +210,8 @@ impl<'a> Repo<'a> {
             Some(package) => self.go_package(package, file).and_then(Result::ok).into_iter().collect(),
             None => [vec![file], self.go_taken_in(file)].concat(),
         };
-        let types = files.into_iter().map(|file| self.go.types_named(file, name).collect::<Vec<_>>());
+        let in_build = |ty: &&ResolverSymbol| self.go.builds.has_both(ty.file_id, file);
+        let types = files.into_iter().map(|file| self.go.types_named(file, name).filter(in_build).collect::<Vec<_>>());
         types.into_iter().find(|types| !types.is_empty()).unwrap_or_default()
     }
 
@@ -305,7 +313,9 @@ impl<'a> Repo<'a> {
     /// The type of a variable of the package that `file` belongs to.
     fn go_variable<'t>(&'t self, name: &str, file: i64, depth: usize) -> Option<GoType<'t>> {
         let package = self.go.package_of(file)?;
-        let is_it = |s: &&&ResolverSymbol| s.kind == SymbolKind::Constant && self.go.package_of(s.file_id) == Some(package);
+        let is_it = |s: &&&ResolverSymbol| {
+            s.kind == SymbolKind::Constant && self.go.package_of(s.file_id) == Some(package) && self.go.builds.has_both(s.file_id, file)
+        };
         let declared = self.syms_by_name.get(name)?.iter().find(is_it)?;
         self.go_value(self.module_bindings.get(&declared.file_id)?.get(name)?, declared.file_id, depth + 1)
     }
@@ -410,7 +420,12 @@ pub(super) fn on_go_name<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) -> Option
         let package = repo.go.package_of(file);
         let named = repo.syms_by_name.get(cx.callee_name.as_str()).into_iter().flatten().copied();
         let declared = named.filter(|s| s.kind != SymbolKind::Method && repo.go.package_of(s.file_id) == package && sees(s));
-        found.resolved.extend(declared.map(|s| match s.file_id {
+        // A file never has the same name as another one of its package in one build.
+        let mut declared: Vec<&ResolverSymbol> = declared.collect();
+        if declared.iter().any(|s| s.file_id == *file_id) {
+            declared.retain(|s| s.file_id == *file_id);
+        }
+        found.resolved.extend(declared.into_iter().map(|s| match s.file_id {
             _ if Some(s.id) == cx.src_sym_id => (s, 0.95, "recursive"),
             id if id == *file_id => (s, 0.92, "same_file"),
             _ => (s, 0.92, "go_same_package"),
