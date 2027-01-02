@@ -346,14 +346,16 @@ impl<'a> Repo<'a> {
         }
     }
 
-    /// The type of a variable of the package that `file` belongs to, or of a function without a call: `var open = newStore`.
-    fn go_variable<'t>(&'t self, name: &str, file: i64, depth: usize) -> Option<GoType<'t>> {
+    /// The type of a variable of the package that `file` belongs to, or of a function without a call: `var open = newStore`. A
+    /// type is itself: `(*Store).Open(store)`.
+    fn go_variable<'t>(&'t self, name: &'t str, file: i64, depth: usize) -> Option<GoType<'t>> {
         let package = self.go.package_of(file)?;
         let is_it = |s: &&&ResolverSymbol| {
             s.kind == SymbolKind::Constant && self.go.package_of(s.file_id) == Some(package) && self.go.builds.has_both(s.file_id, file)
         };
         let Some(declared) = self.syms_by_name.get(name)?.iter().find(is_it) else {
-            return self.go.results(file, "", name).map(|(file, gives)| GoType::Function { file, gives, lists: "" });
+            let function = self.go.results(file, "", name).map(|(file, gives)| GoType::Function { file, gives, lists: "" });
+            return function.or_else(|| self.go_type_named(name, file, "", depth));
         };
         self.go_value(self.module_bindings.get(&declared.file_id)?.get(name)?, declared.file_id, depth + 1)
     }
@@ -437,8 +439,7 @@ impl<'c, 'a> Call<'c, 'a> {
             None => match repo.go_package(first, *file_id) {
                 Some(Ok(of)) => repo.go_variable(steps.next()?, of, 0),
                 Some(Err(())) => return Some(LIBRARY),
-                // `Store.Open(store)`
-                None => repo.go_variable(first, *file_id, 0).or_else(|| repo.go_type_named(first, *file_id, "", 0)),
+                None => repo.go_variable(first, *file_id, 0),
             },
         }?;
         for step in steps.chain(elements) {

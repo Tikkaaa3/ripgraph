@@ -15014,9 +15014,12 @@ fn count_call_args<'a, 't>(call_node: Node<'t>, ctx: &ExtractCtx<'a, 't>) -> Opt
             .find(|ch| matches!(ctx.kind_of(*ch), "argument_list" | "arguments"));
         found
     })?;
-    // Go: `join(split(path))` hands on all that `split` gives.
-    if ctx.language == Language::Go && args.named_child_count() == 1 && args.named_child(0).is_some_and(|arg| ctx.kind_of(arg) == "call_expression") {
-        return None;
+    if ctx.language == Language::Go {
+        // `join(split(path))` hands on all that `split` gives.
+        let only = args.named_child(0).filter(|_| args.named_child_count() == 1).map(|arg| without_brackets(arg, ctx));
+        if only.is_some_and(|arg| ctx.kind_of(arg) == "call_expression") || may_be_on_go_type(call_node, ctx) {
+            return None;
+        }
     }
     Some(count_listed(args, ctx).min(254) as u8)
 }
@@ -16828,6 +16831,22 @@ pub(crate) const ELEMENT_RECEIVER: &str = "@element";
 pub(crate) const LITERAL_RECEIVER: &str = "@lit:";
 /// PHP: what follows is the namespace of the function that is called (`\\A\\f()`: `A`).
 pub(crate) const PHP_NAMESPACE: &str = "@ns:";
+
+fn without_brackets<'t>(mut node: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Node<'t> {
+    while let Some(inner) = node.named_child(0).filter(|_| ctx.kind_of(node) == "parenthesized_expression") {
+        node = inner;
+    }
+    node
+}
+
+/// Go: a method that is called through its type has the value as its first argument: `(*Store).Put(s, key)`, `io.Closer.Close(c)`.
+fn may_be_on_go_type<'t>(call: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> bool {
+    let Some(on) = call.child_by_field_id(ctx.ids.f_function).and_then(|function| called_on(function, ctx)) else { return false };
+    let on = ctx.text(on).trim_matches(['(', ')', ' ']);
+    let (first, last) = (on.trim_start_matches('*'), on.rsplit('.').next().unwrap_or(on));
+    let first = first.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or(first);
+    (on.starts_with('*') || last.starts_with(char::is_uppercase)) && ctx.go_variable(first, call.start_position().row + 1).is_none()
+}
 
 /// What the member behind `function` in a call is a member of: `a` in `a.b()`.
 fn called_on<'t>(function: Node<'t>, ctx: &ExtractCtx<'_, 't>) -> Option<Node<'t>> {

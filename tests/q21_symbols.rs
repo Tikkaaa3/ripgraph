@@ -1019,6 +1019,27 @@ fn a_go_call_reaches_the_types_of_its_programs() {
     }
 }
 
+/// Go: a method that is called through its type has the value as its first argument.
+#[test]
+fn a_go_method_is_called_through_its_type() {
+    let p = project(&[
+        ("go.mod", "module example.com/m\n"),
+        ("shelf/shelf.go", "package shelf\n\ntype base struct{}\n\nfunc (b *base) Close() {}\n\ntype Shelf struct {\n\t*base\n\tn int\n}\n\nfunc (s *Shelf) Put(key, value string) { s.n++ }\n\nfunc (s Shelf) Len() int { return s.n }\n\n\
+             func Fill(s *Shelf) {\n\t(*Shelf).Put(s, \"a\", \"b\")\n\tShelf.Len(*s)\n\t(*Shelf).Close(s)\n}\n"),
+        ("use/use.go", "package use\n\nimport \"example.com/m/shelf\"\n\nfunc Fill(s *shelf.Shelf) {\n\t(*shelf.Shelf).Put(s, \"c\", \"d\")\n\tshelf.Shelf.Len(*s)\n}\n"),
+    ]);
+    for (file, call, method) in [
+        ("shelf/shelf.go", "(*Shelf).Put(s", "Shelf::Put"),
+        ("shelf/shelf.go", "Shelf.Len(*s)", "Shelf::Len"),
+        ("shelf/shelf.go", "(*Shelf).Close(s)", "base::Close"),
+        ("use/use.go", "(*shelf.Shelf).Put(s", "Shelf::Put"),
+        ("use/use.go", "shelf.Shelf.Len(*s)", "Shelf::Len"),
+    ] {
+        let links = p.links_at(file, call);
+        assert!(links.contains(&format!("shelf/shelf.go:{method}")), "{file} {call}: {links:?}");
+    }
+}
+
 /// Go: an import means a folder by the `module` line of the `go.mod` above that folder, also in a project with several. A
 /// package of a library stays one, also when a folder of the project has the same name.
 #[test]

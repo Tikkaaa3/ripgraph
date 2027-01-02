@@ -135,6 +135,11 @@ fn a_go_method_takes_a_number_of_arguments() {
         let target = format!("package a\n\ntype Store struct{{}}\n\nfunc (s *Store) {method} {{}}\n");
         assert_eq!(coverage(&[("a/a.go", &target), user], "a/a.go:5"), expected, "{method}");
     }
+    let target = ("a/a.go", "package a\n\ntype Store struct{}\n\nfunc (s *Store) Pair(a, b int) {}\n");
+    for (call, expected) in [("y.Pair((both()))", "partial"), ("(*lib.Pairs).Pair(y, 1, 2)", "partial"), ("y.Pair(y, 1, 2)", "exact"), ("(*y).Pair(y, 1, 2)", "exact")] {
+        let user = format!("package b\n\nimport \"example.org/lib\"\n\nfunc run() {{\n\ty := lib.Load()\n\t{call}\n}}\n");
+        assert_eq!(coverage(&[target, ("b/b.go", &user)], "a/a.go:5"), expected, "{call}");
+    }
 }
 
 #[test]
