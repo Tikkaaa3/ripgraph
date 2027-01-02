@@ -192,6 +192,19 @@ impl<'a> Repo<'a> {
         twin.or_else(|| self.sym_by_file_qname.get(&(file, name)).copied())
     }
 
+    /// The symbol of that name in the file. Of several, such as two tests whose long titles start alike, the one around
+    /// the line.
+    fn symbol_at(&self, file: i64, name: &str, line: usize) -> Option<&'a ResolverSymbol> {
+        let found = self.sym_by_file_qname.get(&(file, name)).copied();
+        if found.is_some_and(|s| s.spans(line)) {
+            return found;
+        }
+        let short = name.rsplit_cc().next().unwrap_or(name);
+        let mut same_name = self.syms_by_file_name.get(&(file, short)).into_iter().flatten().copied();
+        let property = || self.swift_props.get(&(file, name))?.iter().copied().find(|s| s.spans(line));
+        same_name.find(|s| s.qualified_name() == name && s.spans(line)).or_else(property).or(found)
+    }
+
     /// Ruby: the `def self.new` that `X.new` calls, of the class itself or of one above it.
     pub(super) fn ruby_new_of(&self, class: &ResolverSymbol) -> Option<&'a ResolverSymbol> {
         if self.ruby_own_new.is_empty() {
@@ -769,7 +782,7 @@ impl<'c, 'a> Call<'c, 'a> {
         };
         let kt_value = path.filter(|path| path.starts_with('{') && !crate::parser::lambdas_and_path(path).1.contains(['.', '(']));
         let path = path.filter(|_| kt_value.is_none());
-        let &Repo { sym_by_file_qname, syms_by_name, syms_by_file_name, swift_sigs, swift_props, .. } = repo;
+        let &Repo { sym_by_file_qname, syms_by_name, syms_by_file_name, swift_sigs, .. } = repo;
         let caller_qname = &StrRef(caller_qname_s);
         // PHP marks `$this->x()` receivers as `x()`: a call result, typed only by `x`'s
         // return type. Strip the marker so every other rule sees the plain name.
@@ -881,34 +894,7 @@ impl<'c, 'a> Call<'c, 'a> {
             .map(StrRef);
         let callee_name = &StrRef(callee_name_s);
         let line = &line_val;
-        let src_sym = {
-            let direct = sym_by_file_qname.get(&(*file_id, caller_qname.as_str())).copied();
-            match direct {
-                Some(s) if s.spans(*line) => Some(s),
-                other => {
-                    let short = caller_qname
-                        .rsplit_cc()
-                        .next()
-                        .unwrap_or(caller_qname.as_str());
-                    syms_by_file_name
-                        .get(&(*file_id, short))
-                        .and_then(|list| {
-                            list.iter().copied().find(|s| {
-                                s.qualified_name() == caller_qname.as_str()
-                                    && s.spans(*line)
-                            })
-                        })
-                        .or_else(|| {
-                            swift_props
-                                .get(&(*file_id, caller_qname.as_str()))?
-                                .iter()
-                                .copied()
-                                .find(|s| s.spans(*line))
-                        })
-                        .or(other)
-                }
-            }
-        };
+        let src_sym = repo.symbol_at(*file_id, caller_qname, *line);
         let src_sym_id = src_sym.map(|s| s.id);
         let src_is_test = src_file.is_test || src_sym.map(|s| s.is_test).unwrap_or(false);
         // For `this`/`super`/class-owner inference, strip trailing `@nested` segments so
@@ -1442,7 +1428,7 @@ pub(super) fn resolve_file<'a>(
     barrel_cache: &mut BarrelCache,
 ) -> Option<ResolvedFile> {
     let &Repo {
-        file_by_id, sym_by_file_qname, nested_by_file, ignored_names, class_bases,
+        file_by_id, nested_by_file, ignored_names, class_bases,
         field_type_by_owner, field_owner_conflicts, field_types_by_name, fn_return_type_by_owner,
         fn_return_owner_conflicts, fn_return_types_by_name, imported_files, includes, import_bindings,
         module_bindings, mixed_languages,
@@ -1602,7 +1588,7 @@ pub(super) fn resolve_file<'a>(
         // The function that gives an object leads to those in it: who calls it has them. That is no use of them.
         for entry in nested_list.iter().filter(|s| !is_called(s) && (s.is_escaping_nested() || s.is_js_entry())) {
             let owners = std::iter::successors(entry.qualified_name().rsplit_once_cc(), |(owner, _)| owner.rsplit_once_cc());
-            let mut owners = owners.filter_map(|(owner, _)| sym_by_file_qname.get(&(*file_id, owner)));
+            let mut owners = owners.filter_map(|(owner, _)| repo.symbol_at(*file_id, owner, entry.start_line as usize));
             let Some(maker) = owners.find(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method)) else { continue };
             edges.push(ResolvedEdge {
                 src_file_id: *file_id,
@@ -1617,7 +1603,7 @@ pub(super) fn resolve_file<'a>(
         }
         for ns in nested_list.iter().filter(is_called) {
             if let Some((owner_q, _)) = ns.qualified_name().rsplit_once_cc() {
-                if let Some(owner_sym) = sym_by_file_qname.get(&(*file_id, owner_q)) {
+                if let Some(owner_sym) = repo.symbol_at(*file_id, owner_q, ns.start_line as usize) {
                     if !existing_pairs.contains(&(owner_sym.id, ns.id)) {
                         edges.push(ResolvedEdge {
                             src_file_id: *file_id,

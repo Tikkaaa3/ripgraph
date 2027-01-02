@@ -291,6 +291,43 @@ module.exports = { waitFor }
 }
 
 #[test]
+fn a_local_function_is_in_the_test_around_it_when_two_titles_start_alike() {
+    // A title is cut after 50 characters. The last two tests have the same title from the start.
+    let text = "const { test } = require('node:test')
+test('the runner skips all the other functions when one of them fails', () => {
+  const next = () => 1
+  next()
+  on({ close: () => 2 })
+})
+test('the runner skips all the other functions when one of them fails (with promises)', () => {
+  const next = () => 3
+  next()
+  on({ close: () => 4 })
+})
+test('same', () => {
+  const load = () => 5
+  load()
+})
+test('same', () => {
+  function save () {}
+  save()
+})
+";
+    let p = project(&[("test/runner.test.js", text)]);
+    let db = rusqlite::Connection::open(p.0.path().join(".ripgraph/index.db")).unwrap();
+    let mut of_functions = db
+        .prepare(
+            "SELECT DISTINCT d.start_line, s.start_line FROM edges e JOIN symbols d ON d.id = e.dst_symbol_id
+             JOIN symbols s ON s.id = e.src_symbol_id ORDER BY 1, 2",
+        )
+        .unwrap();
+    let of_functions = of_functions.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let of_functions: Vec<(i64, i64)> = of_functions.map(|r| r.unwrap()).collect();
+    // Each function, and the first line of the one test that leads to it.
+    assert_eq!(of_functions, [(3, 2), (5, 2), (8, 7), (10, 7), (13, 12), (17, 16)]);
+}
+
+#[test]
 fn the_tests_of_a_function_are_tests_and_not_their_local_functions() {
     let app = "export function build(x) { return x }\nexport function start() { return build(1) }\n";
     let text = "import { build, start } from '../app'
