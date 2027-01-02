@@ -1759,6 +1759,33 @@ export type Map = { viewport: Small | null }
     assert_eq!(p.links_at("use.ts", "viewport.move()"), ["view.ts:View::move"]);
     assert_eq!(p.links_at("use.ts", "viewport.stop()"), [""; 0]);
     assert_eq!(p.links_at("use.ts", "controller.begin(1)"), ["use.ts:drag::begin"]);
+
+    // A variable is what its maker gives, not the one `server` of several types that has an `inject()`.
+    let types = "export interface App {
+  inject(): void
+}
+
+export interface Reply {
+  server: App
+}
+
+export interface Socket {
+  server: string
+}
+";
+    let app = "function make () {
+  const app = { inject }
+  return app
+  function inject () {}
+}
+module.exports = make
+";
+    let using = "const make = require('./app')
+const server = make()
+server.inject()
+";
+    let p = project(&[("package.json", "{}"), ("types.d.ts", types), ("app.js", app), ("use.js", using)]);
+    assert_eq!(p.links_at("use.js", "server.inject()"), ["app.js:make::inject"]);
 }
 
 #[test]

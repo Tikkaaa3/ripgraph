@@ -647,9 +647,10 @@ fn receiver_type<'a>(
                 let has_own = src_file.language.is_js() && is_local && (repo.syms_by_file_name.contains_key(&in_file) || repo.escaping_by_file_name.contains_key(&in_file));
                 let is_known = |ty: &str| !has_own || known_class_names.contains(ty);
                 let by_name = recv_types.receiver(tail_owner, recv_tail, is_result).filter(|(ty, src)| *src != TySource::Guess || is_known(ty));
-                // `app.viewport.move()`, where several types have a `viewport`, but only one of these has a `move()`.
+                // `app.viewport.move()`, where several types have a `viewport`, but only one of these has a `move()`. That says
+                // nothing of a variable `viewport`.
                 let fitting = || {
-                    let types = repo.field_types_by_name.get(recv_tail).filter(|_| src_file.language.is_js() && !is_result)?;
+                    let types = repo.field_types_by_name.get(recv_tail).filter(|_| src_file.language.is_js() && is_member && !is_result)?;
                     let mut types = types.iter().map(|(_, ty)| *ty).filter(|ty| has_it(ty));
                     let first = types.next()?;
                     types.all(|ty| ty == first).then_some((first, TySource::Guess))
