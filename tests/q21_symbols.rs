@@ -1968,6 +1968,59 @@ export const two = (t: App['session']) => t.save()
     assert_eq!(p.links_at("use.ts", "t.save()"), ["session.ts:Session::save"]);
 }
 
+/// `trim(x)` is a call of a function of the project, `x.trim()` mostly one of the library.
+#[test]
+fn a_function_with_an_everyday_name_has_its_callers() {
+    let js = "export function trim(text) { return text }
+
+export function read(lines) {
+  const slice = (at) => lines[at]
+  trim(lines[0])
+  slice(1)
+  'a b'.trim()
+  lines.slice(2)
+  return [' a'].slice(3)
+}
+
+export function expect(value) { return value }
+";
+    let spec = "import { read } from './text'
+
+it('reads', () => {
+  expect(read(['a'])).toBe('a')
+})
+";
+    let python = "def join(parts):
+    return parts
+
+def run(parts):
+    join(parts)
+    ', '.join(parts)
+    parts.join()
+    return len(parts)
+";
+    let rust = "pub fn contains(text: &str) -> bool { text.is_empty() }
+
+pub fn run(text: &str) -> bool {
+    assert!(contains(text));
+    assert!(text.contains('a'));
+    contains(text)
+}
+";
+    let p = project(&[("package.json", "{}"), ("text.js", js), ("text.spec.js", spec), ("text.py", python), ("Cargo.toml", "[package]\nname = \"app\"\n"), ("src/lib.rs", rust)]);
+    assert_eq!(p.links_at("text.js", "trim(lines[0])"), ["text.js:trim"]);
+    assert_eq!(p.links_at("text.js", "slice(1)"), ["text.js:read::slice"]);
+    assert_eq!(p.links_at("text.js", "'a b'.trim()"), [""; 0]);
+    assert_eq!(p.links_at("text.js", "lines.slice(2)"), [""; 0]);
+    assert_eq!(p.links_at("text.js", "[' a'].slice(3)"), [""; 0]);
+    assert_eq!(p.links_at("text.spec.js", "expect(read"), ["text.js:read"], "the `expect` of the test library");
+    assert_eq!(p.links("text.py", 5), ["text.py:join:1"]);
+    assert_eq!((p.links("text.py", 6), p.links("text.py", 7)), (vec![], vec![]));
+    assert_eq!(p.links("src/lib.rs", 4), ["src/lib.rs:contains:1"]);
+    assert_eq!(p.links("src/lib.rs", 5), [""; 0]);
+    assert_eq!(p.links("src/lib.rs", 6), ["src/lib.rs:contains:1"]);
+}
+
 /// The tests of a function see its locals, those of another function do not.
 #[test]
 fn a_test_in_a_function_sees_the_locals_of_the_function() {

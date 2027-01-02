@@ -16665,13 +16665,14 @@ fn extract_call<'a, 't>(
     // Strip generic turbofish or type args from callee (`foo::<T>` / Go `foo[T]` -> `foo`)
     let callee = callee.split(['<', '[']).next().unwrap_or(callee).trim();
     let lost = receiver.as_deref() == Some("");
-    let recv_clean = receiver.filter(|s| !s.is_empty());
+    let on = receiver.as_deref().or(on_literal.is_some().then_some(""));
     if callee.is_empty()
         || !is_ident(callee)
-        || is_noise_call_with_recv(ctx.language, callee, recv_clean.as_deref())
+        || is_noise_call_with_recv(ctx.language, callee, on) && !is_own_expect(callee, ctx)
     {
         return;
     }
+    let recv_clean = receiver.filter(|s| !s.is_empty());
     let recv_clean = on_literal.or(recv_clean).or_else(|| lost.then(|| LOST_RECEIVER.to_string()));
     if matches!(
         ctx.language,
@@ -17425,7 +17426,9 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
             if let Some(call_idx) = next_call_idx {
                 let ntt = children[call_idx];
                 let callee = ctx.text(ch).trim();
-                if is_ident(callee) && !is_noise_call(ctx.language, callee) && !is_rust_keyword(callee) {
+                let bare = i == 0 || !matches!(ctx.text(children[i - 1]), "." | "::");
+                let is_noise = if bare { is_noise_call_with_recv(ctx.language, callee, None) } else { is_noise_call(ctx.language, callee) };
+                if is_ident(callee) && !is_noise && !is_rust_keyword(callee) {
                     let (receiver, on_call) = rust_macro_receiver(&children, i, ctx);
                     let parsed = ParsedCall {
                         caller_qualified_name: ctx.current_caller(),
@@ -19671,6 +19674,11 @@ fn is_ident(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
+/// JS: whether `expect(..)` is not the one of the test library.
+fn is_own_expect(name: &str, ctx: &ExtractCtx) -> bool {
+    name == "expect" && ctx.language.is_js() && ctx.lookup_local_type(name).is_some_and(|ty| ty.starts_with("@fn:"))
+}
+
 fn is_noise_call_with_recv(lang: Language, name: &str, receiver: Option<&str>) -> bool {
     // A package of Go can have its own `join` or `contains`.
     if lang == Language::Go {
@@ -19689,23 +19697,21 @@ fn is_noise_call_with_recv(lang: Language, name: &str, receiver: Option<&str>) -
     ) {
         return false;
     }
-    if let Some(r) = receiver {
-        let rt = r.trim();
-        let tail = rt.rsplit(['.', ':']).next().unwrap_or(rt).trim();
-        let is_explicit_self_or_type = matches!(
-            rt,
-            "this" | "self" | "$this" | "super" | "Self" | "cls" | "parent" | "static"
-        ) || matches!(tail, "this" | "self" | "Self" | "super")
-            || tail
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_uppercase())
-                .unwrap_or(false);
-        if is_explicit_self_or_type {
-            return false;
-        }
-    }
-    is_noise_call(lang, name)
+    let Some(r) = receiver else {
+        // Nothing but a function of the project has the name `trim` or `slice` with no value before it.
+        return match lang {
+            Language::Python => matches!(name, "len" | "map" | "filter"),
+            Language::Rust => matches!(name, "Some" | "None" | "Ok" | "Err" | "println"),
+            Language::JavaScript | Language::TypeScript | Language::Tsx => name == "expect",
+            _ => is_noise_call(lang, name),
+        };
+    };
+    let rt = r.trim();
+    let tail = rt.rsplit(['.', ':']).next().unwrap_or(rt).trim();
+    let is_explicit_self_or_type = matches!(rt, "$this" | "cls" | "parent" | "static")
+        || matches!(tail, "this" | "self" | "Self" | "super")
+        || tail.starts_with(|c: char| c.is_ascii_uppercase());
+    !is_explicit_self_or_type && is_noise_call(lang, name)
 }
 
 fn is_noise_call(lang: Language, name: &str) -> bool {
