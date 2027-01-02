@@ -520,6 +520,7 @@ fn compute_kind_flags(language: Language, kind: &str) -> u16 {
             | "member_expression"
             | "variable_declarator"
             | "call_expression"
+            | "arrow_function"
             | "pair"
             | "object"
             | "array"

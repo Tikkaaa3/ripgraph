@@ -1314,6 +1314,20 @@ impl<'c, 'a> Call<'c, 'a> {
         Some(self.plain_bind(self.recv_bind_on(self.line, var)?))
     }
 
+    /// JS: `setUp.call(this)` with a function `setUp`. Every function has this method.
+    fn is_on_js_function(&self) -> bool {
+        let &File { repo, file_id, file_imp_binds, src_file, .. } = self.file;
+        let Some(on) = self.receiver.as_ref().map(StrRef::as_str).filter(|_| src_file.language.is_js() && matches!(self.callee_name.as_str(), "call" | "apply" | "bind")) else {
+            return false;
+        };
+        if let Some(bound) = self.lookup_fn_local(on) {
+            return bound.starts_with("@fn:");
+        }
+        let imported = file_imp_binds.and_then(|binds| binds.get(on));
+        let (file, name) = imported.map_or((*file_id, on), |(file, name)| (file, name.unwrap_or(on)));
+        repo.syms_by_file_name.get(&(file, name)).into_iter().flatten().any(|s| s.kind == SymbolKind::Function)
+    }
+
     /// JS: `get` in `return { get: () => 1 }`.
     pub(super) fn is_in_js_object(&self, s: &ResolverSymbol) -> bool {
         self.file.src_file.language.is_js() && s.kind == SymbolKind::Method
@@ -1554,6 +1568,8 @@ pub(super) fn resolve_file<'a>(
             link_value(&call, barrel_cache, &mut edges, &mut results);
         } else if kind == "@py_task" || kind.starts_with("@py_task:") {
             link_task(&call, barrel_cache, &mut edges, &mut results);
+        } else if call.is_on_js_function() {
+            results.set(CallResult::LocalValue);
         } else {
             link_call(&call, &mut kt_last_resolved, barrel_cache, &mut edges, &mut results);
             let fits = |own: &&ResolverSymbol| {

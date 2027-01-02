@@ -2012,6 +2012,38 @@ fn check(at: u32) -> bool { at > 2 }
     }
 }
 
+/// `setUp.call(this)` runs `setUp`; `() => Orders` and `make<App>` hand it on.
+#[test]
+fn a_typescript_function_is_used_by_call_and_as_an_arrow_body() {
+    let text = "export function setUp(this: any, at: number) {}
+export class Orders {}
+function make<T>(): T { return null as T }
+class Task { call(at: number) {} }
+
+export class Users {
+  constructor(@Inject(forwardRef(() => Orders)) orders: any) {}
+
+  start(task: Task) {
+    setUp.call(this, 1)
+    setUp.apply(this, [2])
+    task.call(3)
+    const later = () => near
+    const same = (setUp: any) => setUp
+    take(make<Users>)
+    function near() {}
+  }
+}
+";
+    let p = project(&[("package.json", "{}"), ("a.ts", text)]);
+    assert_eq!(p.links_at("a.ts", "() => Orders"), ["a.ts:Orders"]);
+    assert_eq!(p.links_at("a.ts", "setUp.call(this, 1)"), ["a.ts:setUp"]);
+    assert_eq!(p.links_at("a.ts", "setUp.apply(this, [2])"), ["a.ts:setUp"]);
+    assert_eq!(p.links_at("a.ts", "task.call(3)"), ["a.ts:Task::call"]);
+    assert!(p.links_at("a.ts", "() => near").contains(&"a.ts:Users::start::near".to_string()));
+    assert!(!p.links_at("a.ts", "(setUp: any) => setUp").contains(&"a.ts:setUp".to_string()), "its own parameter");
+    assert!(p.links_at("a.ts", "make<Users>").contains(&"a.ts:make".to_string()));
+}
+
 /// `trim(x)` is a call of a function of the project, `x.trim()` mostly one of the library.
 #[test]
 fn a_function_with_an_everyday_name_has_its_callers() {

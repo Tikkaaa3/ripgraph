@@ -4049,6 +4049,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             if matches!(
                 kind,
                 "call_expression"
+                    | "arrow_function"
                     | "pair"
                     | "object"
                     | "array"
@@ -18108,9 +18109,11 @@ fn emit_ts_value_expr(expr: Node, ctx: &mut ExtractCtx, depth: u8) {
                 }
             }
         }
+        // `make<App>` is the function with its type.
         "parenthesized_expression"
         | "as_expression"
         | "satisfies_expression"
+        | "instantiation_expression"
         | "non_null_expression" => {
             if let Some(inner) = expr.named_child(0) {
                 emit_ts_value_expr(inner, ctx, depth + 1);
@@ -18184,6 +18187,22 @@ fn extract_ts_value_ref<'a, 't>(
                 {
                     emit_ts_value_expr(f, ctx, 0);
                 }
+                // `setUp.call(this, 1)`
+                let is_call = |name: Node| matches!(ctx.text(name), "call" | "apply");
+                if ctx.kind_of(f) == "member_expression" && f.child_by_field_id(ctx.ids.f_property).is_some_and(is_call) {
+                    if let Some(called) = f.child_by_field_id(ctx.ids.f_object) {
+                        emit_ts_value_expr(called, ctx, 0);
+                    }
+                }
+            }
+        }
+        // `any: () => callback`, and not `(x) => x`
+        "arrow_function" => {
+            let Some(body) = node.child_by_field_id(ctx.ids.f_body).filter(|body| ctx.kind_of(*body) == "identifier") else { return };
+            let mut given = ctx.source[node.start_byte()..body.start_byte()].split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+            let name = ctx.text(body);
+            if !given.any(|word| word == name) {
+                emit_ts_value_expr(body, ctx, 0);
             }
         }
         "pair" => {
