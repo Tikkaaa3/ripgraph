@@ -126,6 +126,14 @@ impl<'a> GoPackages<'a> {
         self.row(&self.fields, file, of, name)
     }
 
+    /// The types without a name in a struct or interface that are of another package (`parser::GO_INSIDE`).
+    fn inside(&self, file: i64, of: &str) -> impl Iterator<Item = Written<'a>> + '_ {
+        let key = (self.package_of(file).unwrap_or(u32::MAX), of, crate::parser::GO_INSIDE);
+        let from = self.fields.partition_point(|row| (row.0, row.1, row.2) < key);
+        let to = self.fields.partition_point(|row| (row.0, row.1, row.2) <= key);
+        self.fields[from..to].iter().map(|row| (row.3, row.4))
+    }
+
     /// The types of what a method gives, or a function when `of` is empty.
     fn results(&self, file: i64, of: &str, name: &str) -> Option<Written<'a>> {
         self.row(&self.results, file, of, name)
@@ -256,6 +264,13 @@ impl<'a> Repo<'a> {
     /// Whether a type has one of a library in it, whose members are not known.
     fn go_has_library(&self, file: i64, name: &str) -> bool {
         self.go.types_named(file, name).any(|class| self.library_below.contains(&class.id))
+    }
+
+    /// Whether a type has an interface of a library in it, which could hold a type of the repo: `struct { http.ResponseWriter }`.
+    fn go_holds_any(&self, file: i64, name: &str, depth: usize) -> bool {
+        self.go.inside(file, name).any(|(file, ty)| matches!(self.go_written(ty, file, 0), Some(GoType::Library { is_closed: false, .. })))
+            || depth < 5
+                && self.go_embedded(file, name, 0).iter().any(|(_, ty)| matches!(ty, GoType::Repo { file, name, lists: "" } if self.go_holds_any(*file, name, depth + 1)))
     }
 
     /// What one more step gives: the field `name`, the result of `name()` or of the function itself, `()`, an element `[]` or what a
@@ -484,7 +499,7 @@ pub(super) fn on_go_value<'c, 'a>(cx: &Call<'c, 'a>, receiver: &Receiver<'c>, fo
     // A function in a field: `h.next(w, r)`.
     let is_field = repo.go.field(file, name, callee).is_some() || repo.go_step(GoType::Repo { file, name, lists: "" }, callee, 0).is_some();
     Some(if repo.go_has_library(file, name) {
-        CallResult::LibraryMember
+        if repo.go_holds_any(file, name, 0) { CallResult::OutsideGuess } else { CallResult::LibraryMember }
     } else if is_field {
         CallResult::MemberUnclear
     } else {

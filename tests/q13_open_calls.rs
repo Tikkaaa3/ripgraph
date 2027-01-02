@@ -85,6 +85,24 @@ fn a_call_on_an_interface_of_a_library_stays_open() {
     assert_eq!(coverage(&[target, errors], "a/a.go:7"), "partial", "an error can be of any type");
 }
 
+/// `struct { http.ResponseWriter }` has the methods of the interface, and a type of the repo can be in it.
+#[test]
+fn an_interface_of_a_library_in_a_go_type_keeps_calls_open() {
+    let target = ("a/a.go", "package a\n\ntype Store struct{}\n\nfunc (s *Store) Close() error { return nil }\n\nfunc (s *Store) Error() string { return \"\" }\n");
+    let user = |inside: &str, call: &str| {
+        let user = format!("package b\n\nimport (\n\t\"io\"\n\t\"os\"\n)\n\ntype inner {inside}\n\ntype outer struct {{\n\tinner\n}}\n\nfunc run(x *inner, y outer) {{\n\t{call}\n}}\n");
+        coverage(&[target, ("b/b.go", &user)], if call.contains("Error") { "a/a.go:7" } else { "a/a.go:5" })
+    };
+    for (inside, expected) in [
+        ("struct {\n\tio.Closer\n}", "partial"),
+        ("interface {\n\tio.ReadCloser\n\tName()\n}", "partial"),
+        ("struct {\n\t*os.File\n}", "exact"),
+    ] {
+        assert_eq!((user(inside, "x.Close()").as_str(), user(inside, "y.Close()").as_str()), (expected, expected), "{inside}");
+    }
+    assert_eq!(user("struct {\n\terror\n}", "x.Error()"), "partial");
+}
+
 /// Go has no overloads and no default values. A call can hand on all that another one gives.
 #[test]
 fn a_go_method_takes_a_number_of_arguments() {

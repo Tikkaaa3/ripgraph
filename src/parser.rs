@@ -5620,12 +5620,9 @@ fn extract_symbol<'a, 't>(
                         _ => SymbolKind::TypeAlias,
                     })
                     .unwrap_or(SymbolKind::TypeAlias);
-                let supertypes = match ty_node {
-                    Some(ty) if ty_kind == SymbolKind::Struct => extract_go_embedded_types(ty, ctx),
-                    Some(ty) if ty_kind == SymbolKind::Interface => go_embedded_interfaces(ty, ctx),
-                    _ => Vec::new(),
-                };
                 let enters_scope = matches!(ty_kind, SymbolKind::Struct | SymbolKind::Interface);
+                let inside = ty_node.filter(|_| enters_scope).map_or(Vec::new(), |ty| go_types_inside(ty, ctx));
+                let supertypes = inside.iter().map(|ty| bare(ty).replace('/', ".")).collect();
                 Some((
                     make_sym(name, ty_kind, start_line, end_line, exported, supertypes, node, ctx),
                     enters_scope,
@@ -11848,38 +11845,28 @@ fn extract_go_receiver(node: Node, ctx: &ExtractCtx) -> Option<(Option<String>, 
     None
 }
 
-/// The name of a type in a struct or interface that has no other name there, with its package: `io.Closer`.
-fn go_embedded_type(ty: &str) -> Option<String> {
-    let name = if ty == "error" { ty.to_string() } else { bare(&written_type(ty)).replace('/', ".") };
-    (!name.is_empty()).then_some(name)
-}
+/// The name of the field for each type without a name in a Go struct or interface that can be of a library.
+pub(crate) const GO_INSIDE: &str = "@inside";
 
-fn extract_go_embedded_types(struct_node: Node, ctx: &ExtractCtx) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cursor = struct_node.walk();
-    for ch in struct_node.named_children(&mut cursor) {
-        if ctx.kind_of(ch) == "field_declaration_list" {
-            let mut fc = ch.walk();
-            for field in ch.named_children(&mut fc) {
-                if ctx.kind_of(field) == "field_declaration" && field.child_by_field_id(ctx.ids.f_name).is_none() {
-                    let ty = field.child_by_field_id(ctx.ids.f_type).and_then(|ty| go_embedded_type(ctx.text(ty)));
-                    out.extend(ty.filter(|ty| !out.contains(ty)));
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The interfaces in a Go interface: `io.Closer`, `Queryable`. Not the types of a constraint: `~int | ~string`.
-fn go_embedded_interfaces(interface: Node, ctx: &ExtractCtx) -> Vec<String> {
-    let mut cursor = interface.walk();
-    let parts = interface.named_children(&mut cursor).filter(|part| ctx.kind_of(*part) == "type_elem" && part.named_child_count() == 1);
-    let named = parts.filter_map(|part| part.named_child(0)).filter(|ty| ctx.kind_of(*ty) != "negated_type");
+/// The types without a name of their own in a struct or an interface (`written_type`): `io/Closer`, `Queryable`, `error`. Not
+/// those of a constraint: `~int | ~string`.
+fn go_types_inside(ty: Node, ctx: &ExtractCtx) -> Vec<String> {
+    let mut cursor = ty.walk();
     let mut out: Vec<String> = Vec::new();
-    for ty in named.filter_map(|ty| go_embedded_type(ctx.text(ty))) {
-        if !out.contains(&ty) {
+    let mut add = |ty: Node| {
+        let ty = if ctx.text(ty) == "error" { "error".to_string() } else { written_type(ctx.text(ty)) };
+        if !ty.is_empty() && !out.contains(&ty) {
             out.push(ty);
+        }
+    };
+    for part in ty.named_children(&mut cursor) {
+        if ctx.kind_of(part) == "type_elem" && part.named_child_count() == 1 {
+            part.named_child(0).filter(|ty| ctx.kind_of(*ty) != "negated_type").into_iter().for_each(&mut add);
+        } else if ctx.kind_of(part) == "field_declaration_list" {
+            let mut cursor = part.walk();
+            let fields = part.named_children(&mut cursor).filter(|field| ctx.kind_of(*field) == "field_declaration");
+            let unnamed = fields.filter(|field| field.child_by_field_id(ctx.ids.f_name).is_none());
+            unnamed.filter_map(|field| field.child_by_field_id(ctx.ids.f_type)).for_each(&mut add);
         }
     }
     out
@@ -18748,6 +18735,9 @@ fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
             // The grammar knows no alias with type parameters, `type Set[T any] = coll.Set[T]`.
             let is_alias = kind == "type_alias" || ctx.source[name.end_byte()..tn.start_byte()].trim_end().ends_with('=');
             if matches!(ctx.kind_of(tn), "struct_type" | "interface_type") {
+                for ty in go_types_inside(tn, ctx).into_iter().filter(|ty| ty.contains('/') || ty == "error") {
+                    ctx.field_types.push((ctx.text(name).to_string(), GO_INSIDE.to_string(), ty));
+                }
                 return;
             }
             let ty = match ctx.kind_of(tn) {
