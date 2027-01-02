@@ -1912,6 +1912,47 @@ export function start (req: any, call) {
     assert_eq!(p.links_at("use.ts", "call.on()"), [""; 0], "a method of a class is not a function of the file");
 }
 
+/// `{ isOn: this.isOn }` for a declared type hands on the method, so a call through the type runs it.
+#[test]
+fn a_typescript_object_can_have_methods_of_this() {
+    let machine = "export interface Api { isOn: () => boolean; stop(): void; name: () => string }
+
+export class Machine {
+  kept: Api = { isOn: this.isOn, stop: this.halt, name: name }
+  isOn = () => { return true }
+  halt() {}
+  name() { return '' }
+  api(): Api {
+    return { isOn: this.isOn, stop: this.halt.bind(this), name: () => '' }
+  }
+  loose() {
+    return { isOn: this.hidden }
+  }
+  hidden() {}
+}
+
+export class Other {
+  isOn() {}
+  halt() {}
+}
+
+function name() { return 'x' }
+";
+    let using = "import type { Api } from './machine'
+
+export function go (api: Api | null) {
+  api?.isOn()
+  api.stop()
+  api.name()
+}
+";
+    let p = project(&[("package.json", "{}"), ("machine.ts", machine), ("use.ts", using)]);
+    assert_eq!(p.links_at("use.ts", "api?.isOn()"), ["machine.ts:Api::isOn", "machine.ts:Machine::isOn"]);
+    assert_eq!(p.links_at("use.ts", "api.stop()"), ["machine.ts:Api::stop", "machine.ts:Machine::halt"]);
+    let names = p.links_at("use.ts", "api.name()");
+    assert!(names.contains(&"machine.ts:name".to_string()) && !names.contains(&"machine.ts:Machine::name".to_string()), "{names:?}");
+}
+
 #[test]
 fn a_typescript_function_with_the_type_of_a_member_is_that_function() {
     let app = "export class App {\n  inject(url: string) {}\n}\n";

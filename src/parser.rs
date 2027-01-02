@@ -11131,11 +11131,14 @@ pub(crate) const TS_MEMBER_OF: &str = "@of:";
 /// In front of this type in a test that exports nothing: only the calls of the file can have the object.
 pub(crate) const TS_ONLY_HERE: char = '!';
 
-/// A function that an object with a declared type names: `cancel` in `{ cancel }` and `cleanUp` in `{ cancel: cleanUp }`.
+/// A function that an object with a declared type names: `cancel` in `{ cancel }`, `cleanUp` in `{ cancel: cleanUp }` and
+/// `stop` in `{ cancel: this.stop }` and `{ cancel: this.stop.bind(this) }`.
 struct TsMember<'a> {
-    /// The function around the object.
+    /// The function around the object, or the class whose field holds it.
     scope: Option<String>,
     function: &'a str,
+    /// It is one of `this`.
+    is_method: bool,
     name: &'a str,
     of: String,
 }
@@ -11181,25 +11184,28 @@ fn note_ts_members<'a>(object: Node, ctx: &mut ExtractCtx<'a, '_>) {
         let (name, function) = match ctx.kind_of(part) {
             "shorthand_property_identifier" => (ctx.text(part), ctx.text(part)),
             "pair" => {
-                let [key, value] = [ctx.ids.f_key, ctx.ids.f_value].map(|field| part.child_by_field_id(field));
-                let Some(value) = value.filter(|value| ctx.kind_of(*value) == "identifier") else { continue };
-                (key.map_or("", |key| ctx.text(key)), ctx.text(value))
+                let [Some(key), Some(value)] = [ctx.ids.f_key, ctx.ids.f_value].map(|field| part.child_by_field_id(field)) else { continue };
+                (ctx.text(key), ctx.text(value))
             }
             _ => continue,
         };
-        if is_ident(name) {
-            ctx.ts_members.push(TsMember { scope: ctx.active_fn_stack.last().cloned(), function, name, of: of.clone() });
+        let method = function.strip_prefix("this.").map(|method| method.strip_suffix(".bind(this)").unwrap_or(method));
+        let function = method.unwrap_or(function);
+        if is_ident(name) && is_ident(function) {
+            let around = ctx.active_fn_stack.last().cloned().or_else(|| (!ctx.scope_stack.is_empty()).then(|| ctx.scope_stack.join("::")));
+            ctx.ts_members.push(TsMember { scope: around, function, is_method: method.is_some(), name, of: of.clone() });
         }
     }
 }
 
 /// `cancel` in the function `start` is `start::cancel`, else that of a function around `start`, else that of the file.
 fn add_ts_members(members: Vec<TsMember>, symbols: &[ParsedSymbol], field_types: &mut Vec<(String, String, String)>) {
-    let functions: FastSet<&str> = symbols.iter().filter(|s| s.kind == SymbolKind::Function).map(|s| s.qualified_name.as_str()).collect();
-    for TsMember { scope, function, name, of } in members {
+    let functions = symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method));
+    let functions: FastSet<(&str, bool)> = functions.map(|s| (s.qualified_name.as_str(), s.kind == SymbolKind::Method)).collect();
+    for TsMember { scope, function, is_method, name, of } in members {
         let around = std::iter::successors(scope.as_deref(), |scope| Some(scope.rsplit_once_cc()?.0));
         let mut names = around.map(|scope| format!("{scope}::{function}")).chain([function.to_string()]);
-        if let Some(found) = names.find(|name| functions.contains(name.as_str())) {
+        if let Some(found) = names.find(|name| functions.contains(&(name.as_str(), is_method))) {
             field_types.push((found, format!("{TS_MEMBER_OF}{name}"), of));
         }
     }
