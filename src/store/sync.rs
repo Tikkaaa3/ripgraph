@@ -20,7 +20,7 @@ pub(crate) struct SyncInputs {
     /// What each file with such a class imports: the base has the meaning that this gives its name.
     imports: HashMap<String, Vec<(i64, Vec<String>)>>,
     go_files: HashMap<i64, GoFile>,
-    go_module: Option<String>,
+    go_modules: crate::resolver::GoModules,
 }
 
 /// What decides which programs have a Go file.
@@ -633,22 +633,20 @@ impl GraphStore {
         }
         let mut others = self.conn.prepare("SELECT id, path FROM files WHERE language = 'go'")?;
         let others = others.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        let modules = &old.go_modules;
         let folders: HashSet<&str> = others.iter().map(|(_, path)| folder(path)).chain(before.iter().map(|b| b.0.as_str())).collect();
         let is_unchanged = |id: &i64| !new.go_files.contains_key(id);
         let mut has_import = self.conn.prepare("SELECT 1 FROM imports WHERE file_id = ?1 AND raw_module = ?2")?;
-        let mut is_imported = self.conn.prepare("SELECT 1 FROM imports WHERE raw_module = ?2 OR substr(raw_module, -length(?1)) = ?1")?;
         for (of, is_test, import) in before.symmetric_difference(&now) {
             let in_folder = others.iter().filter(|(id, path)| is_unchanged(id) && folder(path) == of);
             let Some(import) = import else {
                 // The first or the last file of a package.
-                let root = old.go_module.as_ref().filter(|_| of.is_empty());
-                if in_folder.count() == 0 && is_imported.exists((format!("/{of}"), root))? {
+                if in_folder.count() == 0 && !self.file_ids_importing_go(modules, &HashSet::from([of.clone()]))?.is_empty() {
                     return Ok(true);
                 }
                 continue;
             };
-            let is_of_project = old.go_module.as_ref() == Some(import) || import.match_indices('/').any(|(at, _)| folders.contains(&import[at + 1..]));
-            if !is_of_project {
+            if !modules.folders(of, import).any(|folder| folders.contains(&*folder)) {
                 continue;
             }
             let mut has_it_still = false;
@@ -813,6 +811,26 @@ impl GraphStore {
         while let Some(row) = rows.next()? {
             if row.get_ref(1)?.as_str()?.rsplit(['/', '\\']).next().is_some_and(|name| names.contains(name)) {
                 out.push(row.get(0)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The Go modules, as they were when the index was written.
+    fn go_modules(&self, repo_root: &std::path::Path) -> Result<crate::resolver::GoModules> {
+        let files: Vec<String> = self.get_meta("config_files")?.and_then(|files| serde_json::from_str(&files).ok()).unwrap_or_default();
+        Ok(crate::resolver::GoModules::load(files.iter().map(|rel| (repo_root.join(rel), rel.as_str()))))
+    }
+
+    /// The Go files with an import that can mean one of these folders.
+    fn file_ids_importing_go(&self, modules: &crate::resolver::GoModules, folders: &HashSet<String>) -> Result<HashSet<i64>> {
+        let mut out = HashSet::new();
+        let mut stmt = self.conn.prepare("SELECT i.file_id, f.path, i.raw_module FROM imports i JOIN files f ON f.id = i.file_id WHERE f.language = 'go'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let of = crate::open_calls::folder(row.get_ref(1)?.as_str()?);
+            if modules.folders(of, row.get_ref(2)?.as_str()?).any(|folder| folders.contains(&*folder)) {
+                out.insert(row.get(0)?);
             }
         }
         Ok(out)
@@ -1036,15 +1054,12 @@ impl ChangeSet {
         importers.extend(store.file_ids_including(chains.clone())?);
         chains.retain(|id| !deleted.contains(id));
         // A Go import links to every file of the package folder.
+        let go_modules = if go_dirs.is_empty() { Default::default() } else { store.go_modules(repo_root)? };
         if !go_packages.is_empty() {
-            let peers = store.go_file_ids_in_dirs(&go_packages)?;
-            if peers.is_empty() {
-                packages.extend(go_packages);
-            }
-            importers.extend(store.file_ids_importing(&peers)?);
+            importers.extend(store.file_ids_importing_go(&go_modules, &go_packages)?);
         }
         Ok(Some(Self {
-            before: SyncInputs { go_module: crate::resolver::load_go_module_path(repo_root), ..store.sync_inputs(&changed)? },
+            before: SyncInputs { go_modules, ..store.sync_inputs(&changed)? },
             importers,
             matching,
             deleted,

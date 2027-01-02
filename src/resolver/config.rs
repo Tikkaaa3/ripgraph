@@ -1511,16 +1511,65 @@ pub(super) fn persist_config_files_meta(store: &GraphStore, cfg_scan: &ConfigSca
     }
 }
 
-pub(crate) fn load_go_module_path(repo_root: &Path) -> Option<String> {
-    let raw = fs::read_to_string(repo_root.join("go.mod")).ok()?;
-    for line in raw.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("module ") {
-            let m = rest.split_whitespace().next().unwrap_or("").trim_matches('"');
-            if !m.is_empty() {
-                return Some(m.trim_end_matches('/').to_string());
+fn is_in_folder(path: &str, folder: &str) -> bool {
+    folder.is_empty() || path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The Go modules of the project: the path that each `go.mod` gives to its folder. A file that is in none of them may be of
+/// a project without any, where an import means the folder with its ending.
+#[derive(Default)]
+pub(crate) struct GoModules {
+    /// The path and the folder, the longest path first.
+    paths: Vec<(String, String)>,
+    /// The folders that have a `go.mod`.
+    folders: Vec<String>,
+}
+
+impl GoModules {
+    pub(crate) fn load<'a>(config_files: impl Iterator<Item = (impl AsRef<Path>, &'a str)>) -> Self {
+        let mut out = Self::default();
+        let mut replaced = Vec::new();
+        for (file, rel) in config_files {
+            let Some(folder) = rel.strip_suffix("go.mod").filter(|f| f.is_empty() || f.ends_with('/')) else { continue };
+            let folder = folder.trim_end_matches('/');
+            out.folders.push(folder.to_owned());
+            let text = fs::read_to_string(file).unwrap_or_default();
+            for line in text.lines().map(|line| line.split("//").next().unwrap_or("").trim()) {
+                let mut words = line.split_whitespace().map(|word| word.trim_matches(['"', '`']));
+                if let Some((from, to)) = line.split_once("=>") {
+                    // `replace corp.io/kit v1.2.0 => ../kit`
+                    let from = from.trim().trim_start_lit("replace ").split_whitespace().next();
+                    if let (Some(from), Some(to)) = (from, to.split_whitespace().next().filter(|to| to.starts_with('.'))) {
+                        replaced.push((from.trim_matches('"').to_owned(), normalize_rel_path(&format!("{folder}/{to}"))));
+                    }
+                } else if words.next() == Some("module") {
+                    out.paths.extend(words.next().map(|path| (path.trim_end_matches('/').to_owned(), folder.to_owned())));
+                }
             }
         }
+        out.paths.extend(replaced);
+        out.paths.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+        out
     }
-    None
+
+    /// The folders that an import can mean in a file of the folder `of`, the best first.
+    pub(crate) fn folders<'m>(&'m self, of: &str, import: &'m str) -> impl Iterator<Item = Cow<'m, str>> {
+        let import = import.trim().trim_matches('"').trim_end_matches('/');
+        let of = of.to_owned();
+        let is_in_module = self.folders.iter().any(|folder| is_in_folder(&of, folder));
+        let in_modules = self.paths.iter().filter_map(move |(path, folder)| {
+            let rest = import.strip_prefix(path.as_str())?;
+            // Examples often have the same path. A file means its own module.
+            if !is_in_folder(&of, folder) && self.paths.iter().any(|(p, f)| p == path && is_in_folder(&of, f)) {
+                return None;
+            }
+            match (rest.strip_prefix('/'), folder.is_empty()) {
+                (None, _) => rest.is_empty().then_some(Cow::Borrowed(folder.as_str())),
+                (Some(rest), true) => Some(Cow::Borrowed(rest)),
+                (Some(rest), false) => Some(Cow::Owned(format!("{folder}/{rest}"))),
+            }
+        });
+        let endings = import.match_indices('/').filter(move |_| !is_in_module).map(move |(at, _)| Cow::Borrowed(&import[at + 1..]));
+        in_modules.chain(endings)
+    }
 }

@@ -1019,6 +1019,51 @@ fn a_go_call_reaches_the_types_of_its_programs() {
     }
 }
 
+/// Go: an import means a folder by the `module` line of the `go.mod` above that folder, also in a project with several. A
+/// package of a library stays one, also when a folder of the project has the same name.
+#[test]
+fn a_go_import_means_the_module_with_its_path() {
+    let p = project(&[
+        ("go.mod", "module corp.io/app\n\nreplace (\n\tcorp.io/fork v1.0.0 => ./forks/old // for now\n)\n"),
+        ("kit/go.mod", "module corp.io/kit/v2\n"),
+        ("kit/wait/wait.go", "package wait\n\ntype List struct{ n int }\n\nfunc (l *List) Stop(id int) { l.n = id }\n"),
+        ("libs/tool/go.mod", "module \"corp.io/tool\"\n"),
+        ("libs/tool/tool.go", "package tool\n\ntype Saver interface{ Save(s string) }\n\nfunc Run(s Saver) {\n\ts.Save(\"x\")\n}\n"),
+        ("forks/old/go.mod", "module corp.io/other\n"),
+        ("forks/old/trim/trim.go", "package trim\n\nfunc Trim() {}\n"),
+        ("web/web.go", "package web\n\nfunc Show() {}\n"),
+        (
+            "srv/srv.go",
+            "package srv\n\nimport (\n\t\"corp.io/app/web\"\n\t\"corp.io/fork/trim\"\n\t\"corp.io/kit/v2/wait\"\n)\n\ntype Server struct{ list *wait.List }\n\n\
+             func (s *Server) Halt() {\n\ts.list.Stop(2)\n\ttrim.Trim()\n\tweb.Show()\n}\n",
+        ),
+        ("srv/view.go", "package srv\n\nimport \"example.org/lib/web\"\n\nfunc view() {\n\tweb.Show()\n}\n"),
+        ("main.go", "package main\n\nimport \"corp.io/tool\"\n\ntype Disk struct{}\n\nfunc (d *Disk) Save(s string) {}\n\nfunc main() {\n\ttool.Run(&Disk{})\n}\n"),
+        ("examples/a/go.mod", "module example.com/demo\n"),
+        ("examples/a/lib/lib.go", "package lib\n\nfunc Go() {}\n"),
+        ("examples/b/go.mod", "module example.com/demo\n"),
+        ("examples/b/lib/lib.go", "package lib\n\nfunc Go() {}\n"),
+        ("examples/b/main.go", "package main\n\nimport \"example.com/demo/lib\"\n\nfunc main() {\n\tlib.Go()\n}\n"),
+    ]);
+    for (file, call, expected) in [
+        ("srv/srv.go", "s.list.Stop(2)", vec!["kit/wait/wait.go:List::Stop"]),
+        ("srv/srv.go", "trim.Trim()", vec!["forks/old/trim/trim.go:Trim"]),
+        ("srv/srv.go", "web.Show()", vec!["web/web.go:Show"]),
+        ("srv/view.go", "web.Show()", vec![]),
+        ("main.go", "tool.Run(", vec!["libs/tool/tool.go:Run", "main.go:Disk"]),
+        ("libs/tool/tool.go", "s.Save(", vec!["libs/tool/tool.go:Saver::Save", "main.go:Disk::Save"]),
+        ("examples/b/main.go", "lib.Go()", vec!["examples/b/lib/lib.go:Go"]),
+    ] {
+        assert_eq!(p.links_at(file, call), expected, "{file} {call}");
+    }
+    // Without any `go.mod` the ending of the path has to do.
+    let p = project(&[
+        ("web/web.go", "package web\n\nfunc Show() {}\n"),
+        ("srv/srv.go", "package srv\n\nimport \"corp.io/app/web\"\n\nfunc view() {\n\tweb.Show()\n}\n"),
+    ]);
+    assert_eq!(p.links_at("srv/srv.go", "web.Show()"), ["web/web.go:Show"]);
+}
+
 #[test]
 fn a_go_interface_method_is_a_symbol_and_never_dead() {
     let many: String = (0..11).map(|at| format!("\ntype T{at} struct{{}}\n\nfunc (t T{at}) Run() {{}}\n")).collect();

@@ -28,7 +28,7 @@ use calls::*;
 use class_members::*;
 use config::*;
 use facts::*;
-pub(crate) use config::load_go_module_path;
+pub(crate) use config::GoModules;
 pub(crate) use facts::is_cpp_pointer_class;
 use crate::go_programs::{GoPrograms, Part};
 use modules::*;
@@ -848,7 +848,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     let mut tsconfig = load_tsconfig_paths(repo_root, cfg_scan);
     tsconfig.find_sources(&files);
     let tsconfig = tsconfig;
-    let go_module_path = load_go_module_path(repo_root);
+    let go_modules = GoModules::load(cfg_scan.files.iter().map(|(abs, rel)| (abs.as_path(), rel.as_str())));
     let rust_ws = load_rust_workspace_graph(repo_root);
     let rust_crates = &rust_ws.crates;
     let mut py_roots = load_python_source_roots(repo_root, cfg_scan);
@@ -1862,11 +1862,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .unwrap_or_else(|| go_package_name(raw_module))
                         .to_string();
                     let is_dot_import = alias.as_deref() == Some(".");
-                    if let Some((_, pkg_fids)) = go_package_dir(
-                        raw_module,
-                        go_module_path.as_deref(),
-                        &go_pkg_files_by_dir,
-                    ) {
+                    if let Some((_, pkg_fids)) = go_package_dir(&go_modules, parent_dir(&src_file.path), raw_module, &go_pkg_files_by_dir) {
                         let mut valid_fids = Vec::new();
                         for &dst_fid in pkg_fids {
                             if dst_fid == *file_id {
@@ -2860,9 +2856,10 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             let part = if is_go_test(&f.path) { Part::Test } else if mains.contains(&f.id) { Part::Main } else { Part::Library };
             (f.id, parent_dir(&f.path), part)
         });
-        let is_go = |file: &i64| file_by_id.get(file).is_some_and(|f| f.language == Language::Go);
-        let imports = raw_imports.iter().filter(|(file, ..)| is_go(file));
-        let folders = imports.filter_map(|(file, module, ..)| Some((file, *go_package_dir(module, go_module_path.as_deref(), &go_pkg_files_by_dir)?.0)));
+        let folders = raw_imports.iter().filter_map(|(file, module, ..)| {
+            let of = file_by_id.get(&file).filter(|f| f.language == Language::Go)?;
+            Some((file, *go_package_dir(&go_modules, parent_dir(&of.path), module, &go_pkg_files_by_dir)?.0))
+        });
         GoPrograms::new(go_files, folders)
     };
     // Free Layer 1 raw import buffers before Layer 2!

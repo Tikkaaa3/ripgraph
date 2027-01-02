@@ -748,6 +748,30 @@ fn sync_follows_the_packages_of_go_programs() {
     assert!(!meets_local(synced_calls(root, &["cmd/cmd.go"])));
 }
 
+/// Go: the first file of a package in a folder that has another name than the import, and a module that gets another path.
+#[test]
+fn sync_follows_go_imports_through_their_module() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for folder in ["srv", "part-one", "web"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    write(root, "go.mod", "module corp.io/app\n");
+    write(root, "part-one/go.mod", "module corp.io/x/v2\n");
+    write(root, "web/web.go", "package web\n\nfunc Show() {}\n");
+    write(root, "srv/srv.go", "package srv\n\nimport \"corp.io/x/v2\"\n\nfunc run() { x.Go() }\n");
+    index_repo(root, 0, true).unwrap();
+    let links = |calls: Vec<(String, String, String)>| calls.iter().any(|(from, _, to)| from == "srv/srv.go" && to == "Go");
+    let go = "package x\n\nfunc Go() {}\n";
+    write(root, "part-one/x.go", go);
+    write(root, "web/more.go", "package web\n");
+    assert!(links(synced_calls(root, &["web/more.go", "part-one/x.go"])));
+    write(root, "part-one/go.mod", "module corp.io/y\n");
+    assert!(!links(synced_calls(root, &["part-one/go.mod"])));
+    write(root, "part-one/go.mod", "module corp.io/x/v2\n");
+    assert!(links(synced_calls(root, &["part-one/go.mod"])));
+}
+
 /// Go: a type fits an interface by its methods. With one more or less, calls of the others reach it too or no more, in files
 /// that do not name what changed.
 #[test]
