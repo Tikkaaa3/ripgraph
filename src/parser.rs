@@ -1,5 +1,5 @@
 use crate::c_macros;
-use crate::go_types::{anonymous_struct, nth, written_type, GO_VALUE, TYPE_ARGS};
+use crate::go_types::{anonymous_struct, bare, made_type, nth, written_type, GO_VALUE};
 use crate::model::StrCc as _;
 use crate::model::{
     FastMap, FastSet, Language, ParsedCall, ParsedFile, ParsedImport, ParsedSymbol, SkipReason,
@@ -11834,7 +11834,7 @@ fn extract_go_receiver(node: Node, ctx: &ExtractCtx) -> Option<(Option<String>, 
     for ch in recv.named_children(&mut cursor) {
         if ctx.kind_of(ch) == "parameter_declaration" {
             let ty_node = ch.child_by_field_id(ctx.ids.f_type)?;
-            let ty = written_type(ctx.text(ty_node)).trim_end_lit(TYPE_ARGS).to_string();
+            let ty = bare(&written_type(ctx.text(ty_node))).to_string();
             if ty.is_empty() {
                 return None;
             }
@@ -11850,7 +11850,7 @@ fn extract_go_receiver(node: Node, ctx: &ExtractCtx) -> Option<(Option<String>, 
 
 /// The name of a type in a struct or interface that has no other name there, with its package: `io.Closer`.
 fn go_embedded_type(ty: &str) -> Option<String> {
-    let name = if ty == "error" { ty.to_string() } else { written_type(ty).trim_end_lit(TYPE_ARGS).replace('/', ".") };
+    let name = if ty == "error" { ty.to_string() } else { bare(&written_type(ty)).replace('/', ".") };
     (!name.is_empty()).then_some(name)
 }
 
@@ -11984,7 +11984,7 @@ fn go_value(value: Node, ctx: &ExtractCtx) -> Option<String> {
                     None => Some(format!("@ret:{}", function.replace('.', "/"))),
                 };
             }
-            some(written_type(ctx.text(ty)))
+            some(if ctx.kind_of(value) == "composite_literal" { made_type(ctx.text(ty)) } else { written_type(ctx.text(ty)) })
         }
         "index_expression" => go_step(go_value(value.child_by_field_id(ctx.ids.f_operand)?, ctx)?, "[]"),
         "selector_expression" => {
@@ -12013,7 +12013,7 @@ fn go_given(call: Node, at: usize, ctx: &ExtractCtx) -> Option<String> {
     let first = call.child_by_field_id(ctx.ids.f_arguments).and_then(|arguments| arguments.named_child(0));
     match ctx.kind_of(function) {
         "identifier" => match ctx.text(function) {
-            "new" | "make" => some(written_type(ctx.text(first?))),
+            "new" | "make" => some(made_type(ctx.text(first?))),
             "append" => go_value(first?, ctx),
             name => match known(name) {
                 Some(ty) => go_result(some(ty)?, at),

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::go_builds::GoBuilds;
-use crate::go_types::{nth, GO_VALUE, TYPE_ARGS};
+use crate::go_types::{bare, is_std_interface, nth, GO_VALUE, POINTER, TYPE_ARGS};
 
 /// The type of a value.
 #[derive(Clone, Copy, Debug)]
@@ -13,12 +13,13 @@ pub(super) enum GoType<'t> {
     /// A function, by the types that it gives: `Server,Client`.
     Function { file: i64, gives: &'t str, lists: &'t str },
     /// A type of a library. What one with type arguments gives may be of the repo: `atomic.Pointer[Config]`.
-    /// `is_written`: the repo names it. What a library gives can be an interface that holds a type of the repo.
-    Library { has_args: bool, is_written: bool },
+    /// `is_closed`: never an interface, which could hold a type of the repo.
+    Library { has_args: bool, is_closed: bool },
 }
 
+
 /// Of something in a library, or of a file that is not indexed.
-const LIBRARY: GoType = GoType::Library { has_args: false, is_written: false };
+const LIBRARY: GoType = GoType::Library { has_args: false, is_closed: false };
 
 /// A text with the file that it is from: the type of a field, or those that a function gives.
 type Written<'a> = (i64, &'a str);
@@ -72,11 +73,10 @@ impl<'a> GoPackages<'a> {
         go.fields = rows.collect();
         go.fields.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         for &(package, alias, _, file, ty) in go.fields.iter().filter(|row| row.2 == "=") {
-            let name_of = |ty: &'a str| ty.strip_suffix(TYPE_ARGS).unwrap_or(ty);
-            let mut ty = name_of(ty);
+            let mut ty = bare(ty);
             for _ in 0..6 {
                 let Some((_, stands_for)) = go.field(file, ty, "=") else { break };
-                ty = name_of(stands_for);
+                ty = bare(stands_for);
             }
             go.aliases.entry((package, ty)).or_default().push(alias);
         }
@@ -179,6 +179,7 @@ impl<'a> Repo<'a> {
     fn go_written<'t>(&'t self, text: &'t str, file: i64, depth: usize) -> Option<GoType<'t>> {
         let name = text.trim_start_matches(['[', ']', '<', '-']);
         let (lists, _) = text.split_at(text.len() - name.len());
+        let (name, is_pointer) = name.strip_suffix(POINTER).map_or((name, false), |name| (name, true));
         let (name, has_args) = name.strip_suffix(TYPE_ARGS).map_or((name, false), |name| (name, true));
         if name.is_empty() || depth > 6 {
             return None;
@@ -189,7 +190,11 @@ impl<'a> Repo<'a> {
         let ty = match name.split_once('/') {
             Some((package, name)) => match self.go_package(package, file)? {
                 Ok(file) => self.go_type_named(name, file, lists, depth),
-                Err(()) => return Some(GoType::Library { has_args, is_written: true }),
+                Err(()) => {
+                    let is_std = || !self.go_imports(file).1.is_some_and(|names| names.contains(&format!("{package}{NOT_STD}")));
+                    let is_closed = is_pointer || is_std() && !is_std_interface(package, name);
+                    return Some(GoType::Library { has_args, is_closed });
+                }
             },
             None => self.go_type_named(name, file, lists, depth).or_else(|| {
                 let taken_in = self.go_taken_in(file);
@@ -212,7 +217,7 @@ impl<'a> Repo<'a> {
             let Some(stands_for) = alias else { break };
             (file, text) = stands_for;
         }
-        text.rsplit('/').next().unwrap_or(text).to_string()
+        bare(text.rsplit('/').next().unwrap_or(text)).to_string()
     }
 
     /// The types that a file means by `Config`, or by `store.Config` with its package: several when each is for another build.
@@ -306,7 +311,7 @@ impl<'a> Repo<'a> {
                 Some(Ok(of)) => (of, name),
                 Some(Err(())) => {
                     let has_args = matches!(package, "slices" | "maps" | "atomic" | "sync");
-                    return Some(GoType::Library { has_args, is_written: false });
+                    return Some(GoType::Library { has_args, is_closed: false });
                 }
                 // `store.Open()` with a variable of the package.
                 None => return self.go_step(self.go_variable(package, file, depth + 1)?, &format!("{name}(){at}"), 0),
@@ -461,10 +466,10 @@ pub(super) fn on_go_value<'c, 'a>(cx: &Call<'c, 'a>, receiver: &Receiver<'c>, fo
         let first = receiver.recv_raw.0.split(['.', '[']).next().unwrap_or("");
         found.is_go_value = cx.path.is_some() || cx.lookup_recv_bind(first).is_some();
         // `err.Error()`
-        return (callee == "Error").then_some(CallResult::Outside);
+        return (callee == "Error").then_some(CallResult::OutsideGuess);
     };
     let (file, name) = match ty {
-        GoType::Library { is_written, .. } => return Some(if is_written { CallResult::Outside } else { CallResult::OutsideGuess }),
+        GoType::Library { is_closed, .. } => return Some(if is_closed { CallResult::Outside } else { CallResult::OutsideGuess }),
         GoType::Repo { file, name, lists: "" } => (file, name),
         GoType::Repo { .. } | GoType::Function { .. } => return Some(CallResult::UnclearType),
     };

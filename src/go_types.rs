@@ -1,5 +1,7 @@
 //! Go types as a file writes them, reduced to what the calls on their values need.
 
+use crate::model::StrCc;
+
 /// In front of the steps to the type of a value: `Config.Groups.[].Get()`. The start can also be a function, `load()`, or
 /// a name of which nothing is known, `?groups`.
 pub(crate) const GO_VALUE: &str = "@go:";
@@ -7,11 +9,21 @@ pub(crate) const GO_VALUE: &str = "@go:";
 /// Behind the name of a type with type arguments: `atomic/Pointer<>`.
 pub(crate) const TYPE_ARGS: &str = "<>";
 
-/// The type that `raw` names: `caddyhttp/Handler` for `*caddyhttp.Handler`. In front stands `[]` for each list, array or
+/// Behind all that, for a pointer to a type of another package, `http/Client*`, and for a value that is made: `http.Client{}`.
+/// That one is never an interface.
+pub(crate) const POINTER: &str = "*";
+
+/// The name alone of a type that `written_type` gives without a list around it.
+pub(crate) fn bare(ty: &str) -> &str {
+    ty.trim_end_lit(POINTER).trim_end_lit(TYPE_ARGS)
+}
+
+/// The type that `raw` names: `caddyhttp/Handler` for `caddyhttp.Handler`. In front stands `[]` for each list, array or
 /// map around it and `<-` for each channel. A function is what it gives: `(Server,Client)`. Empty for a type without a name.
 pub(crate) fn written_type(raw: &str) -> String {
     let mut around = String::new();
     let mut ty = raw.trim();
+    let mut pointer = "";
     loop {
         let is_word = |word: &str| ty.strip_prefix(word).is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
         let (mark, inner) = if let Some(inner) = ty.strip_prefix('*') {
@@ -39,6 +51,10 @@ pub(crate) fn written_type(raw: &str) -> String {
             break;
         };
         let Some(inner) = inner else { return String::new() };
+        // `(*Config)`
+        if !ty.starts_with('(') {
+            pointer = if ty.starts_with('*') { POINTER } else { "" };
+        }
         around.push_str(mark);
         ty = inner.trim();
     }
@@ -46,10 +62,74 @@ pub(crate) fn written_type(raw: &str) -> String {
     let (package, name) = name.split_once('.').map_or((None, name), |(package, name)| (Some(package.trim()), name.trim()));
     let is_name = |name: &str| !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(|c| c.is_alphanumeric() || c == '_');
     match package {
-        Some(package) if is_name(package) && is_name(name) => format!("{around}{package}/{name}{args}"),
+        Some(package) if is_name(package) && is_name(name) => format!("{around}{package}/{name}{args}{pointer}"),
         None if is_name(name) && !is_builtin(name) && !is_word_of_type(name) => format!("{around}{name}{args}"),
         _ => String::new(),
     }
+}
+
+/// The type of a value that the code makes, `http.Client{}` or `new(http.Client)`.
+pub(crate) fn made_type(raw: &str) -> String {
+    let ty = written_type(raw);
+    if ty.contains('/') && !ty.ends_with(POINTER) && !ty.starts_with(['[', '<', '(']) { ty + POINTER } else { ty }
+}
+
+/// The interfaces of the standard library that a type of the repo can have the methods of.
+#[rustfmt::skip]
+const STD_INTERFACES: [(&str, &str); 47] = [
+    ("ast", "Node Visitor"),
+    ("binary", "AppendByteOrder ByteOrder"),
+    ("cipher", "AEAD Block BlockMode Stream"),
+    ("color", "Color Model"),
+    ("context", "Context"),
+    ("cookiejar", "PublicSuffixList"),
+    ("crypto", "Decapsulator Decrypter Encapsulator MessageSigner Signer SignerOpts"),
+    ("draw", "Drawer Image Quantizer RGBA64Image"),
+    ("driver", "ColumnConverter Conn ConnBeginTx ConnPrepareContext Connector Driver DriverContext Execer ExecerContext NamedValueChecker Pinger Queryer QueryerContext Result Rows RowsColumnTypeDatabaseTypeName RowsColumnTypeLength RowsColumnTypeNullable RowsColumnTypePrecisionScale RowsColumnTypeScanType RowsNextResultSet SessionResetter Stmt StmtExecContext StmtQueryContext Tx Validator ValueConverter Valuer"),
+    ("dwarf", "Type"),
+    ("ecdh", "KeyExchanger"),
+    ("elliptic", "Curve"),
+    ("encoding", "BinaryAppender BinaryMarshaler BinaryUnmarshaler TextAppender TextMarshaler TextUnmarshaler"),
+    ("expvar", "Var"),
+    ("flag", "Getter Value"),
+    ("flate", "Reader Resetter"),
+    ("fmt", "Formatter GoStringer ScanState Scanner State Stringer"),
+    ("fs", "DirEntry FS File FileInfo GlobFS ReadDirFS ReadDirFile ReadFileFS ReadLinkFS StatFS SubFS"),
+    ("gob", "GobDecoder GobEncoder"),
+    ("hash", "Cloner Hash Hash32 Hash64 XOF"),
+    ("heap", "Interface"),
+    ("http", "CloseNotifier CookieJar File FileSystem Flusher Handler Hijacker Pusher ResponseWriter RoundTripper"),
+    ("httputil", "BufferPool"),
+    ("image", "Image PalettedImage RGBA64Image"),
+    ("io", "ByteReader ByteScanner ByteWriter Closer ReadCloser ReadSeekCloser ReadSeeker ReadWriteCloser ReadWriteSeeker ReadWriter Reader ReaderAt ReaderFrom RuneReader RuneScanner Seeker StringWriter WriteCloser WriteSeeker Writer WriterAt WriterTo"),
+    ("jpeg", "Reader"),
+    ("json", "Marshaler Unmarshaler"),
+    ("macho", "Load"),
+    ("multipart", "File"),
+    ("net", "Addr Conn Error Listener PacketConn"),
+    ("os", "DirEntry FileInfo Signal"),
+    ("png", "EncoderBufferPool"),
+    ("quick", "Generator"),
+    ("rand", "Source Source64"),
+    ("rpc", "ClientCodec ServerCodec"),
+    ("runtime", "Error"),
+    ("slog", "Handler Leveler LogValuer"),
+    ("smtp", "Auth"),
+    ("sort", "Interface"),
+    ("sql", "Result Scanner"),
+    ("sync", "Locker"),
+    ("syscall", "Conn RawConn"),
+    ("tar", "FileInfoNames"),
+    ("testing", "TB"),
+    ("tls", "ClientSessionCache"),
+    ("types", "Importer ImporterFrom Sizes Type"),
+    ("xml", "Marshaler MarshalerAttr TokenReader Unmarshaler UnmarshalerAttr"),
+];
+
+/// Whether `http.Handler` of the standard library is an interface.
+pub(crate) fn is_std_interface(package: &str, name: &str) -> bool {
+    let of = STD_INTERFACES.binary_search_by(|(of, _)| (*of).cmp(package));
+    of.is_ok_and(|at| STD_INTERFACES[at].1.split(' ').any(|interface| interface == name))
 }
 
 /// The name that a `struct { .. }` without one gets from its text.
@@ -263,7 +343,10 @@ mod tests {
         for (raw, ty) in [
             ("*Server", "Server"),
             ("caddyhttp.Handler", "caddyhttp/Handler"),
-            ("[]*labels.Label", "[]labels/Label"),
+            ("[]*labels.Label", "[]labels/Label*"),
+            ("*[]labels.Label", "[]labels/Label"),
+            ("(*labels.Label)", "labels/Label*"),
+            ("*atomic.Pointer[Config]", "atomic/Pointer<>*"),
             ("[4]Point", "[]Point"),
             ("map[string][]Route", "[][]Route"),
             ("map[[2]int]*T", "[]T"),
@@ -283,8 +366,18 @@ mod tests {
         ] {
             assert_eq!(written_type(raw), ty, "{raw}");
         }
+        for (raw, ty) in [("http.Client", "http/Client*"), ("*http.Client", "http/Client*"), ("[]fs.File", "[]fs/File"), ("Config", "Config"), ("func() fs.File", "(fs/File)")] {
+            assert_eq!(made_type(raw), ty, "{raw}");
+        }
         let text = "struct {\n\tname string\n}";
         assert_eq!(written_type(&format!("[]{text}")), format!("[]{}", anonymous_struct(text)));
+    }
+
+    #[test]
+    fn interfaces_of_the_standard_library() {
+        assert!(STD_INTERFACES.is_sorted());
+        assert!(is_std_interface("http", "Handler") && is_std_interface("ast", "Node") && is_std_interface("xml", "TokenReader"));
+        assert!(!is_std_interface("http", "Client") && !is_std_interface("sync", "Mutex") && !is_std_interface("zap", "Handler"));
     }
 
     #[test]
@@ -319,7 +412,7 @@ mod tests {
         assert_eq!((nth("Server,(A,B),Client", 2), nth("Server", 1), nth(",Client", 1)), ("Client", "", "Client"));
         for (sig, types) in [
             ("func NewServer(cfg *Config) (*Server, error)", Some("Server")),
-            ("func (s *Server) Client() *http.Client", Some("http/Client")),
+            ("func (s *Server) Client() *http.Client", Some("http/Client*")),
             ("func Pipe() (*Reader, *Writer)", Some("Reader,Writer")),
             ("func Load() (error, *Config)", Some(",Config")),
             ("func Open(f func(a int) error) (db, old *DB, err error)", Some("DB,DB")),

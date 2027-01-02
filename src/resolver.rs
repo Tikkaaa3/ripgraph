@@ -1898,6 +1898,9 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                             f_go_pkg_binds.insert(pkg_key, valid_fids);
                         }
                     } else if !is_dot_import && !pkg_key.is_empty() && alias.as_deref() != Some("_") {
+                        if !is_std_package(raw_module, &pkg_key) {
+                            f_go_ext.insert(format!("{pkg_key}{}", NOT_STD));
+                        }
                         f_go_ext.insert(pkg_key);
                     }
                     continue;

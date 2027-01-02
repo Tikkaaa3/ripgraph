@@ -63,6 +63,28 @@ fn a_function_in_a_struct_field_keeps_go_calls_open() {
     assert_eq!(coverage(&[target, field], "a/a.go:5"), "partial");
 }
 
+/// An interface of a library can hold a type of the repo. A pointer, a value that the code makes and the structs of the
+/// standard library are never one.
+#[test]
+fn a_call_on_an_interface_of_a_library_stays_open() {
+    let target = ("a/a.go", "package a\n\ntype Store struct{}\n\nfunc (s *Store) Close() error { return nil }\n\nfunc (s *Store) Error() string { return \"\" }\n");
+    let names = "type closer = io.Closer\n\ntype file = *os.File\n\nvar made = zap.Config{}\n";
+    let imports = "import (\n\t\"io\"\n\t\"os\"\n\tnative \"os\"\n\t\"go.uber.org/zap\"\n)";
+    let user = |ty: &str, call: &str| coverage(&[target, ("b/b.go", &format!("package b\n\n{imports}\n\n{names}\nfunc run(x {ty}) {{\n\t{call}\n}}\n"))], "a/a.go:5");
+    for ty in ["io.Closer", "zap.Core", "closer", "native.Root"] {
+        assert_eq!(user(ty, "x.Close()"), "partial", "{ty}");
+    }
+    for ty in ["*os.File", "os.Root", "*zap.Logger", "file", "*native.Root"] {
+        assert_eq!(user(ty, "x.Close()"), "exact", "{ty}");
+    }
+    assert_eq!(user("[]io.Closer", "x[0].Close()"), "partial");
+    for call in ["zap.Config{}.Close()", "y := &zap.Config{}\n\ty.Close()", "y := new(zap.Core)\n\ty.Close()", "made.Close()"] {
+        assert_eq!(user("int", call), "exact", "{call}");
+    }
+    let errors = ("b/b.go", "package b\n\nfunc run() string {\n\terr := load()\n\treturn err.Error()\n}\n");
+    assert_eq!(coverage(&[target, errors], "a/a.go:7"), "partial", "an error can be of any type");
+}
+
 #[test]
 fn a_function_without_self_is_never_called_on_a_value() {
     let user = ("src/lib.rs", "mod a;\npub fn go(cx: Vec<u8>) {\n    for part in cx.iter() { part.make_view(1); }\n}\n");

@@ -1502,6 +1502,14 @@ pub(super) fn go_package_name(path: &str) -> &str {
     &name[..end]
 }
 
+/// Behind the name of an imported package that is not of the standard library.
+pub(super) const NOT_STD: &str = "!";
+
+/// Whether `net/http` is imported as `http`, and from the standard library: the path of others starts with a host.
+pub(super) fn is_std_package(path: &str, name: &str) -> bool {
+    !path.split('/').next().is_some_and(|host| host.contains('.')) && go_package_name(path) == name
+}
+
 pub(super) fn resolve_go_package_dir(
     raw_module: &str,
     go_module_path: Option<&str>,
