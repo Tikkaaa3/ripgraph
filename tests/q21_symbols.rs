@@ -927,6 +927,28 @@ fn a_go_alias_and_a_function_in_a_variable_are_followed() {
     assert!(project.links_at("main.go", "c.Put").is_empty(), "a new type has no methods of the other");
 }
 
+/// Go: what stands in `Bucket[..]` decides whether a type has the methods of an interface with a type parameter, and no
+/// type is known there. So the call stays open. The two test packages of a folder are one program, and a type in a test can
+/// bring a method that is none of it.
+#[test]
+fn a_go_interface_reaches_types_with_type_arguments_and_those_of_tests() {
+    let iter = "package iter\n\ntype Bucket[N any] struct{}\n\ntype Iterator[BC any] interface {\n\tNext() bool\n\tAt() Bucket[BC]\n}\n\ntype floats struct{}\n\nfunc (f *floats) Next() bool { return false }\n\nfunc (f *floats) At() Bucket[float64] { return Bucket[float64]{} }\n\ntype words struct{}\n\nfunc (w *words) Next() bool { return false }\n\nfunc (w *words) At() string { return \"\" }\n\ntype all[BC any] struct{}\n\nfunc (a *all[BC]) Next() bool { return false }\n\nfunc (a *all[BC]) At() Bucket[BC] { return Bucket[BC]{} }\n\nfunc walk(it Iterator[float64]) {\n\tit.Next()\n}\n";
+    let project_of = |files: &[(&str, &str)]| project(&[&[("go.mod", "module example.com/m\n")], files].concat());
+    let p = project_of(&[("iter/iter.go", iter)]);
+    assert_eq!(p.links_at("iter/iter.go", "it.Next()"), ["iter/iter.go:Iterator::Next", "iter/iter.go:all::Next"]);
+    let result = p.1.raw_calls().unwrap().into_iter().find(|call| call.callee == "Next").unwrap().result;
+    assert_eq!(result, ripgraph::call_result::CallResult::Capped);
+
+    let store = "package store\n\ntype Opener interface {\n\tOpen() error\n\tStats() int\n}\n\nfunc Use(o Opener) {\n\to.Open()\n}\n";
+    let db = "package db\n\ntype DB struct{}\n\nfunc (d *DB) Open() error { return nil }\n";
+    let wrapped = "package store\n\nimport \"example.com/m/db\"\n\ntype testDB struct {\n\t*db.DB\n}\n\nfunc (t testDB) Stats() int { return 0 }\n\ntype fake struct{}\n\nfunc (f fake) Open() error { return nil }\n\nfunc (f fake) Stats() int { return 0 }\n";
+    let near = "package store_test\n\nimport \"example.com/m/store\"\n\nfunc check(o store.Opener) {\n\to.Stats()\n}\n";
+    let p = project_of(&[("store/store.go", store), ("db/db.go", db), ("store/in_test.go", wrapped), ("store/out_test.go", near), ("use/use_test.go", &near.replace("store_test", "use"))]);
+    assert_eq!(p.links_at("store/store.go", "o.Open()"), ["db/db.go:DB::Open", "store/store.go:Opener::Open"]);
+    assert_eq!(p.links_at("store/out_test.go", "o.Stats()"), ["store/in_test.go:fake::Stats", "store/in_test.go:testDB::Stats", "store/store.go:Opener::Stats"]);
+    assert_eq!(p.links_at("use/use_test.go", "o.Stats()"), ["store/store.go:Opener::Stats"]);
+}
+
 #[test]
 fn a_go_interface_method_is_a_symbol_and_never_dead() {
     let many: String = (0..11).map(|at| format!("\ntype T{at} struct{{}}\n\nfunc (t T{at}) Run() {{}}\n")).collect();

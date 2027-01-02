@@ -103,6 +103,23 @@ fn an_interface_of_a_library_in_a_go_type_keeps_calls_open() {
     assert_eq!(user("struct {\n\terror\n}", "x.Error()"), "partial");
 }
 
+/// A call on an interface is linked to what its own program can hand to it. A test can hand on a type of its own, and a type
+/// around another one of the same type calls itself there.
+#[test]
+fn a_go_call_on_an_interface_can_reach_a_type_of_a_test() {
+    let app = "package app\n\ntype Runner interface {\n\tRun(n int) error\n}\n\ntype Plain struct{}\n\nfunc (p *Plain) Run(n int) error { return nil }\n\ntype Retry struct {\n\tinner Runner\n}\n\nfunc (r *Retry) Run(n int) error { return r.inner.Run(n) }\n\ntype Other struct{}\n\nfunc (o *Other) Run(n int) {}\n\nfunc start(r Runner) { r.Run(1) }\n";
+    let fake = "package app\n\ntype fake struct{}\n\nfunc (f fake) Run(n int) error { return nil }\n";
+    let files = [("go.mod", "module example.com/m\n"), ("app/app.go", app), ("app/app_test.go", fake)];
+    for (target, expected) in [("app/app.go:9", "exact"), ("app/app.go:15", "partial"), ("app/app.go:19", "exact"), ("app/app_test.go:5", "partial")] {
+        assert_eq!(coverage(&files, target), expected, "{target}");
+    }
+    // A test calls it, and that is another program.
+    let in_test = "package use\n\nimport \"example.com/m/app\"\n\nfunc check(r app.Runner) { r.Run(1) }\n";
+    let app = app.replace("func start(r Runner) { r.Run(1) }\n", "").replace("return r.inner.Run(n)", "return nil");
+    let files = [("go.mod", "module example.com/m\n"), ("app/app.go", app.as_str()), ("app/app_test.go", fake), ("use/use_test.go", in_test)];
+    assert_eq!(coverage(&files, "app/app_test.go:5"), "exact");
+}
+
 /// Go has no overloads and no default values. A call can hand on all that another one gives.
 #[test]
 fn a_go_method_takes_a_number_of_arguments() {

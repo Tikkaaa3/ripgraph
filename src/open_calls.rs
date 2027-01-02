@@ -167,7 +167,15 @@ impl<'a> OpenCalls<'a> {
             let is_member = InMacro::of(receiver).is_some_and(|call| call.is_member);
             return (same_file || !is_closed) && (!is_member || self.shape == Shape::Member);
         }
-        if call.not_itself && same_file && (self.target.start_line..=self.target.end_line).contains(&call.line) && call.caller == self.target.qualified_name {
+        let is_in_target = same_file && (self.target.start_line..=self.target.end_line).contains(&call.line) && call.caller == self.target.qualified_name;
+        if call.result == CallResult::LeftOut {
+            // What tests declare can reach code that is none, and the tests of their folder.
+            let is_near = !from.path.ends_with("_test.go") || folder(&from.path) == folder(&self.file.path);
+            if !is_in_target && !(self.file.is_test && is_near) {
+                return false;
+            }
+        } else if call.not_itself && is_in_target && (self.file.language != Language::Go || receiver.is_empty()) {
+            // In Go, `r.inner.Close()` can close another object of the same type.
             return false;
         }
         // Swift `.init(..)` builds a type that the code does not name.
@@ -318,6 +326,6 @@ fn needs_receiver(lang: Language) -> bool {
     )
 }
 
-fn folder(path: &str) -> &str {
+pub(crate) fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }

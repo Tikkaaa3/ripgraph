@@ -275,7 +275,18 @@ fn synced_calls(root: &Path, paths: &[&str]) -> Vec<(String, String, String)> {
     copy_files(root, fresh.path());
     index_repo(fresh.path(), 0, true).unwrap();
     assert_eq!(edges(root, "calls"), edges(fresh.path(), "calls"), "{paths:?}");
+    assert_eq!(call_results(root), call_results(fresh.path()), "{paths:?}");
     edges(root, "calls")
+}
+
+/// Why each call has no link, or not all.
+fn call_results(root: &Path) -> Vec<String> {
+    let store = GraphStore::open(root).unwrap();
+    let files: std::collections::HashMap<i64, String> = store.all_files().unwrap().into_iter().map(|f| (f.id, f.path)).collect();
+    let calls = store.raw_calls().unwrap().into_iter();
+    let mut results: Vec<String> = calls.map(|call| format!("{}:{} {} {:?}", files[&call.file_id], call.line, call.callee, call.result)).collect();
+    results.sort();
+    results
 }
 
 #[test]
@@ -662,6 +673,36 @@ fn sync_follows_go_names_for_something_else() {
     assert_eq!(Vec::from_iter(to(synced_calls(root, &["box/names.go"]))), ["Small::Fill"]);
     write(root, "box/names.go", &names("Big", "small"));
     assert_eq!(Vec::from_iter(to(synced_calls(root, &["box/names.go"]))), ["Big::Fill", "Crate::Name", "Small::Fill"]);
+}
+
+/// Go: a call keeps that a type of a test fits too, which has no link to it.
+#[test]
+fn sync_follows_the_types_of_go_tests() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("app")).unwrap();
+    let fake = |method: &str| format!("package app\n\ntype fake struct{{}}\n\nfunc (f fake) {method} error {{ return nil }}\n");
+    write(root, "go.mod", "module example.com/m\n");
+    write(root, "app/app.go", "package app\n\ntype Runner interface {\n\tRun(n int) error\n}\n");
+    write(root, "app/start.go", "package app\n\nfunc start(r Runner) { r.Run(1) }\n");
+    write(root, "app/app_test.go", &fake("Run(n int)"));
+    index_repo(root, 0, true).unwrap();
+    let is_open = || call_results(root).contains(&"app/start.go:3 Run LeftOut".to_string());
+    assert!(is_open());
+    for (method, expected) in [("Run()", false), ("Run(n int)", true), ("Stop()", false)] {
+        write(root, "app/app_test.go", &fake(method));
+        synced_calls(root, &["app/app_test.go"]);
+        assert_eq!(is_open(), expected, "{method}: {:?}", call_results(root));
+    }
+    // What a type has in it of a library decides too.
+    let holder = |inside: &str| format!("package app\n\nimport \"io\"\n\ntype holder struct {{\n\t{inside}\n}}\n");
+    write(root, "app/holder.go", &holder("io.Closer"));
+    write(root, "app/close.go", "package app\n\nfunc stop(h holder) { h.Close() }\n");
+    synced_calls(root, &["app/holder.go", "app/close.go"]);
+    assert!(call_results(root).contains(&"app/close.go:3 Close OutsideGuess".to_string()));
+    write(root, "app/holder.go", &holder("*io.PipeReader"));
+    synced_calls(root, &["app/holder.go"]);
+    assert!(call_results(root).contains(&"app/close.go:3 Close LibraryMember".to_string()));
 }
 
 /// Go: a type fits an interface by its methods. With one more or less, calls of the others reach it too or no more, in files

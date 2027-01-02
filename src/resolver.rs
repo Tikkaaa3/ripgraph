@@ -162,7 +162,11 @@ fn settle_call(results: &mut CallResults, links: &[ResolvedEdge]) {
             || e.detail == "imported_file_method_multi"
             || (e.detail == "kotlin_lambda_member" && e.weight < 0.75)
     });
-    results.set(if guess { CallResult::Guessed } else { CallResult::Linked });
+    if guess {
+        results.set(CallResult::Guessed);
+    } else if results.last() != CallResult::LeftOut {
+        results.set(CallResult::Linked);
+    }
 }
 
 /// Most headers that a C/C++ file sees through the ones it includes itself. More than 256 changed no

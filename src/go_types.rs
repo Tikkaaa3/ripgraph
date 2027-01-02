@@ -162,30 +162,63 @@ pub(crate) fn method_shape(sig: &str) -> String {
     format!("({})({})", type_list(takes, &of_receiver), type_list(gives, &of_receiver))
 }
 
-/// A `method_shape` as a number, for `same_shape`. `name_of` gives the name that a type has in every file. 0 when nothing is known.
-pub(crate) fn shape_number(shape: &str, name_of: impl Fn(&str) -> String) -> u32 {
-    let Some((takes, gives)) = inside_brackets(shape).zip(after_brackets(shape).and_then(inside_brackets)) else { return 0 };
-    let count = split_list(takes).len().min(15) << 4 | split_list(gives).len().min(15);
+/// A `method_shape` with numbers for its texts, for `same_shape`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shape {
+    /// How many types it takes and gives.
+    count: (u8, u8),
+    full: u64,
+    /// Without the type arguments: `()(Bucket)` for `()(Bucket[float64])`.
+    bare: u64,
+    /// A type parameter is one of the types, or in the type arguments of one.
+    is_open: bool,
+    has_open_args: bool,
+}
+
+/// `name_of` gives the name that a type has in every file, `?` for a type parameter. `None` when nothing is known.
+pub(crate) fn shape_of(shape: &str, name_of: impl Fn(&str) -> String) -> Option<Shape> {
+    let (takes, gives) = inside_brackets(shape).zip(after_brackets(shape).and_then(inside_brackets))?;
     let is_name = |c: char| is_word(c) || c == '/';
-    let mut types = String::new();
-    for part in shape.split_inclusive(|c: char| !is_name(c)).filter(|_| !shape.contains('?')) {
+    let (mut full, mut bare) = (String::new(), String::new());
+    // How deep the text is in the brackets of type arguments.
+    let mut depth = 0;
+    for part in shape.split_inclusive(|c: char| !is_name(c)) {
         let name = part.trim_end_matches(|c| !is_name(c));
-        types.push_str(&if name.is_empty() { String::new() } else { name_of(name) });
-        types.push_str(&part[name.len()..]);
+        let named = if name.is_empty() { String::new() } else { name_of(name) };
+        let sign = &part[name.len()..];
+        full.push_str(&named);
+        full.push_str(sign);
+        let is_args = depth > 0 || sign == "[" && !matches!(name, "" | "map");
+        if depth == 0 {
+            bare.push_str(&named);
+            bare.push_str(if is_args { "" } else { sign });
+        }
+        if is_args {
+            depth += i32::from(sign == "[") - i32::from(sign == "]");
+        }
     }
-    let hash = if types.is_empty() { 0 } else { (crate::parser::name_hash(&types) >> 40).max(1) as u32 };
-    hash << 8 | count as u32
+    let hash = |text: &str| crate::parser::name_hash(text);
+    let count = (split_list(takes).len().min(255) as u8, split_list(gives).len().min(255) as u8);
+    Some(Shape { count, full: hash(&full), bare: hash(&bare), is_open: bare.contains('?'), has_open_args: full.contains('?') })
 }
 
 /// Whether two methods take and give the same. A type parameter can stand for any type, so then only their number counts.
-pub(crate) fn same_shape(a: u32, b: u32) -> bool {
-    a == b || a == 0 || b == 0 || a & 0xff == b & 0xff && (a >> 8 == 0 || b >> 8 == 0)
+/// `Some(false)`: if the type arguments are the same, `Bucket[BC]` and `Bucket[float64]`.
+pub(crate) fn same_shape(a: Option<Shape>, b: Option<Shape>) -> Option<bool> {
+    let (Some(a), Some(b)) = (a, b) else { return Some(true) };
+    if a.count != b.count {
+        return None;
+    }
+    if a.is_open || b.is_open || a.full == b.full {
+        return Some(true);
+    }
+    (a.bare == b.bare && (a.has_open_args || b.has_open_args)).then_some(false)
 }
 
 /// `same_shape` by the text alone: `Iterator` can be `chunks.Iterator`, but that is not `chunkenc.Iterator`.
 pub(crate) fn may_be_same(a: &str, b: &str) -> bool {
     if [a, b].iter().any(|shape| shape.is_empty() || shape.contains('?')) {
-        return same_shape(shape_number(a, str::to_string), shape_number(b, str::to_string));
+        return same_shape(shape_of(a, str::to_string), shape_of(b, str::to_string)).is_some();
     }
     let parts = |shape| str::split_inclusive(shape, |c: char| !is_word(c) && c != '/').collect::<Vec<_>>();
     let is_same = |(a, b): (&&str, &&str)| match (a.split_once('/'), b.split_once('/')) {
@@ -329,11 +362,11 @@ fn split_list(list: &str) -> Vec<&str> {
 }
 
 /// A word that starts a type and is no name of one.
-fn is_word_of_type(word: &str) -> bool {
+pub(crate) fn is_word_of_type(word: &str) -> bool {
     matches!(word, "chan" | "func" | "interface" | "struct")
 }
 
-fn is_builtin(ty: &str) -> bool {
+pub(crate) fn is_builtin(ty: &str) -> bool {
     matches!(
         ty,
         "any" | "bool" | "byte" | "comparable" | "complex64" | "complex128" | "error" | "float32" | "float64" | "int" | "int8"
@@ -404,12 +437,20 @@ mod tests {
             assert_eq!(method_shape(sig), shape, "{sig}");
         }
         let name_of = |name: &str| if name == "store/AOptions" { "Options" } else { name }.to_string();
-        let same = |a, b| same_shape(shape_number(a, name_of), shape_number(b, name_of));
+        let same = |a, b| same_shape(shape_of(a, name_of), shape_of(b, name_of)) == Some(true);
         assert!(same("(int)(error)", "(int)(error)") && same("(*store/AOptions)()", "(*Options)()"));
         assert!(!same("(Context)()", "(Options)()") && !same("(int)()", "()(int)") && !same("()(*Entry)", "()(Entry)"));
         // A type parameter can be any type, but it is one.
         assert!(same("(?)()", "(string)()") && !same("(?)()", "()()") && !same("(?)()", "(string)(error)"));
         assert!(same("", "(int)()"), "a cut signature says nothing");
+        // `Bucket[BC]` can be `Bucket[float64]`, and two types with other arguments are never the same.
+        let args = |a, b| same_shape(shape_of(a, name_of), shape_of(b, name_of));
+        assert_eq!(args("()(Bucket[?])", "()(Bucket[float64])"), Some(false));
+        assert_eq!(args("()(Bucket[?])", "()(Bucket[?])"), Some(true));
+        assert_eq!(args("()(Bucket[map[int]A],?)", "()(Bucket[int],int)"), Some(true));
+        for other in ["()(Bucket[int])", "()([]Bucket[?])", "()(Bucket)", "()(Queue[?])", "(int)(Bucket[?])", "()(map[int]Bucket[float64])"] {
+            assert_eq!(args("()(Bucket[float64])", other), None, "{other}");
+        }
         assert!(may_be_same("(chan<-chunks/Iterator,int)()", "(chan<-Iterator,int)()") && may_be_same("(?)()", "(int)()") && may_be_same("", "()()"));
         assert!(!may_be_same("(chunks/Iterator)()", "(chunkenc/Iterator)()") && !may_be_same("(int)()", "(int,int)()") && !may_be_same("(?)()", "()()"));
     }

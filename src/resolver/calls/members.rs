@@ -52,6 +52,8 @@ pub(super) struct Found<'a> {
     pub(super) member_is_below: bool,
     /// More overrides, or C# extension methods that fit, than are linked.
     pub(super) overrides_left_out: bool,
+    /// Go: a type of a test fits too, or the method that holds the call (`CallResult::LeftOut`).
+    pub(super) only_elsewhere: bool,
     /// Go: the call is on a value, not on a package, though its type is not known.
     pub(super) is_go_value: bool,
 }
@@ -131,6 +133,8 @@ pub(super) fn link_call<'c>(
         || (found.type_by_name || language.is_js() && is_by(&found, "imported_file_method")) && another_class_has_it(cx, &found)
     {
         results.set(CallResult::Guessed);
+    } else if found.only_elsewhere {
+        results.set(CallResult::LeftOut);
     }
     write_links(cx, &found, edges);
 }

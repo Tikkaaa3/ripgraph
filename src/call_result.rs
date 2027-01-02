@@ -38,6 +38,8 @@ pub enum CallResult {
     MemberUnclear = 13,
     /// In the body of a C macro: the places that name the macro make the call.
     InMacro = 14,
+    /// Linked, and it can also reach what only a test hands to it, or the function that makes the call in another object.
+    LeftOut = 15,
 }
 
 impl CallResult {
@@ -45,7 +47,7 @@ impl CallResult {
         use CallResult::*;
         [
             Unknown, Linked, Guessed, Capped, Outside, OutsideGuess, LibraryMember, NoMember, LocalValue,
-            NoType, UnclearType, NotVisible, Reference, MemberUnclear, InMacro,
+            NoType, UnclearType, NotVisible, Reference, MemberUnclear, InMacro, LeftOut,
         ]
         .get(code as usize)
         .copied()
@@ -99,15 +101,15 @@ pub fn at(blob: &[u8], index: usize) -> CallResult {
 fn stored_results_come_back() {
     let mut results = CallResults::new();
     results.set(CallResult::Outside);
-    for code in 0..16 {
+    for code in 0..17 {
         results.next();
         results.set(CallResult::from_code(code));
     }
     let blob = results.into_blob();
-    for code in 0..15 {
+    for code in 0..16 {
         assert_eq!(at(&blob, code) as usize, code);
     }
-    assert_eq!(at(&blob, 15), CallResult::Unknown);
+    assert_eq!(at(&blob, 16), CallResult::Unknown);
     assert_eq!(at(&blob, 99), CallResult::Unknown);
     assert_eq!(at(&[], 0), CallResult::Unknown);
 }
