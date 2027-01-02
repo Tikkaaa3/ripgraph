@@ -19,6 +19,15 @@ pub(crate) struct SyncInputs {
     supertypes: Vec<(String, String)>,
     /// What each file with such a class imports: the base has the meaning that this gives its name.
     imports: HashMap<String, Vec<(i64, Vec<String>)>>,
+    go_files: HashMap<i64, GoFile>,
+    go_module: Option<String>,
+}
+
+/// What decides which programs have a Go file.
+struct GoFile {
+    path: String,
+    is_main: bool,
+    imports: HashSet<String>,
 }
 
 #[derive(PartialEq)]
@@ -96,10 +105,15 @@ impl GraphStore {
              WHERE file_id=?1 AND files.is_test=0",
         )?;
         let mut imports = self.conn.prepare("SELECT raw_module FROM imports WHERE file_id=?1")?;
+        let mut go_path = self.conn.prepare("SELECT path FROM files WHERE id=?1 AND language='go'")?;
         let mut ids = fids.to_vec();
         ids.sort_unstable();
         ids.dedup();
         for file in ids {
+            if let Some(path) = go_path.query_row([file], |r| r.get(0)).optional()? {
+                let imports = imports.query_map([file], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                inputs.go_files.insert(file, GoFile { path, is_main: false, imports });
+            }
             // Go: for which build the file is, which decides who can call what it declares.
             let mut build = String::new();
             let blob: Option<Option<Vec<u8>>> =
@@ -113,6 +127,10 @@ impl GraphStore {
                 for (_, owner, field, ty) in decoded.field_types {
                     if owner == crate::parser::GO_BUILD {
                         build = ty;
+                        continue;
+                    }
+                    if owner == crate::parser::GO_MAIN {
+                        inputs.go_files.entry(file).and_modify(|f| f.is_main = true);
                         continue;
                     }
                     if field == "=" {
@@ -226,6 +244,15 @@ impl GraphStore {
         let mut renamed: HashSet<String> = changed_keys(&old.aliases, &new.aliases).into_iter().collect();
         if [old, new].iter().any(|i| i.symbols.values().flatten().any(|d| d.language == Language::Go)) {
             affected.extend(self.file_ids_of_go_interfaces(go_methods, &renamed, &rebased, &old.supertypes)?);
+        }
+        if self.has_other_go_programs(old, new)? {
+            let mut callers = self.conn.prepare(
+                "SELECT DISTINCT e.src_file_id FROM symbols s JOIN files f ON f.id = s.file_id JOIN edges e ON e.dst_symbol_id = s.id
+                 WHERE f.language = 'go' AND s.kind = 'method' AND s.signature NOT LIKE 'func %' AND e.kind = 0",
+            )?;
+            for file in callers.query_map([], |row| row.get(0))? {
+                affected.insert(file?);
+            }
         }
         classes.extend(renamed.iter().cloned());
         if !classes.is_empty() || !built.is_empty() {
@@ -582,6 +609,55 @@ impl GraphStore {
             }
         }
         Ok(out)
+    }
+
+    /// Whether a Go program can have other packages now, which decides the types that a call on an interface meets.
+    fn has_other_go_programs(&self, old: &SyncInputs, new: &SyncInputs) -> Result<bool> {
+        use crate::open_calls::folder;
+        if old.go_files.iter().any(|(id, file)| new.go_files.get(id).is_some_and(|f| f.is_main != file.is_main)) {
+            return Ok(true);
+        }
+        let of_folders = |inputs: &SyncInputs| -> HashSet<(String, bool, Option<String>)> {
+            let all = inputs.go_files.values().flat_map(|f| {
+                let (of, is_test) = (folder(&f.path), f.path.ends_with("_test.go"));
+                let imports = f.imports.iter().map(move |i| (of.to_owned(), is_test, Some(i.clone())));
+                imports.chain([(of.to_owned(), false, None)])
+            });
+            all.collect()
+        };
+        let (before, now) = (of_folders(old), of_folders(new));
+        if before == now {
+            return Ok(false);
+        }
+        let mut others = self.conn.prepare("SELECT id, path FROM files WHERE language = 'go'")?;
+        let others = others.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        let folders: HashSet<&str> = others.iter().map(|(_, path)| folder(path)).chain(before.iter().map(|b| b.0.as_str())).collect();
+        let is_unchanged = |id: &i64| !new.go_files.contains_key(id);
+        let mut has_import = self.conn.prepare("SELECT 1 FROM imports WHERE file_id = ?1 AND raw_module = ?2")?;
+        let mut is_imported = self.conn.prepare("SELECT 1 FROM imports WHERE raw_module = ?2 OR substr(raw_module, -length(?1)) = ?1")?;
+        for (of, is_test, import) in before.symmetric_difference(&now) {
+            let in_folder = others.iter().filter(|(id, path)| is_unchanged(id) && folder(path) == of);
+            let Some(import) = import else {
+                // The first or the last file of a package.
+                let root = old.go_module.as_ref().filter(|_| of.is_empty());
+                if in_folder.count() == 0 && is_imported.exists((format!("/{of}"), root))? {
+                    return Ok(true);
+                }
+                continue;
+            };
+            let is_of_project = old.go_module.as_ref() == Some(import) || import.match_indices('/').any(|(at, _)| folders.contains(&import[at + 1..]));
+            if !is_of_project {
+                continue;
+            }
+            let mut has_it_still = false;
+            for (id, _) in in_folder.filter(|(_, path)| path.ends_with("_test.go") == *is_test) {
+                has_it_still |= has_import.exists((id, import))?;
+            }
+            if !has_it_still {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Functions that return one of these classes, and fields that hold one.
@@ -965,7 +1041,7 @@ impl ChangeSet {
             importers.extend(store.file_ids_importing(&peers)?);
         }
         Ok(Some(Self {
-            before: store.sync_inputs(&changed)?,
+            before: SyncInputs { go_module: crate::resolver::load_go_module_path(repo_root), ..store.sync_inputs(&changed)? },
             importers,
             matching,
             deleted,

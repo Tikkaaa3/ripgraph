@@ -705,6 +705,49 @@ fn sync_follows_the_types_of_go_tests() {
     assert!(call_results(root).contains(&"app/close.go:3 Close LibraryMember".to_string()));
 }
 
+/// Go: what a program imports decides which types its calls on an interface meet, in files that did not change.
+#[test]
+fn sync_follows_the_packages_of_go_programs() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for folder in ["store", "db", "app", "mid", "cmd"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    let of = |package: &str, import: &str| format!("package {package}\n\nimport _ \"example.com/m/{import}\"\n");
+    let ty = "\ntype DB struct{}\n\nfunc (d DB) Open() error { return nil }\n";
+    write(root, "go.mod", "module example.com/m\n");
+    write(root, "store/store.go", "package store\n\ntype Opener interface {\n\tOpen() error\n}\n");
+    write(root, "app/app.go", &of("app", "mid"));
+    write(root, "mid/mid.go", "package mid\n");
+    write(root, "mid/more.go", "package mid\n");
+    write(root, "app/app_test.go", "package app\n\nimport \"example.com/m/store\"\n\nfunc check(o store.Opener) { o.Open() }\n");
+    write(root, "db/db.go", &format!("package db\n{ty}"));
+    index_repo(root, 0, true).unwrap();
+    let reaches = |calls: Vec<(String, String, String)>| calls.iter().any(|(from, _, to)| from == "app/app_test.go" && to == "DB::Open");
+    let change = |file: &str, text: &str| {
+        write(root, file, text);
+        reaches(synced_calls(root, &[file]))
+    };
+    assert!(!reaches(edges(root, "calls")));
+    assert!(change("mid/mid.go", &of("mid", "db")), "a package of the program has the type now");
+    assert!(change("mid/more.go", &of("mid", "db")));
+    assert!(change("mid/mid.go", &of("mid", "store")), "the other file still has it");
+    assert!(!change("mid/more.go", "package mid\n"));
+    assert!(!change("mid/mid_test.go", &of("mid", "db")), "only the tests of that package have it");
+    assert!(change("mid/new.go", &of("mid", "db")));
+    std::fs::remove_file(root.join("mid/new.go")).unwrap();
+    assert!(!reaches(synced_calls(root, &["mid/new.go"])));
+
+    // The same package as a library and as a program.
+    let cmd = |package: &str| format!("package {package}\n\ntype Local struct{{}}\n\nfunc (l Local) Open() error {{ return nil }}\n");
+    let meets_local = |calls: Vec<(String, String, String)>| calls.iter().any(|(from, _, to)| from == "app/app_test.go" && to == "Local::Open");
+    write(root, "cmd/cmd.go", &cmd("cmd"));
+    write(root, "mid/more.go", &of("mid", "cmd"));
+    assert!(meets_local(synced_calls(root, &["mid/more.go", "cmd/cmd.go"])));
+    write(root, "cmd/cmd.go", &cmd("main"));
+    assert!(!meets_local(synced_calls(root, &["cmd/cmd.go"])));
+}
+
 /// Go: a type fits an interface by its methods. With one more or less, calls of the others reach it too or no more, in files
 /// that do not name what changed.
 #[test]

@@ -949,6 +949,39 @@ fn a_go_interface_reaches_types_with_type_arguments_and_those_of_tests() {
     assert_eq!(p.links_at("use/use_test.go", "o.Stats()"), ["store/store.go:Opener::Stats"]);
 }
 
+/// Go: a test is a program with what its folder imports, and so is a `package main`. A call and a type that no program has
+/// both never meet.
+#[test]
+fn a_go_call_reaches_the_types_of_its_programs() {
+    let of = |package: &str, more: &str| {
+        let imports: String = more.split(' ').filter(|name| !name.is_empty()).map(|name| format!("import _ \"example.com/m/{name}\"\n")).collect();
+        format!("package {package}\n\nimport \"example.com/m/store\"\n{imports}")
+    };
+    let ty = |name: &str| format!("\ntype {name} struct{{}}\n\nfunc ({name}) Open() error {{ return nil }}\n");
+    let call = "\nfunc use(o store.Opener) {\n\to.Open()\n}\n";
+    let p = project(&[
+        ("go.mod", "module example.com/m\n"),
+        ("store/store.go", "package store\n\ntype Opener interface {\n\tOpen() error\n}\n\nfunc Use(o Opener) {\n\to.Open()\n}\n"),
+        ("db/db.go", &format!("package db\n{}", ty("DB"))),
+        ("mock/mock.go", &format!("package mock\n{}", ty("Mock"))),
+        ("cmd/main.go", &(of("main", "db") + &ty("local") + call)),
+        ("cmd/main_test.go", &of("main", "mock")),
+        ("tool/tool.go", &(of("main", "db") + call)),
+        ("other/other.go", &(of("other", "") + call)),
+        ("other/other_test.go", &(of("other", "db") + &call.replace("use", "check"))),
+    ]);
+    let (store, db, mock, local) = ("store/store.go:Opener::Open", "db/db.go:DB::Open", "mock/mock.go:Mock::Open", "cmd/main.go:local::Open");
+    for (file, expected) in [
+        ("store/store.go", vec![local, db, mock, store]),
+        ("other/other.go", vec![db, mock, store]),
+        ("cmd/main.go", vec![local, db, mock, store]),
+        ("tool/tool.go", vec![db, store]),
+        ("other/other_test.go", vec![db, store]),
+    ] {
+        assert_eq!(p.links_at(file, "o.Open()"), expected, "{file}");
+    }
+}
+
 #[test]
 fn a_go_interface_method_is_a_symbol_and_never_dead() {
     let many: String = (0..11).map(|at| format!("\ntype T{at} struct{{}}\n\nfunc (t T{at}) Run() {{}}\n")).collect();

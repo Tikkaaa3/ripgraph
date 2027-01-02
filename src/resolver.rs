@@ -28,7 +28,9 @@ use calls::*;
 use class_members::*;
 use config::*;
 use facts::*;
+pub(crate) use config::load_go_module_path;
 pub(crate) use facts::is_cpp_pointer_class;
+use crate::go_programs::{GoPrograms, Part};
 use modules::*;
 use py_locals::*;
 use types::*;
@@ -615,7 +617,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                 .par_iter()
                 .map(|(f, first_sym_id, blob)| {
                     use crate::store::resblob::ImportRows;
-                    let need_imps = matches!(f.language, Language::Kotlin | Language::C | Language::Cpp)
+                    let need_imps = matches!(f.language, Language::Kotlin | Language::C | Language::Cpp | Language::Go)
                         || !use_persisted_barrels
                         || scoped_set.as_ref().map_or(true, |s| s.contains(&f.id));
                     let rows = if need_imps {
@@ -743,7 +745,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
             if let Some(ref sset) = scoped_set {
                 let ids: Vec<_> = files
                     .iter()
-                    .filter(|f| matches!(f.language, Language::Kotlin | Language::C | Language::Cpp) || sset.contains(&f.id))
+                    .filter(|f| matches!(f.language, Language::Kotlin | Language::C | Language::Cpp | Language::Go) || sset.contains(&f.id))
                     .map(|f| f.id)
                     .collect();
                 let mut rows = reader.raw_imports_for_file_ids(&ids)?;
@@ -1859,13 +1861,13 @@ fn resolve_and_store_edges_impl<'s, 'w>(
                         .unwrap_or_else(|| go_package_name(raw_module))
                         .to_string();
                     let is_dot_import = alias.as_deref() == Some(".");
-                    if let Some(pkg_fids) = resolve_go_package_dir(
+                    if let Some((_, pkg_fids)) = go_package_dir(
                         raw_module,
                         go_module_path.as_deref(),
                         &go_pkg_files_by_dir,
                     ) {
                         let mut valid_fids = Vec::new();
-                        for dst_fid in pkg_fids {
+                        for &dst_fid in pkg_fids {
                             if dst_fid == *file_id {
                                 continue;
                             }
@@ -2851,6 +2853,17 @@ fn resolve_and_store_edges_impl<'s, 'w>(
         })
         .collect();
     let header_of_source = headers_of_sources(&files, &includes);
+    let go_programs = {
+        let mains: HashSet<i64> = raw_field_types.iter().filter(|row| row.1 == crate::parser::GO_MAIN).map(|row| row.0).collect();
+        let go_files = files.iter().filter(|f| f.language == Language::Go).map(|f| {
+            let part = if is_go_test(&f.path) { Part::Test } else if mains.contains(&f.id) { Part::Main } else { Part::Library };
+            (f.id, parent_dir(&f.path), part)
+        });
+        let is_go = |file: &i64| file_by_id.get(file).is_some_and(|f| f.language == Language::Go);
+        let imports = raw_imports.iter().filter(|(file, ..)| is_go(file));
+        let folders = imports.filter_map(|(file, module, ..)| Some((file, *go_package_dir(module, go_module_path.as_deref(), &go_pkg_files_by_dir)?.0)));
+        GoPrograms::new(go_files, folders)
+    };
     // Free Layer 1 raw import buffers before Layer 2!
     drop(imports_work);
     drop(mod_resolve_cache);
@@ -3019,7 +3032,7 @@ fn resolve_and_store_edges_impl<'s, 'w>(
     }
     let first_extended = raw_supertypes.len() - extended_in.len();
     let base_types = named_types_of_bases(&raw_supertypes, csharp_generic_bases);
-    let go = GoPackages::new(&file_by_id, &symbols, &raw_field_types, &fn_returns, &go_outside_tests);
+    let go = GoPackages::new(&file_by_id, &symbols, &raw_field_types, &fn_returns, &go_outside_tests, go_programs);
     let mut resolved_bases_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut resolved_subs_by_sym_id: HashMap<i64, Vec<i64>> = HashMap::new();
     if let Some(ref sset) = scoped_set {

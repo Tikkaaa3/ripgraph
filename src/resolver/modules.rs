@@ -1510,30 +1510,31 @@ pub(super) fn is_std_package(path: &str, name: &str) -> bool {
     !path.split('/').next().is_some_and(|host| host.contains('.')) && go_package_name(path) == name
 }
 
-pub(super) fn resolve_go_package_dir(
+/// The folder of the package that a file imports, with the files in it.
+pub(super) fn go_package_dir<'a, 'f>(
     raw_module: &str,
     go_module_path: Option<&str>,
-    go_pkg_files_by_dir: &HashMap<&str, Vec<i64>>,
-) -> Option<Vec<i64>> {
+    go_pkg_files_by_dir: &'f HashMap<&'a str, Vec<i64>>,
+) -> Option<(&'f &'a str, &'f Vec<i64>)> {
     let raw = raw_module.trim().trim_matches('"').trim_end_matches('/');
     if raw.is_empty() {
         return None;
     }
     if let Some(mod_root) = go_module_path {
         if raw == mod_root {
-            return go_pkg_files_by_dir.get("").cloned();
+            return go_pkg_files_by_dir.get_key_value("");
         }
         if let Some(rel) = raw.strip_prefix(&format!("{}/", mod_root)) {
-            if let Some(v) = go_pkg_files_by_dir.get(rel) {
-                return Some(v.clone());
+            if let Some(found) = go_pkg_files_by_dir.get_key_value(rel) {
+                return Some(found);
             }
         }
     }
     // Suffix fallback for multi-module Go workspaces (match longest repo dir suffix)
     let mut cur = raw;
     while let Some((_, tail)) = cur.split_once('/') {
-        if let Some(v) = go_pkg_files_by_dir.get(tail) {
-            return Some(v.clone());
+        if let Some(found) = go_pkg_files_by_dir.get_key_value(tail) {
+            return Some(found);
         }
         cur = tail;
     }

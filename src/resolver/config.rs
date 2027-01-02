@@ -1511,7 +1511,7 @@ pub(super) fn persist_config_files_meta(store: &GraphStore, cfg_scan: &ConfigSca
     }
 }
 
-pub(super) fn load_go_module_path(repo_root: &Path) -> Option<String> {
+pub(crate) fn load_go_module_path(repo_root: &Path) -> Option<String> {
     let raw = fs::read_to_string(repo_root.join("go.mod")).ok()?;
     for line in raw.lines() {
         let t = line.trim();

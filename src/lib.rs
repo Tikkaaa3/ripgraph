@@ -7,6 +7,7 @@ pub mod callblob;
 pub mod cpp_prepass;
 pub mod git;
 mod go_builds;
+mod go_programs;
 mod go_types;
 pub mod graph;
 pub mod laya;

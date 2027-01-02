@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::go_builds::GoBuilds;
+use crate::go_programs::GoPrograms;
 use crate::go_types::{bare, is_std_interface, nth, GO_VALUE, POINTER, TYPE_ARGS};
 
 /// The type of a value.
@@ -42,6 +43,7 @@ pub(crate) struct GoPackages<'a> {
     /// The methods that interfaces declare, in the order of package and interface.
     declared: Vec<(u32, &'a str, &'a ResolverSymbol)>,
     pub(super) builds: GoBuilds,
+    pub(super) programs: GoPrograms,
 }
 
 impl<'a> GoPackages<'a> {
@@ -51,8 +53,9 @@ impl<'a> GoPackages<'a> {
         fields: &'a [(i64, String, String, String)],
         results: &'a [crate::store::FnReturn],
         outside_tests: &HashSet<i64>,
+        programs: GoPrograms,
     ) -> Self {
-        let mut go = Self::default();
+        let mut go = GoPackages { programs, ..Self::default() };
         let mut numbers: HashMap<(&str, bool), u32> = HashMap::new();
         for (id, file) in file_by_id.iter().filter(|(_, file)| file.language == Language::Go) {
             let next = numbers.len() as u32;

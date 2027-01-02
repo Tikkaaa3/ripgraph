@@ -136,17 +136,31 @@ impl<'a> Call<'_, 'a> {
         None
     }
 
-    /// Whether the code around the call can meet a value of a type: what tests declare stays in their package. `None` for one
-    /// that only another program hands to it, and `Some(false)` for one of the other test package in the folder.
-    fn go_sees_type(&self, ty: &ResolverSymbol) -> Option<bool> {
+    fn go_sees_type(&self, ty: &ResolverSymbol) -> Sees {
         let File { repo, src_file, .. } = self.file;
-        let path = repo.path_of(ty);
-        if !is_go_test(path) {
-            return (self.src_is_test || !repo.file_by_id.get(&ty.file_id).is_some_and(|f| f.is_test)).then_some(true);
+        let is_in_test = is_go_test(&src_file.path);
+        if !repo.go.programs.has_both(src_file.id, ty.file_id) {
+            Sees::Never
+        } else if is_go_test(repo.path_of(ty)) && is_in_test && repo.go.package_of(ty.file_id) != repo.go.package_of(src_file.id) {
+            Sees::InOtherPackage
+        } else if !self.src_is_test && repo.file_by_id.get(&ty.file_id).is_some_and(|f| f.is_test) {
+            Sees::InTest
+        } else {
+            Sees::Here
         }
-        let is_near = is_go_test(&src_file.path) && crate::open_calls::folder(path) == crate::open_calls::folder(&src_file.path);
-        is_near.then(|| repo.go.package_of(ty.file_id) == repo.go.package_of(src_file.id))
     }
+}
+
+/// Whether the code around a call can meet a value of a type.
+#[derive(Clone, Copy, PartialEq)]
+enum Sees {
+    Here,
+    /// In the tests of the other test package in the folder.
+    InOtherPackage,
+    /// When a test hands it on.
+    InTest,
+    /// No program has both.
+    Never,
 }
 
 /// The methods that a call of an interface's method can reach. A struct with another in it overrides nothing.
@@ -155,22 +169,22 @@ pub(super) fn add_go_targets<'a>(cx: &Call<'_, 'a>, found: &mut Found<'a>) {
     let Some(interface) = cx.go_interface(found, needed) else { return };
     let repo = cx.file.repo;
     let targets = repo.targets_of(interface, needed);
-    let is_in_test = is_go_test(&cx.file.src_file.path);
     let (mut methods, mut further): (Vec<&ResolverSymbol>, Vec<&ResolverSymbol>) = Default::default();
     for Target { method, of, is_sure } in targets.iter() {
         let sees = cx.go_sees_type(of);
         // `type testDB struct { *tsdb.DB }` in a test leads to a method that is none of the test.
-        let is_wrapped = sees.is_none() && !is_in_test && !repo.file_by_id.get(&method.file_id).is_some_and(|f| f.is_test);
-        if Some(method.id) == cx.src_sym_id {
-            found.only_elsewhere |= sees.is_some();
-        } else if sees.is_some() && !is_sure {
+        let is_wrapped = || !repo.file_by_id.get(&method.file_id).is_some_and(|f| f.is_test);
+        if sees == Sees::Never {
+            continue;
+        }
+        if Some(method.id) == cx.src_sym_id || sees == Sees::InTest && !is_wrapped() {
+            found.only_elsewhere = true;
+        } else if !is_sure {
             found.overrides_left_out = true;
-        } else if sees == Some(true) {
+        } else if sees == Sees::Here {
             methods.push(method);
-        } else if sees.is_some() || is_wrapped {
-            further.push(method);
         } else {
-            found.only_elsewhere |= !is_in_test;
+            further.push(method);
         }
     }
     let mut known: HashSet<i64> = HashSet::new();
