@@ -12890,6 +12890,7 @@ fn ts_type_name(ty: Node, ctx: &ExtractCtx) -> String {
     match (whole, only.and_then(|ty| ts_member_type(ty, ctx))) {
         (Some(whole), _) => ts_type_name(whole, ctx),
         (_, Some(path)) => format!("{VALUE_PATH}={path}"),
+        _ if only.is_some_and(|ty| ctx.text(ty).starts_with("InstanceType<")) => only.and_then(|ty| ts_named_type(ty, ctx)).unwrap_or_default(),
         _ => clean_type_name(ctx.text(ty).trim_start_matches(':')),
     }
 }
@@ -13680,6 +13681,10 @@ fn extract_local_binding<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCt
             }
             if let Some(ty) = node.child_by_field_id(ctx.ids.f_type) {
                 let mut t = ts_type_name(ty, ctx);
+                // `const inject: App["inject"] = (..args) => ..` is this function.
+                if t.starts_with(VALUE_PATH) && val_node.is_some_and(|val| js_is_function_value(val, ctx)) {
+                    t = clean_type_name(ctx.text(ty).trim_start_matches(':'));
+                }
                 if !t.is_empty() {
                     if let Some(bound) = ctx.lookup_local_type(&t).filter(|b| !b.starts_with('@')) {
                         t = bound;

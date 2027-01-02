@@ -644,16 +644,26 @@ fn receiver_type<'a>(
                 // `controller.begin()` in the file with `const begin = ..`: the `controller: AbortController` of a type elsewhere
                 // says nothing of this variable.
                 let in_file = (*file_id, callee_name.as_str());
-                let has_own = src_file.language.is_js() && is_local && (repo.syms_by_file_name.contains_key(&in_file) || repo.escaping_by_file_name.contains_key(&in_file));
+                let mut own = [repo.syms_by_file_name, repo.escaping_by_file_name].into_iter().filter_map(|table| table.get(&in_file)).flatten();
+                let has_own = src_file.language.is_js() && is_local && own.any(|s| s.kind == SymbolKind::Function);
                 let is_known = |ty: &str| !has_own || known_class_names.contains(ty);
                 let by_name = recv_types.receiver(tail_owner, recv_tail, is_result).filter(|(ty, src)| *src != TySource::Guess || is_known(ty));
                 // `app.viewport.move()`, where several types have a `viewport`, but only one of these has a `move()`. That says
-                // nothing of a variable `viewport`.
+                // nothing of a variable `viewport`, nor when one is a type of a library or when the file imports another with a
+                // `move()`.
                 let fitting = || {
                     let types = repo.field_types_by_name.get(recv_tail).filter(|_| src_file.language.is_js() && is_member && !is_result)?;
+                    let is_alias = |ty: &str| syms_by_name.get(ty).is_some_and(|all| all.iter().any(|s| s.kind == SymbolKind::TypeAlias));
+                    let is_known = |ty: &str| ty.starts_with(|c: char| c.is_ascii_lowercase()) || known_class_names.contains(ty) || is_alias(ty);
+                    if !types.iter().all(|(_, ty)| is_known(ty)) {
+                        return None;
+                    }
                     let mut types = types.iter().map(|(_, ty)| *ty).filter(|ty| has_it(ty));
                     let first = types.next()?;
-                    types.all(|ty| ty == first).then_some((first, TySource::Guess))
+                    let mut imported = cx.file.file_imp_binds.into_iter().flat_map(|binds| binds.targets());
+                    let has_own = |class: &str| syms_by_type_method.get(&(class, callee_name.as_str())).is_some_and(|all| all.iter().any(|s| !s.is_static()));
+                    let is_other = imported.any(|(_, name)| name != first && has_own(name));
+                    (!is_other && types.all(|ty| ty == first)).then_some((first, TySource::Guess))
                 };
                 by_name
                     .filter(|(ty, src)| !is_member || *src != TySource::Guess || has_it(ty))

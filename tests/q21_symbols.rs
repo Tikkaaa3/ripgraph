@@ -1789,6 +1789,84 @@ server.inject()
 }
 
 #[test]
+fn a_guess_by_the_name_of_a_typescript_member_needs_types_that_are_all_known() {
+    let types = "import type { Socket } from 'node:net'
+
+export class TcpSocket {
+  once() {}
+}
+
+export class Timer {
+  once() {}
+}
+
+export interface App {
+  listen(): void
+}
+
+export type Pane = { width: number }
+
+export class View {
+  move() {}
+}
+
+export interface Request { socket: Socket; app: App; viewport: View }
+
+export interface Client { socket: TcpSocket; app: string; viewport: Pane }
+
+export class Grpc {
+  on() {}
+}
+
+export type Options = { call: EventEmitter }
+";
+    let service = "export interface Service {\n  listen(): void\n}\n";
+    let using = "import type { Service } from './service'
+
+class Helper {
+  static move() {}
+  on() {}
+}
+
+const context = {} as { app: Service }
+
+export function start (req: any, call) {
+  context.app.listen()
+  req.viewport.move()
+  call.on()
+}
+";
+    let elsewhere = "export class Mover {\n  static move() {}\n}\n";
+    let use_static = "import { Mover } from './mover'\n\nexport function go (req: any) {\n  Mover.move()\n  req.viewport.move()\n  req.socket.once()\n}\n";
+    let p = project(&[("package.json", "{}"), ("types.ts", types), ("service.ts", service), ("use.ts", using), ("mover.ts", elsewhere), ("go.ts", use_static)]);
+    assert_eq!(p.links_at("go.ts", "socket.once()"), [""; 0], "the `Socket` of Node can have one");
+    assert_eq!(p.links_at("use.ts", "app.listen()"), ["service.ts:Service::listen"], "the one that the file knows");
+    assert_eq!(p.links_at("use.ts", "viewport.move()"), ["types.ts:View::move"]);
+    assert_eq!(p.links_at("go.ts", "viewport.move()"), ["types.ts:View::move"], "a static `move` is on no value");
+    assert_eq!(p.links_at("use.ts", "call.on()"), [""; 0], "a method of a class is not a function of the file");
+}
+
+#[test]
+fn a_typescript_function_with_the_type_of_a_member_is_that_function() {
+    let app = "export class App {\n  inject(url: string) {}\n}\n";
+    let text = "import { App } from './app'
+
+describe('inject', () => {
+  const inject: App['inject'] = (...args) => run(args)
+  const other: App['inject'] = make()
+
+  it('works', () => {
+    inject('/a')
+    other('/b')
+  })
+})
+";
+    let p = project(&[("package.json", "{}"), ("app.ts", app), ("app.spec.ts", text)]);
+    assert_eq!(p.links_at("app.spec.ts", "inject('/a')"), ["app.spec.ts:describe:inject::inject"]);
+    assert_eq!(p.links_at("app.spec.ts", "other('/b')"), [""; 0]);
+}
+
+#[test]
 fn a_heading_names_a_typescript_member_only_by_a_name_of_its_own() {
     let types = "export interface Options {\n  timeout: () => number\n  onClose: () => void\n  onOpen: () => void\n}\n\nexport class Door {\n  onOpen() {}\n}\n";
     let docs = "# Options\n\n## timeout\n\nText.\n\n## onClose\n\nText.\n\n## onOpen\n\nText.\n";
