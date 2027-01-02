@@ -2324,7 +2324,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
     }
 
     /// Swift, Kotlin: the name of a function in another one (`Tests::check` in `Tests::testLoad`) does not
-    /// lead to the locals around it. The ones that its calls are on become its own.
+    /// lead to the locals around it, nor does that of a method in JS (`Model::save` of a class in a function). The ones
+    /// that its calls are on become its own, and in JS the ones that it calls or hands on.
     fn share_outer_locals(&mut self) {
         let inner_fns = std::mem::take(&mut self.inner_fns);
         if inner_fns.is_empty() {
@@ -2337,8 +2338,20 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
         let mut wanted: Vec<(usize, String, usize)> = Vec::new();
         for call in &self.calls {
-            let Some(name) = call.receiver.as_deref().and_then(first_name) else { continue };
-            let around = by_name.get(call.caller_qualified_name.as_str()).into_iter().flatten().copied();
+            let on = call.receiver.as_deref();
+            let name = match on {
+                None | Some("@val") if self.language.is_js() => Some(call.callee_name.as_str()),
+                Some(on) if self.language.is_js() => first_name(on.trim_start_lit("@val:").trim_start_lit("@prop:")),
+                on => on.and_then(first_name),
+            };
+            let Some(name) = name else { continue };
+            let mut caller = call.caller_qualified_name.as_str();
+            // `Model::save::check` sees what `Model::save` does.
+            while self.language.is_js() && !by_name.contains_key(caller) {
+                let Some((outer, _)) = caller.rsplit_once_cc() else { break };
+                caller = outer;
+            }
+            let around = by_name.get(caller).into_iter().flatten().copied();
             let around = around.filter(|at| holds(inner_fns[*at].lines, call.line));
             if let Some(at) = around.min_by_key(|at| inner_fns[*at].lines.1 - inner_fns[*at].lines.0) {
                 wanted.push((at, name.to_string(), call.line));
@@ -2415,9 +2428,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
 
     /// The walk comes into the function `qname`.
     fn enter_fn(&mut self, qname: String, node: Node<'t>) {
-        if let (Language::Swift | Language::Kotlin, Some(outer), Some(&(outer_node, _))) =
-            (self.language, self.active_fn_stack.last(), self.fn_nodes.last())
-        {
+        let has_inner = self.language.is_js() || matches!(self.language, Language::Swift | Language::Kotlin);
+        if let (true, Some(outer), Some(&(outer_node, _))) = (has_inner, self.active_fn_stack.last(), self.fn_nodes.last()) {
             let is_below = qname.strip_prefix(outer.as_str()).is_some_and(|rest| rest.starts_with("::"));
             let between = || self.ancestors.iter().rev().map(|(node, ..)| *node).take_while(|node| node.id() != outer_node);
             // Swift: the methods of a type see no locals of the function around the type.

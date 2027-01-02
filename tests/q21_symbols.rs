@@ -2072,6 +2072,39 @@ function four() {
     assert_eq!(p.links("a.spec.ts", four + 1), [format!("a.spec.ts:Model:{four}")]);
 }
 
+/// The methods of a class in a function see the locals of the function.
+#[test]
+fn a_typescript_class_in_a_function_sees_its_locals() {
+    let text = "export function make() {
+  const wait = (at: number) => at
+  const check = () => true
+
+  class Task {
+    run() {
+      wait(1)
+      const again = () => wait(2)
+      return this.on(check)
+    }
+    own() {
+      const wait = (at: number) => at
+      wait(3)
+    }
+  }
+  return Task
+}
+
+export class Other {
+  run() { wait(4) }
+}
+";
+    let p = project(&[("package.json", "{}"), ("a.ts", text)]);
+    assert_eq!(p.links_at("a.ts", "      wait(1)"), ["a.ts:make::wait"]);
+    assert!(p.links_at("a.ts", "wait(2)").contains(&"a.ts:make::wait".to_string()));
+    assert_eq!(p.links_at("a.ts", "this.on(check)"), ["a.ts:make::check"]);
+    assert_eq!(p.links_at("a.ts", "wait(3)"), ["a.ts:Task::own::wait"]);
+    assert_eq!(p.links_at("a.ts", "wait(4)"), [""; 0]);
+}
+
 /// `setUp.call(this)` runs `setUp`; `() => Orders` and `make<App>` hand it on.
 #[test]
 fn a_typescript_function_is_used_by_call_and_as_an_arrow_body() {
