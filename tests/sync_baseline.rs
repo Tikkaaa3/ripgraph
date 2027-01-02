@@ -642,6 +642,28 @@ fn sync_follows_the_build_of_a_go_file() {
     assert_eq!(synced_calls(root, &["lock/b.go"]), [("use/use.go".to_string(), "lock/b.go".to_string(), "Lock".to_string())]);
 }
 
+/// Go: what another name of a type and a function in a variable stand for can change in a file that no call names.
+#[test]
+fn sync_follows_go_names_for_something_else() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for folder in ["box", "use"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    let names = |ty: &str, function: &str| format!("package box\n\ntype Crate = {ty}\n\ntype Sack[T any] = {ty}\n\nvar Open = {function}\n");
+    write(root, "go.mod", "module example.com/m\n\ngo 1.24\n");
+    write(root, "box/box.go", "package box\n\ntype Big struct{}\n\ntype Small struct{}\n\nfunc (c *Crate) Name() {}\n\nfunc (b *Big) Fill() {}\n\nfunc (s *Small) Fill() {}\n\nfunc big() *Big { return nil }\n\nfunc small() *Small { return nil }\n");
+    write(root, "box/names.go", &names("Big", "big"));
+    write(root, "use/use.go", "package use\n\nimport \"example.com/m/box\"\n\nfunc use(b *box.Big, s *box.Sack[int]) {\n\tb.Name()\n\ts.Fill()\n\tbox.Open().Fill()\n}\n");
+    index_repo(root, 0, true).unwrap();
+    let to = |calls: Vec<(String, String, String)>| calls.into_iter().map(|call| call.2).filter(|name| name != "Open").collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(Vec::from_iter(to(edges(root, "calls"))), ["Big::Fill", "Crate::Name"]);
+    write(root, "box/names.go", &names("Small", "small"));
+    assert_eq!(Vec::from_iter(to(synced_calls(root, &["box/names.go"]))), ["Small::Fill"]);
+    write(root, "box/names.go", &names("Big", "small"));
+    assert_eq!(Vec::from_iter(to(synced_calls(root, &["box/names.go"]))), ["Big::Fill", "Crate::Name", "Small::Fill"]);
+}
+
 /// Go: a type fits an interface by its methods. With one more or less, calls of the others reach it too or no more, in files
 /// that do not name what changed.
 #[test]

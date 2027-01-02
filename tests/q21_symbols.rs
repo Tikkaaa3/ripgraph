@@ -906,6 +906,27 @@ fn a_go_call_stays_in_the_build_of_its_file() {
     assert_eq!(project.links_at("use/fast.go", "func use"), ["list/fast.go:Bag"]);
 }
 
+/// Go: another name of a type, also of one with type parameters, has its methods, and a variable can hold a function.
+#[test]
+fn a_go_alias_and_a_function_in_a_variable_are_followed() {
+    let main = "package main\n\nimport (\n\t\"example.com/m/bag\"\n\t\"example.com/m/pub\"\n)\n\ntype Other struct{}\n\nfunc (o *Other) Put(x string) {}\n\nfunc open() *bag.Box { return nil }\n\nvar opener = open\n\nvar maker = bag.Make[string]\n\nfunc use(a *pub.Sack[string], b *pub.Box, c pub.Copy[string], d *bag.Box) {\n\ta.Put(\"a\")\n\tb.Name()\n\tc.Put(\"c\")\n\td.Name()\n\topener().Name()\n\tmaker().Put(\"m\")\n\tpub.New().Name()\n}\n";
+    let project = project(&[
+        ("go.mod", "module example.com/m\n\ngo 1.24\n"),
+        ("bag/bag.go", "package bag\n\ntype Bag[T comparable] struct{}\n\nfunc (b *Bag[T]) Put(x T) {}\n\nfunc Make[T comparable]() *Bag[T] { return nil }\n\ntype Box struct{}\n\ntype Crate = Box\n\nfunc (c *Crate) Name() string { return \"\" }\n\nfunc New() *Box { return nil }\n"),
+        ("pub/pub.go", "package pub\n\nimport \"example.com/m/bag\"\n\ntype Sack[T comparable] = bag.Bag[T]\n\ntype Copy[T comparable] bag.Bag[T]\n\ntype Box = bag.Box\n\nvar New = bag.New\n\nfunc in(s *Sack[string]) {\n\ts.Put(\"in\")\n}\n"),
+        ("main.go", main),
+    ]);
+    let put = ["bag/bag.go:Bag::Put"];
+    assert_eq!(project.links_at("main.go", "a.Put"), put);
+    assert_eq!(project.links_at("pub/pub.go", "s.Put"), put);
+    assert_eq!(project.links_at("main.go", "maker().Put"), ["bag/bag.go:Bag::Put", "main.go:maker"]);
+    let name = "bag/bag.go:Crate::Name";
+    for (call, links) in [("b.Name", vec![name]), ("d.Name", vec![name]), ("opener().Name", vec![name, "main.go:opener"]), ("New().Name", vec![name, "pub/pub.go:New"])] {
+        assert_eq!(project.links_at("main.go", call), links, "{call}");
+    }
+    assert!(project.links_at("main.go", "c.Put").is_empty(), "a new type has no methods of the other");
+}
+
 #[test]
 fn a_go_interface_method_is_a_symbol_and_never_dead() {
     let many: String = (0..11).map(|at| format!("\ntype T{at} struct{{}}\n\nfunc (t T{at}) Run() {{}}\n")).collect();

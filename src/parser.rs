@@ -18741,16 +18741,18 @@ fn extract_go_type_ref<'a, 't>(node: Node<'t>, kind: &str, ctx: &mut ExtractCtx<
             else {
                 return;
             };
+            // The grammar knows no alias with type parameters, `type Set[T any] = coll.Set[T]`.
+            let is_alias = kind == "type_alias" || ctx.source[name.end_byte()..tn.start_byte()].trim_end().ends_with('=');
             if matches!(ctx.kind_of(tn), "struct_type" | "interface_type") {
                 return;
             }
             let ty = match ctx.kind_of(tn) {
                 // Also `type Key = string`.
-                "type_identifier" if kind == "type_alias" => ctx.text(tn).to_string(),
+                "type_identifier" if is_alias => ctx.text(tn).to_string(),
                 _ => written_type(ctx.text(tn)),
             };
             let mark = match ty.get(..2) {
-                _ if kind == "type_alias" => "=",
+                _ if is_alias => "=",
                 Some(mark @ ("[]" | "<-")) => mark,
                 _ => "~",
             };

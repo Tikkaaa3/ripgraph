@@ -36,6 +36,8 @@ pub(crate) struct GoPackages<'a> {
     /// In the order of package, type and name.
     fields: Vec<Row<'a>>,
     results: Vec<Row<'a>>,
+    /// The other names of a type in its package: `type Config = Settings`.
+    aliases: HashMap<(u32, &'a str), Vec<&'a str>>,
     /// The methods that interfaces declare, in the order of package and interface.
     declared: Vec<(u32, &'a str, &'a ResolverSymbol)>,
     pub(super) builds: GoBuilds,
@@ -69,6 +71,15 @@ impl<'a> GoPackages<'a> {
         let rows = fields.iter().filter_map(|(file, owner, name, ty)| Some((*go.of_file.get(file)?, owner.as_str(), name.as_str(), *file, ty.as_str())));
         go.fields = rows.collect();
         go.fields.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        for &(package, alias, _, file, ty) in go.fields.iter().filter(|row| row.2 == "=") {
+            let name_of = |ty: &'a str| ty.strip_suffix(TYPE_ARGS).unwrap_or(ty);
+            let mut ty = name_of(ty);
+            for _ in 0..6 {
+                let Some((_, stands_for)) = go.field(file, ty, "=") else { break };
+                ty = name_of(stands_for);
+            }
+            go.aliases.entry((package, ty)).or_default().push(alias);
+        }
         let rows = results.iter().filter_map(|f| {
             let owner = f.qualified_name().rsplit_once_cc().map_or("", |(owner, _)| owner.rsplit_cc().next().unwrap_or(owner));
             Some((*go.of_file.get(&f.file_id)?, owner, f.name(), f.file_id, f.return_type()))
@@ -250,6 +261,8 @@ impl<'a> Repo<'a> {
             GoType::Library { .. } => return Some(if matches!(step, "[]" | "<-") { ty } else { LIBRARY }),
             GoType::Repo { file, name, lists: "" } => (file, name),
             GoType::Repo { file, name, lists } => return Some(GoType::Repo { file, name, lists: lists.strip_prefix(step)? }),
+            // `newStore[Config]`
+            GoType::Function { lists: "", .. } if step == "[]" => return Some(ty),
             GoType::Function { file, gives, lists: "" } => return self.go_written(place(gives, step.strip_prefix("()")?), file, depth + 1),
             GoType::Function { file, gives, lists } => return Some(GoType::Function { file, gives, lists: lists.strip_prefix(step)? }),
         };
@@ -310,13 +323,15 @@ impl<'a> Repo<'a> {
         }
     }
 
-    /// The type of a variable of the package that `file` belongs to.
+    /// The type of a variable of the package that `file` belongs to, or of a function without a call: `var open = newStore`.
     fn go_variable<'t>(&'t self, name: &str, file: i64, depth: usize) -> Option<GoType<'t>> {
         let package = self.go.package_of(file)?;
         let is_it = |s: &&&ResolverSymbol| {
             s.kind == SymbolKind::Constant && self.go.package_of(s.file_id) == Some(package) && self.go.builds.has_both(s.file_id, file)
         };
-        let declared = self.syms_by_name.get(name)?.iter().find(is_it)?;
+        let Some(declared) = self.syms_by_name.get(name)?.iter().find(is_it) else {
+            return self.go.results(file, "", name).map(|(file, gives)| GoType::Function { file, gives, lists: "" });
+        };
         self.go_value(self.module_bindings.get(&declared.file_id)?.get(name)?, declared.file_id, depth + 1)
     }
 
@@ -351,11 +366,12 @@ impl<'a> Repo<'a> {
         Some(ty)
     }
 
-    /// The methods that a type has itself: several when each is for another build.
+    /// The methods that a type has itself, also those declared on another name of it: several when each is for another build.
     fn go_own_methods(&self, file: i64, name: &str, method: &str) -> Vec<&'a ResolverSymbol> {
-        let package = self.go.package_of(file);
-        let named = self.syms_by_type_method.get(&(name, method)).into_iter().flatten().copied();
-        named.filter(|s| s.kind == SymbolKind::Method && self.go.package_of(s.file_id) == package).collect()
+        let Some(package) = self.go.package_of(file) else { return Vec::new() };
+        let aliases = self.go.aliases.get(&(package, name)).into_iter().flatten().copied();
+        let named = std::iter::once(name).chain(aliases).flat_map(|name| self.syms_by_type_method.get(&(name, method)).unwrap_or_default()).copied();
+        named.filter(|s| s.kind == SymbolKind::Method && self.go.package_of(s.file_id) == Some(package)).collect()
     }
 
     /// The methods of a type, or else those of the types without a name in it.
