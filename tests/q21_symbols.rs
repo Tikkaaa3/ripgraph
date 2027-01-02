@@ -1968,6 +1968,50 @@ export const two = (t: App['session']) => t.save()
     assert_eq!(p.links_at("use.ts", "t.save()"), ["session.ts:Session::save"]);
 }
 
+/// A variable that holds a function hides the function of that name, where it holds.
+#[test]
+fn a_rust_variable_hides_a_function() {
+    let text = "pub struct Filter(Box<dyn Fn(u32) -> bool>);
+pub struct Walk { check: Option<Filter>, all: Vec<fn(u32) -> bool> }
+
+impl Walk {
+    fn run(&self, ent: u32) -> bool {
+        if let Some(Filter(check)) = &self.check {
+            if check(ent + 1) { return true; }
+        }
+        for check in &self.all { check(ent + 2); }
+        let all = self.all.iter().map(|check| check(ent + 3)).count();
+        let Some(check) = self.all.first() else { return false };
+        assert!(check(ent + 5));
+        check(ent + 6)
+    }
+
+    fn given(&self, check: impl Fn(u32) -> bool) -> bool { check(7) }
+
+    fn made(&self) -> bool {
+        let check = |at: u32| at > 1;
+        check(8)
+    }
+
+    fn named(&self) -> bool {
+        let check = check(9);
+        check
+    }
+
+    fn short(&self) -> bool { let check = check(10); check }
+}
+
+fn check(at: u32) -> bool { at > 2 }
+";
+    let p = project(&[("Cargo.toml", "[package]\nname = \"app\"\n"), ("src/lib.rs", text)]);
+    for hidden in ["ent + 1", "ent + 2", "ent + 3", "ent + 5", "ent + 6", "check(7)", "check(8)"] {
+        assert_eq!(p.links_at("src/lib.rs", hidden), [""; 0], "{hidden}");
+    }
+    for free in ["check(9)", "check(10)"] {
+        assert_eq!(p.links_at("src/lib.rs", free), ["src/lib.rs:check"], "{free}");
+    }
+}
+
 /// `trim(x)` is a call of a function of the project, `x.trim()` mostly one of the library.
 #[test]
 fn a_function_with_an_everyday_name_has_its_callers() {

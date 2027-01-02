@@ -2392,6 +2392,26 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         self.untyped_locals.iter().any(|(other, of, lines)| *other == hash && *of == node && holds(*lines)).then(String::new)
     }
 
+    /// Rust: whether `name` is a variable where `line` is: `if let Some(check) = &self.check { check(1) }`.
+    fn is_rust_variable(&self, name: &str, line: usize) -> bool {
+        let (Some(function), Some(&(node, (start, _)))) = (self.active_fn_stack.last(), self.fn_nodes.last()) else { return false };
+        let known = self.local_binding_index.get(function).and_then(|names| names.get(name));
+        let hash = name_hash(name);
+        let mut untyped = self.untyped_locals.iter().rev().take_while(|(_, _, (from, _))| start <= *from);
+        let is_known = known.is_some_and(|&at| self.binding_on_line(at, line).is_some())
+            || untyped.any(|(other, of, (from, to))| *other == hash && *of == node && *from <= line && line <= *to);
+        is_known && !self.is_in_rust_value_of(name, line)
+    }
+
+    /// Rust: whether the walk is in the `path(x)` of `let path = path(x);` on one line.
+    fn is_in_rust_value_of(&self, name: &str, line: usize) -> bool {
+        let around = self.ancestors.iter().map(|(node, ..)| *node).rev().take_while(|node| node.start_position().row + 1 == line);
+        around.take_while(|node| self.kind_of(*node) != "block").any(|node| {
+            let pattern = matches!(self.kind_of(node), "let_declaration" | "let_condition").then(|| node.child_by_field_id(self.ids.f_pattern)).flatten();
+            pattern.is_some_and(|pattern| self.text(pattern).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == name))
+        })
+    }
+
     /// The walk comes into the function `qname`.
     fn enter_fn(&mut self, qname: String, node: Node<'t>) {
         if let (Language::Swift | Language::Kotlin, Some(outer), Some(&(outer_node, _))) =
@@ -16672,6 +16692,9 @@ fn extract_call<'a, 't>(
     {
         return;
     }
+    if ctx.language == Language::Rust && callee == raw_orig && on_literal.is_none() && ctx.is_rust_variable(callee, line) {
+        return;
+    }
     let recv_clean = receiver.filter(|s| !s.is_empty());
     let recv_clean = on_literal.or(recv_clean).or_else(|| lost.then(|| LOST_RECEIVER.to_string()));
     if matches!(
@@ -17427,7 +17450,10 @@ fn scan_rust_token_tree(tt: Node, ctx: &mut ExtractCtx) {
                 let ntt = children[call_idx];
                 let callee = ctx.text(ch).trim();
                 let bare = i == 0 || !matches!(ctx.text(children[i - 1]), "." | "::");
-                let is_noise = if bare { is_noise_call_with_recv(ctx.language, callee, None) } else { is_noise_call(ctx.language, callee) };
+                let is_noise = match bare {
+                    true => is_noise_call_with_recv(ctx.language, callee, None) || ctx.is_rust_variable(callee, ch.start_position().row + 1),
+                    false => is_noise_call(ctx.language, callee),
+                };
                 if is_ident(callee) && !is_noise && !is_rust_keyword(callee) {
                     let (receiver, on_call) = rust_macro_receiver(&children, i, ctx);
                     let parsed = ParsedCall {
