@@ -1256,16 +1256,66 @@ impl<'c, 'a> Call<'c, 'a> {
         syms_by_name.get(self.callee_name.as_str()).into_iter().flatten().any(|s| owner(s).is_some_and(|owner| above.contains(&owner.as_str())))
     }
 
-    /// JS and Ruby: the lines of the nearest block around `line`, in no indexed function, that declares the called name.
-    fn block_with_name(&self, line: usize) -> Option<(usize, usize)> {
-        let types = self.file.file_fn_scopes?.get(crate::parser::CPP_LOOSE_BLOCK)?.get(self.callee_name.as_str())?;
+    /// JS and Ruby: the lines of the nearest block around `line`, in no indexed function, that declares the name. A class
+    /// of JS also belongs to a block that is an indexed function.
+    fn block_with(&self, name: &str, line: usize) -> Option<(usize, usize)> {
+        let types = self.file.file_fn_scopes?.get(crate::parser::CPP_LOOSE_BLOCK)?.get(name)?;
         crate::parser::block_on_line(types, line).map(|(lines, _)| lines)
+    }
+
+    /// JS: of several classes of that name in the file, the one of the nearest block.
+    pub(super) fn nearest_js_class(&self, name: &str) -> Option<&'a ResolverSymbol> {
+        let &File { repo, file_id, src_file, .. } = self.file;
+        let classes = repo.syms_by_file_name.get(&(*file_id, name)).filter(|same| same.len() > 1 && src_file.language.is_js())?;
+        let here = self.block_with(name, self.line);
+        let mut near = classes.iter().copied().filter(|s| repo.is_class_like(s) && self.block_with(name, s.start_line as usize) == here);
+        // The methods of two classes with one full name, `it('a', () => { class Model {} })`, are not told apart.
+        let has_twin = |class: &ResolverSymbol| classes.iter().any(|s| s.id != class.id && s.qualified_name() == class.qualified_name());
+        near.next().filter(|class| near.next().is_none() && !has_twin(class))
+    }
+
+    /// JS: of the links in `edges[from..]` only those to the nearest class of a name. Two `describe` blocks can each have
+    /// a `class Model`.
+    fn keep_nearest_classes(&self, edges: &mut Vec<ResolvedEdge>, from: usize, results: &mut CallResults) {
+        let &File { repo, file_id, src_file, .. } = self.file;
+        if !src_file.language.is_js() || edges.len() == from {
+            return;
+        }
+        let is_type = |s: &ResolverSymbol| matches!(s.kind, SymbolKind::Class | SymbolKind::Interface | SymbolKind::Enum | SymbolKind::TypeAlias);
+        // The class that is linked, or that has the linked method.
+        let class_of = |edge: &ResolvedEdge| {
+            let to = *repo.sym_by_id.get(&edge.dst_symbol_id?)?;
+            if to.file_id != *file_id || is_type(to) {
+                return Some(to).filter(|to| to.file_id == *file_id);
+            }
+            let (owner, _) = to.qualified_name().rsplit_once_cc()?;
+            let same_name = repo.syms_by_file_name.get(&(*file_id, owner.rsplit_cc().next()?))?;
+            same_name.iter().copied().find(|class| is_type(class) && class.spans(to.start_line as usize))
+        };
+        let classes: Vec<Option<&ResolverSymbol>> = edges[from..].iter().map(class_of).collect();
+        let is_near = |class: &ResolverSymbol| self.block_with(class.name(), class.start_line as usize) == self.block_with(class.name(), self.line);
+        // `Model.make()` where another `Model` is declared around the call.
+        let is_named = |class: &ResolverSymbol| [Some(&self.callee_name), self.receiver.as_ref()].into_iter().flatten().any(|name| name.as_str() == class.name());
+        let is_hidden = |class: &ResolverSymbol| {
+            let others = || classes.iter().flatten().any(|other| other.name() == class.name() && is_near(other));
+            !is_near(class) && (others() || is_named(class) && self.block_with(class.name(), self.line).is_some())
+        };
+        let mut hidden = classes.iter().map(|class| class.is_some_and(is_hidden));
+        let mut at = 0;
+        edges.retain(|_| {
+            at += 1;
+            at <= from || !hidden.next().unwrap_or(false)
+        });
+        if edges.len() == from {
+            results.set(CallResult::NotVisible);
+        }
     }
 
     /// JS and Ruby: whether the nearest block that declares the called name declares this function of the file. Two tests have
     /// their own `function done() {}`.
     pub(super) fn is_of_nearest_block(&self, function: &ResolverSymbol) -> bool {
-        self.block_with_name(function.start_line as usize) == self.block_with_name(self.line)
+        let name = self.callee_name.as_str();
+        self.block_with(name, function.start_line as usize) == self.block_with(name, self.line)
     }
 
     /// The type that another block of the function gives to a variable of this name, when nothing is
@@ -1317,9 +1367,8 @@ impl<'c, 'a> Call<'c, 'a> {
     /// JS: `setUp.call(this)` with a function `setUp`. Every function has this method.
     fn is_on_js_function(&self) -> bool {
         let &File { repo, file_id, file_imp_binds, src_file, .. } = self.file;
-        let Some(on) = self.receiver.as_ref().map(StrRef::as_str).filter(|_| src_file.language.is_js() && matches!(self.callee_name.as_str(), "call" | "apply" | "bind")) else {
-            return false;
-        };
+        let is_on_name = self.call_labels == Some(crate::parser::JS_ON_NAME) && src_file.language.is_js();
+        let Some(on) = self.receiver.as_ref().map(StrRef::as_str).filter(|_| is_on_name) else { return false };
         if let Some(bound) = self.lookup_fn_local(on) {
             return bound.starts_with("@fn:");
         }
@@ -1583,6 +1632,7 @@ pub(super) fn resolve_file<'a>(
                 }
             }
         }
+        call.keep_nearest_classes(&mut edges, edges_before, &mut results);
     }
     settle_call(&mut results, &edges[edges_before..]);
     // Two overloads that call each other each time they run never end: one of these calls is of a third, which the repo may

@@ -1370,11 +1370,12 @@ fn parse_file_from_bytes_inner(
 
     ctx.share_outer_locals();
 
-    // A function hides something only where a variable or another function has its name too.
+    // A function or class hides something only where a variable or another function or class has its name too.
     if ctx.local_binding_index.contains_key(CPP_LOOSE_BLOCK) && (language.is_js() || language == Language::Ruby) {
         let is_symbol = |part: &str| part.split_once(':').is_some_and(|(_, ty)| ty == BLOCK_SYMBOL);
         let (mut seen, mut twice) = (crate::model::FastSet::default(), crate::model::FastSet::default());
-        for symbol in ctx.symbols.iter().filter(|symbol| symbol.kind == SymbolKind::Function) {
+        let is_named = |kind: SymbolKind| matches!(kind, SymbolKind::Function | SymbolKind::Class | SymbolKind::Interface | SymbolKind::Enum | SymbolKind::TypeAlias);
+        for symbol in ctx.symbols.iter().filter(|symbol| is_named(symbol.kind)) {
             if !seen.insert(symbol.name.as_str()) {
                 twice.insert(symbol.name.as_str());
             }
@@ -2631,6 +2632,14 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         match bound.filter(|at| self.local_bindings[*at].2.starts_with(NEXT_BINDING)) {
             Some(at) => push_on_lines(&mut self.local_bindings[at].2, lines, "", BLOCK_SYMBOL),
             None => self.push_local_binding(CPP_LOOSE_BLOCK.to_string(), name.to_string(), on_lines(lines, BLOCK_SYMBOL)),
+        }
+    }
+
+    /// JS: a class or type that is declared in a function or block is the one of that name there.
+    fn bind_js_class(&mut self, name: &str) {
+        let own = self.fn_nodes.last().map(|(_, lines)| *lines);
+        if let Some(lines) = self.js_block_lines().or(own).filter(|_| is_ident(name)) {
+            self.bind_symbol_of_block(name, lines);
         }
     }
 
@@ -4328,6 +4337,12 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
             && has_alternate_prototype(node, &name, ctx)
         {
             ctx.push_local_binding("<module>".into(), name.clone(), "@conditional_extern".into());
+        }
+        if ctx.language.is_js()
+            && matches!(sym.kind, SymbolKind::Class | SymbolKind::Interface | SymbolKind::Enum | SymbolKind::TypeAlias)
+            && (!ctx.scope_stack.is_empty() || !ctx.active_fn_stack.is_empty())
+        {
+            ctx.bind_js_class(&name);
         }
         if ctx.language == Language::Python && sym.kind == SymbolKind::Function && qname.len() > name.len() {
             ctx.py_inner.insert(name.clone());
@@ -16758,15 +16773,20 @@ fn extract_call<'a, 't>(
     let recv_clean = recv_clean.map(|r| with_path(r, called_on(fn_node, ctx), ctx));
     // Go `next(w, r)`: the function in a variable hides one of the package.
     let is_go_local = ctx.language == Language::Go && recv_clean.is_none() && ctx.go_local(callee, line).is_some();
+    // `setUp.call(this)`, and not `setUp(1).call(this)`.
+    let is_on_name = ctx.language.is_js() && matches!(callee, "call" | "apply" | "bind") && raw.rsplit_once('.').is_some_and(|(on, _)| is_ident(on));
     ctx.calls.push(ParsedCall {
         caller_qualified_name: ctx.current_caller(),
         receiver: recv_clean,
         callee_name: callee.to_string(),
         line,
         arg_count,
-        labels: is_go_local.then(|| UNTYPED_LOCAL.into()),
+        labels: if is_on_name { Some(JS_ON_NAME.into()) } else { is_go_local.then(|| UNTYPED_LOCAL.into()) },
     });
 }
+
+/// JS: a call of `call`, `apply` or `bind` on a plain name.
+pub(crate) const JS_ON_NAME: &str = "@name";
 
 /// The type that a call of a C++ library names and gives: `dialog->findChild<QLineEdit*>("label")`.
 pub(crate) const CPP_GIVEN_TYPE: &str = "@gives:";

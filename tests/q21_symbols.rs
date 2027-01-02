@@ -2012,6 +2012,66 @@ fn check(at: u32) -> bool { at > 2 }
     }
 }
 
+/// Two blocks of tests, or two functions, can each have a class of one name.
+#[test]
+fn a_typescript_class_is_the_one_of_the_nearest_block() {
+    let text = "class Model { top() {} }
+
+describe('one', () => {
+  class Model { save() {} }
+  interface Shape { a: string }
+
+  it('a', () => {
+    const first = new Model()
+    first.save()
+    take(Model, 1)
+    let shape1: Shape
+    Model.make(1)
+  })
+})
+
+describe('two', () => {
+  class Model { save() {} static make(at: number) {} }
+  interface Shape { b: string }
+
+  it('b', () => {
+    const second = new Model()
+    second.save()
+    take(Model, 2)
+    let shape2: Shape
+    Model.make(2)
+  })
+})
+
+describe('three', () => {
+  it('c', () => { take(Model, 3) })
+})
+
+function four() {
+  class Model {}
+  take(Model, 4)
+}
+";
+    let p = project(&[("package.json", "{}"), ("a.spec.ts", text)]);
+    let at = |text: &str| {
+        let links = p.links_at("a.spec.ts", text);
+        links.iter().map(|link| link.trim_start_matches("a.spec.ts:describe:").to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(at("first = new Model()"), ["one::Model"]);
+    assert_eq!(at("first.save()"), ["one::Model::save"]);
+    assert_eq!(at("take(Model, 1)"), ["one::Model"]);
+    assert_eq!(at("shape1: Shape"), ["one::Shape"]);
+    assert_eq!(at("Model.make(1)"), [""; 0], "the class here has no `make`");
+    assert_eq!(at("second = new Model()"), ["two::Model"]);
+    assert_eq!(at("second.save()"), ["two::Model::save"]);
+    assert_eq!(at("take(Model, 2)"), ["two::Model"]);
+    assert_eq!(at("shape2: Shape"), ["two::Shape"]);
+    assert_eq!(at("Model.make(2)"), ["two::Model", "two::Model::make"]);
+    assert_eq!(at("take(Model, 3)"), ["a.spec.ts:Model"]);
+    let four = text.lines().position(|line| line.contains("take(Model, 4)")).unwrap();
+    assert_eq!(p.links("a.spec.ts", four + 1), [format!("a.spec.ts:Model:{four}")]);
+}
+
 /// `setUp.call(this)` runs `setUp`; `() => Orders` and `make<App>` hand it on.
 #[test]
 fn a_typescript_function_is_used_by_call_and_as_an_arrow_body() {
@@ -2019,6 +2079,7 @@ fn a_typescript_function_is_used_by_call_and_as_an_arrow_body() {
 export class Orders {}
 function make<T>(): T { return null as T }
 class Task { call(at: number) {} }
+const made = (at: number) => new Task()
 
 export class Users {
   constructor(@Inject(forwardRef(() => Orders)) orders: any) {}
@@ -2027,6 +2088,7 @@ export class Users {
     setUp.call(this, 1)
     setUp.apply(this, [2])
     task.call(3)
+    made(1).call(4)
     const later = () => near
     const same = (setUp: any) => setUp
     take(make<Users>)
@@ -2039,6 +2101,7 @@ export class Users {
     assert_eq!(p.links_at("a.ts", "setUp.call(this, 1)"), ["a.ts:setUp"]);
     assert_eq!(p.links_at("a.ts", "setUp.apply(this, [2])"), ["a.ts:setUp"]);
     assert_eq!(p.links_at("a.ts", "task.call(3)"), ["a.ts:Task::call"]);
+    assert!(p.links_at("a.ts", "made(1).call(4)").contains(&"a.ts:Task::call".to_string()));
     assert!(p.links_at("a.ts", "() => near").contains(&"a.ts:Users::start::near".to_string()));
     assert!(!p.links_at("a.ts", "(setUp: any) => setUp").contains(&"a.ts:setUp".to_string()), "its own parameter");
     assert!(p.links_at("a.ts", "make<Users>").contains(&"a.ts:make".to_string()));

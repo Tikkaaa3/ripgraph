@@ -1043,6 +1043,7 @@ pub(super) fn python_callable_instance<'a>(
                         }
                     }
                 }
+                lex_cls = lex_cls.or_else(|| cx.nearest_js_class(&clean_ty));
                 if lex_cls.is_none() {
                     if let Some(list) = syms_by_file_name.get(&(*file_id, clean_ty.as_str())) {
                         if let Some(c) = list

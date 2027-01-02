@@ -91,7 +91,9 @@ pub(super) fn on_type<'a>(
         }
     }
     found.dispatch_type = Some(clean_type.clone());
-    let mut lex_cls = class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache);
+    // `const model = new Model()`, and not a type that a function of another file gives.
+    let near = Some(&clean_type).filter(|_| !cx.recv_is_call && !found.type_by_path.get()).and_then(|ty| cx.nearest_js_class(ty));
+    let mut lex_cls = near.or_else(|| class_of(cx, &type_name, &clean_type, chain_cls, php_qualified, java_outer, barrel_cache));
     if src_file.language == Language::CSharp && found.type_from_receiver.get() {
         // `User.GetUserId()`: a property named like a class that has no such member.
         let named = cx.csharp_class_named(&clean_type, cx.type_args.1);
