@@ -948,3 +948,24 @@ fn an_answer_saved_by_another_version_is_not_used() {
     other.execute("UPDATE cmd_cache SET key = replace(key, ?1, '0.0.1')", [env!("CARGO_PKG_VERSION")]).unwrap();
     assert_eq!(store.get_cmd_cache("dead|x").unwrap(), None);
 }
+
+#[test]
+fn the_list_of_open_calls_is_whole_or_says_what_it_leaves_out() {
+    let mut files = vec![
+        ("go.mod".to_string(), "module ex.com/app\n\ngo 1.22\n".to_string()),
+        ("bad.go".to_string(), "package app\n\ntype bad struct{}\n\nfunc (b *bad) Error() string { return \"\" }\n".to_string()),
+    ];
+    // Any of these errors can be the one above.
+    files.extend((10..35).map(|n| (format!("f{n}.go"), format!("package app\n\nfunc show{n}(err error) string {{ return err.Error() }}\n"))));
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let tmp = index(&files);
+    for format in [OutputFormat::Xml, OutputFormat::Markdown] {
+        let text = |full, budget| full_impact(tmp.path(), "bad.go:5", full, budget, format);
+        let listed = |text: &str| (10..35).filter(|n| text.contains(&format!("  f{n}.go: L3\n"))).count();
+        let (all, short, small) = (text(true, 9000), text(false, 9000), text(true, 400));
+        assert!(listed(&all) == 25 && !all.contains("more files"), "{all}");
+        assert!(listed(&short) == 20 && short.contains("  ... (+5 more files; --full or --format json has all)\n"), "{short}");
+        let rest = format!("  ... (+{} more files; a larger --budget or --format json has all)\n", 25 - listed(&small));
+        assert!(listed(&small) < 25 && small.contains(&rest), "{small}");
+    }
+}

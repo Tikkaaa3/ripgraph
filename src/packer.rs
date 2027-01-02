@@ -632,7 +632,7 @@ pub fn pack_query_result(
 }
 
 /// The calls of that name that no link explains, so that an answer has no blind spot. When the
-/// classifier ran, each site says `[likely 0.94]` or `[unlikely 0.42]`.
+/// classifier ran, each site says `[likely 0.94]` or `[unlikely 0.42]`. What is not shown is counted.
 fn open_call_sites(report: &ImpactReport, format: OutputFormat, room: usize) -> String {
     let total_unres: usize = report
         .unresolved_same_name
@@ -672,7 +672,10 @@ fn open_call_sites(report: &ImpactReport, format: OutputFormat, room: usize) -> 
             report.target.name, total_unres
         )
     };
-    for (path, lines) in report.unresolved_same_name.iter().take(20) {
+    let files = report.unresolved_same_name.len();
+    let most = if report.full { files } else { 20 };
+    let mut used = estimate_tokens(&sec);
+    for (at, (path, lines)) in report.unresolved_same_name.iter().enumerate() {
         let ls: Vec<String> = lines
             .iter()
             .map(|l| {
@@ -689,7 +692,10 @@ fn open_call_sites(report: &ImpactReport, format: OutputFormat, room: usize) -> 
             })
             .collect();
         let row = format!("  {}: {}\n", path, ls.join(", "));
-        if estimate_tokens(&sec) + estimate_tokens(&row) + 20 > room {
+        used += estimate_tokens(&row);
+        if at == most || used + 40 > room {
+            let has_all = if report.full { "a larger --budget" } else { "--full" };
+            sec += &format!("  ... (+{} more files; {has_all} or --format json has all)\n", files - at);
             break;
         }
         sec.push_str(&row);
