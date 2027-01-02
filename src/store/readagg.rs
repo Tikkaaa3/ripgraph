@@ -515,7 +515,7 @@ impl BulkAggAccumulator {
                 e.kind,
                 EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Inherits | EdgeKind::References
             ) && e.src_symbol_id != Some(dst_sid)
-                && e.detail != crate::graph::OBJECT_ENTRY
+                && !crate::graph::is_place_only(&e.detail)
                 && !nested_desc
             {
                 let is_direct_or_reexp =
@@ -833,7 +833,7 @@ pub(crate) fn recompute_symbol_caller_stats(
                 kind,
                 EdgeKind::Calls | EdgeKind::Imports | EdgeKind::Inherits | EdgeKind::References
             ) && src_sid != Some(dst_sid)
-                && detail_txt != crate::graph::OBJECT_ENTRY
+                && !crate::graph::is_place_only(detail_txt)
             {
                 let nested_desc = if src_sid.is_some() {
                     let ss_fid: i64 = r.get(6)?;

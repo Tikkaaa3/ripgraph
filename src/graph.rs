@@ -22,6 +22,14 @@ pub(crate) const NAME_ONLY_DETAILS: [&str; 7] = [
 /// It is a step of a path, but no use of `get`.
 pub(crate) const OBJECT_ENTRY: &str = "object_entry";
 
+/// The link from a function to one in it that nothing was seen to use. It leads on to the callers of the outer one.
+pub(crate) const NESTED_DEF: &str = "nested_def";
+
+/// Whether a link only says where a function is, and is no use of it.
+pub(crate) fn is_place_only(detail: &str) -> bool {
+    matches!(detail, OBJECT_ENTRY | NESTED_DEF)
+}
+
 #[inline]
 pub fn is_name_only_detail(detail: &str) -> bool {
     NAME_ONLY_DETAILS.contains(&detail)
@@ -2835,7 +2843,7 @@ impl CodeGraph {
                 let caller = self.caller_of(e);
                 // The target, or a function in it, calls it. That leads to no other callers, and no test tests itself.
                 let is_recursive = is_self_or_nested_desc(caller);
-                if is_recursive && !matches!(e.kind, EdgeKind::Calls | EdgeKind::References) || e.detail == OBJECT_ENTRY {
+                if is_recursive && !matches!(e.kind, EdgeKind::Calls | EdgeKind::References) || is_place_only(&e.detail) {
                     continue;
                 }
                 let src_file = match self.files.get(&e.src_file_id) {
@@ -5688,7 +5696,7 @@ impl CodeGraph {
             for &eidx in in_edges {
                 let e = &self.edges[eidx];
                 if e.src_symbol_id == Some(s.id)
-                    || e.detail == OBJECT_ENTRY
+                    || is_place_only(&e.detail)
                     || e.src_symbol_id
                         .and_then(|id| self.symbols.get(&id))
                         .map(|src| is_nested_descendant_of(src, s))
@@ -5750,7 +5758,7 @@ impl CodeGraph {
                 EdgeKind::Imports => crate::store::readagg::is_type_or_const_kind(s.kind) || e.detail.starts_with("reexport:"),
                 _ => false,
             };
-            if !is_use || e.detail == OBJECT_ENTRY || e.src_symbol_id == Some(s.id) || caller.is_some_and(|c| is_nested_descendant_of(c, s)) {
+            if !is_use || is_place_only(&e.detail) || e.src_symbol_id == Some(s.id) || caller.is_some_and(|c| is_nested_descendant_of(c, s)) {
                 continue;
             }
             let is_test = self.files.get(&e.src_file_id).is_some_and(|f| f.is_test) || caller.is_some_and(|c| c.is_test);

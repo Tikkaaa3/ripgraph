@@ -308,7 +308,7 @@ impl<'s> Search<'s> {
         while let Some(row) = details.next()? {
             let (id, detail) = (row.get::<_, i64>(0)?.to_string(), row.get_ref(1)?.as_str()?);
             let is_override = detail == "polymorphic_override";
-            if detail == "nested_def" {
+            if detail == crate::graph::NESTED_DEF {
                 no_steps.push(id.clone());
             }
             if is_override || detail.contains("super") || detail.contains("inherited") {

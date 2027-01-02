@@ -2117,6 +2117,22 @@ export function main() {
     assert_eq!(p.links_at("a.ts", "new Panel"), ["a.ts:LIMIT", "a.ts:main::change"]);
 }
 
+/// Where a local function stands is no call of it. Who calls the function around it still counts for what it calls.
+#[test]
+fn a_local_function_is_not_its_own_caller() {
+    let text = "export function save() {}
+export function outer() {
+  function unused() { save() }
+}
+";
+    let p = project(&[("package.json", "{}"), ("a.ts", text)]);
+    let impact = |name: &str| p.1.load_impact_subgraph(name, 2, ripgraph::model::ImpactDirection::Both).unwrap().compute_impact(name, 2).unwrap();
+    assert_eq!(impact("a.ts:outer::unused").hop1_callers.len(), 0);
+    let report = impact("a.ts:save");
+    let names = |callers: &[ripgraph::model::ImpactCaller]| callers.iter().filter_map(|c| c.symbol.as_ref().map(|s| s.qualified_name.clone())).collect::<Vec<_>>();
+    assert_eq!((names(&report.hop1_callers), names(&report.hop2_callers)), (vec!["outer::unused".to_string()], vec!["outer".to_string()]));
+}
+
 /// `setUp.call(this)` runs `setUp`; `() => Orders` and `make<App>` hand it on.
 #[test]
 fn a_typescript_function_is_used_by_call_and_as_an_arrow_body() {

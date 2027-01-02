@@ -1685,7 +1685,7 @@ pub(super) fn resolve_file<'a>(
                             kind: EdgeKind::References,
                             weight: 0.78,
                             line: Some(ns.start_line as usize),
-                            detail: Cow::Borrowed("nested_def"),
+                            detail: Cow::Borrowed(crate::graph::NESTED_DEF),
                         });
                     }
                 }
