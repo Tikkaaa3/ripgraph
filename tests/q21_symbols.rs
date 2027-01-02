@@ -1968,6 +1968,54 @@ export const two = (t: App['session']) => t.save()
     assert_eq!(p.links_at("use.ts", "t.save()"), ["session.ts:Session::save"]);
 }
 
+/// The tests of a function see its locals, those of another function do not.
+#[test]
+fn a_test_in_a_function_sees_the_locals_of_the_function() {
+    let text = "export function tests() {
+  const open = (path: string) => path
+
+  beforeAll(() => { open('/first') })
+
+  describe('cross', () => {
+    const close = (path: string) => path
+
+    beforeEach(() => { close('/each') })
+    it('a', () => { open('/a'); close('/b') })
+  })
+}
+
+export function others() {
+  const open = (path: string) => path
+
+  describe('cross', () => {
+    it('a', () => { open('/c'); close('/d') })
+  })
+}
+
+export class Suite {
+  port() { return 1 }
+
+  run() {
+    describe('suite', () => {
+      it('b', () => { this.port() })
+    })
+  }
+}
+";
+    let p = project(&[("package.json", "{}"), ("a.spec.ts", text)]);
+    let opened = ["a.spec.ts:tests::open"];
+    let closed = ["a.spec.ts:tests::close"];
+    assert_eq!(p.links_at("a.spec.ts", "open('/first')"), opened);
+    assert_eq!(p.links_at("a.spec.ts", "close('/each')"), closed);
+    assert_eq!(p.links_at("a.spec.ts", "open('/a')"), ["a.spec.ts:tests::close", "a.spec.ts:tests::open"]);
+    assert_eq!(p.links_at("a.spec.ts", "open('/c')"), ["a.spec.ts:others::open"]);
+    assert_eq!(p.links_at("a.spec.ts", "this.port()"), ["a.spec.ts:Suite::port"]);
+    let all = p.1.all_symbols().unwrap();
+    let first = p.1.all_edges().unwrap().into_iter().find(|e| e.line == Some(4)).unwrap();
+    let caller = all.iter().find(|s| Some(s.id) == first.src_symbol_id).map(|s| s.qualified_name.as_str());
+    assert_eq!(caller, Some("tests"), "a hook has no name of its own");
+}
+
 #[test]
 fn a_typescript_function_with_the_type_of_a_member_is_that_function() {
     let app = "export class App {\n  inject(url: string) {}\n}\n";

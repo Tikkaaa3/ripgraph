@@ -894,13 +894,19 @@ impl<'c, 'a> Call<'c, 'a> {
             .map(StrRef);
         let callee_name = &StrRef(callee_name_s);
         let line = &line_val;
-        let src_sym = repo.symbol_at(*file_id, caller_qname, *line);
+        // JS: a `beforeAll(() => { .. })` in a function is run by it.
+        let around = crate::parser::around_js_test(caller_qname_s).filter(|_| src_file.language.is_js());
+        let src_sym = repo.symbol_at(*file_id, caller_qname, *line).or_else(|| repo.symbol_at(*file_id, around?, *line));
         let src_sym_id = src_sym.map(|s| s.id);
         let src_is_test = src_file.is_test || src_sym.map(|s| s.is_test).unwrap_or(false);
         // For `this`/`super`/class-owner inference, strip trailing `@nested` segments so
         // `Svc::run::helper` resolves class owner `Svc` just like `Svc::run`.
         let owner_caller: &str = {
             let mut cur = caller_qname.as_str();
+            // JS: and that of a test in a function is that of the function.
+            if let Some(around) = around.filter(|around| sym_by_file_qname.get(&(*file_id, *around)).is_some()) {
+                cur = around;
+            }
             while let Some(sym) = sym_by_file_qname.get(&(*file_id, cur)).copied() {
                 // Python: the `self` of a function in a method is that of the method.
                 let is_python_local = sym.kind == SymbolKind::Function && repo.py_locals.contains(sym);

@@ -1086,6 +1086,7 @@ fn parse_file_from_bytes_inner(
         scope_is_namespace: Vec::new(),
         active_fn_stack: Vec::new(),
         fn_nodes: Vec::new(),
+        fn_scopes: Vec::new(),
         seen_fns: Default::default(),
         repeated_fns: Default::default(),
         inner_fns: Vec::new(),
@@ -2142,6 +2143,8 @@ struct ExtractCtx<'a, 't> {
     active_fn_stack: Vec<String>,
     /// The nodes of the functions in `active_fn_stack`, each with its first and last line.
     fn_nodes: Vec<(usize, (usize, usize))>,
+    /// JS: how many scopes were open where each function of `active_fn_stack` starts.
+    fn_scopes: Vec<usize>,
     /// The hashes of the names in `active_fn_stack` so far, and those that came twice: an overload,
     /// `it('works')`.
     seen_fns: FastSet<u64>,
@@ -2411,6 +2414,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
             }
         }
         self.active_fn_stack.push(qname);
+        self.fn_scopes.push(self.scope_stack.len());
         self.fn_nodes.push((node.id(), (node.start_position().row + 1, node.end_position().row + 1)));
     }
 
@@ -3078,6 +3082,18 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         }
     }
 
+    /// JS: the name of a test. In `function tests() { const open = ..; describe('a', () => { it('b', () => open()) }) }` it is
+    /// below the function, whose locals it sees.
+    fn js_test_name(&self, label: &str) -> String {
+        let (Some(around), Some(&scopes)) = (self.active_fn_stack.last(), self.fn_scopes.last()) else { return self.qualify(label) };
+        let mut full = around.clone();
+        for part in self.scope_stack.iter().skip(scopes).map(String::as_str).chain([label]) {
+            full.push_str("::");
+            full.push_str(part);
+        }
+        full
+    }
+
     fn doc_above(&self, start_line: usize) -> String {
         if start_line <= 1 {
             return String::new();
@@ -3538,6 +3554,7 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 }
                 if pushed_fn {
                     ctx.active_fn_stack.pop();
+                    ctx.fn_scopes.pop();
                     ctx.fn_nodes.pop();
                 }
                 if pushed_scope {
@@ -4564,11 +4581,11 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                 ctx.scope_is_namespace.push(false);
                 pushed_scope = true;
             } else {
-                let qname = ctx.qualify(&label);
+                let qname = ctx.js_test_name(&label);
                 if emit_sym {
                     let start_line = node.start_position().row + 1;
                     let end_line = node.end_position().row + 1;
-                    ctx.symbols.push(make_sym(
+                    let mut sym = make_sym(
                         &label,
                         SymbolKind::Function,
                         start_line,
@@ -4577,7 +4594,9 @@ fn walk_node<'a, 't>(root: Node<'t>, ctx: &mut ExtractCtx<'a, 't>) {
                         Vec::new(),
                         node,
                         ctx,
-                    ));
+                    );
+                    sym.qualified_name.clone_from(&qname);
+                    ctx.symbols.push(sym);
                 }
                 ctx.enter_fn(qname, node);
                 pushed_fn = true;
@@ -19077,6 +19096,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         scope_is_namespace: ctx.scope_is_namespace.clone(),
         active_fn_stack: Vec::new(),
         fn_nodes: Vec::new(),
+        fn_scopes: Vec::new(),
         seen_fns: Default::default(),
         repeated_fns: Default::default(),
         inner_fns: Vec::new(),
@@ -19777,13 +19797,28 @@ fn is_inside_import_or_export<'a, 't>(node: Node<'t>, ctx: &ExtractCtx<'a, 't>) 
 /// - `describe('Suite', ...)` / `context(...)` -> `(true, "Suite", false)` (pushes scope)
 /// - `it('should work', ...)` / `test(...)` -> `(false, "it(\"should work\")", true)` (emits test symbol + fn scope)
 /// - `beforeEach(...)` / `afterEach(...)` / `beforeAll` / `afterAll` -> `(false, "beforeEach", false)` (fn scope only)
+const JS_TEST_HOOKS: [&str; 4] = ["beforeEach", "afterEach", "beforeAll", "afterAll"];
+
+/// JS: the name of what is around a test, `tests` for `tests::describe:cross::it("b")`.
+pub(crate) fn around_js_test(qname: &str) -> Option<&str> {
+    let (mut around, test) = qname.rsplit_once_cc()?;
+    if !test.starts_with("it(\"") && !test.starts_with("test(\"") && !JS_TEST_HOOKS.contains(&test) {
+        return None;
+    }
+    let is_suite = |part: &str| ["describe:", "context:", "suite:"].iter().any(|suite| part.starts_with(suite));
+    while let Some((outer, _)) = around.rsplit_once_cc().filter(|(_, part)| is_suite(part)) {
+        around = outer;
+    }
+    Some(around)
+}
+
 fn extract_js_test_block(node: Node, ctx: &ExtractCtx) -> Option<(bool, String, bool)> {
     let func_node = node.child_by_field_id(ctx.ids.f_function)?;
     let func_txt = ctx.text(func_node).trim();
     let head = func_txt.split('.').next().unwrap_or(func_txt).trim();
     let is_suite = matches!(head, "describe" | "context" | "suite");
     let is_case = matches!(head, "it" | "test");
-    let is_hook = matches!(head, "beforeEach" | "afterEach" | "beforeAll" | "afterAll");
+    let is_hook = JS_TEST_HOOKS.contains(&head);
     if !is_suite && !is_case && !is_hook {
         return None;
     }
