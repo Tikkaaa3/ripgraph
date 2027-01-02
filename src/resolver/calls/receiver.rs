@@ -540,6 +540,7 @@ fn by_name_nearby<'a>(cx: &Call<'_, 'a>, receiver: &Receiver, found: &mut Found<
                             || (!matches!(src_file.language, Language::Rust | Language::Php)
                                 && dst.kind == SymbolKind::Function))
                         && (!is_rust_dot_call || dst.has_rust_self_param())
+                        && cx.can_hold_js_function(dst, recv_raw.0)
                 })
                 .collect();
             repo.without_cpp_overrides(src_file, &mut same_file_methods);

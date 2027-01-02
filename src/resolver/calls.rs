@@ -1404,6 +1404,27 @@ impl<'c, 'a> Call<'c, 'a> {
         self.lookup_recv_bind(value).is_some_and(is_made)
     }
 
+    /// JS: whether `receiver.f()` can call the plain function `f` of this file. `controller` can have it for
+    /// `const controller = useDrag()` when `f` stands in `useDrag`. A function outside of others is the member of a value
+    /// only when the file puts it in one, `{ f }` or `exports.f = f`.
+    pub(super) fn can_hold_js_function(&self, function: &ResolverSymbol, receiver: &str) -> bool {
+        let &File { repo, file_id, src_file, mod_local_binds, .. } = self.file;
+        if !src_file.language.is_js() || function.kind != SymbolKind::Function {
+            return true;
+        }
+        let name_end = |text: &str| text.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$'))).unwrap_or(text.len());
+        let root = &receiver[..name_end(receiver)];
+        let mut holders = repo.syms_by_file_name.get(&(*file_id, root)).into_iter().flatten();
+        if matches!(root, "exports" | "module" | "this" | "self") || holders.any(|holder| holder.spans(function.start_line as usize)) {
+            return true;
+        }
+        let Some((makers, _)) = function.qualified_name().rsplit_once_cc() else {
+            return mod_local_binds.is_some_and(|binds| binds.get(&format!(".{}", function.name())).is_some());
+        };
+        let is_made = |value: &str| value.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$'))).any(|word| !word.is_empty() && makers.split("::").any(|maker| maker == word));
+        self.path.is_some_and(is_made) || self.lookup_recv_bind(root).is_some_and(is_made)
+    }
+
     /// Kotlin: `lookup_recv_bind` for a name with lambdas around it, which is no local that is declared before.
     pub(super) fn lookup_file_bind(&self, var: &str) -> Option<&'c str> {
         let ty = self.file.mod_local_binds?.get(var).and_then(|ty| self.type_here(ty))?;

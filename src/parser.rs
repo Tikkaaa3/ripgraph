@@ -1091,6 +1091,7 @@ fn parse_file_from_bytes_inner(
         repeated_fns: Default::default(),
         inner_fns: Vec::new(),
         js_untyped: Vec::new(),
+        js_members: Default::default(),
         macro_depth: 0,
         ruby_locals: FastMap::default(),
         ruby_loose: Vec::new(),
@@ -1369,6 +1370,7 @@ fn parse_file_from_bytes_inner(
     }
 
     ctx.share_outer_locals();
+    ctx.bind_js_members();
 
     // A function or class hides something only where a variable or another function or class has its name too.
     if ctx.local_binding_index.contains_key(CPP_LOOSE_BLOCK) && (language.is_js() || language == Language::Ruby) {
@@ -2154,6 +2156,8 @@ struct ExtractCtx<'a, 't> {
     inner_fns: Vec<InnerFn>,
     /// JS `let x;`: the name, the lines it holds on, and what `js_block_lines` says of them.
     js_untyped: Vec<(&'a str, (usize, usize), Option<(usize, usize)>)>,
+    /// JS: what an object gets under its own name, `{ open }` or `exports.open = open`.
+    js_members: FastSet<&'a str>,
     macro_depth: usize,
     /// Ruby: the locals outside every method, with the end of the block that they hold in.
     ruby_locals: FastMap<&'a str, usize>,
@@ -2636,6 +2640,18 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         let lines = self.js_block_lines().filter(|_| is_ident(name) && self.active_fn_stack.is_empty());
         if lines.is_some() {
             self.bind_js_local(name, BLOCK_SYMBOL.to_string(), lines);
+        }
+    }
+
+    /// JS: the functions of the file that an object of it has under their names.
+    fn bind_js_members(&mut self) {
+        let members = std::mem::take(&mut self.js_members);
+        let is_handed_on = |s: &&ParsedSymbol| s.kind == SymbolKind::Function && members.contains(s.qualified_name.as_str());
+        let bound: FastSet<String> = self.symbols.iter().filter(is_handed_on).map(|s| format!(".{}", s.name)).collect();
+        let mut bound: Vec<String> = bound.into_iter().collect();
+        bound.sort_unstable();
+        for member in bound {
+            self.push_local_binding("<module>".to_string(), member, JS_MEMBER.to_string());
         }
     }
 
@@ -13346,6 +13362,9 @@ pub(crate) const CPP_LOOSE_BLOCK: &str = "<block>";
 /// JS and Ruby: the name is a function of the file here, no variable (`bind_js_symbol`, `bind_ruby_method`).
 pub(crate) const BLOCK_SYMBOL: &str = "@sym";
 
+/// JS: the type of `.open` when some object of the file has the function `open` as its member `open`.
+pub(crate) const JS_MEMBER: &str = "@member";
+
 /// A local of which only the name is known. It hides the others of that name.
 pub(crate) const UNTYPED_LOCAL: &str = "@any";
 
@@ -18247,6 +18266,9 @@ fn extract_ts_value_ref<'a, 't>(
         }
         "pair" => {
             if let Some(val) = node.child_by_field_id(ctx.ids.f_value) {
+                if node.child_by_field_id(ctx.ids.f_key).is_some_and(|key| ctx.text(key) == ctx.text(val)) {
+                    ctx.js_members.insert(ctx.text(val));
+                }
                 emit_ts_value_expr(val, ctx, 0);
             }
         }
@@ -18254,6 +18276,7 @@ fn extract_ts_value_ref<'a, 't>(
             for ch in node.named_children(cursor) {
                 if ctx.kind_of(ch) == "shorthand_property_identifier" {
                     let name = ctx.text(ch).trim();
+                    ctx.js_members.insert(name);
                     if name.len() >= 2 && is_ident(name) {
                         ctx.calls.push(ParsedCall {
                             caller_qualified_name: ctx.current_caller(),
@@ -18301,6 +18324,10 @@ fn extract_ts_value_ref<'a, 't>(
         }
         "assignment_expression" => {
             if let Some(rhs) = node.child_by_field_id(ctx.ids.f_right) {
+                let member = node.child_by_field_id(ctx.ids.f_left).and_then(|to| to.child_by_field_id(ctx.ids.f_property));
+                if member.is_some_and(|member| ctx.text(member) == ctx.text(rhs)) {
+                    ctx.js_members.insert(ctx.text(rhs));
+                }
                 if !matches!(ctx.kind_of(rhs), "arrow_function" | "function_expression") {
                     emit_ts_value_expr(rhs, ctx, 0);
                 }
@@ -19189,6 +19216,7 @@ fn try_reparse_rust_item_macro(node: Node, ctx: &mut ExtractCtx) -> bool {
         repeated_fns: Default::default(),
         inner_fns: Vec::new(),
         js_untyped: Vec::new(),
+        js_members: Default::default(),
         macro_depth: ctx.macro_depth + 1,
         ruby_locals: FastMap::default(),
         ruby_loose: Vec::new(),

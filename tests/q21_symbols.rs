@@ -2270,6 +2270,51 @@ export class Suite {
 }
 
 #[test]
+fn a_member_call_means_a_plain_function_only_of_its_maker() {
+    let text = "const store = (() => {
+  const loadAll = () => 1
+  return { loadAll }
+})()
+
+function useDrag() {
+  function stop() {}
+  return { stop }
+}
+
+function Widget() {}
+function paint() {}
+Widget.prototype.paint = paint
+
+function disable() {}
+function exit() {}
+function open() {}
+exports.open = open
+
+function run(gl, flag) {
+  const drag = useDrag()
+  drag.stop()
+  useDrag().stop()
+  store.loadAll()
+  const w = new Widget()
+  w.paint()
+  exports.open()
+  gl.disable(flag)
+  gl.stop(flag)
+  process.exit(1)
+}
+";
+    let p = project(&[("package.json", "{}"), ("a.js", text)]);
+    assert_eq!(p.links_at("a.js", "drag.stop()"), ["a.js:useDrag::stop"]);
+    assert_eq!(p.links_at("a.js", "useDrag().stop()"), ["a.js:useDrag", "a.js:useDrag::stop"]);
+    assert_eq!(p.links_at("a.js", "store.loadAll()"), ["a.js:loadAll"]);
+    assert_eq!(p.links_at("a.js", "w.paint()"), ["a.js:paint"]);
+    assert_eq!(p.links_at("a.js", "exports.open()"), ["a.js:open"]);
+    for call in ["gl.disable(flag)", "gl.stop(flag)", "process.exit(1)"] {
+        assert_eq!(p.links_at("a.js", call), [""; 0], "{call}");
+    }
+}
+
+#[test]
 fn a_typescript_function_with_the_type_of_a_member_is_that_function() {
     let app = "export class App {\n  inject(url: string) {}\n}\n";
     let text = "import { App } from './app'
